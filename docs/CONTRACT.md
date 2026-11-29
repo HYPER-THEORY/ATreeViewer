@@ -583,3 +583,36 @@ ViewerRenderer.detach_target() -> None      # render_to_view stays as an alias
   `ViewerRenderer` and the real UI shell once merged; the bundled
   `_fallback.py` reader and `_stub_renderer.py` remain available only behind an
   explicit flag and must not be the default path in the default suite.
+
+### 9.5 Remaining API decisions (owner in brackets)
+
+- `AtreeResource.default_representation(node) -> RepresentationId | None` [dev1].
+  The single viewer heuristic used when the user has not chosen a level: the
+  coarsest voxel level for a branch node, the mesh for a leaf that owns one,
+  otherwise the finest voxel level, `None` only when the node has no geometry.
+  Neither the UI nor the CLI may re-implement this rule.
+- `AtreeResource.node_summary(node) -> dict` and
+  `AtreeResource.cluster_summary(rep) -> dict` [dev1] return JSON-safe, ASCII
+  dicts that both the UI inspector and the CLI `describe` render. Field names are
+  chosen once by dev1 and stay stable.
+- `RepresentationId` gains the additive field `lod_error: float`, default `0.0`,
+  declared after `label` so existing positional construction keeps working.
+- `MaterialParams.double_sided` becomes a real resolved bool [dev1], closing the
+  gap that dev2 currently papers over with a tolerant field scan.
+- CLI `describe` and `stats` emit `null` for a metric the runtime did not report
+  instead of a fabricated zero [dev4], so the self test can distinguish
+  "not implemented" from "measured zero".
+- Error text for a payload or array size disagreement contains `bytes` [dev1].
+
+### 9.6 One controller for GUI and CLI
+
+`atreeviewer.cli.controller.HeadlessController` is the only programmatic facade.
+`atreeviewer/app.py` [dev3] builds `QApplication`, the real `AtreeResource`
+backed controller and `MainWindow(controller=...)`, and its
+`main(argv=None) -> int` is what `python -m atreeviewer` calls [dev4 owns the
+`__main__.py` delegation only]. The `ViewerFacade` protocol in
+`atreeviewer/ui/facade.py` stays as the structural contract the UI relies on;
+`HeadlessController` must satisfy it, and any method the UI needs that the
+controller lacks is added to the controller, never duplicated in the UI.
+`FakeController` remains a development fallback for a machine without wgpu and
+must not be reachable from `app.main`.
