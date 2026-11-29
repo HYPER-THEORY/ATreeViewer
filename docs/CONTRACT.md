@@ -472,3 +472,114 @@ must carry a minimal internal stub for the sibling types it needs (typing only,
 guarded by `TYPE_CHECKING`) so the branch is testable alone. Stubs live in the
 importing package, never in the sibling package directory, so no two branches
 touch the same file.
+
+## 9. Phase 2 amendments (binding, from the merged main integration run)
+
+All four suites pass in isolation on merged main (core 84, render 35, ui 90,
+cli 28 of 41). The 12 failures and 3 errors in `tests/selftest.py` are all
+cross boundary mismatches. Rules below fix them; where this section disagrees
+with sections 1 to 8, this section wins.
+
+### 9.1 Measured causes and their owners
+
+1. `TypeError: 'RepresentationId' object is not iterable`. `RepresentationId` is
+   a frozen dataclass with `node`, `cluster`, `kind`, `label` and the
+   `is_voxel` property. Every consumer reads it **by attribute**, never by tuple
+   unpacking or index. Owner dev4, 7 cases.
+2. `AttributeError: 'OrbitCamera' object has no attribute 'projection_matrix'`
+   and `... no attribute 'state'`. `atreeviewer/core/camera.py` is deliberately
+   view matrix only. Projection comes from `atreeviewer/render/camera_util.py`
+   (`perspective`, `fit_view`, `look_at`), which is the single source for the
+   clip convention and depth range. CLI camera state is composed from the public
+   attributes `target`, `distance`, `yaw`, `pitch`, `up`; do not expect a
+   serializer on the camera. Owner dev4.
+3. Payload mismatch wording. `AtreeFormatError` messages about a payload length
+   disagreement must contain the literal word `bytes`, for example
+   `payload_size 32064 bytes does not match the array table, which needs 7776 bytes`.
+   Owner dev1, 2 cases.
+4. `test_qt_only_in_ui_layer` flags `tests/test_ui_docks.py` for importing
+   PySide6. The rule is wrong, not the test. Qt imports are legal in
+   `atreeviewer/ui/**`, `atreeviewer/app.py` and `tests/test_ui_*`; the checker
+   must whitelist exactly those. Owner dev4.
+5. `atreeviewer/app.py` does not exist. It is assigned to **dev3**: it owns the
+   `QApplication` bootstrap, theme install, `MainWindow` construction, and the
+   teardown order that keeps the process exit clean.
+6. `atreeviewer/__init__.py` is assigned to **dev4** and already resolved on
+   main; nobody else creates it.
+
+### 9.2 Frozen signatures so branches stay parallel
+
+```python
+# atreeviewer/render/channels.py, owner dev2
+available_channels(res, cluster: int | None = None) -> list[str]
+#   voxel clusters always expose vertex_color (the builder writes a color slot
+#   even when has_vertex_colors is false), mesh clusters only expose it when the
+#   header flag is set; uv1..uv3 require res.num_tex_coords > n;
+#   vertex_tangent requires res.has_tangents.
+
+# atreeviewer/render/renderer.py, owner dev2, added to section 4
+ViewerRenderer.attach_target(view, width: int, height: int, pixel_format: str = "") -> None
+ViewerRenderer.detach_target() -> None      # render_to_view stays as an alias
+```
+
+- Canvas lifetime: any object that owns a `rendercanvas` Qt widget must, on
+  dispose, call `close()` then `setParent(None)` then `deleteLater()`. A live
+  `QRenderWidget` still attached to a parent makes the interpreter segfault with
+  exit code 139 at shutdown; dev3 reproduced this with a probe containing no
+  project code. This is a hard rule for dev3, dev4 and any future holder.
+- Channel `shade` does **not** sample material maps and is **not** subject to
+  alpha clip. Requirement 5.1 puts map sampling in the extra channels, so
+  `base_color` and `detailed_normal` are the only map driven and the only
+  clipped channels. dev2's current test that asserts shade clips must be
+  inverted.
+- UV view constants: `UV_TILE_N = 8`, `UV_DARK = 0.35`, same names in Python and
+  WGSL. Accepted, and the dropdown label is the only thing that distinguishes UV
+  sets when their data matches; the synthetic fixture gives each set a different
+  bias and scale so the images do differ.
+- Vertex color `semantic` encoding: `rgb * (0.6, 0.6, 0.15)` with the stored
+  alpha written into blue. Accepted, must be documented and asserted.
+- `double_sided` resolution lives in **dev1**'s `MaterialTable`: `None` becomes a
+  bool at construction time, true when the material name contains `twosided`
+  case insensitively. dev2 keeps reading a resolved bool per entry and keeps
+  `set_two_sided` only as the global fallback.
+- Voxel backends: `boxes` stays default. `compute` writes one screen cell per
+  pixel, the cell buffer may be rebuilt on resize but not per frame, and it must
+  support basic cluster level culling plus an indirect draw. `boxes` and
+  `compute` must agree on the visible channel set and on the silhouette, defined
+  as non background coverage within 5 percent and mean absolute color difference
+  at most 12 LSB in the central half of the image. Pixel exact agreement is not
+  required.
+- Debug layers are exactly `bvh_box`, `lod_sphere`, `cluster_bounds`,
+  `mip_label`, `selection_hull`, `voxel_grid_hint`. `mip_label` draws text from a
+  Pillow generated bitmap atlas of ASCII 32 to 126, about 13 px, white, with the
+  accent `#00E5A0` for selected nodes. No new dependency.
+- `Geometry` gains, additively, `brick_counts` and `voxel_brick_index` for voxel
+  clusters so dev2's compute backend does not re-decode bricks.
+
+### 9.3 Container errata accepted from dev4
+
+- `counts[0]` is the **byte length** of the material name blob, not the number of
+  names; the name count is `num_materials` at header offset 184.
+- `mesh_indices` are local to the cluster, not global.
+- Column 3 of an instance transform is the assembly space translation and does not
+  take part in scale composition; `max_scale` is separate.
+- The mesh attribute stream omits the color slot when `has_vertex_colors` is
+  false, the voxel stream always carries one, hence strides 8 and 12 on the
+  shipped assets.
+- Y up is a viewer convention for this asset family, it is not derivable from the
+  format.
+- Coarse to fine order is the stored `voxel_cluster_indices` order; the finest
+  voxel entry is the last one, and a leaf with a mesh has its mesh appended
+  after all voxel levels.
+
+### 9.4 Self test rules
+
+- Real GPU offscreen rendering with pixel assertions is mandatory. An
+  unavailable driver or adapter is a FAIL, never a SKIP.
+- `QT_QPA_PLATFORM=offscreen` is required for the UI suite, which must run in a
+  single process; the whole self test must stay under 45 s, budget exhaustion
+  exits with code 3 as dev4 defined.
+- `atreeviewer.cli` must reach the real `AtreeResource`, the real
+  `ViewerRenderer` and the real UI shell once merged; the bundled
+  `_fallback.py` reader and `_stub_renderer.py` remain available only behind an
+  explicit flag and must not be the default path in the default suite.
