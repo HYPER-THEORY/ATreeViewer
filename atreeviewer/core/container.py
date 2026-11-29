@@ -1,0 +1,645 @@
+"""The .atree container: 240 byte ATRE header plus an lz4 or raw payload.
+
+The binary layout is reproduced field for field from the builder sources in
+``ARP/Source/AssemblyTree/Builder`` (``AssemblyTreeResources.h`` and
+``AssemblyTreeResources.cpp``). See ``docs/FORMAT.md`` for a prose description.
+
+Everything here stays at the byte level: :func:`read_container` returns the
+parsed header plus the uncompressed payload as a single ``uint8`` numpy array,
+and :func:`array_views` carves zero copy ``np.frombuffer`` views of the twelve
+arrays out of it. No element is ever decoded in a Python loop.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple, Union
+
+import numpy as np
+
+from .errors import AtreeFormatError, AtreeIoError, single_line_ascii
+
+MAGIC = b"ATRE"
+HEADER_SIZE = 240
+CONTAINER_VERSION = 2
+SUPPORTED_FORMAT_VERSIONS = (3,)
+FLAG_COMPRESSED = 1
+K_INVALID_INDEX = 0xFFFFFFFF
+MAX_ARRAYS = 12
+MAX_MATERIAL_NAME_BLOB = 1 << 24
+
+ARRAY_NAMES = (
+    "material_names",
+    "instances",
+    "nodes",
+    "voxel_cluster_indices",
+    "clusters",
+    "material_ranges",
+    "decode_infos",
+    "mesh_positions",
+    "mesh_indices",
+    "mesh_attributes",
+    "bricks",
+    "voxel_attributes",
+)
+
+# Byte size of one element of each array, in payload order. The two attribute
+# streams and the material name blob are byte arrays, so their element size is 1
+# and their real stride is derived from the header flags (see attribute_stride).
+ARRAY_ELEMENT_SIZES = (1, 56, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1)
+
+# Little endian, no implicit padding: the C++ FileHeader has no padding either,
+# and the static_assert in the builder pins it to 240 bytes.
+HEADER_DTYPE = np.dtype(
+    [
+        ("magic", "S4"),
+        ("container_version", "<u4"),
+        ("format_version", "<u4"),
+        ("flags", "<u4"),
+        ("payload_size", "<u8"),
+        ("voxel_materials_mask", "<u8"),
+        ("builder_version", "S64"),
+        ("num_rays", "<u4"),
+        ("ray_backup", "<f4"),
+        ("separable", "<u4"),
+        ("voxel_ndf", "<u4"),
+        ("opacity", "<u4"),
+        ("max_cluster_bricks", "<u4"),
+        ("normal_precision", "<i4"),
+        ("normal_bits", "<u4"),
+        ("uv_bits", "<u4"),
+        ("num_tex_coords", "<u4"),
+        ("has_tangents", "<u4"),
+        ("has_vertex_colors", "<u4"),
+        ("mesh_bounds_min", "<f4", (3,)),
+        ("mesh_bounds_max", "<f4", (3,)),
+        ("mesh_sphere", "<f4", (4,)),
+        ("num_materials", "<u4"),
+        ("counts", "<u4", (MAX_ARRAYS,)),
+        ("tail_pad", "<u4"),
+    ]
+)
+assert HEADER_DTYPE.itemsize == HEADER_SIZE, "header dtype must stay 240 bytes"
+
+
+def _field_offsets():
+    # type: () -> Dict[str, int]
+    return {name: HEADER_DTYPE.fields[name][1] for name in HEADER_DTYPE.names}
+
+
+HEADER_FIELD_OFFSETS = _field_offsets()
+
+# Offsets that the contract documents, checked against the derived dtype so a
+# silent field reorder cannot pass unnoticed.
+DOCUMENTED_OFFSETS = {
+    "magic": 0,
+    "container_version": 4,
+    "format_version": 8,
+    "flags": 12,
+    "payload_size": 16,
+    "voxel_materials_mask": 24,
+    "builder_version": 32,
+    "num_rays": 96,
+    "ray_backup": 100,
+    "separable": 104,
+    "voxel_ndf": 108,
+    "opacity": 112,
+    "max_cluster_bricks": 116,
+    "normal_precision": 120,
+    "normal_bits": 124,
+    "uv_bits": 128,
+    "num_tex_coords": 132,
+    "has_tangents": 136,
+    "has_vertex_colors": 140,
+    "mesh_bounds_min": 144,
+    "mesh_bounds_max": 156,
+    "mesh_sphere": 168,
+    "num_materials": 184,
+    "counts": 188,
+    "tail_pad": 236,
+}
+for _name, _offset in DOCUMENTED_OFFSETS.items():
+    assert HEADER_FIELD_OFFSETS[_name] == _offset, "header offset drift: " + _name
+del _name, _offset
+
+
+class ArraySpan(object):
+    """Where one payload array lives and how wide its elements are."""
+
+    __slots__ = ("index", "name", "count", "element_size", "byte_offset", "byte_size")
+
+    def __init__(self, index, name, count, element_size, byte_offset, byte_size):
+        # type: (int, str, int, int, int, int) -> None
+        self.index = index
+        self.name = name
+        self.count = count
+        self.element_size = element_size
+        self.byte_offset = byte_offset
+        self.byte_size = byte_size
+
+    @property
+    def byte_end(self):
+        # type: () -> int
+        return self.byte_offset + self.byte_size
+
+    def to_dict(self):
+        # type: () -> Dict[str, int]
+        return {
+            "index": self.index,
+            "name": self.name,
+            "count": self.count,
+            "element_size": self.element_size,
+            "byte_offset": self.byte_offset,
+            "byte_size": self.byte_size,
+        }
+
+    def __repr__(self):
+        # type: () -> str
+        return "ArraySpan(%s count=%d bytes=[%d,%d))" % (
+            self.name,
+            self.count,
+            self.byte_offset,
+            self.byte_end,
+        )
+
+
+class ContainerHeader(object):
+    """Parsed ATRE header with the derived array table."""
+
+    __slots__ = (
+        "magic",
+        "container_version",
+        "format_version",
+        "flags",
+        "payload_size",
+        "voxel_materials_mask",
+        "builder_version",
+        "num_rays",
+        "ray_backup",
+        "separable",
+        "voxel_ndf",
+        "opacity",
+        "max_cluster_bricks",
+        "normal_precision",
+        "normal_bits",
+        "uv_bits",
+        "num_tex_coords",
+        "has_tangents",
+        "has_vertex_colors",
+        "mesh_bounds_min",
+        "mesh_bounds_max",
+        "mesh_sphere",
+        "num_materials",
+        "counts",
+        "spans",
+        "source",
+    )
+
+    def __init__(self, raw, source):
+        # type: (np.ndarray, Optional[str]) -> None
+        if raw.size != HEADER_SIZE:
+            raise AtreeFormatError(
+                "header is %d bytes, expected %d" % (raw.size, HEADER_SIZE)
+            )
+        rec = np.frombuffer(raw.tobytes(), dtype=HEADER_DTYPE, count=1)[0]
+        self.source = source
+        self.magic = bytes(rec["magic"])
+        self.container_version = int(rec["container_version"])
+        self.format_version = int(rec["format_version"])
+        self.flags = int(rec["flags"])
+        self.payload_size = int(rec["payload_size"])
+        self.voxel_materials_mask = int(rec["voxel_materials_mask"])
+        self.builder_version = _decode_cstring(bytes(rec["builder_version"]))
+        self.num_rays = int(rec["num_rays"])
+        self.ray_backup = float(rec["ray_backup"])
+        self.separable = int(rec["separable"])
+        self.voxel_ndf = int(rec["voxel_ndf"])
+        self.opacity = int(rec["opacity"])
+        self.max_cluster_bricks = int(rec["max_cluster_bricks"])
+        self.normal_precision = int(rec["normal_precision"])
+        self.normal_bits = int(rec["normal_bits"])
+        self.uv_bits = int(rec["uv_bits"])
+        self.num_tex_coords = int(rec["num_tex_coords"])
+        self.has_tangents = int(rec["has_tangents"]) != 0
+        self.has_vertex_colors = int(rec["has_vertex_colors"]) != 0
+        self.mesh_bounds_min = np.array(rec["mesh_bounds_min"], dtype=np.float32)
+        self.mesh_bounds_max = np.array(rec["mesh_bounds_max"], dtype=np.float32)
+        self.mesh_sphere = np.array(rec["mesh_sphere"], dtype=np.float32)
+        self.num_materials = int(rec["num_materials"])
+        self.counts = np.array(rec["counts"], dtype=np.uint32)
+        self.spans = self._build_spans()
+
+    def _build_spans(self):
+        # type: () -> List[ArraySpan]
+        spans = []  # type: List[ArraySpan]
+        cursor = 0
+        for index in range(MAX_ARRAYS):
+            count = int(self.counts[index])
+            element_size = ARRAY_ELEMENT_SIZES[index]
+            byte_size = count * element_size
+            spans.append(
+                ArraySpan(index, ARRAY_NAMES[index], count, element_size, cursor, byte_size)
+            )
+            cursor += byte_size
+        return spans
+
+    @property
+    def compressed(self):
+        # type: () -> bool
+        return (self.flags & FLAG_COMPRESSED) != 0
+
+    @property
+    def mesh_attribute_stride(self):
+        # type: () -> int
+        """Bytes per mesh vertex: normal, optional tangent, optional color, UVs."""
+        return (
+            4
+            + (4 if self.has_tangents else 0)
+            + (4 if self.has_vertex_colors else 0)
+            + 4 * self.num_tex_coords
+        )
+
+    @property
+    def voxel_attribute_stride(self):
+        # type: () -> int
+        """Bytes per voxel: normal, optional tangent, always a color, UVs."""
+        return 4 + (4 if self.has_tangents else 0) + 4 + 4 * self.num_tex_coords
+
+    def validate(self):
+        # type: () -> None
+        """Raise AtreeFormatError when this header cannot describe a real file."""
+        if self.magic != MAGIC:
+            raise AtreeFormatError(
+                "not an Assembly Tree file: magic is %r, expected %r"
+                % (self.magic, MAGIC)
+            )
+        if self.container_version != CONTAINER_VERSION:
+            raise AtreeFormatError(
+                "container version %d is not supported, expected %d"
+                % (self.container_version, CONTAINER_VERSION)
+            )
+        if self.format_version not in SUPPORTED_FORMAT_VERSIONS:
+            raise AtreeFormatError(
+                "format version %d is not supported, expected one of %s"
+                % (self.format_version, list(SUPPORTED_FORMAT_VERSIONS))
+            )
+        if self.num_tex_coords > 4:
+            raise AtreeFormatError(
+                "num_tex_coords %d out of range 0..4" % self.num_tex_coords
+            )
+        if self.num_materials > self.counts[0]:
+            raise AtreeFormatError(
+                "num_materials %d exceeds the %d byte material name blob"
+                % (self.num_materials, int(self.counts[0]))
+            )
+        expected = sum(
+            int(c) * s for c, s in zip(self.counts, ARRAY_ELEMENT_SIZES)
+        )
+        if expected != self.payload_size:
+            raise AtreeFormatError(
+                "payload_size %d does not match the array table, which needs %d"
+                % (self.payload_size, expected)
+            )
+        if self.counts[0] > MAX_MATERIAL_NAME_BLOB:
+            raise AtreeFormatError("material name blob is implausibly large")
+
+    def to_dict(self):
+        # type: () -> Dict[str, object]
+        return {
+            "magic": self.magic.decode("ascii", "replace"),
+            "container_version": self.container_version,
+            "format_version": self.format_version,
+            "flags": self.flags,
+            "compressed": self.compressed,
+            "payload_size": self.payload_size,
+            "voxel_materials_mask": self.voxel_materials_mask,
+            "builder_version": self.builder_version,
+            "num_rays": self.num_rays,
+            "ray_backup": self.ray_backup,
+            "separable": self.separable,
+            "voxel_ndf": self.voxel_ndf,
+            "opacity": self.opacity,
+            "max_cluster_bricks": self.max_cluster_bricks,
+            "normal_precision": self.normal_precision,
+            "normal_bits": self.normal_bits,
+            "uv_bits": self.uv_bits,
+            "num_tex_coords": self.num_tex_coords,
+            "has_tangents": self.has_tangents,
+            "has_vertex_colors": self.has_vertex_colors,
+            "mesh_bounds_min": [float(v) for v in self.mesh_bounds_min],
+            "mesh_bounds_max": [float(v) for v in self.mesh_bounds_max],
+            "mesh_sphere": [float(v) for v in self.mesh_sphere],
+            "num_materials": self.num_materials,
+            "counts": [int(c) for c in self.counts],
+            "mesh_attribute_stride": self.mesh_attribute_stride,
+            "voxel_attribute_stride": self.voxel_attribute_stride,
+        }
+
+    def __repr__(self):
+        # type: () -> str
+        return "ContainerHeader(format=%d container=%d payload=%d%s)" % (
+            self.format_version,
+            self.container_version,
+            self.payload_size,
+            " lz4" if self.compressed else "",
+        )
+
+
+def _decode_cstring(blob):
+    # type: (bytes) -> str
+    end = blob.find(b"\x00")
+    if end >= 0:
+        blob = blob[:end]
+    return single_line_ascii(blob.decode("utf-8", "replace")) or ""
+
+
+def parse_header(raw):
+    # type: (Union[bytes, bytearray, np.ndarray]) -> ContainerHeader
+    """Parse and validate exactly ``HEADER_SIZE`` bytes of header."""
+    buf = np.frombuffer(bytes(raw[:HEADER_SIZE]), dtype=np.uint8)
+    if buf.size != HEADER_SIZE:
+        raise AtreeFormatError(
+            "file is too short to hold a %d byte ATRE header (%d bytes)"
+            % (HEADER_SIZE, buf.size)
+        )
+    header = ContainerHeader(buf, None)
+    header.validate()
+    return header
+
+
+def decompress_payload(header, tail):
+    # type: (ContainerHeader, bytes) -> np.ndarray
+    """Turn the bytes after the header into ``payload_size`` uint8 elements."""
+    tail = bytes(tail)
+    if header.compressed:
+        from .._deps import ensure_lz4
+
+        frame = ensure_lz4()
+        try:
+            data = frame.decompress(tail)
+        except Exception as exc:
+            raise AtreeFormatError(
+                "lz4 payload decode failed for %s: %s"
+                % (header.source or "stream", single_line_ascii(exc))
+            )
+    else:
+        data = tail
+    if len(data) < header.payload_size:
+        raise AtreeFormatError(
+            "payload is %d bytes, header promises %d"
+            % (len(data), header.payload_size)
+        )
+    payload = np.frombuffer(data[: header.payload_size], dtype=np.uint8)
+    if payload.size != header.payload_size:
+        raise AtreeFormatError("payload view does not cover the promised bytes")
+    return payload
+
+
+def read_container(path):
+    # type: (Union[str, Path]) -> Tuple[ContainerHeader, np.ndarray]
+    """Read a ``.atree`` file, returning ``(header, payload_uint8)``."""
+    path = Path(path)
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise AtreeIoError("cannot read %s: %s" % (path, single_line_ascii(exc)))
+    header_bytes = raw[:HEADER_SIZE]
+    try:
+        header = parse_header(header_bytes)
+    except AtreeFormatError as exc:
+        raise AtreeFormatError("%s: %s" % (path.name, exc))
+    header.source = str(path)
+    payload = decompress_payload(header, raw[HEADER_SIZE:])
+    return header, payload
+
+
+def array_views(payload, header):
+    # type: (np.ndarray, ContainerHeader) -> Dict[str, np.ndarray]
+    """Zero copy ``frombuffer`` view of every array named in the header table.
+
+    Nothing is copied: each entry views ``payload``, so the caller must keep the
+    payload alive for as long as it uses the arrays. ``AtreeResource`` does.
+    """
+    buffer = memoryview(payload.view(np.uint8))
+    dtypes = array_dtypes(header)
+    views = {}  # type: Dict[str, np.ndarray]
+    for span in header.spans:
+        if span.byte_end > payload.nbytes:
+            raise AtreeFormatError("array %s runs past the payload end" % span.name)
+        dtype = dtypes[span.name]
+        count = span.count
+        if dtype.itemsize != span.element_size:
+            count = span.byte_size // dtype.itemsize
+        view = np.frombuffer(buffer, dtype=dtype, count=count, offset=span.byte_offset)
+        if span.name == "mesh_positions":
+            view = view.reshape((span.count, 3))
+        views[span.name] = view
+    return views
+
+
+def array_dtypes(header=None):
+    # type: (Optional[ContainerHeader]) -> Dict[str, np.dtype]
+    """Element dtype of every payload array, keyed by array name.
+
+    ``header`` is accepted for symmetry with the attribute dtypes; the twelve
+    array layouts are version pinned and never depend on the flags. The
+    ``mesh_positions`` dtype is a bare float32 because the view is reshaped to
+    ``(count, 3)`` afterwards, while the header element size stays 12.
+    """
+    return {
+        "material_names": np.dtype("u1"),
+        "instances": INSTANCE_DTYPE,
+        "nodes": NODE_DTYPE,
+        "voxel_cluster_indices": np.dtype("<u4"),
+        "clusters": CLUSTER_DTYPE,
+        "material_ranges": MATERIAL_RANGE_DTYPE,
+        "decode_infos": DECODE_INFO_DTYPE,
+        "mesh_positions": np.dtype("<f4"),
+        "mesh_indices": np.dtype("<u4"),
+        "mesh_attributes": np.dtype("u1"),
+        "bricks": BRICK_DTYPE,
+        "voxel_attributes": np.dtype("u1"),
+    }
+
+
+def attribute_dtype(stride, has_tangents, has_colors, num_tex_coords, uv_bits=16):
+    # type: (int, bool, bool, int, int) -> np.dtype
+    """Strided record dtype for one vertex or voxel of an attribute stream.
+
+    ``stride`` is taken from the cluster so per cluster strides keep working.
+    Field layout follows ``appendNormal`` / ``appendTangent`` / ``appendColor`` /
+    ``appendUVs`` in the builder: 4 byte octahedral normal, optional 4 byte
+    tangent, optional (always for voxels) 4 byte RGBA8 color, then
+    ``num_tex_coords`` pairs of quantized u16.
+    """
+    if uv_bits != 16:
+        raise AtreeFormatError("only 16 bit UV quantization is supported, got %d" % uv_bits)
+    if not 0 <= num_tex_coords <= 4:
+        raise AtreeFormatError("num_tex_coords %d out of range 0..4" % num_tex_coords)
+    names = ["normal"]
+    formats = [(np.dtype("u1"), (2,))]
+    offsets = [0]
+    cursor = 4
+    if has_tangents:
+        names.append("tangent")
+        # Bytes 0 and 1 are the octahedral tangentX pair, byte 2 the tangent.w
+        # sign flag; byte 3 is builder padding and is not part of the field.
+        formats.append((np.dtype("u1"), (3,)))
+        offsets.append(cursor)
+        cursor += 4
+    if has_colors:
+        names.append("color")
+        formats.append((np.dtype("u1"), (4,)))
+        offsets.append(cursor)
+        cursor += 4
+    for uv_index in range(num_tex_coords):
+        names.append("uv%d" % uv_index)
+        formats.append((np.dtype("<u2"), (2,)))
+        offsets.append(cursor)
+        cursor += 4
+    if stride < cursor:
+        raise AtreeFormatError(
+            "attribute stride %d is smaller than the %d bytes the fields need"
+            % (stride, cursor)
+        )
+    return np.dtype(
+        {
+            "names": names,
+            "formats": formats,
+            "offsets": offsets,
+            "itemsize": int(stride),
+        }
+    )
+
+
+def split_material_names(blob, num_materials):
+    # type: (np.ndarray, int) -> List[str]
+    """NUL terminated names from the material blob, padded to a multiple of 4."""
+    data = bytes(np.asarray(blob, dtype=np.uint8).tobytes())
+    names = []  # type: List[str]
+    position = 0
+    for index in range(num_materials):
+        end = data.find(b"\x00", position)
+        if end < 0:
+            raise AtreeFormatError(
+                "material table is truncated: name %d has no NUL terminator" % index
+            )
+        names.append(data[position:end].decode("utf-8", "replace"))
+        position = end + 1
+    return names
+
+
+INSTANCE_DTYPE = np.dtype(
+    [
+        ("part_index", "<u4"),
+        ("transform", "<f4", (3, 4)),
+        ("max_scale", "<f4"),
+    ]
+)
+
+NODE_DTYPE = np.dtype(
+    [
+        ("bounds_min", "<f4", (3,)),
+        ("bounds_max", "<f4", (3,)),
+        ("lod_sphere", "<f4", (4,)),
+        ("lod_error", "<f4"),
+        ("parent_lod_error", "<f4"),
+        ("mip_level", "<u4"),
+        ("child0", "<u4"),
+        ("child1", "<u4"),
+        ("instance_index", "<u4"),
+        ("mesh_cluster_index", "<u4"),
+        ("voxel_index_offset", "<u4"),
+        ("voxel_index_count", "<u4"),
+    ]
+)
+
+CLUSTER_DTYPE = np.dtype(
+    [
+        ("flags", "<u4"),
+        ("lod_error", "<f4"),
+        ("decode_info_index", "<u4"),
+        ("first_material_range", "<u4"),
+        ("num_material_ranges", "<u4"),
+        ("num_verts", "<u4"),
+        ("position_offset", "<u4"),
+        ("num_tris", "<u4"),
+        ("index_offset", "<u4"),
+        ("attribute_offset", "<u4"),
+        ("attribute_stride", "<u4"),
+        ("num_voxels", "<u4"),
+        ("brick_offset", "<u4"),
+        ("num_bricks", "<u4"),
+        ("voxel_attribute_offset", "<u4"),
+        ("voxel_attribute_stride", "<u4"),
+    ]
+)
+
+MATERIAL_RANGE_DTYPE = np.dtype(
+    [
+        ("first_element", "<u4"),
+        ("num_elements", "<u4"),
+        ("material_index", "<u4"),
+    ]
+)
+
+DECODE_INFO_DTYPE = np.dtype(
+    [
+        ("uv_scale", "<f4", (4, 2)),
+        ("uv_bias", "<f4", (4, 2)),
+    ]
+)
+
+BRICK_DTYPE = np.dtype(
+    [
+        ("voxel_mask", "<u4", (2,)),
+        ("position_and_max", "<u4", (2,)),
+        ("vertex_offset", "<u4"),
+    ]
+)
+
+# PackedCluster::flags bit 0, per AssemblyTreeDefinitions.h.
+CLUSTER_FLAG_VOXEL = 1
+
+for _name, _dtype in array_dtypes().items():
+    assert _name in ARRAY_NAMES, "unknown array in the dtype table: " + _name
+assert set(array_dtypes()) == set(ARRAY_NAMES)
+del _name, _dtype
+
+assert ARRAY_ELEMENT_SIZES[1] == INSTANCE_DTYPE.itemsize == 56
+assert ARRAY_ELEMENT_SIZES[2] == NODE_DTYPE.itemsize == 76
+assert ARRAY_ELEMENT_SIZES[4] == CLUSTER_DTYPE.itemsize == 64
+assert ARRAY_ELEMENT_SIZES[5] == MATERIAL_RANGE_DTYPE.itemsize == 12
+assert ARRAY_ELEMENT_SIZES[6] == DECODE_INFO_DTYPE.itemsize == 64
+assert ARRAY_ELEMENT_SIZES[7] == 12
+assert ARRAY_ELEMENT_SIZES[10] == BRICK_DTYPE.itemsize == 20
+
+__all__ = [
+    "ARRAY_ELEMENT_SIZES",
+    "ARRAY_NAMES",
+    "BRICK_DTYPE",
+    "CLUSTER_DTYPE",
+    "CLUSTER_FLAG_VOXEL",
+    "CONTAINER_VERSION",
+    "DECODE_INFO_DTYPE",
+    "DOCUMENTED_OFFSETS",
+    "FLAG_COMPRESSED",
+    "HEADER_DTYPE",
+    "HEADER_FIELD_OFFSETS",
+    "HEADER_SIZE",
+    "INSTANCE_DTYPE",
+    "K_INVALID_INDEX",
+    "MAGIC",
+    "MATERIAL_RANGE_DTYPE",
+    "NODE_DTYPE",
+    "SUPPORTED_FORMAT_VERSIONS",
+    "ArraySpan",
+    "ContainerHeader",
+    "array_dtypes",
+    "array_views",
+    "attribute_dtype",
+    "decompress_payload",
+    "parse_header",
+    "read_container",
+    "split_material_names",
+]
