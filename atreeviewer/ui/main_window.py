@@ -1,0 +1,633 @@
+"""Application main window.
+
+Delivers the CONTRACT.md section 5 surface:
+
+    MainWindow(controller)
+    open_path(path)
+    add_tab(kind, title) -> QWidget
+    tab_titles() -> list[str]
+    set_layout_mode(mode) -> None
+    selected_nodes -> list[int]
+
+Plus the behaviours the brief asks for: 1280x800 default size, loading an
+``.atree`` through a button or by dropping the file onto the window, a menu bar
+holding the common actions, and resource release on exit.
+
+The controller is the duck typed facade from :mod:`atreeviewer.ui.facade`; no
+module in ``atreeviewer/ui`` imports ``atreeviewer.core``, ``atreeviewer.render``
+or ``atreeviewer.cli`` at module scope.  A renderer, camera or canvas can be
+injected into the viewport tab by the integration layer at any time.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Any, Dict, List, Optional, Sequence
+
+from PySide6.QtCore import QSettings, Qt, Signal
+from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtWidgets import (
+    QApplication, QFileDialog, QMainWindow, QMessageBox, QToolBar, QWidget,
+)
+
+from .dock_manager import DockManager, LAYOUT_MODES, ascii_slug
+from .facade import FakeController, assets_dir, facade_call
+from .hierarchy_graph import HierarchyGraphTab
+from .material_editor import MaterialEditorTab
+from .representation_picker import RepresentationPicker
+from .viewport_tab import ViewportTab
+
+#: File extensions accepted by the drop target and the load dialog.
+SUPPORTED_SUFFIXES = (".atree",)
+DEFAULT_WIDTH = 1280
+DEFAULT_HEIGHT = 800
+
+#: Tab kind -> (default title, menu label).
+TAB_KINDS = {
+    "hierarchy": ("Hierarchy", "Hierarchy graph"),
+    "viewport": ("Viewport", "3D viewport"),
+    "material": ("Materials", "Material editor"),
+}
+
+
+class MainWindow(QMainWindow):
+    """Qt main window hosting the tabbed docks."""
+
+    loaded = Signal(str)
+    selection_changed = Signal(list)
+
+    def __init__(self, controller: Any = None, settings: Optional[QSettings] = None,
+                 restore_layout: bool = True, title: str = "ATreeViewer",
+                 parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._controller: Any = controller if controller is not None else FakeController(0)
+        self._loaded_path: Optional[str] = None
+        self._last_error = ""
+        self._layout_restored = False
+        self._restore_layout = bool(restore_layout)
+        self._tabs: Dict[str, str] = {}       # kind -> tab id (single per kind)
+        self._graph: Optional[HierarchyGraphTab] = None
+        self._viewport: Optional[ViewportTab] = None
+        self._materials: Optional[MaterialEditorTab] = None
+        self._picker: Optional[RepresentationPicker] = None
+        self._injected_renderer: Any = None
+        self._injected_camera: Any = None
+        self._popup = None
+
+        self.setWindowTitle(title)
+        self.setObjectName("ATreeViewerMainWindow")
+        self.resize(DEFAULT_WIDTH, DEFAULT_HEIGHT)
+        self.setAcceptDrops(True)
+
+        self.docks = DockManager(self, settings=settings)
+        self.docks.layout_mode_changed.connect(self._on_layout_mode)
+
+        self._build_actions()
+        self._build_menus()
+        self._build_toolbar()
+        self._build_status()
+
+    # ------------------------------------------------------------------ setup
+    def _build_actions(self) -> None:
+        self.action_load = QAction("Load atree...", self)
+        self.action_load.setShortcut(QKeySequence("Ctrl+O"))
+        self.action_load.triggered.connect(self._on_load_clicked)
+
+        self.action_reload = QAction("Reload current", self)
+        self.action_reload.setShortcut(QKeySequence("Ctrl+R"))
+        self.action_reload.triggered.connect(self._on_reload_clicked)
+
+        self.action_close_tab = QAction("Close active tab", self)
+        self.action_close_tab.setShortcut(QKeySequence("Ctrl+W"))
+        self.action_close_tab.triggered.connect(self._on_close_active_tab)
+
+        self.action_quit = QAction("Quit", self)
+        self.action_quit.setShortcut(QKeySequence("Ctrl+Q"))
+        self.action_quit.triggered.connect(self._on_quit)
+
+        self.action_about = QAction("About", self)
+        self.action_about.triggered.connect(self._on_about)
+
+        self.action_layouts: Dict[str, QAction] = {}
+        for mode in LAYOUT_MODES:
+            action = QAction(_layout_label(mode), self)
+            action.setCheckable(True)
+            action.triggered.connect(
+                lambda _checked=False, m=mode: self.set_layout_mode(m))
+            self.action_layouts[mode] = action
+        first = self.action_layouts.get("tabs")
+        if first is not None:
+            first.setChecked(True)
+
+        self.action_reset_layout = QAction("Reset layout", self)
+        self.action_reset_layout.triggered.connect(self._on_reset_layout)
+
+    def _build_menus(self) -> None:
+        bar = self.menuBar()
+        file_menu = bar.addMenu("File")
+        file_menu.addAction(self.action_load)
+        file_menu.addAction(self.action_reload)
+        file_menu.addSeparator()
+        file_menu.addAction(self.action_close_tab)
+        file_menu.addSeparator()
+        file_menu.addAction(self.action_quit)
+
+        self.view_menu = bar.addMenu("View")
+        self._view_actions: Dict[str, QAction] = {}
+        self.view_menu.addSeparator()
+        self.view_menu.addAction(self.action_reset_layout)
+        self.docks.tab_added.connect(self._sync_view_actions)
+        self.docks.tab_closed.connect(self._sync_view_actions)
+
+        layout_menu = bar.addMenu("Layout")
+        for mode in LAYOUT_MODES:
+            layout_menu.addAction(self.action_layouts[mode])
+
+        tab_menu = bar.addMenu("Tabs")
+        for kind in ("hierarchy", "viewport", "material"):
+            action = QAction("New {0}".format(kind), self)
+            action.triggered.connect(
+                lambda _checked=False, k=kind: self.add_tab(k, TAB_KINDS[k][1]))
+            tab_menu.addAction(action)
+
+        help_menu = bar.addMenu("Help")
+        help_menu.addAction(self.action_about)
+
+    def _build_toolbar(self) -> None:
+        toolbar = QToolBar("Main", self)
+        toolbar.setObjectName("mainToolbar")
+        toolbar.setMovable(False)
+        toolbar.setFloatable(False)
+        self.addToolBar(Qt.TopToolBarArea, toolbar)
+        self.action_load.setToolTip(
+            "Open an .atree file, or drop one anywhere on this window")
+        toolbar.addAction(self.action_load)
+        self._toolbar = toolbar
+
+    def _build_status(self) -> None:
+        status = self.statusBar()
+        status.setObjectName("mainStatus")
+        self.status_file = status
+        status.showMessage("No file loaded - use Load atree or drop an .atree file")
+
+    def _sync_view_actions(self, *_ignored: Any) -> None:
+        """Rebuild the View menu's per-tab show/hide checkable actions."""
+        for action in self._view_actions.values():
+            self.view_menu.removeAction(action)
+        self._view_actions = {}
+        # Rebuild order: drop the separator anchor then re-add actions after it.
+        actions = self.view_menu.actions()
+        anchor = actions[0] if actions else None
+        for tab_id in self.docks.tab_ids():
+            panel = self.docks.panel(tab_id)
+            if panel is None:
+                continue
+            action = QAction(panel.title_text(), self.view_menu)
+            action.setCheckable(True)
+            action.setChecked(panel.isVisible())
+            action.triggered.connect(
+                lambda checked, tid=tab_id: self._toggle_tab(tid, checked))
+            self._view_actions[tab_id] = action
+            if anchor is not None:
+                self.view_menu.insertAction(anchor, action)
+            else:
+                self.view_menu.addAction(action)
+        self.docks.persist()
+
+    def _toggle_tab(self, tab_id: str, visible: bool) -> None:
+        self.docks.set_tab_visible(tab_id, bool(visible))
+        action = self._view_actions.get(tab_id)
+        if action is not None:
+            panel = self.docks.panel(tab_id)
+            if panel is not None:
+                action.setChecked(panel.isVisible())
+
+    # ------------------------------------------------------------- controller
+    @property
+    def controller(self) -> Any:
+        return self._controller
+
+    def set_controller(self, controller: Any) -> None:
+        """Swap the facade (used when dev4's real controller arrives)."""
+        if controller is None or controller is self._controller:
+            return
+        self._controller = controller
+        for widget in (self._graph, self._viewport, self._materials, self._picker):
+            if widget is not None:
+                binder = getattr(widget, "set_controller", None)
+                if callable(binder):
+                    binder(controller)
+        if self._loaded_path:
+            self.open_path(self._loaded_path)
+
+    # ------------------------------------------------------------------- tabs
+    def add_tab(self, kind: str, title: Optional[str] = None) -> QWidget:
+        """Create (or raise) a tab of ``kind`` and return its content widget."""
+        if kind not in TAB_KINDS:
+            raise ValueError("unknown tab kind: {0}".format(kind))
+        default_title = TAB_KINDS[kind][1]
+        title = title or default_title
+        existing = self._tabs.get(kind)
+        if existing is not None and self.docks.panel(existing) is not None:
+            self.docks.raise_tab(existing)
+            return self.docks.content(existing)
+
+        content = self._create_content(kind, title)
+        tab_id = self.docks.add_tab(kind, title, content, select=True)
+        self._tabs[kind] = tab_id
+        self._sync_view_actions()
+        return content
+
+    def _create_content(self, kind: str, title: str) -> QWidget:
+        if kind == "hierarchy":
+            return self._ensure_hierarchy()
+        if kind == "viewport":
+            return self._ensure_viewport()
+        if kind == "material":
+            return self._ensure_materials()
+        raise ValueError(kind)
+
+    def _ensure_hierarchy(self) -> HierarchyGraphTab:
+        if self._graph is not None:
+            return self._graph
+        tab = HierarchyGraphTab(controller=self._controller)
+        tab.graph.selection_changed.connect(self._on_graph_selection)
+        tab.node_activated.connect(self._on_node_activated)
+        self._graph = tab
+        return tab
+
+    def _ensure_viewport(self) -> ViewportTab:
+        if self._viewport is not None:
+            return self._viewport
+        tab = ViewportTab(controller=self._controller,
+                          camera=self._injected_camera)
+        if self._injected_renderer is not None:
+            tab.set_renderer(self._injected_renderer)
+        self._viewport = tab
+        return tab
+
+    def _ensure_materials(self) -> MaterialEditorTab:
+        if self._materials is not None:
+            return self._materials
+        tab = MaterialEditorTab(controller=self._controller)
+        tab.error.connect(self._on_editor_error)
+        self._materials = tab
+        return tab
+
+    def _ensure_picker(self) -> RepresentationPicker:
+        if self._picker is not None:
+            return self._picker
+        picker = RepresentationPicker(controller=self._controller)
+        picker.changed.connect(self._on_picker_changed)
+        self._picker = picker
+        if self._graph is not None:
+            self._graph.set_picker(picker)
+        return picker
+
+    def hierarchy_tab(self) -> Optional[HierarchyGraphTab]:
+        return self._graph
+
+    def viewport_tab(self) -> Optional[ViewportTab]:
+        return self._viewport
+
+    def material_tab(self) -> Optional[MaterialEditorTab]:
+        return self._materials
+
+    def picker(self) -> RepresentationPicker:
+        return self._ensure_picker()
+
+    def tab_titles(self) -> List[str]:
+        return self.docks.tab_titles()
+
+    def tab_ids(self) -> List[str]:
+        return self.docks.tab_ids()
+
+    def close_tab(self, tab_id: str) -> bool:
+        for kind, known in list(self._tabs.items()):
+            if known == tab_id:
+                self._tabs.pop(kind, None)
+        if tab_id == "picker":
+            return False
+        return self.docks.close_tab(tab_id)
+
+    def set_layout_mode(self, mode: str) -> str:
+        if mode not in LAYOUT_MODES:
+            raise ValueError("unknown layout mode: {0}".format(mode))
+        self.docks.set_layout_mode(mode)
+        for name, action in self.action_layouts.items():
+            action.setChecked(name == mode)
+        return mode
+
+    def layout_mode(self) -> str:
+        return self.docks.layout_mode()
+
+    # ---------------------------------------------------------------- loading
+    def open_path(self, path: str) -> Dict[str, Any]:
+        """Load ``path`` through the controller and refresh every dependent tab."""
+        if not path:
+            return {}
+        if not _supported(path):
+            self._last_error = "unsupported file type: {0}".format(path)
+            self.statusBar().showMessage(self._last_error, 6000)
+            return {}
+        self._last_error = ""
+        try:
+            result = facade_call(self._controller,
+                                 ("load", "open_file", "open_path", "load_file"),
+                                 str(path))
+        except Exception as exc:
+            self._last_error = "{0}: {1}".format(type(exc).__name__, exc)
+            self.statusBar().showMessage("load failed: " + self._last_error, 8000)
+            return {}
+        self._loaded_path = str(path)
+        summary = result if isinstance(result, dict) else {}
+        self._ensure_default_tabs()
+        self._refresh_after_load(summary)
+        self.loaded.emit(self._loaded_path)
+        return summary
+
+    def _ensure_default_tabs(self) -> None:
+        """Hierarchy plus viewport exist after a load; materials too if present."""
+        self.add_tab("hierarchy", TAB_KINDS["hierarchy"][1])
+        self.add_tab("viewport", TAB_KINDS["viewport"][1])
+        if self._materials is None and self._has_materials():
+            self.add_tab("material", TAB_KINDS["material"][1])
+        self._ensure_picker()
+        if self._restore_layout and not self._layout_restored:
+            self._layout_restored = True
+            self.docks.restore()
+
+    def _has_materials(self) -> bool:
+        getter = getattr(self._controller, "materials", None)
+        try:
+            return bool(callable(getter) and getter())
+        except Exception:  # pragma: no cover - defensive
+            return False
+
+    def _refresh_after_load(self, summary: Dict[str, Any]) -> None:
+        if self._graph is not None:
+            self._graph.rebuild()
+        if self._viewport is not None:
+            self._viewport.set_controller(self._controller)
+            flags = {
+                "has_tangents": bool(summary.get("has_tangents")),
+                "has_vertex_colors": bool(summary.get("has_vertex_colors")),
+                "num_tex_coords": int(summary.get("num_tex_coords", 0) or 0),
+            }
+            self._viewport.apply_capabilities(flags)
+            self._viewport.fit_to_bounds()
+        if self._materials is not None:
+            self._materials.refresh()
+        self._update_status()
+        self._push_selection()
+
+    def _update_status(self) -> None:
+        stats = facade_call(self._controller, ("stats", "summary"), ) or {}
+        nodes = stats.get("nodes") if isinstance(stats, dict) else None
+        if nodes is None:
+            getter = getattr(self._controller, "node_ids", None)
+            nodes = len(getter()) if callable(getter) else 0
+        name = os.path.basename(self._loaded_path) if self._loaded_path else ""
+        message = "{0} | nodes {1} | tabs {2} | layout {3}".format(
+            name or "no file", nodes, len(self.docks.tab_ids()),
+            self.docks.layout_mode())
+        self.statusBar().showMessage(message)
+
+    def loaded_path(self) -> Optional[str]:
+        return self._loaded_path
+
+    def last_error(self) -> str:
+        return self._last_error
+
+    # ------------------------------------------------------------- selection
+    @property
+    def selected_nodes(self) -> List[int]:
+        return self._graph.selected_nodes() if self._graph is not None else []
+
+    def set_selected_nodes(self, nodes: Sequence[int]) -> List[int]:
+        if self._graph is None:
+            self._ensure_hierarchy()
+        return self._graph.set_selected_nodes(nodes)
+
+    def _on_graph_selection(self, nodes: List[int]) -> None:
+        picker = self._ensure_picker()
+        focus = nodes[-1] if nodes else None
+        picker.set_nodes(nodes, focus=focus)
+        self._maybe_show_popup(nodes)
+        self.selection_changed.emit(list(nodes))
+        self._update_status()
+
+    def _maybe_show_popup(self, nodes: Sequence[int]) -> None:
+        """Anchored dropdown for the focused node when it has several reps."""
+        if not nodes or self._graph is None or self._picker is None:
+            return
+        node = int(nodes[-1])
+        reps = facade_call(self._controller, ("representations",), node) or []
+        if len(reps) < 2:
+            return
+        rect = self._graph.graph.node_view_rect(node)
+        if rect is None:
+            return
+        current = self._picker.current_choice(node)
+        index = 0
+        if current is not None:
+            for position, rep in enumerate(reps):
+                if rep.get("cluster") == current.get("cluster"):
+                    index = position
+                    break
+        popup = self._ensure_popup()
+        popup.show_for(node, reps, index, rect, host=self._graph.graph.viewport())
+
+    def _ensure_popup(self):
+        from .representation_picker import RepresentationPopup
+        if getattr(self, "_popup", None) is None:
+            self._popup = RepresentationPopup(self)
+            self._popup.chosen.connect(
+                lambda node, index: self.picker().choose(node, index))
+        return self._popup
+
+    def _on_picker_changed(self, pairs: List[Any]) -> None:
+        if self._viewport is not None:
+            self._viewport.set_render_items(pairs)
+        self._update_status()
+
+    def _on_node_activated(self, node: int) -> None:
+        if self._viewport is not None:
+            self._viewport.mark_dirty()
+
+    def _push_selection(self) -> None:
+        picker = self._ensure_picker()
+        picker.set_nodes(self.selected_nodes)
+        if self._viewport is not None:
+            self._viewport.set_render_items(picker.render_list())
+
+    # ------------------------------------------------------------- injection
+    def set_renderer(self, renderer: Any) -> Any:
+        """Inject dev2's ViewerRenderer (integration step)."""
+        self._injected_renderer = renderer
+        if self._viewport is None:
+            self.add_tab("viewport", TAB_KINDS["viewport"][1])
+        self._viewport.set_renderer(renderer)
+        return renderer
+
+    def set_camera(self, camera: Any) -> Any:
+        self._injected_camera = camera
+        if self._viewport is not None:
+            self._viewport.set_camera(camera)
+            self._viewport.fit_to_bounds()
+        return camera
+
+    def attach_viewport_canvas(self) -> Optional[QWidget]:
+        """Create the rendercanvas widget for the viewport, if available."""
+        if self._viewport is None:
+            self.add_tab("viewport", TAB_KINDS["viewport"][1])
+        return self._viewport.ensure_render_canvas()
+
+    # ------------------------------------------------------------------ misc
+    def _on_layout_mode(self, mode: str) -> None:
+        for name, action in self.action_layouts.items():
+            action.setChecked(name == mode)
+        self.docks.persist()
+        self._update_status()
+
+    def _on_reset_layout(self) -> None:
+        self.docks.clear_persisted()
+        self.docks.apply_layout_mode("tabs")
+        self.set_layout_mode("tabs")
+
+    def _on_load_clicked(self) -> None:
+        path = _prompt_open_path(self, self._loaded_path)
+        if path:
+            self.open_path(path)
+
+    def _on_reload_clicked(self) -> None:
+        if self._loaded_path:
+            self.open_path(self._loaded_path)
+
+    def _on_close_active_tab(self) -> None:
+        active = self.docks.active_tab()
+        if active:
+            self.close_tab(active)
+
+    def _on_quit(self) -> None:
+        self.close()
+
+    def _on_editor_error(self, message: str) -> None:
+        self.statusBar().showMessage("material: " + message, 6000)
+
+    def about_text(self) -> str:
+        return (
+            "ATreeViewer\n"
+            "Interactive viewer for AssemblyTree (.atree) assets.\n"
+            "PySide6 interface, wgpu viewport, Nanite inspired voxel path.\n"
+        )
+
+    def _on_about(self) -> None:
+        QMessageBox.about(self, "About ATreeViewer", self.about_text())
+
+    # ----------------------------------------------------------- drag and drop
+    def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        if _event_has_supported_file(event):
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        if _event_has_supported_file(event):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        path = _first_supported_file(event)
+        if not path:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        self.open_path(path)
+
+    # ------------------------------------------------------------- lifecycle
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        self.docks.persist()
+        for widget in (self._viewport, self._materials, self._graph, self._picker):
+            dispose = getattr(widget, "dispose", None)
+            if callable(dispose):
+                try:
+                    dispose()
+                except Exception:  # pragma: no cover - driver dependent
+                    pass
+        # The viewport already disposes the renderer it was given; only fall back
+        # to an explicit dispose when no viewport tab ever existed.
+        dispose = getattr(self._injected_renderer, "dispose", None)
+        if callable(dispose) and self._viewport is None:
+            try:
+                dispose()
+            except Exception:  # pragma: no cover
+                pass
+        super().closeEvent(event)
+
+    def snapshot(self) -> Dict[str, Any]:
+        """Everything the CLI and the self tests need about the window."""
+        return {
+            "title": self.windowTitle(),
+            "size": [self.width(), self.height()],
+            "path": self._loaded_path or "",
+            "tabs": self.docks.snapshot(),
+            "layout": self.docks.layout_mode(),
+            "selected_nodes": self.selected_nodes,
+            "render_items": (self._viewport.render_items()
+                             if self._viewport else []),
+            "viewport": self._viewport.snapshot() if self._viewport else {},
+            "graph": self._graph.scene_stats() if self._graph else {},
+            "error": self._last_error,
+        }
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+def _prompt_open_path(window: "MainWindow",
+                      current: Optional[str] = None) -> str:
+    """Open file dialog limited to supported suffixes."""
+    start = os.path.dirname(current) if current else ""
+    if not start or not os.path.isdir(start):
+        try:
+            start = assets_dir()
+        except Exception:  # pragma: no cover - defensive
+            start = ""
+    patterns = " ".join("*{0}".format(s) for s in SUPPORTED_SUFFIXES)
+    return QFileDialog.getOpenFileName(
+        window, "Load atree", start,
+        "AssemblyTree ({0});;All files (*)".format(patterns))[0]
+
+
+def _supported(path: str) -> bool:
+    return str(path).lower().endswith(SUPPORTED_SUFFIXES)
+
+
+def _event_has_supported_file(event) -> bool:
+    return bool(_first_supported_file(event))
+
+
+def _first_supported_file(event, existence_check: bool = True) -> str:
+    data = event.mimeData()
+    if data is None or not data.hasUrls():
+        return ""
+    for url in data.urls():
+        if not url.isLocalFile():
+            continue
+        local = url.toLocalFile()
+        if not _supported(local):
+            continue
+        if existence_check and not os.path.isfile(local):
+            continue
+        return local
+    return ""
+
+
+def _layout_label(mode: str) -> str:
+    return {
+        "tabs": "Tabs",
+        "split_h": "Split horizontal",
+        "split_v": "Split vertical",
+        "grid": "Grid",
+    }.get(mode, ascii_slug(mode, mode))
