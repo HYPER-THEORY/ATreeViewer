@@ -49,7 +49,7 @@ from atreeviewer.core.materials import (  # noqa: E402
     MaterialParams,
     MaterialTable,
 )
-from atreeviewer.core.model import Geometry, RepresentationId  # noqa: E402
+from atreeviewer.core.model import Geometry, RepresentationId, transform_positions  # noqa: E402
 from atreeviewer.core.resource import (  # noqa: E402
     AtreeResource,
     find_assets,
@@ -737,22 +737,30 @@ class StructureTest(unittest.TestCase):
 class NumericTest(unittest.TestCase):
     def test_mesh_instances_land_inside_resource_bounds(self):
         # type: () -> None
+        # Every leaf of every asset is checked, with the instance matrix applied to a
+        # slice of the cluster's own vertices. Slicing happens before the transform,
+        # which is what keeps this affordable: transforming a whole cluster once per
+        # leaf measured 5.0 s on the 1.9 million triangle asset, more than half the
+        # wall clock budget of the whole core suite, for no extra guarantee.
         for key in FILES:
             res = loaded(key)
             lo = res.bounds_min.astype(np.float64)
             hi = res.bounds_max.astype(np.float64)
-            extent = np.maximum(hi - lo, 1e-6)
-            slack = 0.02 * extent
+            slack = 0.02 * np.maximum(hi - lo, 1e-6)
             checked = 0
             for node in range(res.node_count()):
                 if not res.is_leaf(node):
                     continue
                 mesh = res.node_mesh_cluster(node)
-                points = res.transformed_positions(node, mesh).astype(np.float64)
-                step = max(1, points.shape[0] // 2000)
-                sampled = points[::step]
-                self.assertTrue(bool(np.all(sampled >= lo - slack)), "%s node %d low" % (key, node))
-                self.assertTrue(bool(np.all(sampled <= hi + slack)), "%s node %d high" % (key, node))
+                if mesh is None:
+                    continue
+                geo = res.geometry(mesh)
+                step = max(1, geo.vertex_count // 2000)
+                placed = transform_positions(
+                    geo.positions[::step], res.node_transform(node)
+                ).astype(np.float64)
+                self.assertTrue(bool(np.all(placed >= lo - slack)), "%s node %d low" % (key, node))
+                self.assertTrue(bool(np.all(placed <= hi + slack)), "%s node %d high" % (key, node))
                 checked += 1
             self.assertGreater(checked, 100)
 
@@ -2357,6 +2365,57 @@ class MaterialsTest(unittest.TestCase):
             self.assertEqual([reloaded.double_sided(i) for i in range(2)], [True, True])
             self.assertEqual(reloaded, table)
 
+    def test_set_double_sided_is_the_edit_entry_point(self):
+        # type: () -> None
+        names = ["/Tree/Materials/TwoSided_Material", "/Tree/Materials/Tileable_Material"]
+        table = MaterialTable(names)
+        self.assertEqual([table.double_sided(i) for i in range(2)], [True, False])
+        # The CLI verb and the UI checkbox must be able to turn a name derived True
+        # off, and the name rule must never bring it back.
+        self.assertIs(table.set_double_sided(0, False), False)
+        self.assertIs(table.double_sided(0), False)
+        self.assertIs(table.materials[0].double_sided, False)
+        self.assertIs(list(table)[0].double_sided, False)
+        self.assertIs(table.params(0).double_sided, False)
+        self.assertIs(table[0], table.params(0))
+        self.assertIs(table.set_double_sided(1, True), True)
+        self.assertIs(table.double_sided(1), True)
+        self.assertIs(table.materials[1].double_sided, True)
+        # The stored value is explicit, so neither a rebuild over the same names nor a
+        # preset round trip can lose the edit, and a neighbouring set_params leaves it.
+        rebuilt = MaterialTable.from_dict(json.loads(json.dumps(table.to_dict())))
+        self.assertEqual([rebuilt.double_sided(i) for i in range(2)], [False, True])
+        self.assertEqual(rebuilt, table)
+        table.set_params(0, MaterialParams())
+        self.assertEqual([table.double_sided(i) for i in range(2)], [True, True])
+        self.assertIs(table.set_double_sided(0, False), False)
+        with tempfile.TemporaryDirectory(prefix="atree_ds_set_") as tmp:
+            again = MaterialTable.load_preset(table.save_preset(Path(tmp) / "ds.json"))
+            self.assertEqual([again.double_sided(i) for i in range(2)], [False, True])
+        # Clearing the answer hands the row back to the name rule.
+        self.assertIs(table.set_double_sided(0, None), True)
+        self.assertIs(table.double_sided(0), True)
+        # A numpy bool is the same answer, because a caller may read one out of a
+        # structured array before handing it over.
+        self.assertIs(table.set_double_sided(1, np.bool_(False)), False)
+        self.assertEqual([table.double_sided(i) for i in range(2)], [True, False])
+        for index in (2, -1, 99):
+            with self.assertRaises(AtreeFormatError) as caught:
+                table.set_double_sided(index, True)
+            message = str(caught.exception)
+            self.assertTrue(message.isascii(), message)
+            self.assertNotIn("\n", message)
+            self.assertEqual(message, "material index %d out of range 0..1" % index)
+        for value in ("on", [True], {"v": 1}):
+            with self.assertRaises(AtreeFormatError):
+                table.set_double_sided(0, value)
+        # Nothing was damaged by the refused calls, and the table stays iterable in the
+        # exact size dev2 uploads, which is the surviving guarantee of contract 10.4.
+        self.assertEqual([table.double_sided(i) for i in range(2)], [True, False])
+        self.assertEqual(len(table), len(list(table)))
+        self.assertEqual(len(table), len(table.materials))
+        self.assertEqual(len(table), len(names))
+
     def test_from_dicts_accepts_every_key_alias(self):
         # type: () -> None
         rows = [
@@ -2622,6 +2681,12 @@ class CameraTest(unittest.TestCase):
 class HygieneTest(unittest.TestCase):
     """Rules that hold without loading any asset."""
 
+    #: The documents written by this branch. The repo wide ASCII rule belongs to
+    #: ``tools/check_ascii.py``, which the integration gate runs over every text file,
+    #: so this suite only has to guard its own sources: another owner's document must
+    #: not turn the core tests red here, and a widened set only costs wall clock.
+    OWNED_DOCS = ("ARCHITECTURE.md", "FORMAT.md")
+
     def owned_files(self):
         # type: () -> list
         root = ROOT / "atreeviewer"
@@ -2651,15 +2716,24 @@ class HygieneTest(unittest.TestCase):
         # type: () -> None
         targets = self.owned_files() + [Path(__file__)]
         targets += [
-            doc for doc in sorted((ROOT / "docs").glob("*.md")) if doc.is_file()
+            ROOT / "docs" / name
+            for name in self.OWNED_DOCS
+            if (ROOT / "docs" / name).is_file()
         ]
         for path in targets:
             raw = path.read_bytes()
-            bad = [index for index, byte in enumerate(raw) if byte > 127]
-            if bad:
+            # max() is the C level scan, so a clean file costs one pass. Only a file
+            # that actually fails pays for locating the offending byte.
+            if max(raw, default=0) > 127:
+                offset = next(i for i, b in enumerate(raw) if b > 127)
                 self.fail(
-                    "%s holds %d non ASCII bytes, first at offset %d"
-                    % (path.name, len(bad), bad[0])
+                    "%s holds %d non ASCII bytes, first at offset %d line %d"
+                    % (
+                        path.name,
+                        sum(1 for b in raw if b > 127),
+                        offset,
+                        raw.count(b"\n", 0, offset) + 1,
+                    )
                 )
             raw.decode("ascii")
 
