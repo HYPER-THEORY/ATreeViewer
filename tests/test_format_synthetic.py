@@ -1,0 +1,458 @@
+"""Synthetic asset generator tests (owner dev4, contract section 2).
+
+The writer in tests/fixtures is independent of dev/1's reader on purpose: the two
+implementations only agree if the byte layout described in the contract really is
+the layout the builder produces. These tests therefore check the container from
+the raw bytes with struct, spot check the brick bit fields against values computed
+by hand, and cross read the result with the CLI fallback reader.
+
+The shipped assets are not used here; they belong to the CLI suite.
+"""
+
+from __future__ import annotations
+
+import os
+import struct
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+FIXTURES = os.path.join(ROOT, "tests", "fixtures")
+for entry in (ROOT, FIXTURES):
+    if entry not in sys.path:
+        sys.path.insert(0, entry)
+
+import synth_assets  # noqa: E402  (path is prepared above)
+import synth_atree  # noqa: E402
+from synth_atree import (  # noqa: E402
+    ARRAY_NAMES,
+    CONTAINER_VERSION,
+    ELEMENT_SIZES,
+    FLAG_COMPRESSED,
+    FORMAT_VERSION,
+    HEADER_SIZE,
+    MAGIC,
+    pack_brick,
+    read_back,
+    unpack_brick_words,
+    verify_written,
+)
+
+OUT_DIR = os.path.join(ROOT, "cache", "selftest", "format")
+K_INVALID = 0xFFFFFFFF
+
+
+def path_for(name: str) -> str:
+    os.makedirs(OUT_DIR, exist_ok=True)
+    return os.path.join(OUT_DIR, name)
+
+
+def brick_words(row) -> list:
+    """The five u32 words of a packed brick row, as plain ints."""
+    return [
+        int(row["voxel_mask"][0]),
+        int(row["voxel_mask"][1]),
+        int(row["position_and_max"][0]),
+        int(row["position_and_max"][1]),
+        int(row["vertex_offset"]),
+    ]
+
+
+class ContainerLayoutTest(unittest.TestCase):
+    """Header offsets and the array table, straight from the bytes."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.path = path_for("layout_default.atree")
+        cls.manifest = synth_assets.write_default_asset(cls.path, compress=False)
+        cls.info = read_back(cls.path)
+
+    def test_element_sizes_match_the_contract_table(self):
+        self.assertEqual(ELEMENT_SIZES, (1, 56, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1))
+        self.assertEqual(len(ARRAY_NAMES), 12)
+
+    def test_header_fields_sit_at_their_offsets(self):
+        with open(self.path, "rb") as handle:
+            header = handle.read(HEADER_SIZE)
+        self.assertEqual(len(header), HEADER_SIZE)
+        self.assertEqual(header[0:4], MAGIC)
+        container, version, flags = struct.unpack_from("<III", header, 4)
+        self.assertEqual(container, CONTAINER_VERSION)
+        self.assertEqual(version, FORMAT_VERSION)
+        self.assertEqual(flags, 0)
+        payload_size, mask = struct.unpack_from("<QQ", header, 16)
+        self.assertEqual(payload_size, self.manifest["payload_size"])
+        self.assertEqual(mask, self.manifest["voxel_materials_mask"])
+        self.assertEqual(struct.unpack_from("<I", header, 132)[0], 4)
+        self.assertNotEqual(struct.unpack_from("<I", header, 136)[0], 0)
+        self.assertNotEqual(struct.unpack_from("<I", header, 140)[0], 0)
+        self.assertEqual(header[236:240], b"\x00\x00\x00\x00")
+
+    def test_array_table_is_self_consistent(self):
+        counts = [int(self.info["counts"][name]) for name in ARRAY_NAMES]
+        total = sum(count * size for count, size in zip(counts, ELEMENT_SIZES))
+        self.assertEqual(total, self.info["payload_size"])
+        with open(self.path, "rb") as handle:
+            header = handle.read(HEADER_SIZE)
+        table = struct.unpack_from("<12I", header, 188)
+        self.assertEqual(list(table), counts)
+
+    def test_ranges_tile_the_payload_without_gaps(self):
+        cursor = 0
+        for name, size in zip(ARRAY_NAMES, ELEMENT_SIZES):
+            start, length = self.info["ranges"][name]
+            self.assertEqual(start, cursor, "array %s does not follow the previous one" % name)
+            self.assertEqual(length, self.info["counts"][name] * size)
+            cursor += length
+        self.assertEqual(cursor, self.info["payload_size"])
+
+    def test_material_names_are_nul_terminated_and_padded(self):
+        start, length = self.info["ranges"]["material_names"]
+        blob = self.info["payload"][start : start + length]
+        self.assertEqual(len(blob) % 4, 0, "the name blob must be padded to 4 bytes")
+        self.assertEqual(len(self.info["material_names"]), self.info["num_materials"])
+        self.assertGreaterEqual(len(self.info["material_names"]), 3)
+        self.assertEqual(blob.count(0), len(self.info["material_names"]))
+        self.assertTrue(all(name and "\x00" not in name for name in self.info["material_names"]))
+
+    def test_bounds_and_sphere_are_written(self):
+        minimum = [float(v) for v in self.manifest["bounds_min"]]
+        maximum = [float(v) for v in self.manifest["bounds_max"]]
+        self.assertTrue(all(maximum[i] >= minimum[i] for i in range(3)))
+        header_min = [float(v) for v in self.info["bounds_min"]]
+        header_max = [float(v) for v in self.info["bounds_max"]]
+        self.assertEqual([round(v, 5) for v in header_min], [round(v, 5) for v in minimum])
+        self.assertEqual([round(v, 5) for v in header_max], [round(v, 5) for v in maximum])
+        sphere = [float(v) for v in self.info["lod_sphere"]]
+        self.assertGreater(sphere[3], 0.0)
+        self.assertTrue(all(minimum[i] - 1e-3 <= sphere[i] <= maximum[i] + 1e-3 for i in range(3)))
+
+    def test_strides_follow_the_attribute_rules(self):
+        mesh_stride = 4 + 4 + 4 + 4 * self.info["num_tex_coords"]
+        voxel_stride = 4 + 4 + 4 + 4 * self.info["num_tex_coords"]
+        clusters = self.manifest["arrays"]["clusters"]
+        mesh = [row for row in clusters if int(row["flags"]) & 1 == 0]
+        voxel = [row for row in clusters if int(row["flags"]) & 1]
+        self.assertTrue(mesh and voxel)
+        for row in mesh:
+            self.assertEqual(int(row["attribute_stride"]), mesh_stride)
+            self.assertEqual(float(row["lod_error"]), 0.0)
+        for row in voxel:
+            self.assertEqual(int(row["voxel_attribute_stride"]), voxel_stride)
+            self.assertGreater(float(row["lod_error"]), 0.0)
+        self.assertEqual(self.manifest["mesh_attribute_stride"], mesh_stride)
+        self.assertEqual(self.manifest["voxel_attribute_stride"], voxel_stride)
+
+
+class BrickBitFieldTest(unittest.TestCase):
+    """The 19 bit signed position and 2 bit blockMax fields, checked by hand."""
+
+    def test_hand_computed_words(self):
+        mask = (1 << synth_atree.voxel_bit_index(1, 2, 3)) | (1 << synth_atree.voxel_bit_index(0, 0, 0))
+        words = pack_brick(mask, (4, 5, 6), (2, 3, 4), 17)
+        self.assertEqual(words[4], 17)
+        self.assertEqual(words[0], synth_atree.bitreverse32(mask >> 32))
+        self.assertEqual(words[1], synth_atree.bitreverse32(mask & 0xFFFFFFFF))
+        expected_low = (2 - 1) | ((3 - 1) << 2) | ((4 - 1) << 4) | (4 << 6) | ((5 << 25) & 0xFFFFFFFF)
+        self.assertEqual(words[2], expected_low & 0xFFFFFFFF)
+        self.assertEqual(words[3], (5 >> 7) | (6 << 12))
+
+    def test_round_trip_over_the_signed_range(self):
+        cases = [
+            (0, 0, 0),
+            (-1, -1, -1),
+            (262143, 262143, 262143),
+            (-262144, -262144, -262144),
+            (0, 128, 0),
+            (0, -129, 0),
+            (300, -300, 7),
+            (-262144, 262143, 0),
+        ]
+        for position in cases:
+            mask = (1 << 0) | (1 << 21)
+            words = pack_brick(mask, position, (1, 1, 1), 3)
+            back = unpack_brick_words(words)
+            self.assertEqual(back["position"], position, "position %s did not survive the pack" % (position,))
+            self.assertEqual(back["block_max"], (1, 1, 1))
+            self.assertEqual(back["vertex_offset"], 3)
+            self.assertEqual(back["mask"], mask)
+
+    def test_block_max_all_combinations(self):
+        mask = synth_atree.mask_of_offsets([(0, 0, 0), (1, 1, 1), (2, 2, 2)])
+        expected = synth_atree.block_bounds(mask)
+        for bx in range(1, 5):
+            for by in range(1, 5):
+                for bz in range(1, 5):
+                    words = pack_brick(mask, (5, -5, 9), (bx, by, bz), 0)
+                    self.assertEqual(unpack_brick_words(words)["block_max"], (bx, by, bz))
+        self.assertEqual(expected, (3, 3, 3))
+
+    def test_mask_order_is_ascending_bit_index(self):
+        offsets = [(3, 1, 2), (0, 0, 0), (2, 2, 2), (1, 0, 3)]
+        mask = synth_atree.mask_of_offsets(offsets)
+        ordered = synth_atree.offsets_in_mask_order(mask)
+        self.assertEqual(ordered, sorted(offsets, key=lambda item: synth_atree.voxel_bit_index(*item)))
+        self.assertEqual(synth_atree.block_bounds(mask), (4, 3, 4))
+
+    def test_written_bricks_unpack_back(self):
+        path = path_for("bricks_default.atree")
+        manifest = synth_assets.write_default_asset(path, compress=False)
+        expected = manifest["bricks"]
+        self.assertTrue(expected)
+        info = read_back(path)
+        start, length = info["ranges"]["bricks"]
+        payload = info["payload"]
+        for index, record in enumerate(expected):
+            row = struct.unpack_from("<5I", payload, start + index * 20)
+            unpacked = unpack_brick_words(list(row))
+            self.assertEqual(unpacked["mask"], record["mask"], "brick %d mask" % index)
+            self.assertEqual(unpacked["position"], tuple(record["position"]), "brick %d position" % index)
+            self.assertEqual(unpacked["block_max"], tuple(record["block_max"]), "brick %d blockMax" % index)
+            self.assertEqual(unpacked["vertex_offset"], record["vertex_offset"], "brick %d vertex offset" % index)
+
+
+class TortureAssetTest(unittest.TestCase):
+    """The brick torture asset exercises every blockMax and the 19 bit edges."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.path = path_for("torture.atree")
+        cls.manifest = synth_assets.write_torture_asset(cls.path, compress=True)
+        cls.raw_path = path_for("torture_raw.atree")
+        synth_assets.write_torture_asset(cls.raw_path, compress=False)
+
+    def test_written_container_verifies(self):
+        info = verify_written(self.path, self.manifest)
+        self.assertEqual(info["counts"]["bricks"], self.manifest["counts"]["bricks"])
+        self.assertEqual(info["payload_size"], self.manifest["payload_size"])
+
+    def test_compression_flag_and_smaller_file(self):
+        info = read_back(self.path)
+        self.assertEqual(info["flags"] & FLAG_COMPRESSED, FLAG_COMPRESSED)
+        self.assertEqual(info["payload_size"], read_back(self.raw_path)["payload_size"])
+        self.assertLess(os.path.getsize(self.path), os.path.getsize(self.raw_path))
+        self.assertEqual(read_back(self.raw_path)["flags"] & FLAG_COMPRESSED, 0)
+
+    def test_extreme_positions_present(self):
+        positions = [tuple(record["position"]) for record in self.manifest["bricks"]]
+        for wanted in [(0, 128, 0), (0, -129, 0), (0, 300, -300), (-262144, 262143, -262144), (262143, -262144, 0)]:
+            self.assertIn(wanted, positions)
+
+    def test_every_block_max_combination_present(self):
+        combos = {tuple(record["block_max"]) for record in self.manifest["bricks"]}
+        self.assertEqual(len(combos), 64, "expected the full 4x4x4x4 blockMax sweep")
+
+    def test_full_brick_and_attribute_accounting(self):
+        counts = [len(record["offsets"]) for record in self.manifest["bricks"]]
+        self.assertIn(64, counts)
+        stride = self.manifest["voxel_attribute_stride"]
+        self.assertEqual(sum(counts) * stride, self.manifest["counts"]["voxel_attributes"])
+        self.assertEqual(self.manifest["counts"]["bricks"], len(counts))
+        for record in self.manifest["bricks"]:
+            self.assertEqual(len(record["offsets"]), bin(int(record["mask"])).count("1"))
+
+
+class AttributeStreamTest(unittest.TestCase):
+    """Byte layout inside one vertex or voxel record."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.path = path_for("attrs_default.atree")
+        cls.manifest = synth_assets.write_default_asset(cls.path, compress=False)
+        cls.info = read_back(cls.path)
+
+    def test_record_spot_check(self):
+        records = self.manifest["attributes"]
+        self.assertTrue(records)
+        for record in records[:8]:
+            base = self.info["ranges"]["mesh_attributes" if record["kind"] == "mesh" else "voxel_attributes"][0]
+            start = base + int(record["offset"])
+            blob = self.info["payload"][start : start + int(record["stride"])]
+            self.assertEqual(len(blob), record["stride"])
+            self.assertEqual(blob, bytes(record["bytes"]), "record for %s differs on disk" % record["kind"])
+
+    def test_mesh_record_layout(self):
+        record = next(r for r in self.manifest["attributes"] if r["kind"] == "mesh")
+        blob = bytes(record["bytes"])
+        uv_bytes = 4 * self.info["num_tex_coords"]
+        self.assertEqual(len(blob), 4 + 4 + 4 + uv_bytes)
+        self.assertEqual(blob[2:4], b"\x00\x00", "the octahedral normal carries two pad bytes")
+        self.assertIn(blob[7], (0x00, 0xFF), "the tangent sign byte must be 0x00 or 0xFF")
+        self.assertEqual(len(blob) - 12, uv_bytes, "uv sets start right after normal, tangent and color")
+        self.assertNotEqual(blob[8:12], b"\x00\x00\x00\x00", "vertex colors are enabled in this fixture")
+
+    def test_voxel_record_always_carries_a_color(self):
+        record = next(r for r in self.manifest["attributes"] if r["kind"] == "voxel")
+        blob = bytes(record["bytes"])
+        self.assertEqual(len(blob), self.manifest["voxel_attribute_stride"])
+        self.assertEqual(blob[2:4], b"\x00\x00")
+        self.assertEqual(len(blob[8:12]), 4, "RGBA8 follows the normal and tangent")
+        self.assertNotEqual(blob[8:12], b"\x00\x00\x00\x00")
+
+    def test_decode_infos_hold_the_bias_and_scale(self):
+        entries = self.manifest["decode_infos"]
+        self.assertTrue(entries)
+        start, length = self.info["ranges"]["decode_infos"]
+        payload = self.info["payload"]
+        self.assertEqual(length, self.manifest["counts"]["decode_infos"] * 64)
+        flat = [value for entry in entries for row in entry["scale"] for value in row]
+        self.assertTrue(any(value > 0.0 for value in flat), "the fixture promises a real uv scale")
+        self.assertTrue(all(value != 1.0 for value in flat if value > 0.0), "scale must stay normalized by 65535")
+        for entry in entries[:4]:
+            base = start + entry["cluster"] * 64
+            scale = struct.unpack_from("<8f", payload, base)
+            bias = struct.unpack_from("<8f", payload, base + 32)
+            for axis in range(2):
+                self.assertAlmostEqual(scale[axis], entry["scale"][0][axis], places=6)
+                self.assertAlmostEqual(bias[axis], entry["bias"][0][axis], places=6)
+            record = next(r for r in self.manifest["attributes"] if r["kind"] == entry["kind"])
+            blob = bytes(record["bytes"])
+            uv_start = record["stride"] - 4 * self.info["num_tex_coords"]
+            quantized = struct.unpack_from("<2H", blob, uv_start)
+            for axis in range(2):
+                decoded = bias[axis] + quantized[axis] * scale[axis]
+                self.assertTrue(-4.0 < decoded < 5.0, "uv dequantized out of a sane range: %s" % decoded)
+
+
+class HierarchySemanticsTest(unittest.TestCase):
+    """Nodes, clusters and instance transforms as the contract describes them."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.path = path_for("hierarchy_default.atree")
+        cls.manifest = synth_assets.write_default_asset(cls.path, compress=False)
+        cls.arrays = cls.manifest["arrays"]
+
+    def test_nodes_are_dfs_preorder_with_root_first(self):
+        nodes = self.arrays["nodes"]
+        self.assertEqual(int(nodes[0]["child0"]), 1)
+        self.assertEqual(int(nodes[0]["child1"]), len(nodes) - 1)
+        for index, row in enumerate(nodes):
+            for child in (int(row["child0"]), int(row["child1"])):
+                if child != K_INVALID:
+                    self.assertGreater(child, index, "node %d child %d is not a descendant" % (index, child))
+
+    def test_leaf_and_internal_fields(self):
+        for index, row in enumerate(self.arrays["nodes"]):
+            leaf = int(row["child0"]) == K_INVALID
+            self.assertEqual(int(row["child1"]) == K_INVALID, leaf)
+            if leaf:
+                self.assertNotEqual(int(row["instance_index"]), K_INVALID)
+                self.assertNotEqual(int(row["mesh_cluster_index"]), K_INVALID)
+                self.assertEqual(int(row["mip_level"]), 0)
+            else:
+                self.assertEqual(int(row["instance_index"]), K_INVALID)
+                self.assertEqual(int(row["mesh_cluster_index"]), K_INVALID)
+                self.assertGreaterEqual(int(row["mip_level"]), 1)
+
+    def test_instances_carry_rotation_and_anisotropic_scale(self):
+        scales = []
+        rotated = 0
+        for row in self.arrays["instances"]:
+            matrix = [[float(row["transform"][r][c]) for c in range(4)] for r in range(3)]
+            axis = [sum(matrix[r][c] * matrix[r][c] for r in range(3)) ** 0.5 for c in range(3)]
+            scales.append(axis)
+            if abs(axis[0] - axis[1]) > 1e-4 or abs(axis[1] - axis[2]) > 1e-4:
+                rotated += 1
+            self.assertAlmostEqual(float(row["max_scale"]), max(axis), places=4)
+        self.assertEqual(len(scales), 3, "the fixture places three instances")
+        self.assertGreaterEqual(rotated, 2, "at least two placements must be anisotropic")
+        self.assertGreater(max(max(s) for s in scales), 1.0)
+        self.assertLess(min(min(s) for s in scales), 1.0)
+        first = [[float(v) for v in row] for row in self.arrays["instances"][0]["transform"]]
+        self.assertGreater(abs(first[0][2]), 1e-3, "the first instance must be rotated")
+
+    def test_part_levels_get_coarser_and_proxies_are_assembly_space(self):
+        spaces = self.manifest["cluster_space"]
+        self.assertIn("assembly", spaces)
+        self.assertIn("part", spaces)
+        self.assertEqual(len(spaces), self.manifest["counts"]["clusters"])
+        errors = sorted({float(row["lod_error"]) for row in self.arrays["clusters"] if int(row["flags"]) & 1})
+        self.assertGreater(len(errors), 2, "the fixture must carry a multi level voxel chain")
+        self.assertEqual(errors, sorted(errors))
+        self.assertTrue(all(error > 0.0 for error in errors))
+
+    def test_one_mesh_cluster_per_part_and_decode_info_per_cluster(self):
+        clusters = self.arrays["clusters"]
+        mesh = [row for row in clusters if int(row["flags"]) & 1 == 0]
+        self.assertEqual(len(mesh), 2, "the fixture has two parts")
+        decode_indices = [int(row["decode_info_index"]) for row in clusters]
+        self.assertEqual(decode_indices, list(range(len(clusters))))
+        self.assertEqual(len(clusters), self.manifest["counts"]["decode_infos"])
+
+    def test_material_ranges_have_multiple_segments(self):
+        ranges = self.arrays["material_ranges"]
+        self.assertGreater(len(ranges), 3)
+        used = {int(row["material_index"]) for row in ranges}
+        self.assertGreaterEqual(len(used), 3)
+        self.assertTrue(all(int(row["num_elements"]) > 0 for row in ranges))
+        for cluster in self.arrays["clusters"]:
+            first = int(cluster["first_material_range"])
+            owned = [int(row["first_element"]) for row in ranges[first : first + int(cluster["num_material_ranges"])]]
+            self.assertEqual(owned, sorted(owned), "ranges of cluster %s are not ordered" % cluster["flags"])
+
+    def test_voxel_materials_mask_covers_the_voxel_ranges(self):
+        mask = int(self.manifest["voxel_materials_mask"])
+        clusters = self.arrays["clusters"]
+        ranges = self.arrays["material_ranges"]
+        used = set()
+        for index, row in enumerate(clusters):
+            if int(row["flags"]) & 1 == 0:
+                continue
+            first = int(row["first_material_range"])
+            for offset in range(int(row["num_material_ranges"])):
+                used.add(int(ranges[first + offset]["material_index"]))
+        self.assertTrue(used)
+        for material in used:
+            self.assertTrue((mask >> material) & 1, "material %d is used by voxels but missing from the mask" % material)
+
+
+class CrossReaderTest(unittest.TestCase):
+    """The fixture writer and the CLI fallback reader are separate code paths."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.path = path_for("cross_default.atree")
+        cls.manifest = synth_assets.write_default_asset(cls.path, compress=True)
+
+    def test_fallback_reader_matches_the_manifest(self):
+        from atreeviewer.cli import _fallback
+
+        resource = _fallback.FallbackResource.load(self.path)
+        self.assertEqual(resource.node_count(), len(self.manifest["arrays"]["nodes"]))
+        self.assertEqual(resource.counts["clusters"], len(self.manifest["arrays"]["clusters"]))
+        self.assertEqual(resource.material_names, self.manifest["material_names"])
+        self.assertEqual(
+            [int(v) for v in resource.bricks["vertex_offset"]],
+            [int(record["vertex_offset"]) for record in self.manifest["bricks"]],
+        )
+        self.assertEqual(resource.num_tex_coords, 4)
+        self.assertTrue(resource.has_tangents)
+        self.assertTrue(resource.has_vertex_colors)
+        self.assertEqual(resource.counts, self.manifest["counts"])
+
+    def test_geometry_decodes_from_the_synthetic_file(self):
+        from atreeviewer.cli import _fallback
+
+        resource = _fallback.FallbackResource.load(self.path)
+        mesh_cluster = next(index for index in range(len(resource.clusters)) if not resource.is_voxel_cluster(index))
+        geo = resource.geometry(mesh_cluster)
+        self.assertEqual(geo.kind, "mesh")
+        self.assertEqual(int(geo.indices.max()), len(geo.positions) - 1, "mesh indices are local to the cluster")
+        self.assertEqual(geo.tangents.shape[1], 4)
+        self.assertEqual(geo.colors.shape[1], 4)
+        self.assertEqual(len(geo.uv_sets), 4)
+        length = (geo.normals * geo.normals).sum(axis=1) ** 0.5
+        self.assertAlmostEqual(float(length.min()), 1.0, places=4)
+        self.assertAlmostEqual(float(length.max()), 1.0, places=4)
+        self.assertEqual(set(int(v) for v in geo.element_material), {0, 1, 2})
+
+    def test_writer_size_stays_small(self):
+        size = os.path.getsize(self.path)
+        self.assertLess(size, 64 * 1024)
+        self.assertGreater(size, 1024)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main(verbosity=2)

@@ -1,0 +1,56 @@
+# ATreeViewer packaging, contract section 1 owner dev4.
+#
+# Dependency truth lives in this file; requirements.txt mirrors the versions that
+# were actually measured on the development machine. Python floor is 3.10 even
+# though development runs 3.13, and tools/check_py310.py enforces that.
+#
+# The three GUI packages are an extra rather than a core requirement on purpose:
+# `python -m atreeviewer.cli --json-stdio` and the whole self test only need
+# numpy, Pillow and lz4, so a headless install stays small. The viewer needs
+# `pip install -e ".[gui]"`.
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "atreeviewer"
+version = "0.1.0"
+description = "Viewer and tooling for baked Assembly Tree (.atree) voxel assets"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "PerLeafLab" }]
+keywords = ["atree", "voxel", "gpu", "wgpu", "viewer"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Multimedia :: Graphics :: 3D Modeling",
+]
+dependencies = [
+  "numpy>=1.24",
+  "Pillow>=9.5",
+  "lz4>=4.0.2",
+]
+
+[project.optional-dependencies]
+gui = [
+  "PySide6>=6.6",
+  "wgpu>=0.31",
+  "rendercanvas>=2.7",
+]
+all = ["atreeviewer[gui]"]
+
+[project.scripts]
+atreeviewer = "atreeviewer.__main__:main"
+atreeviewer-cli = "atreeviewer.cli.repl:main"
+
+[tool.setuptools.packages.find]
+include = ["atreeviewer*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+atreeviewer = ["render/shaders/*.wgsl"]

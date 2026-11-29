@@ -1,7 +1,7 @@
-"""ATreeViewer package root.
+"""ATreeViewer: viewer for baked Assembly Tree (.atree) assets.
 
 Only the version string lives here on purpose: importing this package must not
-pull in Qt, wgpu or the core parsers, so that tooling and tests can read
+pull in Qt, wgpu, numpy or the core parsers, so that tooling and tests can read
 ``atreeviewer.__version__`` and ``atreeviewer._deps`` cheaply.
 """
 

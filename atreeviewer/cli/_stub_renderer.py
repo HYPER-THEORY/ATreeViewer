@@ -1,0 +1,264 @@
+"""CPU placeholder renderer used before dev/2's wgpu path exists.
+
+Owner: dev4. The class mirrors the contract section 4 ViewerRenderer surface
+(set_items, set_camera, set_channel, set_materials, render, last_frame_ms,
+resize, dispose) and additionally exposes read_rgba(), which is what
+offscreen.py must return once it lands.
+
+It splats projected vertices instead of rasterizing triangles: the point is not
+visual quality, it is that the whole CLI plumbing (selection, representation
+choice, channel, camera matrices, pixel download, PNG write) runs and produces
+channel dependent pixels that tests can compare. Selecting it is explicit, via
+--stub-renderer or ATREEVIEWER_RENDERER=stub, so a real frame and a placeholder
+are never confused.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any, Dict, List, Optional, Sequence
+
+import numpy as np
+
+BACKGROUND_TOP = np.array([0xBD, 0xC3, 0xC7], dtype=np.float32)
+BACKGROUND_BOTTOM = np.array([0x2C, 0x3E, 0x50], dtype=np.float32)
+
+#: palette per material index, high saturation and distinct so channel mixes show
+MATERIAL_COLORS = np.array(
+    [
+        [255, 64, 64],
+        [64, 255, 128],
+        [64, 160, 255],
+        [255, 208, 64],
+        [208, 96, 255],
+        [64, 255, 224],
+    ],
+    dtype=np.float32,
+)
+
+MAX_POINTS = 120000
+
+
+def _gradient(height: int, width: int) -> np.ndarray:
+    rows = np.linspace(0.0, 1.0, num=max(1, height), dtype=np.float32)[:, None]
+    rgb = BACKGROUND_TOP[None, :] * (1.0 - rows) + BACKGROUND_BOTTOM[None, :] * rows
+    frame = np.repeat(rgb[:, None, :], width, axis=1)
+    alpha = np.full((height, width, 1), 255.0, dtype=np.float32)
+    return np.concatenate([frame, alpha], axis=2)
+
+
+def _value(obj: Any, name: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+class StubRenderer(object):
+    """Deterministic point splat renderer, no GPU and no Qt."""
+
+    def __init__(self, device: Any = None, sample_format: str = "rgba8unorm", width: int = 64, height: int = 64) -> None:
+        self.device = device
+        self.sample_format = str(sample_format)
+        self.width = int(width)
+        self.height = int(height)
+        self.channel = "shade"
+        self.items: List[Any] = []
+        self.view: Optional[np.ndarray] = None
+        self.proj: Optional[np.ndarray] = None
+        self.eye: Optional[np.ndarray] = None
+        self.materials: Any = None
+        self.drawn_points = 0
+        self.drawn_items = 0
+        self.frame_count = 0
+        self._last_ms = 0.0
+        self._frame: Optional[np.ndarray] = None
+
+    # -- contract section 4 surface -------------------------------------------------
+
+    def set_items(self, items: Sequence[Any]) -> None:
+        self.items = list(items)
+
+    def set_camera(self, view: np.ndarray, proj: np.ndarray, eye: np.ndarray) -> None:
+        self.view = np.asarray(view, dtype=np.float32)
+        self.proj = np.asarray(proj, dtype=np.float32)
+        self.eye = np.asarray(eye, dtype=np.float32)
+
+    def set_channel(self, name: str) -> None:
+        self.channel = str(name)
+
+    def set_materials(self, table: Any) -> None:
+        self.materials = table
+
+    def render(self) -> float:
+        started = time.perf_counter()
+        frame = _gradient(self.height, self.width)
+        points = 0
+        drawn = 0
+        if self.view is not None and self.proj is not None:
+            for item in self.items:
+                splat = self._splat(item)
+                if splat is None:
+                    continue
+                colors, coords = splat
+                if coords.size == 0:
+                    continue
+                points += int(coords.shape[0])
+                drawn += 1
+                frame = self._blit(frame, colors, coords)
+        self._frame = np.clip(frame, 0.0, 255.0).astype(np.uint8)
+        self.drawn_points = points
+        self.drawn_items = drawn
+        self.frame_count += 1
+        self._last_ms = (time.perf_counter() - started) * 1000.0
+        return self._last_ms
+
+    def last_frame_ms(self) -> float:
+        return self._last_ms
+
+    def resize(self, width: int, height: int) -> None:
+        self.width = int(width)
+        self.height = int(height)
+        self._frame = None
+
+    def dispose(self) -> None:
+        self.items = []
+        self._frame = None
+
+    # -- extras used by the CLI -------------------------------------------------------
+
+    def read_rgba(self) -> np.ndarray:
+        if self._frame is None:
+            self.render()
+        return self._frame
+
+    def stats(self) -> Dict[str, Any]:
+        return {
+            "renderer": "stub",
+            "items": len(self.items),
+            "drawn_items": self.drawn_items,
+            "drawn_points": self.drawn_points,
+            "frames": self.frame_count,
+            "channel": self.channel,
+        }
+
+    # -- internals -----------------------------------------------------------------------
+
+    def _geometry(self, item: Any):
+        geo = _value(item, "geo", None)
+        if geo is None:
+            geo = _value(item, "geometry", None)
+        return geo
+
+    def _splat(self, item: Any):
+        geo = self._geometry(item)
+        if geo is None:
+            return None
+        positions = np.asarray(_value(geo, "positions", np.zeros((0, 3), dtype=np.float32)), dtype=np.float32)
+        if positions.ndim != 2 or positions.shape[0] == 0:
+            return None
+        transform = np.asarray(_value(item, "transform", np.eye(4, dtype=np.float32)), dtype=np.float32)
+        if transform.shape == (3, 4):
+            padded = np.eye(4, dtype=np.float32)
+            padded[:3, :] = transform
+            transform = padded
+        if positions.shape[0] > MAX_POINTS:
+            step = int(np.ceil(positions.shape[0] / float(MAX_POINTS)))
+            positions = positions[::step]
+            keep = np.arange(0, _value(geo, "positions", positions).shape[0], step)[: positions.shape[0]]
+        else:
+            keep = np.arange(positions.shape[0])
+        hom = np.concatenate([positions, np.ones((positions.shape[0], 1), dtype=np.float32)], axis=1)
+        world = hom @ transform.T.astype(np.float32)
+        view = np.asarray(self.view, dtype=np.float32)
+        clip = world @ view.T @ np.asarray(self.proj, dtype=np.float32).T
+        w = clip[:, 3]
+        valid = np.abs(w) > 1e-6
+        ndc = np.zeros_like(clip)
+        ndc[valid] = clip[valid] / w[valid, None]
+        in_front = w > 0.0
+        x = (ndc[:, 0] * 0.5 + 0.5) * self.width
+        y = (1.0 - (ndc[:, 1] * 0.5 + 0.5)) * self.height
+        inside = in_front & valid & (x >= 0) & (x < self.width) & (y >= 0) & (y < self.height)
+        coords = np.stack([x[inside], y[inside]], axis=1).astype(np.int32)
+        if coords.shape[0] == 0:
+            return None
+        colors = self._colors(geo, keep[inside], positions.shape[0])
+        return colors, coords
+
+    def _colors(self, geo: Any, indices: np.ndarray, total: int) -> np.ndarray:
+        channel = self.channel
+        normals = np.asarray(_value(geo, "normals", np.zeros((0, 3), dtype=np.float32)), dtype=np.float32)
+        count = int(indices.shape[0])
+        if channel == "vertex_normal" and normals.shape[0] >= int(indices.max()) + 1 and normals.shape[0] > 0:
+            return np.clip(normals[indices] * 127.5 + 127.5, 0.0, 255.0)
+        if channel == "vertex_tangent":
+            tangents = np.asarray(_value(geo, "tangents", None), dtype=np.float32) if _value(geo, "tangents", None) is not None else None
+            if tangents is not None and tangents.shape[0] > 0:
+                return np.clip(tangents[indices, :3] * 127.5 + 127.5, 0.0, 255.0)
+        if channel == "vertex_color":
+            colors = _value(geo, "colors", None)
+            if colors is not None:
+                arr = np.asarray(colors, dtype=np.float32)
+                if arr.ndim == 2 and arr.shape[0] > int(indices.max()):
+                    arr = arr[indices] * 255.0
+                    return np.clip(arr[:, :3], 0.0, 255.0)
+        if channel.startswith("uv"):
+            try:
+                slot = int(channel[2:])
+            except ValueError:
+                slot = 0
+            uv_sets = _value(geo, "uv_sets", []) or []
+            if slot < len(uv_sets):
+                uv = np.asarray(uv_sets[slot], dtype=np.float32)
+                if uv.ndim == 2 and uv.shape[0] > 0:
+                    u = (uv[indices, 0] % 1.0) * 255.0
+                    v = (uv[indices, 1] % 1.0) * 255.0
+                    out = np.zeros((count, 3), dtype=np.float32)
+                    out[:, 0] = u
+                    out[:, 1] = v
+                    out[:, 2] = 64.0
+                    return np.clip(out, 0.0, 255.0)
+        if channel in ("base_color", "detailed_normal"):
+            material = _value(geo, "element_material", None)
+            if channel == "base_color":
+                slot = self._material_slot(material, indices)
+                palette = MATERIAL_COLORS[slot % MATERIAL_COLORS.shape[0]]
+                return np.clip(palette, 0.0, 255.0)
+            if normals.shape[0] > 0:
+                q = np.round(normals[indices] * 3.0) / 3.0
+                return np.clip(q * 127.5 + 127.5, 0.0, 255.0)
+        if normals.shape[0] > 0:
+            light = np.dot(normals[indices], np.array([0.3, 0.8, 0.5], dtype=np.float32))
+        else:
+            light = np.ones(count, dtype=np.float32)
+        shade = np.clip(0.35 + 0.65 * np.abs(light), 0.0, 1.0)
+        base = np.array([180.0, 190.0, 205.0], dtype=np.float32)
+        out = base[None, :] * shade[:, None]
+        return np.clip(out, 0.0, 255.0)
+
+    @staticmethod
+    def _material_slot(material: Any, indices: np.ndarray) -> np.ndarray:
+        if material is None:
+            return np.zeros(int(indices.shape[0]), dtype=np.int64)
+        arr = np.asarray(material, dtype=np.int64).reshape(-1)
+        if arr.size == 0:
+            return np.zeros(int(indices.shape[0]), dtype=np.int64)
+        # element_material is per triangle or per brick; spread it over vertices
+        faces = np.clip(indices // 3, 0, arr.size - 1)
+        return arr[faces]
+
+    def _blit(self, frame: np.ndarray, colors: np.ndarray, coords: np.ndarray) -> np.ndarray:
+        height, width = frame.shape[0], frame.shape[1]
+        flat = np.zeros((height * width, 3), dtype=np.float32)
+        flat[:] = frame[:, :, :3].reshape(-1, 3)
+        order = np.argsort(-coords[:, 1] * width - coords[:, 0])
+        for dx in (0, 1):
+            for dy in (0, 1):
+                px = coords[order, 0] + dx
+                py = coords[order, 1] + dy
+                ok = (px >= 0) & (px < width) & (py >= 0) & (py < height)
+                idx = (py[ok] * width + px[ok]).astype(np.int64)
+                flat[idx] = colors[order][ok][:, :3]
+        frame = frame.copy()
+        frame[:, :, :3] = flat.reshape(height, width, 3)
+        return frame

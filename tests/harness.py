@@ -1,0 +1,726 @@
+"""Shared test harness for ATreeViewer (owner dev4, contract section 1).
+
+Responsibilities:
+
+* drive the CLI across a real process boundary: spawn, send commands, read the
+  JSON envelope back, with a per command timeout and a total wall clock budget;
+* assert on envelopes without importing pytest (contract section 7 forbids it);
+* discover tests/test_*.py by file path, run them per suite and keep every
+  item's duration;
+* print the PASS/FAIL/SKIP summary and fail the run when the total budget is
+  exceeded.
+
+The interpreter is always ``sys.executable``: the machine specific Python path is
+documented in the contract but never written into delivered code.
+"""
+
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import unittest
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(HERE)
+FIXTURES = os.path.join(HERE, "fixtures")
+CACHE = os.path.join(REPO_ROOT, "cache")
+TEST_CACHE = os.path.join(CACHE, "selftest")
+
+DEFAULT_BUDGET_S = 60.0
+DEFAULT_COMMAND_TIMEOUT_S = 20.0
+
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+if FIXTURES not in sys.path:
+    sys.path.insert(0, FIXTURES)
+
+
+class HarnessError(AssertionError):
+    """Raised when the harness itself cannot do its job."""
+
+
+class BudgetExceeded(HarnessError):
+    """Raised when the global time budget is exhausted."""
+
+
+# -----------------------------------------------------------------------------
+# paths and environment
+# -----------------------------------------------------------------------------
+
+
+def python_exe() -> str:
+    return sys.executable
+
+
+def worktree_root() -> str:
+    return REPO_ROOT
+
+
+def child_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    env = dict(os.environ)
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = REPO_ROOT + ((os.pathsep + existing) if existing else "")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if extra:
+        env.update(extra)
+    return env
+
+
+def assets_dir() -> str:
+    """Locate the reference assets without hardcoding an absolute path.
+
+    Prefers atreeviewer._deps.assets_dir() once dev/1 lands (contract section 7),
+    otherwise walks up from this file looking for assets/yoshino_cherry_01.
+    """
+    override = os.environ.get("ATREEVIEWER_ASSETS")
+    if override and os.path.isdir(override):
+        return override
+    try:
+        deps = importlib.import_module("atreeviewer._deps")
+        if hasattr(deps, "assets_dir"):
+            found = str(deps.assets_dir())
+            if os.path.isdir(found):
+                return found
+    except Exception:
+        pass
+    current = REPO_ROOT
+    for _ in range(6):
+        candidate = os.path.join(current, "assets", "yoshino_cherry_01")
+        if os.path.isdir(candidate):
+            return candidate
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    return os.path.join(REPO_ROOT, "assets", "yoshino_cherry_01")
+
+
+def asset_file(name: str) -> str:
+    """One of the shipped .atree assets, by short name: A, B, C or D."""
+    directory = assets_dir()
+    for pattern in ("Tree_Yoshino_Cherry_01_%s.atree", "Tree_Yoshino_Cherry_01_%s*.atree"):
+        candidate = os.path.join(directory, pattern % name)
+        if os.path.isfile(candidate):
+            return candidate
+    if os.path.isdir(directory):
+        suffix = "_%s.atree" % name
+        for entry in sorted(os.listdir(directory)):
+            if entry.endswith(suffix):
+                return os.path.join(directory, entry)
+    raise HarnessError("asset %s not found under %s" % (name, directory.replace("\\", "/")))
+
+
+def has_asset(name: str) -> bool:
+    try:
+        return os.path.isfile(asset_file(name))
+    except HarnessError:
+        return False
+
+
+def cache_dir(sub: str = "") -> str:
+    target = os.path.join(TEST_CACHE, sub) if sub else TEST_CACHE
+    os.makedirs(target, exist_ok=True)
+    return target
+
+
+def unique_path(name: str, sub: str = "") -> str:
+    base = cache_dir(sub)
+    stem, ext = os.path.splitext(name)
+    candidate = os.path.join(base, "%s%s" % (stem, ext))
+    index = 1
+    while os.path.exists(candidate):
+        candidate = os.path.join(base, "%s_%d%s" % (stem, index, ext))
+        index += 1
+    return candidate
+
+
+def synthetic_assets(refresh: bool = False) -> Dict[str, str]:
+    """Write (or reuse) the generated test assets, returns name -> path."""
+    import synth_assets
+
+    targets = {
+        "default_raw": (synth_assets.write_default_asset, False),
+        "default_lz4": (synth_assets.write_default_asset, True),
+        "torture_raw": (synth_assets.write_torture_asset, False),
+        "torture_lz4": (synth_assets.write_torture_asset, True),
+    }
+    out: Dict[str, str] = {}
+    for name, (writer, compress) in targets.items():
+        path = os.path.join(cache_dir("synth"), "%s.atree" % name)
+        if refresh or not os.path.isfile(path):
+            writer(path, compress=compress)
+        out[name] = path
+    return out
+
+
+# -----------------------------------------------------------------------------
+# timing
+# -----------------------------------------------------------------------------
+
+
+class Budget(object):
+    """Global wall clock guard shared by every suite and every subprocess call."""
+
+    def __init__(self, seconds: float = DEFAULT_BUDGET_S, label: str = "total") -> None:
+        self.limit = float(seconds)
+        self.label = label
+        self.started = time.perf_counter()
+
+    def elapsed(self) -> float:
+        return time.perf_counter() - self.started
+
+    def remaining(self) -> float:
+        return max(0.0, self.limit - self.elapsed())
+
+    def exceeded(self) -> bool:
+        return self.elapsed() > self.limit
+
+    def check(self, what: str = "") -> None:
+        if self.exceeded():
+            raise BudgetExceeded(
+                "%s budget %.1fs exceeded%s" % (self.label, self.limit, (" while running %s" % what) if what else "")
+            )
+
+    def timeout(self, default: float = DEFAULT_COMMAND_TIMEOUT_S) -> float:
+        left = self.remaining()
+        if left <= 0.5:
+            raise BudgetExceeded("%s budget %.1fs exhausted" % (self.label, self.limit))
+        return min(default, left)
+
+    def describe(self) -> str:
+        return "%.2fs of %.0fs" % (self.elapsed(), self.limit)
+
+
+class Timer(object):
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._started = time.perf_counter()
+
+    def ms(self) -> float:
+        return (time.perf_counter() - self._started) * 1000.0
+
+
+# -----------------------------------------------------------------------------
+# assertions
+# -----------------------------------------------------------------------------
+
+
+def fail(message: str) -> None:
+    raise HarnessError(message)
+
+
+def assert_ok(reply: Dict[str, Any], context: str = "") -> Dict[str, Any]:
+    if not reply.get("ok"):
+        raise HarnessError("%s expected ok, got err=%r" % (context or "command", reply.get("err")))
+    return reply.get("data") or {}
+
+
+def assert_failed(reply: Dict[str, Any], contains: str = "", context: str = "") -> str:
+    if reply.get("ok"):
+        raise HarnessError("%s expected an error, got data=%r" % (context or "command", reply.get("data")))
+    err = str(reply.get("err", ""))
+    if contains and contains.lower() not in err.lower():
+        raise HarnessError("%s error %r does not mention %r" % (context or "command", err, contains))
+    return err
+
+
+def assert_equal(actual: Any, expected: Any, what: str) -> None:
+    if actual != expected:
+        raise HarnessError("%s: got %r, expected %r" % (what, actual, expected))
+
+
+def assert_close(actual: float, expected: float, tolerance: float, what: str) -> None:
+    if abs(float(actual) - float(expected)) > tolerance:
+        raise HarnessError("%s: got %r, expected %r +/- %r" % (what, actual, expected, tolerance))
+
+
+def assert_true(value: Any, what: str) -> None:
+    if not value:
+        raise HarnessError("%s: expected a true value, got %r" % (what, value))
+
+
+def assert_raises(callable_: Callable[[], Any], exception: type, contains: str = "", what: str = "") -> BaseException:
+    try:
+        callable_()
+    except BaseException as exc:  # noqa: BLE001 - the point is to capture it
+        if not isinstance(exc, exception):
+            raise HarnessError("%s: raised %s (%s), expected %s" % (what, type(exc).__name__, exc, exception.__name__))
+        if contains and contains.lower() not in str(exc).lower():
+            raise HarnessError("%s: %s message %r lacks %r" % (what, type(exc).__name__, str(exc), contains))
+        return exc
+    raise HarnessError("%s: expected %s, nothing was raised" % (what, exception.__name__))
+
+
+# -----------------------------------------------------------------------------
+# cross process CLI driver
+# -----------------------------------------------------------------------------
+
+
+class ReplyError(HarnessError):
+    pass
+
+
+class CliProcess(object):
+    """A live ``python -m atreeviewer.cli --json-stdio`` child process."""
+
+    def __init__(
+        self,
+        args: Optional[Sequence[str]] = None,
+        budget: Optional[Budget] = None,
+        timeout: float = DEFAULT_COMMAND_TIMEOUT_S,
+        cwd: Optional[str] = None,
+        env: Optional[Dict[str, str]] = None,
+    ) -> None:
+        self.args = list(args or [])
+        self.budget = budget
+        self.timeout = float(timeout)
+        self.cwd = cwd or REPO_ROOT
+        self.env = child_env(env)
+        self.process: Optional[subprocess.Popen] = None
+        self._queue = None
+        self._reader = None
+        self._stderr_lines: List[str] = []
+        self.replies: List[Dict[str, Any]] = []
+        self.sent: List[str] = []
+
+    # -- lifecycle -------------------------------------------------------------
+
+    def start(self) -> "CliProcess":
+        import queue
+
+        command = [python_exe(), "-m", "atreeviewer.cli", "--json-stdio"] + self.args
+        self._queue = queue.Queue()
+        self.process = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            encoding="utf-8",
+            errors="replace",
+            cwd=self.cwd,
+            env=self.env,
+        )
+        self._reader = _PipeReader(self.process.stdout, self._queue)
+        self._reader.start()
+        self._stderr_thread = _PipeReader(self.process.stderr, None, collect=self._stderr_lines)
+        self._stderr_thread.start()
+        return self
+
+    def close(self) -> int:
+        if self.process is None:
+            return 0
+        returncode = self.process.poll()
+        if returncode is None:
+            try:
+                if self.process.stdin:
+                    self.process.stdin.write("quit\n")
+                    self.process.stdin.flush()
+            except Exception:
+                pass
+            try:
+                self.process.wait(timeout=2.0)
+            except Exception:
+                self.process.kill()
+                try:
+                    self.process.wait(timeout=2.0)
+                except Exception:
+                    pass
+        for pipe in (self.process.stdout, self.process.stderr, self.process.stdin):
+            try:
+                if pipe:
+                    pipe.close()
+            except Exception:
+                pass
+        return int(self.process.returncode or 0)
+
+    def __enter__(self) -> "CliProcess":
+        return self.start()
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.close()
+        return False
+
+    # -- io --------------------------------------------------------------------
+
+    def _effective_timeout(self) -> float:
+        limit = self.timeout
+        if self.budget is not None:
+            self.budget.check("cli command")
+            limit = min(limit, self.budget.timeout(limit))
+        return max(0.5, limit)
+
+    def send(self, line: str, expect_reply: bool = True) -> Dict[str, Any]:
+        if self.process is None:
+            raise HarnessError("CliProcess is not started")
+        if self.process.poll() is not None:
+            raise ReplyError("the cli exited (%s) before answering %r, stderr: %s" % (self.returncode, line, self.stderr_text()))
+        self.sent.append(line)
+        self.process.stdin.write(line.rstrip("\n") + "\n")
+        self.process.stdin.flush()
+        if not expect_reply:
+            return {}
+        timeout = self._effective_timeout()
+        try:
+            raw = self._queue.get(timeout=timeout)
+        except Exception:
+            raise ReplyError(
+                "no reply to %r within %.1fs, stderr: %s" % (line, timeout, self.stderr_text() or "<empty>")
+            )
+        if raw is None:
+            raise ReplyError("stdout closed while waiting for %r, stderr: %s" % (line, self.stderr_text()))
+        reply = json.loads(raw)
+        self._validate(reply, line)
+        self.replies.append(reply)
+        return reply
+
+    def send_many(self, lines: Sequence[str]) -> List[Dict[str, Any]]:
+        return [self.send(line) for line in lines]
+
+    @staticmethod
+    def _validate(reply: Dict[str, Any], line: str) -> None:
+        for key in ("ok", "cmd", "data", "ms", "err"):
+            if key not in reply:
+                raise ReplyError("reply to %r is missing envelope key %r: %r" % (line, key, reply))
+        if not isinstance(reply["ok"], bool):
+            raise ReplyError("reply to %r has a non boolean ok" % line)
+        if not isinstance(reply["data"], dict):
+            raise ReplyError("reply to %r has a non object data" % line)
+        if not isinstance(reply["err"], str):
+            raise ReplyError("reply to %r has a non string err" % line)
+        if reply["ok"] == bool(reply["err"]):
+            raise ReplyError("reply to %r is inconsistent: ok=%s err=%r" % (line, reply["ok"], reply["err"]))
+        for ch in json.dumps(reply, ensure_ascii=False):
+            if ord(ch) > 127:
+                raise ReplyError("reply to %r is not pure ASCII" % line)
+
+    def stderr_text(self) -> str:
+        return "\n".join(self._stderr_lines[-20:])
+
+    @property
+    def returncode(self) -> Optional[int]:
+        return None if self.process is None else self.process.returncode
+
+    @property
+    def commands(self) -> List[str]:
+        return list(self.sent)
+
+    @property
+    def errors(self) -> List[Dict[str, Any]]:
+        return [reply for reply in self.replies if not reply["ok"]]
+
+
+class _PipeReader(threading.Thread):
+    """Drains a pipe line by line so a hung child is a timeout, not a deadlock."""
+
+    def __init__(self, stream, queue_obj, collect: Optional[List[str]] = None) -> None:
+        super(_PipeReader, self).__init__(daemon=True)
+        self.stream = stream
+        self.queue = queue_obj
+        self.collect = collect
+
+    def run(self) -> None:
+        if self.stream is None:
+            return
+        try:
+            for line in self.stream:
+                if self.collect is not None:
+                    self.collect.append(line.rstrip("\n"))
+                if self.queue is not None:
+                    self.queue.put(line.rstrip("\n"))
+        except Exception:
+            pass
+        finally:
+            if self.queue is not None:
+                self.queue.put(None)
+
+
+def run_cli(
+    lines: Sequence[str],
+    args: Optional[Sequence[str]] = None,
+    budget: Optional[Budget] = None,
+    timeout: float = DEFAULT_COMMAND_TIMEOUT_S,
+) -> Tuple[List[Dict[str, Any]], int, str]:
+    """One short lived process for a batch of commands."""
+    with CliProcess(args=args, budget=budget, timeout=timeout) as proc:
+        replies = proc.send_many(lines)
+        code = proc.close()
+        return replies, code, proc.stderr_text()
+
+
+def run_python_code(code: str, budget: Optional[Budget] = None, timeout: float = 30.0) -> subprocess.CompletedProcess:
+    """Run ``python -c code`` in a clean child with the worktree importable."""
+    return _spawn([python_exe(), "-c", code], budget, timeout)
+
+
+def run_script(path: str, argv: Optional[Sequence[str]] = None, budget: Optional[Budget] = None, timeout: float = 45.0) -> subprocess.CompletedProcess:
+    """Run ``python <script> argv`` as a child process."""
+    return _spawn([python_exe(), path] + list(argv or []), budget, timeout)
+
+
+def _spawn(command: Sequence[str], budget: Optional[Budget], timeout: float) -> subprocess.CompletedProcess:
+    limit = timeout if budget is None else budget.timeout(timeout)
+    return subprocess.run(
+        list(command),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=limit,
+        cwd=REPO_ROOT,
+        env=child_env(),
+    )
+
+
+def loads(text: str) -> Dict[str, Any]:
+    return json.loads(text)
+
+
+# -----------------------------------------------------------------------------
+# suite discovery and execution
+# -----------------------------------------------------------------------------
+
+
+TEST_FILES = (
+    "test_cli_end_to_end.py",
+    "test_format_synthetic.py",
+    "test_static_checks.py",
+)
+
+
+def module_name(path: str) -> str:
+    return "atreeviewer_tests_" + os.path.splitext(os.path.basename(path))[0]
+
+
+def load_test_module(path: str):
+    spec = importlib.util.spec_from_file_location(module_name(path), path)
+    if spec is None or spec.loader is None:
+        raise HarnessError("cannot import test module %s" % path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name(path)] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def discover(preferred: Optional[Sequence[str]] = None) -> List[Tuple[str, Any]]:
+    """Return (suite name, unittest.TestSuite) pairs in execution order."""
+    wanted = list(preferred or [])
+    files = [name for name in TEST_FILES if os.path.isfile(os.path.join(HERE, name))]
+    for entry in sorted(os.listdir(HERE)):
+        if entry.startswith("test_") and entry.endswith(".py") and entry not in files:
+            files.append(entry)
+    if wanted:
+        selected = []
+        for name in files:
+            stem = os.path.splitext(name)[0]
+            if any(stem == w or stem.endswith("_" + w) or w in stem for w in wanted):
+                selected.append(name)
+        files = selected
+    suites: List[Tuple[str, Any]] = []
+    for name in files:
+        path = os.path.join(HERE, name)
+        module = load_test_module(path)
+        suite = unittest.defaultTestLoader.loadTestsFromModule(module)
+        if suite.countTestCases():
+            suites.append((os.path.splitext(name)[0], suite))
+    return suites
+
+
+class SuiteResult(object):
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.rows: List[List[Any]] = []
+        self.passed = 0
+        self.failed = 0
+        self.errored = 0
+        self.skipped = 0
+        self.elapsed = 0.0
+        self.notes: List[str] = []
+
+    @property
+    def ok(self) -> bool:
+        return self.failed == 0 and self.errored == 0
+
+
+class _TimedResult(unittest.TextTestResult):
+    """unittest result that records one row per test with its own duration."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super(_TimedResult, self).__init__(*args, **kwargs)
+        self.rows: List[List[Any]] = []
+        self._marks: Dict[str, float] = {}
+
+    def startTest(self, test) -> None:  # noqa: N802 - unittest API
+        self._marks[str(test)] = time.perf_counter()
+        super(_TimedResult, self).startTest(test)
+
+    def _record(self, test, status: str, note: str) -> None:
+        started = self._marks.pop(str(test), time.perf_counter())
+        ms = (time.perf_counter() - started) * 1000.0
+        self.rows.append([_test_name(test), status, round(ms, 1), note])
+
+    def addSuccess(self, test) -> None:  # noqa: N802
+        super(_TimedResult, self).addSuccess(test)
+        self._record(test, "PASS", "")
+
+    def addFailure(self, test, err) -> None:  # noqa: N802
+        super(_TimedResult, self).addFailure(test, err)
+        self._record(test, "FAIL", _tail_line(err))
+
+    def addError(self, test, err) -> None:  # noqa: N802
+        super(_TimedResult, self).addError(test, err)
+        self._record(test, "ERROR", _tail_line(err))
+
+    def addSkip(self, test, reason) -> None:  # noqa: N802
+        super(_TimedResult, self).addSkip(test, reason)
+        self._record(test, "SKIP", str(reason))
+
+    def addExpectedFailure(self, test, err) -> None:  # noqa: N802
+        super(_TimedResult, self).addExpectedFailure(test, err)
+        self._record(test, "PASS", "expected failure")
+
+    def addUnexpectedSuccess(self, test) -> None:  # noqa: N802
+        super(_TimedResult, self).addUnexpectedSuccess(test)
+        self._record(test, "FAIL", "unexpected success")
+
+
+def _test_name(test) -> str:
+    dotted = str(getattr(test, "id", lambda: str(test))())
+    parts = dotted.split(".")
+    if len(parts) >= 2:
+        return ".".join(parts[-2:])
+    return dotted
+
+
+def _tail_line(err) -> str:
+    """Last useful line of an exception info tuple, for one line reporting."""
+    try:
+        text = "".join(traceback.format_exception(*err))
+    except Exception:
+        text = str(err)
+    lines = [line.rstrip() for line in text.strip().splitlines() if line.strip()]
+    if not lines:
+        return ""
+    for line in reversed(lines):
+        if line.startswith(("AssertionError", "HarnessError", "ReplyError", "BudgetExceeded", "SkipTest", "Exception", "Error")):
+            return line[:200]
+    return lines[-1][:200]
+
+
+def _tb_last_line(text: str) -> str:
+    lines = [line.rstrip() for line in str(text).strip().splitlines() if line.strip()]
+    return lines[-1][:200] if lines else ""
+
+
+class _Collector(unittest.TextTestRunner):
+    resultclass = _TimedResult
+
+    def __init__(self, **kwargs) -> None:
+        kwargs.setdefault("verbosity", 0)
+        if kwargs.get("stream") is None:
+            kwargs["stream"] = _NullStream()
+        super(_Collector, self).__init__(**kwargs)
+
+
+class _NullStream(object):
+    """Minimal stream so unittest writes nothing and we keep no file handle."""
+
+    encoding = "utf-8"
+
+    def write(self, text: str) -> int:
+        return len(text)
+
+    def flush(self) -> None:
+        return None
+
+
+def run_suite(name: str, suite, budget: Optional[Budget] = None) -> SuiteResult:
+    outcome = SuiteResult(name)
+    started = time.perf_counter()
+    result = _Collector().run(suite)
+    outcome.elapsed = (time.perf_counter() - started) * 1000.0
+    outcome.rows = list(result.rows)
+    outcome.failed = len(result.failures)
+    outcome.errored = len(result.errors)
+    outcome.skipped = len(result.skipped)
+    outcome.passed = max(0, result.testsRun - outcome.failed - outcome.errored - outcome.skipped)
+    for test, text in list(result.failures) + list(result.errors):
+        outcome.notes.append("%s: %s" % (_test_name(test), _tb_last_line(text)))
+    if budget is not None:
+        budget.check("suite %s" % name)
+    return outcome
+
+
+def run_suites(
+    suites: Sequence[Tuple[str, Any]],
+    budget: Budget,
+    stream=sys.stdout,
+) -> Tuple[List[SuiteResult], bool]:
+    """Run each suite, stopping the work but not the report when out of time."""
+    results: List[SuiteResult] = []
+    ok = True
+    for name, suite in suites:
+        if budget.exceeded():
+            stranded = SuiteResult(name)
+            stranded.rows = [["<suite not run>", "SKIP", 0.0, "budget exhausted"]]
+            stranded.notes.append("suite %s did not run, the time budget was already spent" % name)
+            results.append(stranded)
+            ok = False
+            continue
+        outcome = run_suite(name, suite, budget)
+        results.append(outcome)
+        ok = ok and outcome.ok
+        stream.write(
+            "  suite %-26s %7.0f ms   %d pass  %d fail  %d error  %d skip\n"
+            % (name, outcome.elapsed, outcome.passed, outcome.failed, outcome.errored, outcome.skipped)
+        )
+        for note in outcome.notes:
+            stream.write("      %s\n" % note)
+    return results, ok
+
+
+def table(rows: Sequence[Sequence[Any]], headers: Sequence[str], stream=sys.stdout) -> None:
+    text_rows = [[str(cell) for cell in row] for row in rows]
+    widths = [len(header) for header in headers]
+    for row in text_rows:
+        for index, cell in enumerate(row):
+            if index < len(widths):
+                widths[index] = max(widths[index], len(cell))
+    stream.write("  ".join(header.ljust(widths[index]) for index, header in enumerate(headers)) + "\n")
+    stream.write("  ".join("-" * width for width in widths) + "\n")
+    for row in text_rows:
+        cells = []
+        for index, cell in enumerate(row):
+            width = widths[index] if index < len(widths) else len(cell)
+            cells.append(cell.ljust(width))
+        stream.write("  ".join(cells) + "\n")
+
+
+def summary_rows(results: Sequence[SuiteResult]) -> List[List[Any]]:
+    rows: List[List[Any]] = []
+    for outcome in results:
+        for row in outcome.rows:
+            item = list(row)
+            item.insert(0, outcome.name)
+            rows.append(item)
+    return rows
+
+
+def count_statuses(rows: Sequence[Sequence[Any]]) -> Dict[str, int]:
+    counts = {"PASS": 0, "FAIL": 0, "ERROR": 0, "SKIP": 0}
+    for row in rows:
+        counts[str(row[2])] = counts.get(str(row[2]), 0) + 1
+    return counts
