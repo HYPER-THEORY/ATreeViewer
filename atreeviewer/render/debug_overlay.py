@@ -11,8 +11,9 @@ Layer list, exactly ``channels.DEBUG_LAYER_NAMES``:
 
 ``bvh_box``
     The node hierarchy boxes, one wire box per node row carrying
-    ``bounds_min``/``bounds_max``, mapped to world space through the resource's own
-    ``node_transform``.
+    ``bounds_min``/``bounds_max``. Those columns are assembly space boxes (see
+    docs/FORMAT.md), so they are drawn as they are and no instance matrix is
+    applied to them.
 ``lod_sphere``
     ``lod_sphere`` of every node row as a three ring wire sphere, so an
     over-generous LOD bound is visible as a ball around a thin branch.
@@ -272,19 +273,6 @@ def nodes_of(source: Any) -> Optional[np.ndarray]:
     return None
 
 
-def node_transform(source: Any, index: int) -> np.ndarray:
-    """World transform of one node row, identity when the source has none."""
-    getter = getattr(source, "node_transform", None)
-    if callable(getter):
-        try:
-            matrix = np.asarray(getter(int(index)), np.float32).reshape(4, 4)
-            if np.all(np.isfinite(matrix)):
-                return matrix
-        except Exception:
-            pass
-    return np.eye(4, dtype=np.float32)
-
-
 def _column(nodes: np.ndarray, name: str, width: int) -> Optional[np.ndarray]:
     if name not in (nodes.dtype.names or ()):
         return None
@@ -311,6 +299,14 @@ def hierarchy_lines(
     Returns ``(vertices, rows_used, notes)``. A column the table does not carry is
     reported in ``notes`` instead of silently emptying the layer: an overlay that
     draws nothing and says nothing is indistinguishable from a broken toggle.
+
+    The node rows are drawn in the space the table stores them in, which for
+    ``AtreeResource`` is assembly space: docs/FORMAT.md fixes ``bounds_min``,
+    ``bounds_max`` and ``lod_sphere`` as "subtree box, assembly space", and the
+    same section warns that applying the instance matrix to assembly space data
+    double transforms it. The instance matrix is therefore not consulted here; the
+    per item model matrix reaches the overlay through the draw records, which is
+    what ``cluster_bounds`` and the hull of a selected cluster read.
     """
     palette = dict(LAYER_COLORS)
     if colors:
@@ -339,16 +335,13 @@ def hierarchy_lines(
         else:
             for index in range(count):
                 box = np.stack([mins[index], maxs[index]])
-                box_lines(out, box, palette["bvh_box"], node_transform(source, index))
+                box_lines(out, box, palette["bvh_box"])
     if layers.get("lod_sphere"):
         if spheres is None:
             notes.append("lod_sphere: the node table has no lod_sphere column")
         else:
             for index in range(count):
-                sphere_lines(
-                    out, spheres[index], palette["lod_sphere"],
-                    node_transform(source, index),
-                )
+                sphere_lines(out, spheres[index], palette["lod_sphere"])
     if layers.get("mip_label") and mips is None:
         notes.append("mip_label: the node table has no mip_level column")
     if rows > count:
@@ -531,14 +524,9 @@ def build_scene(
                     notes.append("selection_hull: node %d is not in the table" % index)
                     continue
                 box = np.stack([mins[index], maxs[index]])
-                box_lines(
-                    lines, box, palette["selection_hull"],
-                    node_transform(source, index), scale=1.04,
-                )
-                corner_ticks(
-                    lines, box, palette["selection_hull"],
-                    transform=node_transform(source, index),
-                )
+                # Assembly space rows, no instance matrix, see hierarchy_lines.
+                box_lines(lines, box, palette["selection_hull"], scale=1.04)
+                corner_ticks(lines, box, palette["selection_hull"])
                 hulls += 1
         if not wanted:
             notes.append("selection_hull: no selection, hulling every cluster")
