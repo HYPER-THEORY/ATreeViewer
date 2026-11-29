@@ -32,7 +32,9 @@ from PySide6.QtWidgets import (
 )
 
 from . import theme
-from .facade import FallbackOrbitCamera, default_available_channels
+from .facade import (
+    FallbackOrbitCamera, default_available_channels, facade_call,
+)
 from .status_overlay import StatusOverlay, MARGIN
 
 #: Milliseconds without a needed frame before the pump stops.
@@ -89,6 +91,18 @@ class ViewportTab(QWidget):
         self.overlay = StatusOverlay(host=self.host)
         self.overlay.set_channel(self._channel)
         self.overlay.set_idle(True)
+        # CONTRACT.md section 5 puts the voxel backend switch, the debug layer
+        # toggles and the raw/semantic sub mode in this corner panel.
+        self.controls = self.overlay.enable_controls()
+        self.controls.backend_combo.currentIndexChanged.connect(self._on_backend_choice)
+        self.controls.mode_combo.currentIndexChanged.connect(self._on_mode_choice)
+        self.controls.idle_check.toggled.connect(self.set_idle_stop_enabled)
+        self.controls.on_layer(self._on_layer_toggle)
+        self._idle_stop = True
+        # "drive" when the controller's own camera command works, "local" when
+        # this tab has to move the camera object itself, None until probed.
+        self._camera_path: Optional[str] = None
+        self._switch_error = ""
 
         self.channel_combo = QComboBox(self.host)
         self.channel_combo.setObjectName("channelCombo")
@@ -141,8 +155,121 @@ class ViewportTab(QWidget):
         self.mark_dirty()
 
     def set_controller(self, controller: Any) -> None:
+        """Adopt a controller and take the channel and switch state from it.
+
+        The controller is the only source for what can be rendered (CONTRACT.md
+        section 9.6), so the dropdown, the backend list, the layer list and the
+        color sub mode are all read from it and never derived here.
+        """
         self._facade = controller
+        self._camera_path = None
+        camera = facade_call(controller, ("camera",)) if controller is not None else None
+        if camera is not None:
+            self._camera = camera
+        self.refresh_from_controller()
         self.fit_to_bounds()
+
+    def refresh_from_controller(self) -> List[str]:
+        """Re-read channels and render switches from the controller."""
+        names: List[str] = []
+        if self._facade is not None:
+            names = [str(n) for n in (facade_call(self._facade, ("available_channels",)) or [])]
+            current = facade_call(self._facade, ("channel",))
+            if current:
+                self._channel = str(current)
+        self.set_available_channels(names)
+        self._refresh_switches()
+        return self._channels
+
+    def _refresh_switches(self) -> None:
+        facade = self._facade
+        if facade is None:
+            self.controls.set_backends([], "")
+            self.controls.set_color_modes([], "")
+            self.controls.set_layers([], {})
+            return
+        self.controls.set_backends(
+            facade_call(facade, ("voxel_backends",)) or [],
+            facade_call(facade, ("voxel_backend",)) or "")
+        self.controls.set_color_modes(
+            facade_call(facade, ("color_modes", "vertex_color_modes")) or [],
+            facade_call(facade, ("color_mode", "vertex_color_mode")) or "")
+        layers = facade_call(facade, ("debug_layers",)) or []
+        state = facade_call(facade, ("debug_state", "debug_layers_state")) or {}
+        self.controls.set_layers(layers, state)
+
+    def _on_backend_choice(self, index: int) -> None:
+        self.select_backend(self.controls.backend())
+
+    def select_backend(self, name: str) -> str:
+        """Ask the controller for a voxel backend; returns '' or the rejection."""
+        name = str(name or "")
+        if not name or self._facade is None:
+            return self._switch_error
+        self._switch_error = _error_text(
+            facade_call(self._facade, ("set_voxel_backend",), name))
+        if not self._switch_error:
+            self.controls.set_backends(
+                [item for item in self.controls.values().get("backends") or []
+                 if item != "-"], name)
+        return self._switch_error
+
+    def _on_mode_choice(self, index: int) -> None:
+        self.select_color_mode(self.controls.color_mode())
+
+    def select_color_mode(self, name: str) -> str:
+        """raw / semantic sub mode; the controller owns the accepted names."""
+        name = str(name or "")
+        if not name or self._facade is None:
+            return self._switch_error
+        self._switch_error = _error_text(
+            facade_call(self._facade, ("set_color_mode", "set_vertex_color_mode"), name))
+        if not self._switch_error:
+            self.controls.set_color_modes(
+                [item for item in self.controls.values().get("color_modes") or []
+                 if item != "-"], name)
+            self.mark_dirty()
+        return self._switch_error
+
+    def _on_layer_toggle(self, layer: str, enabled: bool) -> None:
+        self.toggle_layer(layer, enabled)
+
+    def toggle_layer(self, layer: str, enabled: bool) -> str:
+        """Debug layer switch; keeps the menu checkbox in sync on rejection."""
+        if self._facade is None:
+            return self._switch_error
+        self._switch_error = _error_text(
+            facade_call(self._facade, ("set_debug_layer",), str(layer), bool(enabled)))
+        if not self._switch_error:
+            self.mark_dirty()
+        else:
+            state = self.controls.layer_state()
+            state[str(layer)] = not bool(enabled)
+            self.controls.set_layers(self.controls.layer_names(), state)
+        return self._switch_error
+
+    def switch_error(self) -> str:
+        """Last controller rejection message, for the status bar."""
+        return self._switch_error
+
+    def switch_state(self) -> Dict[str, Any]:
+        state = self.controls.values()
+        state["error"] = self._switch_error
+        state["camera_path"] = self._camera_path or ""
+        return state
+
+    def set_idle_stop_enabled(self, enabled: bool) -> None:
+        """Requirement 4.4: the 400 ms stop can be turned off by the user."""
+        self._idle_stop = bool(enabled)
+        if self._idle_stop:
+            self.mark_dirty()
+        else:
+            self.overlay.set_idle(False)
+            if self._renderer is not None or self._facade is not None:
+                self._pump.start_pump()
+
+    def idle_stop_enabled(self) -> bool:
+        return self._idle_stop
 
     def set_renderer(self, renderer: Any) -> None:
         self._renderer = renderer
@@ -267,12 +394,16 @@ class ViewportTab(QWidget):
             return
         self._needs_render = True
         self._last_activity = time.monotonic()
-        if self._renderer is not None:
+        if self._has_frame_source():
             self.overlay.set_idle(False)
             self._pump.start_pump()
 
+    def _has_frame_source(self) -> bool:
+        """A renderer, or a controller that can be asked for frames."""
+        return self._renderer is not None or self._facade is not None
+
     def _on_tick(self) -> None:
-        if self._renderer is None or self._disposed:
+        if not self._has_frame_source() or self._disposed:
             self._pump.stop_pump()
             return
         if self._needs_render or self._items_dirty or self._camera_dirty():
@@ -281,18 +412,13 @@ class ViewportTab(QWidget):
             self._pump.stop_pump()
 
     def _draw(self) -> None:
-        renderer = self._renderer
-        if renderer is None or self._disposed:
+        if self._disposed or not self._has_frame_source():
             return
-        render = getattr(renderer, "render", None)
-        if not callable(render):
-            self._pump.stop_pump()
-            return
-        try:
-            ms = float(render())
-        except Exception as exc:  # pragma: no cover - driver/runtime dependent
+        width, height = self.physical_size()
+        ms, error = self._draw_once(int(width), int(height))
+        if error is not None:
             self._canvas_error = "render failed: {0}: {1}".format(
-                type(exc).__name__, exc)
+                type(error).__name__, error)
             self._pump.stop_pump()
             return
         self._frame_count += 1
@@ -303,6 +429,53 @@ class ViewportTab(QWidget):
         self.overlay.set_frame_ms(self.last_frame_ms())
         self.overlay.set_idle(False)
         self._last_activity = time.monotonic()
+
+    def _draw_once(self, width: int, height: int) -> Tuple[float, Optional[Exception]]:
+        """Produce exactly one frame, preferring the real presentation target.
+
+        Order matters.  ``ViewerRenderer.render()`` draws into the renderer's own
+        offscreen texture, so using it while a live canvas is on screen would
+        show nothing.  The canvas aware entry points come first:
+        ``render_to_canvas`` (dev2's documented draw handler, which presents
+        through the canvas and is what keeps the last image visible when the
+        pump stops), then ``render_to_view``, then a plain ``render()`` for an
+        injected headless renderer or the test double, and finally the
+        controller's own frame path when no renderer was injected at all.
+        """
+        renderer = self._renderer
+        canvas = self._canvas
+        if renderer is not None and canvas is not None:
+            to_canvas = getattr(renderer, "render_to_canvas", None)
+            if callable(to_canvas):
+                try:
+                    return float(to_canvas(canvas)), None
+                except Exception as exc:
+                    return 0.0, exc
+            to_view = getattr(renderer, "render_to_view", None)
+            if callable(to_view):
+                try:
+                    return float(to_view(canvas, width, height)), None
+                except Exception as exc:
+                    return 0.0, exc
+        if renderer is not None:
+            render = getattr(renderer, "render", None)
+            if not callable(render):
+                return 0.0, RuntimeError("renderer exposes no render()")
+            try:
+                return float(render()), None
+            except Exception as exc:
+                return 0.0, exc
+        if self._facade is not None:
+            try:
+                value = float(self._facade.render(width, height))
+            except Exception as exc:
+                return 0.0, exc
+            # A negative ms means the controller offered no frame path at all;
+            # report that instead of counting a frame that never happened.
+            if value < 0.0:
+                return 0.0, RuntimeError("controller offers no render path")
+            return value, None
+        return 0.0, RuntimeError("no renderer and no controller")
 
     def _camera_dirty(self) -> bool:
         value = getattr(self._camera, "dirty", None)
@@ -320,6 +493,10 @@ class ViewportTab(QWidget):
                 pass
 
     def _idle_elapsed(self) -> bool:
+        # With the stop switched off (requirement 4.4, and whenever a menu forces
+        # continuous rendering) the pump simply never gives up the frame budget.
+        if not self._idle_stop:
+            return False
         return (time.monotonic() - self._last_activity) * 1000.0 >= self._idle_ms
 
     # ------------------------------------------------------------- reporting
@@ -434,35 +611,96 @@ class ViewportTab(QWidget):
         return names
 
     # ------------------------------------------------------------------ camera
+    def _resolve_camera_path(self) -> str:
+        """Pick once how camera motion reaches the scene, then keep it.
+
+        The controller command path is preferred because it is the same code the
+        CLI runs (CONTRACT.md section 9.6), so GUI and CLI cannot drift apart.
+        Probing costs one zero delta orbit, which cannot change the view, and the
+        answer is cached: a controller whose camera command raises must not be
+        retried on every mouse move.
+        """
+        if self._camera_path is not None:
+            return self._camera_path
+        if self._facade is not None and callable(
+                getattr(self._facade, "drive_camera", None)):
+            try:
+                result = self._facade.drive_camera("orbit", [0.0, 0.0])
+            except Exception:
+                self._camera_path = "local"
+            else:
+                # "drive" means the controller command itself moved the camera;
+                # a bridge that had to fall back onto the camera object reports
+                # via=camera, and that difference belongs in the status line.
+                self._camera_path = ("drive" if isinstance(result, dict)
+                                     and result.get("via") != "camera" else "camera")
+            return self._camera_path
+        self._camera_path = "local"
+        return self._camera_path
+
+    def camera_path(self) -> str:
+        return self._resolve_camera_path()
+
+    def _drive(self, action: str, values: Sequence[float]) -> None:
+        path = self._resolve_camera_path()
+        if path == "drive":
+            try:
+                self._facade.drive_camera(action, [float(v) for v in values])
+            except Exception as exc:
+                self._switch_error = _error_text(exc)
+            self.mark_dirty()
+            return
+        mover = getattr(self._camera, action, None)
+        if action == "orbit" and not callable(mover):
+            # dev1's OrbitCamera spells this rotate(); both names are contract.
+            mover = getattr(self._camera, "rotate", None)
+        if callable(mover):
+            mover(*[float(v) for v in values])
+            self.mark_dirty()
+
     def fit_to_bounds(self) -> bool:
         bounds = None
         getter = getattr(self._facade, "bounds", None)
         if callable(getter):
-            bounds = getter()
+            try:
+                bounds = getter()
+            except Exception as exc:
+                self._switch_error = _error_text(exc)
+                bounds = None
+        if not bounds:
+            return False
+        if self._resolve_camera_path() == "drive":
+            try:
+                self._facade.drive_camera("fit", [])
+                self.mark_dirty()
+                return True
+            except Exception as exc:
+                self._switch_error = _error_text(exc)
         fitter = getattr(self._camera, "fit", None)
-        if bounds and callable(fitter):
-            fitter(bounds)
-            self.mark_dirty()
-            return True
-        return False
+        if not callable(fitter):
+            return False
+        try:
+            # dev1's camera fits from one bounds pair argument, dev4's fallback
+            # takes the two corners; the bridge adapter forwards whichever the
+            # underlying camera actually accepts.
+            try:
+                fitter(list(bounds[0]), list(bounds[1]))
+            except TypeError:
+                fitter(bounds)
+        except Exception as exc:
+            self._switch_error = _error_text(exc)
+            return False
+        self.mark_dirty()
+        return True
 
     def orbit(self, dx: float, dy: float) -> None:
-        mover = getattr(self._camera, "orbit", None)
-        if callable(mover):
-            mover(dx, dy)
-            self.mark_dirty()
+        self._drive("orbit", (dx, dy))
 
     def pan(self, dx: float, dy: float) -> None:
-        mover = getattr(self._camera, "pan", None)
-        if callable(mover):
-            mover(dx, dy)
-            self.mark_dirty()
+        self._drive("pan", (dx, dy))
 
     def zoom(self, delta: float) -> None:
-        mover = getattr(self._camera, "zoom", None)
-        if callable(mover):
-            mover(delta)
-            self.mark_dirty()
+        self._drive("zoom", (delta,))
 
     # ----------------------------------------------------------------- layout
     def _layout_corner(self) -> None:
@@ -594,7 +832,20 @@ class ViewportTab(QWidget):
             "canvas_error": self._canvas_error,
             "size": list(self.physical_size()),
             "overlay": self.overlay.values(),
+            "switches": self.switch_state(),
+            "idle_stop": self._idle_stop,
         }
+
+
+def _error_text(result: Any) -> str:
+    """One ASCII line describing a controller rejection, or "" for success.
+
+    The controller answers with a dict on success and raises for a refusal, so a
+    dict result clears the message and an exception becomes the status text.
+    """
+    if result is None or isinstance(result, dict):
+        return ""
+    return "{0}: {1}".format(type(result).__name__, result)
 
 
 class _Pump(QObject):
