@@ -24,7 +24,9 @@ Double sided
     ``twosided`` (case insensitive) is double sided, everything else is single
     sided. Readers therefore always see a bool and never re-derive it from the
     name; the resolver runs again for a parameter set that is installed later, so
-    an explicitly edited value is never overwritten.
+    an explicitly edited value is never overwritten. The edit entry point is
+    :meth:`MaterialTable.set_double_sided`, which stores a real bool, so a name
+    based inference can never undo what the user picked.
 """
 
 from __future__ import annotations
@@ -412,6 +414,27 @@ class MaterialTable(object):
     def set_alpha_clip(self, index, value):
         # type: (int, object) -> None
         self.params(index).alpha_clip = value
+
+    def set_double_sided(self, index, enabled):
+        # type: (int, Optional[bool]) -> bool
+        """Make one material's double sided answer explicit, without re-inferring it.
+
+        ``enabled`` goes through the same normalization as the constructor, so a real
+        bool from the UI checkbox and the CLI's ``material <i> double_sided on|off>``
+        both land on a bool, and an unusable value is refused with the same message.
+        The stored answer is then explicit, which means :meth:`_resolve_double_sided`
+        leaves it alone: a material named ``TwoSided_Material`` can be switched off,
+        and it stays off through a rebuild, a preset round trip and any later
+        ``set_params`` on a neighbouring row. ``None`` clears the explicit answer, so
+        the name rule answers that row again right away.
+
+        Returns the value that stands after the call, which is what the renderer and
+        the editor label must show, and is always the same answer
+        :meth:`double_sided` and ``materials[i].double_sided`` give.
+        """
+        params = self.params(index)
+        params.double_sided = enabled
+        return bool(params.resolve_double_sided(self._names[int(index)]))
 
     def map_path(self, index, kind):
         # type: (int, str) -> Optional[str]
