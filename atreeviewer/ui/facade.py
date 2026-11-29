@@ -236,6 +236,34 @@ def _clamp(v: float, lo: float, hi: float) -> float:
     return lo if v < lo else hi if v > hi else v
 
 
+def _as_int(value: Any, default: int = 0) -> int:
+    """Coerce anything numeric-looking to int, keeping ``default`` on failure."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return int(default)
+
+
+def _as_float(value: Any, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _positive(value: Any) -> Optional[int]:
+    """Index or ``None``.
+
+    The container stores "no instance" / "no mesh cluster" as the unsigned 32 bit
+    sentinel 0xFFFFFFFF (and dev1's reader hands back -1 for the same slot), so
+    both have to read as absent; a raw 4294967295 in a node box is noise.
+    """
+    number = _as_int(value, -1)
+    if number < 0 or number >= 0xFFFFFFFF:
+        return None
+    return number
+
+
 def _dot(a, b) -> float:
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
@@ -527,3 +555,615 @@ def human_ms(value: float) -> str:
 
 def distance3(a: Sequence[float], b: Sequence[float]) -> float:
     return math.sqrt(sum((float(a[i]) - float(b[i])) ** 2 for i in range(3)))
+
+
+# ---------------------------------------------------------------------------
+# controller bridge
+# ---------------------------------------------------------------------------
+
+#: Method names that make an object usable by the UI without any adaptation.
+#: ``loaded_path`` is checked separately because it is a property, not a method.
+FACADE_METHODS = (
+    "load",
+    "node_ids",
+    "node_info",
+    "representations",
+    "bounds",
+    "materials",
+    "set_material_map",
+    "set_alpha_clip",
+    "set_selection",
+    "selected_nodes",
+    "stats",
+)
+
+
+def satisfies_facade(candidate: Any) -> bool:
+    """True when ``candidate`` already exposes the ViewerFacade surface."""
+    if candidate is None:
+        return False
+    if not all(callable(getattr(candidate, name, None)) for name in FACADE_METHODS):
+        return False
+    return hasattr(candidate, "loaded_path")
+
+
+def wrap_controller(candidate: Any) -> Any:
+    """Return an object the UI can drive, adapting only where names differ.
+
+    A controller that already satisfies the facade (:class:`FakeController`, and
+    ``HeadlessController`` once the CONTRACT.md section 9.6 additions land) is
+    returned untouched, so the bridge never sits in the way of the real thing.
+    """
+    if candidate is None or satisfies_facade(candidate):
+        return candidate
+    return ControllerBridge(candidate)
+
+
+class ControllerBridge(object):
+    """Name and shape translation for a controller that lacks facade methods.
+
+    CONTRACT.md section 9.6 makes the controller the only programmatic facade and
+    says anything the UI needs must be added to the controller rather than
+    reimplemented in the UI.  This class therefore holds **no viewer logic**: it
+    never picks a representation, never decides a channel set, never derives a
+    material default.  It calls the controller's own accessor under whatever name
+    that controller happens to use and reshapes the returned dict or list so the
+    widgets read one consistent schema.  Anything it cannot serve comes back as
+    ``None`` or an empty list, so the widget disables that control instead of
+    guessing.
+
+    The bridge is scheduled to disappear as soon as the section 9.6 requests are
+    merged; each mapping below names the controller method that replaces it.
+    """
+
+    def __init__(self, controller: Any) -> None:
+        self._controller = controller
+        self._rows: Dict[int, Dict[str, Any]] = {}
+        self._parents: Dict[int, int] = {}
+        self._path: Optional[str] = None
+        self._listeners: List[Callable[[List[int]], None]] = []
+        #: Last controller-side failure, as ``"ExcName: message"``, or "".
+        self.last_error = ""
+
+    # ---------------------------------------------------------------- plumbing
+    @property
+    def target(self) -> Any:
+        """The wrapped controller, for tests and direct command dispatch."""
+        return self._controller
+
+    def unwrap(self) -> Any:
+        return self._controller
+
+    def _call(self, names: Sequence[str], *args: Any, **kwargs: Any) -> Any:
+        return facade_call(self._controller, names, *args, **kwargs)
+
+    def _call_safe(self, names: Sequence[str], *args: Any, **kwargs: Any) -> Any:
+        """Read-only call that must never reach a paint or click handler.
+
+        A controller defect (for instance dev4's ``dict(rep)`` on a
+        ``RepresentationId``) would otherwise take down the whole window.  The
+        message is kept in :attr:`last_error` so the status bar can show it and a
+        test can assert the degradation instead of a silent empty panel.
+        """
+        try:
+            return self._call(names, *args, **kwargs)
+        except Exception as exc:
+            self.last_error = "{0}: {1}".format(type(exc).__name__, exc)
+            return None
+
+    def _clear_cache(self) -> None:
+        self._rows = {}
+        self._parents = {}
+
+    # ------------------------------------------------------------------- asset
+    def load(self, path: str) -> Dict[str, Any]:
+        result = self._call(("load",), path)
+        if not isinstance(result, dict):
+            result = {}
+        self._clear_cache()
+        self._path = result.get("path") or self.loaded_path
+        return result
+
+    @property
+    def loaded_path(self) -> Optional[str]:
+        # Bridged name: HeadlessController keeps the session path in .path and
+        # repeats it in stats()["loaded"].
+        for attr in ("loaded_path", "path"):
+            value = getattr(self._controller, attr, None)
+            if value:
+                return str(value)
+        stats = self._call_safe(("stats", "summary")) or {}
+        return stats.get("loaded") or stats.get("path") or self._path
+
+    def summary(self) -> Dict[str, Any]:
+        return dict(self._call_safe(("summary",)) or {})
+
+    def stats(self) -> Dict[str, Any]:
+        return dict(self._call_safe(("stats", "summary")) or {})
+
+    def backends(self) -> Dict[str, Any]:
+        return dict(self._call_safe(("backends",)) or {})
+
+    def dispose(self) -> None:
+        self._call(("dispose",))
+
+    # --------------------------------------------------------------- hierarchy
+    def _row(self, node: int) -> Dict[str, Any]:
+        index = int(node)
+        row = self._rows.get(index)
+        if row is not None:
+            return row
+        fetched = self._call_safe(("node_row", "node_info", "describe_node"), index)
+        if isinstance(fetched, dict):
+            self._remember(index, fetched)
+        return fetched if isinstance(fetched, dict) else {}
+
+    def _remember(self, node: int, row: Dict[str, Any]) -> None:
+        self._rows[node] = row
+        for child in _child_ids(row):
+            self._parents[int(child)] = int(node)
+
+    def _ensure_rows(self) -> Dict[int, Dict[str, Any]]:
+        if self._rows:
+            return self._rows
+        # One bulk call beats one call per node on a 2300 node BVH.
+        bulk = self._call_safe(("nodes",), None)
+        items: Any = None
+        if isinstance(bulk, dict):
+            items = bulk.get("items")
+        elif isinstance(bulk, (list, tuple)):
+            items = bulk
+        for row in items or ():
+            if not isinstance(row, dict):
+                continue
+            key = first_of(row, ("node", "id"), None)
+            if key is None:
+                continue
+            self._remember(int(key), row)
+        return self._rows
+
+    def node_ids(self) -> List[int]:
+        rows = self._ensure_rows()
+        if rows:
+            return sorted(rows)
+        count = _as_int(self.summary().get("nodes"), 0)
+        return list(range(count)) if count > 0 else []
+
+    def node_info(self, node: int) -> Dict[str, Any]:
+        row = self._row(node)
+        index = int(node)
+        children = _child_ids(row)
+        if not self._rows:
+            self._ensure_rows()
+        return {
+            "id": index,
+            "parent": self._parents.get(index),
+            "children": children,
+            "is_leaf": bool(first_of(row, ("leaf", "is_leaf"), not children)),
+            "mip_level": _as_int(row.get("mip_level"), 0),
+            "lod_error": _as_float(row.get("lod_error"), 0.0),
+            "instance": _positive(row.get("instance")),
+            "part": _positive(first_of(row, ("mesh_cluster", "part"), None)),
+            "representation_count": _as_int(
+                first_of(row, ("representations", "representation_count"), 0), 0),
+            "representations": [],
+        }
+
+    def bounds(self) -> Optional[Tuple[Sequence[float], Sequence[float]]]:
+        # Bridged shape: the controller reports the corners as two flat summary
+        # keys while the facade returns the (min, max) pair.
+        summary = self.summary()
+        low = summary.get("bounds_min")
+        high = summary.get("bounds_max")
+        if low is not None and high is not None:
+            return (list(low), list(high))
+        pair = self._call_safe(("bounds",))
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            return (list(pair[0]), list(pair[1]))
+        return None
+
+    # --------------------------------------------------------- representations
+    def representations(self, node: int) -> List[Dict[str, Any]]:
+        reps = self._call_safe(("representations",), int(node)) or []
+        out: List[Dict[str, Any]] = []
+        for position, rep in enumerate(reps):
+            item = dict(rep) if isinstance(rep, dict) else _rep_fields(rep)
+            item.setdefault("node", int(node))
+            item.setdefault("index", position)
+            out.append(item)
+        if out:
+            return out
+        # Degraded path: dev4's representations() currently raises before it can
+        # return anything (it dict()-ifies a RepresentationId).  The controller
+        # still knows which cluster it would draw, so the picker shows that one
+        # entry instead of an empty list.  Nothing is decided here: the cluster
+        # comes from chosen_cluster() and the kind is read back out of the node
+        # row the controller produced.
+        return self._chosen_entry(node)
+
+    def _chosen_entry(self, node: int) -> List[Dict[str, Any]]:
+        cluster = self.chosen_cluster(node)
+        if cluster is None or cluster < 0:
+            return []
+        row = self._row(node)
+        kind = _cluster_kind(row, cluster)
+        return [{
+            "node": int(node),
+            "cluster": int(cluster),
+            "kind": kind,
+            "index": 0,
+            "label": "node {0} {1} cluster {2}".format(node, kind, cluster),
+            "lod_error": _as_float(row.get("lod_error"), 0.0),
+            "selected": True,
+            "from_controller_choice": True,
+        }]
+
+    def default_representation(self, node: int) -> Optional[Dict[str, Any]]:
+        """Ask the controller which representation the viewer shows by default.
+
+        CONTRACT.md section 9.5 assigns that rule to dev1's
+        ``AtreeResource.default_representation``.  The UI must not own it, so when
+        the controller does not expose it yet this falls back to the entry the
+        controller itself picked (``chosen_cluster``), never to a UI-side guess.
+        """
+        found = self._call_safe(("default_representation",), int(node))
+        if found is not None:
+            return _rep_fields(found) if not isinstance(found, dict) else dict(found)
+        entries = self.representations(node)
+        cluster = self.chosen_cluster(node)
+        if cluster is None:
+            return entries[0] if entries else None
+        for entry in entries:
+            if _as_int(entry.get("cluster"), -1) == cluster:
+                return entry
+        return entries[0] if entries else None
+
+    def chosen_cluster(self, node: int) -> Optional[int]:
+        value = self._call_safe(("chosen_cluster",), int(node))
+        return None if value is None else _as_int(value, -1)
+
+    def choose(self, node: int, ref: Any) -> Optional[Dict[str, Any]]:
+        return self._call(("choose", "pick"), int(node), ref)
+
+    def render_items(self) -> List[Any]:
+        # Bridged shape: the controller hands back dicts carrying a Geometry, the
+        # facade protocol is the (node, cluster, kind) triple the renderer wants.
+        out: List[Any] = []
+        for item in self._call_safe(("render_items",)) or []:
+            if isinstance(item, dict):
+                node = _as_int(first_of(item, ("node", "id"), -1), -1)
+                cluster = _as_int(item.get("cluster"), -1)
+                kind = str(first_of(item, ("kind",), "")
+                           or getattr(item.get("geometry"), "kind", "") or "")
+                if node >= 0 and cluster >= 0:
+                    out.append((node, cluster, kind))
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                out.append(tuple(item))
+        return out
+
+    # --------------------------------------------------------------- selection
+    def set_selection(self, nodes: Sequence[int]) -> List[int]:
+        result = self._call(("set_selection",), list(nodes))
+        return _selection_list(result, nodes)
+
+    def selected_nodes(self) -> List[int]:
+        return [int(v) for v in (self._call_safe(("selected_nodes",)) or [])]
+
+    def unselect(self, nodes: Sequence[int]) -> List[int]:
+        return _selection_list(self._call(("unselect",), list(nodes)), [])
+
+    def clear_selection(self) -> List[int]:
+        return _selection_list(self._call(("clear_selection",)), [])
+
+    def add_selection_listener(self, callback: Callable[[List[int]], None]) -> None:
+        if callback in self._listeners:
+            return
+        self._listeners.append(callback)
+        self._call(("add_listener",), self._forward_selection)
+
+    def _forward_selection(self, event: Any, payload: Any = None) -> None:
+        # The controller broadcasts every event name; the UI only wants selection.
+        if str(event) != "selection":
+            return
+        data = payload if isinstance(payload, dict) else {}
+        try:
+            nodes = [int(v) for v in (data.get("selected") or [])]
+        except Exception:  # pragma: no cover - a listener must not break a command
+            return
+        for callback in list(self._listeners):
+            callback(nodes)
+
+    # ---------------------------------------------------------------- channels
+    def available_channels(self, cluster: Optional[int] = None) -> List[str]:
+        # Bridged signature: section 9.2 froze available_channels(res,
+        # cluster=None); the controller wrapper still takes no argument, so both
+        # call shapes are tried and the cluster filter works the day dev4 adds it.
+        names = self._call_safe(("available_channels",), cluster)
+        if names is None:
+            names = self._call_safe(("available_channels",))
+        if names is None:
+            names = self.summary().get("channels") or []
+        return [str(name) for name in (names or [])]
+
+    def channel(self) -> str:
+        value = self._call_safe(("channel",))
+        return str(value or self.stats().get("channel") or "")
+
+    def set_channel(self, name: str) -> Optional[Dict[str, Any]]:
+        return self._call(("set_channel",), str(name))
+
+    # ------------------------------------------------------------------ camera
+    def camera(self) -> Any:
+        """The controller's own camera, renamed to the UI's verbs.
+
+        Returns ``None`` when no asset is loaded: the viewport then keeps its
+        fallback camera rather than talking to a camera that does not exist.
+        """
+        raw = getattr(self._controller, "camera", None)
+        if raw is None:
+            return None
+        if not hasattr(raw, "orbit") or not hasattr(raw, "state"):
+            return ControllerCameraAdapter(raw)
+        return raw
+
+    def camera_state(self) -> Dict[str, Any]:
+        state = self._call_safe(("camera_state",))
+        if not state:
+            # Bridged shape: dev4's camera_state() still calls a state() method
+            # the core camera does not have yet, so read the adapter directly.
+            camera = self.camera()
+            getter = getattr(camera, "state", None)
+            state = getter() if callable(getter) else {}
+        return dict(state or {})
+
+    def drive_camera(self, action: str, args: Sequence[float]) -> Optional[Dict[str, Any]]:
+        result = self._call_safe(("drive_camera",), str(action),
+                                 [float(v) for v in args])
+        if result is not None:
+            return result
+        # dev4's drive_camera is the single command path for camera moves; while
+        # it raises, the same verbs are applied to the controller's camera object,
+        # which keeps
+        # one camera in play instead of silently switching to a UI only one.
+        camera = self.camera()
+        if camera is None:
+            return None
+        values = [float(v) for v in args]
+        mover = getattr(camera, str(action), None)
+        if not callable(mover):
+            return None
+        try:
+            if action in ("orbit", "pan"):
+                mover(*values[:2])
+            elif action == "zoom":
+                mover(values[0] if values else 0.0)
+            elif action == "fit":
+                bounds = self.bounds()
+                if bounds is None:
+                    return None
+                mover(bounds[0], bounds[1])
+            else:
+                return None
+        except TypeError:
+            return None
+        except Exception:
+            return None
+        state = getattr(camera, "state", None)
+        result = dict(state()) if callable(state) else {}
+        # Tagged so the viewport can tell "the CLI command worked" from "the
+        # bridge had to drive the camera object directly" and report which one.
+        result.setdefault("via", "camera")
+        return result
+
+    # --------------------------------------------------------------- materials
+    def materials(self) -> List[Dict[str, Any]]:
+        rows = self._call_safe(("materials",))
+        if rows is None:
+            listed = self._call_safe(("material_list",))
+            if isinstance(listed, dict):
+                rows = listed.get("items")
+            elif listed is None:
+                rows = self._call_safe(("material_table",))
+        out: List[Dict[str, Any]] = []
+        for position, row in enumerate(rows or ()):
+            data = dict(row) if isinstance(row, dict) else {}
+            data.setdefault("index", position)
+            # ``double_sided`` is dev1's resolved field name (section 9.5); the
+            # bridge only renames, it never derives the value from the material
+            # name, because that rule belongs to dev1's MaterialTable.
+            if "double_sided" not in data and "two_sided" in data:
+                data["double_sided"] = data["two_sided"]
+            out.append(data)
+        return out
+
+    def set_material_map(self, index: int, kind: str, path: str) -> Dict[str, Any]:
+        slot = "normal" if str(kind) in ("normal", "normal_map") else "bc"
+        result = self._call(("set_material_map",), int(index), slot, str(path))
+        return result if isinstance(result, dict) else {}
+
+    def clear_material_map(self, index: int, kind: str) -> Dict[str, Any]:
+        slot = "normal" if str(kind) in ("normal", "normal_map") else "bc"
+        result = self._call(("clear_material_map",), int(index), slot)
+        if result is None:
+            result = self._call(("set_material_map",), int(index), slot, "")
+        return result if isinstance(result, dict) else {}
+
+    def set_alpha_clip(self, index: int, value: float) -> Dict[str, Any]:
+        result = self._call(("set_alpha_clip",), int(index), float(value))
+        return result if isinstance(result, dict) else {}
+
+    def set_double_sided(self, index: int, enabled: bool) -> Optional[Dict[str, Any]]:
+        return self._call(("set_double_sided", "set_two_sided"), int(index), bool(enabled))
+
+    # ------------------------------------- render switches (section 5 overlay)
+    def voxel_backends(self) -> List[str]:
+        found = self._call_safe(("voxel_backends",))
+        return [str(name) for name in found] if found else []
+
+    def voxel_backend(self) -> str:
+        return str(self._call_safe(("voxel_backend",)) or self.stats().get("voxel_backend") or "")
+
+    def set_voxel_backend(self, name: str) -> Optional[Dict[str, Any]]:
+        return self._call(("set_voxel_backend",), str(name))
+
+    def debug_layers(self) -> List[str]:
+        found = self._call_safe(("debug_layers",))
+        return [str(name) for name in found] if found else []
+
+    def debug_state(self) -> Dict[str, bool]:
+        found = self._call_safe(("debug_state", "debug_layers_state"))
+        if not isinstance(found, dict):
+            return {}
+        return dict((str(key), bool(value)) for key, value in found.items())
+
+    def set_debug_layer(self, layer: str, enabled: bool) -> Optional[Dict[str, Any]]:
+        return self._call(("set_debug_layer",), str(layer), bool(enabled))
+
+    def color_modes(self) -> List[str]:
+        found = self._call_safe(("color_modes", "vertex_color_modes"))
+        return [str(name) for name in found] if found else []
+
+    def color_mode(self) -> str:
+        value = self._call_safe(("color_mode", "vertex_color_mode"))
+        return str(value or self.stats().get("vertex_color_mode") or "")
+
+    def set_color_mode(self, mode: str) -> Optional[Dict[str, Any]]:
+        return self._call(("set_color_mode", "set_vertex_color_mode"), str(mode))
+
+    # ------------------------------------------------ tabs and layout parity
+    def set_layout(self, mode: str) -> Optional[Dict[str, Any]]:
+        return self._call(("set_layout",), str(mode))
+
+    def tab_list(self) -> List[Dict[str, Any]]:
+        return list(self._call_safe(("tab_list",)) or [])
+
+    # ------------------------------------------------------------ frame drawing
+    def render(self, width: int, height: int) -> float:
+        """Draw one frame and return its CPU wall clock milliseconds.
+
+        Tried in order: the canvas aware entry point requested in section 9.6
+        (``render_to_target``), then the CLI ``render`` command.  A negative
+        return means the controller offered no frame path at all, which the
+        viewport reports instead of faking a frame.
+        """
+        result = self._call(("render_to_target",), int(width), int(height))
+        if result is None:
+            result = self._call(("render",), int(width), int(height))
+        if result is None:
+            return -1.0
+        if isinstance(result, dict):
+            return _as_float(first_of(result, ("ms", "gpu_ms"), 0.0), 0.0)
+        return _as_float(result, 0.0)
+
+    def last_frame_ms(self) -> float:
+        value = self._call_safe(("last_frame_ms",))
+        if value is None:
+            stats = self.stats()
+            value = (stats.get("command_ms") or {}).get("render")
+            if value is None:
+                value = stats.get("last_render_ms")
+        return _as_float(value, 0.0)
+
+
+def _child_ids(row: Dict[str, Any]) -> List[int]:
+    kids = row.get("children")
+    if isinstance(kids, (list, tuple)):
+        return [int(v) for v in kids if _as_int(v, -1) >= 0]
+    return [int(v) for v in (row.get("child0"), row.get("child1"))
+            if _as_int(v, -1) >= 0]
+
+
+def _rep_fields(rep: Any) -> Dict[str, Any]:
+    """Read a RepresentationId, or any object, by attribute and never by index."""
+    out: Dict[str, Any] = {}
+    for name in ("node", "cluster", "kind", "label", "lod_error", "is_voxel",
+                 "space", "selected", "index"):
+        if hasattr(rep, name):
+            out[name] = getattr(rep, name)
+    return out
+
+
+def _cluster_kind(row: Dict[str, Any], cluster: int) -> str:
+    """Label an already chosen cluster as mesh, voxel or unknown.
+
+    The cluster itself is the controller's decision; this only reads the node row
+    to name it, so no representation rule moves into the UI.
+    """
+    if cluster < 0:
+        return "unknown"
+    if _positive(row.get("mesh_cluster")) == cluster:
+        return "mesh"
+    if _positive(row.get("part")) == cluster:
+        return "mesh"
+    for value in row.get("voxel_clusters") or ():
+        if _as_int(value, -1) == cluster:
+            return "voxel"
+    return "unknown"
+
+
+class ControllerCameraAdapter(object):
+    """Expose the controller's camera under the names the viewport uses.
+
+    dev1's ``core.camera.OrbitCamera`` rotates through ``rotate``, answers
+    ``to_dict`` and fits from one bounds pair, while dev4's fallback camera and
+    the UI protocol use ``orbit``, ``state`` and ``fit(min, max)``.  Only the
+    names differ, so this forwards; the camera object stays the controller's and
+    the renderer keeps seeing the same instance the mouse moves.
+    """
+
+    def __init__(self, camera: Any) -> None:
+        self._camera = camera
+        self.moves = 0
+
+    def underlying(self) -> Any:
+        return self._camera
+
+    def _send(self, names: Sequence[str], *args: Any) -> Any:
+        for name in names:
+            method = getattr(self._camera, name, None)
+            if callable(method):
+                try:
+                    return method(*args)
+                except TypeError:
+                    continue
+        return None
+
+    def orbit(self, dx: float, dy: float) -> bool:
+        self.moves += 1
+        return self._send(("orbit", "rotate"), float(dx), float(dy)) is not None
+
+    def pan(self, dx: float, dy: float) -> bool:
+        self.moves += 1
+        return self._send(("pan",), float(dx), float(dy)) is not None
+
+    def zoom(self, delta: float) -> bool:
+        self.moves += 1
+        return self._send(("zoom",), float(delta)) is not None
+
+    def fit(self, bounds_min: Sequence[float],
+            bounds_max: Sequence[float]) -> bool:
+        if self._send(("fit",), (list(bounds_min), list(bounds_max))) is not None:
+            return True
+        return self._send(("fit",), list(bounds_min), list(bounds_max)) is not None
+
+    def state(self) -> Dict[str, Any]:
+        raw = self._send(("state", "to_dict")) or {}
+        if not isinstance(raw, dict):
+            return {}
+        return dict(raw)
+
+    def __getattr__(self, name: str) -> Any:
+        # Anything the UI asks for that this adapter does not know (view_matrix,
+        # projection_matrix, aspect, ...) is answered by the real camera, so the
+        # renderer can keep using its own object through the adapter.
+        return getattr(self._camera, name)
+
+
+def _selection_list(result: Any, fallback: Sequence[int]) -> List[int]:
+    if isinstance(result, dict):
+        chosen = result.get("selected")
+        if chosen is not None:
+            return [int(v) for v in chosen]
+    if isinstance(result, (list, tuple)):
+        return [int(v) for v in result]
+    return [int(v) for v in fallback]
