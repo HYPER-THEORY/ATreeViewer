@@ -24,14 +24,14 @@ from __future__ import annotations
 import os
 from typing import Any, Dict, List, Optional, Sequence
 
-from PySide6.QtCore import QSettings, Qt, Signal
+from PySide6.QtCore import QEvent, QSettings, Qt, Signal
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QMainWindow, QMessageBox, QToolBar, QWidget,
 )
 
 from .dock_manager import DockManager, LAYOUT_MODES, ascii_slug
-from .facade import FakeController, assets_dir, facade_call
+from .facade import FakeController, assets_dir, facade_call, wrap_controller
 from .hierarchy_graph import HierarchyGraphTab
 from .material_editor import MaterialEditorTab
 from .representation_picker import RepresentationPicker
@@ -60,9 +60,16 @@ class MainWindow(QMainWindow):
                  restore_layout: bool = True, title: str = "ATreeViewer",
                  parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self._controller: Any = controller if controller is not None else FakeController(0)
+        # A controller that already speaks the facade (FakeController, and
+        # HeadlessController once the section 9.6 additions land) is used as is;
+        # anything else is name translated, never logic copied.
+        self._controller: Any = wrap_controller(
+            controller if controller is not None else FakeController(0))
         self._loaded_path: Optional[str] = None
         self._last_error = ""
+        self._status_log: List[str] = []
+        self._viewport_error = ""
+        self._disposed = False
         self._layout_restored = False
         self._restore_layout = bool(restore_layout)
         self._tabs: Dict[str, str] = {}       # kind -> tab id (single per kind)
@@ -86,6 +93,10 @@ class MainWindow(QMainWindow):
         self._build_menus()
         self._build_toolbar()
         self._build_status()
+        # The viewport exists from the first frame, not only after a load: the
+        # contract (section 9.2) makes the canvas lifetime a startup concern, and
+        # an empty window still has to be able to present, resize and tear down.
+        self.add_tab("viewport", TAB_KINDS["viewport"][1])
 
     # ------------------------------------------------------------------ setup
     def _build_actions(self) -> None:
@@ -142,6 +153,24 @@ class MainWindow(QMainWindow):
         layout_menu = bar.addMenu("Layout")
         for mode in LAYOUT_MODES:
             layout_menu.addAction(self.action_layouts[mode])
+
+        self.render_menu = bar.addMenu("Render")
+        self.action_fit_view = QAction("Fit view", self)
+        self.action_fit_view.setShortcut(QKeySequence("F"))
+        self.action_fit_view.triggered.connect(self._on_fit_view)
+        self.render_menu.addAction(self.action_fit_view)
+        self.channel_menu = self.render_menu.addMenu("Channel")
+        self.backend_menu = self.render_menu.addMenu("Voxel backend")
+        self.color_menu = self.render_menu.addMenu("Vertex color")
+        self.layers_menu = self.render_menu.addMenu("Debug layers")
+        self.action_continuous = QAction("Stop rendering when still", self)
+        self.action_continuous.setCheckable(True)
+        self.action_continuous.setChecked(True)
+        self.action_continuous.triggered.connect(self._on_idle_stop)
+        self.render_menu.addAction(self.action_continuous)
+        self.render_menu.addSeparator()
+        self.render_menu.aboutToShow.connect(self.refresh_render_menu)
+        self._render_actions: Dict[str, List[QAction]] = {}
 
         tab_menu = bar.addMenu("Tabs")
         for kind in ("hierarchy", "viewport", "material"):
@@ -202,6 +231,115 @@ class MainWindow(QMainWindow):
             if panel is not None:
                 action.setChecked(panel.isVisible())
 
+    # ---------------------------------------------------------- render menu
+    def refresh_render_menu(self) -> None:
+        """Rebuild the Render submenus from whatever the controller reports.
+
+        The viewport tab owns the switch surface, so the menu reads its live
+        capability lists instead of asking the controller a second time.  An
+        empty list means the controller exposes no such accessor and the submenu
+        says so rather than offering a control that does nothing.
+        """
+        tab = self._viewport
+        groups: Dict[str, List[QAction]] = {}
+        for key, menu in (("channel", self.channel_menu),
+                          ("backend", self.backend_menu),
+                          ("color", self.color_menu),
+                          ("layers", self.layers_menu)):
+            menu.clear()
+            if tab is None:
+                menu.addAction("(no viewport)").setEnabled(False)
+                continue
+            names, current, state = self._render_options(key, tab)
+            if not names:
+                menu.addAction("(not offered by controller)").setEnabled(False)
+                continue
+            for name in names:
+                text = str(name)
+                action = QAction(text, menu)
+                action.setCheckable(True)
+                if key == "layers":
+                    action.setChecked(bool(state.get(text, False)))
+                else:
+                    action.setChecked(text == str(current))
+                action.triggered.connect(
+                    lambda _checked=False, key=key, name=text:
+                    self._apply_render_option(key, name))
+                menu.addAction(action)
+            groups[key] = list(menu.actions())
+        self._render_actions = groups
+        if tab is not None:
+            self.action_continuous.blockSignals(True)
+            self.action_continuous.setChecked(tab.idle_stop_enabled())
+            self.action_continuous.blockSignals(False)
+
+    def _render_options(self, key: str, tab: Any):
+        """(names, current, layer_state) for one submenu, all controller-fed."""
+        values = tab.controls.values()
+        if key == "channel":
+            return tab.available_channels(), tab.channel(), {}
+        if key == "backend":
+            return _menu_items(values.get("backends")), values.get("backend"), {}
+        if key == "color":
+            return _menu_items(values.get("color_modes")), values.get("color_mode"), {}
+        return values.get("layer_names") or [], "", values.get("layers") or {}
+
+    def render_menu_state(self) -> Dict[str, Any]:
+        """Checkable state of the Render menu, for tests and bug reports.
+
+        All four groups are always present; an empty dict means the controller
+        exposed no accessor for it, which is a different fact from "no entries".
+        """
+        out: Dict[str, Any] = {}
+        for key, actions in self._render_actions.items():
+            out[key] = {str(action.text()): bool(action.isChecked())
+                        for action in actions}
+        for key in ("channel", "backend", "color", "layers"):
+            out.setdefault(key, {})
+        out["idle_stop"] = bool(self.action_continuous.isChecked())
+        return out
+
+    def _apply_render_option(self, key: str, name: str) -> None:
+        """Route one menu choice through the viewport and the controller."""
+        tab = self._viewport
+        if tab is None:
+            self.report_status("no viewport tab")
+            return
+        if key == "channel":
+            if not tab.set_channel(name):
+                self.report_status("channel '%s' refused by controller" % name)
+                self.refresh_render_menu()
+                return
+            self.report_status("channel: %s" % name, 4000)
+            self._push_selection()
+            return
+        if key == "backend":
+            error = tab.select_backend(name)
+            self.report_status(error or ("voxel backend: %s" % name))
+        elif key == "color":
+            error = tab.select_color_mode(name)
+            self.report_status(error or ("vertex color: %s" % name))
+        else:
+            wanted = not bool(tab.controls.layer_state().get(name, False))
+            error = tab.toggle_layer(name, wanted)
+            self.report_status(error or ("debug layer %s: %s"
+                                         % (name, "on" if wanted else "off")))
+        self.refresh_render_menu()
+
+    def _on_idle_stop(self, checked: bool) -> None:
+        if self._viewport is not None:
+            self._viewport.set_idle_stop_enabled(bool(checked))
+        self.report_status("stop rendering when still: %s"
+                           % ("on" if checked else "off"), 4000)
+
+    def _on_fit_view(self) -> None:
+        if self._viewport is None:
+            return
+        if self._viewport.fit_to_bounds():
+            self.report_status("viewport fitted to asset bounds", 3000)
+        else:
+            self.report_status("fit view: no bounds from controller", 3000)
+
     # ------------------------------------------------------------- controller
     @property
     def controller(self) -> Any:
@@ -209,16 +347,43 @@ class MainWindow(QMainWindow):
 
     def set_controller(self, controller: Any) -> None:
         """Swap the facade (used when dev4's real controller arrives)."""
-        if controller is None or controller is self._controller:
+        wrapped = wrap_controller(controller)
+        if wrapped is None or wrapped is self._controller:
             return
-        self._controller = controller
+        self._controller = wrapped
         for widget in (self._graph, self._viewport, self._materials, self._picker):
             if widget is not None:
                 binder = getattr(widget, "set_controller", None)
                 if callable(binder):
-                    binder(controller)
+                    binder(wrapped)
         if self._loaded_path:
             self.open_path(self._loaded_path)
+        self.refresh_render_menu()
+
+    # ----------------------------------------------------------- status report
+    def report_status(self, message: str, timeout_ms: int = 8000) -> str:
+        """Show one ASCII line in the status bar and keep it in the log."""
+        text = str(message).strip()
+        if not text:
+            return ""
+        self.statusBar().showMessage(text, int(timeout_ms))
+        self._status_log.append(text)
+        del self._status_log[:-24]
+        return text
+
+    def status_messages(self) -> List[str]:
+        """Recent status lines, oldest first (tests assert on degradation)."""
+        return list(self._status_log)
+
+    def controller_error(self) -> str:
+        """A controller side failure the bridge swallowed on a read."""
+        value = getattr(self._controller, "last_error", "")
+        if callable(value):
+            try:
+                value = value()
+            except Exception:
+                return ""
+        return str(value or "")
 
     # ------------------------------------------------------------------- tabs
     def add_tab(self, kind: str, title: Optional[str] = None) -> QWidget:
@@ -378,8 +543,23 @@ class MainWindow(QMainWindow):
             self._viewport.fit_to_bounds()
         if self._materials is not None:
             self._materials.refresh()
+        self._select_root_by_default()
         self._update_status()
         self._push_selection()
+        self.refresh_render_menu()
+
+    def _select_root_by_default(self) -> None:
+        """Select the first node of a fresh asset so it renders without a click.
+
+        The representation itself is never decided here: the picker asks the
+        controller for its default (CONTRACT.md section 9.5), this only supplies
+        the node id.
+        """
+        if self._graph is None or self.selected_nodes:
+            return
+        node_ids = facade_call(self._controller, ("node_ids", "nodes")) or []
+        root = int(node_ids[0]) if node_ids else 0
+        self._graph.set_selected_nodes([root])
 
     def _update_status(self) -> None:
         stats = facade_call(self._controller, ("stats", "summary"), ) or {}
@@ -392,6 +572,22 @@ class MainWindow(QMainWindow):
             name or "no file", nodes, len(self.docks.tab_ids()),
             self.docks.layout_mode())
         self.statusBar().showMessage(message)
+        self._surface_viewport_error()
+
+    def _surface_viewport_error(self) -> str:
+        """Put the viewport's frame failure in the status bar, once per change.
+
+        A controller that refuses the frame leaves a black viewport, which reads as
+        a UI bug unless the reason is visible; repeating the same line every frame
+        would be noise, so only a changed message is reported.
+        """
+        if self._viewport is None:
+            return ""
+        error = self._viewport.canvas_error() or self._viewport.switch_error()
+        if error and error != self._viewport_error:
+            self._viewport_error = error
+            self.report_status(error)
+        return error
 
     def loaded_path(self) -> Optional[str]:
         return self._loaded_path
@@ -545,7 +741,46 @@ class MainWindow(QMainWindow):
         self.open_path(path)
 
     # ------------------------------------------------------------- lifecycle
-    def closeEvent(self, event) -> None:  # noqa: N802 - Qt naming
+    def dispose(self) -> None:
+        """Release every owned widget once, in the order that exits cleanly.
+
+        CONTRACT.md section 9.2: a ``rendercanvas`` Qt widget still parented when
+        the interpreter unwinds segfaults the process (exit 139), so the canvas
+        has to be released before the window itself goes away.  ``atreeviewer.app``
+        calls this from its teardown path; closing the window by hand runs the
+        same code through :meth:`closeEvent`.
+        """
+        if self._disposed:
+            return
+        self._disposed = True
+        self._release_widgets()
+        try:
+            self.close()
+        except Exception:  # pragma: no cover - defensive
+            pass
+        self._delete_widgets()
+
+    def _delete_widgets(self) -> None:
+        """Return the widget tree to Qt and flush the deferred delete events.
+
+        ``deleteLater()`` is only honoured from a running event loop, but the
+        bootstrap path and the headless tests tear the window down without ever
+        entering ``exec()``, so the posted events are flushed explicitly here.
+        That keeps the canvases from outliving the renderer that owns them and
+        keeps the process free of leaked top level windows at exit.
+        """
+        try:
+            self.deleteLater()
+            app = QApplication.instance()
+            if app is not None:
+                app.sendPostedEvents(None, QEvent.DeferredDelete)
+        except Exception:  # pragma: no cover - defensive
+            pass
+
+    def is_disposed(self) -> bool:
+        return self._disposed
+
+    def _release_widgets(self) -> None:
         self.docks.persist()
         for widget in (self._viewport, self._materials, self._graph, self._picker):
             dispose = getattr(widget, "dispose", None)
@@ -562,6 +797,12 @@ class MainWindow(QMainWindow):
                 dispose()
             except Exception:  # pragma: no cover
                 pass
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        was = self._disposed
+        self._disposed = True
+        if not was:
+            self._release_widgets()
         super().closeEvent(event)
 
     def snapshot(self) -> Dict[str, Any]:
@@ -577,6 +818,8 @@ class MainWindow(QMainWindow):
                              if self._viewport else []),
             "viewport": self._viewport.snapshot() if self._viewport else {},
             "graph": self._graph.scene_stats() if self._graph else {},
+            "render_menu": self.render_menu_state(),
+            "status": self.status_messages(),
             "error": self._last_error,
         }
 
@@ -631,3 +874,8 @@ def _layout_label(mode: str) -> str:
         "split_v": "Split vertical",
         "grid": "Grid",
     }.get(mode, ascii_slug(mode, mode))
+
+
+def _menu_items(names: Any) -> List[str]:
+    """Combo item list minus the disabled placeholder, ready for a submenu."""
+    return [str(name) for name in (names or ()) if str(name) not in ("", "-")]
