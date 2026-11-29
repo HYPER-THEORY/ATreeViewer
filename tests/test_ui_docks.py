@@ -44,7 +44,8 @@ from atreeviewer.ui.dock_manager import (  # noqa: E402
 )
 from atreeviewer.ui.facade import (  # noqa: E402
     FallbackOrbitCamera, FakeController, FakeRenderer,
-    controller_target, default_available_channels,
+    channel_reason, controller_target, default_available_channels,
+    describe_available_channels,
 )
 from atreeviewer.ui.hierarchy_graph import (  # noqa: E402
     MAX_ZOOM, MIN_ZOOM, ZOOM_STEP, HierarchyGraph, HierarchyGraphTab,
@@ -1249,20 +1250,53 @@ class TestViewportTab(unittest.TestCase):
         self.assertEqual(self.renderer.channels[-1], "uv0")
 
     def test_available_channels_from_capabilities(self):
-        names = default_available_channels({"has_tangents": False,
-                                           "has_vertex_colors": False,
-                                           "num_tex_coords": 1})
-        self.assertEqual(names, ["shade", "vertex_normal", "uv0"])
-        rich = default_available_channels({"has_tangents": True,
-                                          "has_vertex_colors": True,
-                                          "num_tex_coords": 4,
-                                          "base_color_map": "a.png",
-                                          "normal_map": "b.png"})
+        """The dropdown list is dev2's table, not a second copy of its rules.
+
+        ``facade.default_available_channels`` used to mirror
+        ``render.channels.available_channels`` by hand and had already drifted: it offered
+        ``uv0`` even for an asset with no UV set, and it ignored the material table that
+        decides the two map channels.  Both copies cannot be right, so the ui half now
+        delegates and this case pins the delegation instead of a spelling.
+        """
+        from atreeviewer.render import channels
+        bare = {"has_tangents": False, "has_vertex_colors": False, "num_tex_coords": 1}
+        names = default_available_channels(bare)
+        self.assertEqual(names, list(channels.available_channels(bare)))
+        # No material information is reachable from this dict, so the two map channels stay
+        # listed as degrading entries (CONTRACT.md section 5) while the uv sets the asset
+        # does not have are gone.
+        self.assertEqual(names, ["shade", "vertex_normal", "uv0", "base_color",
+                                "detailed_normal"])
+        self.assertNotIn("vertex_tangent", names)
+        self.assertNotIn("uv1", names)
+        rich_flags = {"has_tangents": True,
+                      "has_vertex_colors": True,
+                      "num_tex_coords": 4,
+                      "base_color_map": "a.png",
+                      "normal_map": "b.png"}
+        rich = default_available_channels(rich_flags)
         self.assertEqual(rich, ["shade", "vertex_normal", "vertex_tangent",
                                "vertex_color", "uv0", "uv1", "uv2", "uv3",
                                "base_color", "detailed_normal"])
-        self.assertNotIn("vertex_tangent", names)
-        self.assertNotIn("uv1", names)
+        self.assertEqual(rich, list(channels.available_channels(rich_flags)))
+        # A table that exists but assigns nothing is the case the local copy could not
+        # express, and it has to hide the channel instead of painting flat white.
+        no_maps = default_available_channels(dict(bare, num_tex_coords=2, materials=[]))
+        self.assertEqual(no_maps, ["shade", "vertex_normal", "uv0", "uv1"])
+        one_map = default_available_channels(dict(
+            bare, num_tex_coords=2,
+            materials=[{"name": "bark", "base_color_map": "bark.png"}]))
+        self.assertEqual(one_map, ["shade", "vertex_normal", "uv0", "uv1", "base_color"])
+        self.assertNotIn("detailed_normal", one_map)
+        # The same rows the CLI ``channel`` command answers with, so a menu entry the user
+        # cannot pick comes with the renderer's own reason rather than a ui invented one.
+        self.assertEqual([row["name"] for row in describe_available_channels(bare)],
+                         [row["name"] for row in channels.describe_channels(bare)])
+        self.assertEqual(channel_reason(dict(bare, num_tex_coords=2), "uv2"),
+                         "asset has only 2 UV set(s)")
+        self.assertEqual(channel_reason(bare, "vertex_tangent"),
+                         "asset stream carries no tangents")
+        self.assertEqual(channel_reason(bare, "shade"), "")
 
     def test_mouse_maps_to_orbit_camera(self):
         camera = FallbackOrbitCamera()

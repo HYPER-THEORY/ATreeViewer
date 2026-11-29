@@ -19,7 +19,7 @@ import math
 import os
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:  # Python 3.8+ has Protocol in typing, keep a soft fallback anyway.
     from typing import Protocol
@@ -1031,38 +1031,66 @@ class FakeRenderer:
         self.disposed = True
 
 
-def default_available_channels(flags: Dict[str, Any]) -> List[str]:
-    """Channel list for an asset capability dict.
+def channel_authority():
+    """``atreeviewer.render.channels``, imported at call time.
 
-    Mirrors ``atreeviewer.render.channels.available_channels`` so the viewport
-    dropdown can be built before dev2 lands.  The real function is preferred at
-    integration time; keeping the fallback here means the UI never has to import
-    ``atreeviewer.render`` at module scope.
+    The layering rule at the top of this module forbids a module scope import of
+    ``atreeviewer.render``, and the table that decides which visualization channels an
+    asset can show belongs to dev2 (CONTRACT.md section 4 freezes the names, section 9.2
+    the availability rules).  A function level import satisfies both: the ui still never
+    depends on ``render`` when it is imported, and it never keeps its own copy of the
+    rules.  Returns ``None`` only if the module cannot be reached at all, which the
+    callers below degrade from rather than raising inside a widget.
     """
-    out = ["shade", "uv0"]
-    if flags.get("has_tangents"):
-        out.append("vertex_tangent")
-    if flags.get("has_vertex_colors"):
-        out.append("vertex_color")
-    for index in range(1, int(flags.get("num_tex_coords", 0) or 0)):
-        out.append("uv{0}".format(index))
-    out.append("vertex_normal")
-    if flags.get("base_color_map"):
-        out.append("base_color")
-    if flags.get("normal_map"):
-        out.append("detailed_normal")
-    return _order_channels(out)
+    try:
+        from atreeviewer.render import channels
+    except Exception:
+        return None
+    return channels
 
 
-_CHANNEL_ORDER = (
-    "shade", "vertex_normal", "vertex_tangent", "vertex_color",
-    "uv0", "uv1", "uv2", "uv3", "base_color", "detailed_normal",
-)
+def default_available_channels(flags: Dict[str, Any], cluster: Any = None) -> List[str]:
+    """Channel list for an asset capability dict, from the authoritative table.
+
+    Delegates to ``atreeviewer.render.channels.available_channels``, which documents the
+    flags it reads (``has_tangents``, ``has_vertex_colors``, ``num_tex_coords``) and accepts
+    a plain mapping, and owns the material map rules as well: pass the controller's
+    ``base_color_map``/``normal_map`` entries or a ``materials`` table in ``flags`` and the
+    two map channels appear or disappear exactly as the renderer would honour them.
+    ``cluster`` (a cluster id, a ``RepresentationId`` or a ``Geometry``) scopes the list to
+    the representation the dropdown is being built for.
+
+    The fallback for a tree without ``atreeviewer.render`` is the pair ``channels.py``
+    itself calls unconditional -- ``shade`` and ``vertex_normal``, which every representation
+    carries decoded normals for.  Nothing else is guessed here, because a second copy of the
+    rules is what let this function drift from the table it mirrored.
+    """
+    channels = channel_authority()
+    if channels is None:  # pragma: no cover - only a broken tree reaches this
+        return ["shade", "vertex_normal"]
+    return list(channels.available_channels(flags, cluster))
 
 
-def _order_channels(names: Iterable[str]) -> List[str]:
-    unique = set(names)
-    return [n for n in _CHANNEL_ORDER if n in unique]
+def describe_available_channels(flags: Dict[str, Any],
+                               cluster: Any = None) -> List[Dict[str, Any]]:
+    """Every channel, whether this asset can show it, and why not.
+
+    The CLI's ``channel`` command answers with this shape (CONTRACT.md section 4), so the
+    viewport's "why is ``uv2`` missing" report comes from the same rows instead of a second
+    set of reasons written here.  Delegates to ``channels.describe_channels``.
+    """
+    channels = channel_authority()
+    if channels is None:  # pragma: no cover - only a broken tree reaches this
+        return []
+    return [dict(row) for row in channels.describe_channels(flags, cluster)]
+
+
+def channel_reason(flags: Dict[str, Any], name: str, cluster: Any = None) -> str:
+    """Why ``name`` is or is not offerable, or ``""`` when the table is unreachable."""
+    for row in describe_available_channels(flags, cluster):
+        if row.get("name") == name:
+            return str(row.get("reason") or "")
+    return ""
 
 
 def human_ms(value: float) -> str:

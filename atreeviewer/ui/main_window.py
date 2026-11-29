@@ -868,6 +868,22 @@ class MainWindow(QMainWindow):
             self._layout_restored = True
             self.docks.restore()
 
+    def _material_table_for_flags(self):
+        """The controller's material table, or ``None`` when there is nothing to read.
+
+        ``None`` is a real answer and has to stay distinguishable from an empty table: it is
+        what tells ``render.channels.map_presence`` the UI has no material information at all,
+        as opposed to a session where every material simply has no texture assigned.
+        """
+        getter = getattr(self._controller, "materials", None)
+        if not callable(getter):
+            return None
+        try:
+            table = getter()
+        except Exception:  # pragma: no cover - controller specific
+            return None
+        return table if table else None
+
     def _has_materials(self) -> bool:
         getter = getattr(self._controller, "materials", None)
         try:
@@ -885,6 +901,14 @@ class MainWindow(QMainWindow):
                 "has_vertex_colors": bool(summary.get("has_vertex_colors")),
                 "num_tex_coords": int(summary.get("num_tex_coords", 0) or 0),
             }
+            # The channel table decides its two map channels from the material state, so the
+            # fallback list is handed the controller's table when it has one.  Without it
+            # ``render.channels`` legitimately reports "no material information" and keeps
+            # both channels as degrading entries; with it, an asset that assigns no texture
+            # loses the channel instead of offering a flat white frame.
+            table = self._material_table_for_flags()
+            if table is not None:
+                flags["materials"] = table
             self._viewport.apply_capabilities(flags)
             self._viewport.fit_to_bounds()
         if self._materials is not None:
