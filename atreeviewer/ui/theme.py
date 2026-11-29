@@ -1,0 +1,483 @@
+"""Minimal high-contrast theme for ATreeViewer.
+
+Design rules (from the project brief):
+  * minimalist, black and white plus a single saturated accent,
+  * every control is a rectangle, no rounded corners anywhere,
+  * one font family and one spacing unit.
+
+The QSS is generated from :data:`PALETTE` plus a handful of metrics, and every
+block is rendered through the same context dict so a missing role fails loudly at
+build time rather than silently producing a broken sheet.  ``apply_theme(app)``
+returns the installed sheet, which lets tests assert on the string without
+re-deriving it.
+"""
+
+from __future__ import annotations
+
+from typing import Dict, Optional
+
+# ---------------------------------------------------------------------------
+# palette
+# ---------------------------------------------------------------------------
+
+#: Single saturated theme color. Change this constant to rebrand the app.
+ACCENT = "#00e5a0"
+
+PALETTE: Dict[str, str] = {
+    "accent": ACCENT,
+    # darker sibling of the accent, used for pressed states
+    "accent_dim": "#00b37d",
+    "bg": "#ffffff",
+    "bg_alt": "#f2f2f2",
+    "bg_dark": "#000000",
+    "fg": "#000000",
+    "fg_dim": "#5a5a5a",
+    "fg_on_accent": "#000000",
+    "border": "#000000",
+    "border_soft": "#c8c8c8",
+    "selection": "#00e5a0",
+    "hover": "#e6fff7",
+    "disable": "#9a9a9a",
+    # viewport / graph surfaces
+    "canvas_bg": "#0a0a0a",
+    "node_bg": "#ffffff",
+    "node_border": "#000000",
+    "node_edge": "#5a5a5a",
+}
+
+#: Uniform spacing unit in pixels.
+SPACING = 6
+#: Uniform control height in pixels, so rows never jitter.
+CONTROL_H = 22
+#: Font stack, deliberately system-only so nothing has to be bundled.
+FONT_FAMILY = '"Segoe UI", "Helvetica Neue", Arial, sans-serif'
+FONT_SIZE = 12
+#: Scrollbars are the one place a slightly larger metric is needed.
+SCROLL_W = 12
+#: Monospace stack for numeric readouts and paths.
+MONO_FAMILY = '"Consolas", "DejaVu Sans Mono", monospace'
+
+#: The universal rule that kills rounded corners for anything Qt can match.
+UNIVERSAL = "* { border-radius: 0; }"
+
+_BLOCKS = (
+    # ---- global -----------------------------------------------------------
+    """
+QWidget {
+    background: {bg};
+    color: {fg};
+    font-family: {ff};
+    font-size: {fs}px;
+    border-radius: 0;
+}
+QMainWindow, QDialog, QMenu, QToolTip { border-radius: 0; }
+QMainWindow::separator {
+    background: {border};
+    width: 1px;
+    height: 1px;
+    border-radius: 0;
+}
+QToolTip {
+    background: {bg_dark};
+    color: {bg};
+    border: 1px solid {accent};
+    border-radius: 0;
+    padding: {s}px;
+}
+""",
+    # ---- menus ------------------------------------------------------------
+    """
+QMenuBar {
+    background: {bg};
+    border-bottom: 1px solid {border};
+    padding: {s}px;
+    border-radius: 0;
+}
+QMenuBar::item {
+    background: transparent;
+    padding: {s}px {sp2}px;
+    border-radius: 0;
+}
+QMenuBar::item:selected { background: {accent}; color: {fg_on}; }
+QMenu {
+    background: {bg};
+    border: 1px solid {border};
+    padding: 0px;
+    border-radius: 0;
+}
+QMenu::item { padding: {s}px {sp3}px; border-radius: 0; }
+QMenu::item:selected { background: {accent}; color: {fg_on}; }
+QMenu::separator { height: 1px; background: {border_soft}; margin: 2px 0px; }
+QMenu::indicator {
+    width: 12px;
+    height: 12px;
+    border: 1px solid {border};
+    background: {bg};
+    border-radius: 0;
+}
+QMenu::indicator:checked { background: {accent}; }
+""",
+    # ---- tabs -------------------------------------------------------------
+    """
+QTabWidget::pane {
+    border: 1px solid {border};
+    background: {bg};
+    border-radius: 0;
+}
+QTabBar { background: {bg_alt}; }
+QTabBar::tab {
+    background: {bg_alt};
+    color: {fg};
+    border: 1px solid {border};
+    min-height: {h}px;
+    padding: {s}px {sp2}px;
+    margin: 0px;
+    border-radius: 0;
+}
+QTabBar::tab:selected {
+    background: {accent};
+    color: {fg_on};
+    border: 1px solid {border};
+    border-bottom: 2px solid {fg};
+}
+QTabBar::tab:hover:!selected { background: {hover}; }
+QTabBar::close-button { background: transparent; border-radius: 0; }
+QTabBar::scroller { border-radius: 0; }
+""",
+    # ---- docks ------------------------------------------------------------
+    """
+QDockWidget {
+    color: {fg};
+    border: 1px solid {border};
+    titlebar-close-icon: none;
+    titlebar-normal-icon: none;
+    border-radius: 0;
+}
+QDockWidget::title {
+    background: {bg_alt};
+    border: 1px solid {border};
+    border-bottom: 2px solid {border};
+    text-align: left;
+    padding: {s}px;
+    min-height: {h}px;
+    border-radius: 0;
+}
+QDockWidget::title:active { border-bottom: 2px solid {accent}; }
+QDockWidget::close-button, QDockWidget::float-button {
+    background: transparent;
+    border: 1px solid transparent;
+    width: 14px;
+    height: 14px;
+    border-radius: 0;
+}
+QDockWidget::close-button:hover, QDockWidget::float-button:hover {
+    background: {accent};
+    border: 1px solid {border};
+}
+""",
+    # ---- buttons ----------------------------------------------------------
+    """
+QPushButton {
+    background: {bg};
+    color: {fg};
+    border: 1px solid {border};
+    padding: {s}px {sp2}px;
+    min-height: {h}px;
+    border-radius: 0;
+}
+QPushButton:hover { background: {hover}; }
+QPushButton:pressed { background: {accent}; border: 1px solid {border}; }
+QPushButton:checked { background: {accent}; color: {fg_on}; }
+QPushButton:disabled { color: {disable}; border: 1px solid {border_soft}; }
+QPushButton[role="primary"] {
+    background: {accent};
+    color: {fg_on};
+    border: 1px solid {border};
+    font-weight: bold;
+}
+QPushButton[role="primary"]:pressed { background: {accent_dim}; }
+""",
+    # ---- inputs -----------------------------------------------------------
+    """
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QAbstractSpinBox {
+    background: {bg};
+    color: {fg};
+    border: 1px solid {border};
+    padding: {s}px;
+    min-height: {h}px;
+    selection-background-color: {accent};
+    selection-color: {fg_on};
+    border-radius: 0;
+}
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
+    border: 2px solid {accent};
+}
+QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled,
+QComboBox:disabled {
+    color: {disable};
+    background: {bg_alt};
+    border: 1px solid {border_soft};
+}
+QComboBox::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 16px;
+    border-left: 1px solid {border};
+    background: {bg_alt};
+    border-radius: 0;
+}
+QComboBox::down-arrow {
+    width: 0px;
+    height: 0px;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-top: 5px solid {fg};
+}
+QComboBox QAbstractItemView {
+    background: {bg};
+    border: 1px solid {border};
+    selection-background-color: {accent};
+    selection-color: {fg_on};
+    outline: 0px;
+    border-radius: 0;
+}
+QSpinBox::up-button, QDoubleSpinBox::up-button,
+QSpinBox::down-button, QDoubleSpinBox::down-button {
+    width: 14px;
+    background: {bg_alt};
+    border: 1px solid {border};
+    border-radius: 0;
+}
+""",
+    # ---- labels / group boxes ---------------------------------------------
+    """
+QLabel { background: transparent; padding: 0px; border-radius: 0; }
+QLabel[role="dim"] { color: {fg_dim}; }
+QLabel[role="mono"] { font-family: {mono}; }
+QLabel[role="stat"] {
+    background: {bg_dark};
+    color: {accent};
+    border: 1px solid {accent};
+    padding: 2px {s}px;
+    font-family: {mono};
+    border-radius: 0;
+}
+QGroupBox {
+    border: 1px solid {border};
+    margin-top: {mt}px;
+    padding: {s}px;
+    border-radius: 0;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: {s}px;
+    padding: 0 {s}px;
+    background: {accent};
+    color: {fg_on};
+    border-radius: 0;
+}
+""",
+    # ---- item views -------------------------------------------------------
+    """
+QListWidget, QTreeWidget, QTreeView, QTableView {
+    background: {bg};
+    border: 1px solid {border};
+    alternate-background-color: {bg_alt};
+    outline: 0px;
+    border-radius: 0;
+}
+QAbstractItemView::item { min-height: {h}px; padding: {s}px; border-radius: 0; }
+QAbstractItemView::item:selected {
+    background: {accent};
+    color: {fg_on};
+    border: 1px solid {border};
+}
+QHeaderView::section {
+    background: {bg_alt};
+    color: {fg};
+    border: 1px solid {border};
+    padding: {s}px;
+    border-radius: 0;
+}
+QCheckBox, QRadioButton { background: transparent; spacing: {s}px; border-radius: 0; }
+QCheckBox::indicator, QRadioButton::indicator {
+    width: 12px;
+    height: 12px;
+    border: 1px solid {border};
+    background: {bg};
+    border-radius: 0;
+}
+QCheckBox::indicator:checked, QRadioButton::indicator:checked { background: {accent}; }
+QCheckBox::indicator:disabled { border: 1px solid {border_soft}; }
+""",
+    # ---- scrollbars -------------------------------------------------------
+    """
+QScrollBar {
+    background: {bg_alt};
+    border: 1px solid {border};
+    width: {sw}px;
+    height: {sw}px;
+    margin: 0px;
+    border-radius: 0;
+}
+QScrollBar::handle {
+    background: {fg};
+    min-width: {sw}px;
+    min-height: {sw}px;
+    border: 1px solid {border};
+    border-radius: 0;
+}
+QScrollBar::handle:hover, QScrollBar::handle:pressed { background: {accent}; }
+QScrollBar::add-line, QScrollBar::sub-line {
+    width: 0px;
+    height: 0px;
+    background: none;
+    border: none;
+    border-radius: 0;
+}
+QScrollBar::add-page, QScrollBar::sub-page { background: {bg_alt}; }
+QAbstractScrollArea { border: 1px solid {border}; border-radius: 0; }
+""",
+    # ---- misc -------------------------------------------------------------
+    """
+QStatusBar {
+    background: {bg_dark};
+    color: {accent};
+    border-top: 1px solid {border};
+    border-radius: 0;
+}
+QStatusBar::item { border: none; }
+QStatusBar QLabel { color: {accent}; background: transparent; }
+QToolBar {
+    background: {bg};
+    border-bottom: 1px solid {border};
+    spacing: {s}px;
+    border-radius: 0;
+}
+QToolBar::handle { background: {bg_alt}; border-radius: 0; }
+QSplitter::handle { background: {border}; border-radius: 0; }
+QProgressBar {
+    border: 1px solid {border};
+    text-align: center;
+    height: {h}px;
+    border-radius: 0;
+}
+QProgressBar::chunk { background: {accent}; border-radius: 0; }
+""",
+)
+
+
+def build_qss(accent: Optional[str] = None) -> str:
+    """Return the full stylesheet.
+
+    ``accent`` overrides :data:`ACCENT` for every derived role so a caller can
+    retheme without touching the module constants.
+    """
+    p = dict(PALETTE)
+    if accent:
+        p["accent"] = accent
+        p["accent_dim"] = _darken(accent)
+        p["selection"] = accent
+        p["hover"] = _mix(accent, p["bg"], 0.86)
+    ctx = {
+        "bg": p["bg"], "bg_alt": p["bg_alt"], "bg_dark": p["bg_dark"],
+        "fg": p["fg"], "fg_dim": p["fg_dim"], "fg_on": p["fg_on_accent"],
+        "border": p["border"], "border_soft": p["border_soft"],
+        "accent": p["accent"], "accent_dim": p["accent_dim"],
+        "hover": p["hover"], "disable": p["disable"],
+        "ff": FONT_FAMILY, "mono": MONO_FAMILY, "fs": FONT_SIZE,
+        "s": SPACING, "sp2": SPACING * 2, "sp3": SPACING * 3,
+        "mt": SPACING * 3, "h": CONTROL_H, "sw": SCROLL_W,
+    }
+    parts = [UNIVERSAL]
+    for block in _BLOCKS:
+        parts.append(_render(block, ctx))
+    qss = "\n".join(parts)
+    _assert_square(qss)
+    return qss
+
+
+_TOKEN_RE = None
+
+
+def _render(block: str, ctx: Dict[str, object]) -> str:
+    """Substitute ``{name}`` tokens only, leaving CSS braces untouched.
+
+    ``str.format`` cannot be used here: the stylesheet is full of literal ``{``
+    and ``}`` pairs, and doubling them all would make the QSS unreadable.
+    """
+    global _TOKEN_RE
+    if _TOKEN_RE is None:
+        import re
+        _TOKEN_RE = re.compile(r"\{([A-Za-z_][A-Za-z_0-9]*)\}")
+    missing = []
+
+    def replace(match):
+        key = match.group(1)
+        if key not in ctx:
+            missing.append(key)
+            return match.group(0)
+        return str(ctx[key])
+
+    out = _TOKEN_RE.sub(replace, block)
+    if missing:
+        raise KeyError("theme block references unknown roles: {0}".format(
+            sorted(set(missing))))
+    return out
+
+
+def apply_theme(app, accent: Optional[str] = None) -> str:
+    """Install the stylesheet on ``app`` and return the sheet text."""
+    qss = build_qss(accent)
+    app.setStyleSheet(qss)
+    return qss
+
+
+def accent_for(accent: Optional[str] = None) -> str:
+    """Return the accent a stylesheet would use."""
+    return accent or ACCENT
+
+
+def _assert_square(qss: str) -> None:
+    """Guard the no-rounded-corners rule at build time.
+
+    Raises instead of shipping a sheet that quietly contradicts the brief.
+    """
+    import re
+    for match in re.finditer(r"border-radius\s*:\s*([^;}]+)", qss):
+        value = match.group(1).strip().lower()
+        if value not in ("0", "0px"):
+            raise ValueError("theme must not round corners, found: {0}".format(
+                match.group(0)))
+
+
+# ---------------------------------------------------------------------------
+# tiny color helpers, no external deps
+# ---------------------------------------------------------------------------
+
+def _parse_hex(value: str):
+    v = value.lstrip("#")
+    if len(v) == 3:
+        v = "".join(ch * 2 for ch in v)
+    return int(v[0:2], 16), int(v[2:4], 16), int(v[4:6], 16)
+
+
+def _to_hex(rgb) -> str:
+    return "#{0:02x}{1:02x}{2:02x}".format(
+        max(0, min(255, int(rgb[0]))),
+        max(0, min(255, int(rgb[1]))),
+        max(0, min(255, int(rgb[2]))),
+    )
+
+
+def _darken(value: str, factor: float = 0.78) -> str:
+    r, g, b = _parse_hex(value)
+    return _to_hex((r * factor, g * factor, b * factor))
+
+
+def _mix(a: str, b: str, weight: float = 0.5) -> str:
+    ar, ag, ab = _parse_hex(a)
+    br, bg, bb = _parse_hex(b)
+    return _to_hex((ar * weight + br * (1 - weight),
+                    ag * weight + bg * (1 - weight),
+                    ab * weight + bb * (1 - weight)))
