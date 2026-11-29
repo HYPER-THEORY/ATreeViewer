@@ -319,12 +319,17 @@ class ViewerRenderer:
             mip=self._mip,
             color_mode=self._color_mode,
         )
+        #: The frame uniform is only uploaded by ``_flush_frame``. Before the first
+        #: rendered frame nothing touches the GPU, so a caller may set the channel,
+        #: the color mode, the voxel backend and the debug layers the moment the
+        #: renderer exists, before it has a camera, an item list or a target.
+        self._frame_dirty = True
+        self._frame_flushes = 0
         self._frame_buffer = device.create_buffer(
             label="atree-frame",
             size=FRAME_UNIFORM_SIZE,
             usage=int(wgpu.BufferUsage.UNIFORM) | int(wgpu.BufferUsage.COPY_DST),
         )
-        self._queue.write_buffer(self._frame_buffer, 0, self._frame_block.tobytes())
 
         # VERTEX | FRAGMENT | COMPUTE: the frame uniform is read by the raster
         # stage too, and one bind group has to serve the mesh, box, voxel compute
@@ -512,18 +517,9 @@ class ViewerRenderer:
             return
         self._sample_format = fmt
         self._srgb_target = 1 if srgb_target_is_linearizing(fmt) else 0
-        self._frame_block = pack_frame_uniform(
-            self._camera["view"],
-            self._camera["proj"],
-            self._camera["eye"],
-            self._channel_code,
-            self._srgb_target,
-            self._alpha_clip,
-            two_sided=self._two_sided_default,
-            mip=self._mip,
-            color_mode=self._color_mode,
-        )
-        self._queue.write_buffer(self._frame_buffer, 0, self._frame_block.tobytes())
+        # Rebuilds the packed block because the srgb lane flag lives in it, and
+        # defers the upload to the next frame like every other state change.
+        self._write_frame()
         self._build_pipelines()
         # The resolve pipeline captures the target format at creation time, so the
         # compute backend is rebuilt rather than reused after a switch.
@@ -619,7 +615,12 @@ class ViewerRenderer:
         self._write_frame()
 
     def set_channel(self, name: str) -> None:
-        """Select a visualization channel by public name."""
+        """Select a visualization channel by public name.
+
+        Callable before the first frame and before ``set_camera``: the code is
+        stored here and uploaded when the next frame is encoded. An unknown name
+        still raises ``KeyError`` with the list of valid channels.
+        """
         self._channel_code = channels_module.channel_code(name)
         self._channel = name
         self._overlay_dirty = True
@@ -661,6 +662,17 @@ class ViewerRenderer:
         self._write_frame()
 
     def _write_frame(self) -> None:
+        """Repack the frame uniform and record it as pending.
+
+        Contract 10 follow up: every state setter routes through here, and a
+        setter has to be callable before the first frame. Uploading here would
+        make ``set_channel`` and friends depend on a live uniform buffer and a
+        camera, which a UI that restores its menu state right after construction
+        does not have yet. The pack is pure numpy, so the state is stored and only
+        a renderer that has already submitted a frame writes through at once.
+        ``_flush_frame`` is what actually touches the queue, and ``_render`` calls
+        it before encoding, so the uniform is always current when a frame reads it.
+        """
         if self._disposed:
             return
         self._frame_block = pack_frame_uniform(
@@ -674,7 +686,22 @@ class ViewerRenderer:
             mip=self._mip,
             color_mode=self._color_mode,
         )
+        self._frame_dirty = True
+        if self._frames:
+            self._flush_frame()
+
+    def _flush_frame(self) -> bool:
+        """Upload the pending frame uniform. True when a write happened.
+
+        Cheap by design: one buffer write per changed state, never one per setter,
+        and no write at all while the renderer has not drawn a frame.
+        """
+        if self._disposed or not self._frame_dirty:
+            return False
         self._queue.write_buffer(self._frame_buffer, 0, self._frame_block.tobytes())
+        self._frame_dirty = False
+        self._frame_flushes += 1
+        return True
 
     def set_vertex_color_mode(self, mode: str) -> None:
         """Vertex color sub mode, ``"raw"`` or ``"semantic"``.
@@ -682,6 +709,11 @@ class ViewerRenderer:
         ``raw`` shows the stored RGBA as is. ``semantic`` treats ``a`` as the NDF
         anisotropy the voxel builder writes and draws it in its own lane, so the
         two values are not confused. Anything else raises ``ValueError``.
+
+        Callable before the first frame, see ``_write_frame``: the mode is stored
+        and the uniform follows with the next frame, so a session that restores its
+        menu state before it has a camera or a target still ends up with the same
+        pixels as one that sets it afterwards.
         """
         name = str(mode).strip().lower()
         if name not in ("raw", "semantic"):
@@ -1031,6 +1063,11 @@ class ViewerRenderer:
 
         Only the names listed by ``channels.debug_layers()`` are stored so a typo
         cannot silently disable the whole overlay.
+
+        Callable before the first frame: no overlay object is created and no buffer
+        is written here, the flags are stored and the overlay is built by the first
+        frame that actually needs it. ``stats()["overlay"]`` still reports the flags
+        through ``idle_stats`` so a UI can paint its checkboxes immediately.
         """
         if layers is None:
             layers = ()
@@ -1158,6 +1195,11 @@ class ViewerRenderer:
         follows every later ``resize``. A device that cannot build it keeps the
         previous backend and records why in ``stats()["notes"]``, so the UI can
         show the option as unavailable instead of crashing on the next frame.
+
+        Callable before the first frame and before any camera, item list or target:
+        the raster needs only the device and the bind group layouts the constructor
+        created, and the uniform update is deferred like every other setter. The
+        requested backend is what ``voxel_backend()`` reports once it is accepted.
         """
         name = str(backend).strip().lower()
         accepted = list(channels_module.voxel_backends())
@@ -1274,6 +1316,10 @@ class ViewerRenderer:
     def _render(self, view: Any, width: int, height: int) -> float:
         if self._disposed:
             raise RuntimeError("ViewerRenderer was disposed")
+        # Publish any state a setter stored since the last frame. This is the only
+        # place the frame uniform is guaranteed to reach the GPU, which is what lets
+        # the setters run before a camera or a target exists.
+        self._flush_frame()
         started = time.perf_counter()
         encoder = self._device.create_command_encoder(label="atree-frame")
         compute = self._voxel_backend == "compute"
@@ -1494,6 +1540,8 @@ class ViewerRenderer:
         data.update(
             {
                 "frames": self._frames,
+                "frame_pending": bool(self._frame_dirty),
+                "frame_flushes": int(self._frame_flushes),
                 "last_frame_ms": round(self._last_frame_ms, 3),
                 "last_submit_ms": round(self._last_submit_ms, 3),
                 "channel": self._channel,
