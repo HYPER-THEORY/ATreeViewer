@@ -1462,21 +1462,25 @@ class RenderChannelTest(unittest.TestCase):
 
 
 class MaterialReadingTest(unittest.TestCase):
-    """Contract 9.5 material reading: the real table shape and the two sided chain.
+    """Contract 9.5 and 10.4 material reading: table shapes and two sided chain.
 
-    ``atreeviewer.core.materials.MaterialTable`` is not iterable: it offers
-    ``len(table)``, ``params(index)`` and a ``names`` list. Reading it with
-    ``list(table)`` produced an empty material list, which looks exactly like an
-    asset without textures. One reader, ``channels.material_entries``, now knows
-    every shape, and two sided resolves as resolved field, then an older spelling,
-    then the material name rule of decision 15, then the renderer wide fallback.
+    dev1 ships ``atreeviewer.core.materials.MaterialTable`` as an iterable
+    container: ``len(table)``, ``table[index]``, ``iter(table)`` and ``materials``
+    all reach the same live ``MaterialParams`` objects, and every parameter set
+    leaves the constructor with a resolved ``double_sided`` bool. Contract 10.4
+    keeps the guarantee that matters: the reader has to work through the
+    ``len`` plus ``params(index)`` access path as well, because that is the shape
+    the renderer historically used, and it has to upload exactly ``len(table)``
+    materials either way. One reader, ``channels.material_entries``, knows every
+    shape, and two sided resolves as resolved field, then an older spelling, then
+    the material name rule of decision 15, then the renderer wide fallback.
     """
 
     def setUp(self):
         if not _runnable(None):
             self.skipTest(_STATE.get("skip", "no device"))
 
-    def test_core_table_is_read_without_being_iterable(self):
+    def test_core_table_is_read_through_len_and_item_access(self):
         from atreeviewer.core.materials import MaterialParams, MaterialTable
 
         table = MaterialTable(
@@ -1488,10 +1492,18 @@ class MaterialReadingTest(unittest.TestCase):
                 MaterialParams(normal_map_path="textures/leaf_n.png"),
             ],
         )
-        with self.assertRaises(TypeError):
-            list(table)
+        # Contract 10.4: the table is iterable on purpose, so an ``iter`` based
+        # reader is allowed to see the materials instead of nothing.
+        self.assertTrue(hasattr(table, "__iter__"))
+        rows = list(table)
+        self.assertEqual(len(rows), len(table), "iterating dropped a material")
+        self.assertEqual(rows, [table[0], table[1]], "__getitem__ disagrees with iter")
+        self.assertEqual([id(row) for row in rows], [id(row) for row in table.materials])
+        self.assertEqual(len(table), 2)
+        # The len plus index path has to read the same two materials, which is
+        # what channels.material_entries walks.
         entries = channels.material_entries(table)
-        self.assertEqual(len(entries), 2)
+        self.assertEqual(len(entries), len(table), "the reader lost a material")
         self.assertEqual(
             [entry["name"] for entry in entries],
             ["/Tree/Materials/Bark", "/Tree/Materials/Leaf_TwoSided"],
@@ -1501,9 +1513,39 @@ class MaterialReadingTest(unittest.TestCase):
         self.assertEqual(entries[1]["normal_map_path"], "textures/leaf_n.png")
         self.assertEqual(entries[0]["alpha_clip"], 0.25)
         self.assertEqual(entries[1]["alpha_clip"], DEFAULT_ALPHA_CLIP)
-        # No dev1 field yet, so decision 15 answers through the name.
+        # dev1 resolves double_sided at construction, so the reader sees a bool.
         self.assertFalse(entries[0]["double_sided"])
         self.assertTrue(entries[1]["double_sided"])
+        self.assertEqual(
+            [bool(entry["double_sided"]) for entry in entries],
+            [bool(table.double_sided(i)) for i in range(len(table))],
+            "the reader and dev1 disagree on two sided",
+        )
+        library = MaterialLibrary(_STATE["device"])
+        try:
+            uploaded = library.sync(table)
+            self.assertEqual(
+                len(uploaded), len(table), "the library uploaded %d of %d" % (
+                    len(uploaded), len(table))
+            )
+            self.assertEqual(library.stats()["materials"], len(table))
+        finally:
+            library.dispose()
+
+    def test_table_installed_double_sided_reaches_the_reader(self):
+        """A flag set through dev1's own API must not be re-derived away."""
+        from atreeviewer.core.materials import MaterialParams, MaterialTable
+
+        table = MaterialTable(
+            ["/M/Leaf_TwoSided", "/M/Bark"],
+            [MaterialParams(double_sided=False), MaterialParams(double_sided=True)],
+        )
+        rows = channels.material_entries(table)
+        self.assertEqual(
+            [row["double_sided"] for row in rows], [False, True],
+            "an explicit field lost to the name rule",
+        )
+        self.assertTrue(all(row["double_sided"] is not None for row in rows))
 
     def test_resolved_field_beats_the_name_rule(self):
         rows = channels.material_entries(
@@ -1649,6 +1691,151 @@ class MaterialReadingTest(unittest.TestCase):
         finally:
             renderer.set_two_sided(False)
             render_plane("shade", background=True, items=[])
+
+
+class _RecordingQueue:
+    """Forwards to the real queue and counts frame uniform uploads.
+
+    The point is to prove the deferral without trusting the renderer's own
+    counters: ``frame_writes`` only increases when a write targets the buffer the
+    constructor created for the frame uniform.
+    """
+
+    def __init__(self, real, watched):
+        self._real = real
+        self._watched = watched
+        self.frame_writes = 0
+        self.all_writes = 0
+
+    def write_buffer(self, buffer, offset, data):
+        self.all_writes += 1
+        if buffer is self._watched:
+            self.frame_writes += 1
+        return self._real.write_buffer(buffer, offset, data)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+class FirstFrameStateTest(unittest.TestCase):
+    """State setters must be safe before the first frame (contract section 4).
+
+    A session restores channel, colour mode, voxel backend and debug layers from
+    its settings the moment a renderer exists, which is before it has a camera, an
+    item list or an attached target. The state therefore has to be stored on the
+    Python side and the uniform upload deferred to the frame that needs it, and the
+    frame a deferred path paints has to be identical to the eager one.
+    """
+
+    def setUp(self):
+        if not _runnable(None):
+            self.skipTest(_STATE.get("skip", "no device"))
+
+    def _fresh(self):
+        renderer = ViewerRenderer(_STATE["device"], "rgba8unorm", WIDTH, HEIGHT)
+        self.addCleanup(renderer.dispose)
+        return renderer
+
+    def _load_scene(self, renderer):
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        cache = renderer.geometry_cache
+        renderer.set_materials(_STATE["scene_materials"])
+        renderer.set_items(
+            [
+                RenderItem(geo=cache.upload(_STATE["cube"], ident), node=11, cluster=11),
+                RenderItem(geo=cache.upload(_STATE["voxels"], ident), node=12, cluster=12),
+            ]
+        )
+
+    def test_setters_before_the_first_frame_upload_nothing(self):
+        renderer = self._fresh()
+        real_queue = renderer._queue
+        counter = _RecordingQueue(real_queue, renderer._frame_buffer)
+        renderer._queue = counter
+        self.addCleanup(setattr, renderer, "_queue", real_queue)
+        start = renderer.stats()
+        self.assertEqual(start["frames"], 0)
+        self.assertTrue(start["frame_pending"], "the constructor must leave it pending")
+        self.assertEqual(start["frame_flushes"], 0)
+        # Four setters, no camera and no items yet: they must not raise, must not
+        # create the overlay, and must not write the frame uniform.
+        renderer.set_channel("vertex_color")
+        renderer.set_vertex_color_mode("semantic")
+        renderer.set_voxel_backend("compute")
+        renderer.set_debug_layers(["mip_label", "selection_hull"])
+        self.assertEqual(counter.frame_writes, 0, "a setter uploaded before frame one")
+        after = renderer.stats()
+        self.assertEqual(after["frame_flushes"], 0)
+        self.assertTrue(after["frame_pending"])
+        # The state itself is stored immediately, so the getters answer at once.
+        self.assertEqual(after["channel"], "vertex_color")
+        self.assertEqual(after["vertex_color_mode"], "semantic")
+        self.assertEqual(after["voxel_backend"], "compute")
+        self.assertEqual(after["channel_code"], channels.channel_code("vertex_color"))
+        self.assertEqual(
+            [name for name, on in after["debug_layers"].items() if on],
+            ["mip_label", "selection_hull"],
+        )
+        # The overlay stays uncreated, yet its reported flags are the truth.
+        self.assertIsNone(renderer._overlay)
+        self.assertTrue(after["overlay"]["enabled"])
+        self.assertEqual(after["overlay"]["lines"], 0)
+        # An empty scene still renders: nothing in the deferred path needs items.
+        renderer.set_camera(*_STATE["scene_camera"])
+        self.assertGreater(renderer.render(), 0.0)
+        self.assertEqual(counter.frame_writes, 1, "four setters, one upload")
+        self.assertFalse(renderer.stats()["frame_pending"])
+
+    def test_deferred_state_reaches_the_first_frame(self):
+        """The frame painted after a deferred burst equals the eager one."""
+        renderer = self._fresh()
+        self._load_scene(renderer)
+        renderer.set_background_enabled(False)
+        renderer.set_debug_source(_fake.node_table())
+        renderer.set_debug_selection([11])
+        renderer.set_channel("vertex_color")
+        renderer.set_vertex_color_mode("semantic")
+        renderer.set_voxel_backend("compute")
+        renderer.set_debug_layers(["bvh_box", "mip_label"])
+        renderer.set_camera(*_STATE["scene_camera"])
+        renderer.render()
+        deferred = renderer.read_pixels()
+        self.assertEqual(renderer.stats()["frame_flushes"], 1)
+        # Same state again, now that frames exist every setter writes through at
+        # once, which is the eager path. A no-op re-set is skipped by the backend.
+        renderer.set_channel("uv0")
+        renderer.set_channel("vertex_color")
+        renderer.set_vertex_color_mode("raw")
+        renderer.set_vertex_color_mode("semantic")
+        renderer.set_debug_layers(["bvh_box", "mip_label"])
+        self.assertGreater(renderer.stats()["frame_flushes"], 1)
+        self.assertFalse(renderer.stats()["frame_pending"])
+        renderer.render()
+        eager = renderer.read_pixels()
+        np.testing.assert_array_equal(deferred, eager)
+        # And the deferred frame really did carry the state: geometry plus overlay.
+        self.assertGreater(int(np.count_nonzero(deferred[..., 3] > 0)), 0)
+        renderer.set_debug_layers([])
+        renderer.render()
+        plain = renderer.read_pixels()
+        changed = int(np.count_nonzero(np.any(plain != deferred, axis=-1)))
+        self.assertGreater(changed, 0, "the deferred debug flags never reached a frame")
+
+    def test_rejected_values_stay_rejected_before_the_first_frame(self):
+        """Deferring the upload must not soften the validation."""
+        renderer = self._fresh()
+        with self.assertRaises(KeyError):
+            renderer.set_channel("reflectance")
+        with self.assertRaises(ValueError):
+            renderer.set_vertex_color_mode("luminance")
+        with self.assertRaises(ValueError):
+            renderer.set_voxel_backend("raycast")
+        # Nothing was stored by the calls that raised.
+        state = renderer.stats()
+        self.assertEqual(state["channel"], "shade")
+        self.assertEqual(state["vertex_color_mode"], "raw")
+        self.assertEqual(state["voxel_backend"], "boxes")
+        self.assertTrue(state["frame_pending"])
 
 
 class RenderTargetLifecycleTest(unittest.TestCase):
