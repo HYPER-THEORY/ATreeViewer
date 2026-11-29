@@ -33,6 +33,9 @@ from . import theme
 DEFAULT_ALPHA_CLIP = 0.333
 #: Accepted extensions in the map pickers, kept narrow on purpose.
 MAP_FILTER = "Textures (*.tga *.png *.TGA *.PNG);;All files (*)"
+#: Marks a texture name whose head was cut to fit the row; the whole path stays in the
+#: tooltip.  Same marker the status overlay uses, so one glyph means one thing.
+_NAME_ELLIPSIS = "~"
 
 BC_KEYS = ("bc", "base", "base_color", "base_color_map")
 NORMAL_KEYS = ("n", "normal", "normal_map")
@@ -253,8 +256,8 @@ class MaterialEditorTab(QWidget):
             self._current = None
             self._set_enabled(False)
             self.hint.setVisible(True)
-            self.bc_edit.setText("(none)")
-            self.normal_edit.setText("(none)")
+            self._show_path(self.bc_edit, "")
+            self._show_path(self.normal_edit, "")
             self.clip_spin.setValue(DEFAULT_ALPHA_CLIP)
             self.name_label.setText("")
             self.two_sided_label.setText("-")
@@ -296,12 +299,45 @@ class MaterialEditorTab(QWidget):
         self._current = int(self._materials[position]["index"])
         self._show_current()
 
+    def _show_path(self, label: QLabel, path: Any) -> None:
+        """Paint one texture path into its row: the name visible, the whole path reachable.
+
+        A texture in a real asset library carries an absolute path about 119 characters
+        long and the row gave it 182 pixels, so a plain ``setText`` clipped it in silence
+        and a person could not tell which map was assigned (state 09 of
+        ``tools/visual_acceptance.py`` measured 785 px of text in that row).  The
+        file name is the identifying half, so that is what stays on screen and the exact
+        string moves to the tooltip.  If even the name is too long it loses characters from
+        the head, because the tail of a texture name is the part that differs.
+
+        The fit test asks the widget for its own ``sizeHint`` rather than measuring with
+        ``QFontMetrics(label.font())``: the stylesheet gives this label a mono font that
+        ``font()`` does not report, and metrics from the wrong font elide too little.
+        """
+        raw = str(path or "").strip()
+        if not raw:
+            label.setToolTip("no texture assigned")
+            label.setText("(none)")
+            return
+        unified = raw.replace("\\", "/")
+        name = unified.rsplit("/", 1)[-1] or unified
+        label.setToolTip(unified)
+        label.setText(name)
+        width = int(label.width())
+        if width <= 0:
+            return
+        for _ in range(len(name)):
+            if len(name) <= 6 or int(label.sizeHint().width()) <= width:
+                return
+            name = name[1:]
+            label.setText(_NAME_ELLIPSIS + name)
+
     def _show_current(self) -> None:
         material = self.current_material()
         if material is None:
             return
-        self.bc_edit.setText(material.get("base_color_map") or "(none)")
-        self.normal_edit.setText(material.get("normal_map") or "(none)")
+        self._show_path(self.bc_edit, material.get("base_color_map"))
+        self._show_path(self.normal_edit, material.get("normal_map"))
         self.clip_spin.blockSignals(True)
         self.clip_spin.setValue(float(material.get("alpha_clip",
                                                    DEFAULT_ALPHA_CLIP)))
@@ -573,7 +609,10 @@ def _path_label(parent: QWidget) -> QLabel:
     label = QLabel("(none)", parent)
     label.setProperty("role", "mono")
     label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-    label.setMinimumWidth(180)
+    # Wide enough for a real texture file name (T_Yoshino_Cherry_01_Bark_C.TGA is 30
+    # characters of monospace) so the row shows the name instead of an ellipsis.  The
+    # directory never fits and is not meant to: it lives in the tooltip.
+    label.setMinimumWidth(216)
     return label
 
 

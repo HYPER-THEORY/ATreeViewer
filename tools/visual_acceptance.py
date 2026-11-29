@@ -212,6 +212,25 @@ def channel_universe() -> dict:
         return {"source": "unavailable: %s" % type(exc).__name__, "names": []}
 
 
+def hud_channel_width() -> dict:
+    """How wide the HUD prints a channel id, and the longest id it must hold.
+
+    Read from the product, never typed in here: the overlay owns the limit and the
+    channel table owns the names, so this compares them instead of asserting a
+    number that goes stale when either side changes.
+    """
+    try:
+        from atreeviewer.ui import status_overlay
+        limit = int(getattr(status_overlay, "CHANNEL_TEXT_WIDTH", 0))
+    except Exception as exc:
+        return {"source": "unavailable: %s" % type(exc).__name__,
+                "clip_width": 0, "longest_channel": "", "fits": False}
+    longest = max(channel_universe()["names"], key=len) if channel_universe()["names"] else ""
+    return {"source": "atreeviewer.ui.status_overlay.CHANNEL_TEXT_WIDTH",
+            "clip_width": limit, "longest_channel": longest,
+            "longest_length": len(longest), "fits": len(longest) <= limit}
+
+
 def rgb_stats(image, accent=(0x00, 0xE5, 0xA0)) -> dict:
     """Coarse pixel facts about a grab, sampled on a grid.
 
@@ -385,29 +404,69 @@ def _orbit_pan_zoom_differ(states: dict) -> dict:
     return verdict
 
 
-def _label_elision(widget, texts) -> dict:
+def _combo_arrow_inset() -> int:
+    """Pixels a combo box keeps for its drop-down indicator, from the product itself.
+
+    The overlay reserves the strip in its own stylesheet, so the measurement asks that
+    module rather than assuming a platform default; 22 is only the fallback when the
+    import is not available.
+    """
+    try:
+        from atreeviewer.ui.status_overlay import ARROW_RESERVE
+        return int(ARROW_RESERVE) + 6
+    except Exception:
+        return 22
+
+
+def _label_elision(widget, texts, width: int = 0) -> dict:
     """Whether a widget is wide enough to show its longest string in full.
 
     Qt elides a combo or a label instead of growing it, so a control can report the
     right value and still be unreadable to a person.  The measurement is the font
     metrics of the text against the width the widget was given, minus the space the
-    drop-down arrow takes.
+    drop-down arrow takes.  ``width`` overrides the widget's own width when the caller
+    knows the visible part is smaller than the widget, which is what a dock clipping
+    its child does.
     """
     out = {"checked": False}
     try:
         from PySide6.QtGui import QFontMetrics
+        from PySide6.QtWidgets import QAbstractItemView, QComboBox, QLabel
         metrics = QFontMetrics(widget.font())
-        arrow = 22
+        room = int(width) if int(width) > 0 else int(widget.width())
+        # Only a combo box spends part of its width on the drop-down arrow, and the
+        # product owns that number: charging a label 22 px for an arrow it does not have
+        # made the measurement lie about the label, in the pessimistic direction, which
+        # is still a lie.
+        if isinstance(widget, QComboBox):
+            inset = _combo_arrow_inset()
+        else:
+            contents = widget.contentsRect()
+            inset = max(0, int(widget.width()) - int(contents.width()))
         rows = []
         for text in texts:
             needed = int(metrics.horizontalAdvance(str(text)))
             rows.append({"text": _ascii(text), "text_width": needed,
-                         "available": int(widget.width()) - arrow,
-                         "elided": needed > int(widget.width()) - arrow})
+                         "available": room - inset,
+                         "elided": needed > room - inset})
+        # ``sizeHint`` is the widget's own statement of the width its current text needs,
+        # painted with the font it will actually use (a QSS role can hand a widget a font
+        # that ``widget.font()`` does not report), so asking the widget settles what
+        # measuring the font by hand guesses at.  Only a label or a combo box sizes itself
+        # from its text; an item view reports a fixed default hint no matter what it
+        # holds, so for those the hint says nothing and is not consulted.
+        text_sized = (isinstance(widget, (QLabel, QComboBox))
+                      and not isinstance(widget, QAbstractItemView))
+        hint = int(widget.sizeHint().width())
+        fits = hint <= room if text_sized else True
         out = {"checked": True, "widget": type(widget).__name__,
-               "width": int(widget.width()), "rows": rows,
+               "width": int(widget.width()), "measured_width": room,
+               "size_hint_width": hint if text_sized else 0,
+               "hint_measures_text": bool(text_sized),
+               "fits": bool(fits),
+               "rows": rows,
                "elided": [row["text"] for row in rows if row["elided"]]}
-        out["any_elided"] = bool(out["elided"])
+        out["any_elided"] = bool(out["elided"]) or not fits
     except Exception as exc:
         out["error"] = "%s: %s" % (type(exc).__name__, exc)
     return out
@@ -1005,6 +1064,23 @@ class Capture:
                    graph is not None and summary["graph_nodes"] > 0,
                    "nodes %r edges %r" % (summary["graph_nodes"],
                                           summary["graph_edges"]))
+        # ``HierarchyGraphView._refresh_labels`` only draws node text from LABEL_ZOOM
+        # upward, so the honest question is what the fitted view actually shows: the
+        # bars, or the names.  Measured from the view's own state, not from the PNG.
+        view_state = {}
+        view = self.graph_view()
+        if view is not None:
+            view_state = _plain(view.view_state())
+            view_state["node_box"] = str(view.node_view_rect(0))
+        summary["graph_view"] = view_state
+        from atreeviewer.ui.hierarchy_graph import LABEL_ZOOM
+        zoom = float(view_state.get("zoom") or 0.0)
+        self.check("02 the graph at this zoom names its nodes",
+                   bool(view_state.get("labels_visible")) and zoom >= LABEL_ZOOM,
+                   "zoom %r, node text is drawn from %r, node 0 box is %r -- below "
+                   "the threshold the graph draws %d bars and no names"
+                   % (zoom, LABEL_ZOOM, view_state.get("node_box"),
+                      summary["graph_nodes"]))
         self.data("load", summary)
         self.shot("02_hierarchy_tab", graph, "widget", "hierarchy graph", summary)
         self.ensure_frame()
@@ -1207,6 +1283,17 @@ class Capture:
         readable = {"popup": _label_elision(popup, inline["popup_items"])
                     if popup is not None else {"absent": True},
                     "panel_combo": _label_elision(combo, inline["panel_combo"])}
+        picker_list = getattr(picker, "list", None)
+        if picker_list is not None:
+            # The dock can be narrower than the list it holds, in which case the row
+            # text is cut by the dock border and the list's own width lies about it.
+            try:
+                room = int(picker_list.visibleRegion().boundingRect().width())
+            except Exception:
+                room = 0
+            readable["picker_list"] = _label_elision(picker_list,
+                                                     inline["panel_combo"], room)
+            readable["picker_list"]["visible_width"] = room
         self.manifest.setdefault("representation", {})
         self.check("04 the dropdown box is wide enough to read the names",
                    not any(facts.get("any_elided") for facts in readable.values()
@@ -1446,6 +1533,9 @@ class Capture:
                 "overlay_text": hud.get("overlay_text"),
                 "overlay_channel_label": _label_elision(
                     getattr(tab.overlay, "channel_label", None), [name]),
+                "overlay_shows_name": bool(name in str(
+                    getattr(getattr(tab.overlay, "channel_label", None),
+                            "text", lambda: "")())),
                 "switch_error": _ascii(tab.switch_error())}}
             self.shot("06_channel_%s" % name, self.host(), "widget",
                       "channel %s" % name, entry["state"], record=entry)
@@ -1454,6 +1544,7 @@ class Capture:
                                          "color_buckets")}
             results.append(entry["state"])
         absent = [name for name in universe["names"] if name not in offered]
+        hud_limit = hud_channel_width()
         self.data("channels", {
             "offered": offered,
             "offered_count": len(offered),
@@ -1464,6 +1555,7 @@ class Capture:
                        for name in absent],
             "universe_source": universe["source"],
             "universe_count": len(universe["names"]),
+            "hud_text_width": hud_limit,
         })
         self.check("06 every offered channel was captured with a frame",
                    bool(results) and all(item["new_frames"] > 0 for item in results),
@@ -1481,11 +1573,21 @@ class Capture:
                                                         len(universe["names"])))
         elided = [item["channel"] for item in results
                   if (item.get("overlay_channel_label") or {}).get("any_elided")]
+        shortened = [item["channel"] for item in results
+                     if not item.get("overlay_shows_name")]
         self.check("06 the HUD can name every channel it is asked to show",
-                   not elided,
-                   "channel names the HUD box is too narrow for: %r (it draws an "
-                   "ellipsis instead of the channel, so the shot cannot be read "
-                   "back)" % (elided,))
+                   not elided and not shortened,
+                   "too narrow for the box: %r; printed in full by neither the box "
+                   "nor the label: %r (the overlay abbreviates an id longer than "
+                   "StatusOverlay.CHANNEL_TEXT_WIDTH, so the shot cannot be read "
+                   "back from the HUD)"
+                   % (elided, shortened))
+        self.check("06 the HUD budget covers the longest channel id",
+                   bool(hud_limit.get("fits")),
+                   "source %s, CHANNEL_TEXT_WIDTH %s, longest id %r (%s characters)"
+                   % (hud_limit.get("source"), hud_limit.get("clip_width"),
+                      hud_limit.get("longest_channel"),
+                      hud_limit.get("longest_length")))
         default = next((name for name in ("shade", "base_color", "vertex_normal")
                         if name in offered), offered[0] if offered else "")
         if default and str(tab.channel()) != default:
@@ -1792,6 +1894,46 @@ class Capture:
                  "detailed_normal_offered": "detailed_normal" in offered,
                  "preset_state": _plain(editor.preset_state()),
                  "double_sided": two_sided}
+        # A stored path nobody can read is not evidence the assignment worked, and a
+        # QLabel clips without even an ellipsis, so every row is measured three ways: the
+        # text it paints has to fit, it has to name the file that was stored, and the
+        # exact absolute path has to be reachable from the same row.  Before the fix the
+        # label painted 785 px of absolute path inside a 160 px row and said nothing.
+        def stored(key: str) -> str:
+            facts = applied.get(key) or {}
+            return _ascii(str(facts.get("stored") or facts.get("path") or ""))
+        readable = {}
+        for name, widget_name, key in (("base_color_path", "bc_edit", "base_color_map"),
+                                       ("normal_path", "normal_edit", "normal_map")):
+            widget = getattr(editor, widget_name, None)
+            path = stored(key)
+            shown = _ascii(str(getattr(widget, "text", lambda: "")())) \
+                if widget is not None else ""
+            tip = _ascii(str(getattr(widget, "toolTip", lambda: "")())) \
+                if widget is not None else ""
+            entry = _label_elision(widget, [shown] if shown else [])
+            tail = path.replace("\\", "/").rsplit("/", 1)[-1]
+            # Shortening a long name from the front is the documented product choice, so
+            # the marker that says "characters were cut here" is not part of the identity
+            # being compared.
+            marker = shown
+            for lead in ("\\u2026", "...", "~"):
+                if marker.startswith(lead):
+                    marker = marker[len(lead):]
+                    break
+            entry.update({
+                "stored": path,
+                "shown": shown,
+                "tooltip": tip,
+                "file_name": tail,
+                "left_elided": marker != shown,
+                "names_the_file": bool(marker.strip()) and bool(tail)
+                and tail.endswith(marker),
+                "path_in_tooltip": bool(path) and bool(tip)
+                and tip.replace("\\", "/") == path.replace("\\", "/"),
+            })
+            readable[name] = entry
+        state["readable"] = readable
         self.data("materials", state)
         self.shot("09_material_editor", editor, "widget", "material editor tab",
                   {"material_count": len(rows),
@@ -1825,6 +1967,22 @@ class Capture:
                    all(("error" in str(value)) or ("skipped" in str(value))
                        or value.get("ok") for value in applied.values()),
                    "maps %r" % (applied,))
+        clipped = [name for name, facts in readable.items() if facts.get("any_elided")]
+        unnamed = [name for name, facts in readable.items()
+                   if not facts.get("names_the_file")]
+        hidden = [name for name, facts in readable.items()
+                  if facts.get("stored") and not facts.get("path_in_tooltip")]
+        self.check("09 each map row paints the file name without clipping",
+                   not clipped and not unnamed,
+                   "does not fit %r, does not name the stored file %r, shown %r, "
+                   "size hint vs width %r"
+                   % (clipped, unnamed,
+                      {name: facts.get("shown") for name, facts in readable.items()},
+                      {name: (facts.get("size_hint_width"), facts.get("width"))
+                       for name, facts in readable.items()}))
+        self.check("09 the whole stored path is reachable from its row",
+                   not hidden, "rows without the absolute path in the tooltip: %r"
+                   % (hidden,))
 
     # -------------------------------------------------------------- step 10
     def step_layouts(self) -> None:
@@ -1850,8 +2008,17 @@ class Capture:
                            for panel in panels],
                 "dock_snapshot": _plain(win.docks.snapshot()),
             }
+            # The overlay card keeps its own width, so what reads in a full width
+            # viewport can be truncated the moment the viewport shares the window.
+            tab = self.viewport()
+            overlay = getattr(tab, "overlay", None) if tab is not None else None
+            modes[mode]["hud"] = str((self.hud() or {}).get("channel") or "")
+            modes[mode]["overlay"] = (_overlay_clips_text(overlay)
+                                      if overlay is not None else {"absent": True})
             self.shot("10_layout_%s" % mode, win, "widget", "layout %s" % mode,
-                      {"mode": mode, "panels": modes[mode]["panels"]})
+                      {"mode": mode, "panels": modes[mode]["panels"],
+                       "hud": modes[mode]["hud"],
+                       "overlay": modes[mode]["overlay"]})
         win.set_layout_mode("split_h")
         self.settle(200.0)
         ids = list(win.docks.tab_ids())
@@ -1879,6 +2046,15 @@ class Capture:
                    _modes_differ(modes), "geometries %r"
                    % {mode: [panel["geometry"] for panel in modes[mode]["panels"]]
                       for mode in modes} if modes else "no modes")
+        tight = {mode: facts["overlay"].get("clipped_labels")
+                 for mode, facts in modes.items()
+                 if (facts.get("overlay") or {}).get("clipped")}
+        self.check("10 the HUD still fits its channel name in every layout",
+                   not tight,
+                   "clipped in %r, channel %r -- the card keeps its width while the "
+                   "viewport shrinks around it"
+                   % (tight, {mode: facts.get("hud")
+                              for mode, facts in modes.items()}))
         self.shot("10_layout_dragged", win, "widget",
                   "a dragged, non preset arrangement", dragged)
         # Leave the window in the arrangement the later states are read from.

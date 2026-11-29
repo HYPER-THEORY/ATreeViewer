@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence
 
-from PySide6.QtCore import QEvent, QObject, QPoint, Qt
+from PySide6.QtCore import QEvent, QObject, QPoint, QTimer, Qt
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QLabel, QMenu, QSizePolicy, QToolButton,
@@ -24,6 +24,21 @@ from . import theme
 
 #: Overlay margin from the host's top right corner, in pixels.
 MARGIN = 6
+
+#: Characters the channel line is allowed to print.  The longest id in the channel
+#: universe is ``detailed_normal`` (15), so this width shows every channel the renderer
+#: can actually offer in full.  The old limit of 14 turned it into ``detailed_norm~``,
+#: which made the top right HUD impossible to read back from a screenshot (state 06 of
+#: ``tools/visual_acceptance.py``); the card is already as wide as the render-time line,
+#: so one extra character costs no layout.
+CHANNEL_TEXT_WIDTH = 16
+
+#: Pixels of border and slack a text row needs on top of its own width, used when the
+#: box measures what it must be to print every line in full.
+_BOX_INSET = 4
+
+#: Width of the strip reserved on the right of a control for its drop-down indicator.
+ARROW_RESERVE = 16
 
 
 class StatusOverlay(QWidget):
@@ -38,6 +53,7 @@ class StatusOverlay(QWidget):
         self._idle = True
         self._items = 0
         self._pinned = True
+        self._refit_pending = False
 
         self.setAttribute(Qt.WA_TransparentForMouseEvents, False)
         self.setAttribute(Qt.WA_StyledBackground, True)
@@ -100,13 +116,16 @@ class StatusOverlay(QWidget):
     def set_frame_ms(self, value: float) -> None:
         self._frame_ms = float(value)
         self.time_label.setText("RENDER {0:7.2f} ms".format(self._frame_ms))
+        self._refit()
 
     def frame_ms(self) -> float:
         return self._frame_ms
 
     def set_channel(self, name: str) -> None:
         self._channel = str(name)
-        self.channel_label.setText("CHANNEL {0}".format(_clip(self._channel, 14)))
+        self.channel_label.setText(
+            "CHANNEL {0}".format(_clip(self._channel, CHANNEL_TEXT_WIDTH)))
+        self._refit()
 
     def channel(self) -> str:
         return self._channel
@@ -117,6 +136,7 @@ class StatusOverlay(QWidget):
         color = theme.PALETTE["fg_dim"] if self._idle else theme.ACCENT
         self.state_label.setStyleSheet("color: {0}; background: transparent;"
                                        "border: none;".format(color))
+        self._refit()
 
     def is_idle(self) -> bool:
         return self._idle
@@ -125,6 +145,7 @@ class StatusOverlay(QWidget):
         self._items = int(count)
         self.state_label.setText(("IDLE" if self._idle else "ACTIVE")
                                  + " {0}".format(self._items))
+        self._refit()
 
     def status_text(self) -> str:
         """Single line, ASCII, used by tests and the CLI stats output."""
@@ -143,13 +164,80 @@ class StatusOverlay(QWidget):
         }
 
     # ------------------------------------------------------------- geometry
+    def _refit(self) -> None:
+        """Re-measure the box after its text changed.
+
+        ``reposition`` is otherwise driven by the host's resize events, so a new channel
+        name or a slower frame time left the old geometry in place and the label was cut
+        off until the next resize.  State 06 of the visual acceptance capture caught
+        exactly that: the box stayed 98 px wide while the channel line needed 131 px.  A
+        box that is only correct after a window resize is not correct.
+
+        ``setText`` posts a LayoutRequest rather than resizing anything, so the hint read
+        inside this call can still be the previous line.  The immediate pass handles the
+        common case and the queued one, which runs after the layout has settled, is the
+        authority.  Either pass only touches the geometry when the box is narrower than
+        its text, because ``set_frame_ms`` runs on every frame and a per-frame ``raise_``
+        and repaint is not what a HUD is for.
+        """
+        if getattr(self, "time_label", None) is None:
+            return
+        if self._host is None or not self.isVisible():
+            return
+        if self._needs_width():
+            self.reposition()
+        if not self._refit_pending:
+            self._refit_pending = True
+            QTimer.singleShot(0, self, self._refit_now)
+
+    def _refit_now(self) -> None:
+        """Second pass after the layout settled; survives the widget being torn down."""
+        self._refit_pending = False
+        try:
+            if self._host is None or not self.isVisible():
+                return
+            if self._needs_width():
+                self.reposition()
+        except RuntimeError:  # the C++ side went away between the queue and the call
+            pass
+
+    def _needs_width(self) -> bool:
+        """True when the box is narrower than the text it has to print.
+
+        Only growing here keeps the card still while the numbers tick: a HUD that
+        resized itself every frame would repaint the corner it sits in all frame long.
+        """
+        return self._content_width() > int(self.width())
+
+    def _content_width(self) -> int:
+        """Pixels the widest line in the box needs, plus the box's own margins.
+
+        Only the labels know their own current text, and asking them sidesteps the layout
+        hint that has not caught up inside a ``setText`` call.
+        """
+        layout = self.layout()
+        inset = _BOX_INSET
+        if layout is not None:
+            margins = layout.contentsMargins()
+            inset += margins.left() + margins.right()
+        rows = [getattr(self, name, None) for name in
+                ("time_label", "channel_label", "state_label")]
+        wanted = max([int(row.sizeHint().width()) for row in rows
+                      if row is not None] + [0])
+        layout_width = int(layout.sizeHint().width()) if layout is not None else 0
+        return max(wanted + inset, layout_width)
+
     def reposition(self) -> None:
         """Pin the overlay to the host's top right corner."""
         host = getattr(self, "_host", None)
         if host is None:
             return
+        layout = self.layout()
+        if layout is not None:
+            layout.activate()
         self.adjustSize()
-        width = max(self.sizeHint().width(), self.minimumWidth())
+        width = max(self.sizeHint().width(), self._content_width(),
+                    self.minimumWidth())
         height = max(self.sizeHint().height(), 1)
         x = max(MARGIN, host.width() - width - MARGIN)
         self.setGeometry(x, MARGIN, width, height)
@@ -235,22 +323,37 @@ class OverlayControls(QWidget):
                        self.layers_button, self.idle_check):
             row.addWidget(widget)
 
+        # The arrow sub controls are styled on purpose.  With only the outer rules Qt
+        # paints its native indicator: a light grey box with a black blob for the combo
+        # arrow, and on the tool button an arrow sitting on top of the last character of
+        # the label.  Both showed up in the state 05 screenshot.  A triangle built from
+        # borders keeps the black/white/accent rectangles and needs no image asset, and
+        # the text gets a strip of its own so nothing overlaps.
+        palette = theme.PALETTE
         self.setStyleSheet(
-            "OverlayControls { background: transparent; border: none; }"
-            "OverlayControls QComboBox { background: %s; color: %s;"
-            " border: 1px solid %s; border-radius: 0; padding: 0 2px; }"
-            "OverlayControls QComboBox:disabled { color: %s; border-color: %s; }"
-            "OverlayControls QToolButton { background: %s; color: %s;"
-            " border: 1px solid %s; border-radius: 0; padding: 0 2px;"
-            " text-align: left; }"
-            "OverlayControls QToolButton:disabled { color: %s; }"
-            "QMenu { background: %s; color: %s; border: 1px solid %s;"
-            " border-radius: 0; }"
-            % (theme.PALETTE["bg_dark"], theme.ACCENT, theme.ACCENT,
-               theme.PALETTE["disable"], theme.PALETTE["disable"],
-               theme.PALETTE["bg_dark"], theme.ACCENT, theme.ACCENT,
-               theme.PALETTE["disable"],
-               theme.PALETTE["bg_dark"], theme.ACCENT, theme.ACCENT))
+            "OverlayControls {{ background: transparent; border: none; }}"
+            "OverlayControls QComboBox {{ background: {dark}; color: {accent};"
+            " border: 1px solid {accent}; border-radius: 0;"
+            " padding: 0 {arrow}px 0 2px; }}"
+            "OverlayControls QComboBox:disabled {{ color: {disable};"
+            " border-color: {disable}; }}"
+            "OverlayControls QComboBox::drop-down {{ subcontrol-origin: padding;"
+            " subcontrol-position: top right; width: {arrow}px; border-radius: 0;"
+            " border-left: 1px solid {accent}; background: {dark}; }}"
+            "OverlayControls QComboBox::down-arrow {{ image: none; width: 0;"
+            " height: 0; border-left: 4px solid transparent;"
+            " border-right: 4px solid transparent;"
+            " border-top: 5px solid {accent}; }}"
+            "OverlayControls QToolButton {{ background: {dark}; color: {accent};"
+            " border: 1px solid {accent}; border-radius: 0;"
+            " padding: 0 {arrow}px 0 2px; text-align: left; }}"
+            "OverlayControls QToolButton::menu-indicator {{ subcontrol-origin:"
+            " padding; subcontrol-position: center right; width: {arrow}px; }}"
+            "OverlayControls QToolButton:disabled {{ color: {disable}; }}"
+            "QMenu {{ background: {dark}; color: {accent};"
+            " border: 1px solid {accent}; border-radius: 0; }}".format(
+                dark=palette["bg_dark"], accent=theme.ACCENT,
+                disable=palette["disable"], arrow=ARROW_RESERVE))
 
     # ------------------------------------------------------------------ fills
     def set_backends(self, names: Sequence[str], current: str = "") -> None:
