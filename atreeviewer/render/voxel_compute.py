@@ -36,9 +36,14 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
-#: Indices per expanded box, mirrored from ``render/voxel.py``. A material range
-#: is expressed in indices, so this converts it back to voxels.
-INDICES_PER_VOXEL = 36
+from .voxel import INDICES_PER_VOXEL  # noqa: F401  (single source, see below)
+
+# ``INDICES_PER_VOXEL`` is re-exported from ``render/voxel.py``, where it is derived
+# from the box template. It used to be restated here as a literal 36, so editing the
+# box mesh could leave this backend counting a different element size than the box
+# path produces. A material range is expressed in indices, and
+# :meth:`VoxelComputeRaster.job_for` divides by that count to find the voxels in it.
+
 #: Workgroup size of the raster dispatch, matching ``@workgroup_size`` in
 #: ``shaders/voxel_compute.wgsl``.
 WORKGROUP_SIZE = 64
