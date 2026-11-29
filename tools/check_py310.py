@@ -148,19 +148,27 @@ def _walk_names(tree: ast.Module) -> List[Tuple[int, str]]:
     return problems
 
 
-def check_source(source: str, filename: str) -> List[Finding]:
-    """Return findings for one Python source string."""
+def check_source(source: str, filename: str, tree: Optional[ast.AST] = None) -> List[Finding]:
+    """Return findings for one Python source string.
+
+    ``tree`` lets a caller that already parsed the module hand the syntax tree over,
+    which is how ``tests/test_static_checks.py`` runs every rule on one parse.  A
+    handed tree has to come from ``ast.parse(..., feature_version=FEATURE_VERSION)``,
+    because that is what the syntax finding below reports; ``None`` here means the
+    caller could not parse it, so this function parses again and records why.
+    """
     findings: List[Finding] = []
-    try:
-        tree = ast.parse(source, filename=filename, feature_version=FEATURE_VERSION)
-    except SyntaxError as exc:
-        line = int(exc.lineno or 1)
-        message = str(exc.msg or "invalid syntax")
-        findings.append((filename, line, "not valid Python 3.10 syntax: %s" % message))
-        return findings
-    except (ValueError, RecursionError) as exc:  # pragma: no cover - defensive
-        findings.append((filename, 0, "cannot parse: %s" % exc.__class__.__name__))
-        return findings
+    if tree is None:
+        try:
+            tree = ast.parse(source, filename=filename, feature_version=FEATURE_VERSION)
+        except SyntaxError as exc:
+            line = int(exc.lineno or 1)
+            message = str(exc.msg or "invalid syntax")
+            findings.append((filename, line, "not valid Python 3.10 syntax: %s" % message))
+            return findings
+        except (ValueError, RecursionError) as exc:  # pragma: no cover - defensive
+            findings.append((filename, 0, "cannot parse: %s" % exc.__class__.__name__))
+            return findings
 
     if not _has_future_import(tree):
         findings.append((filename, 1, "missing '%s'" % FUTURE_IMPORT))

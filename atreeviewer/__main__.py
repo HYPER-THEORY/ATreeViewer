@@ -11,7 +11,9 @@ this module inside the no-Qt rule of contract section 7.
 both pass their remaining arguments through unchanged.
 
 Exit codes: 0 success, 1 a forwarded command failed, 2 a usage problem, 3 the GUI
-shell is not available on this checkout.
+shell is not available on this checkout.  The GUI branch returns whatever
+``atreeviewer.app.main`` returns, so dev3's own codes pass through unchanged: 3 is
+also its "no controller" code and 4 its "no renderer" code.
 """
 
 from __future__ import annotations
@@ -69,12 +71,26 @@ def _takes_argv(entry) -> bool:
     return False
 
 
-def run_gui(args: argparse.Namespace) -> int:
-    """Forward to the Qt shell owned by dev3 (contract section 9.6)."""
-    app_module = _try_import("atreeviewer.app")
+def gui_argv(args: argparse.Namespace) -> List[str]:
+    """Translate this parser into arguments atreeviewer.app understands.
+
+    ``--width`` and ``--height`` are advertised here, so they have to reach dev3's
+    shell: dropping them made the entry point accept a window size it ignored.
+    """
     argv: List[str] = []
     if args.load:
         argv += ["--load", args.load]
+    if getattr(args, "width", None):
+        argv += ["--width", str(args.width)]
+    if getattr(args, "height", None):
+        argv += ["--height", str(args.height)]
+    return argv
+
+
+def run_gui(args: argparse.Namespace) -> int:
+    """Forward to the Qt shell owned by dev3 (contract section 9.6)."""
+    app_module = _try_import("atreeviewer.app")
+    argv: List[str] = gui_argv(args)
     if app_module is not None:
         for name in ("main", "run_gui"):
             entry = getattr(app_module, name, None)

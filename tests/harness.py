@@ -283,6 +283,67 @@ def assert_raises(callable_: Callable[[], Any], exception: type, contains: str =
 # -----------------------------------------------------------------------------
 
 
+def resolve_member(dotted: str, member: str):
+    """Walk ``module.Class.attribute`` and report where it stopped (contract 10.5).
+
+    Presence is decided by identity, never by truthiness: a frozen dataclass field
+    that defaults to ``0.0`` exists, and ``0.0 == False`` would otherwise read as a
+    missing member.  A member spelled ``len(NAME)==N`` probes the length of a module
+    level sequence instead, which is how "exactly six debug layers" is checked
+    without trusting the name to exist.
+
+    Returns ``(value, stopped)``.  ``stopped`` is ``"module"`` when the import failed,
+    the dotted member path when a link is missing, ``"length"`` when the sequence has
+    no length, and ``None`` when the member really is there.  ``value`` is the
+    resolved object, or for the ``len`` form the comparison result.
+    """
+    import dataclasses
+    import importlib
+
+    try:
+        found = importlib.import_module(dotted)
+    except Exception:
+        return None, "module"
+    if member.startswith("len(") and ")==" in member:
+        head, _, wanted = member.partition(")==")
+        name = head[4:].strip()
+        value = getattr(found, name, None)
+        if value is None:
+            return None, name
+        try:
+            return len(value) == int(wanted), None
+        except TypeError:
+            return None, "length"
+    walked = ""
+    for part in member.split(".") if member else ():
+        walked = "%s.%s" % (walked, part) if walked else part
+        target = found
+        found = getattr(target, part, None)
+        if found is None and dataclasses.is_dataclass(target):
+            if part in getattr(target, "__dataclass_fields__", {}):
+                return True, None
+        if found is None:
+            return None, walked
+    return found, None
+
+
+def member_gap(dotted: str, members: Sequence[str]) -> List[str]:
+    """Names from ``members`` the module does not expose right now.
+
+    Contract 10.9: a blocked reason has to come from the probe that runs in this
+    moment, so nothing here remembers a previous answer and nothing treats a
+    falsy-but-present field as absent.
+    """
+    gaps: List[str] = []
+    for member in members:
+        value, stopped = resolve_member(dotted, member)
+        if stopped is not None:
+            gaps.append(member)
+        elif member.startswith("len(") and value is not True:
+            gaps.append(member)
+    return gaps
+
+
 def blocked_message(owner: str, section: str, detail: str) -> str:
     who = owner if owner.startswith("dev") or "/" in owner else str(owner).replace("owner", "").strip()
     return "%s(owner %s, contract %s): %s" % (BLOCKED_TAG, who, str(section).replace("contract", "").strip(), detail)

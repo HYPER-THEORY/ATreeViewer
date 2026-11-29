@@ -289,57 +289,39 @@ def header(stream, probe_gpu: bool = True) -> None:
 
 
 def _resolve(dotted: str, member: str):
-    """Walk module.Class.attribute, counting a dataclass field as present.
+    """Probe one contract member; the walk itself lives in the harness (10.5).
 
-    A member of the form ``len(NAME)==N`` compares the length of a module level
-    sequence instead, which is how "exactly six debug layers" is probed without
-    trusting that the name exists at all.
-
-    Returns (value, where_it_stopped). A stopped walk gives the module name for an
-    import failure and the member path otherwise, so the caller can tell a missing
-    sibling apart from a renamed one.
+    Presence is decided by identity, never by truthiness, so a frozen dataclass
+    field defaulting to ``0.0`` counts as resolved instead of being read as the
+    ``False`` it is equal to.  A member of the form ``len(NAME)==N`` compares the
+    length of a module level sequence instead, which is how "exactly six debug
+    layers" is probed without trusting that the name exists at all.
     """
-    import dataclasses
-    import importlib
-
-    try:
-        found = importlib.import_module(dotted)
-    except Exception:
-        return None, "module"
-    if member.startswith("len(") and ")==" in member:
-        head, _, wanted = member.partition(")==")
-        name = head[4:].strip()
-        value = getattr(found, name, None)
-        if value is None:
-            return None, name
-        try:
-            return len(value) == int(wanted), None
-        except TypeError:
-            return None, name
-    walked = ""
-    for part in member.split(".") if member else ():
-        walked = "%s.%s" % (walked, part) if walked else part
-        target = found
-        found = getattr(target, part, None)
-        if found is None and dataclasses.is_dataclass(target):
-            if part in getattr(target, "__dataclass_fields__", {}):
-                found = True
-        if found is None:
-            return None, walked
-    return found, None
+    return harness.resolve_member(dotted, member)
 
 
 def _member_state(dotted: str, members) -> Tuple[str, str]:
-    """PRESENT, MISSING (no module) or INCOMPLETE (a named member is absent)."""
+    """PRESENT, MISSING (no module) or INCOMPLETE (a named member is absent).
+
+    The same identity rule as contract 10.5: a member that exists with a falsy
+    value, ``RepresentationId.lod_error = 0.0`` for instance, is PRESENT.  Only a
+    ``len(NAME)==N`` condition that comes back false counts as unmet.
+    """
     for member in members:
-        found, stopped = _resolve(dotted, member)
+        _value, stopped = _resolve(dotted, member)
         if stopped == "module":
             return "MISSING", "%s cannot be imported" % dotted
-        if found is None:
-            return "INCOMPLETE", "%s is not exposed" % stopped
-        if found is False:
-            return "INCOMPLETE", "%s is not satisfied" % member
-    return "PRESENT", ""
+    gaps = harness.member_gap(dotted, members)
+    if not gaps:
+        return "PRESENT", ""
+    length = [member for member in gaps if member.startswith("len(")]
+    names = [member for member in gaps if not member.startswith("len(")]
+    parts = []
+    if names:
+        parts.append("%s %s not exposed" % (", ".join(names), "is" if len(names) == 1 else "are"))
+    if length:
+        parts.append("%s %s not satisfied" % (", ".join(length), "is" if len(length) == 1 else "are"))
+    return "INCOMPLETE", ", ".join(parts)
 
 
 def subsystem_rows() -> List[List[str]]:
@@ -351,10 +333,15 @@ def subsystem_rows() -> List[List[str]]:
 
 
 def pending_rows() -> List[List[str]]:
-    """Contract members that are still owed, probed now rather than remembered."""
+    """Contract members that are still owed, probed now rather than remembered.
+
+    Contract 10.5: the test is ``is None or is False``, not ``in (None, False)``.
+    ``in`` compares by equality, so a frozen dataclass field defaulting to ``0.0``
+    matched ``False`` and the row was reported BLOCKED forever.
+    """
     rows: List[List[str]] = []
     for label, dotted, members, owner, section in PENDING_CAPABILITIES:
-        missing = [member for member in members if _resolve(dotted, member)[0] in (None, False)]
+        missing = harness.member_gap(dotted, members)
         state = "RESOLVED" if not missing else "BLOCKED"
         detail = "" if not missing else "needs %s" % ", ".join(missing)
         rows.append([label, "%s:%s" % (dotted, ",".join(members)), state, "owner %s, contract %s %s" % (owner, section, detail)])
@@ -516,8 +503,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return EXIT_OK
 
     step_rows: List[List[Any]] = []
-    steps_started = time.perf_counter()
+    #: The steps row has to be comparable with the contract 10.8 allocation, so it
+    #: times only the asset generation and the demo.  Measuring across run_suites
+    #: made it the sum of every suite and hid where the wall clock actually went.
+    steps_ms = 0.0
+    assets_started = time.perf_counter()
     asset_rows, paths = step_assets(budget, args.refresh, stream)
+    steps_ms += (time.perf_counter() - assets_started) * 1000.0
     step_rows.extend(asset_rows)
 
     suites = harness.discover(args.suite or None)
@@ -540,11 +532,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return EXIT_HARNESS
 
     if paths and args.demo and not exceeded:
+        demo_started = time.perf_counter()
         demo_rows = step_demo(budget, paths, stream, args.quiet)
+        steps_ms += (time.perf_counter() - demo_started) * 1000.0
         step_rows.extend(demo_rows)
         ok = ok and all(row[2] == "PASS" for row in demo_rows)
 
-    steps_ms = (time.perf_counter() - steps_started) * 1000.0
     item_rows = harness.summary_rows(results) + step_rows
     counts = harness.count_statuses(item_rows)
     if not args.quiet:

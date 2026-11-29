@@ -196,10 +196,10 @@ class HeadlessController(object):
         self.path: Optional[str] = None
         self.last_error: str = ""
         self.selection = Selection()
-        self.channel: str = "shade"
-        self.vertex_color_mode: str = "raw"
-        self.voxel_backend: str = "boxes"
-        self.debug_layers: Dict[str, bool] = {}
+        self._channel: str = "shade"
+        self._vertex_color_mode: str = "raw"
+        self._voxel_backend: str = "boxes"
+        self._debug_layers: Dict[str, bool] = {}
         self.tabs: List[Dict[str, Any]] = []
         self.layout: str = "tabs"
 
@@ -208,6 +208,8 @@ class HeadlessController(object):
         self._renderer_owned: bool = False
         self._renderer_size: Tuple[int, int] = (0, 0)
         self._pixel_format: str = ""
+        #: CPU wall clock ms of the last frame this session really drew (10.2).
+        self._last_frame_ms: Optional[float] = None
         self.stub_renderer: bool = bool(
             stub_renderer or renderer is not None or env.get("ATREEVIEWER_RENDERER", "").strip().lower() == "stub"
         )
@@ -461,8 +463,8 @@ class HeadlessController(object):
         self._materials = self._build_material_table(resource)
         self._reset_camera(resource)
         available = self.available_channels()
-        if self.channel not in available:
-            self.channel = available[0] if available else "shade"
+        if self._channel not in available:
+            self._channel = available[0] if available else "shade"
         self._reset_tabs()
         self._last_frame = {}
         self._uploaded = {}
@@ -786,31 +788,20 @@ class HeadlessController(object):
         self._check_node(resource, node)
         reps = list(resource.representations(int(node)))
         default = self.default_representation(int(node))
-        default_cluster = default[1] if default is not None else None
+        default_cluster = None if default is None else int(default["cluster"])
         chosen = self.selection.pick(int(node))
         out: List[Dict[str, Any]] = []
         for index, rep in enumerate(reps):
-            cluster = _rep_attr(rep, "cluster")
-            kind = _rep_attr(rep, "kind")
-            label = _rep_attr(rep, "label")
-            cluster = int(cluster) if cluster is not None else -1
-            lod_error = self._cluster_lod_error(cluster)
-            item = {
-                "node": int(_rep_attr(rep, "node") if _rep_attr(rep, "node") is not None else int(node)),
-                "cluster": cluster,
-                "kind": str(kind if kind is not None else ""),
-                "label": str(label if label else "node %s %s cluster %s" % (node, kind, cluster)),
-                "index": index,
-                "lod_error": lod_error,
-                "is_voxel": bool(str(kind) == "voxel"),
-            }
+            item = self._representation_row(int(node), rep)
+            cluster = int(item["cluster"])
+            item["index"] = index
             if chosen is not None:
                 item["selected"] = cluster == int(chosen)
             elif default_cluster is not None:
                 item["selected"] = cluster == int(default_cluster)
             else:
                 item["selected"] = index == len(reps) - 1
-            item["default"] = default_cluster is not None and cluster == int(default_cluster)
+            item["default"] = default_cluster is not None and cluster == default_cluster
             out.append(item)
         return out
 
@@ -822,25 +813,60 @@ class HeadlessController(object):
         except Exception:
             return None
 
-    def default_representation(self, node: int) -> Optional[Tuple[int, int, str]]:
-        """(node, cluster, kind) the viewer shows when the user chose nothing.
+    def _representation_row(self, node: int, rep: Any) -> Dict[str, Any]:
+        """One representation as the dict the CLI and UI boundaries agree on (10.1).
 
-        Contract section 9.5 freezes the heuristic, and neither the UI nor the CLI
-        may re-implement it: the coarsest voxel level for a branch node, the mesh
-        for a leaf that owns one, otherwise the finest voxel level. When dev1
-        exposes ``AtreeResource.default_representation`` that result wins, so the
-        rule lives in exactly one place once it lands.
+        Every value is read by attribute name, never by unpacking or subscripting,
+        so dev1's frozen ``RepresentationId`` stays a core internal: the keys and
+        their order match ``representations`` entries exactly.
+        """
+        cluster = _rep_attr(rep, "cluster")
+        cluster = int(cluster) if cluster is not None else -1
+        kind = str(_rep_attr(rep, "kind") or "")
+        label = _rep_attr(rep, "label")
+        owner = _rep_attr(rep, "node")
+        lod_error = self._cluster_lod_error(cluster)
+        if lod_error is None:
+            reported = _rep_attr(rep, "lod_error")
+            lod_error = float(reported) if isinstance(reported, (int, float)) and not isinstance(reported, bool) else None
+        is_voxel = _rep_attr(rep, "is_voxel")
+        return {
+            "node": int(owner) if owner is not None else int(node),
+            "cluster": cluster,
+            "kind": kind,
+            "label": str(label) if label else "node %s %s cluster %s" % (node, kind, cluster),
+            "lod_error": lod_error,
+            "is_voxel": bool(is_voxel) if isinstance(is_voxel, bool) else kind == "voxel",
+            "space": self._cluster_space(cluster),
+        }
+
+    def default_representation(self, node: int) -> Optional[Dict[str, Any]]:
+        """The representation drawn for ``node`` when the user chose nothing.
+
+        Contract section 9.5 freezes the rule and section 10.1 the shape: dev1 owns
+        the heuristic (coarsest voxel level for a branch, the mesh for a leaf that
+        has one, else the finest voxel level) and this boundary answers with a dict
+        carrying ``node, cluster, kind, label, lod_error, is_voxel, space``.  The
+        local fallback below only runs while ``AtreeResource.default_representation``
+        is missing, and its result goes through the same row builder, so neither the
+        UI nor the CLI can see a dataclass.
         """
         resource = self.require_resource()
         index = self._check_node(resource, node)
         own = getattr(resource, "default_representation", None)
         if callable(own):
-            rep = own(index)
-            if rep is not None:
-                cluster = _rep_attr(rep, "cluster")
-                if cluster is not None:
-                    return (index, int(cluster), str(_rep_attr(rep, "kind") or ""))
-            return None
+            try:
+                rep = own(index)
+            except CommandError:
+                raise
+            except Exception as exc:
+                raise CommandError(
+                    "AtreeResource.default_representation refused node %d: %s: %s"
+                    % (index, type(exc).__name__, self._one_line(exc))
+                )
+            if rep is None or _rep_attr(rep, "cluster") is None:
+                return None
+            return self._representation_row(index, rep)
         reps = list(resource.representations(index))
         if not reps:
             return None
@@ -857,7 +883,7 @@ class HeadlessController(object):
             picked = meshes[-1]
         else:  # pragma: no cover - representations() only yields the two kinds
             picked = reps[-1]
-        return (index, int(_rep_attr(picked, "cluster")), str(_rep_attr(picked, "kind")))
+        return self._representation_row(index, picked)
 
     def choose(self, node: int, ref: Any) -> Dict[str, Any]:
         """Resolve a representation by list index, cluster index or exact label.
@@ -879,7 +905,7 @@ class HeadlessController(object):
                 default = self.default_representation(int(node))
                 if default is not None:
                     for rep in reps:
-                        if int(rep.get("cluster", -1)) == int(default[1]):
+                        if int(rep.get("cluster", -1)) == int(default["cluster"]):
                             match = rep
                             break
             if match is None:
@@ -993,7 +1019,7 @@ class HeadlessController(object):
         if pick is not None:
             return int(pick)
         default = self.default_representation(int(node))
-        return None if default is None else int(default[1])
+        return None if default is None else int(default["cluster"])
 
     def render_items(self) -> List[Dict[str, Any]]:
         """(node, cluster, geometry, transform) for every selected node."""
@@ -1035,17 +1061,39 @@ class HeadlessController(object):
 
     # -- channels ----------------------------------------------------------------
 
-    def available_channels(self) -> List[str]:
+    def available_channels(self, cluster: Optional[int] = None) -> List[str]:
+        """Channels the asset can feed, optionally filtered to one cluster.
+
+        dev2's ``available_channels(resource, cluster=None)`` is the authority, so a
+        missing tangent stream is reported rather than drawn as a silent black.  The
+        internal fallback only answers the asset wide question: when dev2 is absent
+        and a cluster filter was asked for, ``last_error`` says the filter was
+        dropped instead of guessing which attributes one cluster carries.
+        """
         if self.resource is None:
             return list(protocol.CHANNELS)
         module = _optional("channels")
         if module is not None:
             try:
-                names = [str(name) for name in module.available_channels(self.resource)]
-                if names:
-                    return names
+                if cluster is None:
+                    names = module.available_channels(self.resource)
+                else:
+                    names = module.available_channels(self.resource, int(cluster))
+            except TypeError as exc:
+                self.last_error = "available_channels: %s" % self._one_line(exc)
+                try:
+                    names = module.available_channels(self.resource)
+                except Exception as retry:
+                    self.last_error = "available_channels: %s" % self._one_line(retry)
+                    names = []
             except Exception as exc:
                 self.last_error = "available_channels: %s" % self._one_line(exc)
+                names = []
+            names = [str(name) for name in names]
+            if names:
+                return names
+        if cluster is not None:
+            self.last_error = "available_channels: the cluster %d filter needs atreeviewer.render.channels" % int(cluster)
         flags = self.summary()
         names = ["shade", "vertex_normal"]
         if flags.get("has_tangents"):
@@ -1078,7 +1126,7 @@ class HeadlessController(object):
         if name not in available:
             reason = self._channel_reason(name)
             raise CommandError("channel '%s' is not available: %s (available: %s)" % (name, reason, " ".join(available)))
-        self.channel = name
+        self._channel = name
         self._last_frame = {}
         self.notify("channel", {"channel": name})
         return {"channel": name, "available": available, "exclusive": True}
@@ -1098,22 +1146,136 @@ class HeadlessController(object):
         return "the asset lacks the attribute"
 
     # -- vertex color, voxel backend and debug overlay ----------------------------
+    #
+    # ``atreeviewer/ui/facade.py`` probes the read accessors below, so they are the
+    # documented read side of the session state.  Every one of them reports what a
+    # CLI verb already stored or asks the sibling module that owns the answer: the
+    # controller never re-decides a channel set, a backend or an overlay here.
+
+    def channel(self) -> str:
+        """The channel the next frame is drawn with."""
+        return str(self._channel)
+
+    def color_modes(self) -> List[str]:
+        """Vertex colour modes dev2's channel catalog offers."""
+        return self._offered_names("color_modes", protocol.COLOR_MODES)
+
+    def color_mode(self) -> str:
+        """The vertex colour mode this session is set to."""
+        return str(self._vertex_color_mode)
+
+    def vertex_color_modes(self) -> List[str]:
+        return self.color_modes()
+
+    def vertex_color_mode(self) -> str:
+        return self.color_mode()
+
+    def set_color_mode(self, mode: str) -> Dict[str, Any]:
+        """Facade name for the vertex colour switch; forwards to dev2 unchanged."""
+        return self.set_vertex_color_mode(mode)
+
+    def voxel_backend(self) -> str:
+        """The voxel backend, preferring what the renderer reports over the request."""
+        reported = self._reported_voxel_backend(self.renderer) if self.renderer is not None else None
+        return str(reported or self._voxel_backend)
+
+    def debug_layers(self) -> List[str]:
+        """Overlay layer names dev2 offers; the on/off map is ``debug_state``."""
+        return self.debug_layers_offered()
+
+    def debug_state(self) -> Dict[str, bool]:
+        """Per layer on/off state, always all six names so the UI needs no default."""
+        return {name: bool(self._debug_layers.get(name, False)) for name in protocol.DEBUG_LAYERS}
+
+    def debug_layers_state(self) -> Dict[str, bool]:
+        return self.debug_state()
+
+    def _renderer_object(self) -> Optional[Any]:
+        """The renderer a render option is meant to reach, object or class.
+
+        A render option set before the first frame is not lost: the session state
+        holds it and ``_push_to_renderer`` applies it when the renderer appears.  So
+        ``applied`` describes the renderer the session is bound to instead of
+        whether an instance happens to exist yet, and ``--stub-renderer`` still
+        answers ``false`` because the CPU placeholder has no such member.
+        """
+        if self.renderer is not None:
+            return self.renderer
+        if self.stub_renderer:
+            from atreeviewer.cli import _stub_renderer
+
+            return _stub_renderer.StubRenderer
+        module = _optional("renderer")
+        if module is None or _optional("device") is None:
+            return None
+        return getattr(module, "ViewerRenderer", None)
+
+    def _renderer_has(self, name: str) -> bool:
+        binding = self._renderer_object()
+        return callable(getattr(binding, name, None)) if binding is not None else False
+
+    def _bound_renderer_name(self) -> str:
+        """Name of the renderer the session is bound to, so a refusal is traceable."""
+        binding = self._renderer_object()
+        if binding is None:
+            return "none"
+        return str(binding.__name__ if isinstance(binding, type) else type(binding).__name__)
+
+    def renderer_binding(self) -> str:
+        """Public half of the section 10.9 probe: which renderer is bound now."""
+        return self._bound_renderer_name()
+
+    def renderer_supports(self, name: Any) -> bool:
+        """Public half of the section 10.9 probe: does that renderer have ``name``.
+
+        A sequence is accepted too and means "every one of them", which is how the
+        tests ask about a whole verb family in one probe.
+        """
+        if isinstance(name, (list, tuple, set, frozenset)):
+            return all(self._renderer_has(str(single)) for single in name)
+        return self._renderer_has(str(name))
+
+    def renderer_gaps(self, names: Sequence[str]) -> List[str]:
+        """Probe form of ``renderer_supports``: the members that are missing right now.
+
+        A blocked reason has to name the renderer that is actually bound and the
+        member that is actually absent (contract 10.9), so this is the answer the
+        tests are allowed to print.
+        """
+        return [str(single) for single in names if not self._renderer_has(str(single))]
+
+    def _apply_render_option(self, name: str, *args: Any) -> Dict[str, bool]:
+        """Forward one render option to the renderer bound by ``_renderer_object``.
+
+        The reply distinguishes the three real cases: the bound renderer has no
+        such member (``applied: false``), it has one and the object exists so the
+        member was called, or it has one but the first frame has not run yet, which
+        is ``pending`` because ``_push_to_renderer`` applies the stored state.
+        """
+        if not self._renderer_has(name):
+            return {"applied": False, "pending": False}
+        if self.renderer is None:
+            return {"applied": True, "pending": True}
+        setter = getattr(self.renderer, name)
+        try:
+            setter(*args)
+        except Exception as exc:
+            raise CommandError("the renderer refused %s: %s" % (name, self._one_line(exc)))
+        return {"applied": True, "pending": False}
 
     def set_vertex_color_mode(self, mode: str) -> Dict[str, Any]:
         if mode not in protocol.COLOR_MODES:
             raise CommandError("vertex_color mode must be raw or semantic, got '%s'" % mode)
-        self.vertex_color_mode = mode
-        applied = False
-        if self.renderer is not None:
-            setter = getattr(self.renderer, "set_vertex_color_mode", None)
-            if callable(setter):
-                try:
-                    setter(mode)
-                    applied = True
-                except Exception as exc:
-                    raise CommandError("the renderer refused vertex_color mode '%s': %s" % (mode, self._one_line(exc)))
+        self._vertex_color_mode = mode
+        state = self._apply_render_option("set_vertex_color_mode", mode)
         self.notify("vertex_color", {"mode": mode})
-        return {"vertex_color": mode, "applied": applied, "semantic_encoding": "rgb*(0.6,0.6,0.15), blue=stored alpha"}
+        return {
+            "vertex_color": mode,
+            "applied": state["applied"],
+            "pending": state["pending"],
+            "renderer": self._bound_renderer_name(),
+            "semantic_encoding": "rgb*(0.6,0.6,0.15), blue=stored alpha",
+        }
 
     def _offered_names(self, getter: str, fallback) -> list:
         """Ask dev2's channel catalog for a list, fall back to the protocol grammar."""
@@ -1135,32 +1297,26 @@ class HeadlessController(object):
     def set_voxel_backend(self, backend: str) -> Dict[str, Any]:
         if backend not in protocol.VOXEL_BACKENDS:
             raise CommandError("voxel backend must be boxes or compute, got '%s'" % backend)
-        module = _optional("channels")
-        offered = list(protocol.VOXEL_BACKENDS)
-        if module is not None and hasattr(module, "voxel_backends"):
-            try:
-                offered = [str(name) for name in module.voxel_backends()]
-            except Exception:
-                offered = ["boxes"]
+        offered = self.voxel_backends()
         if backend not in offered:
-            reason = self._voxel_backend_reason(backend, module)
+            reason = self._voxel_backend_reason(backend, _optional("channels"))
             raise CommandError("voxel backend '%s' is not available: %s" % (backend, reason))
-        setter = getattr(self.renderer, "set_voxel_backend", None) if self.renderer is not None else None
-        applied = False
-        if callable(setter):
-            try:
-                setter(backend)
-                applied = True
-            except Exception as exc:
-                raise CommandError("the renderer refused voxel backend '%s': %s" % (backend, self._one_line(exc)))
-        elif backend != "boxes":
+        if not self._renderer_has("set_voxel_backend") and backend != "boxes":
             raise CommandError(
-                "voxel backend '%s' is not available: the active renderer has no set_voxel_backend "
-                "(owner dev2, contract 9.2)" % backend
+                "voxel backend '%s' is not available: %s has no set_voxel_backend "
+                "(owner dev2, contract 9.2)" % (backend, self._bound_renderer_name())
             )
-        self.voxel_backend = backend
+        self._voxel_backend = backend
+        state = self._apply_render_option("set_voxel_backend", backend)
         self.notify("voxel_backend", {"backend": backend})
-        return {"voxel_backend": backend, "applied": applied, "offered": offered, "default": "boxes"}
+        return {
+            "voxel_backend": backend,
+            "applied": state["applied"],
+            "pending": state["pending"],
+            "renderer": self._bound_renderer_name(),
+            "offered": offered,
+            "default": "boxes",
+        }
 
     def _voxel_backend_reason(self, backend: str, module: Any) -> str:
         if backend != "compute":
@@ -1171,42 +1327,67 @@ class HeadlessController(object):
             return "atreeviewer/render/voxel_compute.py does not exist (owner dev2, contract 9.2)"
         return "the active adapter cannot run the compute backend"
 
+    def _debug_wanted(self) -> bool:
+        return any(bool(self._debug_layers.get(name)) for name in protocol.DEBUG_LAYERS)
+
+    def _apply_debug_overlay(self) -> Dict[str, bool]:
+        """Push the overlay flags, and the source and selection they read (10.3).
+
+        ``set_debug_layers`` alone draws nothing: dev2's node layers read a node
+        table and the selection aware layers need the selected ids, so whenever any
+        layer is on the controller feeds both.  Doing it here rather than in the UI
+        is what makes ``debug bvh_box on`` change pixels from the CLI and from the
+        GUI menu through the same path.
+        """
+        result = {"applied": False, "pending": False, "source": False, "selection": False}
+        if not self._renderer_has("set_debug_layers"):
+            return result
+        if self.renderer is None:
+            result["applied"] = True
+            result["pending"] = True
+            return result
+        renderer = self.renderer
+        if self._debug_wanted():
+            for name, value in (("set_debug_source", self.resource), ("set_debug_selection", self.selected_nodes())):
+                member = getattr(renderer, name, None)
+                if not callable(member):
+                    continue
+                try:
+                    member(value)
+                    result["source" if name.endswith("source") else "selection"] = True
+                except Exception as exc:
+                    self.last_error = "%s: %s" % (name, self._one_line(exc))
+        state = self._apply_render_option("set_debug_layers", self.debug_state())
+        result["applied"] = state["applied"]
+        result["pending"] = state["pending"]
+        return result
+
     def set_debug_layer(self, layer: str, enabled: bool) -> Dict[str, Any]:
         if layer not in protocol.DEBUG_LAYERS:
             raise CommandError("unknown debug layer '%s', expected: %s" % (layer, " ".join(protocol.DEBUG_LAYERS)))
-        module = _optional("channels")
-        offered: List[str] = []
-        if module is not None and hasattr(module, "debug_layers"):
-            try:
-                offered = [str(name) for name in module.debug_layers()]
-            except Exception:
-                offered = []
-        setter = getattr(self.renderer, "set_debug_layers", None) if self.renderer is not None else None
-        if enabled and not callable(setter):
+        offered = self.debug_layers_offered()
+        if enabled and not self._renderer_has("set_debug_layers"):
             raise CommandError(
-                "debug layer '%s' cannot be enabled: the active renderer has no set_debug_layers "
-                "(owner dev2, contract 9.2)" % layer
+                "debug layer '%s' cannot be enabled: %s has no set_debug_layers "
+                "(owner dev2, contract 9.2)" % (layer, self._bound_renderer_name())
             )
         if enabled and offered and layer not in offered:
             raise CommandError(
                 "debug layer '%s' is not offered by atreeviewer.render.channels.debug_layers(): %s"
                 % (layer, " ".join(offered))
             )
-        self.debug_layers[layer] = bool(enabled)
-        applied = False
-        if callable(setter):
-            try:
-                setter({key: bool(value) for key, value in self.debug_layers.items()})
-                applied = True
-            except Exception as exc:
-                raise CommandError("the renderer refused the debug overlay: %s" % self._one_line(exc))
+        self._debug_layers[layer] = bool(enabled)
+        overlay = self._apply_debug_overlay()
         self.notify("debug", {"layer": layer, "enabled": bool(enabled)})
         return {
             "layer": layer,
             "enabled": bool(enabled),
-            "applied": applied,
+            "applied": overlay["applied"],
+            "pending": overlay["pending"],
+            "renderer": self._bound_renderer_name(),
+            "wired": {"source": overlay["source"], "selection": overlay["selection"]},
             "offered": offered,
-            "state": {name: bool(self.debug_layers.get(name, False)) for name in protocol.DEBUG_LAYERS},
+            "state": self.debug_state(),
         }
 
     def apply_debug_layers(self, target: str, enabled: bool) -> Dict[str, Any]:
@@ -1214,24 +1395,32 @@ class HeadlessController(object):
             results = {}
             for layer in protocol.DEBUG_LAYERS:
                 results[layer] = self.set_debug_layer(layer, enabled)
-            return {"target": "all", "enabled": bool(enabled), "layers": results}
+            first = next(iter(results.values()), {})
+            return {
+                "target": "all",
+                "enabled": bool(enabled),
+                "layers": results,
+                "applied": all(bool(row.get("applied")) for row in results.values()),
+                "pending": bool(first.get("pending")),
+                "renderer": self._bound_renderer_name(),
+                "wired": dict(first.get("wired") or {}),
+                "state": self.debug_state(),
+            }
         if target == "none":
             if enabled:
                 raise CommandError("the debug target 'none' can only be turned off")
             for layer in protocol.DEBUG_LAYERS:
-                self.debug_layers[layer] = False
-            setter = getattr(self.renderer, "set_debug_layers", None) if self.renderer is not None else None
-            if callable(setter):
-                try:
-                    setter({name: False for name in protocol.DEBUG_LAYERS})
-                except Exception as exc:
-                    raise CommandError("the renderer refused the debug overlay: %s" % self._one_line(exc))
+                self._debug_layers[layer] = False
+            overlay = self._apply_debug_overlay()
             self.notify("debug", {"target": "none", "enabled": False})
             return {
                 "target": "none",
                 "enabled": False,
-                "state": {name: False for name in protocol.DEBUG_LAYERS},
-                "applied": bool(callable(setter)),
+                "state": self.debug_state(),
+                "applied": overlay["applied"],
+                "pending": overlay["pending"],
+                "renderer": self._bound_renderer_name(),
+                "wired": {"source": overlay["source"], "selection": overlay["selection"]},
             }
         return self.set_debug_layer(target, enabled)
 
@@ -1348,6 +1537,26 @@ class HeadlessController(object):
             return [str(name) for name in _as_list(getattr(self.resource, "material_names", []))]
         return []
 
+    def _double_sided_of(self, index: int, params: Dict[str, Any]) -> Optional[bool]:
+        """Row value of ``double_sided``: dev1's resolved accessor first (contract 10.4).
+
+        ``MaterialTable.double_sided`` documents a bool that is never ``None``, so the
+        row follows it when the table has it.  The parameter dict is the fallback, and
+        an unresolved tri-state stays null there rather than becoming a fabricated
+        ``False``: a value nobody measured is reported as missing, not as off.
+        """
+        if self._materials is not None:
+            accessor = getattr(self._materials, "double_sided", None)
+            if callable(accessor):
+                try:
+                    value = accessor(int(index))
+                except Exception:
+                    value = None
+                if value is not None:
+                    return bool(value)
+        raw = params.get("double_sided")
+        return None if raw is None else bool(raw)
+
     def materials(self) -> List[Dict[str, Any]]:
         """Facade method: the rows the material editor and ``material list`` show."""
         names = self.material_names()
@@ -1373,7 +1582,7 @@ class HeadlessController(object):
                     "base_color_map": params.get("base_color_map_path") or "",
                     "normal_map": params.get("normal_map_path") or "",
                     "alpha_clip": float(params.get("alpha_clip", 0.333)),
-                    "double_sided": params.get("double_sided"),
+                    "double_sided": self._double_sided_of(index, params),
                     "used_by_voxels": bool((mask >> index) & 1),
                 }
             )
@@ -1381,7 +1590,15 @@ class HeadlessController(object):
 
     def material_list(self) -> Dict[str, Any]:
         rows = self.materials()
-        return {"count": len(rows), "items": rows, "table": "core" if self._materials is not None else "internal"}
+        table = self._materials
+        return {
+            "count": len(rows),
+            "items": rows,
+            "table": "core" if table is not None else "internal",
+            #: contract 10.9: a refusal has to name the object it probed, so the reply
+            #: carries the class that is really in front of the CLI, not just a role.
+            "table_class": str(type(table).__name__) if table is not None else "list",
+        }
 
     def _material_row(self, index: int) -> Dict[str, Any]:
         rows = self.materials()
@@ -1458,22 +1675,60 @@ class HeadlessController(object):
         self.notify("material", payload)
         return payload
 
+    def double_sided_gap(self) -> Dict[str, Any]:
+        """Live probe of the per material double sided write path (contract 10.9).
+
+        A refusal may only name a member that is missing at this moment, so the
+        table it talks about, its setter and the renderer side are each probed here
+        instead of being quoted from the note that first found the gap.  ``gap`` is
+        empty exactly when ``material <i> double_sided`` can be applied.
+        """
+        module = _optional("materials")
+        table: Any = self._materials if self._materials is not None else getattr(module, "MaterialTable", None)
+        gap: List[str] = []
+        table_name = "none"
+        if table is None:
+            gap.append("atreeviewer.core.materials.MaterialTable")
+        else:
+            table_name = str(table.__name__ if isinstance(table, type) else type(table).__name__)
+            if not callable(getattr(table, "set_double_sided", None)):
+                gap.append("%s.set_double_sided" % table_name)
+        renderer = self._renderer_object()
+        if renderer is not None and not callable(getattr(renderer, "set_two_sided", None)):
+            gap.append("%s.set_two_sided" % self._bound_renderer_name())
+        return {"gap": gap, "table": table_name, "renderer": self._bound_renderer_name()}
+
     def set_double_sided(self, index: int, enabled: bool) -> Dict[str, Any]:
         row = self._material_row(index)
         setter = getattr(self._materials, "set_double_sided", None) if self._materials is not None else None
         if not callable(setter):
+            probe = self.double_sided_gap()
             raise CommandError(
-                "double_sided is not editable per material: atreeviewer.core.materials.MaterialTable "
-                "has no set_double_sided and MaterialParams carries no two_sided field (owner dev1, "
-                "contract 9.5); only the global ViewerRenderer.set_two_sided exists and switching every "
-                "material at once is not what 'material <i> double_sided' means"
+                "double_sided is not editable per material: %s is missing (owner dev1, contract 9.5); only "
+                "the global %s.set_two_sided exists and switching every material at once is not what "
+                "'material <i> double_sided' means"
+                % (
+                    " or ".join(probe["gap"]) or "%s.set_double_sided" % probe["table"],
+                    probe["renderer"],
+                )
             )
         try:
             setter(int(index), bool(enabled))
         except Exception as exc:
             raise CommandError("MaterialTable.set_double_sided: %s" % self._one_line(exc))
         self._invalidate_frame()
-        payload = {"index": row["index"], "name": row["name"], "double_sided": bool(enabled)}
+        #: applied is not the call returning, it is dev1's own accessor reporting the
+        #: value back, so a table that silently ignores the setter cannot claim success.
+        readback = self._double_sided_of(int(index), {})
+        payload = {
+            "index": row["index"],
+            "name": row["name"],
+            "double_sided": bool(enabled),
+            "readback": readback,
+            "applied": readback is not None and bool(readback) == bool(enabled),
+            "pending": self.renderer is None,
+            "renderer": self._bound_renderer_name(),
+        }
         self.notify("material", payload)
         return payload
 
@@ -1546,6 +1801,7 @@ class HeadlessController(object):
         gpu_ms = float(reported) if isinstance(reported, (int, float)) else 0.0
         self._renders += 1
         self._stats["last_render_ms"] = round(max(total_ms, gpu_ms), 3)
+        self._last_frame_ms = round(total_ms, 3)
         frame = self._read_frame(renderer)
         payload: Dict[str, Any] = {
             "width": width,
@@ -1555,8 +1811,8 @@ class HeadlessController(object):
             "items": len(items),
             "gpu_ms": round(gpu_ms, 3),
             "ms": round(total_ms, 3),
-            "channel": self.channel,
-            "vertex_color_mode": self.vertex_color_mode,
+            "channel": self._channel,
+            "vertex_color_mode": self._vertex_color_mode,
             "voxel_backend": self._reported_voxel_backend(renderer),
             "debug_layers": self._reported_debug_layers(renderer),
             "vertices": self._uploaded.get("vertices"),
@@ -1683,10 +1939,18 @@ class HeadlessController(object):
         set_camera(view, proj, eye)
         set_channel = getattr(renderer, "set_channel", None)
         if set_channel is not None:
-            set_channel(self.channel)
+            set_channel(self._channel)
         set_mode = getattr(renderer, "set_vertex_color_mode", None)
         if set_mode is not None:
-            set_mode(self.vertex_color_mode)
+            set_mode(self._vertex_color_mode)
+        backend = getattr(renderer, "set_voxel_backend", None)
+        if callable(backend):
+            try:
+                backend(self._voxel_backend)
+            except Exception as exc:
+                raise CommandError(
+                    "the renderer refused voxel backend '%s': %s" % (self._voxel_backend, self._one_line(exc))
+                )
         # Materials first, draw list last: _rebuild_draws skips an item whose
         # material bind group is missing, so handing it the item list before the
         # table would silently draw an empty frame.
@@ -1700,12 +1964,9 @@ class HeadlessController(object):
         if set_items is None:
             raise CommandError("the active renderer has no set_items (contract section 4)")
         set_items(prepared)
-        setter = getattr(renderer, "set_debug_layers", None)
-        if callable(setter) and self.debug_layers:
-            try:
-                setter({key: bool(value) for key, value in self.debug_layers.items()})
-            except Exception as exc:
-                self.last_error = "set_debug_layers: %s" % self._one_line(exc)
+        # The overlay needs its source and selection on every frame, not only when
+        # the flag moved: the selection can change between two renders (10.3).
+        self._apply_debug_overlay()
         self._uploaded["notes"] = notes[:4]
 
     def renderer_materials(self) -> Any:
@@ -1833,7 +2094,88 @@ class HeadlessController(object):
             Image.fromarray(frame, mode="RGBA" if frame.shape[-1] == 4 else "RGB").save(target)
         return target.replace("\\", "/")
 
+    # -- frame facade surface (contract section 10.2) --------------------------------
+
+    def render_to_target(
+        self,
+        width: int,
+        height: int,
+        view: Optional[Any] = None,
+        pixel_format: str = "",
+    ) -> Dict[str, Any]:
+        """Draw one frame and return the measured reply (``ms``, ``width``,
+        ``height``, ``pixels.coverage``).
+
+        With no ``view`` the frame goes into the renderer's own offscreen target,
+        which is what ``read_pixels`` can download, so the numbers describe the frame
+        that was actually drawn.  A canvas view handed in by the GUI is attached
+        through dev2's ``attach_target`` and detached again on every exit path: a
+        swapchain the caller destroys afterwards can then never be submitted to a
+        second time.  Because only the internal target is readable, an attached
+        request draws the canvas frame and then the same scene offscreen, so the
+        pixel evidence in the reply is never a stale backbuffer.
+        """
+        self.require_resource()
+        width = int(width)
+        height = int(height)
+        renderer = self._ensure_renderer(width, height)
+        attached = False
+        if view is not None:
+            attach = getattr(renderer, "attach_target", None)
+            if callable(attach):
+                try:
+                    attach(view, width, height, str(pixel_format or ""))
+                    attached = True
+                except Exception as exc:
+                    raise CommandError("attach_target refused the view: %s: %s" % (type(exc).__name__, self._one_line(exc)))
+            else:
+                self.last_error = "attach_target is missing on %s, drawing offscreen" % self._bound_renderer_name()
+        draws = 0
+        try:
+            if attached:
+                payload = self.render(width, height)
+                draws += 1
+            payload = self.render(width, height)
+            draws += 1
+        finally:
+            if attached:
+                detach = getattr(renderer, "detach_target", None)
+                if callable(detach):
+                    try:
+                        detach()
+                    except Exception as exc:
+                        self.last_error = "detach_target: %s" % self._one_line(exc)
+        payload["attached"] = attached
+        payload["draws"] = draws
+        return payload
+
+    def last_frame_ms(self) -> Optional[float]:
+        """CPU wall clock ms of the last frame this session really drew."""
+        return None if self._last_frame_ms is None else float(self._last_frame_ms)
+
     # -- describe -----------------------------------------------------------------------
+
+    def node_summary(self, node: int) -> Dict[str, Any]:
+        """dev1's per node summary, forwarded (contract 10.2).
+
+        ``AtreeResource.node_summary`` owns the key set; ``_node_summary`` only
+        composes the same answer while that member is missing, so the CLI, the
+        ``describe`` reply and the UI inspector all read one derived row.
+        """
+        resource = self.require_resource()
+        return self._node_summary(self._check_node(resource, node))
+
+    def cluster_summary(self, cluster: int) -> Dict[str, Any]:
+        """dev1's per cluster summary for the cluster a node draws (10.2)."""
+        resource = self.require_resource()
+        index = int(cluster)
+        try:
+            total = len(resource.clusters)
+        except Exception:
+            total = 0
+        if index < 0 or (total and index >= total):
+            raise CommandError("no cluster %d in this asset (%d clusters)" % (index, total))
+        return self._cluster_summary(index)
 
     def describe(self, node: Optional[int] = None, ref: Any = None) -> Dict[str, Any]:
         """Asset detail for the UI inspector and the CLI, JSON safe and ASCII."""
@@ -1846,7 +2188,7 @@ class HeadlessController(object):
                 "path": summary.get("path"),
                 "summary": summary,
                 "selection": self.selected_nodes(),
-                "channel": self.channel,
+                "channel": self._channel,
                 "camera": self.camera_state(),
                 "state": self.state(),
                 "metrics": self.metrics(),
@@ -1931,10 +2273,10 @@ class HeadlessController(object):
     def state(self) -> Dict[str, Any]:
         """Viewer state that is not part of the asset."""
         return {
-            "channel": self.channel,
-            "vertex_color_mode": self.vertex_color_mode,
-            "requested_voxel_backend": self.voxel_backend,
-            "debug_layers": {name: bool(self.debug_layers.get(name, False)) for name in protocol.DEBUG_LAYERS},
+            "channel": self._channel,
+            "vertex_color_mode": self._vertex_color_mode,
+            "requested_voxel_backend": self._voxel_backend,
+            "debug_layers": {name: bool(self._debug_layers.get(name, False)) for name in protocol.DEBUG_LAYERS},
             "layout": self.layout,
             "tabs": len(self.tabs),
             "selected": self.selected_nodes(),
@@ -1992,7 +2334,7 @@ class HeadlessController(object):
         return {
             "backends": self.backends(),
             "loaded": self.path.replace("\\", "/") if self.path else "",
-            "channel": self.channel,
+            "channel": self._channel,
             "layout": self.layout,
             "tabs": len(self.tabs),
             "selected": self.selection.nodes(),
@@ -2027,6 +2369,7 @@ class HeadlessController(object):
                 except Exception:
                     pass
             self.renderer = None
+        self._last_frame_ms = None
         self._materials = None
         self.resource = None
         self._listeners = []
@@ -2112,7 +2455,7 @@ class HeadlessController(object):
             self.require_resource()
             if not args:
                 return {
-                    "channel": self.channel,
+                    "channel": self._channel,
                     "available": self.available_channels(),
                     "all": list(protocol.CHANNELS),
                     "catalog": self.channel_catalog(),

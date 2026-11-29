@@ -8,6 +8,11 @@ file set, and no machine specific absolute paths in delivered code.
 
 Each check reports file and line, never a bare count, so a failure is directly
 actionable by the owning developer.
+
+``MemberProbeTest`` adds the contract 10.5/10.9 rules on top of the source scans:
+member presence is decided by identity rather than truthiness, the debt table has to
+be the probe's answer of this moment, and no BLOCKED reason may quote a sentence a
+test remembered about a sibling module.
 """
 
 from __future__ import annotations
@@ -25,6 +30,10 @@ TOOLS = os.path.join(ROOT, "tools")
 
 if TOOLS not in sys.path:
     sys.path.insert(0, TOOLS)
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import harness  # noqa: E402
 
 ALLOWED_ROOT_FILES = {".gitignore", "pyproject.toml", "requirements.txt", "README.md", "AGENTS.md"}
 BENIGN_ROOT_ENTRIES = {".git"}
@@ -41,6 +50,12 @@ _TOOL_CACHE: dict = {}
 _FILE_CACHE: dict = {}
 _SOURCE_CACHE: dict = {}
 _TREE_CACHE: dict = {}
+
+#: Contract 7 pins the syntax level, and every AST rule in this module reads it from
+#: one shared parse per file at that level. ``parsed`` caches the tree and the syntax
+#: error together, so the suite costs one read and one parse per module instead of
+#: three of each (contract 10.8 gives the static checks two seconds of the budget).
+_FEATURE_VERSION = (3, 10)
 
 
 def _load_tool(name: str):
@@ -69,17 +84,32 @@ def iter_files(suffixes=SOURCE_SUFFIXES):
 def read(path: str) -> str:
     cached = _SOURCE_CACHE.get(path)
     if cached is None:
-        with io.open(path, "rb") as handle:
+        # The scan yields repository relative names, so the open needs the root back;
+        # the reported path stays relative to keep findings comparable with the tools.
+        with io.open(os.path.join(ROOT, path), "rb") as handle:
             cached = handle.read().decode("utf-8", "replace")
         _SOURCE_CACHE[path] = cached
     return cached
 
 
+def parsed(path: str):
+    """``(tree, syntax_error)`` for one module, where the error is ``(line, message)``."""
+    if path not in _TREE_CACHE:
+        tree = None
+        error = None
+        try:
+            tree = ast.parse(read(path), filename=path, feature_version=_FEATURE_VERSION)
+        except SyntaxError as exc:
+            error = (int(exc.lineno or 1), str(exc.msg or "invalid syntax"))
+        except (ValueError, RecursionError) as exc:  # pragma: no cover - defensive
+            error = (0, "cannot parse: %s" % exc.__class__.__name__)
+        _TREE_CACHE[path] = (tree, error)
+    return _TREE_CACHE[path]
+
+
 def tree_for(path: str):
     """One syntax tree per file, reused by every rule that walks the imports."""
-    if path not in _TREE_CACHE:
-        _TREE_CACHE[path] = _parse(read(path))
-    return _TREE_CACHE[path]
+    return parsed(path)[0]
 
 
 class StaticCheckTest(unittest.TestCase):
@@ -93,18 +123,24 @@ class StaticCheckTest(unittest.TestCase):
 
     def test_python_targets_310(self):
         check = _load_tool("check_py310")
-        findings = check.check_repository(ROOT)
+        self.assertEqual(
+            tuple(check.FEATURE_VERSION),
+            _FEATURE_VERSION,
+            "the shared parse has to stay at the version the tool reports on",
+        )
+        findings = []
+        for path in iter_files((".py",)):
+            tree, _error = parsed(path)
+            findings.extend(check.check_source(read(path), path, tree=tree))
         lines = ["%s:%d %s" % (item[0], item[1], item[2]) for item in findings]
         self.assertFalse(lines, "python 3.11+ constructs found:" + os.linesep + os.linesep.join(lines))
 
     def test_python_parses_on_310(self):
         bad = []
         for path in iter_files((".py",)):
-            source = read(path)
-            try:
-                ast.parse(source, filename=path, feature_version=(3, 10))
-            except SyntaxError as exc:
-                bad.append("%s:%s %s" % (path, exc.lineno, exc.msg))
+            _tree, error = parsed(path)
+            if error is not None:
+                bad.append("%s:%s %s" % (path, error[0], error[1]))
         self.assertFalse(bad, "files that do not parse as Python 3.10:" + os.linesep + os.linesep.join(bad))
 
     def test_future_annotation_import(self):
@@ -207,6 +243,163 @@ class StaticCheckTest(unittest.TestCase):
         self.assertFalse(strays, "wgsl sources belong to atreeviewer/render/shaders:" + os.linesep + os.linesep.join(strays))
 
 
+class MemberProbeTest(unittest.TestCase):
+    """Contract 10.5 and 10.9: presence is identity, and a blocked line is a probe result.
+
+    A frozen dataclass field defaulting to ``0.0`` exists.  ``0.0 == False`` holds in
+    Python, so the truthiness form the debt table used first reported
+    ``RepresentationId.lod_error`` as missing forever and no test ever reached the
+    assertion that member unlocks.  These checks pin the probe, the table and the reason
+    text to one live answer.
+    """
+
+    #: The four files dev4 owns; a rule here must not fail on a sibling's style.
+    OWNED = ("test_cli_end_to_end.py", "test_static_checks.py", "selftest.py", "harness.py")
+
+    def setUp(self):
+        import dataclasses
+        import types
+
+        module = types.ModuleType("dev4_probe_fixture")
+        sys.modules["dev4_probe_fixture"] = module
+
+        @dataclasses.dataclass(frozen=True)
+        class ZeroDefault(object):
+            node: int = 0
+            lod_error: float = 0.0
+            is_voxel: bool = False
+            label: str = ""
+
+        module.ZeroDefault = ZeroDefault
+        self.fixture = ZeroDefault
+        self.addCleanup(sys.modules.pop, "dev4_probe_fixture", None)
+
+    def test_a_falsy_field_default_probes_present(self):
+        instance = self.fixture()
+        self.assertTrue(instance.lod_error == 0.0 and not instance.lod_error)
+        self.assertTrue(
+            instance.lod_error == False,  # noqa: E712 - the trap itself: equality is not presence
+            "the fixture has to reproduce the equality that the truthiness probe misread",
+        )
+        value, stopped = harness.resolve_member("dev4_probe_fixture", "ZeroDefault.lod_error")
+        self.assertIsNone(stopped, "a field defaulting to 0.0 is present, presence is decided by identity")
+        self.assertEqual(float(value), 0.0)
+        self.assertEqual(
+            harness.member_gap(
+                "dev4_probe_fixture",
+                ["ZeroDefault.node", "ZeroDefault.lod_error", "ZeroDefault.is_voxel", "ZeroDefault.label"],
+            ),
+            [],
+            "0, 0.0, False and the empty string are all present members",
+        )
+
+    def test_the_real_case_probes_resolved(self):
+        value, stopped = harness.resolve_member("atreeviewer.core.model", "RepresentationId.lod_error")
+        self.assertIsNone(stopped, "dev1's RepresentationId.lod_error exists, so the row may not read BLOCKED")
+        self.assertEqual(
+            harness.member_gap("atreeviewer.core.model", ["RepresentationId.lod_error"]), [],
+            "the frozen 0.0 default is the case contract 10.5 is about",
+        )
+
+    def test_a_missing_member_names_its_path(self):
+        value, stopped = harness.resolve_member("atreeviewer.core.model", "RepresentationId.not_a_field")
+        self.assertIsNone(value)
+        self.assertEqual(stopped, "RepresentationId.not_a_field")
+        self.assertEqual(
+            harness.member_gap("atreeviewer.core.model", ["RepresentationId.not_a_field"]),
+            ["RepresentationId.not_a_field"],
+        )
+        self.assertEqual(harness.resolve_member("dev4.no.such.module", "Anything")[1], "module")
+
+    def test_the_length_form_probes_a_sequence(self):
+        self.assertEqual(harness.member_gap("atreeviewer.render.channels", ["len(DEBUG_LAYER_NAMES)==6"]), [])
+        self.assertEqual(
+            harness.member_gap("atreeviewer.render.channels", ["len(DEBUG_LAYER_NAMES)==7"]),
+            ["len(DEBUG_LAYER_NAMES)==7"],
+            "the six overlay names are a contract rule, a wrong count is a gap",
+        )
+        self.assertEqual(
+            harness.member_gap("atreeviewer.render.channels", ["len(NO_SUCH_NAMES)==6"]),
+            ["len(NO_SUCH_NAMES)==6"],
+        )
+
+    def test_the_pending_table_matches_the_probe(self):
+        import selftest as runner
+
+        rows = runner.pending_rows()
+        self.assertEqual(len(rows), len(runner.PENDING_CAPABILITIES))
+        stale = []
+        for row in rows:
+            label, target, state, note = row
+            dotted, _, member_text = target.partition(":")
+            gap = harness.member_gap(dotted, [name for name in member_text.split(",") if name])
+            agreed = "BLOCKED" if gap else "RESOLVED"
+            if agreed != state:
+                stale.append("%s: the table says %s, the live probe says %s" % (target, state, agreed))
+            elif gap and gap[0] not in note:
+                stale.append("%s: the BLOCKED note does not name %s (%s)" % (target, gap[0], note))
+        self.assertEqual(
+            stale,
+            [],
+            "every debt row has to be this moment's probe answer:" + os.linesep + os.linesep.join(stale),
+        )
+
+    def test_blocked_skips_quote_a_live_probe(self):
+        """Contract 10.9: no BLOCKED reason may rest on a remembered sentence.
+
+        The rule is mechanical: a detail string has to interpolate at least one value
+        the same function computed (a probe result, a measured pixel block, a reply
+        field).  A literal-only reason is exactly what went stale after the merge.
+        """
+        offenders = []
+        for path in iter_files((".py",)):
+            name = os.path.basename(path)
+            if name not in self.OWNED:
+                continue
+            tree = tree_for(path)
+            if tree is None:
+                continue
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                calls = [
+                    call
+                    for call in ast.walk(node)
+                    if isinstance(call, ast.Call) and _called_name(call) == "skip_blocked"
+                ]
+                if not calls:
+                    continue
+                locals_ = {arg.arg for arg in node.args.args}
+                for statement in ast.walk(node):
+                    if isinstance(statement, ast.Name) and isinstance(statement.ctx, ast.Store):
+                        locals_.add(statement.id)
+                for call in calls:
+                    detail = call.args[2] if len(call.args) > 2 else None
+                    if isinstance(detail, ast.Name) and detail.id in locals_:
+                        continue
+                    used = {
+                        sub.id
+                        for sub in ast.walk(detail or ast.Pass())
+                        if isinstance(sub, ast.Name)
+                    }
+                    if not used & locals_:
+                        offenders.append("%s:%d %s" % (name, call.lineno, node.name))
+        self.assertFalse(
+            offenders,
+            "a BLOCKED reason has to interpolate something this function probed:" + os.linesep + os.linesep.join(offenders),
+        )
+
+
+def _called_name(call: ast.Call) -> str:
+    """``skip_blocked`` whether it is called bare or as ``harness.skip_blocked``."""
+    target = call.func
+    if isinstance(target, ast.Attribute):
+        return target.attr
+    if isinstance(target, ast.Name):
+        return target.id
+    return ""
+
+
 def _has_future_annotations(tree: ast.AST) -> bool:
     for node in tree.body:
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
@@ -222,13 +415,6 @@ def _has_future_annotations(tree: ast.AST) -> bool:
             if any(alias.name == "annotations" for alias in node.names):
                 return True
     return False
-
-
-def _parse(text: str):
-    try:
-        return ast.parse(text)
-    except SyntaxError:
-        return None
 
 
 def _imported_roots(tree: ast.AST):
