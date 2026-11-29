@@ -684,12 +684,12 @@ class SyntheticSessionTest(CliSessionCase):
         self.fresh()
         refused = harness.assert_failed(self.send("pick"), "selected node", "pick")
         self.assertIn("select", refused)
-        self.send("select 0")
+        self.ok("select 0", "select the single representation node")
         reps = self.ok("representations 0", "representations")["items"]
         bare = self.ok("pick", "bare pick")
         self.assertEqual(bare["cluster"], reps[-1]["cluster"], "the default is the finest level")
         self.assertFalse(bare["changed"], "the default was already the effective choice")
-        self.send("select 2")
+        self.ok("select 2", "select the multi representation node")
         multi = self.ok("representations 2", "representations")["items"]
         self.assertGreater(len(multi), 1, "node 2 must carry several levels")
         moved = self.ok("pick 0", "explicit index pick")
@@ -949,9 +949,15 @@ class NewVerbTest(CliSessionCase):
     def test_material_double_sided_switch(self):
         """Grammar is mine; the per material write path is dev1's (contract 9.5, 10.9)."""
         self.fresh()
+        #: the pixel claim below needs a selection, and node 2 is the one the material
+        #: map test proves draws measurable geometry through the base_color pass.
+        self.ok("select 2", "select a node so the double sided frame has something to draw")
         listed = harness.assert_ok(self.send("material list"), "material list")
         before = listed["items"][0]["double_sided"]
         gap = harness.member_gap("atreeviewer.core.materials", ["MaterialTable.set_double_sided"])
+        #: ``send`` answers with the {ok,cmd,data,ms,err} envelope, so the blocked branch
+        #: below may read ok/err off it directly while the accepted branch has to unwrap
+        #: data through harness.assert_ok before applied/readback exist.
         reply = self.send("material 0 double_sided on")
         if gap:
             #: blocked, but the refusal is still checked: it has to come from the same
@@ -976,8 +982,9 @@ class NewVerbTest(CliSessionCase):
             )
             return
         self.assertTrue(reply["ok"], "the setter exists, so the switch has to work: %s" % reply["err"][:160])
-        self.assertTrue(reply["applied"], "the table accepted the call but did not read the flag back")
-        self.assertIs(reply["readback"], True, "the write path reports the value it stored")
+        written = harness.assert_ok(reply, "material 0 double_sided on")
+        self.assertTrue(written["applied"], "the table accepted the call but did not read the flag back")
+        self.assertIs(written["readback"], True, "the write path reports the value it stored")
         moved = harness.assert_ok(self.send("material list"), "material list")
         self.assertIs(moved["items"][0]["double_sided"], True, "the row must report the new flag")
         harness.assert_ok(self.send("channel base_color"), "double sided is a lit pass claim")
