@@ -721,10 +721,15 @@ module explicitly rather than rely on it being absent. Owner dev4.
 ### 10.8 Time envelope for merged main
 
 Target: the default self test finishes in at most 45 s of the 60 s hard budget.
-Allocation from the measured run: core 8 s, render suites 3 s, ui suites 10 s,
-cli 12 s, static checks 2 s, asset and demo steps 6 s, 4 s of slack.
-`test_ui_docks` already dropped from 20.1 s to 3.1 s, so the earlier squeeze is
-resolved; if a suite grows, the owner trims setup cost rather than assertions.
+Allocation re-cut from the merged run at 36ccf45 (504 pass, 1 fail, 0 error,
+2 skip, 28.39 s measured): core 3 s (measured 2.2), render suites 4 s (measured
+2.6), ui suites 13 s (measured 11.8), cli 12 s (measured 9.1, and the async
+wait rewrite below is expected to add about 1 s), static checks 2 s (measured
+1.0), asset and demo steps 3 s (measured 1.5), 8 s of slack.
+`test_ui_docks` already dropped from 20.1 s to 2.2 s, so the earlier squeeze is
+resolved. The old core figure of 8 s was never real and is retired; nobody may
+spend it. If a suite grows past its figure, the owner trims setup and child
+process cost rather than assertions, and says so in the report.
 
 ### 10.9 Blocked reasons must be re-derived, and three of them are now stale
 
@@ -745,3 +750,36 @@ same reason. `test_material_double_sided_switch` is genuinely blocked on dev1
   These three verbs carry user requirements 4.4, 4.5, 5.1 to 5.4 and the phase 1
   decisions on both voxel backends and the full debug layer set, so grammar only
   coverage is not acceptable as the final state.
+
+### 10.10 A window test waits on the load state, never on a spin count
+
+`MainWindow.open_path(path, wait_ms=0)` is asynchronous by contract section 5:
+with an async capable controller it returns `{"pending": True, ...}` straight
+away, and `_loaded_path` is written only by `_finish_load`, after the 15 ms
+readiness timer observes the worker finishing. A driver that calls `open_path`
+and then spins `app.processEvents()` a fixed number of times never advances the
+clock enough for that timer, so it observes an empty state. That is exactly how
+the live canvas case `tests/test_cli_end_to_end.py::GuiLinkageTest` turned from
+a 1.7 s PASS into a 0.37 s FAIL once dev3 landed phase 4.
+
+Rule for every caller that drives the window outside `QApplication.exec()`:
+bound the wait through `MainWindow.wait_for_load(timeout_ms)` or by polling
+`load_state()["phase"]`, keep the child inside the 15 s ceiling of 10.7, and
+assert the async evidence rather than only the end state: `mode == "async"`,
+`phase == "ready"`, `polls >= 1`, a non-empty worker thread name, and the
+synchronous fallback status line absent. A fixed spin loop is not a wait.
+Owner dev4 for the driver, dev3 for the window API.
+
+### 10.11 Section 10.9 is closed on merged main
+
+Re-measured at 36ccf45: `NewVerbTest.test_voxel_backend_grammar` PASS 42 ms with
+`assert_geometry_drawn` and a background gradient check per backend,
+`NewVerbTest.test_material_double_sided_switch` PASS 7 ms with a real frame
+behind the switch, `NewVerbTest.test_debug_layer_grammar` PASS 1.16 s asserting
+`applied`, the six-name set against dev2's `DEBUG_LAYER_NAMES`, and contract
+10.3's post-frame `wired.source` / `wired.selection`, while
+`test_render_debug::RealAssetOverlayTest.test_every_layer_paints_on_the_real_tree`
+PASS 721 ms paints every one of the six layers on the real asset. Grammar only
+coverage is no longer the state of the tree, so the 10.9 rule stands as satisfied.
+The one remaining BLOCKED item is `TestProcessExitCodes.test_module_entry_forwards_the_launch_switches_it_accepts`,
+owned by dev4, waiting on `python -m atreeviewer` to accept `--exit-after`.
