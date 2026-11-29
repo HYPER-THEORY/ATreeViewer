@@ -15,9 +15,10 @@ behaviour is consistent rather than two competing widgets:
 * :class:`RepresentationPopup` -- the same ``QComboBox`` shown anchored next to
   the node rectangle in the graph, which is what the brief asks for on click.
 
-Default choice rule, applied per node: the finest voxel level when the node has
-voxels (last voxel entry, since ``representations()`` is coarse to fine with the
-mesh appended), otherwise the mesh.
+Default choice rule, applied per node: whatever the controller says.  The initial
+representation comes from ``controller.default_representation(node)`` (dev1's rule,
+CONTRACT.md section 9.5), then from the entry the controller marked ``selected``,
+and only from :func:`default_choice` when no controller is attached at all.
 """
 
 from __future__ import annotations
@@ -35,7 +36,13 @@ Pair = Tuple[int, int, str]
 
 
 def default_choice(reps: Sequence[Dict[str, Any]]) -> int:
-    """Index of the default representation: finest voxel, else mesh."""
+    """Last resort index: finest voxel, else mesh.
+
+    CONTRACT.md section 9.5 gives the initial representation rule to dev1's
+    ``AtreeResource.default_representation``, so the picker asks the controller
+    first (see :meth:`RepresentationPicker._initial_choice`) and only reaches this
+    when there is no controller to ask, which is the offline fixture case.
+    """
     if not reps:
         return -1
     last_voxel = -1
@@ -48,6 +55,41 @@ def default_choice(reps: Sequence[Dict[str, Any]]) -> int:
         if str(rep.get("kind", "")) == "mesh":
             return index
     return 0
+
+
+def choice_index(reps: Sequence[Dict[str, Any]], chosen: Any) -> int:
+    """Locate ``chosen`` (a representation mapping or object) inside ``reps``.
+
+    Matched by cluster first because that is the identity the renderer uses, then
+    by label, then by an explicit index.  Returns -1 when nothing matches so the
+    caller can fall back instead of guessing.
+    """
+    if not reps or not isinstance(chosen, dict):
+        return -1
+    cluster = chosen.get("cluster")
+    if cluster is not None:
+        try:
+            cluster = int(cluster)
+        except (TypeError, ValueError):
+            cluster = None
+    if cluster is not None and cluster >= 0:
+        for index, rep in enumerate(reps):
+            if int(rep.get("cluster", -1)) == cluster:
+                return index
+    label = chosen.get("label")
+    if label:
+        for index, rep in enumerate(reps):
+            if str(rep.get("label", "")) == str(label):
+                return index
+    index = chosen.get("index")
+    if index is not None:
+        try:
+            number = int(index)
+        except (TypeError, ValueError):
+            return -1
+        if 0 <= number < len(reps):
+            return number
+    return -1
 
 
 def rep_label(rep: Dict[str, Any], index: int = -1) -> str:
@@ -65,6 +107,24 @@ def rep_label(rep: Dict[str, Any], index: int = -1) -> str:
 
 def _pair_key(rep: Dict[str, Any]) -> Tuple[int, int]:
     return (int(rep.get("node", -1)), int(rep.get("cluster", -1)))
+
+
+def _as_mapping(value: Any) -> Dict[str, Any]:
+    """Normalise a representation handed back as a mapping or an object.
+
+    ``default_representation`` may answer with a dict or with a RepresentationId,
+    and that identity is read by attribute only: tuple unpacking would silently
+    bind the wrong fields if dev1 ever reorders the dataclass.
+    """
+    if isinstance(value, dict):
+        return dict(value)
+    if value is None:
+        return {}
+    out: Dict[str, Any] = {}
+    for name in ("node", "cluster", "kind", "label", "index", "lod_error"):
+        if hasattr(value, name):
+            out[name] = getattr(value, name)
+    return out
 
 
 class RepresentationPicker(QWidget):
@@ -85,6 +145,8 @@ class RepresentationPicker(QWidget):
         self._visible: Dict[Tuple[int, int], bool] = {}
         self._reps_cache: Dict[int, List[Dict[str, Any]]] = {}
         self._syncing = False
+        #: Last controller rejection from :meth:`RepresentationPicker._push_choice`.
+        self.choice_error = ""
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
@@ -136,6 +198,31 @@ class RepresentationPicker(QWidget):
         self._reps_cache[node] = reps
         return reps
 
+    def _initial_choice(self, node: int,
+                        reps: Sequence[Dict[str, Any]]) -> int:
+        """Index of the representation ``node`` starts with, from the controller.
+
+        Section 9.5 keeps the heuristic in dev1's resource, so the picker asks
+        ``default_representation`` first, then accepts the entry the controller
+        flagged as selected, and only without a controller falls back to
+        :func:`default_choice`.
+        """
+        if not reps:
+            return -1
+        getter = getattr(self._facade, "default_representation", None)
+        if callable(getter):
+            try:
+                found = getter(node)
+            except Exception:
+                found = None
+            index = choice_index(reps, _as_mapping(found))
+            if index >= 0:
+                return index
+        for index, rep in enumerate(reps):
+            if rep.get("selected"):
+                return index
+        return default_choice(reps)
+
     # ------------------------------------------------------------- node update
     def set_nodes(self, nodes: Sequence[int], focus: Optional[int] = None) -> List[int]:
         """Synchronise the panel with a new selection."""
@@ -145,7 +232,7 @@ class RepresentationPicker(QWidget):
         for node in clean:
             if node not in self._choices:
                 reps = self._representations(node)
-                choice = default_choice(reps)
+                choice = self._initial_choice(node, reps)
                 self._choices[node] = choice
                 if 0 <= choice < len(reps):
                     # A freshly selected node is visible by default.
@@ -192,9 +279,9 @@ class RepresentationPicker(QWidget):
             reps = self._representations(node)
             for rep in reps:
                 self.combo.addItem(rep_label(rep))
-            choice = self._choices.get(node, default_choice(reps))
+            choice = self._choices.get(node, self._initial_choice(node, reps))
             if not (0 <= choice < len(reps)):
-                choice = default_choice(reps)
+                choice = self._initial_choice(node, reps)
                 self._choices[node] = choice
             self.combo.setCurrentIndex(choice)
             self.combo.setEnabled(bool(reps))
@@ -217,6 +304,7 @@ class RepresentationPicker(QWidget):
             return True
         self._choices[node] = index
         self._visible.setdefault(_pair_key(reps[index]), True)
+        self._push_choice(node, reps[index])
         if node == self._focused:
             # Mirror into the panel combo without re-entering this method.
             self.combo.blockSignals(True)
@@ -225,6 +313,25 @@ class RepresentationPicker(QWidget):
         self._refresh()
         self._emit()
         return True
+
+    def _push_choice(self, node: int, rep: Dict[str, Any]) -> None:
+        """Tell the controller, so the CLI and the GUI keep one selection model.
+
+        The cluster is sent rather than the list index: an index is a UI detail
+        that changes when the representation list changes, a cluster does not.
+        A controller that cannot take the choice yet is recorded in
+        :attr:`choice_error` instead of blocking the view.
+        """
+        self.choice_error = ""
+        sender = getattr(self._facade, "choose", None)
+        if not callable(sender):
+            return
+        cluster = int(rep.get("cluster", -1))
+        ref = cluster if cluster >= 0 else int(rep.get("index", -1))
+        try:
+            sender(int(node), ref)
+        except Exception as exc:
+            self.choice_error = "{0}: {1}".format(type(exc).__name__, exc)
 
     def choose_cluster(self, node: int, cluster: int) -> bool:
         for index, rep in enumerate(self._representations(node)):

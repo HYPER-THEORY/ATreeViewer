@@ -23,8 +23,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
-    QPushButton, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout,
+    QLabel, QPushButton, QVBoxLayout, QWidget,
 )
 
 from . import theme
@@ -80,15 +80,33 @@ def _is_ascii(text: str) -> bool:
 
 
 def default_material(index: int, name: Optional[str] = None) -> Dict[str, Any]:
-    """A parameter block matching the controller's material dict shape."""
+    """A parameter block matching the controller's material dict shape.
+
+    ``double_sided`` starts as ``None`` on purpose: the initial value is dev1's
+    MaterialTable answer, and inventing ``False`` here would let the editor show a
+    shading mode the asset never declared.
+    """
     return {
         "index": int(index),
         "name": name or "material {0}".format(index),
         "base_color_map": "",
         "normal_map": "",
         "alpha_clip": DEFAULT_ALPHA_CLIP,
-        "two_sided": False,
+        "double_sided": None,
     }
+
+
+def read_double_sided(material: Dict[str, Any]) -> Optional[bool]:
+    """The shading side as reported by the controller, or ``None``.
+
+    Both spellings are accepted because the bridge renames dev4's ``two_sided`` to
+    the contract's ``double_sided``; a material that carries neither is reported as
+    unknown instead of being guessed one sided.
+    """
+    for key in ("double_sided", "two_sided"):
+        if key in material and material[key] is not None:
+            return bool(material[key])
+    return None
 
 
 class MaterialEditorTab(QWidget):
@@ -108,6 +126,8 @@ class MaterialEditorTab(QWidget):
         self._current: Optional[int] = None
         self._loading = False
         self.change_log: List[Tuple[int, str, Any]] = []
+        #: Last rejected map assignment, surfaced in the status bar by the window.
+        self.last_map_error = ""
 
         root = QVBoxLayout(self)
         root.setContentsMargins(theme.SPACING * 2, theme.SPACING * 2,
@@ -140,9 +160,22 @@ class MaterialEditorTab(QWidget):
         form.addRow(describe_kind("base_color_map"), self._map_row("bc", self.bc_edit))
         form.addRow(describe_kind("normal_map"), self._map_row("n", self.normal_edit))
         form.addRow("Alpha Clip", self.clip_spin)
+        # The shading side is a switch, not a read-only note: section 5 asks for a
+        # double sided toggle whose initial value comes from the material table.
+        self.two_sided_check = QCheckBox("Two sided", self)
+        self.two_sided_check.setToolTip(
+            "Double sided shading, from the controller's material table")
+        self.two_sided_check.toggled.connect(self._on_two_sided)
         self.two_sided_label = QLabel("-")
         self.two_sided_label.setProperty("role", "dim")
-        form.addRow("Shading", self.two_sided_label)
+        side_row = QHBoxLayout()
+        side_row.setSpacing(theme.SPACING)
+        side_row.addWidget(self.two_sided_check)
+        side_row.addWidget(self.two_sided_label)
+        side_row.addStretch(1)
+        side = QWidget(self)
+        side.setLayout(side_row)
+        form.addRow("Shading", side)
         root.addLayout(form)
 
         preset_row = QHBoxLayout()
@@ -274,38 +307,119 @@ class MaterialEditorTab(QWidget):
                                                    DEFAULT_ALPHA_CLIP)))
         self.clip_spin.blockSignals(False)
         self.name_label.setText(str(material.get("name", "")))
-        self.two_sided_label.setText(
-            "two sided" if material.get("two_sided") else "one sided")
+        sided = read_double_sided(material)
+        self.two_sided_check.blockSignals(True)
+        try:
+            if sided is None:
+                # No value from the controller: the switch stays uncheckable and
+                # the label says so, rather than defaulting to one sided and
+                # letting the user believe they are editing a real flag.
+                self.two_sided_check.setChecked(False)
+                self.two_sided_check.setEnabled(False)
+                self.two_sided_label.setText("(not reported)")
+            else:
+                self.two_sided_check.setChecked(sided)
+                self.two_sided_check.setEnabled(True)
+                self.two_sided_label.setText(
+                    "two sided" if sided else "one sided")
+        finally:
+            self.two_sided_check.blockSignals(False)
+
+    def _on_two_sided(self, checked: bool) -> None:
+        if self._loading or self._current is None:
+            return
+        self.set_double_sided(int(self._current), bool(checked))
 
     def _set_enabled(self, enabled: bool) -> None:
         for widget in (self.material_combo, self.bc_edit, self.normal_edit,
-                       self.clip_spin, self.save_preset_button,
-                       self.load_preset_button):
+                       self.clip_spin, self.two_sided_check,
+                       self.save_preset_button, self.load_preset_button):
             widget.setEnabled(bool(enabled))
+        if not enabled:
+            self.two_sided_check.setChecked(False)
+            self.two_sided_label.setText("-")
         for button in self.findChildren(QPushButton):
             if button.text() in ("Browse", "Clear"):
                 button.setEnabled(bool(enabled))
 
     # ------------------------------------------------------------------ edits
     def apply_map(self, index: int, kind: str, path: str) -> Dict[str, Any]:
-        """Assign a texture file to one material slot."""
+        """Assign a texture file to one material slot.
+
+        An empty path clears the slot.  A non empty one has to exist before it is
+        sent: the controller validates this too, but checking here keeps the
+        message in the editor instead of surfacing as a command failure, and it
+        stops the widget from briefly showing a file that was never accepted.
+        """
         key = normalize_kind(kind)
         material = self.material(index)
         if material is None:
             raise KeyError("no material {0}".format(index))
         stored = sanitize_path(path)
-        material[key] = stored
+        if stored and not os.path.isfile(stored.replace("/", os.sep)):
+            message = "no such image file: {0}".format(stored)
+            self.last_map_error = message
+            self.error.emit(message)
+            return dict(material)
+        previous = material.get(key, "")
         position = self._position_of(index)
-        if position is not None:
-            self._materials[position][key] = stored
         setter = getattr(self._facade, "set_material_map", None)
         if callable(setter):
-            setter(int(index), "bc" if key == "base_color_map" else "normal", stored)
+            try:
+                setter(int(index), "bc" if key == "base_color_map" else "normal",
+                       stored)
+            except Exception as exc:
+                # The controller owns the texture table; if it refuses, the editor
+                # must not claim the slot holds the file.
+                self.last_map_error = "{0}: {1}".format(type(exc).__name__, exc)
+                self.error.emit(self.last_map_error)
+                return dict(material)
+        self.last_map_error = ""
+        material[key] = stored
+        if position is not None:
+            self._materials[position][key] = stored
         self.change_log.append((int(index), key, stored))
         if self._current == int(index):
             self._show_current()
         self.material_changed.emit(int(index), dict(material))
         return dict(material)
+
+    def set_double_sided(self, index: int, enabled: bool) -> bool:
+        """Push the shading side switch, then reflect what the controller has.
+
+        ``double_sided`` is dev1's resolved field (CONTRACT.md section 9.5); the
+        editor only forwards the user's choice.  A controller without the setter
+        keeps the checkbox disabled, so the UI never pretends to edit a value that
+        is not applied anywhere.
+        """
+        material = self.material(index)
+        if material is None:
+            return False
+        setter = getattr(self._facade, "set_double_sided", None)
+        if callable(setter):
+            try:
+                setter(int(index), bool(enabled))
+            except Exception as exc:
+                self.last_map_error = "{0}: {1}".format(type(exc).__name__, exc)
+                self.error.emit(self.last_map_error)
+                self._show_current()
+                return False
+        material["double_sided"] = bool(enabled)
+        position = self._position_of(index)
+        if position is not None:
+            self._materials[position]["double_sided"] = bool(enabled)
+        self.change_log.append((int(index), "double_sided", bool(enabled)))
+        if self._current == int(index):
+            self._show_current()
+        self.material_changed.emit(int(index), dict(material))
+        return True
+
+    def double_sided(self, index: int) -> Optional[bool]:
+        """The controller's value, or ``None`` when it reports no shading side."""
+        material = self.material(index)
+        if material is None:
+            return None
+        return read_double_sided(material)
 
     def set_alpha_clip(self, index: int, value: float) -> Dict[str, Any]:
         material = self.material(index)
