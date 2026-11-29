@@ -1,11 +1,12 @@
 // Shared structs, channel math and output conversion for ATreeViewer.
 //
-// This file declares NO bindings on purpose: mesh.wgsl, voxel.wgsl and
-// background.wgsl each declare only the @group/@binding globals they actually
-// read, and each pipeline gets a layout that matches exactly. wgpu-native
-// rejects a draw when a pipeline layout declares a bind group that was never
-// set, even if the entry point does not use it, so a single fat layout shared by
-// all three passes would break the background pass.
+// This file declares NO bindings on purpose: background.wgsl, mesh.wgsl,
+// voxel.wgsl, voxel_compute.wgsl and debug.wgsl each declare only the
+// @group/@binding globals they actually read, and each pipeline gets a layout
+// that matches exactly. wgpu-native rejects a draw when a pipeline layout
+// declares a bind group that was never set, even if the entry point does not use
+// it, so a single fat layout shared by every pass would break the background
+// pass.
 //
 // Binding ABI (must match atreeviewer/render/renderer.py):
 //   @group(0) @binding(0)  uniform  FrameUniform   224 bytes
@@ -14,6 +15,11 @@
 //   @group(2) @binding(1)  texture_2d<f32>         base color map (RGBA8)
 //   @group(2) @binding(2)  texture_2d<f32>         normal map    (RGBA8)
 //   @group(2) @binding(3)  storage  Material        32 bytes
+//
+// voxel_compute.wgsl reuses groups 0 and 2 unchanged and owns group 3 for the
+// voxel records, the cluster records, the screen cells and the indirect
+// arguments. debug.wgsl reads group 0 plus its vertex buffers, and its label
+// entry point adds a sampler and a font atlas on group 1.
 //
 // Color space: every color produced below is authored in DISPLAY space, that is
 // the byte value you want in the final image divided by 255. finalize() turns
@@ -75,10 +81,13 @@ const CH_UV3: u32 = 7u;
 const CH_BASE_COLOR: u32 = 8u;
 const CH_DETAILED_NORMAL: u32 = 9u;
 
-// UV checkerboard, mirrored by channels.UV_CHECKER_SCALE so the tests can
-// evaluate the same expression the shader uses. One scale for all four sets.
-const UV_CHECKER_SCALE: f32 = 8.0;
-const UV_CHECKER_DARK: f32 = 0.35;
+// UV checkerboard, shared with channels.py under the same two names, which
+// contract 9.2 freezes: UV_TILE_N is the number of checker cells per UV period
+// and UV_DARK the dimmed lane value. tests/test_render_channels.py reads both
+// out of this file and asserts they equal the Python constants, so the spelling
+// and the value are ABI. One scale for all four sets.
+const UV_TILE_N: f32 = 8.0;
+const UV_DARK: f32 = 0.35;
 
 struct Varyings {
     @builtin(position) clip: vec4<f32>,
@@ -175,9 +184,9 @@ fn decode_normal_map(sample_xy: vec2<f32>) -> vec3<f32> {
 /// Mapping formula for the uvN channels, fixed by decision 11 and spelled out
 /// because the UI shows it:
 ///
-///   cell_u  = floor(u * UV_CHECKER_SCALE)
-///   cell    = (cell_u + floor(v * UV_CHECKER_SCALE)) mod 2
-///   checker = cell == 0 ? 1.00 : UV_CHECKER_DARK
+///   cell_u  = floor(u * UV_TILE_N)
+///   cell    = (cell_u + floor(v * UV_TILE_N)) mod 2
+///   checker = cell == 0 ? 1.00 : UV_DARK
 ///   rgb     = vec3(u, v, 0.0) * checker
 ///
 /// Red is uv.x, green is uv.y, blue stays zero, and the checkerboard makes the
@@ -185,15 +194,16 @@ fn decode_normal_map(sample_xy: vec2<f32>) -> vec3<f32> {
 /// identical formula with the same constant: a set is told apart by its own data,
 /// never by a hue, which is why the four sets of an asset that repeats one UV map
 /// render the same. ``tests/test_render_channels.py`` evaluates this expression
-/// per texel against the plane fixture, so the constants below are ABI.
+/// per texel against the plane fixture and reads the two constants out of this
+/// file, so the names and the values are both ABI.
 fn uv_view(uv_in: vec2<f32>) -> vec3<f32> {
-    let su = uv_in.x * UV_CHECKER_SCALE;
-    let sv = uv_in.y * UV_CHECKER_SCALE;
+    let su = uv_in.x * UV_TILE_N;
+    let sv = uv_in.y * UV_TILE_N;
     let cu = i32(clamp(floor(su), -1048576.0, 1048576.0));
     let cv = i32(clamp(floor(sv), -1048576.0, 1048576.0));
     // i32 modulo keeps the sign of the dividend, so normalise into {0, 1}.
     let parity = ((cu + cv) % 2 + 2) % 2;
-    let checker = select(1.0, UV_CHECKER_DARK, parity == 1);
+    let checker = select(1.0, UV_DARK, parity == 1);
     return vec3<f32>(uv_in.x, uv_in.y, 0.0) * checker;
 }
 
@@ -210,31 +220,54 @@ fn uv_for_channel(channel: u32, v: Varyings) -> vec2<f32> {
     return v.uv3;
 }
 
-/// Shared channel dispatch. mesh.wgsl and voxel.wgsl both call this so a voxel
-/// cluster renders identically to a mesh cluster in every channel; only their
-/// vertex stages differ.
+/// Shared channel dispatch. mesh.wgsl, voxel.wgsl and voxel_compute.wgsl all
+/// reach the same colour through this function so a voxel cluster renders
+/// identically no matter which backend drew it; only the way the varyings are
+/// produced differs.
 ///
 /// bc_sample is the base color map texel and nm_sample the normal map texel.
 /// The caller always samples (a 1x1 neutral placeholder texture is bound when a
 /// material has no map) and the flags decide whether the value is used.
+///
+/// Contract 9.2 splits the ten channels into three groups and the whole clip
+/// rule keys on that split:
+///
+///   material channels   base_color, detailed_normal  sample a map, alpha clip applies
+///   shade               lambert of the vertex normal only, no map read, no clip
+///   attribute channels  vertex_normal, vertex_tangent, vertex_color, uv0..uv3
+///                       diagnostics, forced to full opacity
+///
+/// The result carries a ``clipped`` flag instead of calling ``discard`` here
+/// because a compute entry point has no discard: every stage that wants the
+/// shared shading must be able to read the decision and act on it itself.
+struct Shaded {
+    color: vec4<f32>,   // display space, alpha premade by the channel rules
+    clipped: bool,      // true when the alpha clip rejected this texel
+};
+
+fn is_map_channel(channel: u32) -> bool {
+    return channel == CH_BASE_COLOR || channel == CH_DETAILED_NORMAL;
+}
+
+fn is_attribute_channel(channel: u32) -> bool {
+    return channel >= CH_VERTEX_NORMAL && channel <= CH_UV3;
+}
+
 fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
                   mat: Material, bc_sample: vec4<f32>, nm_sample: vec4<f32>,
-                  view_dir: vec3<f32>) -> vec4<f32> {
+                  view_dir: vec3<f32>) -> Shaded {
     let vertex_alpha = select(1.0, v.color.a, draw.has_color > 0u);
     let map_alpha = select(1.0, bc_sample.a, mat.has_base_color_map > 0u);
     let material_alpha = mat.base_color.a;
-    let alpha = vertex_alpha * map_alpha * material_alpha;
+    let maps = is_map_channel(frame.channel);
+    // Only the two map channels may let a map texel decide the opacity: shade
+    // does not read a map at all, so its alpha is geometry times material.
+    let alpha = select(vertex_alpha * material_alpha,
+                       vertex_alpha * map_alpha * material_alpha, maps);
 
     let clip = select(frame.alpha_clip, mat.alpha_clip, mat.alpha_clip > 0.0);
-    // Only the material channels are clipped: shade lights the maps, base_color
-    // and detailed_normal sample them. The attribute channels (vertex_normal,
-    // vertex_tangent, vertex_color, uv0..uv3) must ignore the threshold so an
-    // alpha clipped asset still shows all of its surface.
-    let clipped = frame.channel == CH_SHADE
-        || frame.channel == CH_BASE_COLOR
-        || frame.channel == CH_DETAILED_NORMAL;
-    if (clipped && alpha < clip) {
-        discard;
+    if (maps && alpha < clip) {
+        return Shaded(vec4<f32>(0.0, 0.0, 0.0, alpha), true);
     }
 
     var normal = v.normal;
@@ -297,10 +330,10 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
         }
         out = vec4<f32>(shaded, alpha);
     }
-    if (!clipped) {
+    if (is_attribute_channel(frame.channel)) {
         // The attribute channels are diagnostics: full opacity, so a partially
         // transparent material still paints every one of its pixels.
         out.a = 1.0;
     }
-    return out;
+    return Shaded(out, false);
 }

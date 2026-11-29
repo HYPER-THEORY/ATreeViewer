@@ -200,17 +200,23 @@ class MaterialLibrary:
             lod_max_clamp=float(max(1, self._mips)),
             max_anisotropy=1,
         )
+        # FRAGMENT | COMPUTE: the same sampler, maps and material record are read
+        # by the fragment stages and by the compute voxel backend, and one bind
+        # group per material has to serve both. wgpu matches a pipeline layout
+        # entry against the layout object, not the stage mask, so widening the
+        # visibility costs the fragment path nothing.
+        _material_stage = int(wgpu.ShaderStage.FRAGMENT | wgpu.ShaderStage.COMPUTE)
         self.bind_group_layout = device.create_bind_group_layout(
             label="atree-materials",
             entries=[
                 {
                     "binding": 0,
-                    "visibility": int(wgpu.ShaderStage.FRAGMENT),
+                    "visibility": _material_stage,
                     "sampler": {"type": str(wgpu.SamplerBindingType.filtering)},
                 },
                 {
                     "binding": 1,
-                    "visibility": int(wgpu.ShaderStage.FRAGMENT),
+                    "visibility": _material_stage,
                     "texture": {
                         "sample_type": str(wgpu.TextureSampleType.float),
                         "view_dimension": "2d",
@@ -219,7 +225,7 @@ class MaterialLibrary:
                 },
                 {
                     "binding": 2,
-                    "visibility": int(wgpu.ShaderStage.FRAGMENT),
+                    "visibility": _material_stage,
                     "texture": {
                         "sample_type": str(wgpu.TextureSampleType.float),
                         "view_dimension": "2d",
@@ -232,7 +238,7 @@ class MaterialLibrary:
                     # uniform buffer offsets, which would waste half the slot and
                     # break odd indices. Storage only needs 32 byte alignment.
                     "binding": 3,
-                    "visibility": int(wgpu.ShaderStage.FRAGMENT),
+                    "visibility": _material_stage,
                     "buffer": {
                         "type": str(wgpu.BufferBindingType.read_only_storage),
                         "has_dynamic_offset": False,

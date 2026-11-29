@@ -78,6 +78,9 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
     let nm = textureSampleLevel(NormalMap, MapSampler, in.uv0, level);
     let eye = Frame.eye.xyz;
     let view_dir = normalize(in.world - eye);
-    let color = shade_fragment(in, Frame, Draw, Mat, bc, nm, view_dir);
-    return finalize(color, Frame.srgb_target);
+    let shaded = shade_fragment(in, Frame, Draw, Mat, bc, nm, view_dir);
+    if (shaded.clipped) {
+        discard;
+    }
+    return finalize(shaded.color, Frame.srgb_target);
 }

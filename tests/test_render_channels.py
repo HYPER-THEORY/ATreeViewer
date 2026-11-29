@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import sys
 import time
 import unittest
@@ -447,8 +448,8 @@ class RenderChannelTest(unittest.TestCase):
 
     def test_uv_channels_follow_the_documented_formula(self):
         """Decision 11: rgb = (u, v, 0) times a checkerboard of uv * N."""
-        scale = channels.UV_CHECKER_SCALE
-        dark = channels.UV_CHECKER_DARK
+        scale = channels.UV_TILE_N
+        dark = channels.UV_DARK
         self.assertEqual(scale, 8.0, "the shared constant moved without a decision")
         row = HEIGHT // 2
         column = WIDTH // 2
@@ -570,7 +571,12 @@ class RenderChannelTest(unittest.TestCase):
     # -- alpha clipping ---------------------------------------------------
 
     def test_alpha_clip_thresholds_are_monotonic(self):
-        """Raising the threshold must discard strictly more pixels."""
+        """Raising the threshold must discard strictly more pixels.
+
+        Measured on ``base_color``, one of the two channels contract 9.2 lets
+        clip. ``shade`` is deliberately not used here any more: it ignores the
+        threshold entirely, which is the next case.
+        """
         ramp = _alpha_ramp_geometry()
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
         item = RenderItem(
@@ -580,32 +586,33 @@ class RenderChannelTest(unittest.TestCase):
         counts = []
         for clip in (0.1, 0.333, 0.9):
             pixels = render_plane(
-                "shade", background=False, items=[item],
+                "base_color", background=False, items=[item],
                 materials=_fake.material_table(count=1, alpha_clip=clip),
             )
-            discarded = int(np.count_nonzero(pixels[..., 3] == 0))
-            counts.append(discarded)
+            counts.append(_blank_pixels(pixels))
+        self.assertGreater(counts[0], 0, "no threshold discarded anything: %s" % counts)
         self.assertLess(counts[0], counts[1], "0.1 vs 0.333: %s" % counts)
         self.assertLess(counts[1], counts[2], "0.333 vs 0.9: %s" % counts)
         # The frame level default only applies when the material has none.
         fallback = render_plane(
-            "shade", background=False, items=[item],
+            "base_color", background=False, items=[item],
             materials=_fake.material_table(count=1, alpha_clip=0.0),
             alpha_clip=0.9,
         )
         self.assertEqual(
-            int(np.count_nonzero(fallback[..., 3] == 0)), counts[2],
+            _blank_pixels(fallback), counts[2],
             "material alpha_clip 0 should fall back to the frame threshold",
         )
 
     def test_alpha_clip_only_applies_to_the_material_channels(self):
-        """Confirmed decisions: attribute channels ignore the clip threshold.
+        """Contract 9.2: shade reads no map, so it cannot be clipped either.
 
-        ``shade``, ``base_color`` and ``detailed_normal`` read a material map, so
-        they discard fragments under the threshold. ``vertex_normal``,
-        ``vertex_tangent``, ``vertex_color`` and ``uv0..uv3`` are diagnostics and
-        must paint every covered pixel fully, otherwise a clipped asset hides its
-        own attributes.
+        Only ``base_color`` and ``detailed_normal`` sample a material map, so they
+        are the only channels where a map texel can reject a fragment.
+        ``shade`` is lambert of the vertex normal: an asset with a fully
+        transparent diffuse texture still has to show its silhouette.
+        ``vertex_normal``, ``vertex_tangent``, ``vertex_color`` and ``uv0..uv3``
+        are diagnostics and must paint every covered pixel fully.
         """
         ramp = _alpha_ramp_geometry(cluster=15)
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
@@ -621,17 +628,120 @@ class RenderChannelTest(unittest.TestCase):
                 name, background=False, items=[item], materials=materials,
                 alpha_clip=0.9,
             )
-            cleared[name] = int(np.count_nonzero(pixels[..., 3] == 0))
-        for name in ("shade", "base_color", "detailed_normal"):
+            cleared[name] = _blank_pixels(pixels)
+        for name in ("base_color", "detailed_normal"):
             self.assertGreater(
                 cleared[name], 100,
                 "%s must clip: %s" % (name, cleared),
             )
+        # The inverted phase 1 expectation: shade clips nothing at any threshold.
+        self.assertEqual(
+            cleared["shade"], 0,
+            "shade must ignore alpha clipping: %s" % cleared,
+        )
         for name in ("vertex_normal", "vertex_color", "uv0"):
             self.assertEqual(
                 cleared[name], 0,
                 "%s must ignore alpha clipping: %s" % (name, cleared),
             )
+
+    def test_shade_ignores_the_map_altogether(self):
+        """Evidence for 9.2: shade is identical with and without a map.
+
+        A base color map that is the exact inverse of the material color is
+        attached, then removed. ``base_color`` has to change because it multiplies
+        the map, ``detailed_normal`` may change through the normal map, and
+        ``shade`` must be bit identical because it never reads one.
+        """
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        plain = _fake.uv_plane_geometry(cluster=16)
+        item = RenderItem(
+            geo=_STATE["renderer"].geometry_cache.upload(plain, ident),
+            node=16, cluster=16,
+        )
+        path = _write_base_color_map(_STATE.get("tmpdir"))
+        mapped = _fake.material_table(count=1, base_color_map_path=path,
+                                      color=(1.0, 1.0, 1.0, 1.0))
+        unmapped = _fake.material_table(count=1, color=(1.0, 1.0, 1.0, 1.0))
+        if not mapped.materials[0].base_color_map_path:
+            self.skipTest("no material map fixture available")
+        frames = {}
+        for label, table in (("mapped", mapped), ("plain", unmapped)):
+            for name in ("shade", "base_color"):
+                frames[(label, name)] = render_plane(
+                    name, background=False, items=[item], materials=table,
+                )
+        self.assertFalse(
+            np.array_equal(frames[("mapped", "base_color")],
+                           frames[("plain", "base_color")]),
+            "base_color ignored the map it is supposed to sample",
+        )
+        self.assertTrue(
+            np.array_equal(frames[("mapped", "shade")], frames[("plain", "shade")]),
+            "shade changed when a material map appeared, so it reads the map",
+        )
+        # And the frame is not empty, which is what makes the equality above a
+        # statement about shading rather than about drawing nothing.
+        self.assertGreater(
+            int(np.count_nonzero(frames[("plain", "shade")][..., 3] > 0)), 2000,
+        )
+
+    def test_shared_uv_constants_match_the_shader_source(self):
+        """Contract 9.2: one name and one value in Python and in WGSL."""
+        source = renderer_module.read_source_file("common")
+        for name, want in ((channels.UV_TILE_N, "UV_TILE_N"), (channels.UV_DARK, "UV_DARK")):
+            match = re.search(
+                r"^const\s+%s:\s*f32\s*=\s*([0-9.]+)u?\s*;" % re.escape(want),
+                source, re.MULTILINE,
+            )
+            self.assertIsNotNone(match, "%s is missing from common.wgsl" % want)
+            self.assertAlmostEqual(
+                float(match.group(1)), float(name), places=6,
+                msg="%s differs between Python (%s) and WGSL (%s)"
+                    % (want, name, match.group(1)),
+            )
+        self.assertEqual(channels.UV_TILE_N, 8.0, "9.2 freezes UV_TILE_N = 8")
+        self.assertEqual(channels.UV_DARK, 0.35, "9.2 freezes UV_DARK = 0.35")
+        # The semantic vertex color encoding is the other shared literal.
+        self.assertIn(
+            "vec3<f32>(0.6, 0.6, 0.15)", source,
+            "the semantic encoding from 9.2 must stay in the shader",
+        )
+        self.assertEqual(channels.VERTEX_COLOR_SEMANTIC_SCALE, (0.6, 0.6, 0.15))
+
+    def test_backend_and_overlay_capability_tables(self):
+        """The UI builds its toggles from these, so they must be honest lists."""
+        backends = channels.voxel_backends()
+        self.assertIsInstance(backends, list)
+        self.assertIn("boxes", backends)
+        self.assertEqual(backends[0], "boxes", "boxes must stay the advertised default")
+        for name in backends:
+            self.assertTrue(name.isascii() and name, "backend name is not usable")
+        for name in backends:
+            if name == "boxes":
+                continue
+            self.assertTrue(
+                os.path.isfile(
+                    os.path.join(_ROOT, "atreeviewer", "render", "voxel_compute.py")
+                ),
+                "backend %s was advertised without a module behind it" % name,
+            )
+        self.assertTrue(
+            renderer_module.ViewerRenderer.set_voxel_backend
+            is not None,
+            "the renderer must expose the backend switch",
+        )
+        layers = channels.debug_layers()
+        self.assertEqual(
+            layers,
+            ["bvh_box", "lod_sphere", "cluster_bounds", "mip_label",
+             "selection_hull", "voxel_grid_hint"],
+            "the overlay layer names are public API",
+        )
+        self.assertEqual(layers, channels.debug_layers(), "the order must be stable")
+        for name in layers:
+            self.assertTrue(channels.is_debug_layer(name))
+        self.assertFalse(channels.is_debug_layer("no_such_layer"))
 
     def test_vertex_color_modes_switch_the_encoding(self):
         """``set_vertex_color_mode`` toggles raw and semantic without a reload."""
@@ -673,29 +783,6 @@ class RenderChannelTest(unittest.TestCase):
         self.assertTrue(
             np.array_equal(restored, raw), "raw did not restore the exact frame",
         )
-
-    def test_backend_and_overlay_capability_tables(self):
-        """The UI builds its toggles from these, so they must be honest lists."""
-        backends = channels.voxel_backends()
-        self.assertIsInstance(backends, list)
-        self.assertIn("boxes", backends)
-        for name in backends:
-            self.assertTrue(name.isascii() and name, "backend name is not usable")
-        # A backend that cannot run must not be advertised: voxel_compute.py is
-        # not part of this deliverable, so only boxes may appear.
-        self.assertFalse(
-            "compute" in backends and not os.path.isfile(
-                os.path.join(_ROOT, "atreeviewer", "render", "voxel_compute.py")
-            ),
-            "compute was advertised without a module behind it",
-        )
-        layers = channels.debug_layers()
-        self.assertEqual(
-            layers,
-            ["bvh_box", "lod_sphere", "cluster_bounds", "mip_label", "selection_hull"],
-            "the overlay layer names are public API",
-        )
-        self.assertEqual(layers, channels.debug_layers(), "the order must be stable")
 
     # -- voxel expansion --------------------------------------------------
 
@@ -1131,7 +1218,14 @@ class RenderChannelTest(unittest.TestCase):
         )
         self.assertEqual(
             names,
-            ["background.wgsl", "common.wgsl", "mesh.wgsl", "voxel.wgsl"],
+            [
+                "background.wgsl",
+                "common.wgsl",
+                "mesh.wgsl",
+                "voxel.wgsl",
+                "voxel_compute.wgsl",
+                "voxel_resolve.wgsl",
+            ],
         )
         for name in names:
             with open(os.path.join(shader_dir, name), "rb") as handle:
@@ -1348,6 +1442,18 @@ def _alpha_ramp_geometry(cluster=14):
     return geo
 
 
+def _blank_pixels(pixels: np.ndarray) -> int:
+    """Count pixels nothing was written to.
+
+    With the background pass disabled the attachment clears to (0, 0, 0, 0), so a
+    discarded fragment is exactly all zero. Testing the alpha byte alone would
+    also catch a fragment that *painted* with alpha 0, which is what contract 9.2
+    allows ``shade`` to do: its alpha is the material opacity, and the alpha ramp
+    fixture reaches 0 at its edges without clipping.
+    """
+    return int(np.count_nonzero(np.all(np.asarray(pixels) == 0, axis=-1)))
+
+
 def _time_frames(renderer, items, repeat):
     renderer.set_items(list(items))
     renderer.set_camera(*_STATE["cube_camera"])
@@ -1388,6 +1494,22 @@ def _write_normal_map(_unused=None):
         array[..., 0] = np.linspace(90, 165, size, dtype=np.uint8)[None, :]
         array[..., 1] = np.linspace(90, 165, size, dtype=np.uint8)[:, None]
         array[..., 2] = 255
+        array[..., 3] = 255
+        PIL.Image.fromarray(array, "RGBA").save(path)
+    return path
+
+
+def _write_base_color_map(_unused=None):
+    """A flat opaque red RGBA map: multiplies any white material tint away."""
+    import PIL.Image
+
+    directory = _tmp_dir()
+    path = os.path.join(directory, "base_color_flat.png")
+    if not os.path.isfile(path):
+        array = np.zeros((16, 16, 4), np.uint8)
+        array[..., 0] = 210
+        array[..., 1] = 40
+        array[..., 2] = 60
         array[..., 3] = 255
         PIL.Image.fromarray(array, "RGBA").save(path)
     return path
