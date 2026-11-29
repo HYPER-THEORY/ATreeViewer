@@ -36,7 +36,7 @@ an owner and a section number instead of loosening it. Since contract 10.9 the b
 text is assembled from that same probe and names the renderer or table that is
 actually bound in the session, and `tests/test_static_checks.py` fails the build when
 a blocked reason is literal only or when the debt table disagrees with the probe.
-In the tree merged at `9f29f52` all eight debt rows read RESOLVED and the blocked
+In the tree merged at `36ccf45` all eight debt rows read RESOLVED and the blocked
 table is empty, so that mechanism currently has nothing to say.
 
 ## Install
@@ -60,13 +60,14 @@ into the system interpreter without asking first.
 
 ```
 python -m atreeviewer                      # the GUI shell (dev3), --load/--width/--height pass through
+python -m atreeviewer --exit-after 3000    # GUI only: the live window closes by itself after 3 s
 python -m atreeviewer --info               # which backend each layer resolves to
 python -m atreeviewer --cli --json-stdio   # the CLI facade, one JSON reply per line
 python -m atreeviewer --cli --info         # same facade, one command from argv
 python -m atreeviewer.cli --load assets/yoshino_cherry_01/Tree_Yoshino_Cherry_01_D.atree \
     --json-stdio
 python -m atreeviewer.cli --command "load path/to/tree.atree" --command info
-python -m tests.selftest                   # the whole self test, about 32 seconds
+python -m tests.selftest                   # the whole self test, about 35 seconds
 ```
 
 Paths may be quoted (`load "C:/some path/tree.atree"`) and several commands may
@@ -76,6 +77,16 @@ least one reply was `ok:false`, `2` the session could not start (unreadable inpu
 bad argument), `3` the self test time budget was exceeded or the GUI shell is
 missing. The GUI branch returns `atreeviewer.app.main`'s own code, so dev3's `3`
 (no controller) and `4` (no renderer) pass through unchanged.
+
+What the GUI branch forwards is exactly `atreeviewer/__main__.gui_argv`: `--load PATH`
+when it was typed, `--width`/`--height` always, and `--exit-after MS` only when it was
+typed. The width and height flags carry argparse defaults, so a bare
+`python -m atreeviewer` explicitly sends `--width 1280 --height 800`; those are dev3's
+own `DEFAULT_WIDTH` and `DEFAULT_HEIGHT`, so the window that opens is the one dev3 would
+have built anyway. `--exit-after` is the automated launch switch of contract 10.7: dev3
+owns the window and clamps the delay to `atreeviewer.app.AUTO_EXIT_MAX_MS` (5000 ms),
+so a longer request still closes on its own. dev3's own suites drive the same behaviour
+through `ATREEVIEWER_GUI_EXIT_AFTER_MS`, which does not need the entry point.
 
 ### Reply envelope
 
@@ -195,49 +206,50 @@ offscreen Qt, with the four shipped assets present:
 
 | invocation | items | wall clock |
 |------------|-------|------------|
-| `python -m tests.selftest` | 495 pass, 1 skip (0 blocked), 1 fail, 1 error | 30.0 s of the 45 s budget |
-| `python -m tests.selftest --quick` | 482 pass, 3 skip (0 blocked), 1 fail, 1 error | 27.8 s of the 45 s budget |
-| `python -m tests.selftest --full --budget 120` | 496 pass, 0 skip (0 blocked), 1 fail, 1 error | 28.7 s |
+| `python -m tests.selftest` | 509 pass, 1 skip (0 blocked), 0 fail, 0 error | 34.5 s of the 45 s budget |
+| `python -m tests.selftest --quick` | 496 pass, 3 skip (0 blocked), 0 fail, 0 error | 31.0 s of the 45 s budget |
+| `python -m tests.selftest --full --budget 120` | 510 pass, 0 skip (0 blocked), 0 fail, 0 error | 32.8 s of the 120 s budget |
 
 Every dev4 suite is green and no self test row is blocked: no contract member this
-run depends on is still owed. The two remaining items are both inside
-`tests/test_ui_app.py`, which dev3 owns, and are listed under Known limitations.
-The single default skip is `RealAssetTest.test_other_tiers_load`, which `--full`
-executes. Repeat runs of the default invocation land between 28 and 32 s, the
-sibling suites are the variable part.
+run depends on is still owed, including the `--exit-after` launch switch that used to
+carry a BLOCKED skip naming dev4. The default skip is
+`RealAssetTest.test_other_tiers_load`, which `--full` executes. Repeat runs of the
+default invocation land between 32 and 36 s, the sibling suites being the variable
+part, and one dev3 timing assertion fails in roughly one run of four (Known
+limitations).
 
 Per suite, from the default run above, against the contract 10.8 slices:
 
 | suite | items | ms | slice |
 |-------|-------|----|-------|
-| `test_cli_end_to_end` (dev4) | 78 pass, 1 skip | 12433 | cli 12 s |
-| `test_format_synthetic` (dev4) | 31 pass | 84 | cli 12 s |
-| `test_static_checks` (dev4) | 15 pass | 1147 | static 2 s |
-| `test_core_format` (dev1) | 121 pass | 2611 | core 8 s |
-| `test_render_channels` (dev2) | 54 pass | 1636 | render 3 s |
-| `test_render_debug` (dev2) | 43 pass | 1578 | render 3 s |
-| `test_render_voxel` (dev2) | 11 pass | 256 | render 3 s |
-| `test_ui_app` (dev3) | 43 pass, 1 fail, 1 error | 5709 | ui 10 s |
-| `test_ui_docks` (dev3) | 94 pass | 2507 | ui 10 s |
-| steps, the four assets and the JSON demo | 5 pass | 1863 | steps 6 s |
+| `test_cli_end_to_end` (dev4) | 80 pass, 1 skip | 12885 | cli 12 s |
+| `test_format_synthetic` (dev4) | 31 pass | 105 | cli 12 s |
+| `test_static_checks` (dev4) | 16 pass | 1656 | static 2 s |
+| `test_core_format` (dev1) | 121 pass | 2651 | core 8 s |
+| `test_render_channels` (dev2) | 54 pass | 1316 | render 3 s |
+| `test_render_debug` (dev2) | 43 pass | 1042 | render 3 s |
+| `test_render_voxel` (dev2) | 11 pass | 91 | render 3 s |
+| `test_ui_app` (dev3) | 54 pass | 10654 | ui 10 s |
+| `test_ui_docks` (dev3) | 94 pass | 2358 | ui 10 s |
+| steps, the four assets and the JSON demo | 5 pass | 1591 | steps 6 s |
 
-That is 29.8 s of item time inside a 30.0 s wall clock, so the nine discovered
-suites and the steps are all accounted for: the `steps` row times only the asset
-generation and the demo, never the suites around it. Measured against the 10.8
-allocation: static 1.1 of 2 s, core 2.6 of 8 s, ui 8.2 of 10 s and steps 1.9 of 6 s
-all sit inside their slices, while cli (12.5 s) and render (3.5 s) each run about
-half a second over theirs. The cli surplus is the pooled child warming its first
-frames and is covered by the 4 s of slack; the render one belongs to dev2's suites,
-which grew when the overlay and backend pixel evidence became real assertions.
-Neither threatens the 45 s wall clock. The CLI group is the one dev4 keeps watching,
-and what it trims if it grows is session setup cost (one warm child per pool user,
-a shared wgpu device), never assertions. The suite is pooled
-anyway: a fresh CLI child costs 0.25 s and its first frame 1.4 to 2.1 s. Every GUI
-child sets `ATREEVIEWER_GUI_EXIT_AFTER_MS` and waits at most 15 s, which is contract
-10.7's rule against a hung subprocess. Exit codes: `0` clean, `1` a test failed, `2`
-the harness could not run, `3` the time budget was exceeded. `--full` additionally
-decodes assets A, B and C; `--quick` never reads the shipped assets. Suites are plain
-`unittest`, pytest is not used anywhere
+That is 34.3 s of item time inside a 34.5 s wall clock, so the nine discovered suites
+and the steps are all accounted for: the `steps` row times only the asset generation
+and the demo, never the suites around it. Measured against the 10.8 allocation:
+static 1.7 of 2 s, core 2.7 of 8 s, render 2.4 of 3 s and steps 1.6 of 6 s sit inside
+their slices, while cli (13.0 s of 12) and ui (13.0 s of 10) are over theirs. The cli
+surplus is the pooled child warming its first frames plus the two live Qt children
+contract 5 now needs; the ui surplus is dev3's phase 4 growth, where a single
+forwarding test (`test_the_forwarded_switches_build_the_window_they_describe`) costs
+1.9 s. Together the two overruns already spend the 4 s of slack, so the next round on
+either side is a slice re-allocation, not an assertion cut; dev4 trims session setup
+cost (one warm child per pool user, a shared wgpu device), never assertions. The suite
+is pooled anyway: a fresh CLI child costs 0.25 s and its first frame 1.4 to 2.1 s.
+Every GUI child sets `ATREEVIEWER_GUI_EXIT_AFTER_MS` and waits at most 15 s, which is
+contract 10.7's rule against a hung subprocess. Exit codes: `0` clean, `1` a test
+failed, `2` the harness could not run, `3` the time budget was exceeded. `--full`
+additionally decodes assets A, B and C; `--quick` never reads the shipped assets.
+Suites are plain `unittest`, pytest is not used anywhere
 (`tests/test_static_checks.py` fails the build if it comes back).
 
 A missing GPU driver or adapter is a failure, never a skip: `harness.require_gpu`
@@ -251,6 +263,8 @@ Individual suites and the standalone rules:
 
 ```
 python -m unittest tests.test_cli_end_to_end -v
+QT_QPA_PLATFORM=offscreen python -m unittest -v \
+    tests.test_cli_end_to_end.GuiLinkageTest      # the live offscreen window suite
 python -m tests.selftest --suite format --quiet
 python tools/check_ascii.py
 python tools/check_py310.py
@@ -306,7 +320,11 @@ Two rules exist because a merged branch broke them (contract 10.5 and 10.9):
   (`applied`, `readback`, `wired`, `items`, `pixels`) is reached through
   `harness.assert_ok` or `self.ok`, which fail with the reply's own `err` text when
   the command refused instead of raising a `KeyError` about a key that only exists
-  inside `data`.
+  inside `data`. The rule is machine checked now
+  (`test_cli_replies_are_read_at_their_own_level`): every name a test binds to a
+  `send()` result is collected per function, and subscripting it with anything but
+  one of the five envelope keys fails the static suite, which reuses the single
+  parsed tree of each module so the extra pass costs about 0.3 s.
 
 ## Known limitations
 
@@ -315,22 +333,29 @@ prints reads RESOLVED for all eight contract members, and the blocked table is
 empty. `material <i> double_sided <on|off>` now asserts the accepted write end to
 end (`applied`, `readback is True`, the `material list` row going `True` then
 `False`, and a frame that still draws at least 0.002 coverage), which is the test
-that used to be a blocked refusal. What is left is outside files dev4 owns.
+that used to be a blocked refusal. `python -m atreeviewer --exit-after MS` is landed
+now, so the blocked row that named it is gone and the default self test reports zero
+blocked assertions. What is left is outside files dev4 owns.
 
-* `tests/test_ui_app.py` keeps two phase 2 expectations (owner dev3 for both).
-  `TestRealAssetLaunch.test_render_menu_reflects_controller_capabilities` raises
-  `TypeError: unhashable type: 'dict'` because `render_menu_state` now reports dict
-  entries instead of the empty backend dict the test compares against.
-  `TestProcessExitCodes.test_module_entry_forwards_the_launch_switches_it_accepts`
-  expects the module entry to forward `["--load", FILE]` and nothing else, while
-  dev4's `gui_argv` also forwards `--width 1280 --height 800` because the parser
-  gives those flags argparse defaults. Both values equal dev3's own
-  `DEFAULT_WIDTH`/`DEFAULT_HEIGHT`, so the window that opens is the same either way;
-  the honest fix is one side changing, and dev4 will drop the defaults from
-  `gui_argv` (forward only what the caller actually typed) once dev3's rewrite of
-  that assertion is merged, rather than race it. The same test also wants
-  `--exit-after` in the entry parser, which is contract 10.7 territory and currently
-  turns into a BLOCKED skip naming dev4.
+* `tests/test_ui_app.py` (owner dev3) has one timing-sensitive assertion that fails
+  intermittently *inside* the default self test and passes standalone:
+  `TestAsyncLoad.test_a_real_asset_loads_without_the_ui_thread_waiting_for_it`. Its own
+  evidence line explains the mechanism: it ticks a 10 ms `QTimer` across the decode and
+  requires `window_ms // 10 - 2` callbacks to land while the load is still running, so a
+  93 ms window must deliver 7 of at most 9 ticks. Two of the eight default runs taken for
+  this page failed exactly there (`FAIL 598.4` with "window 93.4 ms, 6 ticks inside
+  (expected ~9), 3 after" and `FAIL 473.8` with "window 91.6 ms, 6 ticks inside"), while
+  `python -m tests.selftest --suite test_ui_app` passed four runs out of four in 11.3 to
+  11.6 s. The dropped ticks are GIL scheduling while the controller's decode thread runs,
+  and the number of chances to drop one grows with the window, so a fixed tolerance of two
+  cannot hold at every decode time. dev4 does not edit this file; the numbers are for dev3.
+* The same live window logs `render failed: RuntimeError: controller offers no render
+  path` a couple of times before the load reports ready (visible in the status log the
+  offscreen smoke test prints). The frame that follows succeeds, so the wording is a
+  dev3 diagnostic problem, not a draw failure: `atreeviewer/ui/viewport_tab.py` builds
+  that message from `facade_value`, which swallows the exception `require_resource()`
+  raises before an asset exists and reports the last route as "no render path". Recorded
+  here for dev3; dev4 owns neither file.
 * Everything contract 10 froze on the render side has landed and is measured rather
   than skipped: `set_voxel_backend`, `set_debug_layers` with its source and
   selection, `attach_target` and `detach_target`, and the iterable `MaterialTable`
