@@ -319,33 +319,36 @@ run depends on is still owed. The default skip is
 default invocation land between 32 and 35 s, the sibling suites being the variable
 part, and one dev3 timing assertion fails in roughly one run of four (Known
 limitations). A run whose `ATREEVIEWER_ASSETS` points at an empty directory still
-passes every row it can (23 pass, 0 fail, 3.22 s over the static suite) and exits
-**4**, which is the negative case `AssetGateTest` proves from the outside.
+passes every row it can (`--suite static`: 23 pass, 0 fail, 3.12 s) and exits
+**4**, naming the missing tiers and both ways forward, which is the negative case
+`AssetGateTest` proves from the outside.
 
-Per suite, from the default run above, against the contract 10.8 slices:
+Per suite, from the default run above, against the contract 10.8 slices this branch
+carries:
 
 | suite | items | ms | slice |
 |-------|-------|----|-------|
-| `test_cli_end_to_end` (dev4) | 92 pass, 1 skip | 12028 | cli 14 s |
-| `test_format_synthetic` (dev4) | 31 pass | 91 | cli 14 s |
+| `test_cli_end_to_end` (dev4) | 92 pass, 1 skip | 12028 | cli 12 s |
+| `test_format_synthetic` (dev4) | 31 pass | 91 | cli 12 s |
 | `test_static_checks` (dev4) | 18 pass | 1496 | static 2 s |
-| `test_core_format` (dev1) | 121 pass | 2092 | core 8 s |
-| `test_render_channels` (dev2) | 62 pass | 1221 | render 3 s |
-| `test_render_debug` (dev2) | 43 pass | 1263 | render 3 s |
-| `test_render_voxel` (dev2) | 11 pass | 235 | render 3 s |
-| `test_ui_app` (dev3) | 54 pass | 9962 | ui 10 s |
-| `test_ui_docks` (dev3) | 94 pass | 2296 | ui 10 s |
-| steps, the four assets and the JSON demo | 5 pass | 1464 | steps 6 s |
+| `test_core_format` (dev1) | 121 pass | 2092 | core 3 s |
+| `test_render_channels` (dev2) | 62 pass | 1221 | render 4 s |
+| `test_render_debug` (dev2) | 43 pass | 1263 | render 4 s |
+| `test_render_voxel` (dev2) | 11 pass | 235 | render 4 s |
+| `test_ui_app` (dev3) | 54 pass | 9962 | ui 13 s |
+| `test_ui_docks` (dev3) | 94 pass | 2296 | ui 13 s |
+| steps, the four assets and the JSON demo | 5 pass | 1464 | steps 3 s |
 
 That is 32.2 s of item time inside a 32.3 s wall clock, so the nine discovered suites
 and the steps are all accounted for: the `steps` row times only the asset generation
-and the demo, never the suites around it. Measured against the 10.8 allocation, every
-slice but one now fits: static 1.5 of 2 s, core 2.1 of 8 s, render 2.7 of 3 s, steps
-1.5 of 6 s and cli 12.1 s of 14 s sit inside theirs, while ui (12.3 s of 10) is over
-its own. The ui surplus is dev3's phase 4 growth, where a single
-forwarding test (`test_the_forwarded_switches_build_the_window_they_describe`) costs
-1.9 s. dev4 is 1.9 s under its cli slice after this round and asks for no reallocation;
-the ui line is dev3's to report. dev4 trims session setup
+and the demo, never the suites around it. Against the figures above, static 1.5 of 2 s,
+core 2.1 of 3 s, render 2.7 of 4 s, ui 12.3 of 13 s and steps 1.5 of 3 s sit inside
+their slices; only the dev4 cli pair is over, 12.1 s against 12, by one tenth of a
+second. The contract was re-cut on main after this branch merged its base, and the cli
+figure there is 14 s, which leaves the pair 1.9 s under; dev4 reports the measured
+numbers rather than moving an assertion to chase a table, and the surplus is the pooled
+child warming its first frames plus the live Qt and shipped asset children contract 5
+and contract 9.4 now need. dev4 trims session setup
 cost (one warm child per pool user, a shared wgpu device), never assertions. The suite
 is pooled anyway: a fresh CLI child costs 0.25 s and its first frame 1.4 to 2.1 s.
 Every GUI child sets `ATREEVIEWER_GUI_EXIT_AFTER_MS` and waits at most 15 s, which is
