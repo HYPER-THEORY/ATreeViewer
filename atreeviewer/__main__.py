@@ -10,6 +10,12 @@ this module inside the no-Qt rule of contract section 7.
 ``--cli`` forwards to atreeviewer.cli, ``--selftest`` to tests/selftest.py, and
 both pass their remaining arguments through unchanged.
 
+``--exit-after MS`` is the automated launch switch of contract section 5 and 10.7: it
+is GUI only, it is forwarded to dev3's shell as ``--exit-after MS`` (the same flag
+``python -m atreeviewer.app`` parses itself), and dev3 clamps it to
+``atreeviewer.app.AUTO_EXIT_MAX_MS``.  A launch without it forwards nothing, so the
+shell keeps its own default of staying open.
+
 Exit codes: 0 success, 1 a forwarded command failed, 2 a usage problem, 3 the GUI
 shell is not available on this checkout.  The GUI branch returns whatever
 ``atreeviewer.app.main`` returns, so dev3's own codes pass through unchanged: 3 is
@@ -36,6 +42,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--load", metavar="FILE", help="asset to open at start")
     parser.add_argument("--width", type=int, default=1280, help="initial window width")
     parser.add_argument("--height", type=int, default=800, help="initial window height")
+    parser.add_argument(
+        "--exit-after",
+        metavar="MS",
+        type=int,
+        help="with the GUI: close the window automatically after MS milliseconds (owner dev3 clamps it)",
+    )
     parser.add_argument("--cli", action="store_true", help="run the command interface instead of the GUI")
     parser.add_argument("--json-stdio", action="store_true", help="with --cli: one JSON reply per input line")
     parser.add_argument("--command", metavar="TEXT", help="with --cli: run a single command line")
@@ -75,7 +87,13 @@ def gui_argv(args: argparse.Namespace) -> List[str]:
     """Translate this parser into arguments atreeviewer.app understands.
 
     ``--width`` and ``--height`` are advertised here, so they have to reach dev3's
-    shell: dropping them made the entry point accept a window size it ignored.
+    shell: dropping them made the entry point accept a window size it ignored.  They
+    carry argparse defaults, which is why they are always forwarded; dev3's own
+    ``DEFAULT_WIDTH``/``DEFAULT_HEIGHT`` are the same numbers, so a launch that does
+    not name a size still gets the documented 1280x800 window.
+
+    ``--exit-after`` has no default of its own: it is the automated launch switch, and
+    forwarding an invented value would take over a shell that was meant to stay open.
     """
     argv: List[str] = []
     if args.load:
@@ -84,6 +102,9 @@ def gui_argv(args: argparse.Namespace) -> List[str]:
         argv += ["--width", str(args.width)]
     if getattr(args, "height", None):
         argv += ["--height", str(args.height)]
+    exit_after = getattr(args, "exit_after", None)
+    if exit_after is not None:
+        argv += ["--exit-after", str(int(exit_after))]
     return argv
 
 

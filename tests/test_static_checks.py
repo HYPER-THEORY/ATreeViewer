@@ -40,6 +40,10 @@ BENIGN_ROOT_ENTRIES = {".git"}
 SOURCE_SUFFIXES = (".py", ".wgsl", ".md", ".toml", ".txt", ".cfg", ".ini", ".json", ".yaml", ".yml")
 QT_IMPORTS = ("PySide6", "PyQt6", "PyQt5", "shiboken6")
 
+#: The whole CLI reply envelope, spelled out here so the level rule below has one list
+#: to compare against instead of repeating the five names in prose.
+REPLY_ENVELOPE_KEYS = ("ok", "cmd", "data", "ms", "err")
+
 # Built from pieces: the rule text must not match its own pattern.
 _PYTEST = "py" + "test"
 _USER = "/Use" + "rs/"
@@ -242,6 +246,59 @@ class StaticCheckTest(unittest.TestCase):
         strays = [path.replace("\\", "/") for path in iter_files((".wgsl",)) if "/render/shaders/" not in path.replace("\\", "/")]
         self.assertFalse(strays, "wgsl sources belong to atreeviewer/render/shaders:" + os.linesep + os.linesep.join(strays))
 
+    def test_cli_replies_are_read_at_their_own_level(self):
+        """Only the five envelope keys may be indexed off a ``send`` reply (owner dev4).
+
+        ``CliProcess.send`` answers with ``{ok, cmd, data, ms, err}`` and the command
+        payload lives inside ``data``.  A test that indexes any other key straight off the
+        envelope it was handed reads the wrong level: it raises ``KeyError`` exactly when
+        the command succeeded, which is the one case that carries the evidence, and it
+        hides the reply's own error text when the command refused.  Reading through
+        ``harness.assert_ok`` (or an explicit ``["data"]``) is what every other reply read
+        in the suite already does, so this is a level rule and not a standard rule: it
+        never asks a test to assert less.
+        """
+        offenders = []
+        seen = set()
+        for path in iter_files((".py",)):
+            relative = path.replace("\\", "/")
+            if not relative.startswith("tests/"):
+                continue
+            tree = tree_for(path)
+            if tree is None:
+                continue
+            for function in [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]:
+                envelopes = {}
+                for node in ast.walk(function):
+                    if isinstance(node, ast.Assign) and _sends_reply(node.value):
+                        for target in node.targets:
+                            if isinstance(target, ast.Name):
+                                envelopes.setdefault(target.id, node.lineno)
+                for node in ast.walk(function):
+                    if not isinstance(node, ast.Subscript) or not isinstance(node.value, ast.Name):
+                        continue
+                    bound = envelopes.get(node.value.id)
+                    if bound is None:
+                        continue
+                    key = node.slice
+                    if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
+                        continue
+                    if key.value in REPLY_ENVELOPE_KEYS:
+                        continue
+                    marker = (relative, node.lineno, node.value.id, key.value)
+                    if marker in seen:
+                        continue
+                    seen.add(marker)
+                    offenders.append(
+                        "%s:%d %s[%r] reads a payload key off the reply envelope bound at line %d"
+                        % (relative, node.lineno, node.value.id, key.value, bound)
+                    )
+        self.assertFalse(
+            offenders,
+            "a send reply is the ok/cmd/data/ms/err envelope, unwrap data with harness.assert_ok before "
+            "reading a payload key:" + os.linesep + os.linesep.join(offenders),
+        )
+
 
 class MemberProbeTest(unittest.TestCase):
     """Contract 10.5 and 10.9: presence is identity, and a blocked line is a probe result.
@@ -388,6 +445,15 @@ class MemberProbeTest(unittest.TestCase):
             offenders,
             "a BLOCKED reason has to interpolate something this function probed:" + os.linesep + os.linesep.join(offenders),
         )
+
+
+def _sends_reply(value: ast.AST) -> bool:
+    """True for a ``<anything>.send(...)`` call, which hands back the reply envelope."""
+    return (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Attribute)
+        and value.func.attr == "send"
+    )
 
 
 def _called_name(call: ast.Call) -> str:

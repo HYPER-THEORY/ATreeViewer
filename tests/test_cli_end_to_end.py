@@ -2314,19 +2314,57 @@ GUI_SMOKE_DRIVER = r'''
 A rendercanvas.qt.QRenderWidget that is torn down without close() takes the
 interpreter with it (Windows crash code 3221225477 at exit), so reaching the
 normal exit code 0 here is itself the assertion.
+
+Contract 5 moved the decode onto the controller's worker thread: ``open_path`` answers
+while the load is still in flight and the window only records the asset once its own
+readiness poll reports back.  Spinning ``processEvents`` without letting any time pass
+never gives that 15 ms timer a turn, so the wait here is bounded and it is the
+product's: the loop first lets the event loop run the window's QTimer, and any time
+left of argv[4] milliseconds goes to ``MainWindow.wait_for_load``, the documented
+driver for a caller that never enters ``exec()``.  Both halves poll the same readiness
+report, so the wait measures the load instead of sleeping past it.
+
+argv: [repo root, asset to load, second asset for the single flight claim, wait_ms]
 """
 import json
 import os
 import sys
+import time
 
 sys.path.insert(0, sys.argv[1])
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 from atreeviewer.cli.controller import HeadlessController
+from atreeviewer.ui import main_window as main_window_module
 from atreeviewer.ui.main_window import MainWindow
 
+#: every field the test needs to decide whether CONTRACT 5's background load really
+#: ran here, straight out of the window's own report.
+REPORT_KEYS = (
+    "mode",
+    "phase",
+    "polls",
+    "worker",
+    "elapsed_ms",
+    "backend",
+    "pending",
+    "polling",
+    "rejections",
+    "rejected",
+    "rejected_path",
+    "loaded_path",
+    "error",
+    "path",
+)
+
 steps = []
+
+
+def report(state):
+    return dict((key, state.get(key)) for key in REPORT_KEYS)
+
+
 app = QApplication.instance() or QApplication([sys.argv[0]])
 controller = HeadlessController()
 steps.append(["renderer_backend", controller.backends()["renderer"]])
@@ -2337,10 +2375,31 @@ steps.append(["canvas", type(canvas).__name__])
 window.show()
 for _ in range(24):
     app.processEvents()
-window.open_path(sys.argv[2])
-for _ in range(120):
+
+wait_ms = int(sys.argv[4]) if len(sys.argv) > 4 else int(main_window_module.LOAD_AWAIT_MS)
+deadline = time.perf_counter() + wait_ms / 1000.0
+opened = window.open_path(sys.argv[2])
+steps.append(["opened", dict(opened) if isinstance(opened, dict) else {}])
+steps.append(["opening", report(window.load_state())])
+
+#: contract 5 single flight: a second path handed over while one load is in flight has
+#: to be refused with a report, and the running load keeps owning the session.
+if len(sys.argv) > 3 and sys.argv[3]:
+    busy = window.open_path(sys.argv[3])
+    steps.append(["busy_return", dict(busy) if isinstance(busy, dict) else {}])
+    steps.append(["busy_state", report(window.load_state())])
+
+driven_by = "timer"
+while window.load_state().get("phase") == "running" and time.perf_counter() < deadline:
     app.processEvents()
+    time.sleep(0.001)
+if window.load_state().get("phase") == "running":
+    driven_by = "wait_for_load"
+    window.wait_for_load(int(max(0.0, (deadline - time.perf_counter()) * 1000.0)))
+steps.append(["driven_by", driven_by])
+steps.append(["load_state", report(window.load_state())])
 steps.append(["loaded_path", str(window.loaded_path() or "")])
+steps.append(["status_log", window.status_messages()[-24:]])
 steps.append(["resource_backend", controller.resource_backend])
 steps.append(["resource_type", type(controller.resource).__name__ if controller.resource else ""])
 steps.append(["nodes", controller.node_count() if controller.resource is not None else 0])
@@ -2367,6 +2426,11 @@ class GuiLinkageTest(unittest.TestCase):
     #: contract 10.7 caps every GUI child, measured 2.6 s (masked shell) and
     #: 3.2 s (live window) on this machine.
     GUI_TIMEOUT_S = 15.0
+
+    #: the driver's own bound for the background load, inside that cap.  It is dev3's
+    #: documented await value (``main_window.LOAD_AWAIT_MS``), so the wait ends when the
+    #: load reports rather than when the clock runs out.
+    GUI_LOAD_WAIT_MS = 8000
 
     @classmethod
     def setUpClass(cls):
@@ -2472,8 +2536,89 @@ class GuiLinkageTest(unittest.TestCase):
                 ["--load", synthetic(), "--width", "900", "--height", "500"],
                 "the entry point may not advertise a flag it does not hand over: %s" % forwarded,
             )
+            #: the automated launch switch is the same rule: advertised, accepted and
+            #: handed to dev3's parser, which clamps it to AUTO_EXIT_MAX_MS.
+            proc = self._module(
+                ["--load", synthetic(), "--width", "900", "--height", "500", "--exit-after", "250"],
+                env={"PYTHONPATH": stub_root + os.pathsep + harness.REPO_ROOT},
+                cwd=stub_root,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            forwarded = proc.stdout.split("gui-main", 1)[1].strip().strip("[]").split()
+            self.assertEqual(
+                forwarded,
+                ["--load", synthetic(), "--width", "900", "--height", "500", "--exit-after", "250"],
+                "--exit-after is accepted by the entry parser, so the shell has to receive it: %s" % forwarded,
+            )
         finally:
             shutil.rmtree(stub_root, ignore_errors=True)
+
+    def test_the_entry_parser_accepts_the_launch_switch_it_forwards(self):
+        """``--exit-after`` has to be a real option, and only forwarded when typed.
+
+        dev3's shell reads the switch from its own parser, so an entry point that
+        rejects it leaves an automated launch bounded by nothing but the harness cap.
+        The width and the height are the opposite case: they carry defaults and are
+        therefore always forwarded, which is what dev3 pins in
+        ``test_the_forwarded_switches_build_the_window_they_describe``.  An invented
+        ``--exit-after`` would close a window a caller meant to leave open, so it stays
+        out of the forwarded argv until someone asks for it.
+        """
+        import atreeviewer.__main__ as entry_module
+
+        parser = entry_module.build_parser()
+        try:
+            parsed = parser.parse_args(["--exit-after", "300"])
+        except SystemExit as exc:  # pragma: no cover - the contract this case exists for
+            self.fail(
+                "python -m atreeviewer rejects --exit-after (argparse exit %s), so an automated launch through "
+                "the module entry can only be bounded by ATREEVIEWER_GUI_EXIT_AFTER_MS" % exc.code
+            )
+        self.assertEqual(parsed.exit_after, 300, "the value belongs to dev3's parser, not to a translation here")
+        self.assertEqual(
+            entry_module.gui_argv(parser.parse_args(["--load", "sample.atree"])),
+            ["--load", "sample.atree", "--width", "1280", "--height", "800"],
+            "a plain launch forwards the size it advertises and no exit switch at all",
+        )
+        self.assertEqual(
+            entry_module.gui_argv(parsed),
+            ["--width", "1280", "--height", "800", "--exit-after", "300"],
+            "the typed switch has to survive into the forwarded argv: %r" % entry_module.gui_argv(parsed),
+        )
+
+    def test_exit_after_bounds_the_live_shell(self):
+        """Contract 10.7 through the entry point, on dev3's real shell.
+
+        The exit code and the wall clock are the whole claim: a switch that never
+        reached the shell leaves the window in ``exec()`` until this harness kills the
+        child, which ``_module`` reports as a failure, and a switch that was ignored
+        outright returns long before the requested delay.
+        """
+        _value, stopped = harness.resolve_member("atreeviewer.app", "main")
+        if stopped is not None:
+            harness.skip_blocked(
+                "dev3", "9.6", "atreeviewer.app.%s is not in this tree, so there is no live shell to bound" % stopped
+            )
+        delay_ms = 1200
+        proc = self._module(["--load", synthetic(), "--exit-after", str(delay_ms)])
+        self.assertEqual(
+            proc.returncode,
+            0,
+            "the bounded launch has to return by itself: rc=%d %s" % (proc.returncode, proc.stderr[-500:]),
+        )
+        self.assertNotIn("unrecognized arguments", proc.stderr, "the entry parser must own --exit-after")
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertGreaterEqual(
+            proc.elapsed_s,
+            delay_ms / 1000.0,
+            "the shell closed before it was asked to, so --exit-after did not reach it: %.2f s" % proc.elapsed_s,
+        )
+        self.assertLessEqual(
+            proc.elapsed_s,
+            delay_ms / 1000.0 + 8.0,
+            "the window did not close on the switch, it survived into the harness slack: %.2f s" % proc.elapsed_s,
+        )
+        self.assertLess(proc.elapsed_s, self.GUI_TIMEOUT_S, "contract 10.7: a self closing shell must not need the cap")
 
     def test_missing_application_shell_is_reported(self):
         """Contract 9.6: with the shell hidden the entry point exits 3, never a stub.
@@ -2539,8 +2684,10 @@ class GuiLinkageTest(unittest.TestCase):
     def test_offscreen_window_starts_loads_and_closes(self):
         if not harness.has_asset("D"):
             raise unittest.SkipTest("assets/yoshino_cherry_01 is not present in this checkout")
+        asset = harness.asset_file("D")
+        other = synthetic()
         proc = subprocess.run(
-            [harness.python_exe(), self.driver, harness.REPO_ROOT, harness.asset_file("D")],
+            [harness.python_exe(), self.driver, harness.REPO_ROOT, asset, other, str(self.GUI_LOAD_WAIT_MS)],
             cwd=harness.REPO_ROOT,
             env=harness.child_env(),
             stdout=subprocess.PIPE,
@@ -2563,7 +2710,7 @@ class GuiLinkageTest(unittest.TestCase):
         self.assertIn("RenderWidget", steps["canvas"], "the viewport must own a live canvas: %s" % steps["canvas"])
         self.assertEqual(
             os.path.basename(steps["loaded_path"]).lower(),
-            os.path.basename(harness.asset_file("D")).lower(),
+            os.path.basename(asset).lower(),
             "open_path must record the asset",
         )
         self.assertTrue(steps["closed"], "close() must return True so the canvas is disposed")
@@ -2571,6 +2718,86 @@ class GuiLinkageTest(unittest.TestCase):
         self.assertEqual(steps["resource_backend"], "core", "the window must load through dev1's reader")
         self.assertEqual(steps["resource_type"], "AtreeResource")
         self.assertGreater(steps["nodes"], 100, "asset D carries hundreds of nodes")
+
+        # contract 5, measured on the live window rather than asserted from a reading
+        # of the code: the decode runs on the controller's worker thread, open_path
+        # answers while it is still going, and the window's own readiness poll is what
+        # eventually records it.
+        state = steps["load_state"]
+        opening = steps["opening"]
+        self.assertTrue(
+            steps["opened"].get("pending"),
+            "open_path has to hand control back before the asset is in, or the event loop is blocked: %r"
+            % (steps["opened"],),
+        )
+        self.assertEqual(
+            steps["opened"].get("mode"),
+            "async",
+            "the reply says how the load was started: %r" % (steps["opened"],),
+        )
+        self.assertEqual(
+            os.path.basename(str(opening.get("path"))).lower(),
+            os.path.basename(asset).lower(),
+            "the report at the moment open_path returned must already name the asset",
+        )
+        self.assertEqual(opening["phase"], "running", "no poll may have finished the load yet: %r" % (opening,))
+        self.assertEqual(opening["polls"], 0, "open_path may not have polled the worker before answering: %r" % (opening,))
+        self.assertGreaterEqual(opening["elapsed_ms"], 0.0, "the in flight load carries its own clock")
+        self.assertEqual(state["mode"], "async", "the live window must not have fallen back to a sync decode")
+        self.assertEqual(state["phase"], "ready", "the bounded wait has to end with the asset ready: %r" % (state,))
+        self.assertGreaterEqual(state["polls"], 1, "the readiness poll has to have run at least once: %r" % (state,))
+        self.assertTrue(state["worker"], "the report names the worker thread that decoded the asset: %r" % (state["worker"],))
+        self.assertGreater(state["elapsed_ms"], 0.0, "elapsed_ms is measured, not defaulted: %r" % (state["elapsed_ms"],))
+        self.assertFalse(state["pending"], "a ready load may not still report pending: %r" % (state,))
+        self.assertFalse(state["polling"], "the QTimer has to stop once the load reported: %r" % (state,))
+        self.assertEqual(state["error"], "", "a ready phase may not carry an error: %r" % (state["error"],))
+        self.assertEqual(
+            os.path.basename(str(state["loaded_path"])).lower(),
+            os.path.basename(asset).lower(),
+            "the window's report and loaded_path have to agree",
+        )
+        self.assertIn(
+            steps["driven_by"],
+            ("timer", "wait_for_load"),
+            "the wait that finished the load has to be one of the window's own two drivers",
+        )
+        self.assertNotIn(
+            "controller has no background load: loading synchronously",
+            steps["status_log"],
+            "the live session does have a background load, so the fallback may not have been taken: %r"
+            % (steps["status_log"],),
+        )
+        self.assertTrue(
+            any("loading" in line.lower() for line in steps["status_log"]),
+            "the window has to say it is loading somewhere in the status log: %r" % (steps["status_log"],),
+        )
+        # single flight: the second path is refused while the first is in flight, and
+        # the refusal leaves the running load and the finished asset untouched.
+        busy = steps["busy_state"]
+        self.assertEqual(
+            steps["busy_return"],
+            {},
+            "a refused load may not hand back a summary: %r" % (steps["busy_return"],),
+        )
+        self.assertIn("is still loading", busy["rejected"], "the refusal has to say why: %r" % (busy,))
+        self.assertEqual(
+            os.path.basename(str(busy["rejected_path"])).lower(),
+            os.path.basename(other).lower(),
+            "the refusal names the path it turned down: %r" % (busy["rejected_path"],),
+        )
+        self.assertEqual(busy["phase"], "running", "turning a path down may not end the load in flight: %r" % (busy,))
+        self.assertEqual(
+            os.path.basename(str(busy["path"])).lower(),
+            os.path.basename(asset).lower(),
+            "the refusal may not move the path that is being loaded: %r" % (busy["path"],),
+        )
+        self.assertEqual(
+            busy["rejections"],
+            opening["rejections"] + 1,
+            "the refusal has to show up in the counter: %d after %d" % (busy["rejections"], opening["rejections"]),
+        )
+        self.assertEqual(state["rejections"], 1, "exactly one load was refused during this session: %r" % (state,))
+        self.assertGreater(steps["nodes"], 100, "the refused path must not have replaced the loaded asset")
 
 
 def _make_map(name: str, colours) -> str:
