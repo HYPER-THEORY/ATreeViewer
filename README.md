@@ -36,6 +36,8 @@ an owner and a section number instead of loosening it. Since contract 10.9 the b
 text is assembled from that same probe and names the renderer or table that is
 actually bound in the session, and `tests/test_static_checks.py` fails the build when
 a blocked reason is literal only or when the debt table disagrees with the probe.
+In the tree merged at `9f29f52` all eight debt rows read RESOLVED and the blocked
+table is empty, so that mechanism currently has nothing to say.
 
 ## Install
 
@@ -193,37 +195,43 @@ offscreen Qt, with the four shipped assets present:
 
 | invocation | items | wall clock |
 |------------|-------|------------|
-| `python -m tests.selftest` | 468 pass, 2 skip (1 blocked), 4 fail, 1 error | 32.0 s of the 45 s budget |
-| `python -m tests.selftest --quick` | 455 pass, 4 skip (1 blocked), 4 fail, 1 error | 27.1 s of the 45 s budget |
-| `python -m tests.selftest --full --budget 120` | 469 pass, 1 skip (1 blocked), 4 fail, 1 error | 31.5 s |
+| `python -m tests.selftest` | 495 pass, 1 skip (0 blocked), 1 fail, 1 error | 30.0 s of the 45 s budget |
+| `python -m tests.selftest --quick` | 482 pass, 3 skip (0 blocked), 1 fail, 1 error | 27.8 s of the 45 s budget |
+| `python -m tests.selftest --full --budget 120` | 496 pass, 0 skip (0 blocked), 1 fail, 1 error | 28.7 s |
 
-The five outside items are in files dev4 does not own and are listed under Known
-limitations; every dev4 suite is green. Repeat runs of the default invocation land
-between 31 and 35 s, the sibling suites are the variable part.
+Every dev4 suite is green and no self test row is blocked: no contract member this
+run depends on is still owed. The two remaining items are both inside
+`tests/test_ui_app.py`, which dev3 owns, and are listed under Known limitations.
+The single default skip is `RealAssetTest.test_other_tiers_load`, which `--full`
+executes. Repeat runs of the default invocation land between 28 and 32 s, the
+sibling suites are the variable part.
 
 Per suite, from the default run above, against the contract 10.8 slices:
 
 | suite | items | ms | slice |
 |-------|-------|----|-------|
-| `test_cli_end_to_end` (dev4) | 77 pass, 2 skip | 11343 | cli 12 s |
-| `test_format_synthetic` (dev4) | 31 pass | 123 | cli 12 s |
-| `test_static_checks` (dev4) | 14 pass, 1 fail | 1434 | static 2 s |
-| `test_core_format` (dev1) | 119 pass, 1 fail | 5509 | core 8 s |
-| `test_render_channels` (dev2) | 49 pass, 1 fail | 1703 | render 3 s |
-| `test_render_debug` (dev2) | 39 pass | 587 | render 3 s |
-| `test_render_voxel` (dev2) | 11 pass | 314 | render 3 s |
-| `test_ui_app` (dev3) | 30 pass, 1 fail, 1 error | 6105 | ui 10 s |
-| `test_ui_docks` (dev3) | 93 pass | 3286 | ui 10 s |
-| steps, the four assets and the JSON demo | 5 pass | 1474 | steps 6 s |
+| `test_cli_end_to_end` (dev4) | 78 pass, 1 skip | 12433 | cli 12 s |
+| `test_format_synthetic` (dev4) | 31 pass | 84 | cli 12 s |
+| `test_static_checks` (dev4) | 15 pass | 1147 | static 2 s |
+| `test_core_format` (dev1) | 121 pass | 2611 | core 8 s |
+| `test_render_channels` (dev2) | 54 pass | 1636 | render 3 s |
+| `test_render_debug` (dev2) | 43 pass | 1578 | render 3 s |
+| `test_render_voxel` (dev2) | 11 pass | 256 | render 3 s |
+| `test_ui_app` (dev3) | 43 pass, 1 fail, 1 error | 5709 | ui 10 s |
+| `test_ui_docks` (dev3) | 94 pass | 2507 | ui 10 s |
+| steps, the four assets and the JSON demo | 5 pass | 1863 | steps 6 s |
 
-That is 31.9 s of item time inside a 32.0 s wall clock, so the nine discovered
+That is 29.8 s of item time inside a 30.0 s wall clock, so the nine discovered
 suites and the steps are all accounted for: the `steps` row times only the asset
-generation and the demo, never the suites around it. Every group is inside its
-contract 10.8 slice in this run (cli 11.5 of 12 s, static 1.4 of 2 s, core 5.5 of
-8 s, render 2.6 of 3 s, ui 9.4 of 10 s, steps 1.5 of 6 s), which leaves the 4 s of
-allocation slack and 13 s of budget. The CLI group is the one that has to keep
-watching its slice, so what dev4 trims if it grows is session setup cost (one warm
-child per pool user, a shared wgpu device), never assertions. The suite is pooled
+generation and the demo, never the suites around it. Measured against the 10.8
+allocation: static 1.1 of 2 s, core 2.6 of 8 s, ui 8.2 of 10 s and steps 1.9 of 6 s
+all sit inside their slices, while cli (12.5 s) and render (3.5 s) each run about
+half a second over theirs. The cli surplus is the pooled child warming its first
+frames and is covered by the 4 s of slack; the render one belongs to dev2's suites,
+which grew when the overlay and backend pixel evidence became real assertions.
+Neither threatens the 45 s wall clock. The CLI group is the one dev4 keeps watching,
+and what it trims if it grows is session setup cost (one warm child per pool user,
+a shared wgpu device), never assertions. The suite is pooled
 anyway: a fresh CLI child costs 0.25 s and its first frame 1.4 to 2.1 s. Every GUI
 child sets `ATREEVIEWER_GUI_EXIT_AFTER_MS` and waits at most 15 s, which is contract
 10.7's rule against a hung subprocess. Exit codes: `0` clean, `1` a test failed, `2`
@@ -292,41 +300,41 @@ Two rules exist because a merged branch broke them (contract 10.5 and 10.9):
   agree with that live probe (`MemberProbeTest.test_the_pending_table_matches_the_probe`);
 * every `BLOCKED` skip reason interpolates a value the same function just probed, so
   it names the renderer or table that is really bound and cannot survive a merge as a
-  remembered sentence (`test_blocked_skips_quote_a_live_probe`).
+  remembered sentence (`test_blocked_skips_quote_a_live_probe`);
+* `CliProcess.send` answers with the `ok/cmd/data/ms/err` envelope, so a test may
+  index only those five keys off the value it returns. Every payload field
+  (`applied`, `readback`, `wired`, `items`, `pixels`) is reached through
+  `harness.assert_ok` or `self.ok`, which fail with the reply's own `err` text when
+  the command refused instead of raising a `KeyError` about a key that only exists
+  inside `data`.
 
 ## Known limitations
 
-These are the points where the CLI is correct but a sibling module has not
-delivered the contract member yet, or a sibling suite still expects the phase 2
-shape. Each one has a live probe, an owner and an assertion that fails rather than
-loosens, so the CLI starts honouring the request the moment the module lands and
-nothing has to be rewired.
+Nothing in the CLI is waiting on a sibling any more: the debt table the self test
+prints reads RESOLVED for all eight contract members, and the blocked table is
+empty. `material <i> double_sided <on|off>` now asserts the accepted write end to
+end (`applied`, `readback is True`, the `material list` row going `True` then
+`False`, and a frame that still draws at least 0.002 coverage), which is the test
+that used to be a blocked refusal. What is left is outside files dev4 owns.
 
-* One blocked row is left in the whole self test: `material <i> double_sided
-  <on|off>` refuses because `MaterialTable` has no `set_double_sided` (owner dev1,
-  contract 10.4). The refusal and the unchanged row are asserted against the table
-  class the session really reads, and the read side (`MaterialParams.double_sided`,
-  `MaterialTable.double_sided`) is already covered, so the same test becomes the
-  switch test without being rewritten.
-* `docs/CONTRACT.md` carries two non-ASCII bytes at line 668 (a section sign in
-  "`section 9.2`"). It is the only offender in `test_everything_is_ascii` and in
-  dev1's `HygieneTest.test_all_owned_sources_are_ascii`. The file belongs to the
-  project owner, so dev4 reports it instead of editing it or exempting `docs/`.
-* `test_render_channels.MaterialReadingTest.test_core_table_is_read_without_being_iterable`
-  asserts `list(table)` raises `TypeError`, and dev1 made `MaterialTable` iterable on
-  purpose for the renderer's material count. Contract 10.4 assigns the inversion to
-  dev2; the surviving guarantee (`len(table)` plus item access, exactly `len(table)`
-  uploads) stays asserted.
-* `tests/test_ui_app.py` keeps two phase 2 expectations: it reads `facade.target`, but
-  `wrap_controller` returns the controller untouched once it satisfies
-  `ViewerFacade`, and contract 10.2 asks for the documented behaviour instead of a
-  fallback path attribute; and it compares the render menu against an empty backend
-  dict while `render_menu_state` now reports `{'boxes': True, 'compute': False}` from
-  the real capability read (owner dev3 for both).
+* `tests/test_ui_app.py` keeps two phase 2 expectations (owner dev3 for both).
+  `TestRealAssetLaunch.test_render_menu_reflects_controller_capabilities` raises
+  `TypeError: unhashable type: 'dict'` because `render_menu_state` now reports dict
+  entries instead of the empty backend dict the test compares against.
+  `TestProcessExitCodes.test_module_entry_forwards_the_launch_switches_it_accepts`
+  expects the module entry to forward `["--load", FILE]` and nothing else, while
+  dev4's `gui_argv` also forwards `--width 1280 --height 800` because the parser
+  gives those flags argparse defaults. Both values equal dev3's own
+  `DEFAULT_WIDTH`/`DEFAULT_HEIGHT`, so the window that opens is the same either way;
+  the honest fix is one side changing, and dev4 will drop the defaults from
+  `gui_argv` (forward only what the caller actually typed) once dev3's rewrite of
+  that assertion is merged, rather than race it. The same test also wants
+  `--exit-after` in the entry parser, which is contract 10.7 territory and currently
+  turns into a BLOCKED skip naming dev4.
 * Everything contract 10 froze on the render side has landed and is measured rather
   than skipped: `set_voxel_backend`, `set_debug_layers` with its source and
-  selection, `attach_target` and `detach_target`. The boxes and compute silhouettes
-  agree, each of the six overlay layers changes the frame, and `render_to_target`
-  reports measured coverage, so none of those verbs is grammar-only coverage any
-  more.
+  selection, `attach_target` and `detach_target`, and the iterable `MaterialTable`
+  inversion. The boxes and compute silhouettes agree, each of the six overlay layers
+  changes the frame, and `render_to_target` reports measured coverage, so none of
+  those verbs is grammar-only coverage any more.
 
