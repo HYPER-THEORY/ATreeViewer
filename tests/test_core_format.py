@@ -5,12 +5,16 @@ Run directly, no pytest needed::
     python tests/test_core_format.py
 
 Assertions run against the shipped assets resolved through
-``atreeviewer._deps.assets_dir`` plus hand computed bit level expectations.
+``atreeviewer._deps.assets_dir`` plus hand computed bit level expectations. The
+shipped files carry no tangents, one UV set and no vertex colors, so the
+attribute combinations the viewer has to survive come from dev4's synthetic
+asset writer in ``tests/fixtures``, which is consumed here as a black box.
 """
 
 from __future__ import annotations
 
 import ast
+import dataclasses
 import json
 import os
 import subprocess
@@ -19,10 +23,14 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import Optional
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+FIXTURES_DIR = ROOT / "tests" / "fixtures"
+if str(FIXTURES_DIR) not in sys.path:
+    sys.path.insert(0, str(FIXTURES_DIR))
 
 import numpy as np  # noqa: E402
 
@@ -42,7 +50,11 @@ from atreeviewer.core.materials import (  # noqa: E402
     MaterialTable,
 )
 from atreeviewer.core.model import Geometry, RepresentationId  # noqa: E402
-from atreeviewer.core.resource import AtreeResource, find_assets  # noqa: E402
+from atreeviewer.core.resource import (  # noqa: E402
+    AtreeResource,
+    find_assets,
+    representation_dict,
+)
 
 ASSETS = _deps.assets_dir()
 FILES = {
@@ -50,6 +62,63 @@ FILES = {
     "B": "Tree_Yoshino_Cherry_01_B.atree",
     "C": "Tree_Yoshino_Cherry_01_C.atree",
     "D": "Tree_Yoshino_Cherry_01_D.atree",
+}
+
+# The node summary keys are viewer contract: adding a key is allowed, renaming or
+# dropping one breaks the UI inspector and the CLI describe output.
+NODE_SUMMARY_KEYS = {
+    "node",
+    "leaf",
+    "child0",
+    "child1",
+    "instance",
+    "part",
+    "mesh_cluster",
+    "voxel_clusters",
+    "voxel_levels",
+    "mip_level",
+    "lod_error",
+    "parent_lod_error",
+    "bounds",
+    "lod_sphere",
+    "representations",
+    "representation_labels",
+    "default_representation",
+    "space",
+}
+
+CLUSTER_SUMMARY_KEYS = {
+    "cluster",
+    "node",
+    "label",
+    "kind",
+    "space",
+    "lod_error",
+    "vertices",
+    "triangles",
+    "indices",
+    "voxels",
+    "bricks",
+    "attribute_stride",
+    "owner_node",
+    "owner_instance",
+    "materials",
+    "material_names",
+    "has_tangents",
+    "has_vertex_colors",
+    "has_colors",
+    "num_tex_coords",
+    "uv_scale",
+    "uv_bias",
+}
+
+REPRESENTATION_KEYS = {
+    "node",
+    "cluster",
+    "kind",
+    "label",
+    "lod_error",
+    "is_voxel",
 }
 
 # Ground truth measured from the builder output and confirmed by the project
@@ -64,6 +133,10 @@ TRUTH = {
 _TIMINGS = []  # type: list
 
 LZ4_FRAME_MAGIC = b"\x04\x22\x4d\x18"
+
+# Wall clock ceiling for this module, from the stage 2 acceptance criteria. It is a
+# hard assertion in main(), because a core suite nobody waits for never gets run.
+SUITE_BUDGET_SECONDS = 10.0
 
 
 def _record(label, seconds):
@@ -105,7 +178,180 @@ def patched(path, mutate):
     return bytes(raw)
 
 
+def synth():
+    # type: () -> object
+    """``(synth_assets, synth_atree)`` from dev4's fixture writer, or ``None``.
+
+    The shipped assets have no tangents, one UV set and no vertex colors, so the
+    attribute matrix and the hierarchy edge cases are only reachable through the
+    synthetic writer. It is consumed as a black box and never modified here.
+    """
+    try:
+        import synth_assets
+        import synth_atree
+    except ImportError:
+        return None
+    return synth_assets, synth_atree
+
+
+SYNTH = synth()
+NeedsSynth = unittest.skipIf(SYNTH is None, "synthetic asset writer is not present")
+
+
+def write_combo_asset(synth_assets, synth_atree, directory, num_tex_coords, has_tangents,
+                      has_vertex_colors, compress=True):
+    # type: (object, object, Path, int, bool, bool, bool) -> object
+    """One leaf with a mesh and two part voxel levels, in a given attribute mix.
+
+    Returns ``(path, builder)``. Four UV sets, zero UV sets, missing tangents and
+    missing vertex colors are the combinations the shipped files never show.
+    """
+    builder = synth_atree.AtreeBuilder(
+        num_tex_coords=num_tex_coords,
+        has_tangents=has_tangents,
+        has_vertex_colors=has_vertex_colors,
+    )
+    builder.add_material("MAT_PROBE_BARK")
+    builder.add_material("MAT_PROBE_TWOSIDED_LEAF")
+    mesh = builder.add_mesh_cluster(
+        synth_atree.MeshSpec(
+            synth_assets.CUBE_POSITIONS,
+            synth_assets.CUBE_TRIANGLES,
+            [0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0],
+            part_index=0,
+        )
+    )
+    levels = [
+        builder.add_voxel_cluster(
+            synth_atree.VoxelSpec(0.5, synth_assets.pattern_bricks(2, 2, 0)), space="part"
+        ),
+        builder.add_voxel_cluster(
+            synth_atree.VoxelSpec(0.125, synth_assets.pattern_bricks(3, 2, 2)), space="part"
+        ),
+    ]
+    part = builder.add_part(mesh, levels)
+    instance = builder.add_instance(
+        part, synth_assets.make_transform(np.eye(3), (1.0, 2.0, 1.0), (0.5, 0.0, -0.25))
+    )
+    points = builder.world_positions(mesh)
+    node = builder.add_node(
+        instance_index=np.uint32(instance),
+        mesh_cluster_index=np.uint32(mesh),
+        voxel_clusters=list(levels),
+        bounds_min=points.min(axis=0),
+        bounds_max=points.max(axis=0),
+        lod_sphere=np.array([0.0, 0.0, 0.0, 1.2], dtype=np.float32),
+        lod_error=np.float32(0.5),
+        parent_lod_error=np.float32(2.0),
+        mip_level=np.uint32(0),
+    )
+    path = Path(directory) / ("combo_uv%d_t%d_c%d.atree" % (
+        num_tex_coords, int(has_tangents), int(has_vertex_colors)))
+    manifest = builder.write(str(path), compress=compress)
+    manifest["node"] = int(node)
+    manifest["mesh"] = int(mesh)
+    manifest["levels"] = [int(v) for v in levels]
+    return path, manifest
+
+
+def write_rules_asset(synth_assets, synth_atree, directory, compress=False):
+    # type: (object, object, Path, bool) -> object
+    """A tree holding every ``default_representation`` case at once.
+
+    Node 0 is a branch with one assembly proxy, node 1 a branch with no geometry,
+    node 2 a leaf owning a mesh plus two voxel levels, node 3 a leaf with voxel
+    levels only and node 4 a leaf with nothing. Returns ``(path, ids)``.
+    """
+    builder = synth_atree.AtreeBuilder(
+        num_tex_coords=1, has_tangents=False, has_vertex_colors=False
+    )
+    builder.add_material("MAT_RULES")
+    mesh = builder.add_mesh_cluster(
+        synth_atree.MeshSpec(
+            synth_assets.TETRA_POSITIONS,
+            synth_assets.TETRA_TRIANGLES,
+            [0, 0, 0, 0],
+            part_index=0,
+        )
+    )
+    fine = builder.add_voxel_cluster(
+        synth_atree.VoxelSpec(0.1, synth_assets.pattern_bricks(1, 1, 1)), space="part"
+    )
+    coarse = builder.add_voxel_cluster(
+        synth_atree.VoxelSpec(0.8, synth_assets.pattern_bricks(1, 1, 4)), space="part"
+    )
+    proxy = builder.add_voxel_cluster(
+        synth_atree.VoxelSpec(2.0, synth_assets.pattern_bricks(1, 1, 5)), space="assembly"
+    )
+    part = builder.add_part(mesh, [coarse, fine])
+    instance = builder.add_instance(
+        part, synth_assets.make_transform(np.eye(3), (1.0, 1.0, 1.0), (0.0, 0.0, 0.0))
+    )
+    points = builder.world_positions(mesh)
+    box = {"bounds_min": points.min(axis=0), "bounds_max": points.max(axis=0)}
+    root = builder.add_node(
+        child0=np.uint32(1),
+        child1=np.uint32(4),
+        voxel_clusters=[proxy],
+        lod_error=np.float32(2.0),
+        parent_lod_error=np.float32(1e10),
+        **box
+    )
+    bare = builder.add_node(
+        child0=np.uint32(2),
+        child1=np.uint32(3),
+        lod_error=np.float32(0.8),
+        parent_lod_error=np.float32(2.0),
+        **box
+    )
+    mesh_leaf = builder.add_node(
+        instance_index=np.uint32(instance),
+        mesh_cluster_index=np.uint32(mesh),
+        voxel_clusters=[coarse, fine],
+        lod_error=np.float32(0.8),
+        parent_lod_error=np.float32(0.8),
+        **box
+    )
+    voxel_leaf = builder.add_node(
+        instance_index=np.uint32(instance),
+        voxel_clusters=[coarse, fine],
+        lod_error=np.float32(0.8),
+        parent_lod_error=np.float32(0.8),
+        **box
+    )
+    empty_leaf = builder.add_node(
+        lod_error=np.float32(0.0), parent_lod_error=np.float32(0.8), **box
+    )
+    path = Path(directory) / "default_rules.atree"
+    builder.write(str(path), compress=compress)
+    ids = {
+        "root": root,
+        "bare": bare,
+        "mesh_leaf": mesh_leaf,
+        "voxel_leaf": voxel_leaf,
+        "empty_leaf": empty_leaf,
+        "mesh": mesh,
+        "coarse": coarse,
+        "fine": fine,
+        "proxy": proxy,
+    }
+    return path, ids
+
+
 @unittest.skipUnless(assets_ready(), "test assets are not present")
+def cluster_has_brick(res, cluster, brick_row):
+    # type: (AtreeResource, int, int) -> bool
+    """True when one global brick row falls inside the cluster's packed brick span.
+
+    The brick array is shared by every cluster of the resource, so a per cluster
+    check has to translate the cluster's ``brick_offset`` first; reading the table
+    directly is the only way to know which rows a cluster owns.
+    """
+    rec = res.clusters[cluster]
+    start = int(rec["brick_offset"])
+    return start <= int(brick_row) < start + int(rec["num_bricks"])
+
+
 class HeaderLayoutTest(unittest.TestCase):
     def test_header_is_exactly_240_bytes(self):
         # type: () -> None
@@ -995,6 +1241,825 @@ class PerformanceTest(unittest.TestCase):
         self.assertLess(elapsed, 4.0, "A voxel geometry decode: %.3f s" % elapsed)
 
 
+class RepresentationApiTest(unittest.TestCase):
+    """The RepresentationId shape consumers are allowed to depend on.
+
+    The contract freezes this to attribute access on purpose: a renderer or a CLI
+    that unpacks the record positionally breaks the moment a field is appended.
+    """
+
+    def test_field_order_defaults_and_positional_compatibility(self):
+        # type: () -> None
+        plain = RepresentationId(3, 7, "voxel", "node 3 voxel LOD 0 (0.5000)")
+        self.assertEqual(plain.node, 3)
+        self.assertEqual(plain.cluster, 7)
+        self.assertEqual(plain.kind, "voxel")
+        self.assertEqual(plain.label, "node 3 voxel LOD 0 (0.5000)")
+        self.assertEqual(plain.lod_error, 0.0)
+        self.assertTrue(plain.is_voxel)
+        filled = RepresentationId(3, 7, "mesh", "label", 0.25)
+        self.assertEqual(filled.lod_error, 0.25)
+        self.assertFalse(filled.is_voxel)
+        self.assertEqual(
+            filled, RepresentationId(node=3, cluster=7, kind="mesh", label="label", lod_error=0.25)
+        )
+
+    def test_stays_a_record_not_a_sequence(self):
+        # type: () -> None
+        rep = RepresentationId(1, 2, "mesh", "label", 0.0)
+        self.assertFalse(hasattr(rep, "__iter__"))
+        with self.assertRaises(TypeError):
+            list(rep)
+        with self.assertRaises(TypeError):
+            node, cluster, kind, label, error = rep
+        with self.assertRaises(Exception):
+            rep.node = 9
+        self.assertEqual(len({rep, RepresentationId(1, 2, "mesh", "label", 0.0)}), 1)
+
+    def test_representation_dict_is_the_shared_serialisation(self):
+        # type: () -> None
+        rep = RepresentationId(1, 2, "voxel", "l", 0.5)
+        data = representation_dict(rep)
+        self.assertEqual(set(data), REPRESENTATION_KEYS)
+        self.assertIs(type(data["node"]), int)
+        self.assertIs(type(data["lod_error"]), float)
+        self.assertIs(type(data["is_voxel"]), bool)
+        self.assertEqual(json.loads(json.dumps(data))["label"], "l")
+        self.assertIsNone(representation_dict(None))
+
+
+@unittest.skipUnless(assets_ready(), "test assets are not present")
+class DefaultRepresentationTest(unittest.TestCase):
+    """The one place the viewer decides what a node shows first."""
+
+    def test_rule_over_every_node_of_the_shipped_assets(self):
+        # type: () -> None
+        for key in ("C", "D"):
+            res = loaded(key)
+            for node in range(res.node_count()):
+                reps = res.representations(node)
+                chosen = res.default_representation(node)
+                self.assertIsNotNone(chosen, "%s node %d has no representation" % (key, node))
+                self.assertIn(chosen, reps, "%s node %d default is not one of its reps" % (key, node))
+                voxels = [rep for rep in reps if rep.kind == "voxel"]
+                if not res.is_leaf(node):
+                    self.assertEqual(chosen.cluster, voxels[0].cluster, "%s node %d" % (key, node))
+                    self.assertEqual(chosen.lod_error, max(r.lod_error for r in voxels))
+                elif res.node_mesh_cluster(node) is not None:
+                    self.assertEqual(chosen.kind, "mesh", "%s node %d" % (key, node))
+                    self.assertEqual(chosen.cluster, res.node_mesh_cluster(node))
+                    self.assertEqual(chosen.lod_error, 0.0)
+                else:
+                    self.assertEqual(chosen.cluster, voxels[-1].cluster, "%s node %d" % (key, node))
+                    self.assertEqual(chosen.lod_error, min(r.lod_error for r in voxels))
+
+    def test_out_of_range_nodes_are_refused(self):
+        # type: () -> None
+        res = loaded("D")
+        for node in (-1, res.node_count(), res.node_count() + 25):
+            with self.assertRaises(AtreeFormatError):
+                res.default_representation(node)
+            with self.assertRaises(AtreeFormatError):
+                res.node_summary(node)
+
+    def test_lod_error_of_every_representation_matches_its_cluster(self):
+        # type: () -> None
+        res = loaded("D")
+        for node in range(res.node_count()):
+            for rep in res.representations(node):
+                stored = float(res.clusters["lod_error"][rep.cluster])
+                if rep.kind == "voxel":
+                    self.assertEqual(rep.lod_error, stored, rep.label)
+                    self.assertIn("%.4f" % stored, rep.label)
+                else:
+                    self.assertEqual(rep.lod_error, 0.0, rep.label)
+                    self.assertEqual(stored, 0.0, rep.label)
+
+
+@unittest.skipUnless(assets_ready(), "test assets are not present")
+class SummaryContractTest(unittest.TestCase):
+    """node_summary and cluster_summary are shared by the UI and the CLI."""
+
+    def test_node_summary_fields_and_values(self):
+        # type: () -> None
+        res = loaded("D")
+        for node in range(res.node_count()):
+            data = res.node_summary(node)
+            self.assertEqual(set(data), NODE_SUMMARY_KEYS)
+            text = json.dumps(data, sort_keys=True)
+            self.assertTrue(text.isascii(), "node summary is not ASCII")
+            self.assertEqual(data["node"], node)
+            self.assertEqual(data["leaf"], res.is_leaf(node))
+            self.assertEqual(data["voxel_clusters"], res.node_voxel_clusters(node))
+            self.assertEqual(data["voxel_levels"], len(data["voxel_clusters"]))
+            self.assertEqual(data["mesh_cluster"], res.node_mesh_cluster(node))
+            self.assertEqual(data["instance"], res.node_instance(node))
+            self.assertEqual(data["representations"], len(res.representations(node)))
+            self.assertEqual(
+                data["representation_labels"], [rep.label for rep in res.representations(node)]
+            )
+            self.assertEqual(
+                data["default_representation"],
+                representation_dict(res.default_representation(node)),
+            )
+            children = res.node_children(node)
+            self.assertEqual(data["child0"], children[0] if children else None)
+            self.assertEqual(data["child1"], children[1] if len(children) > 1 else None)
+            if data["instance"] is None:
+                self.assertIsNone(data["part"])
+            else:
+                self.assertEqual(
+                    data["part"], int(res.instances["part_index"][data["instance"]])
+                )
+            if data["default_representation"] is None:
+                self.assertIsNone(data["space"])
+            else:
+                self.assertEqual(
+                    data["space"],
+                    res.cluster_space(data["default_representation"]["cluster"]),
+                )
+            self.assertEqual(len(data["bounds"]), 2)
+            self.assertEqual(len(data["lod_sphere"]), 4)
+
+    def test_node_summary_agrees_with_the_stored_records(self):
+        # type: () -> None
+        res = loaded("D")
+        rec = res.nodes[4]
+        data = res.node_summary(4)
+        self.assertEqual(data["mip_level"], int(rec["mip_level"]))
+        self.assertEqual(data["lod_error"], float(rec["lod_error"]))
+        self.assertEqual(data["parent_lod_error"], float(rec["parent_lod_error"]))
+        self.assertEqual(data["bounds"][0], [float(v) for v in rec["bounds_min"]])
+        self.assertEqual(data["bounds"][1], [float(v) for v in rec["bounds_max"]])
+        self.assertEqual(data["lod_sphere"], [float(v) for v in rec["lod_sphere"]])
+
+    def test_cluster_summary_from_representation_and_from_index(self):
+        # type: () -> None
+        res = loaded("D")
+        seen = set()
+        for node in (0, 1, res.node_count() - 1):
+            for rep in res.representations(node):
+                by_rep = res.cluster_summary(rep)
+                by_index = res.cluster_summary(rep.cluster)
+                self.assertEqual(set(by_rep), CLUSTER_SUMMARY_KEYS)
+                self.assertEqual(set(by_index), CLUSTER_SUMMARY_KEYS)
+                text = json.dumps(by_rep, sort_keys=True)
+                self.assertTrue(text.isascii(), "cluster summary is not ASCII")
+                json.loads(text)
+                self.assertEqual(by_rep["label"], rep.label)
+                self.assertEqual(by_rep["lod_error"], rep.lod_error)
+                self.assertIsNone(by_index["label"])
+                self.assertIsNone(by_index["node"])
+                self.assertEqual(by_rep["node"], node)
+                base = dict(by_rep)
+                base.pop("label")
+                base.pop("node")
+                other = dict(by_index)
+                other.pop("label")
+                other.pop("node")
+                self.assertEqual(base, other)
+                rec = res.clusters[rep.cluster]
+                voxel = rep.kind == "voxel"
+                self.assertEqual(by_rep["kind"], rep.kind)
+                self.assertEqual(by_rep["space"], res.cluster_space(rep.cluster))
+                self.assertEqual(by_rep["vertices"], int(rec["num_verts"]))
+                self.assertEqual(by_rep["triangles"], int(rec["num_tris"]))
+                self.assertEqual(by_rep["indices"], int(rec["num_tris"]) * 3)
+                self.assertEqual(by_rep["voxels"], int(rec["num_voxels"]))
+                self.assertEqual(by_rep["bricks"], int(rec["num_bricks"]))
+                self.assertEqual(
+                    by_rep["attribute_stride"],
+                    int(rec["voxel_attribute_stride"] if voxel else rec["attribute_stride"]),
+                )
+                self.assertEqual(
+                    by_rep["has_colors"],
+                    res.geometry(rep.cluster).colors is not None,
+                    rep.label,
+                )
+                self.assertEqual(
+                    len(by_rep["uv_scale"]), min(4, res.num_tex_coords), rep.label
+                )
+                seen.add(rep.cluster)
+        self.assertGreaterEqual(len(seen), 3)
+
+    def test_cluster_summary_matches_decoded_geometry(self):
+        # type: () -> None
+        res = loaded("D")
+        for cluster in (0, 1, 15, 20):
+            data = res.cluster_summary(cluster)
+            geo = res.geometry(cluster)
+            info = geo.to_info()
+            self.assertEqual(data["bricks"], info["bricks"])
+            self.assertEqual(data["kind"], info["kind"])
+            self.assertEqual(data["space"], info["space"])
+            self.assertEqual(data["lod_error"], info["lod_error"])
+            self.assertEqual(data["materials"], sorted(set(int(m) for m in geo.element_material)))
+            self.assertEqual(
+                data["material_names"], [res.material_names[i] for i in data["materials"]]
+            )
+            self.assertTrue(data["materials"], "cluster %d names no material" % cluster)
+            self.assertLess(max(data["materials"]), res.num_materials)
+            self.assertEqual(data["has_tangents"], res.has_tangents)
+            self.assertEqual(data["has_vertex_colors"], res.has_vertex_colors)
+
+    def test_cluster_summary_refuses_out_of_range(self):
+        # type: () -> None
+        res = loaded("D")
+        for cluster in (-1, -9, res.cluster_count(), res.cluster_count() + 3):
+            with self.assertRaises(AtreeFormatError):
+                res.cluster_summary(cluster)
+
+
+@unittest.skipUnless(assets_ready(), "test assets are not present")
+class VoxelBrickIndexTest(unittest.TestCase):
+    """brick_counts and voxel_brick_index must agree with the packed masks."""
+
+    def test_brick_arrays_are_consistent_for_every_voxel_cluster(self):
+        # type: () -> None
+        res = loaded("D")
+        checked = 0
+        for cluster in range(res.cluster_count()):
+            if not res.is_voxel_cluster(cluster):
+                continue
+            geo = res.geometry(cluster)
+            rec = res.clusters[cluster]
+            self.assertEqual(geo.brick_counts.dtype, np.int32, cluster)
+            self.assertEqual(geo.voxel_brick_index.dtype, np.int64, cluster)
+            self.assertEqual(geo.brick_count, int(rec["num_bricks"]), cluster)
+            self.assertEqual(int(geo.brick_counts.sum()), geo.vertex_count, cluster)
+            self.assertEqual(geo.voxel_brick_index.size, geo.vertex_count, cluster)
+            self.assertEqual(geo.element_material.size, geo.brick_count, cluster)
+            self.assertTrue(np.all(np.diff(geo.voxel_brick_index) >= 0), cluster)
+            self.assertGreaterEqual(int(geo.brick_counts.min()), 1, cluster)
+            self.assertLessEqual(int(geo.brick_counts.max()), 64, cluster)
+            np.testing.assert_array_equal(
+                np.bincount(geo.voxel_brick_index, minlength=geo.brick_count),
+                geo.brick_counts,
+                err_msg="cluster %d" % cluster,
+            )
+            np.testing.assert_array_equal(
+                np.repeat(np.arange(geo.brick_count, dtype=np.int64), geo.brick_counts),
+                geo.voxel_brick_index,
+                err_msg="cluster %d" % cluster,
+            )
+            checked += 1
+        self.assertEqual(checked, res.cluster_count() - 3, "D has three mesh clusters")
+
+    def test_brick_index_matches_the_bit_reversed_occupancy_mask(self):
+        # type: () -> None
+        res = loaded("D")
+        for cluster in (0, 15, 20, 24):
+            if not res.is_voxel_cluster(cluster):
+                continue
+            rec = res.clusters[cluster]
+            geo = res.geometry(cluster)
+            bricks = res.bricks[
+                int(rec["brick_offset"]) : int(rec["brick_offset"]) + geo.brick_count
+            ]
+            mask = D.brick_voxel_mask64(
+                bricks["voxel_mask"][:, 0], bricks["voxel_mask"][:, 1]
+            )
+            grid = D.occupancy_grid(mask)
+            np.testing.assert_array_equal(
+                grid.sum(axis=1).astype(np.int32), geo.brick_counts, err_msg=str(cluster)
+            )
+            origin, block_max, offsets, brick_index, _counts, _mask = D.brick_fields(
+                bricks["voxel_mask"][:, 0],
+                bricks["voxel_mask"][:, 1],
+                bricks["position_and_max"][:, 0],
+                bricks["position_and_max"][:, 1],
+            )
+            np.testing.assert_array_equal(brick_index, geo.voxel_brick_index)
+            lod_error = float(rec["lod_error"])
+            for brick in range(min(4, geo.brick_count)):
+                bits = np.flatnonzero(grid[brick])
+                local = np.empty((bits.size, 3), dtype=np.float32)
+                local[:, 0] = bits & 3
+                local[:, 1] = (bits >> 2) & 3
+                local[:, 2] = (bits >> 4) & 3
+                expected = (origin[brick].astype(np.float32) + local + 0.5) * np.float32(
+                    lod_error
+                )
+                owned = geo.positions[geo.voxel_brick_index == brick]
+                self.assertEqual(owned.shape, expected.shape, "%s/%d" % (cluster, brick))
+                np.testing.assert_allclose(owned, expected, atol=1e-5, rtol=0)
+                start = int(geo.brick_counts[:brick].sum())
+                np.testing.assert_array_equal(
+                    np.flatnonzero(geo.voxel_brick_index == brick),
+                    np.arange(start, start + owned.shape[0]),
+                    err_msg="cluster %d brick %d voxel run" % (cluster, brick),
+                )
+
+    def test_mesh_geometry_has_empty_brick_arrays(self):
+        # type: () -> None
+        res = loaded("D")
+        mesh = [c for c in range(res.cluster_count()) if not res.is_voxel_cluster(c)]
+        self.assertTrue(mesh)
+        for cluster in mesh:
+            geo = res.geometry(cluster)
+            self.assertEqual(geo.brick_counts.size, 0, cluster)
+            self.assertEqual(geo.voxel_brick_index.size, 0, cluster)
+            self.assertEqual(geo.brick_count, 0, cluster)
+            self.assertEqual(geo.to_info()["bricks"], 0, cluster)
+            self.assertGreater(geo.indices.size, 0, cluster)
+
+    def test_geometry_fields_are_the_declared_set(self):
+        # type: () -> None
+        names = [field.name for field in dataclasses.fields(Geometry)]
+        self.assertEqual(
+            names,
+            [
+                "cluster",
+                "kind",
+                "space",
+                "lod_error",
+                "positions",
+                "indices",
+                "normals",
+                "tangents",
+                "colors",
+                "uv_sets",
+                "element_material",
+                "voxel_size",
+                "bounds",
+                "brick_counts",
+                "voxel_brick_index",
+            ],
+        )
+        self.assertEqual(
+            set(Geometry(cluster=1, kind="voxel", space="part", lod_error=0.5).to_info()),
+            {
+                "cluster",
+                "kind",
+                "space",
+                "lod_error",
+                "vertices",
+                "indices",
+                "has_tangents",
+                "has_colors",
+                "uv_sets",
+                "elements",
+                "voxel_size",
+                "bricks",
+                "bounds",
+            },
+        )
+
+
+@NeedsSynth
+class SyntheticAttributeTest(unittest.TestCase):
+    """Attribute mixes the shipped assets never show, from dev4's writer."""
+
+    @classmethod
+    def setUpClass(cls):
+        # type: () -> None
+        cls.tmp = tempfile.TemporaryDirectory(prefix="atree_synth_")
+        cls.dir = Path(cls.tmp.name)
+        synth_assets, synth_atree = SYNTH
+        cls.assets = {}  # type: dict
+        for num_uv, tang, colors in (
+            (4, True, True),
+            (2, True, False),
+            (1, False, False),
+            (0, False, True),
+        ):
+            start = time.perf_counter()
+            path, manifest = write_combo_asset(
+                synth_assets, synth_atree, cls.dir, num_uv, tang, colors, compress=True
+            )
+            _record("synth write uv%d" % num_uv, time.perf_counter() - start)
+            start = time.perf_counter()
+            res = AtreeResource.load(str(path))
+            _record("synth load uv%d" % num_uv, time.perf_counter() - start)
+            cls.assets[(num_uv, tang, colors)] = (path, manifest, res)
+
+    @classmethod
+    def tearDownClass(cls):
+        # type: () -> None
+        cls.tmp.cleanup()
+
+    def test_header_flags_round_trip(self):
+        # type: () -> None
+        for (num_uv, tang, colors), (_path, manifest, res) in self.assets.items():
+            self.assertEqual(res.num_tex_coords, num_uv)
+            self.assertEqual(res.has_tangents, tang)
+            self.assertEqual(res.has_vertex_colors, colors)
+            self.assertEqual(manifest["has_tangents"], tang)
+            self.assertEqual(manifest["num_tex_coords"], num_uv)
+            self.assertEqual(res.compressed, True)
+            self.assertEqual(res.material_names, manifest["material_names"])
+
+    def test_mesh_geometry_follows_the_flags(self):
+        # type: () -> None
+        for (num_uv, tang, colors), (_path, manifest, res) in self.assets.items():
+            cluster = manifest["mesh"]
+            rec = res.clusters[cluster]
+            geo = res.geometry(cluster)
+            self.assertEqual(int(rec["attribute_stride"]), manifest["mesh_attribute_stride"])
+            self.assertEqual(
+                manifest["mesh_attribute_stride"],
+                4 + (4 if tang else 0) + (4 if colors else 0) + 4 * num_uv,
+            )
+            self.assertEqual(geo.tangents is not None, tang)
+            self.assertEqual(geo.colors is not None, colors)
+            self.assertEqual(len(geo.uv_sets), num_uv)
+            self.assertEqual(geo.normals.shape, (geo.vertex_count, 3))
+            if tang:
+                self.assertEqual(geo.tangents.shape, (geo.vertex_count, 4))
+                w = np.unique(np.round(np.asarray(geo.tangents)[:, 3], 6))
+                self.assertTrue(set(w).issubset({-1.0, 1.0}), w)
+            if colors:
+                self.assertEqual(geo.colors.shape, (geo.vertex_count, 4))
+                self.assertGreaterEqual(float(geo.colors.min()), 0.0)
+                self.assertLessEqual(float(geo.colors.max()), 1.0)
+            for uv in geo.uv_sets:
+                self.assertEqual(uv.shape, (geo.vertex_count, 2))
+
+    def test_voxel_geometry_always_carries_a_color_slot(self):
+        # type: () -> None
+        for (num_uv, tang, _colors), (_path, manifest, res) in self.assets.items():
+            for cluster in manifest["levels"]:
+                rec = res.clusters[cluster]
+                geo = res.geometry(cluster)
+                self.assertEqual(
+                    int(rec["voxel_attribute_stride"]), manifest["voxel_attribute_stride"]
+                )
+                self.assertEqual(
+                    manifest["voxel_attribute_stride"],
+                    4 + (4 if tang else 0) + 4 + 4 * num_uv,
+                )
+                self.assertIsNotNone(geo.colors, "voxel color slot vanished at uv%d" % num_uv)
+                self.assertEqual(geo.colors.shape, (geo.vertex_count, 4))
+                self.assertEqual(geo.tangents is not None, tang)
+                self.assertEqual(len(geo.uv_sets), num_uv)
+                self.assertEqual(geo.brick_count, int(rec["num_bricks"]))
+                self.assertEqual(int(geo.brick_counts.sum()), geo.vertex_count)
+                summary = res.cluster_summary(cluster)
+                self.assertTrue(summary["has_colors"])
+                self.assertEqual(summary["kind"], "voxel")
+                self.assertEqual(summary["space"], "part")
+                self.assertEqual(summary["has_vertex_colors"], res.has_vertex_colors)
+
+    def test_vertex_color_flag_is_the_header_answer(self):
+        # type: () -> None
+        for (_num_uv, _tang, colors), (_path, _manifest, res) in self.assets.items():
+            self.assertEqual(res.has_vertex_colors, colors)
+            mesh = [
+                c for c in range(res.cluster_count()) if not res.is_voxel_cluster(c)
+            ][0]
+            summary = res.cluster_summary(mesh)
+            self.assertEqual(summary["has_vertex_colors"], colors)
+            self.assertEqual(summary["has_colors"], colors)
+            self.assertEqual(res.geometry(mesh).colors is not None, colors)
+
+    def test_tangent_and_uv_values_survive_the_round_trip(self):
+        # type: () -> None
+        _path, manifest, res = self.assets[(4, True, True)]
+        geo = res.geometry(manifest["mesh"])
+        self.assertEqual(len(geo.uv_sets), 4)
+        info = res.decode_info(manifest["mesh"])
+        for index, uv in enumerate(geo.uv_sets):
+            low, high = D.decode_uv_range(
+                info["uv_scale"][index], info["uv_bias"][index], res.uv_bits
+            )
+            self.assertGreaterEqual(float(uv[:, 0].min()), float(low[0]) - 1e-5)
+            self.assertLessEqual(float(uv[:, 1].max()), float(high[1]) + 1e-5)
+        self.assertLess(int(geo.indices.max()), geo.vertex_count)
+        length = np.linalg.norm(np.asarray(geo.normals), axis=1)
+        self.assertLess(float(np.abs(length - 1.0).max()), 1e-3)
+
+@NeedsSynth
+class SyntheticHierarchyTest(unittest.TestCase):
+    """Hierarchy order, default picks and the brick torture asset.
+
+    The shipped files only carry one or two voxel levels per leaf, so the
+    coarse to fine rule and the empty geometry cases are checked against trees
+    built by dev4's writer, which is the only asset source with a leaf that owns
+    no mesh and a branch that owns no proxy.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        # type: () -> None
+        cls.tmp = tempfile.TemporaryDirectory(prefix="atree_tree_")
+        cls.dir = Path(cls.tmp.name)
+        synth_assets, synth_atree = SYNTH
+        start = time.perf_counter()
+        cls.tiny = cls.dir / "tiny_tree.atree"
+        cls.tiny_manifest = synth_assets.write_default_asset(str(cls.tiny), compress=True)
+        cls.rules, cls.rule_ids = write_rules_asset(
+            synth_assets, synth_atree, cls.dir, compress=False
+        )
+        cls.torture = cls.dir / "brick_torture.atree"
+        cls.torture_manifest = synth_assets.write_torture_asset(
+            str(cls.torture), compress=True
+        )
+        _record("synth write trees", time.perf_counter() - start)
+        start = time.perf_counter()
+        cls.tiny_res = AtreeResource.load(str(cls.tiny))
+        cls.rules_res = AtreeResource.load(str(cls.rules))
+        cls.torture_res = AtreeResource.load(str(cls.torture))
+        _record("synth load trees", time.perf_counter() - start)
+
+    @classmethod
+    def tearDownClass(cls):
+        # type: () -> None
+        cls.tmp.cleanup()
+
+    def test_stored_voxel_order_is_coarse_to_fine(self):
+        # type: () -> None
+        for res in (self.tiny_res, self.torture_res, self.rules_res):
+            for node in range(res.node_count()):
+                stored = res.node_voxel_clusters(node)
+                reps = res.representations(node)
+                voxels = [rep for rep in reps if rep.kind == "voxel"]
+                self.assertEqual([rep.cluster for rep in voxels], stored)
+                errors = [rep.lod_error for rep in voxels]
+                self.assertTrue(
+                    all(a > b for a, b in zip(errors, errors[1:])),
+                    "%s node %d levels are not strictly coarse to fine: %s"
+                    % (res, node, errors),
+                )
+                for rank, rep in enumerate(voxels):
+                    self.assertEqual(
+                        rep.label,
+                        "node %d voxel LOD %d (%.4f)" % (node, rank, rep.lod_error),
+                    )
+                    self.assertEqual(
+                        rep.lod_error, float(res.clusters["lod_error"][rep.cluster])
+                    )
+                if res.is_leaf(node) and res.node_mesh_cluster(node) is not None:
+                    self.assertEqual(reps[-1].kind, "mesh")
+                    self.assertEqual(reps[-1].cluster, res.node_mesh_cluster(node))
+                    self.assertEqual(reps[-1].lod_error, 0.0)
+                    self.assertEqual(len(voxels), len(reps) - 1)
+                else:
+                    self.assertEqual(len(voxels), len(reps))
+
+    def test_default_representation_of_a_built_tree(self):
+        # type: () -> None
+        res = self.rules_res
+        ids = self.rule_ids
+        root = res.default_representation(ids["root"])
+        self.assertEqual(root.cluster, ids["proxy"])
+        self.assertEqual(root.kind, "voxel")
+        self.assertEqual(res.cluster_space(root.cluster), "assembly")
+        self.assertIsNone(res.default_representation(ids["bare"]))
+        mesh_leaf = res.default_representation(ids["mesh_leaf"])
+        self.assertEqual(mesh_leaf.cluster, ids["mesh"])
+        self.assertEqual(mesh_leaf.kind, "mesh")
+        self.assertEqual(res.cluster_space(mesh_leaf.cluster), "part")
+        voxel_leaf = res.default_representation(ids["voxel_leaf"])
+        self.assertEqual(voxel_leaf.cluster, ids["fine"])
+        self.assertEqual(voxel_leaf.kind, "voxel")
+        self.assertIsNone(res.default_representation(ids["empty_leaf"]))
+        self.assertEqual(self.rules_res.node_summary(ids["bare"])["default_representation"], None)
+        self.assertEqual(self.rules_res.node_summary(ids["bare"])["representations"], 0)
+        self.assertEqual(self.rules_res.node_summary(ids["bare"])["space"], None)
+        self.assertFalse(res.is_leaf(ids["root"]))
+        self.assertFalse(res.is_leaf(ids["bare"]))
+        for leaf in (ids["mesh_leaf"], ids["voxel_leaf"], ids["empty_leaf"]):
+            self.assertTrue(res.is_leaf(leaf))
+            self.assertEqual(res.node_children(leaf), [])
+        self.assertEqual(res.node_children(ids["root"]), [ids["bare"], ids["empty_leaf"]])
+        self.assertEqual(res.node_children(ids["bare"]), [ids["mesh_leaf"], ids["voxel_leaf"]])
+        self.assertEqual(
+            res.node_summary(ids["mesh_leaf"])["voxel_clusters"],
+            [ids["coarse"], ids["fine"]],
+        )
+        self.assertEqual(res.node_summary(ids["root"])["space"], "assembly")
+        self.assertEqual(res.node_summary(ids["mesh_leaf"])["space"], "part")
+
+    def test_a_branch_without_geometry_reports_none(self):
+        # type: () -> None
+        res = self.rules_res
+        summary = res.node_summary(self.rule_ids["empty_leaf"])
+        self.assertEqual(set(summary), NODE_SUMMARY_KEYS)
+        self.assertTrue(summary["leaf"])
+        self.assertEqual(summary["voxel_clusters"], [])
+        self.assertEqual(summary["voxel_levels"], 0)
+        self.assertIsNone(summary["mesh_cluster"])
+        self.assertEqual(summary["representation_labels"], [])
+        self.assertEqual(json.loads(json.dumps(summary, sort_keys=True)), summary)
+        geometry = res.geometry(self.rule_ids["fine"])
+        self.assertTrue(geometry.is_voxel)
+        self.assertEqual(geometry.space, "part")
+
+    def test_shared_mesh_keeps_the_lowest_owner_node(self):
+        # type: () -> None
+        res = self.tiny_res
+        mesh = self.tiny_manifest["nodes"][2]["mesh_cluster_index"]
+        owners = [
+            node for node in range(res.node_count()) if res.node_mesh_cluster(node) == int(mesh)
+        ]
+        self.assertEqual(len(owners), 2)
+        summary = res.cluster_summary(int(mesh))
+        self.assertEqual(summary["owner_node"], min(owners))
+        for node in owners:
+            rep = res.default_representation(node)
+            self.assertEqual(rep.cluster, int(mesh))
+            self.assertEqual(res.cluster_summary(rep)["node"], node)
+            self.assertEqual(res.cluster_summary(rep)["label"], rep.label)
+
+    def test_brick_torture_counts_and_extreme_origins(self):
+        # type: () -> None
+        res = self.torture_res
+        self.assertEqual(res.num_tex_coords, 2)
+        self.assertTrue(res.has_tangents)
+        self.assertFalse(res.has_vertex_colors)
+        full = None
+        for cluster in range(res.cluster_count()):
+            if not res.is_voxel_cluster(cluster):
+                continue
+            geo = res.geometry(cluster)
+            self.assertEqual(geo.brick_count, res.cluster_summary(cluster)["bricks"])
+            self.assertEqual(int(geo.brick_counts.sum()), geo.vertex_count)
+            self.assertEqual(
+                np.repeat(np.arange(geo.brick_count, dtype=np.int64), geo.brick_counts).size,
+                geo.voxel_brick_index.size,
+            )
+            if int(geo.brick_counts.max()) == 64:
+                full = cluster
+        self.assertIsNotNone(full, "no fully occupied brick survived the round trip")
+        rec = res.clusters[full]
+        geo = res.geometry(full)
+        bricks = res.bricks[
+            int(rec["brick_offset"]) : int(rec["brick_offset"]) + geo.brick_count
+        ]
+        row = int(np.flatnonzero(np.asarray(geo.brick_counts) == 64)[0])
+        mask = D.brick_voxel_mask64(
+            bricks["voxel_mask"][row][0], bricks["voxel_mask"][row][1]
+        )
+        self.assertEqual(int(np.asarray(mask).item()), (1 << 64) - 1)
+        start = int(np.asarray(geo.brick_counts)[:row].sum())
+        block = geo.positions[start : start + 64]
+        origin = D.brick_fields(
+            bricks["voxel_mask"][row][0],
+            bricks["voxel_mask"][row][1],
+            bricks["position_and_max"][row][0],
+            bricks["position_and_max"][row][1],
+        )[0]
+        # Storage order inside a brick is ascending mask bit, and the bit index is
+        # ``x | y << 2 | z << 4``, so x cycles fastest and z changes last.
+        grid = np.stack(
+            [
+                np.tile(np.arange(4, dtype=np.float32), 16),
+                np.tile(np.repeat(np.arange(4, dtype=np.float32), 4), 4),
+                np.repeat(np.arange(4, dtype=np.float32), 16),
+            ],
+            axis=1,
+        )
+        expected = (origin.astype(np.float32) + grid + 0.5) * np.float32(
+            float(rec["lod_error"])
+        )
+        np.testing.assert_allclose(block, expected, atol=1e-5, rtol=0)
+
+    def test_torture_positions_cross_the_sign_boundary(self):
+        # type: () -> None
+        res = self.torture_res
+        origin = D.brick_fields(
+            res.bricks["voxel_mask"][:, 0],
+            res.bricks["voxel_mask"][:, 1],
+            res.bricks["position_and_max"][:, 0],
+            res.bricks["position_and_max"][:, 1],
+        )[0]
+        self.assertLessEqual(int(origin.min()), -262144)
+        self.assertGreaterEqual(int(origin.max()), 262143)
+        extreme = int(np.flatnonzero(np.asarray(origin).min(axis=1) <= -262144)[0])
+        leaf = [n for n in range(res.node_count()) if res.is_leaf(n)][0]
+        for cluster in range(res.cluster_count()):
+            if not res.is_voxel_cluster(cluster):
+                continue
+            geo = res.geometry(cluster)
+            self.assertEqual(geo.vertex_count, int(res.clusters["num_voxels"][cluster]))
+            self.assertTrue(np.all(np.isfinite(geo.positions)))
+            if cluster_has_brick(res, cluster, extreme):
+                self.assertGreater(
+                    float(np.abs(geo.positions).max()), 1e4, "sign boundary lost"
+                )
+                self.assertEqual(
+                    res.assembly_bounds(leaf, cluster).shape, (2, 3)
+                )
+
+    def test_summary_fields_hold_for_synthetic_assets(self):
+        # type: () -> None
+        res = self.tiny_res
+        for node in range(res.node_count()):
+            summary = res.node_summary(node)
+            self.assertEqual(set(summary), NODE_SUMMARY_KEYS)
+            json.dumps(summary, sort_keys=True)
+            rep = res.default_representation(node)
+            self.assertEqual(
+                summary["default_representation"], representation_dict(rep)
+            )
+            cluster = res.cluster_summary(rep)
+            self.assertEqual(set(cluster), CLUSTER_SUMMARY_KEYS)
+            self.assertEqual(cluster["cluster"], rep.cluster)
+            self.assertEqual(cluster["kind"], rep.kind)
+            geometry = res.geometry(rep.cluster)
+            self.assertEqual(cluster["bricks"], geometry.brick_count)
+            self.assertEqual(cluster["has_colors"], geometry.colors is not None)
+            self.assertEqual(cluster["num_tex_coords"], len(geometry.uv_sets))
+            self.assertEqual(cluster["has_tangents"], geometry.tangents is not None)
+
+    def test_material_table_of_a_synthetic_resource(self):
+        # type: () -> None
+        res = self.tiny_res
+        table = MaterialTable.from_resource(res)
+        self.assertEqual(table.names, res.material_names)
+        self.assertEqual(len(table), 3)
+        self.assertEqual(
+            [table.double_sided(i) for i in range(len(table))], [False, False, False]
+        )
+        self.assertTrue(all(isinstance(p, MaterialParams) for p in table.materials))
+        self.assertEqual(list(table), table.materials)
+
+
+class ErrorWordingTest(unittest.TestCase):
+    """Contract 9.1: a size disagreement must say bytes and show both numbers.
+
+    The three messages live in different parts of the reader, so each is provoked
+    on its own: an array table that contradicts the promised payload size, a file
+    shorter than the header promises, and a payload that cannot hold every declared
+    array. The wording is a contract, so the whole sentence is compared, not a
+    keyword, and the filename prefix must stay.
+    """
+
+    def setUp(self):
+        # type: () -> None
+        if SYNTH is None:
+            raise unittest.SkipTest("synthetic asset writer is not present")
+        self.tmp = tempfile.TemporaryDirectory(prefix="atree_words_")
+        self.addCleanup(self.tmp.cleanup)
+        synth_assets, _synth_atree = SYNTH
+        self.base = Path(self.tmp.name) / "words_base.atree"
+        synth_assets.write_default_asset(str(self.base), compress=False)
+        self.raw = self.base.read_bytes()
+
+    def write_case(self, name, mutate=None):
+        # type: (str, Optional[object]) -> Path
+        raw = bytearray(self.raw)
+        if mutate is not None:
+            mutate(raw)
+        path = Path(self.tmp.name) / name
+        path.write_bytes(bytes(raw))
+        return path
+
+    def message_of(self, path):
+        # type: (Path) -> str
+        with self.assertRaises(AtreeFormatError) as caught:
+            AtreeResource.load(str(path))
+        return str(caught.exception)
+
+    def test_array_table_contradiction_names_bytes(self):
+        # type: () -> None
+        promised = int(np.frombuffer(bytes(self.raw[16:24]), dtype="<Q")[0])
+
+        def mutate(raw):
+            raw[188 + 4 : 188 + 8] = (9999).to_bytes(4, "little")
+
+        message = self.message_of(self.write_case("bad_table_4.atree", mutate))
+        self.assertTrue(message.startswith("bad_table_4.atree: "), message)
+        self.assertIn("payload_size %d bytes" % promised, message)
+        self.assertIn("does not match the array table, which needs ", message)
+        self.assertRegex(message, r"needs \d+ bytes$")
+
+    def test_the_contract_sentence_is_exact(self):
+        # type: () -> None
+        promised = self.base.stat().st_size * 4
+
+        def mutate(raw):
+            raw[16:24] = int(promised).to_bytes(8, "little")
+
+        self.assertEqual(
+            self.message_of(self.write_case("short_payload_4.atree", mutate)),
+            "short_payload_4.atree: payload_size %d bytes does not match the array "
+            "table, which needs %d bytes"
+            % (promised, self.base.stat().st_size - C.HEADER_SIZE),
+        )
+
+    def test_truncated_payload_keeps_the_promises_wording(self):
+        # type: () -> None
+        path = self.write_case("cut_payload_4.atree")
+        path.write_bytes(self.raw[: C.HEADER_SIZE + (len(self.raw) - C.HEADER_SIZE) // 2])
+        # This one is raised while the payload is being sized, before any filename is
+        # attached, so only the sentence itself is contract.
+        self.assertRegex(
+            self.message_of(path),
+            r"^payload holds \d+ bytes, header promises \d+ bytes$",
+        )
+
+    def test_array_span_message_names_bytes(self):
+        # type: () -> None
+        header, payload = C.read_container(str(self.base))
+        with self.assertRaises(AtreeFormatError) as caught:
+            C.array_views(payload[: C.HEADER_SIZE], header)
+        self.assertRegex(
+            str(caught.exception),
+            r"^array \w+ needs \d+ bytes at offset \d+, the payload holds \d+ bytes$",
+        )
+
+
 class FailurePathTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -1084,6 +2149,8 @@ class FailurePathTest(unittest.TestCase):
 
         message = self.load_expect_format_error(patched(self.sample, mutate), "size.atree")
         self.assertIn("payload_size", message)
+        self.assertIn("bytes", message)
+        self.assertRegex(message, r"payload_size 12345 bytes .* needs \d+ bytes$")
 
     def test_bogus_tex_coord_count(self):
         # type: () -> None
@@ -1095,7 +2162,21 @@ class FailurePathTest(unittest.TestCase):
     def test_short_payload(self):
         # type: () -> None
         raw = self.sample.read_bytes()
-        self.load_expect_format_error(raw[: len(raw) - 5000], "short.atree")
+        cut = raw[: len(raw) - 5000]
+        compressed = self.load_expect_format_error(cut, "cut.atree")
+        self.assertIn("payload", compressed)
+        # The shipped file is lz4 framed, so a compressed cut fails inside the frame.
+        # The header promise check is provoked on the same asset rewritten raw, where
+        # the shortfall is plain bytes.
+        header, payload = C.read_container(str(self.sample))
+        base = bytearray(raw[: C.HEADER_SIZE])
+        base[12:16] = (0).to_bytes(4, "little")
+        message = self.load_expect_format_error(
+            bytes(base) + payload.tobytes()[: payload.nbytes // 2], "short.atree"
+        )
+        self.assertRegex(message, r"^payload holds \d+ bytes, header promises \d+ bytes$")
+        self.assertIn("header promises %d bytes" % header.payload_size, message)
+        self.assertIn("payload holds %d bytes" % (payload.nbytes // 2), message)
 
     def test_corrupt_lz4_stream(self):
         # type: () -> None
@@ -1193,6 +2274,124 @@ class MaterialsTest(unittest.TestCase):
             params.set_map_path("roughness", "x.tga")
         with self.assertRaises(AtreeFormatError):
             MaterialParams.from_dict(["not", "a", "dict"])
+
+    def test_double_sided_is_unspecified_until_something_answers_it(self):
+        # type: () -> None
+        unset = MaterialParams()
+        self.assertIsNone(unset.double_sided)
+        self.assertIs(unset.resolve_double_sided("/Tree/Materials/Tileable_TwoSided"), True)
+        self.assertIs(unset.double_sided, True)
+        # Resolving is idempotent and never re-reads the name, so a later call with
+        # a different name cannot undo the first answer.
+        self.assertIs(unset.resolve_double_sided("/Tree/Materials/Bark"), True)
+        self.assertIs(unset.copy().double_sided, True)
+        self.assertIs(unset.to_dict()["double_sided"], True)
+        single = MaterialParams(double_sided=False)
+        self.assertIs(single.resolve_double_sided("/Tree/Materials/TwoSided_Leaf"), False)
+        self.assertIs(MaterialParams(double_sided=True).resolve_double_sided("/Tree/Bark"), True)
+        self.assertIsNone(MaterialParams.from_dict({"alpha_clip": 0.5}).double_sided)
+        self.assertIs(
+            MaterialParams(double_sided=np.bool_(True)).double_sided,
+            True,
+            "numpy bool must be accepted",
+        )
+        for value in ("yes", [True], {"v": 1}):
+            with self.assertRaises(AtreeFormatError):
+                MaterialParams(double_sided=value)
+            with self.assertRaises(AtreeFormatError):
+                MaterialParams().double_sided = value
+        for name, expected in (
+            ("MAT_TWOSIDED_LEAF", True),
+            ("Materials/twoSided_leaf", True),
+            ("Materials/Two_Sided_Leaf", False),
+            ("Bark", False),
+            (None, False),
+        ):
+            self.assertIs(M.double_sided_from_name(name), expected)
+
+    def test_table_is_the_only_place_the_name_rule_runs(self):
+        # type: () -> None
+        names = ["/Tree/Materials/Bark", "/Tree/Materials/TwoSided_Leaf", "/Tree/Tileable_TwoSided"]
+        table = MaterialTable(
+            names, [MaterialParams(), MaterialParams(double_sided=False), MaterialParams()]
+        )
+        # The unset rows take the answer of their own name, the explicit False wins
+        # over the name, and readers always see a plain bool.
+        self.assertEqual([table.double_sided(i) for i in range(3)], [False, False, True])
+        self.assertTrue(all(row.double_sided is not None for row in table.materials))
+        self.assertEqual([p.double_sided for p in table], [False, False, True])
+        self.assertIs(table[0], table.params(0))
+        self.assertIs(table.materials[0], table.params(0))
+        self.assertIs(table.params(0), table[0])
+        late = MaterialParams()
+        table.set_params(2, late)
+        self.assertIs(late.double_sided, True, "a set installed later must also be resolved")
+        table.set_params(1, MaterialParams())
+        self.assertEqual([table.double_sided(i) for i in range(3)], [False, True, True])
+        with self.assertRaises(AtreeFormatError):
+            table.set_params(0, "TwoSided")
+        with self.assertRaises(AtreeFormatError):
+            MaterialTable(names, [MaterialParams(), MaterialParams()])
+        with self.assertRaises(AtreeFormatError):
+            MaterialTable(names, ["TwoSided", "a", "b"])
+        # A name only table resolves too, and the resolved bool is what a preset
+        # stores, so the decision survives the file.
+        again = MaterialTable.from_dict(json.loads(json.dumps(table.to_dict())))
+        self.assertEqual([again.double_sided(i) for i in range(3)], [False, True, True])
+        bare = MaterialTable.from_resource(loaded("D"))
+        self.assertEqual(
+            [bare.double_sided(i) for i in range(len(bare))],
+            [name.lower().count("twosided") > 0 for name in bare.names],
+        )
+        self.assertEqual(bare.double_sided(0), True)
+
+    def test_double_sided_survives_a_preset_round_trip(self):
+        # type: () -> None
+        table = MaterialTable(["/M/Bark", "/M/TwoSided_Leaf"])
+        table.set_params(0, MaterialParams(double_sided=True))
+        with tempfile.TemporaryDirectory(prefix="atree_ds_") as tmp:
+            path = table.save_preset(Path(tmp) / "ds.json")
+            text = path.read_text(encoding="ascii")
+            self.assertIn('"double_sided": true', text)
+            reloaded = MaterialTable.load_preset(path)
+            self.assertEqual([reloaded.double_sided(i) for i in range(2)], [True, True])
+            self.assertEqual(reloaded, table)
+
+    def test_from_dicts_accepts_every_key_alias(self):
+        # type: () -> None
+        rows = [
+            {
+                "name": "A/Materials/TwoSided_Bark",
+                "base_color_map": "bc.TGA",
+                "normal_map": "n.TGA",
+                "alpha_clip": 0.4,
+            },
+            {
+                "name": "A/Materials/Skin",
+                "diffuse_texture": "d.TGA",
+                "normal_texture": "t.TGA",
+                "is_two_sided": True,
+            },
+            {"name": "A/Materials/Leaf", "base_color_map_path": "p.TGA", "two_sided": False},
+        ]
+        table = MaterialTable.from_dicts(rows)
+        self.assertEqual(table.names, [row["name"] for row in rows])
+        self.assertEqual(
+            [table.base_color_map_path(i) for i in range(3)], ["bc.TGA", "d.TGA", "p.TGA"]
+        )
+        self.assertEqual([table.normal_map_path(i) for i in range(3)], ["n.TGA", "t.TGA", None])
+        self.assertEqual(
+            [table.alpha_clip(i) for i in range(3)], [0.4, DEFAULT_ALPHA_CLIP, DEFAULT_ALPHA_CLIP]
+        )
+        self.assertEqual([table.double_sided(i) for i in range(3)], [True, True, False])
+        # A null alias is skipped, so a row that carries both spellings of a slot
+        # still reads the one that holds a path.
+        mixed = MaterialTable.from_dicts(
+            [{"name": "M", "base_color_map_path": None, "base_color_map": "x.TGA"}]
+        )
+        self.assertEqual(mixed.base_color_map_path(0), "x.TGA")
+        with self.assertRaises(AtreeFormatError):
+            MaterialTable.from_dicts(["not a row"])
 
     def test_table_roundtrip_and_windows_paths(self):
         # type: () -> None
@@ -1569,9 +2768,23 @@ def main():
     print("measured steps:")
     for label, seconds in sorted(_TIMINGS, key=lambda item: -item[1]):
         print("  %-48s %8.3f s" % (label, seconds))
-    print("total test wall time: %.2f s" % elapsed)
-    if elapsed >= 15.0:
-        print("FAIL: the core suite must stay under 15 s")
+    print("total test wall time: %.2f s (%d ms)" % (elapsed, round(elapsed * 1000.0)))
+    # The suite budget is a contract: the whole core layer must be checkable often
+    # enough that it stays in a developer's loop, so the wall clock is asserted, not
+    # just reported.
+    print(
+        "SUMMARY ran=%d failures=%d errors=%d skipped=%d wall_ms=%d budget_ms=%d"
+        % (
+            result.testsRun,
+            len(result.failures),
+            len(result.errors),
+            len(getattr(result, "skipped", [])),
+            round(elapsed * 1000.0),
+            round(SUITE_BUDGET_SECONDS * 1000.0),
+        )
+    )
+    if elapsed >= SUITE_BUDGET_SECONDS:
+        print("FAIL: the core suite must stay under %g s" % SUITE_BUDGET_SECONDS)
         return 1
     return 0 if result.wasSuccessful() else 1
 
