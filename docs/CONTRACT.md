@@ -616,3 +616,127 @@ backed controller and `MainWindow(controller=...)`, and its
 controller lacks is added to the controller, never duplicated in the UI.
 `FakeController` remains a development fallback for a machine without wgpu and
 must not be reachable from `app.main`.
+
+## 10. Phase 3 amendments (binding, from the merged phase 2 run)
+
+Phase 2 merged cleanly (four branches, zero file overlap, `main` = `2a48a94`).
+Merged main measures **453 pass, 6 fail, 3 error, 4 skip of which 3 are
+blocked**, and 155.45 s wall time, of which 120 s is one hung subprocess. The
+items are listed below with one owner each. Where this section disagrees with
+sections 1 to 9, this section wins.
+
+### 10.1 Which representation value lives where
+
+- `atreeviewer.core` returns the `RepresentationId` frozen dataclass, read by
+  attribute (`node`, `cluster`, `kind`, `label`, `lod_error`, `is_voxel`).
+- `HeadlessController` converts it into a dict before it leaves the controller.
+  `default_representation(node) -> dict | None` with exactly the keys
+  `node, cluster, kind, label, lod_error, is_voxel, space`, matching the item
+  shape `representations(node)` already returns. A tuple or a bare dataclass must
+  not cross the controller boundary, because both the JSON protocol and the UI
+  consume dicts. Measured breakage: the controller returned
+  `(node, cluster, kind)` and `tests/test_ui_app.py` failed with
+  `'tuple' object has no attribute 'get'`. Owner dev4.
+- Neither the UI nor the CLI may read a `RepresentationId` directly.
+
+### 10.2 The controller is the only facade, so it must be complete
+
+Measured missing on `HeadlessController` in merged main: `channel`,
+`voxel_backend`, `debug_layers`, `debug_state`, `color_modes`, `color_mode`,
+`set_color_mode`, `render_to_target`, `last_frame_ms`, `node_summary`,
+`cluster_summary`. These twelve names are what `atreeviewer/ui/facade.py` probes,
+which is why the render menu came back as `{'color': {}, 'layers': {}}` in
+`test_render_menu_reflects_controller_capabilities`. Rules:
+
+- dev4 adds them, forwarding to dev1's resource summaries
+  (`node_summary` / `cluster_summary`) and dev2's renderer
+  (`set_vertex_color_mode`, `set_voxel_backend`, `set_debug_layers`,
+  `attach_target`). Replies stay JSON-safe and ASCII only.
+- `render_to_target(width, height)` returns a dict containing at least `ms`,
+  `width`, `height` and `pixels.coverage`; `last_frame_ms()` returns the CPU
+  wall-clock ms of the last real frame, `None` when nothing has rendered.
+- dev3 must not grow a second copy of any of these heuristics in
+  `ControllerBridge`; the bridge may only rename. The UI test that asserts
+  `facade.target` is a `HeadlessController` has to test the documented behaviour
+  (the returned facade satisfies `ViewerFacade` and its target type) instead of a
+  wrapper attribute that only exists on the fallback path.
+
+### 10.3 Overlays need a source, and a silent layer is a failure
+
+`ViewerRenderer.set_debug_layers` draws nothing until the caller also feeds
+`set_debug_source(resource_or_node_table)` and
+`set_debug_selection(node_ids)` (dev2's requirement from §9.2). The controller
+owns that wiring, so `debug <layer> on` from the CLI and the GUI menu both change
+pixels. `PixelEvidenceTest.test_debug_layers_change_pixels` currently fails with
+`debug layer bvh_box produced an identical frame (signature 56adcb48d44aac58)`,
+and it must stay a real assertion. Owner dev4.
+
+### 10.4 Material table shape
+
+dev1 deliberately made `MaterialTable` iterable (`__iter__`, `__getitem__`,
+`materials`) so the renderer sees a non-zero material count. Therefore:
+
+- dev2 inverts `MaterialReadingTest.test_core_table_is_read_without_being_iterable`
+  (it asserts `list(table)` raises `TypeError` and now fails with
+  `AssertionError: TypeError not raised`). The surviving guarantee is that the
+  reader works through `len(table)` plus item access and uploads exactly
+  `len(table)` materials; keep that assertion.
+- dev1 adds `MaterialTable.set_double_sided(index, enabled)` so the CLI verb
+  `material <i> double_sided <on|off>` and the UI checkbox can flip a resolved
+  flag without re-running name inference over an explicit value. Measured breakage:
+  `no per-material double_sided has been resolved yet`. Owner dev1.
+
+### 10.5 Probe helpers must use identity, not equality
+
+`tests/selftest.py::_resolve` returns the class attribute it walked to, and
+`pending_rows` treats `found in (None, False)` as missing. A dataclass field whose
+default is `0.0` therefore compares equal to `False`: `RepresentationId.lod_error`
+is reported `BLOCKED` although `atreeviewer/core/model.py` declares it. Fix the
+check to `found is None or found is False`, keep the `len(NAME)==N` form, and add a
+regression case that a `0.0` default probes as resolved. Owner dev4.
+
+### 10.6 Key sets follow the sibling, not the memory
+
+`node_summary` now returns 18 keys including `voxel_levels`,
+`representation_labels`, `default_representation` and `space`.
+`test_resource_reporting_fields_stay_optional` fails on the extra key
+(`- 'voxel_levels']`). The frozen key set is dev1's, so the test list is what
+changes. Owner dev4.
+
+### 10.7 No test may hang the budget
+
+`GuiLinkageTest.test_missing_application_shell_is_reported` spawns
+`python -m atreeviewer` expecting the module to be absent; `atreeviewer/app.py`
+now exists, so the child opens a real event loop and the harness burns its 120 s
+timeout, which alone breaks the 60 s ceiling the user set. Any test that launches
+the GUI must set `ATREEVIEWER_GUI_EXIT_AFTER_MS` (dev3 exports it) and pass a
+subprocess timeout of at most 15 s, and the "shell missing" case has to hide the
+module explicitly rather than rely on it being absent. Owner dev4.
+
+### 10.8 Time envelope for merged main
+
+Target: the default self test finishes in at most 45 s of the 60 s hard budget.
+Allocation from the measured run: core 8 s, render suites 3 s, ui suites 10 s,
+cli 12 s, static checks 2 s, asset and demo steps 6 s, 4 s of slack.
+`test_ui_docks` already dropped from 20.1 s to 3.1 s, so the earlier squeeze is
+resolved; if a suite grows, the owner trims setup cost rather than assertions.
+
+### 10.9 Blocked reasons must be re-derived, and three of them are now stale
+
+The 3 remaining blocked items carry hardcoded reasons that contradict the live
+probe table in the same report: `NewVerbTest.test_voxel_backend_grammar` says
+"ViewerRenderer has no set_voxel_backend" while the probe row
+`atreeviewer.render.renderer:ViewerRenderer.set_voxel_backend` reads RESOLVED,
+and `NewVerbTest.test_debug_layer_grammar` says "no pixels can change" for the
+same reason. `test_material_double_sided_switch` is genuinely blocked on dev1
+(`MaterialTable has no set_double_sided`). Rules for dev4:
+
+- a blocked skip reason is built from the live probe result at that moment, never
+  from a remembered string, and it must name the renderer actually bound in the
+  session;
+- once the member is RESOLVED the same test has to run as a real assertion, so
+  `voxel_backend <boxes|compute>`, `debug <layer> on|off` and
+  `material <i> double_sided <on|off>` end up covered by pixels, not grammar only.
+  These three verbs carry user requirements 4.4, 4.5, 5.1 to 5.4 and the phase 1
+  decisions on both voxel backends and the full debug layer set, so grammar only
+  coverage is not acceptable as the final state.
