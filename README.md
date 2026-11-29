@@ -125,14 +125,24 @@ end JSON demo. Output is a per item timing table, a per suite summary, the state
 of every sibling subsystem and the total against the 60 second budget.
 
 ```
-TOTAL 85 pass, 0 fail, 0 error, 1 skip in 5.41s of the 60s budget
+TOTAL 86 pass, 0 fail, 0 error, 1 skip in 6.00s of the 60s budget
 ```
 
-Exit codes: `0` clean, `1` a test failed, `2` the harness could not run, `3` the
-time budget was exceeded. `--full` additionally decodes assets A, B and C;
-`--quick` never reads the shipped assets. Test suites are plain `unittest`,
-pytest is not used anywhere (`tests/test_static_checks.py` fails the build if it
-comes back).
+Measured on CPython 3.13.11 with the four shipped assets present:
+
+| invocation | items | wall clock |
+|------------|-------|------------|
+| `python tests/selftest.py` | 86 pass, 1 skip | 6.0 s |
+| `python tests/selftest.py --full` | 87 pass, 0 skip | 6.5 s |
+| `python tests/selftest.py --quick` | 80 pass, 1 skip | 5.4 s |
+
+About five seconds of that is thirty five subprocess spawns, each paying the
+interpreter start and the numpy import; the in process format and behaviour tests
+together take 0.1 s. Exit codes: `0` clean, `1` a test failed, `2` the harness
+could not run, `3` the time budget was exceeded. `--full` additionally decodes
+assets A, B and C; `--quick` never reads the shipped assets. Test suites are plain
+`unittest`, pytest is not used anywhere (`tests/test_static_checks.py` fails the
+build if it comes back).
 
 Individual suites:
 
@@ -151,6 +161,17 @@ space BVH proxies, anisotropic and non unit instance transforms, multi segment
 material ranges, non trivial uv bias and scale, brick masks that cross the 19 bit
 sign boundary and all 64 blockMax combinations. Output is a few kilobytes and
 every file is read back and verified by the writer itself.
+
+| asset | bytes | instances | nodes | clusters | bricks | voxels | verts | tris | ranges | materials | uv sets | tangents | colors |
+|-------|-------|-----------|-------|----------|--------|--------|-------|------|--------|-----------|---------|----------|--------|
+| `default_raw` | 8016 | 3 | 5 | 9 | 15 | 171 | 12 | 16 | 20 | 3 | 4 | yes | yes |
+| `default_lz4` | 6654 | 3 | 5 | 9 | 15 | 171 | 12 | 16 | 20 | 3 | 4 | yes | yes |
+| `torture_raw` | 7532 | 2 | 3 | 4 | 73 | 201 | 4 | 4 | 63 | 2 | 2 | yes | no |
+| `torture_lz4` | 5693 | 2 | 3 | 4 | 73 | 201 | 4 | 4 | 63 | 2 | 2 | yes | no |
+
+`torture_*` carries one brick per blockMax combination, `default_*` carries the
+wider attribute matrix. Both are cross read by `tests/test_format_synthetic.py`
+against `atreeviewer/cli/_fallback.py`, which is an independent decoder.
 
 ## Repository rules that tests enforce
 
