@@ -1,4 +1,4 @@
-"""End to end CLI tests (owner dev4, contract sections 2, 3, 6, 9).
+"""End to end CLI tests (owner dev4, contract sections 2, 3, 6, 9, 10).
 
 Everything runs through the real merged API. The default process boundary is
 ``python -m atreeviewer.cli --json-stdio`` with no reader or renderer override, so
@@ -17,6 +17,17 @@ Where a requirement belongs to a sibling module that has not landed yet, the tes
 keeps its full assertion body and stops with a ``BLOCKED(owner devX, contract 9.y)``
 skip (harness.skip_blocked), so the debt is counted in the summary instead of being
 hidden by a loosened assertion.
+
+Contract 10.9 decides what the stop text may say: it is built from a probe of the
+module that is imported in this very run and it names the object that is actually
+bound (``renderer_binding``, ``material_list`` ``table_class``, the ``applied`` and
+``pending`` fields the controller reads back), never a sentence remembered from an
+earlier integration. ``tests/test_static_checks.py::MemberProbeTest`` fails the
+build when a ``skip_blocked`` detail is literal only, and ``selftest.pending_rows``
+has to agree with the same live probe, so a stale blocked reason cannot survive a
+merge. A verb whose member has become RESOLVED runs here as a pixel assertion: the
+boxes and compute silhouettes are compared, each of the six overlay layers has to
+change the frame, and ``render_to_target`` has to report measured coverage.
 """
 
 from __future__ import annotations
@@ -30,6 +41,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -56,6 +68,64 @@ VOXEL_BACKENDS = protocol.VOXEL_BACKENDS
 
 #: The verbs contract 9.1 adds on top of the phase 1 grammar.
 PHASE2_VERBS = ("describe", "load_async", "wait", "vertex_color", "voxel_backend", "debug", "material")
+
+#: ``atreeviewer/__main__.py`` returns 3 when dev3's application shell is missing.
+EXIT_GUI_MISSING = 3
+
+#: dev1 froze ``AtreeResource.node_summary`` at these keys on the merged tree (contract
+#: 10.4).  The CLI composes the same row itself whenever a member is missing, so the
+#: shape is a boundary promise between the reader, the CLI envelope and the inspector.
+NODE_SUMMARY_KEYS = (
+    "bounds",
+    "child0",
+    "child1",
+    "default_representation",
+    "instance",
+    "leaf",
+    "lod_error",
+    "lod_sphere",
+    "mesh_cluster",
+    "mip_level",
+    "node",
+    "parent_lod_error",
+    "part",
+    "representation_labels",
+    "representations",
+    "space",
+    "voxel_clusters",
+    "voxel_levels",
+)
+
+#: The representation row contract 10.1 fixes for the CLI/UI boundary: dev1's
+#: ``representation_dict`` keys, plus the ``space`` the CLI adds so a pick can be
+#: labelled without reaching back into a RepresentationId.
+CORE_REPRESENTATION_ROW_KEYS = ("node", "cluster", "kind", "label", "lod_error", "is_voxel")
+REPRESENTATION_ROW_KEYS = CORE_REPRESENTATION_ROW_KEYS + ("space",)
+
+#: The facade names contract 10.2 measured as missing on HeadlessController.  The UI
+#: probes them through ``facade_call``, so a miss is silent: the menu simply stays empty.
+CONTROLLER_FACADE_NAMES = (
+    "channel",
+    "voxel_backend",
+    "voxel_backends",
+    "debug_layers",
+    "debug_state",
+    "debug_layers_state",
+    "color_modes",
+    "color_mode",
+    "set_color_mode",
+    "vertex_color_modes",
+    "vertex_color_mode",
+    "render_to_target",
+    "last_frame_ms",
+    "node_summary",
+    "cluster_summary",
+    "default_representation",
+    "renderer_binding",
+    "renderer_supports",
+    "renderer_gaps",
+    "double_sided_gap",
+)
 
 # Ground truth measured from the shipped container by the project owner.
 ASSET_D = {
@@ -101,6 +171,67 @@ def real_resource(path: str):
 def render_reply(payload: dict) -> dict:
     """Wrap an in process render() result in the wire envelope for the helpers."""
     return {"ok": True, "cmd": "render", "data": payload, "ms": payload.get("ms", 0.0), "err": ""}
+
+
+#: Contract 10.9: a blocked reason has to come from the probe that runs in this very
+#: moment, and it has to name the renderer the session is actually bound to.  Every
+#: render option reply carries that binding (``renderer``/``applied``/``pending``), so
+#: one helper turns it plus a live member probe into the only sentence a skip may print.
+RENDERER_PATHS = {
+    "ViewerRenderer": ("atreeviewer.render.renderer", "ViewerRenderer"),
+    "StubRenderer": ("atreeviewer.cli._stub_renderer", "StubRenderer"),
+}
+
+
+def renderer_probe(bound, members):
+    """Probe ``members`` on the renderer class a session answered with.
+
+    Returns ``{"bound", "path", "gap"}``: ``path`` is the importable object the gap was
+    measured against, ``gap`` the members it does not expose right now.  An unknown
+    binding counts as a gap for everything, because nothing was proven reachable.
+    """
+    name = str(bound or "none")
+    module, cls = RENDERER_PATHS.get(name, (None, name))
+    if module is None:
+        return {"bound": name, "path": name, "gap": [str(member) for member in members]}
+    return {
+        "bound": name,
+        "path": "%s.%s" % (module, cls),
+        "gap": harness.member_gap(module, ["%s.%s" % (cls, member) for member in members]),
+    }
+
+
+def require_renderer_support(reply, members, consequence, owner="dev2", section="9.2"):
+    """Gate a render claim on the bound renderer, skipping with a probe derived reason.
+
+    ``reply`` is any CLI reply that carries the ``renderer`` field.  The caller only
+    reaches its pixel assertions when the probe finds every member, so a blocked line
+    can never quote an API that has since landed.
+    """
+    probe = renderer_probe(reply.get("renderer"), members)
+    if not probe["gap"]:
+        return probe
+    harness.skip_blocked(
+        owner,
+        section,
+        "%s, the renderer this session is bound to, does not expose %s, so %s"
+        % (probe["path"], ", ".join(probe["gap"]), consequence),
+    )
+    return probe
+
+
+def require_table_support(reply, table, members, consequence, owner="dev1", section="9.5", module="atreeviewer.core.materials"):
+    """``require_renderer_support`` for the core table a reply reports reading from."""
+    dotted = "%s.%s" % (module, str(table or "none"))
+    gap = harness.member_gap(module, [str(member) for member in members])
+    if not gap:
+        return {"path": dotted, "gap": []}
+    harness.skip_blocked(
+        owner,
+        section,
+        "%s does not expose %s right now, so %s" % (dotted, ", ".join(gap), consequence),
+    )
+    return {"path": dotted, "gap": gap}
 
 
 # -----------------------------------------------------------------------------
@@ -530,12 +661,18 @@ class SyntheticSessionTest(CliSessionCase):
         for name in data["available"]:
             self.assertEqual(self.ok("channel %s" % name, name)["channel"], name)
         if missing_backends or missing_layers:
+            gap = harness.member_gap(
+                "atreeviewer.render.channels",
+                ["VOXEL_BACKEND_NAMES", "DEBUG_LAYER_NAMES", "len(DEBUG_LAYER_NAMES)==6", "voxel_backends", "debug_layers"],
+            )
             harness.skip_blocked(
                 "dev2",
                 "9.2",
-                "atreeviewer.render.channels offers %d of 2 voxel backends (missing %s) and %d of 6 debug "
-                "layers (missing %s), so the CLI can only report what is really there"
+                "the CLI answers from atreeviewer.render.channels, which right now lacks %s and whose live names "
+                "reach the reply as %d of 2 voxel backends (missing %s) and %d of 6 debug layers (missing %s), so "
+                "the CLI can only report what is really there"
                 % (
+                    ", ".join(gap) or "no member",
                     len(data["voxel_backends"]),
                     ", ".join(missing_backends) or "none",
                     len(data["debug_layers"]),
@@ -647,13 +784,19 @@ class NewVerbTest(CliSessionCase):
         self.ok("channel vertex_color", "the colour channels need the vertex colour pass")
         raw = harness.assert_ok(self.send("vertex_color raw"), "raw")
         self.assertEqual(raw["vertex_color"], "raw")
-        self.assertTrue(raw["applied"], "the real renderer has to accept the mode")
+        probe = require_renderer_support(
+            raw,
+            ("set_vertex_color_mode",),
+            "the colour mode is CLI state only and no frame can be attributed to it",
+        )
+        self.assertTrue(raw["applied"], "the bound %s has the setter but the reply says it was not applied" % probe["bound"])
         self.assertIn("blue", raw["semantic_encoding"], "the semantic encoding must be documented in the reply")
         frame_raw = harness.assert_ok(self.send("render 64 64 %s" % raw_path), "render raw")
         self.assertEqual(frame_raw["vertex_color_mode"], "raw")
         self.assertEqual(frame_raw["channel"], "vertex_color")
         semantic = harness.assert_ok(self.send("vertex_color semantic"), "semantic")
-        self.assertTrue(semantic["applied"], "the real renderer has to accept the semantic mode")
+        self.assertTrue(semantic["applied"], "the bound %s has to accept the semantic mode" % probe["bound"])
+        self.assertFalse(semantic["pending"], "a renderer instance exists now, so nothing may still be queued")
         frame_sem = harness.assert_ok(self.send("render 64 64 %s" % semantic_path), "render semantic")
         self.assertEqual(frame_sem["vertex_color_mode"], "semantic")
         harness.assert_foreground_differs(
@@ -664,37 +807,49 @@ class NewVerbTest(CliSessionCase):
 
     def test_voxel_backend_grammar(self):
         self.fresh()
-        self.ok("select 2", "select")
+        self.ok("select 0 1", "the voxel backend claim needs voxel backed nodes in the frame")
         boxes = harness.assert_ok(self.send("voxel_backend boxes"), "boxes")
         self.assertEqual(boxes["voxel_backend"], "boxes")
         self.assertEqual(boxes["default"], "boxes")
         self.assertIn("boxes", boxes["offered"])
         harness.assert_failed(self.send("voxel_backend warp"), "boxes or compute", "bogus backend")
         if "compute" not in boxes["offered"]:
+            gap = harness.member_gap("atreeviewer.render.channels", ["VOXEL_BACKEND_NAMES", "voxel_backends"])
             harness.skip_blocked(
                 "dev2",
                 "9.2",
-                "atreeviewer.render.channels offers %r, so the compute voxel backend and its silhouette "
-                "agreement with boxes cannot be exercised" % (boxes["offered"],),
+                "atreeviewer.render.channels reports voxel backends %r to the %s session (live member gap: %s), "
+                "so the compute choice and its silhouette agreement with boxes cannot be exercised"
+                % (list(boxes["offered"]), boxes["renderer"], ", ".join(gap) or "none"),
             )
-        if not boxes["applied"]:
-            harness.skip_blocked(
-                "dev2",
-                "9.2",
-                "ViewerRenderer has no set_voxel_backend, so even the boxes choice is CLI state only and the "
-                "frame cannot be attributed to an explicit backend switch"
-            )
-        frames = {}
+        probe = require_renderer_support(
+            boxes,
+            ("set_voxel_backend",),
+            "even the boxes choice stays CLI state only and no frame can be attributed to a backend switch",
+        )
+        self.assertTrue(boxes["applied"], "the bound %s has the setter but the reply says it was not applied" % probe["bound"])
+        warm = harness.assert_ok(self.send("render 64 64 %s" % png("vb_warm.png")), "build the renderer")
+        self.assertEqual(warm["renderer"], probe["bound"], "the frame was drawn by another renderer")
+        paths = {}
+        reported = {}
         for name in ("boxes", "compute"):
             switched = harness.assert_ok(self.send("voxel_backend %s" % name), name)
-            self.assertTrue(switched["applied"], "%s was not applied to the renderer" % name)
-            frame = harness.assert_ok(self.send("render 64 64 %s" % png("vb_%s.png" % name)), "render %s" % name)
+            self.assertTrue(switched["applied"], "%s was not applied to %s" % (name, switched["renderer"]))
+            self.assertFalse(switched["pending"], "%s: a renderer instance exists, so nothing may still be queued" % name)
+            frame_path = png("vb_%s.png" % name)
+            frame = harness.assert_ok(self.send("render 64 64 %s" % frame_path), "render %s" % name)
             self.assertEqual(frame["voxel_backend"], name, "the frame does not report the requested backend")
             harness.assert_geometry_drawn(frame["pixels"], 0.002, "%s frame" % name)
             harness.assert_background_gradient(frame["pixels"])
-            frames[name] = frame["pixels"]
+            paths[name] = frame_path
+            reported[name] = frame["voxel_backend"]
         harness.assert_failed(self.send("voxel_backend spheres"), "boxes or compute", "unknown backend")
         self.assertTrue(harness.assert_ok(self.send("voxel_backend boxes"), "restore")["applied"])
+        #: the value comes back from the renderer, so both names prove the switch reached it
+        self.assertEqual(sorted(reported.values()), ["boxes", "compute"], "the renderer never reported both backends")
+        harness.assert_silhouette_close(
+            harness.compare_frames(paths["boxes"], paths["compute"]), "cli boxes vs compute"
+        )
 
     def test_debug_layer_grammar(self):
         self.fresh()
@@ -707,21 +862,48 @@ class NewVerbTest(CliSessionCase):
         harness.assert_failed(self.send("debug"), "argument", "missing target")
         every = self.send("debug all on")
         one = self.send("debug bvh_box on")
+        overlay_api = ("set_debug_layers", "set_debug_source", "set_debug_selection")
         if not every["ok"] or not one["ok"]:
             detail = every["err"] if not every["ok"] else one["err"]
-            self.assertIn("set_debug_layers", detail, "the refusal must name the missing renderer API")
-            harness.skip_blocked(
-                "dev2",
-                "9.2",
-                "the overlay layers are grammar only, no pixels can change: %s" % detail[:180],
+            probe = renderer_probe(off.get("renderer"), overlay_api)
+            self.assertIn("set_debug_layers", detail, "the refusal must name the renderer API it missed")
+            if probe["gap"]:
+                harness.skip_blocked(
+                    "dev2",
+                    "9.2",
+                    "%s, the renderer this session is bound to, does not expose %s, so the overlay layers are "
+                    "grammar only and no pixels can change: %s"
+                    % (probe["path"], ", ".join(probe["gap"]), detail[:160]),
+                )
+                return
+            self.fail(
+                "the bound %s exposes the whole overlay API but the CLI refused: %s" % (probe["bound"], detail[:200])
             )
-            return
         on = harness.assert_ok(one, "debug bvh_box on")
         self.assertEqual(on["layer"], "bvh_box")
-        self.assertTrue(on["applied"], "the real renderer has to accept the overlay")
+        probe = require_renderer_support(
+            on, overlay_api, "no overlay layer can reach a frame and the pixel evidence would be missing"
+        )
+        self.assertTrue(on["applied"], "the bound %s has the setter but the reply says it was not applied" % probe["bound"])
         self.assertEqual(sorted(on["state"]), sorted(DEBUG_LAYERS))
+        self.assertEqual(
+            sorted(on["offered"]), sorted(DEBUG_LAYERS), "the CLI may only offer the six names dev2 spells"
+        )
         all_on = harness.assert_ok(every, "debug all on")
         self.assertTrue(all(all_on["state"].values()), "debug all on enables every layer")
+        #: contract 10.3: source and selection only reach the overlay once a renderer
+        #: instance exists, so the wiring claim is measured after the first frame.
+        self.ok("select 0 1", "the overlay needs nodes to draw")
+        harness.assert_ok(self.send("render 48 48 %s" % png("dbg_wire.png")), "render with overlays on")
+        live = harness.assert_ok(self.send("debug lod_sphere on"), "a second layer after the first frame")
+        self.assertFalse(live["pending"], "a renderer instance exists now, the flags may not still be queued")
+        self.assertTrue(live["wired"]["source"], "contract 10.3: enabling a layer has to feed the overlay its source")
+        self.assertTrue(
+            live["wired"]["selection"], "contract 10.3: and the selected nodes, or dev2 draws nothing"
+        )
+        back_off = harness.assert_ok(self.send("debug none"), "debug none after a frame")
+        self.assertFalse(any(back_off["state"].values()), "every layer has to go back off")
+        self.assertTrue(back_off["applied"], "the bound %s has to take the layers off too" % probe["bound"])
 
     def test_material_maps_round_trip(self):
         bc = _make_map("mat_bc.png", ((240, 40, 40), (40, 240, 40)))
@@ -731,7 +913,19 @@ class NewVerbTest(CliSessionCase):
         listed = harness.assert_ok(self.send("material list"), "material list")
         row = listed["items"][0]
         self.assertIn("double_sided", row, "the material row must expose the double_sided field")
-        self.assertIsNone(row["double_sided"], "no per-material double_sided has been resolved yet")
+        self.assertEqual(listed["table"], "core", "the CLI has to read dev1's table, not its own mirror rows")
+        probe = require_table_support(
+            listed,
+            "MaterialTable",
+            ["MaterialTable.double_sided"],
+            "the row can only echo the unresolved tri-state parameter %r instead of the flag the renderer reads"
+            % (row["double_sided"],),
+        )
+        self.assertIsInstance(
+            row["double_sided"],
+            bool,
+            "%s resolves the flag, so the row reports a bool and not %r" % (probe["path"], row["double_sided"]),
+        )
         bound = harness.assert_ok(self.send("material 0 map bc %s" % bc), "map bc")
         self.assertIn("base_color_map", bound)
         harness.assert_ok(self.send("material 0 map normal %s" % normal), "map normal")
@@ -744,25 +938,51 @@ class NewVerbTest(CliSessionCase):
         self.assertFalse(cleared.get("base_color_map"), "a cleared slot reports no path")
         after_clear = harness.assert_ok(self.send("material list"), "material list after clear")
         self.assertFalse(after_clear["items"][0]["base_color_map"], "the row must lose the path too")
+        self.assertEqual(
+            after_clear["items"][0]["double_sided"],
+            row["double_sided"],
+            "a map write must not clobber the resolved double sided flag",
+        )
         harness.assert_failed(self.send("material 0 clear_map"), "argument", "clear_map needs a slot")
         harness.assert_failed(self.send("material 0 clear_map diffuse"), "bc or normal", "unknown slot")
 
     def test_material_double_sided_switch(self):
-        """Grammar is mine; per-material application needs dev1's MaterialParams (contract 9.5)."""
+        """Grammar is mine; the per material write path is dev1's (contract 9.5, 10.9)."""
+        self.fresh()
+        listed = harness.assert_ok(self.send("material list"), "material list")
+        before = listed["items"][0]["double_sided"]
+        gap = harness.member_gap("atreeviewer.core.materials", ["MaterialTable.set_double_sided"])
         reply = self.send("material 0 double_sided on")
-        if not reply["ok"]:
+        if gap:
+            #: blocked, but the refusal is still checked: it has to come from the same
+            #: probe, name the table the CLI asked, and leave the row where it was.
+            self.assertFalse(reply["ok"], "the table has no %s, so the command may not claim success" % gap[0])
             self.assertIn("double_sided", reply["err"], "the refusal must name the flag it rejected")
+            self.assertIn(gap[0], reply["err"], "the refusal must name the member the live probe found missing")
+            self.assertIn(listed["table_class"], reply["err"], "the refusal must name the table it asked")
+            self.assertEqual(
+                harness.assert_ok(self.send("material list"), "material list")["items"][0]["double_sided"],
+                before,
+                "a refused switch may not move the row",
+            )
+            harness.assert_failed(self.send("material 0 double_sided maybe"), "on or off", "bad state")
+            harness.assert_failed(self.send("material 99 double_sided on"), "material", "unknown material")
             harness.skip_blocked(
                 "dev1",
                 "9.5",
-                "material double_sided on cannot be applied per material: MaterialTable has no "
-                "set_double_sided and MaterialParams carries no resolved double_sided value, so the CLI "
-                "only refuses (%s)" % reply["err"][:150],
+                "%s is not exposed by the %s the CLI reads (table %s), so 'material 0 double_sided on' can only "
+                "refuse and the switch stays unverified (%s)"
+                % (gap[0], listed["table_class"], listed["table"], reply["err"][:150]),
             )
             return
-        self.assertTrue(reply["applied"], "the reply says the flag moved but the table refused")
-        listed = harness.assert_ok(self.send("material list"), "material list")
-        self.assertIs(listed["items"][0]["double_sided"], True, "the row must report the new flag")
+        self.assertTrue(reply["ok"], "the setter exists, so the switch has to work: %s" % reply["err"][:160])
+        self.assertTrue(reply["applied"], "the table accepted the call but did not read the flag back")
+        self.assertIs(reply["readback"], True, "the write path reports the value it stored")
+        moved = harness.assert_ok(self.send("material list"), "material list")
+        self.assertIs(moved["items"][0]["double_sided"], True, "the row must report the new flag")
+        harness.assert_ok(self.send("channel base_color"), "double sided is a lit pass claim")
+        frame = harness.assert_ok(self.send("render 64 64 %s" % png("ds_on.png")), "render double sided on")
+        harness.assert_geometry_drawn(frame["pixels"], 0.002, "double sided frame")
         harness.assert_ok(self.send("material 0 double_sided off"), "double_sided off")
         back = harness.assert_ok(self.send("material list"), "material list")
         self.assertIs(back["items"][0]["double_sided"], False, "the flag has to switch back")
@@ -794,6 +1014,23 @@ class PixelEvidenceTest(unittest.TestCase):
         controller = getattr(cls, "controller", None)
         if controller is not None:
             controller.dispose()
+
+    @classmethod
+    def voxel_nodes(cls, want: int = 2) -> list:
+        """Nodes whose default representation is voxel backed (contract 10.3, 10.9).
+
+        The overlay's grid hint and both voxel backends only ever touch a voxel draw,
+        so a mesh only selection proves nothing about them and a green pixel test
+        would be a false claim.
+        """
+        found: list = []
+        for node in cls.controller.node_ids():
+            row = cls.controller.default_representation(int(node))
+            if row and row.get("is_voxel"):
+                found.append(int(node))
+            if len(found) >= want:
+                break
+        return found
 
     def measure(self, channel=None, vertex_color=None, alpha_clip=None, size=64, name="measure.png"):
         """Render through the real device and return the measured pixel block."""
@@ -949,54 +1186,97 @@ class PixelEvidenceTest(unittest.TestCase):
         self.assertEqual(again["signature"], pixels["signature"], "nothing changed, the frame may not either")
 
     def test_boxes_and_compute_silhouettes_agree(self):
-        """Contract 9.2: both voxel backends must draw the same shape."""
-        reference, left = self.measure(channel="shade", size=96, name="silhouette_boxes.png")
-        try:
-            self.controller.set_voxel_backend("compute")
-        except Exception as exc:
+        """Contract 9.2/10.9: both voxel backends draw the same shape, measured here."""
+        bound = self.controller.renderer_binding()
+        gaps = self.controller.renderer_gaps(("set_voxel_backend", "voxel_backend"))
+        missing = [name for name in VOXEL_BACKENDS if name not in self.controller.voxel_backends()]
+        if gaps or missing:
             harness.skip_blocked(
                 "dev2",
                 "9.2",
-                "the compute voxel backend is unavailable, so the boxes/compute silhouette agreement "
-                "(coverage within 0.05, central half within 12 LSB) cannot be measured: %s" % str(exc)[:170],
+                "%s, the renderer this session is bound to, is missing %s, so the boxes/compute silhouette "
+                "agreement (coverage within 0.05, central half within 12 LSB) cannot be measured"
+                % (bound, ", ".join(gaps + ["channels does not offer " + name for name in missing])),
             )
             return
-        _again, right = self.measure(channel="shade", size=96, name="silhouette_compute.png")
-        measured = harness.compare_frames(left, right)
-        harness.assert_silhouette_close(measured, "boxes vs compute")
-        harness.assert_background_gradient(_again)
+        selection = self.voxel_nodes()
+        self.assertTrue(selection, "the fixture carries no voxel backed node, so no backend switch is observable")
+        previous = list(self.controller.selected_nodes())
+        try:
+            self.controller.set_selection(selection)
+            self.controller.drive_camera("fit", [])
+            reference, left = self.measure(channel="shade", size=96, name="silhouette_boxes.png")
+            harness.assert_geometry_drawn(reference, self.coverage_floor, "boxes silhouette frame")
+            switched = self.controller.set_voxel_backend("compute")
+            self.assertTrue(switched["applied"], "the bound %s refused the compute backend" % bound)
+            self.assertEqual(switched["renderer"], bound, "the reply names another renderer than the one bound")
+            _again, right = self.measure(channel="shade", size=96, name="silhouette_compute.png")
+            self.assertEqual(
+                self.controller.renderer.voxel_backend(),
+                "compute",
+                "the frame must come from the backend the reply says was applied",
+            )
+            measured = harness.compare_frames(left, right)
+            harness.assert_silhouette_close(measured, "boxes vs compute")
+            harness.assert_background_gradient(_again)
+        finally:
+            self.controller.set_voxel_backend("boxes")
+            self.controller.set_selection(previous)
+            self.controller.drive_camera("fit", [])
 
     def test_debug_layers_change_pixels(self):
-        """Each of the six overlays needs at least one pixel level assertion."""
-        plain, _path = self.measure(channel="shade")
-        if not hasattr(self.controller.renderer, "set_debug_layers"):
+        """Each of the six overlays needs at least one pixel level assertion (10.3, 10.9)."""
+        bound = self.controller.renderer_binding()
+        gaps = self.controller.renderer_gaps(("set_debug_layers", "set_debug_source", "set_debug_selection"))
+        missing = [name for name in DEBUG_LAYERS if name not in self.controller.debug_layers_offered()]
+        if gaps or missing:
             harness.skip_blocked(
                 "dev2",
                 "9.2",
-                "ViewerRenderer has no set_debug_layers, so none of the %d overlay layers (%s) can be turned on "
-                "and no overlay pixel evidence exists" % (len(DEBUG_LAYERS), ", ".join(DEBUG_LAYERS)),
+                "%s, the renderer this session is bound to, does not expose %s, so none of the %d overlay layers "
+                "(%s) can be turned on and no overlay pixel evidence exists"
+                % (
+                    bound,
+                    ", ".join(gaps + ["channels does not offer " + name for name in missing]),
+                    len(DEBUG_LAYERS),
+                    ", ".join(DEBUG_LAYERS),
+                ),
             )
             return
-        for layer in DEBUG_LAYERS:
-            try:
-                self.controller.apply_debug_layers(layer, True)
-            except Exception as exc:
-                harness.skip_blocked(
-                    "dev2",
-                    "9.2",
-                    "debug layer '%s' cannot be enabled by the renderer, so its pixel evidence is missing: %s"
-                    % (layer, str(exc)[:150]),
+        selection = self.voxel_nodes()
+        self.assertTrue(selection, "the grid hint needs a voxel backed node in the selection")
+        previous = list(self.controller.selected_nodes())
+        try:
+            self.controller.set_selection(selection)
+            self.controller.drive_camera("fit", [])
+            self.assertFalse(any(self.controller.debug_state().values()), "the overlay must start off")
+            plain, _path = self.measure(channel="shade", name="overlay_plain.png")
+            for layer in DEBUG_LAYERS:
+                reply = self.controller.apply_debug_layers(layer, True)
+                self.assertTrue(reply["applied"], "the bound %s refused layer %s" % (bound, layer))
+                self.assertTrue(
+                    reply["wired"]["source"],
+                    "contract 10.3: enabling %s has to hand the node table to the overlay" % layer,
                 )
-            pixels = self.measure(channel="shade")[0]
+                self.assertTrue(
+                    reply["wired"]["selection"],
+                    "contract 10.3: enabling %s has to hand the selection to the overlay" % layer,
+                )
+                pixels = self.measure(channel="shade", name="overlay_%s.png" % layer)[0]
+                self.controller.apply_debug_layers("none", False)
+                harness.assert_geometry_drawn(pixels, self.coverage_floor, "debug layer %s" % layer)
+                harness.assert_frames_differ(plain, pixels, "debug layer %s" % layer)
+            all_on = self.controller.apply_debug_layers("all", True)
+            every = self.measure(channel="shade", name="overlay_all.png")[0]
             self.controller.apply_debug_layers("none", False)
-            harness.assert_geometry_drawn(pixels, self.coverage_floor, "debug layer %s" % layer)
-            harness.assert_frames_differ(plain, pixels, "debug layer %s" % layer)
-        self.controller.apply_debug_layers("all", True)
-        every = self.measure(channel="shade")[0]
-        self.controller.apply_debug_layers("none", False)
-        restored = self.measure(channel="shade")[0]
-        harness.assert_frames_differ(plain, every, "debug all")
-        harness.assert_frames_match(plain, restored, "debug none restores the plain frame")
+            restored = self.measure(channel="shade", name="overlay_none.png")[0]
+            self.assertTrue(all(all_on["state"].values()), "debug all has to switch every layer on")
+            harness.assert_frames_differ(plain, every, "debug all")
+            harness.assert_frames_match(plain, restored, "debug none restores the plain frame")
+        finally:
+            self.controller.apply_debug_layers("none", False)
+            self.controller.set_selection(previous)
+            self.controller.drive_camera("fit", [])
 
     def test_the_gpu_report_reaches_the_cli(self):
         """No fallback frame is possible: the adapter is the machine's own."""
@@ -1492,10 +1772,15 @@ class ControllerBehaviourTest(unittest.TestCase):
             self.controller.set_alpha_clip(0, 3.0)
 
     def test_resource_reporting_fields_stay_optional(self):
-        """Contract 9.5 adds node_summary/cluster_summary/default_representation."""
-        self.controller.load(self.path)
-        resource = self.controller.resource
-        owed = [name for name in ("node_summary", "cluster_summary", "default_representation") if not hasattr(resource, name)]
+        """Contract 10.4: dev1 froze the node_summary row, the CLI has to answer it."""
+        owed = harness.member_gap(
+            "atreeviewer.core.resource",
+            [
+                "AtreeResource.node_summary",
+                "AtreeResource.cluster_summary",
+                "AtreeResource.default_representation",
+            ],
+        )
         if owed:
             harness.skip_blocked(
                 "dev1",
@@ -1503,8 +1788,176 @@ class ControllerBehaviourTest(unittest.TestCase):
                 "AtreeResource does not expose %s, so describe() composes them from the tables and the resource "
                 "side of contract 9.5 stays unverified" % ", ".join(owed),
             )
-        summary = self.controller.describe(2)["node_summary"]
-        self.assertEqual(sorted(summary), sorted(self.controller.node_row(2)))
+        self.controller.load(self.path)
+        described = self.controller.describe(2)
+        summary = described["node_summary"]
+        self.assertEqual(
+            sorted(summary),
+            sorted(NODE_SUMMARY_KEYS),
+            "dev1 froze node_summary at %d keys, the describe row has to be that row: %s"
+            % (len(NODE_SUMMARY_KEYS), sorted(summary)),
+        )
+        self.assertEqual(
+            sorted(self.controller.node_summary(2)),
+            sorted(summary),
+            "node_summary() and describe() must answer with one row, not two shapes",
+        )
+        self.assertIs(summary["node"], 2)
+        self.assertEqual(summary["voxel_levels"], len(summary["voxel_clusters"]))
+        nested = summary["default_representation"]
+        self.assertIsInstance(nested, dict, "a RepresentationId may not cross into the reply")
+        self.assertEqual(sorted(nested), sorted(CORE_REPRESENTATION_ROW_KEYS))
+        self.assertEqual(
+            sorted(self.controller.default_representation(2)),
+            sorted(REPRESENTATION_ROW_KEYS),
+            "the CLI row adds exactly the space key to dev1's row",
+        )
+        json.dumps(summary, sort_keys=True)
+        cluster = described["cluster_summary"]
+        self.assertIsInstance(cluster, dict, "node 2 has a chosen cluster, so the summary must be there")
+        self.assertEqual(sorted(cluster), sorted(self.controller.cluster_summary(described["cluster"])))
+        json.dumps(cluster, sort_keys=True)
+        # node_row stays the CLI's own compact row: it is a different question than
+        # dev1's summary, so the two are only required to agree where they overlap.
+        row = self.controller.node_row(2)
+        for key in ("node", "leaf", "lod_error"):
+            self.assertIn(key, row, "the CLI row has to keep the keys the summary also carries")
+        self.assertEqual(row["node"], summary["node"])
+
+    def _facade_probed_names(self):
+        """Every name chain ``atreeviewer/ui/facade.py`` asks a controller for (10.2).
+
+        Read out of the source instead of a list kept here, because the UI is the
+        consumer and a name it starts probing has to be answered the same day.  The
+        chains are kept whole: ``facade_call`` takes the first *callable* alternative,
+        so one link is enough and a half implemented fallback list would hide a gap.
+        """
+        import ast
+
+        path = os.path.join(ROOT, "atreeviewer", "ui", "facade.py")
+        with open(path, "r", encoding="utf-8") as handle:
+            tree = ast.parse(handle.read(), filename=path)
+        chains = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            label = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+            if label not in ("_call", "_call_safe", "facade_call"):
+                continue
+            args = node.args
+            if label == "facade_call":
+                if len(args) < 2:
+                    continue
+                candidates = args[1]
+            else:
+                if not args:
+                    continue
+                candidates = args[0]
+            if isinstance(candidates, (ast.Tuple, ast.List)):
+                names = tuple(
+                    element.value
+                    for element in candidates.elts
+                    if isinstance(element, ast.Constant) and isinstance(element.value, str)
+                )
+                if names:
+                    chains.append(names)
+        return chains
+
+    def test_facade_surface_is_complete(self):
+        """Contract 10.2: the controller is the facade, so every probed name answers."""
+        from atreeviewer.cli.controller import HeadlessController
+
+        quiet = HeadlessController()
+        try:
+            chains = self._facade_probed_names()
+            self.assertGreaterEqual(len(chains), 15, "the facade probes %d name chains" % len(chains))
+            unanswered = [
+                "/".join(chain)
+                for chain in chains
+                if not any(callable(getattr(quiet, name, None)) for name in chain)
+            ]
+            self.assertEqual(
+                unanswered,
+                [],
+                "atreeviewer/ui/facade.py calls these and the controller answers no alternative: %s"
+                % ", ".join(unanswered),
+            )
+            absent = sorted(name for name in CONTROLLER_FACADE_NAMES if not callable(getattr(quiet, name, None)))
+            self.assertEqual(absent, [], "the section 10.2 accessors %s are missing" % ", ".join(absent))
+            # the accessors have to answer, not just exist: the UI reads them for menus
+            self.assertEqual(quiet.channel(), "shade", "the session starts on the shade channel")
+            self.assertEqual(quiet.voxel_backend(), "boxes", "boxes is the contract default backend")
+            self.assertEqual(sorted(quiet.color_modes()), sorted(protocol.COLOR_MODES))
+            self.assertEqual(sorted(quiet.debug_layers()), sorted(protocol.DEBUG_LAYERS))
+            self.assertEqual(sorted(quiet.debug_state()), sorted(protocol.DEBUG_LAYERS))
+            self.assertFalse(any(quiet.debug_state().values()), "every overlay starts off")
+            self.assertEqual(quiet.vertex_color_mode(), quiet.color_mode())
+            self.assertEqual(quiet.debug_layers_state(), quiet.debug_state())
+            self.assertEqual(quiet.vertex_color_modes(), quiet.color_modes())
+            self.assertIsNone(quiet.last_frame_ms(), "nothing has been drawn, so nothing was measured")
+            self.assertIsInstance(quiet.renderer_supports("set_debug_layers"), bool)
+            self.assertEqual(quiet.renderer_gaps(("set_debug_layers", "no_such_member")), ["no_such_member"])
+            self.assertIn(quiet.renderer_binding(), ("ViewerRenderer", "StubRenderer", "none"))
+            bridge_gap = harness.member_gap(
+                "atreeviewer.ui.facade", ["FACADE_METHODS", "satisfies_facade", "wrap_controller"]
+            )
+            if bridge_gap:
+                harness.skip_blocked(
+                    "dev3",
+                    "9.6",
+                    "atreeviewer.ui.facade does not expose %s yet, so nothing proves the controller is the "
+                    "object the UI drives" % ", ".join(bridge_gap),
+                )
+            import importlib
+
+            facade = importlib.import_module("atreeviewer.ui.facade")
+            self.assertTrue(
+                facade.satisfies_facade(quiet),
+                "the controller must satisfy the facade on its own: %s"
+                % ", ".join(
+                    name for name in facade.FACADE_METHODS if not callable(getattr(quiet, name, None))
+                ),
+            )
+            self.assertIs(
+                facade.wrap_controller(quiet),
+                quiet,
+                "wrap_controller has to hand the real session to the UI instead of a bridge",
+            )
+        finally:
+            quiet.dispose()
+
+    def test_frame_surface_reports_measured_numbers(self):
+        """Contract 10.2/10.9: render_to_target and last_frame_ms describe the frame drawn."""
+        self.controller.load(self.path)
+        self.assertIsNone(self.controller.last_frame_ms(), "no frame has been drawn yet")
+        queued = self.controller.set_voxel_backend("compute")
+        self.assertTrue(queued["applied"], "the bound %s has the setter" % queued["renderer"])
+        self.assertTrue(queued["pending"], "no renderer instance exists yet, so the switch is queued")
+        self.controller.set_selection([0, 1])
+        self.controller.drive_camera("fit", [])
+        payload = self.controller.render_to_target(64, 64)
+        for key in ("ms", "width", "height", "pixels", "renderer", "voxel_backend", "attached", "draws"):
+            self.assertIn(key, payload, "the frame reply has to carry %s" % key)
+        self.assertFalse(payload["attached"], "no view was handed in, so nothing was attached")
+        self.assertEqual(payload["draws"], 1, "an offscreen request draws exactly one frame")
+        self.assertEqual(payload["renderer"], "ViewerRenderer")
+        self.assertEqual(payload["voxel_backend"], "compute", "the queued switch had to reach the first frame")
+        self.assertEqual((payload["width"], payload["height"]), (64, 64))
+        self.assertEqual(self.controller.last_frame_ms(), payload["ms"], "last_frame_ms is this frame's clock")
+        self.assertGreaterEqual(float(self.controller.last_frame_ms()), 0.0)
+        applied = self.controller.set_voxel_backend("boxes")
+        self.assertFalse(applied["pending"], "a renderer instance exists now, so nothing may stay queued")
+        self.assertTrue(applied["applied"])
+        pixels = harness.pixels_of(render_reply(payload), "render_to_target")
+        harness.assert_geometry_drawn(pixels, 0.002, "render_to_target frame")
+        harness.assert_background_gradient(pixels)
+        row = self.controller.default_representation(0)
+        self.assertEqual(sorted(row), sorted(REPRESENTATION_ROW_KEYS))
+        items = self.controller.representations(0)
+        self.assertTrue(set(row).issubset(set(items[0])), "the default row has to be one of the representation rows")
+        self.assertEqual(row["cluster"], self.controller.chosen_cluster(0))
+        json.dumps(row, sort_keys=True)
+        self.assertEqual(self.controller.cluster_summary(row["cluster"])["cluster"], row["cluster"])
 
     def test_info_survives_a_resource_without_a_summary(self):
         """A plain data resource must not change the shape of info."""
@@ -1776,6 +2229,10 @@ class FallbackParityTest(unittest.TestCase):
 class PackageEntryTest(unittest.TestCase):
     """python -m atreeviewer must reach the same controller without the cli module name."""
 
+    #: These children drive the CLI facade, never the GUI event loop, so they are
+    #: bounded by the harness command timeout rather than by contract 10.7's 15 s.
+    ENTRY_TIMEOUT_S = 20.0
+
     def _run(self, argv, env: dict = None):
         return subprocess.run(
             [harness.python_exe(), "-m", "atreeviewer"] + list(argv),
@@ -1786,7 +2243,7 @@ class PackageEntryTest(unittest.TestCase):
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=120,
+            timeout=self.ENTRY_TIMEOUT_S,
         )
 
     def test_version_flag(self):
@@ -1820,7 +2277,7 @@ class PackageEntryTest(unittest.TestCase):
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=120,
+            timeout=self.ENTRY_TIMEOUT_S,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stderr, "")
@@ -1891,7 +2348,18 @@ print(json.dumps({"steps": steps}))
 
 
 class GuiLinkageTest(unittest.TestCase):
-    """The GUI entry points and the live offscreen window."""
+    """The GUI entry points and the live offscreen window.
+
+    Contract 10.7: no GUI subprocess may be waited on longer than 15 s.  The shell
+    exists in this tree, so the "shell missing" case has to hide ``atreeviewer.app``
+    on purpose rather than hope it is absent, and the "shell present" case is started
+    with dev3's own ``ATREEVIEWER_GUI_EXIT_AFTER_MS`` hook so the child closes its
+    window and returns instead of sitting in ``exec()``.
+    """
+
+    #: contract 10.7 caps every GUI child, measured 2.6 s (masked shell) and
+    #: 3.2 s (live window) on this machine.
+    GUI_TIMEOUT_S = 15.0
 
     @classmethod
     def setUpClass(cls):
@@ -1899,18 +2367,56 @@ class GuiLinkageTest(unittest.TestCase):
         with open(cls.driver, "w", encoding="utf-8") as handle:
             handle.write(GUI_SMOKE_DRIVER)
 
-    def _module(self, argv, env=None, cwd=None):
-        return subprocess.run(
-            [harness.python_exe(), "-m", "atreeviewer"] + list(argv),
-            cwd=cwd or harness.REPO_ROOT,
-            env=harness.child_env(env),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=120,
+    def _module(self, argv, env=None, cwd=None, timeout=None):
+        """Run ``python -m atreeviewer`` under a bounded timeout (contract 10.7).
+
+        A timeout is turned into a failure that carries whatever the child managed to
+        write, because an event loop that never returns is exactly the bug this class
+        is here to catch, and an unhandled ``TimeoutExpired`` would hide its output.
+        """
+        started = time.perf_counter()
+        try:
+            proc = subprocess.run(
+                [harness.python_exe(), "-m", "atreeviewer"] + list(argv),
+                cwd=cwd or harness.REPO_ROOT,
+                env=harness.child_env(env),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=self.GUI_TIMEOUT_S if timeout is None else float(timeout),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise self.failureException(
+                "python -m atreeviewer %s did not return within %.1f s (contract 10.7): stdout=%r stderr=%r"
+                % (" ".join(str(item) for item in argv), float(timeout or self.GUI_TIMEOUT_S), str(exc.stdout)[-400:], str(exc.stderr)[-400:])
+            )
+        proc.elapsed_s = round(time.perf_counter() - started, 3)
+        self.assertLessEqual(
+            proc.elapsed_s,
+            self.GUI_TIMEOUT_S,
+            "the child only stayed inside the cap by luck: %.2f s" % proc.elapsed_s,
         )
+        return proc
+
+    def _masked_package(self, drop_app: bool) -> str:
+        """A copy of the package, optionally without ``app.py``, for the entry point.
+
+        Copying is what makes the mask explicit: the child imports this tree, so the
+        result says what the entry point does when the shell is not there, not merely
+        what it did on a branch that had not written it yet.
+        """
+        stub_root = tempfile.mkdtemp(prefix="atree_gui_")
+        package = os.path.join(stub_root, "atreeviewer")
+        shutil.copytree(
+            os.path.join(harness.REPO_ROOT, "atreeviewer"),
+            package,
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        if drop_app:
+            os.remove(os.path.join(package, "app.py"))
+        return stub_root
 
     def test_entry_point_delegates_without_importing_qt(self):
         """Contract 9.6: __main__ may not own Qt, it forwards to app.main."""
@@ -1927,17 +2433,17 @@ class GuiLinkageTest(unittest.TestCase):
         self.assertFalse(imported & set(QT_MODULES), "__main__ must stay Qt free: %s" % sorted(imported))
         self.assertFalse(imported & {"rendercanvas", "wgpu"}, "__main__ must not touch the renderer either")
 
-    @unittest.skipIf(SKIP_ASSETS, "the GUI smoke starts with a shipped asset")
     def test_application_shell_delegation(self):
-        """run_gui must hand the asset to atreeviewer.app and return its code."""
-        stub_root = tempfile.mkdtemp(prefix="atree_gui_")
+        """run_gui must hand the asset and the window size to atreeviewer.app.
+
+        The flags ``python -m atreeviewer`` advertises are the ones the shell has to
+        receive; a dropped ``--width`` silently resized the window back to dev3's
+        default, so the echoed argument list is asserted rather than the exit code
+        alone.
+        """
+        stub_root = self._masked_package(drop_app=False)
         try:
             package = os.path.join(stub_root, "atreeviewer")
-            shutil.copytree(
-                os.path.join(harness.REPO_ROOT, "atreeviewer"),
-                package,
-                ignore=shutil.ignore_patterns("__pycache__"),
-            )
             with open(os.path.join(package, "app.py"), "w", encoding="utf-8") as handle:
                 handle.write(
                     "import sys\n"
@@ -1946,32 +2452,81 @@ class GuiLinkageTest(unittest.TestCase):
                     "    return 0\n"
                 )
             proc = self._module(
-                ["--load", synthetic()],
+                ["--load", synthetic(), "--width", "900", "--height", "500"],
                 env={"PYTHONPATH": stub_root + os.pathsep + harness.REPO_ROOT},
                 cwd=stub_root,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("gui-main", proc.stdout, "python -m atreeviewer must reach app.main: %s" % proc.stdout)
             self.assertIn("--load", proc.stdout, "the asset must be forwarded to the shell")
+            forwarded = proc.stdout.split("gui-main", 1)[1].strip().strip("[]").split()
+            self.assertEqual(
+                forwarded,
+                ["--load", synthetic(), "--width", "900", "--height", "500"],
+                "the entry point may not advertise a flag it does not hand over: %s" % forwarded,
+            )
         finally:
             shutil.rmtree(stub_root, ignore_errors=True)
 
-    @unittest.skipIf(SKIP_ASSETS, "the missing shell case needs the package copy")
     def test_missing_application_shell_is_reported(self):
-        """Contract 9.6: without dev3's shell the entry point exits 3, never starts a stub."""
-        if importlib.util.find_spec("atreeviewer.app") is None:
-            proc = self._module([])
-            self.assertEqual(proc.returncode, 3, "a missing shell is exit 3, stderr=%s" % proc.stderr)
-            self.assertIn("atreeviewer.app", proc.stderr)
-            self.assertNotIn("Traceback", proc.stderr)
+        """Contract 9.6: with the shell hidden the entry point exits 3, never a stub.
+
+        Contract 10.7 rewrote this case: ``atreeviewer/app.py`` exists in the merged
+        tree, so relying on its absence let ``__main__`` start a real Qt event loop and
+        the child was only cut short by the (then) 120 s subprocess timeout.  The
+        package is copied without ``app.py`` and put first on ``PYTHONPATH``, which
+        masks the module for that child alone, and the wait is capped at 15 s.
+        """
+        _value, stopped = harness.resolve_member("atreeviewer.app", "main")
+        if stopped is not None:
             harness.skip_blocked(
                 "dev3",
                 "9.6",
-                "atreeviewer/app.py has not landed, so the entry point can only report the missing shell (exit 3) "
-                "and the application theme, docks and teardown stay unverified from python -m atreeviewer",
+                "atreeviewer.app.%s is not in this tree (%s), so the entry point can only report the missing "
+                "shell and the theme, docks and teardown stay unverified from python -m atreeviewer"
+                % ("main", stopped),
             )
-        proc = self._module([])
-        self.assertIn(proc.returncode, (0, 3), "the shell must return a code, got %d: %s" % (proc.returncode, proc.stderr[-400:]))
+        stub_root = self._masked_package(drop_app=True)
+        try:
+            probe = subprocess.run(
+                [harness.python_exe(), "-c", "import importlib.util; print(bool(importlib.util.find_spec('atreeviewer.app')))"],
+                cwd=stub_root,
+                env=harness.child_env({"PYTHONPATH": stub_root + os.pathsep + harness.REPO_ROOT}),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=self.GUI_TIMEOUT_S,
+            )
+            self.assertEqual(probe.stdout.strip(), "False", "the mask must really hide the shell: %s" % probe.stderr[-300:])
+            proc = self._module([], cwd=stub_root, env={"PYTHONPATH": stub_root + os.pathsep + harness.REPO_ROOT})
+            self.assertEqual(proc.returncode, EXIT_GUI_MISSING, "a hidden shell is exit 3, stderr=%s" % proc.stderr[-400:])
+            self.assertIn("atreeviewer.app", proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+            self.assertIn("gui", proc.stderr.lower(), "the notice has to say the GUI shell is what is missing")
+            self.assertEqual(proc.stdout.strip(), "", "the missing shell notice belongs on stderr")
+        finally:
+            shutil.rmtree(stub_root, ignore_errors=True)
+
+    def test_present_application_shell_starts_and_closes(self):
+        """Contract 10.7: with the shell present the child returns by itself.
+
+        Started through dev3's own auto-close hook (``ATREEVIEWER_GUI_EXIT_AFTER_MS``)
+        so the event loop ends without a killer timeout, which is the difference
+        between this case and the masked one above.
+        """
+        _value, stopped = harness.resolve_member("atreeviewer.app", "main")
+        if stopped is not None:
+            harness.skip_blocked("dev3", "9.6", "atreeviewer.app.%s is not in this tree, so there is no shell to start" % stopped)
+        proc = self._module(
+            ["--load", synthetic()],
+            env={"ATREEVIEWER_GUI_EXIT_AFTER_MS": "400"},
+        )
+        self.assertEqual(proc.returncode, 0, "the auto closed shell must return 0: rc=%d %s" % (proc.returncode, proc.stderr[-500:]))
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertNotIn("gui application shell", proc.stderr, "the shell is here, the missing shell notice may not print")
+        self.assertLess(proc.elapsed_s, self.GUI_TIMEOUT_S, "a self closing shell must not need the cap")
 
     @unittest.skipIf(SKIP_ASSETS, "the GUI smoke starts with a shipped asset")
     def test_offscreen_window_starts_loads_and_closes(self):
@@ -1986,7 +2541,7 @@ class GuiLinkageTest(unittest.TestCase):
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=150,
+            timeout=GuiLinkageTest.GUI_TIMEOUT_S,
         )
         self.assertEqual(
             proc.returncode,
