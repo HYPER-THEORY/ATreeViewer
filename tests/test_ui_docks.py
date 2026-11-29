@@ -1,0 +1,1440 @@
+"""UI layer self tests (owner: dev3).
+
+Run directly, no pytest:
+
+    set QT_QPA_PLATFORM=offscreen
+    python tests/test_ui_docks.py
+
+Everything here is driven through :class:`atreeviewer.ui.facade.FakeController`
+and :class:`FakeRenderer`, so the suite needs no ``.atree`` file, no GPU and no
+dev1/dev2/dev4 code.  That is deliberate: it keeps the UI regressions cheap and
+lets this branch be verified on its own.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+import time
+import unittest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+_PKG_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _PKG_ROOT not in sys.path:
+    sys.path.insert(0, _PKG_ROOT)
+
+#: Scratch space for the few tests that must touch a real file.  It stays inside
+#: the worktree (``cache/`` is gitignored) so the suite never writes elsewhere.
+_TMP_DIR = os.path.join(_PKG_ROOT, "cache", "ui_selftest")
+
+from PySide6.QtCore import QPoint, QPointF, QSettings, Qt  # noqa: E402
+from PySide6.QtGui import QWheelEvent  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication, QDockWidget, QMainWindow, QLabel, QWidget,
+)
+
+from atreeviewer.ui import theme as theme_module  # noqa: E402
+from atreeviewer.ui.dock_manager import (  # noqa: E402
+    DockManager, LAYOUT_MODES, ascii_slug,
+)
+from atreeviewer.ui.facade import (  # noqa: E402
+    FallbackOrbitCamera, FakeController, FakeRenderer,
+    default_available_channels,
+)
+from atreeviewer.ui.hierarchy_graph import (  # noqa: E402
+    MAX_ZOOM, MIN_ZOOM, ZOOM_STEP, HierarchyGraph, HierarchyGraphTab,
+)
+from atreeviewer.ui.main_window import MainWindow, _first_supported_file  # noqa: E402
+from atreeviewer.ui.material_editor import (  # noqa: E402
+    DEFAULT_ALPHA_CLIP, MaterialEditorTab, normalize_kind, sanitize_path,
+)
+from atreeviewer.ui.representation_picker import (  # noqa: E402
+    RepresentationPicker, RepresentationPopup, default_choice,
+)
+from atreeviewer.ui.status_overlay import StatusOverlay  # noqa: E402
+from atreeviewer.ui.viewport_tab import ViewportTab  # noqa: E402
+
+_TEST_ORG = "ATreeViewerSelfTest"
+_SETTINGS_SEQ = [0]
+
+
+def _app() -> QApplication:
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    theme_module.apply_theme(app)
+    return app
+
+
+def _fresh_settings() -> QSettings:
+    _SETTINGS_SEQ[0] += 1
+    settings = QSettings(_TEST_ORG, "run{0}".format(_SETTINGS_SEQ[0]))
+    settings.clear()
+    settings.sync()
+    return settings
+
+
+def _pump(times: int = 6) -> None:
+    for _ in range(times):
+        QApplication.processEvents()
+
+
+def _content(name: str) -> QWidget:
+    label = QLabel(name)
+    label.setObjectName("content_" + ascii_slug(name, "x"))
+    return label
+
+
+def _send_wheel(widget: QWidget, pos: QPoint, steps: int) -> None:
+    global_pos = widget.mapToGlobal(pos)
+    event = QWheelEvent(QPointF(pos), QPointF(global_pos), QPoint(0, 0),
+                        QPoint(0, 120 * steps), Qt.NoButton, Qt.NoModifier,
+                        Qt.NoScrollPhase, False)
+    QApplication.sendEvent(widget, event)
+
+
+def _send_middle_drag(view: QWidget, start: QPoint, end: QPoint) -> None:
+    QTest.mousePress(view, Qt.MiddleButton, Qt.NoModifier, start)
+    QTest.mouseMove(view, end)
+    QTest.mouseRelease(view, Qt.MiddleButton, Qt.NoModifier, end)
+
+
+class _FakeMime:
+    """Minimal stand-in for QMimeData carrying local file URLs."""
+
+    def __init__(self, paths):
+        self._paths = list(paths)
+
+    def hasUrls(self):
+        return bool(self._paths)
+
+    def urls(self):
+        return [_FakeUrl(p) for p in self._paths]
+
+
+class _FakeUrl:
+    def __init__(self, path):
+        self._path = path
+
+    def isLocalFile(self):
+        return True
+
+    def toLocalFile(self):
+        return self._path
+
+
+class _FakeDropEvent:
+    def __init__(self, paths):
+        self._mime = _FakeMime(paths)
+
+    def mimeData(self):
+        return self._mime
+
+
+# ---------------------------------------------------------------------------
+# theme
+# ---------------------------------------------------------------------------
+
+class TestTheme(unittest.TestCase):
+    def test_no_rounded_corners_anywhere(self):
+        qss = theme_module.build_qss()
+        values = re.findall(r"border-radius\s*:\s*([^;}]+)", qss)
+        self.assertGreater(len(values), 20, "theme should set radius explicitly")
+        for value in values:
+            self.assertIn(value.strip().lower(), ("0", "0px"),
+                          "rounded corner found: {0}".format(value))
+
+    def test_accent_and_square_widgets_present(self):
+        qss = theme_module.build_qss()
+        self.assertIn(theme_module.ACCENT, qss)
+        for selector in ("QScrollBar", "QPushButton", "QTabBar::tab", "QLineEdit",
+                         "QComboBox", "QMenu", "QToolTip", "QDockWidget"):
+            self.assertIn(selector, qss)
+
+    def test_accent_override_propagates(self):
+        qss = theme_module.build_qss("#ff0055")
+        self.assertIn("#ff0055", qss)
+        self.assertNotIn(theme_module.ACCENT, qss)
+
+    def test_apply_theme_installs_sheet(self):
+        app = _app()
+        qss = theme_module.apply_theme(app)
+        self.assertEqual(app.styleSheet(), qss)
+        self.assertTrue(qss.strip().startswith("* { border-radius: 0; }"))
+
+
+# ---------------------------------------------------------------------------
+# dock manager
+# ---------------------------------------------------------------------------
+
+class TestDockManager(unittest.TestCase):
+    def setUp(self):
+        self.app = _app()
+        self.window = QMainWindow()
+        self.window.resize(1280, 800)
+        self.settings = _fresh_settings()
+        self.docks = DockManager(self.window, settings=self.settings)
+        self.window.show()
+        _pump()
+
+    def tearDown(self):
+        self.docks.clear_persisted()
+        self.settings.clear()
+        self.settings.sync()
+        self.window.deleteLater()
+        _pump()
+
+    def _add(self, names=("A", "B", "C")):
+        for name in names:
+            self.docks.add_tab("kind", name, _content(name), tab_id=name)
+        _pump()
+
+    def test_tabs_fill_window_without_central_widget(self):
+        self.assertIsNone(self.window.centralWidget())
+        self._add()
+        for panel in self.docks.panels():
+            self.assertTrue(panel.isVisible(), panel.objectName())
+            self.assertIsInstance(panel, QDockWidget)
+            self.assertIs(panel.widget().parentWidget(), panel)
+        self.assertEqual(self.docks.tab_titles(), ["A", "B", "C"])
+
+    def test_four_layout_modes_change_arrangement(self):
+        self._add()
+        seen = {}
+        for mode in LAYOUT_MODES:
+            self.docks.set_layout_mode(mode)
+            _pump(12)
+            for panel in self.docks.panels():
+                # Every panel stays parented to the window and reachable, which is
+                # what a user needs to drag a tab out again.
+                self.assertTrue(panel.isVisibleTo(self.window),
+                                "{0}:{1}".format(mode, panel.objectName()))
+                self.assertIs(panel.widget().parentWidget(), panel)
+            self.assertEqual(self.docks.layout_mode(), mode)
+            seen[mode] = [p.geometry().getRect() for p in self.docks.panels()]
+        # tabs: one shared group, so only the raised panel is placed inside the
+        # window; the other two keep Qt's off-screen placeholder rect.
+        laid_out = [r for r in seen["tabs"] if r[0] >= 0 and r[1] >= 0]
+        self.assertEqual(len(laid_out), 1, seen["tabs"])
+        # splits: all three are laid out side by side, no overlap
+        for mode in ("split_h", "split_v", "grid"):
+            laid = [r for r in seen[mode] if r[0] >= 0 and r[1] >= 0]
+            self.assertEqual(len(laid), 3, "{0}: {1}".format(mode, seen[mode]))
+            self.assertEqual(len(set(laid)), 3, mode)
+            for index in range(len(laid)):
+                for other in range(index + 1, len(laid)):
+                    self.assertFalse(_overlaps(laid[index], laid[other]),
+                                     "{0} overlaps".format(mode))
+        # split_h shares one row, split_v shares one column, grid uses two columns
+        self.assertEqual({r[1] for r in seen["split_h"]}, {seen["split_h"][0][1]})
+        self.assertEqual({r[0] for r in seen["split_v"]}, {seen["split_v"][0][0]})
+        self.assertGreater(len({r[0] for r in seen["grid"]}), 1)
+
+    def test_unknown_layout_mode_rejected(self):
+        with self.assertRaises(ValueError):
+            self.docks.set_layout_mode("nope")
+
+    def test_close_reorder_and_visibility(self):
+        self._add()
+        self.assertTrue(self.docks.reorder(0, 2))
+        _pump()
+        self.assertEqual(self.docks.tab_ids(), ["B", "C", "A"])
+        self.docks.set_tab_visible("C", False)
+        _pump()
+        self.assertFalse(self.docks.panel("C").isVisible())
+        self.assertEqual(self.docks.snapshot()["visible"], ["B", "A"])
+        self.docks.set_layout_mode("split_v")
+        _pump()
+        self.assertFalse(self.docks.panel("C").isVisible(),
+                         "a hidden tab must stay hidden across layout changes")
+        self.docks.show_index(1)
+        _pump()
+        self.assertTrue(self.docks.panel("C").isVisible())
+        self.assertTrue(self.docks.close_tab("B"))
+        self.assertEqual(self.docks.tab_ids(), ["C", "A"])
+        self.assertIsNone(self.docks.panel("B"))
+
+    def test_persist_and_restore_round_trip(self):
+        self._add()
+        self.docks.set_layout_mode("grid")
+        self.docks.persist()
+        keys = self.settings.allKeys()
+        self.assertIn("dock/state", keys)
+        self.assertEqual(self.settings.value("dock/layout_mode"), "grid")
+        # Keys must be ASCII so they survive any INI/registry backend.
+        for key in keys:
+            self.assertTrue(_is_ascii(key), key)
+        self.assertTrue(self.docks.restore())
+
+    def test_floating_and_area_moves(self):
+        self._add(("A", "B"))
+        self.assertTrue(self.docks.set_floating("A", True))
+        _pump()
+        self.assertTrue(self.docks.panel("A").isFloating())
+        self.docks.set_floating("A", False)
+        self.assertTrue(self.docks.move_to_area("A", Qt.RightDockWidgetArea))
+        _pump()
+        self.assertEqual(self.window.dockWidgetArea(self.docks.panel("A")),
+                         Qt.RightDockWidgetArea)
+
+    def test_moved_area_survives_layout_change(self):
+        # Regression: apply_layout_mode used to re-add every panel to the left
+        # area, silently undoing a drag to the right edge.
+        self._add(("A", "B", "C"))
+        self.docks.move_to_area("C", Qt.RightDockWidgetArea)
+        _pump(8)
+        self.assertEqual(self.window.dockWidgetArea(self.docks.panel("C")),
+                         Qt.RightDockWidgetArea)
+        self.docks.set_layout_mode("split_v")
+        _pump(8)
+        self.assertEqual(self.window.dockWidgetArea(self.docks.panel("C")),
+                         Qt.RightDockWidgetArea,
+                         "layout change must not discard the user's dock area")
+        self.assertEqual(self.docks.snapshot()["mode"], "split_v")
+        for panel in self.docks.panels():
+            self.assertTrue(panel.isVisibleTo(self.window))
+
+    def test_ascii_slug(self):
+        self.assertEqual(ascii_slug("Vi/ew 2"), "Vi_ew_2")
+        self.assertEqual(ascii_slug("###", "panel"), "panel")
+
+
+# ---------------------------------------------------------------------------
+# main window
+# ---------------------------------------------------------------------------
+
+class TestMainWindow(unittest.TestCase):
+    def setUp(self):
+        self.app = _app()
+        self.settings = _fresh_settings()
+        self.controller = FakeController(21)
+        self.window = MainWindow(controller=self.controller,
+                                 settings=self.settings,
+                                 restore_layout=False)
+        self.window.resize(1280, 800)
+        self.window.show()
+        _pump()
+
+    def tearDown(self):
+        self.window.close()
+        self.settings.clear()
+        self.settings.sync()
+        _pump()
+
+    def test_default_size_and_drop_target(self):
+        self.assertEqual(self.window.width(), 1280)
+        self.assertEqual(self.window.height(), 800)
+        self.assertTrue(self.window.acceptDrops())
+
+    def test_open_path_creates_and_reuses_tabs(self):
+        self.window.open_path(os.path.join("assets", "Tree_D.atree"))
+        _pump()
+        titles = self.window.tab_titles()
+        self.assertIn("Hierarchy graph", titles)
+        self.assertIn("3D viewport", titles)
+        self.assertIn("Material editor", titles)
+        self.assertEqual(len(self.window.tab_ids()), 3)
+        # Reopening must not stack duplicates.
+        self.window.open_path(os.path.join("assets", "Tree_D.atree"))
+        _pump()
+        self.assertEqual(len(self.window.tab_ids()), 3)
+
+    def test_rejects_unsupported_extension(self):
+        self.window.open_path("C:/tmp/not_a_tree.txt")
+        self.assertEqual(self.window.tab_titles(), [])
+        self.assertIn("unsupported file type", self.window.last_error())
+
+    def test_add_tab_validates_kind(self):
+        with self.assertRaises(ValueError):
+            self.window.add_tab("bogus", "Bogus")
+        widget = self.window.add_tab("material", "Material editor")
+        self.assertIsInstance(widget, MaterialEditorTab)
+
+    def test_status_bar_reports_file_and_nodes(self):
+        self.window.open_path("C:/data/Tree_Yoshino_Cherry_01_A.atree")
+        _pump()
+        message = self.window.statusBar().currentMessage()
+        self.assertIn("Tree_Yoshino_Cherry_01_A.atree", message)
+        self.assertIn("nodes 21", message)
+
+    def test_three_tabs_do_not_inflate_the_window(self):
+        # Regression: the viewport placeholder label's size hint once pushed the
+        # minimum width past 1280, so a split layout grew the window on load.
+        self.window.open_path("C:/data/Tree_D.atree")
+        _pump()
+        self.assertLessEqual(self.window.minimumSizeHint().width(), 1280)
+        for mode in LAYOUT_MODES:
+            self.window.set_layout_mode(mode)
+            _pump(12)
+            self.assertEqual(self.window.width(), 1280, mode)
+            self.assertEqual(self.window.height(), 800, mode)
+
+    def test_menus_exist_and_are_triggerable(self):
+        bar = self.window.menuBar()
+        titles = [a.text() for a in bar.actions()]
+        self.assertEqual(titles, ["File", "View", "Layout", "Tabs", "Help"])
+        file_menu = self._menu("File")
+        self.assertIn("Load atree...", [a.text().replace("&", "")
+                                        for a in file_menu.actions()])
+        self.assertIn("Quit", [a.text() for a in file_menu.actions()])
+        layout_menu = self._menu("Layout")
+        self.assertEqual([a.text() for a in layout_menu.actions()],
+                         ["Tabs", "Split horizontal", "Split vertical", "Grid"])
+        help_menu = self._menu("Help")
+        self.assertIn("About", [a.text() for a in help_menu.actions()])
+
+        layout_menu.actions()[2].trigger()
+        _pump()
+        self.assertEqual(self.window.layout_mode(), "split_v")
+        self.assertTrue(self.window.action_load.isEnabled())
+
+    def test_view_menu_toggles_tab_visibility(self):
+        self.window.open_path("C:/data/Tree_D.atree")
+        _pump()
+        self.window._sync_view_actions()
+        _pump()
+        view_menu = self._menu("View")
+        toggle = [a for a in view_menu.actions()
+                  if a.text() == "Hierarchy graph"]
+        self.assertEqual(len(toggle), 1)
+        self.assertTrue(toggle[0].isChecked())
+        toggle[0].trigger()
+        _pump()
+        self.assertFalse(toggle[0].isChecked())
+        panel = self.window.docks.panel(self.window._tabs["hierarchy"])
+        self.assertFalse(panel.isVisible())
+        toggle[0].trigger()
+        _pump()
+        self.assertTrue(panel.isVisible())
+
+    def test_help_about_text_is_ascii(self):
+        text = self.window.about_text()
+        self.assertIn("ATreeViewer", text)
+        self.assertTrue(_is_ascii(text))
+
+    def test_drag_and_drop_filter(self):
+        # Extension filtering, ignoring existence.
+        good = _FakeDropEvent(["C:/data/tree.atree", "C:/data/x.txt"])
+        self.assertEqual(_first_supported_file(good, existence_check=False),
+                         "C:/data/tree.atree")
+        bad = _FakeDropEvent(["C:/data/x.txt"])
+        self.assertEqual(_first_supported_file(bad, existence_check=False), "")
+        # Existence is enforced too, so a fabricated path is refused.
+        self.assertEqual(_first_supported_file(good), "")
+        real = os.path.join(_TMP_DIR,
+                            "drop_probe.atree")
+        os.makedirs(os.path.dirname(real), exist_ok=True)
+        try:
+            with open(real, "wb") as handle:
+                handle.write(b"ATRE")
+            self.assertEqual(_first_supported_file(_FakeDropEvent([real])), real)
+        finally:
+            if os.path.isfile(real):
+                os.remove(real)
+
+    def test_close_disposes_renderer_once(self):
+        renderer = FakeRenderer()
+        self.window.set_renderer(renderer)
+        self.window.open_path("C:/data/Tree_D.atree")
+        _pump()
+        self.window.close()
+        _pump()
+        self.assertEqual(renderer.dispose_count, 1)
+        self.assertTrue(renderer.disposed)
+
+    def _menu(self, title: str):
+        for action in self.window.menuBar().actions():
+            if action.text() == title:
+                return action.menu()
+        self.fail("no menu named {0}".format(title))
+
+
+# ---------------------------------------------------------------------------
+# hierarchy graph
+# ---------------------------------------------------------------------------
+
+class TestHierarchyGraph(unittest.TestCase):
+    def setUp(self):
+        self.app = _app()
+        self.controller = FakeController(20)
+        self.tab = HierarchyGraphTab(controller=self.controller)
+        self.tab.resize(1000, 700)
+        self.graph = self.tab.graph
+        self.tab.show()
+        _pump()
+
+    def tearDown(self):
+        self.tab.deleteLater()
+        _pump()
+
+    def test_constructor_controller_is_drawn_immediately(self):
+        # Regression: the scene stayed empty until someone called rebuild().
+        self.assertGreater(self.graph.scene_stats()["nodes"], 0)
+        bare = HierarchyGraph()
+        self.assertEqual(bare.scene_stats()["nodes"], 0)
+        bare.set_controller(self.controller)
+        self.assertEqual(bare.scene_stats()["nodes"], 20)
+
+    def test_node_and_edge_counts_match_controller(self):
+        stats = self.graph.scene_stats()
+        self.assertEqual(stats["nodes"], 20)
+        # A tree of n nodes has n-1 edges.
+        self.assertEqual(stats["edges"], 19)
+        self.assertEqual(stats["labels"], 40)
+        self.assertEqual(self.graph.node_count(), 20)
+        for node in self.controller.node_ids():
+            self.assertTrue(self.graph.has_node(node), node)
+
+    def test_root_is_leftmost_and_depth_increases(self):
+        # Root at column 0, its children one column to the right.
+        root = 0
+        children = self.controller.node_info(root)["children"]
+        self.assertTrue(children)
+        for child in children:
+            self.assertLess(self.graph.node_rect(root).x(),
+                            self.graph.node_rect(child).x())
+        self.assertEqual(self.graph.scene_stats()["depth"], 4)
+
+    def test_wheel_zoom_changes_transform(self):
+        before = self.graph.transform().m11()
+        _send_wheel(self.graph.viewport(), QPoint(500, 350), 3)
+        _pump()
+        after = self.graph.transform().m11()
+        self.assertGreater(after, before)
+        self.assertGreater(self.graph.zoom_level(), 1.0)
+        _send_wheel(self.graph.viewport(), QPoint(500, 350), -3)
+        _pump()
+        self.assertAlmostEqual(self.graph.transform().m11(), before, places=4)
+
+    def test_zoom_is_clamped(self):
+        for _ in range(80):
+            self.graph.zoom_by(ZOOM_STEP)
+        self.assertEqual(self.graph.zoom_level(), MAX_ZOOM)
+        for _ in range(140):
+            self.graph.zoom_by(1.0 / ZOOM_STEP)
+        self.assertEqual(self.graph.zoom_level(), MIN_ZOOM)
+
+    def test_middle_drag_pans_scene(self):
+        origin = self.graph.mapToScene(QPoint(0, 0))
+        _send_middle_drag(self.graph.viewport(), QPoint(600, 400),
+                          QPoint(430, 260))
+        _pump()
+        moved = self.graph.mapToScene(QPoint(0, 0))
+        self.assertNotAlmostEqual(origin.x(), moved.x(), places=1)
+        self.assertNotAlmostEqual(origin.y(), moved.y(), places=1)
+
+    def test_click_select_ctrl_toggle_and_clear(self):
+        self.graph.set_selected_nodes([5])
+        self.assertEqual(self.graph.selected_nodes(), [5])
+        self.graph.toggle_node(5)
+        self.assertEqual(self.graph.selected_nodes(), [])
+        self.graph.toggle_node(7)
+        self.graph.add_nodes([2, 9])
+        self.assertEqual(self.graph.selected_nodes(), [2, 7, 9])
+        # Selection is forwarded to the controller.
+        self.assertEqual(self.controller.selected_nodes(), [2, 7, 9])
+        self.graph.clear_selection()
+        self.assertEqual(self.graph.selected_nodes(), [])
+
+    def test_rubber_band_selects_and_replaces(self):
+        node = 8
+        rect = self.graph.node_view_rect(node)
+        self.assertIsNotNone(rect)
+        # Drag a band around a single node box: replaces the selection.
+        self.graph.set_selected_nodes([1, 2, 3])
+        start = rect.topLeft() + QPoint(-12, -12)
+        end = rect.bottomRight() + QPoint(12, 12)
+        QTest.mousePress(self.graph.viewport(), Qt.LeftButton, Qt.NoModifier, start)
+        QTest.mouseMove(self.graph.viewport(), end)
+        QTest.mouseRelease(self.graph.viewport(), Qt.LeftButton, Qt.NoModifier, end)
+        _pump()
+        self.assertIn(node, self.graph.selected_nodes())
+        self.assertNotIn(1, self.graph.selected_nodes())
+        # Additive band keeps the previous members.
+        QTest.mousePress(self.graph.viewport(), Qt.LeftButton,
+                         Qt.ControlModifier, start)
+        # mouseMove's third argument is a delay, not modifiers; the release
+        # carries ControlModifier, which is what decides additive behaviour.
+        QTest.mouseMove(self.graph.viewport(), end)
+        QTest.mouseRelease(self.graph.viewport(), Qt.LeftButton,
+                           Qt.ControlModifier, end)
+        _pump()
+        self.assertIn(node, self.graph.selected_nodes())
+
+    def test_pan_moves_exactly_with_the_cursor(self):
+        # The build auto-frames the tree, so the view is usually not at 1:1.
+        # A pixel drag has to move the scene by pixel / zoom, whichever level is
+        # active; asserting against a hardcoded 1.0 here would hide a scale bug.
+        zoom = self.graph.zoom_level()
+        before = self.graph.mapToScene(QPoint(0, 0))
+        QTest.mousePress(self.graph.viewport(), Qt.MiddleButton, Qt.NoModifier,
+                         QPoint(500, 500))
+        QTest.mouseMove(self.graph.viewport(), QPoint(400, 300))
+        QTest.mouseRelease(self.graph.viewport(), Qt.MiddleButton, Qt.NoModifier,
+                           QPoint(400, 300))
+        _pump()
+        after = self.graph.mapToScene(QPoint(0, 0))
+        # Dragging up-left by (100, 200) reveals more of the scene, not less.
+        self.assertGreater(after.x(), before.x())
+        self.assertGreater(after.y(), before.y())
+        self.assertAlmostEqual((after.x() - before.x()) * zoom, 100.0, places=1)
+        self.assertAlmostEqual((after.y() - before.y()) * zoom, 200.0, places=1)
+
+    def test_build_frames_the_tree_in_the_viewport(self):
+        # Regression: the first build framed against a viewport that had not been
+        # laid out yet, so the root box sat off screen until the user panned.
+        vp = self.graph.viewport()
+        self.assertTrue(_overlaps((0, 0, vp.width(), vp.height()),
+                                  self._rect_tuple(0)))
+        for node in self.controller.node_ids():
+            rect = self._rect_tuple(node)
+            self.assertGreaterEqual(rect[0], 0, "node %d cropped left" % node)
+            self.assertGreaterEqual(rect[1], 0, "node %d cropped top" % node)
+            self.assertLessEqual(rect[0] + rect[2], vp.width(),
+                                 "node %d cropped right" % node)
+            self.assertLessEqual(rect[1] + rect[3], vp.height(),
+                                 "node %d cropped bottom" % node)
+
+    def _rect_tuple(self, node):
+        rect = self.graph.node_view_rect(node)
+        self.assertIsNotNone(rect, "node %d has no box" % node)
+        return (rect.x(), rect.y(), rect.width(), rect.height())
+
+    def test_refit_follows_a_shrinking_pane(self):
+        # Regression: fitting only at first show left the tree cropped when the
+        # dock was later narrowed by a layout change.
+        self.graph.resize(200, 200)
+        _pump()
+        vp = self.graph.viewport()
+        self.assertTrue(vp.width() <= 260, "resize did not take: %dx%d"
+                        % (vp.width(), vp.height()))
+        self.assertTrue(_overlaps((0, 0, vp.width(), vp.height()),
+                                  self._rect_tuple(0)))
+
+    def test_user_framing_survives_a_resize(self):
+        # Auto framing must stop once the user navigates, otherwise every splitter
+        # drag yanks the view back to the fit zoom.
+        before = self.graph.zoom_level()
+        self.graph.zoom_by(2.0)
+        _pump()
+        self.assertGreater(self.graph.zoom_level(), before)
+        kept = self.graph.zoom_level()
+        self.graph.resize(200, 200)
+        _pump()
+        self.assertAlmostEqual(self.graph.zoom_level(), kept, places=6)
+        # A different tree is not "a resize": framing the new content wins.
+        self.graph.set_controller(FakeController(12))
+        _pump()
+        self.assertLess(self.graph.zoom_level(), kept)
+        vp = self.graph.viewport()
+        self.assertTrue(_overlaps((0, 0, vp.width(), vp.height()),
+                                  self._rect_tuple(0)))
+
+    def test_left_click_on_background_clears(self):
+        # Regression: _node_at reports -1, and "is not None" turned every
+        # background press into a phantom node selection.
+        self.graph.set_selected_nodes([4])
+        _pump()
+        blank = QPoint(5, 5)
+        self.assertLess(self.graph._node_at(blank), 0)
+        QTest.mousePress(self.graph.viewport(), Qt.LeftButton, Qt.NoModifier, blank)
+        QTest.mouseRelease(self.graph.viewport(), Qt.LeftButton, Qt.NoModifier, blank)
+        _pump()
+        self.assertEqual(self.graph.selected_nodes(), [])
+
+    def test_left_drag_mode_pan(self):
+        self.graph.set_left_drag_mode("pan")
+        self.assertEqual(self.graph.left_drag_mode(), "pan")
+        origin = self.graph.mapToScene(QPoint(0, 0))
+        _send_middle_drag(self.graph.viewport(), QPoint(500, 300),
+                          QPoint(360, 220))
+        _pump()
+        self.assertNotAlmostEqual(origin.y(),
+                                  self.graph.mapToScene(QPoint(0, 0)).y(),
+                                  places=1)
+        with self.assertRaises(ValueError):
+            self.graph.set_left_drag_mode("magic")
+
+    def test_selection_signal_reports_sorted_nodes(self):
+        seen = []
+        self.tab.selection_changed.connect(lambda nodes: seen.append(list(nodes)))
+        self.graph.set_selected_nodes([9, 4, 4])
+        _pump()
+        self.assertEqual(seen, [[4, 9]])
+
+    def test_rebuild_is_idempotent_and_survives_no_controller(self):
+        before = self.graph.scene_stats()["nodes"]
+        self.graph.rebuild()
+        self.assertEqual(self.graph.scene_stats()["nodes"], before)
+        self.assertEqual(self.graph.scene_stats()["builds"], 2)
+        orphan = HierarchyGraph()
+        orphan.rebuild()
+        self.assertEqual(orphan.scene_stats()["nodes"], 0)
+        orphan.set_controller(FakeController(0))
+        self.assertEqual(orphan.scene_stats()["nodes"], 0)
+
+    def test_large_tree_stays_responsive(self):
+        big = FakeController(1181)
+        view = HierarchyGraph(controller=big)
+        view.resize(1280, 800)
+        view.show()
+        _pump()
+        start = time.perf_counter()
+        view.rebuild()
+        build_ms = (time.perf_counter() - start) * 1000.0
+        start = time.perf_counter()
+        for index in range(20):
+            view.set_selected_nodes([(index * 37) % 1181 + i for i in range(40)])
+        select_ms = (time.perf_counter() - start) * 1000.0
+        self.assertEqual(view.scene_stats()["nodes"], 1181)
+        self.assertEqual(view.scene_stats()["edges"], 1180)
+        # Budgets are generous on purpose; the point is "no seconds-long stalls".
+        self.assertLess(build_ms, 3000.0, "rebuild took {0:.0f} ms".format(build_ms))
+        self.assertLess(select_ms, 1500.0,
+                        "selection churn took {0:.0f} ms".format(select_ms))
+
+
+# ---------------------------------------------------------------------------
+# representation picker
+# ---------------------------------------------------------------------------
+
+class TestRepresentationPicker(unittest.TestCase):
+    def setUp(self):
+        self.app = _app()
+        self.controller = FakeController(21)
+        self.picker = RepresentationPicker(controller=self.controller)
+        self.picker.resize(320, 400)
+        self.picker.show()
+        _pump()
+
+    def tearDown(self):
+        self.picker.deleteLater()
+        _pump()
+
+    def _multi_rep_node(self, want_mesh=True):
+        """A leaf exposes voxel levels plus a mesh; an internal node only voxels."""
+        for node in self.controller.node_ids():
+            reps = self.controller.representations(node)
+            if len(reps) <= 2:
+                continue
+            kinds = [r["kind"] for r in reps]
+            if want_mesh:
+                if kinds[-1] == "mesh":
+                    return node
+            elif kinds[-1] != "mesh":
+                return node
+        self.fail("fixture has no suitable multi representation node")
+
+    def test_lists_every_representation_of_focused_node(self):
+        node = self._multi_rep_node()
+        reps = self.controller.representations(node)
+        self.picker.set_nodes([node], focus=node)
+        _pump()
+        self.assertEqual(self.picker.combo.count(), len(reps))
+        labels = [self.picker.combo.itemText(i) for i in range(self.picker.combo.count())]
+        for rep in reps:
+            self.assertIn(rep["label"], labels)
+
+    def test_default_is_finest_voxel_and_mesh_last(self):
+        node = self._multi_rep_node()
+        reps = self.controller.representations(node)
+        kinds = [r["kind"] for r in reps]
+        self.assertEqual(kinds[-1], "mesh", "a leaf must expose its mesh last")
+        self.assertIn("voxel", kinds[:-1])
+        expected = max(i for i, k in enumerate(kinds) if k == "voxel")
+        self.assertEqual(default_choice(reps), expected)
+        self.picker.set_nodes([node], focus=node)
+        self.assertEqual(self.picker.combo.currentIndex(), expected)
+        self.assertEqual(self.picker.current_choice(node)["kind"], "voxel")
+
+    def test_default_mesh_when_no_voxels(self):
+        reps = [{"kind": "mesh", "cluster": 4, "label": "mesh only", "node": 1}]
+        self.assertEqual(default_choice(reps), 0)
+        self.assertEqual(default_choice([]), -1)
+
+    def test_mesh_only_node_picks_mesh(self):
+        class _MeshOnly(FakeController):
+            def representations(self, node):
+                return [{"node": node, "cluster": 900 + node, "kind": "mesh",
+                         "space": "part", "lod_error": 0.0,
+                         "label": "node {0} mesh".format(node)}]
+
+        picker = RepresentationPicker(controller=_MeshOnly(6))
+        picker.set_nodes([3], focus=3)
+        self.assertEqual(picker.current_choice(3)["kind"], "mesh")
+        self.assertEqual(picker.render_list(), [(3, 903, "mesh")])
+
+    def test_each_pair_has_independent_visibility(self):
+        nodes = [self._multi_rep_node(), 2, 4]
+        self.picker.set_nodes(nodes, focus=nodes[0])
+        pairs = self.picker.render_list()
+        self.assertEqual(len(pairs), len(nodes))
+        node, cluster, _kind = pairs[0]
+        self.picker.set_pair_visible(node, cluster, False)
+        after = self.picker.render_list()
+        self.assertEqual(len(after), len(pairs) - 1)
+        self.assertNotIn((node, cluster), [(n, c) for n, c, _ in after])
+        self.assertFalse(self.picker.is_visible(node, cluster))
+        self.picker.set_pair_visible(node, cluster, True)
+        self.assertEqual(len(self.picker.render_list()), len(pairs))
+
+    def test_multi_selection_keeps_own_choice_per_node(self):
+        nodes = [self._multi_rep_node(), self._multi_rep_node() + 1]
+        self.picker.set_nodes(nodes, focus=nodes[0])
+        first = self.picker.current_choice(nodes[0])
+        second = self.picker.current_choice(nodes[1])
+        self.picker.choose(nodes[0], 0)
+        self.assertNotEqual(self.picker.current_choice(nodes[0])["cluster"],
+                            first["cluster"])
+        self.assertEqual(self.picker.current_choice(nodes[1])["cluster"],
+                         second["cluster"], "other nodes keep their own choice")
+
+    def test_choose_cluster_and_invalid_choice(self):
+        node = self._multi_rep_node()
+        reps = self.controller.representations(node)
+        self.picker.set_nodes([node], focus=node)
+        self.assertTrue(self.picker.choose_cluster(node, reps[0]["cluster"]))
+        self.assertEqual(self.picker.current_choice(node)["cluster"],
+                         reps[0]["cluster"])
+        self.assertFalse(self.picker.choose(node, 999))
+        self.assertFalse(self.picker.choose_cluster(node, -5))
+
+    def test_changed_signal_emits_render_list(self):
+        seen = []
+        self.picker.changed.connect(lambda pairs: seen.append(list(pairs)))
+        node = self._multi_rep_node()
+        self.picker.set_nodes([node], focus=node)
+        self.picker.choose(node, 0)
+        self.assertTrue(seen)
+        self.assertEqual(seen[-1], self.picker.render_list())
+
+    def test_render_spaces_exposes_part_vs_assembly(self):
+        leaf = next(n for n in self.controller.node_ids()
+                    if self.controller.node_info(n)["is_leaf"]
+                    and len(self.controller.representations(n)) > 1)
+        internal = next(n for n in self.controller.node_ids()
+                        if not self.controller.node_info(n)["is_leaf"])
+        self.picker.set_nodes([leaf, internal])
+        spaces = self.picker.render_spaces()
+        values = sorted(spaces.values())
+        self.assertEqual(values, ["assembly", "part"])
+
+    def test_popup_lists_all_and_emits_choice(self):
+        node = self._multi_rep_node()
+        reps = self.controller.representations(node)
+        popup = RepresentationPopup(self.picker)
+        picked = []
+        popup.chosen.connect(lambda n, i: picked.append((n, i)))
+        rect = self.picker.rect()
+        shown = popup.show_for(node, reps, 1, rect, host=self.picker)
+        self.assertTrue(shown)
+        self.assertEqual(popup.count(), len(reps))
+        self.assertEqual(popup.currentIndex(), 1)
+        popup.setCurrentIndex(0)
+        _pump()
+        self.assertEqual(picked, [(node, 0)])
+        popup.hide()
+        # A single representation node needs no popup.
+        single = [{"node": 1, "cluster": 2, "kind": "mesh", "label": "m"}]
+        self.assertFalse(popup.show_for(1, single, 0, rect, host=self.picker))
+
+    def test_empty_controller_does_not_crash(self):
+        picker = RepresentationPicker(controller=FakeController(0))
+        picker.set_nodes([])
+        self.assertEqual(picker.render_list(), [])
+        self.assertEqual(picker.combo.count(), 0)
+
+
+# ---------------------------------------------------------------------------
+# viewport
+# ---------------------------------------------------------------------------
+
+class TestViewportTab(unittest.TestCase):
+    def setUp(self):
+        self.app = _app()
+        self.controller = FakeController(21)
+        self.renderer = FakeRenderer()
+        self.tab = ViewportTab(controller=self.controller, renderer=self.renderer)
+        self.tab.resize(900, 600)
+        self.tab.show()
+        _pump()
+
+    def tearDown(self):
+        self.tab.dispose()
+        self.tab.deleteLater()
+        _pump()
+
+    def test_overlay_shows_frame_ms_and_channel(self):
+        self.tab.set_available_channels(["shade", "vertex_normal", "uv0"])
+        self.tab.set_channel("vertex_normal")
+        before = self.tab.frame_count()
+        deadline = time.monotonic() + 0.4
+        while time.monotonic() < deadline and self.tab.frame_count() == before:
+            _pump(1)
+        self.assertGreater(self.tab.frame_count(), before)
+        text = self.tab.overlay.status_text()
+        self.assertIn("RENDER", text)
+        self.assertIn("vertex_normal", text)
+        self.assertTrue(self.tab.overlay.is_top_right())
+
+    def test_channel_dropdown_only_lists_available(self):
+        self.tab.set_available_channels(["shade", "uv0", "base_color"])
+        listed = [self.tab.channel_combo.itemText(i)
+                  for i in range(self.tab.channel_combo.count())]
+        self.assertEqual(listed, ["shade", "uv0", "base_color"])
+        self.assertFalse(self.tab.set_channel("detailed_normal"))
+        self.assertTrue(self.tab.set_channel("uv0"))
+        self.assertEqual(self.tab.channel(), "uv0")
+        self.assertEqual(self.renderer.channels[-1], "uv0")
+
+    def test_available_channels_from_capabilities(self):
+        names = default_available_channels({"has_tangents": False,
+                                           "has_vertex_colors": False,
+                                           "num_tex_coords": 1})
+        self.assertEqual(names, ["shade", "vertex_normal", "uv0"])
+        rich = default_available_channels({"has_tangents": True,
+                                          "has_vertex_colors": True,
+                                          "num_tex_coords": 4,
+                                          "base_color_map": "a.png",
+                                          "normal_map": "b.png"})
+        self.assertEqual(rich, ["shade", "vertex_normal", "vertex_tangent",
+                               "vertex_color", "uv0", "uv1", "uv2", "uv3",
+                               "base_color", "detailed_normal"])
+        self.assertNotIn("vertex_tangent", names)
+        self.assertNotIn("uv1", names)
+
+    def test_mouse_maps_to_orbit_camera(self):
+        camera = FallbackOrbitCamera()
+        self.tab.set_camera(camera)
+        start = (camera.azimuth, camera.elevation, list(camera.target),
+                 camera.distance)
+        QTest.mousePress(self.tab.host, Qt.LeftButton, Qt.NoModifier, QPoint(400, 300))
+        QTest.mouseMove(self.tab.host, QPoint(460, 340))
+        QTest.mouseRelease(self.tab.host, Qt.LeftButton, Qt.NoModifier, QPoint(460, 340))
+        _pump()
+        self.assertNotEqual((camera.azimuth, camera.elevation), start[:2])
+        distance_after_orbit = camera.distance
+        _send_middle_drag(self.tab.host, QPoint(400, 300), QPoint(340, 250))
+        _pump()
+        self.assertNotEqual(camera.target, start[2])
+        self.assertEqual(camera.distance, distance_after_orbit)
+        _send_wheel(self.tab.host, QPoint(450, 300), 2)
+        _pump()
+        self.assertNotEqual(camera.distance, distance_after_orbit)
+
+    def test_fit_uses_controller_bounds(self):
+        camera = FallbackOrbitCamera()
+        self.tab.set_camera(camera)
+        self.assertTrue(self.tab.fit_to_bounds())
+        self.assertAlmostEqual(camera.target[1], 1.0, places=3)
+        self.assertGreater(camera.distance, 1.0)
+
+    def test_idle_stops_the_render_pump(self):
+        self.tab.set_idle_ms(150.0)
+        self.tab.set_pump_interval_ms(10.0)
+        self.tab.mark_dirty()
+        self.assertTrue(self.tab.pump_active())
+        deadline = time.monotonic() + 0.3
+        while time.monotonic() < deadline and self.tab.frame_count() == 0:
+            _pump(1)
+        self.assertGreater(self.tab.frame_count(), 0)
+        self.assertTrue(self.tab.wait_idle(2000.0), "pump never stopped")
+        self.assertTrue(self.tab.is_idle())
+        self.assertTrue(self.tab.overlay.is_idle())
+        baseline = self.tab.frame_count()
+        renderer_calls = self.renderer.render_count
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            _pump(1)
+        self.assertEqual(self.tab.frame_count(), baseline)
+        self.assertEqual(self.renderer.render_count, renderer_calls,
+                         "renderer must not be called while idle")
+
+    def test_interaction_resumes_rendering(self):
+        self.tab.set_idle_ms(120.0)
+        self.tab.set_pump_interval_ms(10.0)
+        self.tab.wait_idle(2000.0)
+        self.assertTrue(self.tab.is_idle())
+        before = self.renderer.render_count
+        self.tab.mark_dirty()
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline and self.renderer.render_count == before:
+            _pump(1)
+        self.assertGreater(self.renderer.render_count, before)
+        self.assertFalse(self.tab.overlay.is_idle())
+
+    def test_selection_change_resumes_rendering(self):
+        self.tab.set_idle_ms(120.0)
+        self.tab.set_pump_interval_ms(10.0)
+        self.tab.wait_idle(2000.0)
+        before = self.renderer.render_count
+        self.tab.set_render_items([(8, 17, "voxel"), (1, 5, "mesh")])
+        self.assertEqual(self.tab.render_items(), [(8, 17, "voxel"), (1, 5, "mesh")])
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline and self.renderer.render_count == before:
+            _pump(1)
+        self.assertGreater(self.renderer.render_count, before)
+
+    def test_render_error_stops_pump_and_records_reason(self):
+        class _Broken:
+            def render(self):
+                raise RuntimeError("device lost")
+
+        self.tab.set_renderer(_Broken())
+        self.tab.mark_dirty()
+        self.tab.step(3)
+        self.assertIn("device lost", self.tab.canvas_error())
+        self.assertFalse(self.tab.pump_active())
+
+    def test_resize_forwards_to_renderer(self):
+        before = self.tab.renderer().resize_count
+        self.tab.resize(1024, 768)
+        _pump()
+        self.assertGreaterEqual(self.tab.renderer().resize_count, before + 1)
+
+    def test_placeholder_when_no_canvas(self):
+        tab = ViewportTab(controller=self.controller)
+        tab.resize(400, 300)
+        tab.show()
+        _pump()
+        self.assertIsNone(tab.canvas())
+        self.assertEqual(tab.snapshot()["canvas"], "")
+        tab.dispose()
+
+    def test_rendercanvas_widget_attaches_offscreen(self):
+        canvas = self.tab.ensure_render_canvas()
+        _pump()
+        self.assertIsNotNone(canvas, self.tab.canvas_error())
+        self.assertIs(self.tab.canvas(), canvas)
+        # rendercanvas 3.0's Qt widget is itself the canvas object.
+        self.assertTrue(hasattr(canvas, "get_context"))
+        self.assertEqual(self.tab.canvas(), canvas)
+        self.assertIs(canvas.parentWidget(), self.tab.host)
+
+    def test_dispose_releases_owned_canvas(self):
+        canvas = self.tab.ensure_render_canvas()
+        self.assertIsNotNone(canvas, self.tab.canvas_error())
+        # A rendercanvas widget left parented under a closing window segfaults
+        # the process at interpreter exit, so dispose must detach it.
+        self.tab.dispose()
+        _pump()
+        self.assertIsNone(self.tab.canvas())
+        self.assertIsNone(canvas.parentWidget())
+
+    def test_dispose_is_idempotent(self):
+        self.tab.dispose()
+        self.tab.dispose()
+        self.assertEqual(self.renderer.dispose_count, 1)
+        self.tab.mark_dirty()
+        self.tab.step(2)
+        self.assertTrue(self.tab.is_idle())
+
+
+# ---------------------------------------------------------------------------
+# status overlay
+# ---------------------------------------------------------------------------
+
+class TestStatusOverlay(unittest.TestCase):
+    def test_follows_host_resize_and_stays_top_right(self):
+        host = QWidget()
+        host.resize(640, 480)
+        overlay = StatusOverlay(host=host)
+        overlay.set_frame_ms(12.5)
+        overlay.set_channel("vertex_normal")
+        overlay.set_idle(False)
+        host.show()
+        _pump()
+        self.assertIn("12.50 ms", overlay.status_text())
+        self.assertIn("vertex_normal", overlay.status_text())
+        self.assertIn("ACTIVE", overlay.status_text())
+        self.assertTrue(overlay.is_top_right())
+        host.resize(1200, 900)
+        _pump()
+        self.assertTrue(overlay.is_top_right())
+        overlay.set_idle(True)
+        self.assertIn("IDLE", overlay.status_text())
+        self.assertLess(overlay.overlay_geometry()["y"], host.height() // 2)
+
+
+# ---------------------------------------------------------------------------
+# material editor
+# ---------------------------------------------------------------------------
+
+class TestMaterialEditor(unittest.TestCase):
+    def setUp(self):
+        self.app = _app()
+        self.controller = FakeController(9, materials=2)
+        self.tab = MaterialEditorTab(controller=self.controller)
+        self.tab.resize(700, 400)
+        self.tab.show()
+        _pump()
+        self.tab.refresh()
+        _pump()
+
+    def tearDown(self):
+        self.tab.deleteLater()
+        _pump()
+
+    def test_default_alpha_clip(self):
+        self.assertEqual(DEFAULT_ALPHA_CLIP, 0.333)
+        self.assertAlmostEqual(self.tab.alpha_clip(0), 0.333, places=6)
+        self.assertAlmostEqual(self.tab.clip_spin.value(), 0.333, places=6)
+        self.assertEqual(self.tab.clip_spin.singleStep(), 0.01)
+        self.assertEqual((self.tab.clip_spin.minimum(),
+                          self.tab.clip_spin.maximum()), (0.0, 1.0))
+
+    def test_lists_materials_with_usd_names(self):
+        self.assertEqual(self.tab.material_combo.count(), 2)
+        names = [m["name"] for m in self.tab.materials()]
+        self.assertTrue(all(n.startswith("/Tree_Fake/Materials/") for n in names))
+
+    def test_first_material_is_editable_without_reselecting(self):
+        # Regression: refresh() selected row 0, which was already current, so the
+        # combo signal never fired and _current stayed None; every spin box edit
+        # on the first material was silently dropped.
+        self.assertEqual(self.tab._current, 0)
+        self.tab.clip_spin.setValue(0.8)
+        _pump()
+        self.assertAlmostEqual(self.controller.materials()[0]["alpha_clip"], 0.8,
+                              places=6)
+        self.assertEqual(self.tab.current_material()["index"], 0)
+        # The form is populated for the initially selected material too.
+        self.assertEqual(self.tab.name_label.text(),
+                         self.controller.materials()[0]["name"])
+
+    def test_change_callback_fires(self):
+        seen = []
+        self.tab.material_changed.connect(lambda i, p: seen.append((i, dict(p))))
+        self.tab.select_material(1)
+        self.tab.set_alpha_clip(1, 0.7)
+        self.assertEqual(len(seen), 1)
+        index, payload = seen[0]
+        self.assertEqual(index, 1)
+        self.assertAlmostEqual(payload["alpha_clip"], 0.7, places=6)
+        # Controller is kept in sync.
+        self.assertAlmostEqual(self.controller.materials()[1]["alpha_clip"], 0.7,
+                              places=6)
+
+    def test_spinbox_edit_routes_to_controller(self):
+        self.tab.select_material(0)
+        _pump()
+        self.tab.clip_spin.setValue(0.55)
+        _pump()
+        self.assertAlmostEqual(self.controller.materials()[0]["alpha_clip"], 0.55,
+                              places=6)
+        self.assertIn((0, "alpha_clip", 0.55),
+                      [(i, k, round(v, 6)) for i, k, v in self.tab.change_log])
+
+    def test_value_clamped_to_unit_range(self):
+        self.tab.set_alpha_clip(0, 5.0)
+        self.assertEqual(self.tab.alpha_clip(0), 1.0)
+        self.tab.set_alpha_clip(0, -2.0)
+        self.assertEqual(self.tab.alpha_clip(0), 0.0)
+
+    def test_map_assignment_normalizes_kind(self):
+        self.assertEqual(normalize_kind("bc"), "base_color_map")
+        self.assertEqual(normalize_kind("base_color"), "base_color_map")
+        self.assertEqual(normalize_kind("NORMAL"), "normal_map")
+        with self.assertRaises(ValueError):
+            normalize_kind("roughness")
+        self.tab.apply_map(0, "bc", "C:/assets/Material/base_color.TGA")
+        self.tab.apply_map(0, "normal", "C:/assets/Material/normal.TGA")
+        material = self.tab.material(0)
+        self.assertEqual(material["base_color_map"], "C:/assets/Material/base_color.TGA")
+        self.assertEqual(material["normal_map"], "C:/assets/Material/normal.TGA")
+        # Backslashes are collapsed so presets stay JSON portable.
+        self.tab.apply_map(1, "bc", "C:\\assets\\Material\\tile.TGA")
+        self.assertEqual(self.tab.material(1)["base_color_map"],
+                         "C:/assets/Material/tile.TGA")
+        self.assertEqual(self.controller.materials()[1]["base_color_map"],
+                         "C:/assets/Material/tile.TGA")
+
+    def test_sanitize_rejects_non_ascii(self):
+        with self.assertRaises(ValueError):
+            sanitize_path("C:/tmp/\u00e9tamine.tga")
+
+    def test_unknown_material_raises(self):
+        with self.assertRaises(KeyError):
+            self.tab.apply_map(77, "bc", "x.png")
+
+    def test_preset_round_trip_is_ascii_json(self):
+        self.tab.apply_map(0, "bc", "C:/assets/base.png")
+        self.tab.set_alpha_clip(0, 0.42)
+        target = os.path.join(_TMP_DIR,
+                              "ui_preset_probe.json")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        try:
+            saved = self.tab.save_preset(target)
+            with open(saved, "rb") as handle:
+                raw = handle.read()
+            self.assertTrue(_is_ascii_bytes(raw))
+            other = MaterialEditorTab(controller=FakeController(9, materials=2))
+            other.refresh()
+            self.assertEqual(other.load_preset(saved), 2)
+            self.assertAlmostEqual(other.alpha_clip(0), 0.42, places=6)
+            self.assertEqual(other.material(0)["base_color_map"],
+                             "C:/assets/base.png")
+        finally:
+            if os.path.isfile(target):
+                os.remove(target)
+
+    def test_empty_state_disables_without_crash(self):
+        empty = MaterialEditorTab(controller=FakeController(4, materials=0))
+        empty.resize(500, 300)
+        empty.show()
+        _pump()
+        empty.refresh()
+        _pump()
+        self.assertEqual(empty.materials(), [])
+        self.assertFalse(empty.clip_spin.isEnabled())
+        self.assertFalse(empty.save_preset_button.isEnabled())
+        self.assertTrue(empty.hint.isVisibleTo(empty))
+        self.assertIn("No asset loaded", empty.hint.text())
+        # Editing an empty table must not explode.
+        self.assertFalse(empty.select_material(0))
+        empty.apply_preset_state({"version": 1, "materials": []})
+
+    def test_preset_version_guard(self):
+        target = os.path.join(_TMP_DIR,
+                              "ui_preset_bad.json")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        try:
+            with open(target, "w", encoding="ascii") as handle:
+                handle.write('{"version": 99, "materials": []}')
+            with self.assertRaises(ValueError):
+                self.tab.load_preset(target)
+        finally:
+            if os.path.isfile(target):
+                os.remove(target)
+
+
+# ---------------------------------------------------------------------------
+# integration inside the window
+# ---------------------------------------------------------------------------
+
+class TestWindowWiring(unittest.TestCase):
+    def setUp(self):
+        self.app = _app()
+        self.settings = _fresh_settings()
+        self.controller = FakeController(21)
+        self.renderer = FakeRenderer()
+        self.window = MainWindow(controller=self.controller,
+                                 settings=self.settings, restore_layout=False)
+        self.window.set_renderer(self.renderer)
+        self.window.open_path("C:/data/Tree_Yoshino_Cherry_01_D.atree")
+        self.window.resize(1280, 800)
+        self.window.show()
+        _pump(10)
+
+    def tearDown(self):
+        self.window.close()
+        self.settings.clear()
+        self.settings.sync()
+        _pump()
+
+    def test_graph_selection_drives_picker_and_viewport(self):
+        graph = self.window.hierarchy_tab().graph
+        graph.set_selected_nodes([8])
+        _pump()
+        self.assertEqual(self.window.selected_nodes, [8])
+        items = self.window.viewport_tab().render_items()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0][0], 8)
+        # The renderer saw a frame request after the selection.
+        self.assertGreater(self.renderer.render_count, 0)
+
+    def test_multi_selection_yields_one_item_per_node(self):
+        graph = self.window.hierarchy_tab().graph
+        graph.set_selected_nodes([8, 9, 10, 1])
+        _pump()
+        nodes = sorted(node for node, _c, _k in
+                       self.window.viewport_tab().render_items())
+        self.assertEqual(nodes, [1, 8, 9, 10])
+
+    def test_picker_choice_updates_render_items(self):
+        graph = self.window.hierarchy_tab().graph
+        graph.set_selected_nodes([8])
+        _pump()
+        picker = self.window.picker()
+        reps = self.controller.representations(8)
+        before = self.window.viewport_tab().render_items()[0]
+        self.assertTrue(picker.choose(8, 0))
+        _pump()
+        after = self.window.viewport_tab().render_items()[0]
+        self.assertEqual(after[0], 8)
+        self.assertNotEqual(after[1], before[1])
+        self.assertEqual(after[2], reps[0]["kind"])
+
+    def test_hiding_a_pair_removes_its_item(self):
+        graph = self.window.hierarchy_tab().graph
+        graph.set_selected_nodes([8, 9])
+        _pump()
+        self.assertEqual(len(self.window.viewport_tab().render_items()), 2)
+        node, cluster, _kind = self.window.viewport_tab().render_items()[0]
+        self.window.picker().set_pair_visible(node, cluster, False)
+        _pump()
+        remaining = self.window.viewport_tab().render_items()
+        self.assertEqual(len(remaining), 1)
+        self.assertNotEqual(remaining[0][1], cluster)
+
+    def test_picker_panel_is_hosted_in_hierarchy_tab(self):
+        tab = self.window.hierarchy_tab()
+        self.assertIsNotNone(tab.picker_widget())
+        self.assertIs(tab.picker_widget(), self.window.picker())
+        # Only the three contract tab kinds are registered.
+        kinds = set(t.split(":", 1)[0] for t in self.window.tab_ids())
+        self.assertTrue(kinds.issubset({"hierarchy", "viewport", "material"}))
+
+    def test_snapshot_is_json_friendly(self):
+        import json
+        self.window.set_selected_nodes([8, 9])
+        _pump()
+        self.window.set_layout_mode("grid")
+        _pump()
+        blob = json.dumps(self.window.snapshot(), sort_keys=True)
+        self.assertIn("hierarchy", blob.lower())
+        self.assertTrue(_is_ascii(blob))
+
+    def test_set_controller_rebinds_tabs(self):
+        replacement = FakeController(9)
+        self.window.set_controller(replacement)
+        _pump()
+        self.assertIs(self.window.controller, replacement)
+        self.assertEqual(self.window.hierarchy_tab().graph.scene_stats()["nodes"], 9)
+
+
+# ---------------------------------------------------------------------------
+# module hygiene
+# ---------------------------------------------------------------------------
+
+class TestModuleHygiene(unittest.TestCase):
+    UI_DIR = os.path.join(_PKG_ROOT, "atreeviewer", "ui")
+    OWNED = (
+        os.path.join(UI_DIR, "__init__.py"),
+        os.path.join(UI_DIR, "theme.py"),
+        os.path.join(UI_DIR, "facade.py"),
+        os.path.join(UI_DIR, "dock_manager.py"),
+        os.path.join(UI_DIR, "main_window.py"),
+        os.path.join(UI_DIR, "hierarchy_graph.py"),
+        os.path.join(UI_DIR, "representation_picker.py"),
+        os.path.join(UI_DIR, "viewport_tab.py"),
+        os.path.join(UI_DIR, "status_overlay.py"),
+        os.path.join(UI_DIR, "material_editor.py"),
+        os.path.join(_PKG_ROOT, "tests", "test_ui_docks.py"),
+    )
+
+    def test_all_owned_files_exist(self):
+        for path in self.OWNED:
+            self.assertTrue(os.path.isfile(path), path)
+
+    def test_all_owned_files_are_pure_ascii(self):
+        for path in self.OWNED:
+            with open(path, "rb") as handle:
+                raw = handle.read()
+            self.assertTrue(_is_ascii_bytes(raw),
+                            "non ASCII byte in {0}: {1}".format(
+                                path, _first_non_ascii(raw)))
+
+    def test_ui_package_has_no_hard_sibling_imports(self):
+        # Module scope only: lazy imports inside functions are allowed and used.
+        pattern = re.compile(
+            r"^(?:from|import)\s+atreeviewer\.(core|render|cli)", re.MULTILINE)
+        for entry in sorted(os.listdir(self.UI_DIR)):
+            if not entry.endswith(".py"):
+                continue
+            path = os.path.join(self.UI_DIR, entry)
+            with open(path, "r", encoding="utf-8") as handle:
+                source = handle.read()
+            self.assertIsNone(pattern.search(source),
+                              "hard sibling import in {0}".format(entry))
+
+    def test_future_annotations_everywhere(self):
+        for entry in sorted(os.listdir(self.UI_DIR)):
+            if not entry.endswith(".py"):
+                continue
+            path = os.path.join(self.UI_DIR, entry)
+            with open(path, "r", encoding="utf-8") as handle:
+                source = handle.read()
+            self.assertIn("from __future__ import annotations", source, entry)
+
+    def test_import_works_in_clean_subprocess(self):
+        script = (
+            "import sys\n"
+            "import atreeviewer.ui.main_window as mw\n"
+            "import atreeviewer.ui.viewport_tab, atreeviewer.ui.material_editor\n"
+            "bad = [m for m in sys.modules if m.startswith(('atreeviewer.core',"
+            "'atreeviewer.render','atreeviewer.cli'))]\n"
+            "assert not bad, bad\n"
+            "assert not any(m.startswith('wgpu') for m in sys.modules), 'wgpu pulled in'\n"
+            "print('OK', mw.DEFAULT_WIDTH, mw.DEFAULT_HEIGHT)\n"
+        )
+        env = dict(os.environ)
+        env["PYTHONPATH"] = _PKG_ROOT + os.pathsep + env.get("PYTHONPATH", "")
+        env["QT_QPA_PLATFORM"] = "offscreen"
+        result = subprocess.run([sys.executable, "-c", script],
+                                capture_output=True, text=True, env=env,
+                                timeout=120, cwd=_PKG_ROOT)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("OK 1280 800", result.stdout)
+
+
+def _overlaps(a, b) -> bool:
+    """True when two (x, y, w, h) rects share area; a 1px seam does not count."""
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    return (ax + 2 < bx + bw and bx + 2 < ax + aw
+            and ay + 2 < by + bh and by + 2 < ay + ah)
+
+
+def _is_ascii(text: str) -> bool:
+    try:
+        text.encode("ascii")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _is_ascii_bytes(raw: bytes) -> bool:
+    return all(byte < 128 for byte in raw)
+
+
+def _first_non_ascii(raw: bytes):
+    for index, byte in enumerate(raw):
+        if byte >= 128:
+            return (index, byte)
+    return None
+
+
+def main() -> int:
+    app = _app()
+    del app
+    os.makedirs(_TMP_DIR, exist_ok=True)
+    start = time.perf_counter()
+    suite = unittest.defaultTestLoader.loadTestsFromModule(
+        sys.modules[__name__])
+    runner = unittest.TextTestRunner(verbosity=2)
+    result = runner.run(suite)
+    elapsed = time.perf_counter() - start
+    _remove_temp_dir()
+    print("\nUI tests finished in {0:.2f} s (budget 25 s)".format(elapsed))
+    print("tests run: {0}  failures: {1}  errors: {2}  skipped: {3}".format(
+        result.testsRun, len(result.failures), len(result.errors),
+        len(result.skipped)))
+    if elapsed >= 25.0:
+        print("FAIL: over the time budget")
+        return 1
+    return 0 if result.wasSuccessful() else 1
+
+
+def _remove_temp_dir() -> None:
+    import shutil
+    if os.path.isdir(_TMP_DIR):
+        shutil.rmtree(_TMP_DIR, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
