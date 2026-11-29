@@ -29,12 +29,18 @@ than drawn black.
 
 ``DrawParams`` and ``FrameUniform`` are packed here so the byte layout lives
 in exactly one place, mirrored by ``shaders/common.wgsl``.
+
+``GeometryCache`` is bounded by a byte budget. Without one the cache grows with
+every distinct (geometry, transform) pair a session touches, and the largest
+asset fails with ``Not enough memory left`` long before the driver says so; see
+the budget notes next to ``GeometryCache.DEFAULT_MAX_BYTES``.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
+import os
 import weakref
 
 import numpy as np
@@ -98,13 +104,26 @@ class GpuGeometry:
     voxel_count: int = 0
     #: Box edge length the records carry, from ``voxel._center_size``.
     voxel_size: float = 0.0
+    #: Bytes this entry occupies in the device, the sum of the buffers it created.
+    #: ``GeometryCache`` uses it for the byte budget; it stays correct after the
+    #: buffers are destroyed, because it is an accounting figure, not a query.
+    byte_size: int = 0
 
     @property
     def is_voxel(self) -> bool:
         return self.kind == "voxel"
 
     def release(self) -> None:
-        """Destroy the GPU buffers. Safe to call more than once."""
+        """Destroy the GPU buffers. Safe to call more than once.
+
+        Only the owner that knows no submitted command still reads these buffers
+        may call this: a buffer destroyed while a submitted command references it
+        aborts the process inside ``wgpuQueueSubmit`` with a Rust panic
+        (``Buffer with 'atree-verts-N' label has been destroyed``), which no
+        Python handler can catch. ``GeometryCache`` therefore evicts by dropping
+        its own reference instead of calling this, and only ``release``/``clear``
+        -- explicit caller intent at a moment the caller controls -- destroy.
+        """
         for buffer in (self.vertex_buffer, self.index_buffer, self.voxel_buffer):
             if buffer is None:
                 continue
@@ -523,9 +542,25 @@ class GeometryCache:
     source, because ``id()`` alone is not a stable key: CPython hands the same
     address to the next object after the old one is collected, and the cache
     would otherwise serve one geometry's buffers to another.
+
+    The byte budget bounds how much device memory that identity map may hold.
+    An asset's representation set is far larger than any usable selection
+    history: measured on the biggest tree in the test corpus (2361 nodes, 1237
+    clusters), one uploaded node averages 10.5 MiB of buffers, a 256 node
+    selection already costs 2.1 GiB, and an unbounded cache was still holding
+    6.5 GiB after 638 of those 2361 nodes when the device started refusing new
+    buffers with ``GPUValidationError: Not enough memory left``. Extrapolated
+    over every node of that asset that is about 24 GiB. Eviction is LRU by
+    insertion order, which is the order the user touched the geometry in.
     """
 
-    def __init__(self, device: Any) -> None:
+    #: Default device bytes one cache may hold before it retires old entries.
+    #: One GiB keeps roughly a hundred clicks of the largest tree resident while
+    #: staying inside the memory a shared laptop GPU has to spare. A negative
+    #: budget means "no bound", which is what the audit measured the failure of.
+    DEFAULT_MAX_BYTES = 1 << 30
+
+    def __init__(self, device: Any, max_bytes: Optional[int] = None) -> None:
         self._device = device
         self._entries: Dict[Tuple[int, bytes], GpuGeometry] = {}
         self._stats = {
@@ -534,17 +569,96 @@ class GeometryCache:
             "stale": 0,
             "vertex_bytes": 0,
             "index_bytes": 0,
+            "evicted": 0,
+            "evicted_bytes": 0,
         }
+        self._live_bytes = 0
+        self._max_bytes = self._resolve_max_bytes(max_bytes)
+
+    @classmethod
+    def _resolve_max_bytes(cls, max_bytes: Optional[int]) -> Optional[int]:
+        """Turn the argument and the environment override into a byte ceiling.
+
+        Precedence is argument, then ``ATREEVIEWER_GPU_CACHE_BYTES``, then
+        ``DEFAULT_MAX_BYTES``. The value is bytes; a negative number unbounds the
+        cache so a benchmark can reproduce the old behaviour.
+        """
+        if max_bytes is None:
+            raw = str(os.environ.get("ATREEVIEWER_GPU_CACHE_BYTES", "")).strip()
+            if raw:
+                try:
+                    max_bytes = int(raw, 0)
+                except ValueError:
+                    max_bytes = None
+        if max_bytes is None:
+            max_bytes = cls.DEFAULT_MAX_BYTES
+        value = int(max_bytes)
+        return None if value < 0 else max(0, value)
 
     @property
     def device(self) -> Any:
         return self._device
 
+    @property
+    def max_bytes(self) -> Optional[int]:
+        """Byte ceiling in force, or ``None`` when the cache is unbounded."""
+        return self._max_bytes
+
+    @property
+    def live_bytes(self) -> int:
+        """Bytes held by the entries currently in the cache."""
+        return self._live_bytes
+
     def stats(self) -> Dict[str, int]:
         """Counters plus the live entry count, for the CLI stats command."""
         out = dict(self._stats)
         out["entries"] = len(self._entries)
+        out["live_bytes"] = self._live_bytes
+        out["max_bytes"] = -1 if self._max_bytes is None else self._max_bytes
         return out
+
+    def _touch(self, key: Tuple[int, bytes]) -> None:
+        """Move an existing key to the most recent end of the insertion order."""
+        entry = self._entries.pop(key)
+        self._entries[key] = entry
+
+    def _evict(self, protect_newest: bool = False) -> int:
+        """Retire least recently used entries until the byte budget is met.
+
+        Returns how many entries were retired. ``protect_newest`` keeps the entry
+        the caller just uploaded resident even when it alone is larger than the
+        budget, because the alternative is evicting the selection the user is
+        looking at before it can be drawn.
+
+        Retiring means dropping the cache's reference only; the buffers are not
+        destroyed here. That is deliberate and measured: destroying a buffer a
+        submitted command still references aborts the process inside
+        ``wgpuQueueSubmit`` with an uncatchable Rust panic. The entry is reclaimed
+        when the last holder lets it go, so an in-flight frame finishes drawing it.
+        """
+        if self._max_bytes is None:
+            return 0
+        newest = None  # type: Optional[Tuple[int, bytes]]
+        if protect_newest and self._entries:
+            newest = next(reversed(self._entries))
+        retired = 0
+        while self._live_bytes > self._max_bytes:
+            victim = None
+            # Insertion order is the use order, so the first key that is not the
+            # protected one is the least recently used one.
+            for key in self._entries:
+                if key == newest:
+                    continue
+                victim = key
+                break
+            if victim is None:
+                break
+            entry = self._entries.pop(victim)
+            self._live_bytes -= entry.byte_size
+            self._stats["evicted"] += 1
+            self._stats["evicted_bytes"] += entry.byte_size
+            retired += 1
+        return retired
 
     def upload(self, geo: Any, transform: np.ndarray) -> GpuGeometry:
         """Return the ``GpuGeometry`` for ``geo`` at ``transform``.
@@ -553,17 +667,27 @@ class GeometryCache:
         so a hit is only accepted when the stored owner still resolves to this
         exact object. Without that check a short lived geometry would inherit
         the buffers of an unrelated cluster that happened to use the same id.
+
+        A new entry is placed at the most recent end of the LRU order and may
+        retire older entries to stay inside the byte budget; a hit only refreshes
+        the order, because the budget was already satisfied. A device that
+        refuses the allocation raises out of this method before the entry is
+        stored, so ``live_bytes`` never counts buffers the cache does not own.
+        The buffers made before the failure are only held by this frame, and
+        wgpu-py releases them once the exception's traceback is cleared.
         """
         matrix = np.ascontiguousarray(np.asarray(transform, np.float32).reshape(4, 4))
         key = (id(geo), matrix.tobytes())
         hit = self._entries.get(key)
         if hit is not None and hit.owner is not None and hit.owner() is not geo:
             self._entries.pop(key, None)
+            self._live_bytes -= hit.byte_size
             hit.release()
             self._stats["stale"] += 1
             hit = None
         if hit is not None:
             self._stats["hits"] += 1
+            self._touch(key)
             return hit
 
         block, indices, meta = build_vertex_block(geo)
@@ -616,6 +740,15 @@ class GeometryCache:
         notes.extend(geo_notes)
 
         bounds = np.asarray(getattr(geo, "bounds", np.zeros((2, 3), np.float32)), np.float32)
+        # Exact allocation sizes, the same expressions used at create_buffer time,
+        # so the budget tracks what the device actually holds and not an estimate.
+        byte_size = 0
+        if vertex_buffer is not None:
+            byte_size += max(4, int(block.nbytes))
+        if index_buffer is not None:
+            byte_size += max(4, int(indices.nbytes))
+        if voxel_buffer is not None:
+            byte_size += max(16, int(records.nbytes))
         entry = GpuGeometry(
             cluster=int(getattr(geo, "cluster", -1)),
             kind=str(getattr(geo, "kind", "mesh")),
@@ -635,11 +768,14 @@ class GeometryCache:
             voxel_buffer=voxel_buffer,
             voxel_count=voxel_count,
             voxel_size=voxel_size,
+            byte_size=byte_size,
         )
         self._entries[key] = entry
+        self._live_bytes += byte_size
         self._stats["uploads"] += 1
         self._stats["vertex_bytes"] += int(block.nbytes)
         self._stats["index_bytes"] += int(indices.nbytes)
+        self._evict(protect_newest=True)
         return entry
 
     def release(self, geo: Any, transform: Optional[np.ndarray] = None) -> None:
@@ -664,6 +800,7 @@ class GeometryCache:
         for key in keys:
             entry = self._entries.pop(key, None)
             if entry is not None:
+                self._live_bytes -= entry.byte_size
                 entry.release()
 
     def clear(self) -> None:
@@ -671,6 +808,7 @@ class GeometryCache:
         for entry in self._entries.values():
             entry.release()
         self._entries.clear()
+        self._live_bytes = 0
 
     def __len__(self) -> int:
         return len(self._entries)
