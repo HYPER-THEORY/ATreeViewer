@@ -2357,6 +2357,57 @@ class MaterialsTest(unittest.TestCase):
             self.assertEqual([reloaded.double_sided(i) for i in range(2)], [True, True])
             self.assertEqual(reloaded, table)
 
+    def test_set_double_sided_is_the_edit_entry_point(self):
+        # type: () -> None
+        names = ["/Tree/Materials/TwoSided_Material", "/Tree/Materials/Tileable_Material"]
+        table = MaterialTable(names)
+        self.assertEqual([table.double_sided(i) for i in range(2)], [True, False])
+        # The CLI verb and the UI checkbox must be able to turn a name derived True
+        # off, and the name rule must never bring it back.
+        self.assertIs(table.set_double_sided(0, False), False)
+        self.assertIs(table.double_sided(0), False)
+        self.assertIs(table.materials[0].double_sided, False)
+        self.assertIs(list(table)[0].double_sided, False)
+        self.assertIs(table.params(0).double_sided, False)
+        self.assertIs(table[0], table.params(0))
+        self.assertIs(table.set_double_sided(1, True), True)
+        self.assertIs(table.double_sided(1), True)
+        self.assertIs(table.materials[1].double_sided, True)
+        # The stored value is explicit, so neither a rebuild over the same names nor a
+        # preset round trip can lose the edit, and a neighbouring set_params leaves it.
+        rebuilt = MaterialTable.from_dict(json.loads(json.dumps(table.to_dict())))
+        self.assertEqual([rebuilt.double_sided(i) for i in range(2)], [False, True])
+        self.assertEqual(rebuilt, table)
+        table.set_params(0, MaterialParams())
+        self.assertEqual([table.double_sided(i) for i in range(2)], [True, True])
+        self.assertIs(table.set_double_sided(0, False), False)
+        with tempfile.TemporaryDirectory(prefix="atree_ds_set_") as tmp:
+            again = MaterialTable.load_preset(table.save_preset(Path(tmp) / "ds.json"))
+            self.assertEqual([again.double_sided(i) for i in range(2)], [False, True])
+        # Clearing the answer hands the row back to the name rule.
+        self.assertIs(table.set_double_sided(0, None), True)
+        self.assertIs(table.double_sided(0), True)
+        # A numpy bool is the same answer, because a caller may read one out of a
+        # structured array before handing it over.
+        self.assertIs(table.set_double_sided(1, np.bool_(False)), False)
+        self.assertEqual([table.double_sided(i) for i in range(2)], [True, False])
+        for index in (2, -1, 99):
+            with self.assertRaises(AtreeFormatError) as caught:
+                table.set_double_sided(index, True)
+            message = str(caught.exception)
+            self.assertTrue(message.isascii(), message)
+            self.assertNotIn("\n", message)
+            self.assertEqual(message, "material index %d out of range 0..1" % index)
+        for value in ("on", [True], {"v": 1}):
+            with self.assertRaises(AtreeFormatError):
+                table.set_double_sided(0, value)
+        # Nothing was damaged by the refused calls, and the table stays iterable in the
+        # exact size dev2 uploads, which is the surviving guarantee of contract 10.4.
+        self.assertEqual([table.double_sided(i) for i in range(2)], [True, False])
+        self.assertEqual(len(table), len(list(table)))
+        self.assertEqual(len(table), len(table.materials))
+        self.assertEqual(len(table), len(names))
+
     def test_from_dicts_accepts_every_key_alias(self):
         # type: () -> None
         rows = [
@@ -2622,6 +2673,12 @@ class CameraTest(unittest.TestCase):
 class HygieneTest(unittest.TestCase):
     """Rules that hold without loading any asset."""
 
+    #: The documents written by this branch. The repo wide ASCII rule belongs to
+    #: ``tools/check_ascii.py``, which the integration gate runs over every text file,
+    #: so this suite only has to guard its own sources: another owner's document must
+    #: not turn the core tests red here, and a widened set only costs wall clock.
+    OWNED_DOCS = ("ARCHITECTURE.md", "FORMAT.md")
+
     def owned_files(self):
         # type: () -> list
         root = ROOT / "atreeviewer"
@@ -2651,15 +2708,24 @@ class HygieneTest(unittest.TestCase):
         # type: () -> None
         targets = self.owned_files() + [Path(__file__)]
         targets += [
-            doc for doc in sorted((ROOT / "docs").glob("*.md")) if doc.is_file()
+            ROOT / "docs" / name
+            for name in self.OWNED_DOCS
+            if (ROOT / "docs" / name).is_file()
         ]
         for path in targets:
             raw = path.read_bytes()
-            bad = [index for index, byte in enumerate(raw) if byte > 127]
-            if bad:
+            # max() is the C level scan, so a clean file costs one pass. Only a file
+            # that actually fails pays for locating the offending byte.
+            if max(raw, default=0) > 127:
+                offset = next(i for i, b in enumerate(raw) if b > 127)
                 self.fail(
-                    "%s holds %d non ASCII bytes, first at offset %d"
-                    % (path.name, len(bad), bad[0])
+                    "%s holds %d non ASCII bytes, first at offset %d line %d"
+                    % (
+                        path.name,
+                        sum(1 for b in raw if b > 127),
+                        offset,
+                        raw.count(b"\n", 0, offset) + 1,
+                    )
                 )
             raw.decode("ascii")
 
