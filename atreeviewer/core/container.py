@@ -296,8 +296,11 @@ class ContainerHeader(object):
             int(c) * s for c, s in zip(self.counts, ARRAY_ELEMENT_SIZES)
         )
         if expected != self.payload_size:
+            # Both numbers carry the unit: the two values are the promised payload
+            # size and the byte total the array table adds up to, and a reader that
+            # only sees bare integers cannot tell which one the file disagrees with.
             raise AtreeFormatError(
-                "payload_size %d does not match the array table, which needs %d"
+                "payload_size %d bytes does not match the array table, which needs %d bytes"
                 % (self.payload_size, expected)
             )
         if self.counts[0] > MAX_MATERIAL_NAME_BLOB:
@@ -386,7 +389,7 @@ def decompress_payload(header, tail):
         data = tail
     if len(data) < header.payload_size:
         raise AtreeFormatError(
-            "payload is %d bytes, header promises %d"
+            "payload holds %d bytes, header promises %d bytes"
             % (len(data), header.payload_size)
         )
     payload = np.frombuffer(data[: header.payload_size], dtype=np.uint8)
@@ -425,7 +428,10 @@ def array_views(payload, header):
     views = {}  # type: Dict[str, np.ndarray]
     for span in header.spans:
         if span.byte_end > payload.nbytes:
-            raise AtreeFormatError("array %s runs past the payload end" % span.name)
+            raise AtreeFormatError(
+                "array %s needs %d bytes at offset %d, the payload holds %d bytes"
+                % (span.name, span.byte_size, span.byte_offset, payload.nbytes)
+            )
         dtype = dtypes[span.name]
         count = span.count
         if dtype.itemsize != span.element_size:
