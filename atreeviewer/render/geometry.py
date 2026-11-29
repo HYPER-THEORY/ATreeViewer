@@ -389,6 +389,7 @@ def pack_frame_uniform(
     alpha_clip: float,
     two_sided: int = 0,
     mip: int = 0,
+    color_mode: int = 0,
     light_dir: Tuple[float, float, float] = (0.466, 0.744, 0.478),
     light_color: Tuple[float, float, float] = (0.82, 0.82, 0.78),
     ambient: Tuple[float, float, float] = (0.28, 0.28, 0.30),
@@ -418,6 +419,9 @@ def pack_frame_uniform(
     ints[50] = int(mip) & 0xFFFFFFFF
     ints[51] = int(two_sided) & 1
     block[52] = np.float32(alpha_clip)
+    # Slot 53 is the vertex color sub mode: 0 raw, 1 semantic (alpha is the
+    # voxel builder NDF anisotropy). It was a pad word in the first draft.
+    ints[53] = int(color_mode) & 0xFFFFFFFF
     return block
 
 

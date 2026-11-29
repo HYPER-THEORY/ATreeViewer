@@ -154,3 +154,52 @@ def describe_channels(resource_like_flags) -> list:
             }
         )
     return rows
+
+
+# ---------------------------------------------------------------------------
+# Backend and overlay capability tables (contract section 4, decisions round)
+# ---------------------------------------------------------------------------
+
+#: Vertex color sub modes for ``ViewerRenderer.set_vertex_color_mode``.
+COLOR_MODES = ("raw", "semantic")
+
+#: The debug overlay layers the viewport is expected to offer. Names are public
+#: API for the UI and the CLI ``debug`` command; see ``debug_layers``.
+DEBUG_LAYER_NAMES = (
+    "bvh_box",
+    "lod_sphere",
+    "cluster_bounds",
+    "mip_label",
+    "selection_hull",
+)
+
+#: Voxel backends that exist in this build. ``boxes`` is the CPU box expansion
+#: in ``render/voxel.py``; ``compute`` is the screen cell software rasterizer in
+#: ``render/voxel_compute.py`` and is only listed once that module imports.
+VOXEL_BACKEND_NAMES = ("boxes", "compute")
+
+
+def voxel_backends() -> list:
+    """Return the voxel rasterization backends available on this device.
+
+    ``render/voxel_compute.py`` needs ``max-compute-workgroup-size-x`` plus a
+    storage write, so a backend that exists in source but cannot run on the
+    active adapter is left out rather than offered and failing later.
+    """
+    ready = ["boxes"]
+    try:
+        from atreeviewer.render import voxel_compute  # noqa: F401
+    except Exception:
+        return ready
+    ready.append("compute")
+    return ready
+
+
+def debug_layers() -> list:
+    """Return the debug overlay layer names, in the order the UI lists them."""
+    return list(DEBUG_LAYER_NAMES)
+
+
+def color_modes() -> list:
+    """Return the supported vertex color sub mode names."""
+    return list(COLOR_MODES)

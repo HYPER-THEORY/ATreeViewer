@@ -551,6 +551,105 @@ class RenderChannelTest(unittest.TestCase):
             "material alpha_clip 0 should fall back to the frame threshold",
         )
 
+    def test_alpha_clip_only_applies_to_the_material_channels(self):
+        """Confirmed decisions: attribute channels ignore the clip threshold.
+
+        ``shade``, ``base_color`` and ``detailed_normal`` read a material map, so
+        they discard fragments under the threshold. ``vertex_normal``,
+        ``vertex_tangent``, ``vertex_color`` and ``uv0..uv3`` are diagnostics and
+        must paint every covered pixel fully, otherwise a clipped asset hides its
+        own attributes.
+        """
+        ramp = _alpha_ramp_geometry(cluster=15)
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        item = RenderItem(
+            geo=_STATE["renderer"].geometry_cache.upload(ramp, ident),
+            node=15, cluster=15,
+        )
+        materials = _fake.material_table(count=1, alpha_clip=0.0)
+        cleared = {}
+        for name in ("shade", "base_color", "detailed_normal", "vertex_normal",
+                     "vertex_color", "uv0"):
+            pixels = render_plane(
+                name, background=False, items=[item], materials=materials,
+                alpha_clip=0.9,
+            )
+            cleared[name] = int(np.count_nonzero(pixels[..., 3] == 0))
+        for name in ("shade", "base_color", "detailed_normal"):
+            self.assertGreater(
+                cleared[name], 100,
+                "%s must clip: %s" % (name, cleared),
+            )
+        for name in ("vertex_normal", "vertex_color", "uv0"):
+            self.assertEqual(
+                cleared[name], 0,
+                "%s must ignore alpha clipping: %s" % (name, cleared),
+            )
+
+    def test_vertex_color_modes_switch_the_encoding(self):
+        """``set_vertex_color_mode`` toggles raw and semantic without a reload."""
+        renderer = _STATE["renderer"]
+        self.assertEqual(renderer.vertex_color_mode(), "raw", "default is raw")
+        self.assertEqual(channels.color_modes(), ["raw", "semantic"])
+        with self.assertRaises(ValueError):
+            renderer.set_vertex_color_mode("luminance")
+        self.assertEqual(renderer.vertex_color_mode(), "raw")
+        kwargs = dict(
+            background=False,
+            items=[_STATE["cube_item"]],
+            camera=_STATE["cube_camera"],
+        )
+        try:
+            raw = render_plane("vertex_color", **kwargs)
+            self.assertEqual(renderer.stats()["vertex_color_mode"], "raw")
+            renderer.set_vertex_color_mode("semantic")
+            self.assertEqual(renderer.vertex_color_mode(), "semantic")
+            semantic = render_plane("vertex_color", **kwargs)
+            self.assertEqual(renderer.stats()["vertex_color_mode"], "semantic")
+        finally:
+            renderer.set_vertex_color_mode("raw")
+        restored = render_plane("vertex_color", **kwargs)
+        self.assertEqual(raw.shape, semantic.shape)
+        self.assertEqual(semantic.shape, (HEIGHT, WIDTH, 4))
+        covered = raw[..., 3] > 0
+        self.assertGreater(int(np.count_nonzero(covered)), 2000, "the cube did not draw")
+        # Every pixel the geometry reaches stays fully opaque in both modes: the
+        # alpha channel is coverage here, not the stored vertex alpha.
+        self.assertEqual(int(np.count_nonzero(raw[..., 3][covered] < 255)), 0)
+        self.assertEqual(int(np.count_nonzero(semantic[..., 3][covered] < 255)), 0)
+        changed = int(np.count_nonzero(np.any(raw != semantic, axis=2) & covered))
+        self.assertGreater(changed, 200, "the semantic mode changed nothing")
+        self.assertEqual(
+            int(np.count_nonzero((raw[..., 3] > 0) != (semantic[..., 3] > 0))), 0,
+            "the modes disagreed about which pixels the geometry covers",
+        )
+        self.assertTrue(
+            np.array_equal(restored, raw), "raw did not restore the exact frame",
+        )
+
+    def test_backend_and_overlay_capability_tables(self):
+        """The UI builds its toggles from these, so they must be honest lists."""
+        backends = channels.voxel_backends()
+        self.assertIsInstance(backends, list)
+        self.assertIn("boxes", backends)
+        for name in backends:
+            self.assertTrue(name.isascii() and name, "backend name is not usable")
+        # A backend that cannot run must not be advertised: voxel_compute.py is
+        # not part of this deliverable, so only boxes may appear.
+        self.assertFalse(
+            "compute" in backends and not os.path.isfile(
+                os.path.join(_ROOT, "atreeviewer", "render", "voxel_compute.py")
+            ),
+            "compute was advertised without a module behind it",
+        )
+        layers = channels.debug_layers()
+        self.assertEqual(
+            layers,
+            ["bvh_box", "lod_sphere", "cluster_bounds", "mip_label", "selection_hull"],
+            "the overlay layer names are public API",
+        )
+        self.assertEqual(layers, channels.debug_layers(), "the order must be stable")
+
     # -- voxel expansion --------------------------------------------------
 
     def test_voxel_box_expansion(self):
@@ -749,6 +848,18 @@ class RenderChannelTest(unittest.TestCase):
         self.assertEqual(final["uploads"], uploads + 1, "release must not re-upload")
         fresh = renderer.geometry_cache.upload(_STATE["cube"], ident)
         self.assertIsNot(fresh, again, "the released entry was not really dropped")
+        # The release above destroyed the buffers the shared item points at, so
+        # hand the live entry back. Without this every later case (name order)
+        # that draws _STATE["cube_item"] renders an empty frame.
+        _STATE["cube_item"].geo = fresh
+        drawn = render_plane(
+            "vertex_color", background=False, items=[_STATE["cube_item"]],
+            camera=_STATE["cube_camera"],
+        )
+        self.assertGreater(
+            int(np.count_nonzero(drawn[..., 3] > 0)), 2000,
+            "the restored cube item does not draw after re-upload",
+        )
 
     def test_geometry_cache_detects_a_recycled_id(self):
         """A reused address must not inherit another geometry's buffers.

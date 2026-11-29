@@ -33,7 +33,7 @@ struct FrameUniform {
     mip: u32,                // texture mip level used by map sampling
     two_sided: u32,          // 1 flips normals toward the viewer
     alpha_clip: f32,         // fallback threshold when the material has none
-    pad0: f32,
+    color_mode: u32,         // 0 raw vertex color, 1 semantic (a = NDF anisotropy)
     pad1: f32,
     pad2: f32,
 };
@@ -239,7 +239,14 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     let alpha = vertex_alpha * map_alpha * material_alpha;
 
     let clip = select(frame.alpha_clip, mat.alpha_clip, mat.alpha_clip > 0.0);
-    if (alpha < clip) {
+    // Only the material channels are clipped: shade lights the maps, base_color
+    // and detailed_normal sample them. The attribute channels (vertex_normal,
+    // vertex_tangent, vertex_color, uv0..uv3) must ignore the threshold so an
+    // alpha clipped asset still shows all of its surface.
+    let clipped = frame.channel == CH_SHADE
+        || frame.channel == CH_BASE_COLOR
+        || frame.channel == CH_DETAILED_NORMAL;
+    if (clipped && alpha < clip) {
         discard;
     }
 
@@ -272,10 +279,17 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
         }
         out = vec4<f32>(tangent.xyz * 0.5 + 0.5, alpha);
     } else if (frame.channel == CH_VERTEX_COLOR) {
-        if (draw.has_color > 0u) {
+        if (draw.has_color == 0u) {
+            out = vec4<f32>(vec3<f32>(0.0), alpha);
+        } else if (frame.color_mode == 0u) {
+            // raw: the stored RGBA, nothing derived.
             out = vec4<f32>(v.color.rgb, alpha);
         } else {
-            out = vec4<f32>(vec3<f32>(0.0), alpha);
+            // semantic: the color is dimmed and the a channel, which the voxel
+            // builder stores as the NDF anisotropy, is drawn in its own blue
+            // lane so the two values cannot be confused.
+            out = vec4<f32>(v.color.rgb * vec3<f32>(0.6, 0.6, 0.15)
+                            + vec3<f32>(0.0, 0.0, v.color.a), alpha);
         }
     } else if (frame.channel >= CH_UV0 && frame.channel <= CH_UV3) {
         let uv_index = frame.channel - CH_UV0;
@@ -296,6 +310,11 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
                              frame.light_color.rgb, frame.ambient.rgb);
         }
         out = vec4<f32>(shaded, alpha);
+    }
+    if (!clipped) {
+        // The attribute channels are diagnostics: full opacity, so a partially
+        // transparent material still paints every one of its pixels.
+        out.a = 1.0;
     }
     return out;
 }

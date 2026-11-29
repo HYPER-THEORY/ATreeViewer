@@ -223,6 +223,7 @@ class ViewerRenderer:
         self._background_enabled = True
         self._two_sided_default = 0
         self._mip = 0
+        self._color_mode = 0
 
         self._frame_block = pack_frame_uniform(
             self._camera["view"],
@@ -233,6 +234,7 @@ class ViewerRenderer:
             self._alpha_clip,
             two_sided=self._two_sided_default,
             mip=self._mip,
+            color_mode=self._color_mode,
         )
         self._frame_buffer = device.create_buffer(
             label="atree-frame",
@@ -430,6 +432,7 @@ class ViewerRenderer:
             self._alpha_clip,
             two_sided=self._two_sided_default,
             mip=self._mip,
+            color_mode=self._color_mode,
         )
         self._queue.write_buffer(self._frame_buffer, 0, self._frame_block.tobytes())
         self._build_pipelines()
@@ -560,8 +563,25 @@ class ViewerRenderer:
             self._alpha_clip,
             two_sided=self._two_sided_default,
             mip=self._mip,
+            color_mode=self._color_mode,
         )
         self._queue.write_buffer(self._frame_buffer, 0, self._frame_block.tobytes())
+
+    def set_vertex_color_mode(self, mode: str) -> None:
+        """Vertex color sub mode, ``"raw"`` or ``"semantic"``.
+
+        ``raw`` shows the stored RGBA as is. ``semantic`` treats ``a`` as the NDF
+        anisotropy the voxel builder writes and draws it in its own lane, so the
+        two values are not confused. Anything else raises ``ValueError``.
+        """
+        name = str(mode).strip().lower()
+        if name not in ("raw", "semantic"):
+            raise ValueError("vertex color mode must be raw or semantic")
+        self._color_mode = 0 if name == "raw" else 1
+        self._write_frame()
+
+    def vertex_color_mode(self) -> str:
+        return "raw" if self._color_mode == 0 else "semantic"
 
     def set_materials(self, table: Any, roots: Optional[List[str]] = None) -> None:
         """Upload material parameters and maps, then rebuild the draw list."""
@@ -941,6 +961,7 @@ class ViewerRenderer:
                 "last_submit_ms": round(self._last_submit_ms, 3),
                 "channel": self._channel,
                 "channel_code": self._channel_code,
+                "vertex_color_mode": self.vertex_color_mode(),
                 "sample_format": self._sample_format,
                 "srgb_target": bool(self._srgb_target),
                 "alpha_clip": self._alpha_clip,
