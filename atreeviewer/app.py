@@ -66,7 +66,9 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
-from .ui.main_window import DEFAULT_HEIGHT, DEFAULT_WIDTH, MainWindow
+from .ui.main_window import (
+    DEFAULT_HEIGHT, DEFAULT_WIDTH, LOAD_AWAIT_MS, MainWindow,
+)
 from .ui.theme import apply_theme
 
 #: Exit codes, chosen so a caller can tell "no Qt" from "no controller".
@@ -303,7 +305,10 @@ def run_gui(argv: Optional[Sequence[str]] = None) -> int:
     Accepts the argument list dev4's ``__main__`` hands over (``--load FILE`` or
     empty), so ``python -m atreeviewer`` reaches exactly this function.  The file
     is opened by the window, not by the controller, so the docks and tabs are
-    built by the same code path the Load button uses.
+    built by the same code path the Load button uses -- and, per CONTRACT.md
+    section 5, the decode itself runs on the controller's worker thread while the
+    event loop below is already turning, so ``--load`` cannot freeze the very
+    window it is meant to fill.
     """
     parser = build_parser()
     args, unknown = parser.parse_known_args(list(argv) if argv is not None else None)
@@ -322,6 +327,10 @@ def run_gui(argv: Optional[Sequence[str]] = None) -> int:
 
     window = make_window(controller, args.width, args.height)
     if args.load:
+        # Entry point 3 of 3 (command line start).  The load is started here and
+        # finished by the event loop below, exactly like a menu load or a drop, so a
+        # person who passed --load sees the window first and the asset when it is
+        # decoded instead of getting a frozen shell.
         window.open_path(args.load)
     if error:
         window.report_status(error)
@@ -375,12 +384,17 @@ def launch_once(argv: Optional[Sequence[str]] = None,
         "controller": controller,
         "error": error,
         "size": (int(args.width), int(args.height)),
+        # The background loading report, empty when no controller could be built.
+        "load": {},
     }
     if controller is None:
         return result
     window = make_window(controller, args.width, args.height, settings=settings)
     if args.load:
-        window.open_path(args.load)
+        # Same background load as a real start; this caller never enters exec(), so the
+        # readiness poll is driven by hand for a bounded time and the outcome is part of
+        # the report below.  The decoding is still the controller worker thread's.
+        window.open_path(args.load, wait_ms=LOAD_AWAIT_MS)
     if error:
         window.report_status(error)
     if args.layout:
@@ -388,6 +402,7 @@ def launch_once(argv: Optional[Sequence[str]] = None,
     result["window"] = window
     result["error"] = window.last_error() or error
     result["messages"] = window.status_messages()
+    result["load"] = window.load_state()
     return result
 
 
