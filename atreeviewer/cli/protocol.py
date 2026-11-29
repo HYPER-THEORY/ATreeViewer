@@ -1,0 +1,221 @@
+"""Command grammar and JSON reply envelope for the ATreeViewer CLI.
+
+Owner: dev4. Contract section 6: ``python -m atreeviewer.cli --json-stdio`` reads
+one command per line from stdin and writes exactly one JSON object per line to
+stdout. Anything that is not part of the envelope goes to stderr.
+
+The tokenizer accepts double quoted arguments so Windows paths and material
+names with spaces survive, and an unquoted semicolon separates several commands
+on one input line, which makes one shot invocations readable.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+# Contract section 6 grammar. Kept as data so help output and tests agree.
+COMMANDS: Tuple[Tuple[str, str, str], ...] = (
+    ("ping", "", "liveness check, returns the process time"),
+    ("load", "<path>", "parse an .atree file and reset the session"),
+    ("info", "", "container header and array table of the loaded asset"),
+    ("nodes", "[limit]", "node list with children, instance and representation count"),
+    ("representations", "<node>", "representations of one node, coarse voxel to mesh"),
+    ("select", "<node...>", "replace the selection, no argument clears it"),
+    ("unselect", "<node...>", "remove nodes from the selection"),
+    ("pick", "[node] [index-or-label]", "choose the representation drawn for a node, defaults to the finest one"),
+    ("channel", "[name]", "read or set the visualization channel"),
+    ("camera", "fit|orbit <dx> <dy>|pan <dx> <dy>|zoom <delta>", "drive the orbit camera"),
+    ("render", "<width> <height> [png_path]", "draw one frame offscreen"),
+    ("material", "list | <index> map <bc|normal> <path> | <index> alpha_clip <value>", "material editing"),
+    ("tab", "new <hierarchy|viewport|material> [title] | list | hide <index> | show <index>", "tab model"),
+    ("layout", "<tabs|split_h|split_v|grid>", "dock layout mode"),
+    ("stats", "", "session counters, timings and active backends"),
+    ("help", "[command]", "grammar summary"),
+    ("quit", "", "leave the REPL"),
+)
+
+COMMAND_NAMES = tuple(name for name, _usage, _doc in COMMANDS)
+
+TABS = ("hierarchy", "viewport", "material")
+LAYOUTS = ("tabs", "split_h", "split_v", "grid")
+CHANNELS = (
+    "shade",
+    "vertex_normal",
+    "vertex_tangent",
+    "vertex_color",
+    "uv0",
+    "uv1",
+    "uv2",
+    "uv3",
+    "base_color",
+    "detailed_normal",
+)
+
+ENVELOPE_KEYS = ("ok", "cmd", "data", "ms", "err")
+
+
+class CommandError(Exception):
+    """Raised for a malformed command line; reported through err, never a crash."""
+
+
+class Command(object):
+    __slots__ = ("name", "args", "raw")
+
+    def __init__(self, name: str, args: Sequence[str], raw: str) -> None:
+        self.name = name
+        self.args = list(args)
+        self.raw = raw
+
+    def __repr__(self) -> str:
+        return "Command(%s, %r)" % (self.name, self.args)
+
+    def int_at(self, index: int, what: str) -> int:
+        try:
+            return int(self.args[index])
+        except (IndexError, ValueError):
+            raise CommandError("%s needs an integer %s" % (self.name, what))
+
+    def float_at(self, index: int, what: str) -> float:
+        try:
+            return float(self.args[index])
+        except (IndexError, ValueError):
+            raise CommandError("%s needs a number %s" % (self.name, what))
+
+    def require(self, count: int) -> None:
+        if len(self.args) < count:
+            raise CommandError("%s needs at least %d argument(s)" % (self.name, count))
+
+    def rest(self, start: int) -> str:
+        """Arguments from start on, joined back into one raw string."""
+        return " ".join(self.args[start:])
+
+
+def tokenize(text: str) -> List[str]:
+    """Split one command into tokens.
+
+    Only double quotes group, and they are literal-free: backslashes pass through
+    untouched so a Windows path can be pasted without escaping. A quote character
+    is not legal in the paths and labels this grammar accepts.
+    """
+    tokens: List[str] = []
+    current: List[str] = []
+    quoted = False
+    started = False
+    for ch in text:
+        if ch == '"':
+            quoted = not quoted
+            started = True
+            continue
+        if ch.isspace() and not quoted:
+            if started:
+                tokens.append("".join(current))
+                current = []
+                started = False
+            continue
+        current.append(ch)
+        started = True
+    if quoted:
+        raise CommandError("unbalanced quote in command line")
+    if started:
+        tokens.append("".join(current))
+    return tokens
+
+
+def split_lines(text: str) -> List[str]:
+    """Split on unquoted semicolons so several commands fit on one input line."""
+    parts: List[str] = []
+    current: List[str] = []
+    quoted = False
+    for ch in text:
+        if ch == '"':
+            quoted = not quoted
+        if ch == ";" and not quoted:
+            parts.append("".join(current))
+            current = []
+            continue
+        current.append(ch)
+    parts.append("".join(current))
+    return [part for part in parts if part.strip()]
+
+
+def parse(text: str) -> List[Command]:
+    """Parse one input line into zero or more commands."""
+    commands: List[Command] = []
+    for chunk in split_lines(text):
+        tokens = tokenize(chunk)
+        if not tokens:
+            continue
+        name = tokens[0]
+        if name not in COMMAND_NAMES:
+            raise CommandError("unknown command '%s'" % name)
+        commands.append(Command(name, tokens[1:], chunk.strip()))
+    return commands
+
+
+def envelope(ok: bool, cmd: str, data: Optional[Dict[str, Any]] = None, ms: float = 0.0, err: str = "") -> str:
+    """Serialize one reply as a single ASCII JSON line."""
+    payload = {
+        "ok": bool(ok),
+        "cmd": cmd,
+        "data": {} if data is None else data,
+        "ms": round(float(ms), 4),
+        "err": _ascii_line(err),
+    }
+    return json.dumps(payload, ensure_ascii=True, separators=(", ", ": "))
+
+
+def parse_envelope(line: str) -> Dict[str, Any]:
+    """Decode and validate one reply line; used by the test harness."""
+    if "\n" in line or "\r" in line:
+        raise AssertionError("reply is not a single line")
+    reply = json.loads(line)
+    if not isinstance(reply, dict):
+        raise AssertionError("reply is not a JSON object")
+    missing = [key for key in ENVELOPE_KEYS if key not in reply]
+    if missing:
+        raise AssertionError("reply is missing envelope keys %s" % missing)
+    if not isinstance(reply["ok"], bool):
+        raise AssertionError("ok must be a boolean")
+    if not isinstance(reply["data"], dict):
+        raise AssertionError("data must be an object")
+    if not isinstance(reply["err"], str):
+        raise AssertionError("err must be a string")
+    if not isinstance(reply["ms"], (int, float)):
+        raise AssertionError("ms must be a number")
+    if reply["ok"] and reply["err"]:
+        raise AssertionError("a successful reply must not carry an error string")
+    if not reply["ok"] and not reply["err"]:
+        raise AssertionError("a failed reply must carry an error string")
+    for ch in line:
+        if ord(ch) > 127:
+            raise AssertionError("reply contains a non ASCII character")
+    return reply
+
+
+def _ascii_line(text: str) -> str:
+    flat = str(text).replace("\r", " ").replace("\n", " ")
+    return "".join(ch if ord(ch) < 128 else "?" for ch in flat)
+
+
+def help_text(name: Optional[str] = None) -> str:
+    if name:
+        for cmd, usage, doc in COMMANDS:
+            if cmd == name:
+                return "%s %s - %s" % (cmd, usage, doc)
+        return "unknown command '%s'" % name
+    return "\n".join("%-15s %s" % (cmd + " " + usage, doc) for cmd, usage, doc in COMMANDS)
+
+
+class Timer(object):
+    """Wall clock helper so every reply reports its own cost."""
+
+    def __init__(self) -> None:
+        self._start = time.perf_counter()
+
+    def restart(self) -> None:
+        self._start = time.perf_counter()
+
+    def ms(self) -> float:
+        return (time.perf_counter() - self._start) * 1000.0

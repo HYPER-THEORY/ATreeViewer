@@ -126,12 +126,68 @@ def sign_extend(values: np.ndarray, bits: int) -> np.ndarray:
     return np.where(arr >= limit, arr - (1 << bits), arr)
 
 
+def unpack_brick(word0: int, word1: int, low: int, high: int) -> Dict[str, object]:
+    """Inverse of the packed PackedBrick words for one brick.
+
+    ``word0``/``word1`` are the two stored uint32 words of ``voxelMask`` in file
+    order: word 0 holds bit slots 63..32 and word 1 holds slots 31..0, each
+    individually bit reversed. ``low``/``high`` are the two words of
+    ``positionAndMax``. Returns the set bit slots in ascending order, the signed
+    brick origin in voxel units, the decoded blockMax per axis and the per bit
+    voxel offset. Kept scalar so a test can compare it against a hand written
+    expectation without numpy noise.
+    """
+
+    words = (bitreverse32(np.uint64(word0)) << np.uint64(32)) | bitreverse32(np.uint64(word1))
+    value = int(np.asarray(words).reshape(-1)[0])
+    bits = [bit for bit in range(64) if (value >> bit) & 1]
+    low = int(low) & 0xFFFFFFFF
+    high = int(high) & 0xFFFFFFFF
+    position = (
+        int(sign_extend((low >> 6) & ((1 << 19) - 1), 19)),
+        int(sign_extend(((low >> 25) | (high << 7)) & ((1 << 19) - 1), 19)),
+        int(sign_extend((high >> 12) & ((1 << 19) - 1), 19)),
+    )
+    block_max = ((low & 3) + 1, ((low >> 2) & 3) + 1, ((low >> 4) & 3) + 1)
+    offsets = [(bit & 3, (bit >> 2) & 3, (bit >> 4) & 3) for bit in bits]
+    return {
+        "mask": value,
+        "bits": bits,
+        "offsets": offsets,
+        "position": position,
+        "block_max": block_max,
+        "count": len(bits),
+    }
+
+
 class AtreeFormatError(Exception):
     """Raised for a file that is not a readable container of the expected version."""
 
 
 class AtreeIoError(Exception):
     """Raised for missing files and missing optional dependencies."""
+
+
+def _pydeps_candidates() -> List[str]:
+    """Directories that may hold an unpacked pure wheel, contract section 7."""
+    candidates: List[str] = []
+    env = os.environ.get("ATREEVIEWER_PYDEPS")
+    if env:
+        for entry in env.split(os.pathsep):
+            if entry:
+                candidates.append(entry)
+    path = os.path.dirname(os.path.abspath(__file__))
+    for _ in range(10):
+        candidates.append(os.path.join(path, "cache", "pydeps"))
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    out: List[str] = []
+    for candidate in candidates:
+        if candidate not in out:
+            out.append(candidate)
+    return out
 
 
 def _load_lz4():
@@ -143,18 +199,7 @@ def _load_lz4():
         return lz4.frame
     except ImportError:
         pass
-    candidates: List[str] = []
-    env = os.environ.get("ATREEVIEWER_PYDEPS")
-    if env:
-        candidates.append(env)
-    path = os.path.dirname(os.path.abspath(__file__))
-    for _ in range(10):
-        candidates.append(os.path.join(path, "cache", "pydeps"))
-        parent = os.path.dirname(path)
-        if parent == path:
-            break
-        path = parent
-    for candidate in candidates:
+    for candidate in _pydeps_candidates():
         if os.path.isdir(candidate) and candidate not in sys.path:
             sys.path.insert(0, candidate)
         try:
