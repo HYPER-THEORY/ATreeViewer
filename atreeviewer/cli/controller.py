@@ -1,22 +1,41 @@
 """HeadlessController: the single programmatic facade of ATreeViewer.
 
 Owner: dev4. Every command of contract section 6 is one method here, and the GUI
-(dev/3) is expected to drive exactly the same object, so a behaviour proven from
-the CLI is proven for the GUI as well.
+(dev/3, contract section 9.6) drives exactly the same object, so a behaviour
+proven from the CLI is proven for the GUI as well.
 
-Backend policy: contract sections 3, 4 and 5 are owned by dev1, dev2 and dev3 and
-are not merged into this branch yet. The controller therefore resolves each
-collaborator lazily through ``_import_module`` and keeps a private reader
-(``_fallback``) so the CLI is testable alone. Nothing here imports Qt, and a
-missing or half finished sibling package degrades into an explicit error string
-in the reply envelope, never into an ImportError that kills the session.
+Backend policy after the merge (contract section 9.4): the default path uses the
+real collaborators -- ``atreeviewer.core.resource.AtreeResource`` for parsing,
+``atreeviewer.core.camera.OrbitCamera`` for the view, ``atreeviewer.render.*``
+for channels, device, geometry upload and the ``ViewerRenderer``. The private
+``_fallback`` reader and the ``_stub_renderer`` CPU placeholder stay available
+only behind an explicit flag (``fallback_reader=True`` / ``stub_renderer=True``
+here, ``--fallback-reader`` / ``--stub-renderer`` on the command line) so the
+default self test never measures a placeholder.
+
+Cross boundary rules that shape this file:
+
+* contract section 9.1.1: ``RepresentationId`` is a frozen dataclass, it is read
+  by attribute, never unpacked and never indexed.
+* contract section 9.1.2: ``OrbitCamera`` is view matrix only. The projection
+  comes from ``atreeviewer/render/camera_util.py``, and the camera state the CLI
+  reports is composed from the public attributes ``target``, ``distance``,
+  ``yaw``, ``pitch`` and ``up``.
+* contract section 9.5: a metric the active runtime did not report is ``None``
+  (JSON ``null``) in ``describe`` and ``stats``, never a fabricated zero.
+* contract section 9.6: ``HeadlessController`` satisfies the ``ViewerFacade``
+  protocol of ``atreeviewer/ui/facade.py``.
+
+Nothing here imports Qt.
 """
 
 from __future__ import annotations
 
 import importlib
+import hashlib
 import os
 import sys
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -25,7 +44,31 @@ import numpy as np
 from atreeviewer.cli import protocol
 from atreeviewer.cli.protocol import CommandError
 
-_FALLBACK = "atreeviewer.cli._fallback"
+#: Contract section 4 background gradient, top to bottom, in 8 bit RGB.
+BACKGROUND_TOP = (189, 195, 199)
+BACKGROUND_BOTTOM = (44, 62, 80)
+
+#: Tolerance in 8 bit levels between the analytic gradient and measured pixels.
+BACKGROUND_TOLERANCE = 6
+
+_FALBACK_MODULE = "atreeviewer.cli._fallback"
+
+#: How long ``wait`` blocks for a pending ``load_async`` when given no argument.
+DEFAULT_WAIT_S = 30.0
+
+#: Modules and the member the CLI needs from each, with the owning branch. These
+#: strings are what a missing collaborator reports, so the failure is actionable.
+_COLLABORATORS: Tuple[Tuple[str, str, str, str], ...] = (
+    ("resource", "atreeviewer.core.resource", "AtreeResource", "dev1"),
+    ("camera", "atreeviewer.core.camera", "OrbitCamera", "dev1"),
+    ("materials", "atreeviewer.core.materials", "MaterialTable", "dev1"),
+    ("channels", "atreeviewer.render.channels", "available_channels", "dev2"),
+    ("camera_util", "atreeviewer.render.camera_util", "perspective", "dev2"),
+    ("device", "atreeviewer.render.device", "get_device", "dev2"),
+    ("geometry", "atreeviewer.render.geometry", "RenderItem", "dev2"),
+    ("renderer", "atreeviewer.render.renderer", "ViewerRenderer", "dev2"),
+    ("offscreen", "atreeviewer.render.offscreen", "save_png", "dev2"),
+)
 
 
 def _import_module(dotted: str) -> Optional[Any]:
@@ -36,12 +79,49 @@ def _import_module(dotted: str) -> Optional[Any]:
         return None
 
 
-def _first_available(dotted_names: Sequence[str]) -> Tuple[Optional[Any], Optional[str]]:
-    for dotted in dotted_names:
+def _collaborator(role: str) -> Any:
+    """Return a merged sibling module, or fail naming the owner of the gap."""
+    for name, dotted, member, owner in _COLLABORATORS:
+        if name != role:
+            continue
         module = _import_module(dotted)
-        if module is not None:
-            return module, dotted
-    return None, None
+        if module is None or not hasattr(module, member):
+            raise CommandError(
+                "%s is not available: %s has no %s (owner %s)" % (role, dotted, member, owner)
+            )
+        return module
+    raise CommandError("unknown collaborator '%s'" % role)
+
+
+def _optional(role: str) -> Optional[Any]:
+    """Same lookup as _collaborator but None instead of an error."""
+    try:
+        return _collaborator(role)
+    except CommandError:
+        return None
+
+
+def _rep_attr(rep: Any, key: str) -> Any:
+    """Read one field of a representation.
+
+    ``atreeviewer.core.model.RepresentationId`` is a frozen dataclass without
+    ``__iter__`` (contract section 9.1.1), so tuple unpacking and indexing are
+    not options. A plain mapping is accepted too, because the UI hands back the
+    dicts this controller produced for it.
+    """
+    if isinstance(rep, dict):
+        return rep.get(key)
+    return getattr(rep, key, None)
+
+
+def _as_list(value: Any) -> List[Any]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    return [value]
 
 
 class Selection(object):
@@ -88,31 +168,65 @@ class HeadlessController(object):
     #: commands that are meaningless before an asset is loaded
     REQUIRES_ASSET = (
         "info",
+        "describe",
         "nodes",
         "representations",
         "select",
         "unselect",
         "pick",
         "channel",
+        "vertex_color",
+        "voxel_backend",
+        "debug",
         "camera",
         "render",
         "material",
     )
 
-    def __init__(self, renderer: Optional[Any] = None) -> None:
+    def __init__(
+        self,
+        renderer: Optional[Any] = None,
+        fallback_reader: bool = False,
+        stub_renderer: bool = False,
+    ) -> None:
+        env = os.environ
+        self.allow_fallback_reader = bool(fallback_reader or env.get("ATREEVIEWER_FALLBACK_READER"))
         self.resource: Optional[Any] = None
         self.resource_backend: str = "none"
         self.path: Optional[str] = None
         self.last_error: str = ""
         self.selection = Selection()
         self.channel: str = "shade"
-        self.renderer: Optional[Any] = renderer
-        self.renderer_backend: str = "injected" if renderer is not None else self._probe_renderer()
+        self.vertex_color_mode: str = "raw"
+        self.voxel_backend: str = "boxes"
+        self.debug_layers: Dict[str, bool] = {}
         self.tabs: List[Dict[str, Any]] = []
         self.layout: str = "tabs"
-        self._listeners: List[Callable[[str, Dict[str, Any]], None]] = []
+
+        # rendering ---------------------------------------------------------
+        self.renderer: Optional[Any] = renderer
+        self._renderer_owned: bool = False
+        self._renderer_size: Tuple[int, int] = (0, 0)
+        self._pixel_format: str = ""
+        self.stub_renderer: bool = bool(
+            stub_renderer or renderer is not None or env.get("ATREEVIEWER_RENDERER", "").strip().lower() == "stub"
+        )
+        self.renderer_backend: str = "stub" if self.stub_renderer else self._probe_renderer()
+        self._device_report: Dict[str, Any] = {}
+
+        # camera ------------------------------------------------------------
         self._camera: Optional[Any] = None
-        self._materials: List[Dict[str, Any]] = []
+        self.camera_backend: str = "none"
+        self.fov_deg: float = 50.0
+        self.aspect: float = 1.0
+        self.near: float = 0.01
+        self.far: float = 1000.0
+        self.camera_revision: int = 0
+
+        # bookkeeping -------------------------------------------------------
+        self._materials: Optional[Any] = None
+        self._listeners: List[Callable[[str, Dict[str, Any]], None]] = []
+        self._selection_listeners: List[Callable[[List[int]], None]] = []
         self._next_tab = 0
         self._counters: Dict[str, int] = {}
         self._timings: Dict[str, float] = {}
@@ -122,45 +236,80 @@ class HeadlessController(object):
         self._errors = 0
         self._session_start = time.time()
         self._stats: Dict[str, float] = {}
+        self._last_frame: Dict[str, Any] = {}
+        self._uploaded: Dict[str, int] = {}
+
+        # asynchronous loading ----------------------------------------------
+        self._async_lock = threading.Lock()
+        self._async: Optional[Dict[str, Any]] = None
 
     # -- collaborator resolution ------------------------------------------------
 
-    def _resource_loader(self):
-        module, dotted = _first_available(("atreeviewer.core.resource", "atreeviewer.core"))
-        if module is not None and hasattr(module, "AtreeResource"):
-            return module.AtreeResource, dotted
-        fallback = importlib.import_module(_FALLBACK)
-        return fallback.FallbackResource, _FALLBACK
-
-    def _camera_class(self):
-        module, dotted = _first_available(("atreeviewer.core.camera",))
-        if module is not None and hasattr(module, "OrbitCamera"):
-            return module.OrbitCamera, dotted
-        fallback = importlib.import_module(_FALLBACK)
-        return fallback.OrbitCamera, _FALLBACK
-
-    def _channels_module(self):
-        module, _ = _first_available(("atreeviewer.render.channels",))
-        if module is not None and hasattr(module, "available_channels"):
-            return module.available_channels, "atreeviewer.render.channels"
-        return None, None
-
     def _probe_renderer(self) -> str:
-        if os.environ.get("ATREEVIEWER_RENDERER", "").strip().lower() == "stub":
-            return "stub"
-        module, _ = _first_available(("atreeviewer.render.renderer",))
-        if module is not None and hasattr(module, "ViewerRenderer"):
-            return "wgpu"
+        module = _optional("renderer")
+        if module is None:
+            return "none"
+        if _optional("device") is None:
+            return "no device"
+        return "wgpu"
+
+    def _resource_loader(self):
+        """Return (class, backend name). The fallback reader is opt in only."""
+        module = _optional("resource")
+        if module is not None:
+            return module.AtreeResource, "core"
+        if self.allow_fallback_reader:
+            fallback = importlib.import_module(_FALBACK_MODULE)
+            return fallback.FallbackResource, _FALBACK_MODULE
+        raise CommandError(
+            "no resource reader: atreeviewer.core.resource.AtreeResource is missing "
+            "and the bundled fallback reader is only used with --fallback-reader"
+        )
+
+    def _camera_module(self):
+        module = _optional("camera")
+        if module is not None:
+            return module, "atreeviewer.core.camera"
+        if self.allow_fallback_reader:
+            fallback = importlib.import_module(_FALBACK_MODULE)
+            return fallback, _FALBACK_MODULE
+        raise CommandError(
+            "no camera: atreeviewer.core.camera.OrbitCamera is missing "
+            "and the bundled fallback camera is only used with --fallback-reader"
+        )
+
+    def reader_backend(self) -> str:
+        """Which reader this session resolves to (contract 9.4).
+
+        Before a load this is the reader the default path picks, so ``ping`` can
+        prove that ``atreeviewer.core.resource`` is really in use. Once a resource
+        exists the answer is the reader that produced it. The bundled fallback is
+        only reported when ``--fallback-reader`` was given and the core reader is
+        missing.
+        """
+        if self.resource is not None:
+            return self.resource_backend
+        if _optional("resource") is not None:
+            return "core"
+        if self.allow_fallback_reader:
+            return _FALBACK_MODULE
         return "none"
 
     def backends(self) -> Dict[str, str]:
+        channels_module = _optional("channels")
         return {
             "resource": self.resource_backend,
-            "camera": self._camera_class()[1],
+            "camera": self.camera_backend,
             "renderer": self.renderer_backend,
-            "channels": self._channels_module()[1] or "internal",
+            "channels": "atreeviewer.render.channels" if channels_module is not None else "internal",
+            "materials": "core" if _optional("materials") is not None else "internal",
             "python": ".".join(str(v) for v in sys.version_info[:3]),
         }
+
+    #: contract section 9.6: the UI reads the same facade the CLI drives.
+    @property
+    def loaded_path(self) -> Optional[str]:
+        return self.path
 
     # -- listener plumbing for the GUI ----------------------------------------
 
@@ -172,6 +321,10 @@ class HeadlessController(object):
         if callback in self._listeners:
             self._listeners.remove(callback)
 
+    def add_selection_listener(self, callback: Callable[[List[int]], None]) -> None:
+        if callback not in self._selection_listeners:
+            self._selection_listeners.append(callback)
+
     def notify(self, event: str, payload: Optional[Dict[str, Any]] = None) -> None:
         data = {} if payload is None else payload
         for listener in list(self._listeners):
@@ -180,45 +333,152 @@ class HeadlessController(object):
             except Exception as exc:  # a broken listener must not break a command
                 self._counters["listener_errors"] = self._counters.get("listener_errors", 0) + 1
                 self.last_error = "listener raised %s: %s" % (type(exc).__name__, exc)
+        if event == "selection":
+            nodes = [int(node) for node in data.get("selected", [])]
+            for listener in list(self._selection_listeners):
+                try:
+                    listener(nodes)
+                except Exception as exc:
+                    self._counters["listener_errors"] = self._counters.get("listener_errors", 0) + 1
+                    self.last_error = "listener raised %s: %s" % (type(exc).__name__, exc)
 
     # -- asset ------------------------------------------------------------------
 
     def load(self, path: str) -> Dict[str, Any]:
         if not path:
             raise CommandError("load needs a path")
-        loader, dotted = self._resource_loader()
-        self.resource_backend = "core" if "core" in dotted else "fallback"
+        loader, backend = self._resource_loader()
+        self.resource_backend = backend
         started = time.perf_counter()
         try:
             resource = loader.load(path)
         except Exception as exc:
             self._errors += 1
-            raise CommandError("%s: %s" % (type(exc).__name__, exc))
+            raise CommandError("%s: %s" % (type(exc).__name__, self._one_line(exc)))
         elapsed = (time.perf_counter() - started) * 1000.0
+        return self._adopt(resource, path, elapsed)
+
+    @staticmethod
+    def _one_line(exc: BaseException) -> str:
+        text = str(exc).strip().replace("\r", " ").replace("\n", " ")
+        return text if text else type(exc).__name__
+
+    def load_async(self, path: str) -> Dict[str, Any]:
+        """Start a background load; readiness is reported by info and wait."""
+        if not path:
+            raise CommandError("load_async needs a path")
+        with self._async_lock:
+            if self._async is not None and self._async["thread"].is_alive():
+                raise CommandError(
+                    "an async load of %s is still running, run 'wait' first"
+                    % str(self._async["path"]).replace("\\", "/")
+                )
+            loader, backend = self._resource_loader()
+            record: Dict[str, Any] = {
+                "path": path,
+                "state": "running",
+                "resource": None,
+                "error": "",
+                "backend": backend,
+                "started": time.perf_counter(),
+            }
+            thread = threading.Thread(
+                target=self._load_worker, args=(loader, path, record), name="atreeviewer-load", daemon=True
+            )
+            record["thread"] = thread
+            self._async = record
+            self.resource_backend = backend
+        thread.start()
+        return {
+            "pending": True,
+            "path": os.path.abspath(str(path)).replace("\\", "/"),
+            "backend": backend,
+            "state": "running",
+            "thread": thread.name,
+        }
+
+    def _load_worker(self, loader: Any, path: str, record: Dict[str, Any]) -> None:
+        try:
+            resource = loader.load(path)
+        except Exception as exc:  # the session must survive a failed background load
+            record["error"] = "%s: %s" % (type(exc).__name__, self._one_line(exc))
+            record["state"] = "failed"
+            return
+        record["resource"] = resource
+        record["state"] = "ready"
+
+    def _poll_async(self) -> None:
+        """Adopt a finished background load so info and the next command see it."""
+        with self._async_lock:
+            record = self._async
+            if record is None or record["state"] != "running":
+                return
+            if record["thread"].is_alive():
+                return
+            record["elapsed_ms"] = round((time.perf_counter() - record["started"]) * 1000.0, 3)
+            if record["state"] == "ready" or record["resource"] is not None:
+                record["state"] = "ready"
+                return
+            record["state"] = "failed"
+
+    def wait(self, timeout_s: Optional[float] = None) -> Dict[str, Any]:
+        limit = DEFAULT_WAIT_S if timeout_s is None else float(timeout_s)
+        if limit <= 0.0:
+            raise CommandError("wait timeout must be a positive number of seconds")
+        with self._async_lock:
+            record = self._async
+        if record is None:
+            return {"pending": False, "ready": self.resource is not None, "waited_ms": 0.0, "state": "idle"}
+        started = time.perf_counter()
+        deadline = started + limit
+        while record["thread"].is_alive() and time.perf_counter() < deadline:
+            time.sleep(0.002)
+        self._poll_async()
+        waited = round((time.perf_counter() - started) * 1000.0, 3)
+        state = record.get("state", "running")
+        if state == "running":
+            raise CommandError("the async load of %s is still running after %.3f s" % (record["path"].replace("\\", "/"), limit))
+        if state == "failed":
+            self._errors += 1
+            with self._async_lock:
+                self._async = None
+            raise CommandError("async load failed: %s" % record["error"])
+        data = self._adopt(record["resource"], record["path"], float(record.get("elapsed_ms", 0.0)))
+        with self._async_lock:
+            self._async = None
+        data["pending"] = False
+        data["waited_ms"] = waited
+        data["state"] = "ready"
+        return data
+
+    def _adopt(self, resource: Any, path: str, elapsed_ms: float) -> Dict[str, Any]:
+        """Install a freshly parsed resource and rebuild every derived state."""
         self.resource = resource
         self.path = os.path.abspath(str(path))
         self._loads += 1
-        self._stats["last_load_ms"] = elapsed
+        self._stats["last_load_ms"] = round(float(elapsed_ms), 3)
         self.selection.clear()
-        self._materials = self._build_materials(resource)
-        camera_class, _ = self._camera_class()
-        self._camera = camera_class()
+        self._materials = self._build_material_table(resource)
+        self._reset_camera(resource)
         available = self.available_channels()
         if self.channel not in available:
-            self.channel = available[0]
+            self.channel = available[0] if available else "shade"
         self._reset_tabs()
+        self._last_frame = {}
+        self._uploaded = {}
         summary = self.summary()
         self.notify("loaded", {"path": self.path.replace("\\", "/"), "summary": summary})
-        data = {
+        counts = summary.get("counts") if isinstance(summary.get("counts"), dict) else {}
+        return {
             "path": self.path.replace("\\", "/"),
             "backend": self.resource_backend,
-            "load_ms": round(elapsed, 3),
+            "load_ms": round(float(elapsed_ms), 3),
             "nodes": summary.get("nodes"),
             "clusters": summary.get("clusters"),
             "voxel_clusters": summary.get("voxel_clusters"),
             "mesh_clusters": summary.get("mesh_clusters"),
             "leaf_nodes": summary.get("leaf_nodes"),
-            "instances": summary.get("counts", {}).get("instances"),
+            "instances": counts.get("instances", summary.get("instances")),
             "materials": summary.get("material_names", []),
             "format_version": summary.get("format_version"),
             "container_version": summary.get("container_version"),
@@ -228,23 +488,21 @@ class HeadlessController(object):
             "has_vertex_colors": summary.get("has_vertex_colors"),
             "channels": available,
         }
-        return data
 
-    def _build_materials(self, resource: Any) -> List[Dict[str, Any]]:
-        names = list(getattr(resource, "material_names", []) or [])
-        table: List[Dict[str, Any]] = []
-        for index, name in enumerate(names):
-            table.append(
-                {
-                    "index": index,
-                    "name": str(name),
-                    "base_color_map": "",
-                    "normal_map": "",
-                    "alpha_clip": 0.333,
-                    "used_by_voxels": bool((int(getattr(resource, "voxel_materials_mask", 0) or 0) >> index) & 1),
-                }
-            )
-        return table
+    def _build_material_table(self, resource: Any) -> Any:
+        """Use dev1's MaterialTable so the renderer and the UI share one truth."""
+        module = _optional("materials")
+        names = [str(name) for name in _as_list(getattr(resource, "material_names", []))]
+        if module is not None:
+            try:
+                if hasattr(module.MaterialTable, "from_resource"):
+                    table = module.MaterialTable.from_resource(resource)
+                    if list(table.names) == names or not names:
+                        return table
+                return module.MaterialTable(names)
+            except Exception as exc:
+                self.last_error = "MaterialTable: %s" % self._one_line(exc)
+        return None
 
     def _reset_tabs(self) -> None:
         self.tabs = []
@@ -254,37 +512,64 @@ class HeadlessController(object):
             self._next_tab += 1
 
     def require_resource(self) -> Any:
+        self._poll_async()
         if self.resource is None:
+            with self._async_lock:
+                record = self._async
+            if record is not None and record["state"] == "running":
+                raise CommandError(
+                    "the async load of %s is still running, run 'wait' first"
+                    % str(record["path"]).replace("\\", "/")
+                )
             raise CommandError("no asset loaded, run 'load <path>' first")
         return self.resource
 
     def _check_node(self, resource: Any, node: int) -> int:
-        total = int(resource.node_count())
+        total = self.node_count()
         index = int(node)
         if not 0 <= index < total:
             raise CommandError("node %d is out of range, the asset has %d nodes" % (index, total))
         return index
 
+    def node_count(self) -> int:
+        resource = self.require_resource()
+        counter = getattr(resource, "node_count", None)
+        if callable(counter):
+            return int(counter())
+        nodes = getattr(resource, "nodes", None)
+        if nodes is not None:
+            return int(len(nodes))
+        summary = getattr(resource, "summary", None)
+        if callable(summary):
+            try:
+                return int(summary().get("nodes", 0))
+            except Exception:
+                pass
+        raise CommandError("the resource exposes neither node_count() nor nodes")
+
     def summary(self) -> Dict[str, Any]:
         resource = self.require_resource()
-        data = dict(resource.summary()) if hasattr(resource, "summary") else {}
+        data: Dict[str, Any] = {}
+        own = getattr(resource, "summary", None)
+        if callable(own):
+            try:
+                data = dict(own())
+            except Exception as exc:  # a half finished reader must not hide the facts
+                self.last_error = "resource.summary(): %s" % self._one_line(exc)
+                data = {}
         derived = self._derive_summary(resource)
         for key, value in derived.items():
-            if data.get(key) in (None, "", (), []):
+            if data.get(key) in (None, "", (), [], {}):
                 data[key] = value
-        data.setdefault("backend", self.resource_backend)
-        data["backend"] = self.resource_backend if not data.get("backend") else data["backend"]
+        if "material_names" not in data and "materials" in data:
+            data["material_names"] = list(data["materials"])
+        data["backend"] = self.resource_backend
         if self.path:
             data["path"] = self.path.replace("\\", "/")
         return data
 
     def _derive_summary(self, resource: Any) -> Dict[str, Any]:
-        """Header and hierarchy facts rebuilt from the public arrays.
-
-        dev1 AtreeResource may or may not ship a summary() method, and the CLI must
-        answer 'info' and 'load' identically either way, so everything the commands
-        report is recomputed here from contract section 3 names only.
-        """
+        """Header and hierarchy facts rebuilt from the contract section 3 names."""
 
         out: Dict[str, Any] = {}
 
@@ -299,23 +584,22 @@ class HeadlessController(object):
         for key in (
             "container_version",
             "format_version",
+            "builder_version",
             "flags",
             "compressed",
-            "builder_version",
             "payload_size",
             "num_materials",
             "num_tex_coords",
-            "has_tangents",
-            "has_vertex_colors",
             "normal_bits",
             "uv_bits",
+            "has_tangents",
+            "has_vertex_colors",
             "voxel_materials_mask",
         ):
-            put(key, lambda key=key: getattr(resource, key))
-        put("material_names", lambda: list(resource.material_names))
-        if "compressed" not in out and "flags" in out:
-            # contract section 2: flags bit 0 is the lz4 frame marker
+            put(key, lambda key=key: getattr(resource, key, None))
+        if "compressed" not in out and out.get("flags") is not None:
             out["compressed"] = bool(int(out["flags"]) & 1)
+        put("material_names", lambda: [str(v) for v in _as_list(resource.material_names)])
         put("bounds_min", lambda: [float(v) for v in resource.bounds_min])
         put("bounds_max", lambda: [float(v) for v in resource.bounds_max])
         put("lod_sphere", lambda: [float(v) for v in resource.lod_sphere])
@@ -335,55 +619,164 @@ class HeadlessController(object):
                 out["mesh_clusters"] = total - voxel
             except Exception:  # pragma: no cover - exotic cluster table
                 pass
-        try:
-            out["leaf_nodes"] = int(sum(1 for i in range(int(resource.node_count())) if resource.is_leaf(i)))
-        except Exception:  # pragma: no cover - node_count missing
-            pass
         instances = getattr(resource, "instances", None)
         if instances is not None:
             try:
                 out["instances"] = int(len(instances))
             except Exception:  # pragma: no cover - exotic instance table
                 pass
+            try:
+                out["parts"] = sorted({int(value) for value in instances["part_index"]})
+            except Exception:  # pragma: no cover
+                pass
+        if clusters is not None:
+            try:
+                voxel = (np.asarray(clusters["flags"], dtype=np.uint32) & 1) != 0
+                out["voxels"] = int(np.asarray(clusters["num_voxels"], dtype=np.int64)[voxel].sum())
+                out["triangles"] = int(np.asarray(clusters["num_tris"], dtype=np.int64)[~voxel].sum())
+            except Exception:  # pragma: no cover - exotic cluster table
+                pass
+        bricks = getattr(resource, "bricks", None)
+        if bricks is not None:
+            try:
+                out["bricks"] = int(len(bricks))
+            except Exception:  # pragma: no cover
+                pass
+        if "material_names" in out:
+            out["materials"] = list(out["material_names"])
+        try:
+            total_nodes = int(out.get("nodes", 0))
+            leaf = int(sum(1 for index in range(total_nodes) if resource.is_leaf(index)))
+            out["leaf_nodes"] = leaf
+            out["internal_nodes"] = total_nodes - leaf
+        except Exception:  # pragma: no cover - a resource without a hierarchy
+            pass
         counts = getattr(resource, "counts", None)
         if isinstance(counts, dict):
             out["counts"] = dict(counts)
         else:
             merged: Dict[str, int] = {}
-            for key in ("instances", "nodes", "clusters", "bricks", "voxel_clusters"):
+            for key in ("instances", "nodes", "clusters"):
                 if key in out:
                     merged[key] = int(out[key])
-            try:
-                merged["bricks"] = int(len(resource.bricks))
-            except Exception:  # pragma: no cover - bricks not exposed
-                pass
+            for key, attribute in (("bricks", "bricks"), ("voxel_cluster_indices", "voxel_cluster_indices")):
+                try:
+                    merged[key] = int(len(getattr(resource, attribute)))
+                except Exception:
+                    continue
             if merged:
                 out["counts"] = merged
+        spans = self._array_table(resource)
+        if spans:
+            out["arrays"] = spans
         return out
 
+    @staticmethod
+    def _array_table(resource: Any) -> List[Dict[str, Any]]:
+        """The section 3 array table, rebuilt from the header spans.
+
+        ``AtreeResource.summary()`` owns this list, but a resource that cannot
+        finish its own summary still has a decoded header, so ``info`` keeps the
+        byte layout instead of dropping a field the GUI and the docs promise.
+        """
+        header = getattr(resource, "header", None)
+        rows: List[Dict[str, Any]] = []
+        for span in _as_list(getattr(header, "spans", None)):
+            to_dict = getattr(span, "to_dict", None)
+            if callable(to_dict):
+                try:
+                    raw = dict(to_dict())
+                except Exception:  # pragma: no cover - a broken span is worse than none
+                    return []
+            else:
+                raw = {
+                    key: getattr(span, key, None)
+                    for key in ("index", "name", "count", "element_size", "byte_offset", "byte_size")
+                }
+            try:
+                rows.append(
+                    {
+                        "index": int(raw["index"]),
+                        "name": str(raw["name"]),
+                        "count": int(raw["count"]),
+                        "element_size": int(raw["element_size"]),
+                        "byte_offset": int(raw["byte_offset"]),
+                        "byte_size": int(raw["byte_size"]),
+                    }
+                )
+            except (KeyError, TypeError, ValueError):
+                return []
+        return rows
+
     # -- nodes and representations ----------------------------------------------
+
+    def node_ids(self) -> List[int]:
+        """Facade method: every node index, root first."""
+        return list(range(self.node_count()))
+
+    def bounds(self) -> Optional[Tuple[List[float], List[float]]]:
+        """Facade method: the ((min), (max)) pair the viewport fits itself to."""
+        if self.resource is None:
+            return None
+        try:
+            return (
+                [float(v) for v in self.resource.bounds_min],
+                [float(v) for v in self.resource.bounds_max],
+            )
+        except Exception:
+            derived = self._derive_summary(self.resource)
+            if "bounds_min" in derived and "bounds_max" in derived:
+                return (derived["bounds_min"], derived["bounds_max"])
+        return None
 
     def node_row(self, node: int) -> Dict[str, Any]:
         resource = self.require_resource()
         self._check_node(resource, node)
         row = resource.nodes[int(node)]
+        children = [int(child) for child in _as_list(resource.node_children(int(node)))]
+        instance = resource.node_instance(int(node))
+        mesh = resource.node_mesh_cluster(int(node)) if hasattr(resource, "node_mesh_cluster") else _row_int(row, "mesh_cluster_index")
+        part: Optional[int] = None
+        if mesh is not None:
+            try:
+                part = resource.part_of_mesh_cluster(int(mesh))
+            except Exception:
+                part = None
+        if part is None and instance is not None:
+            try:
+                part = int(resource.instances["part_index"][int(instance)])
+            except Exception:
+                part = None
+        reps = self.representations(int(node))
         return {
             "node": int(node),
             "leaf": bool(resource.is_leaf(int(node))),
+            "children": children,
             "child0": int(row["child0"]),
             "child1": int(row["child1"]),
-            "instance": int(row["instance_index"]),
-            "mesh_cluster": int(row["mesh_cluster_index"]),
-            "voxel_clusters": resource.node_voxel_clusters(int(node)),
+            "instance": instance,
+            "part": part,
+            "mesh_cluster": mesh,
+            "voxel_clusters": [int(c) for c in _as_list(resource.node_voxel_clusters(int(node)))],
             "mip_level": int(row["mip_level"]),
             "lod_error": float(row["lod_error"]),
             "parent_lod_error": float(row["parent_lod_error"]),
-            "representations": len(resource.representations(int(node))),
+            "bounds": [[float(v) for v in row["bounds_min"]], [float(v) for v in row["bounds_max"]]],
+            "lod_sphere": [float(v) for v in row["lod_sphere"]],
+            # The hierarchy graph takes representation_count and falls back to
+            # len(representations), so this key is a list of rows, never a count.
+            "representations": reps,
+            "representation_count": len(reps),
+            "chosen": self.selection.pick(int(node)),
         }
+
+    def node_info(self, node: int) -> Dict[str, Any]:
+        """Facade method: the dict the hierarchy graph labels a node box with."""
+        return self.node_row(node)
 
     def nodes(self, limit: Optional[int] = None) -> Dict[str, Any]:
         resource = self.require_resource()
-        total = int(resource.node_count())
+        total = self.node_count()
         cap = total if limit is None else max(0, min(int(limit), total))
         items = [self.node_row(node) for node in range(cap)]
         return {"count": total, "shown": cap, "limit": limit, "items": items}
@@ -392,37 +785,103 @@ class HeadlessController(object):
         resource = self.require_resource()
         self._check_node(resource, node)
         reps = list(resource.representations(int(node)))
+        default = self.default_representation(int(node))
+        default_cluster = default[1] if default is not None else None
         chosen = self.selection.pick(int(node))
         out: List[Dict[str, Any]] = []
         for index, rep in enumerate(reps):
-            item = dict(rep) if not isinstance(rep, dict) else dict(rep)
-            item["index"] = index
-            item.setdefault("node", int(node))
-            if "label" not in item:
-                item["label"] = "node %s %s cluster %s" % (node, item.get("kind", "?"), item.get("cluster", "?"))
-            cluster = int(item.get("cluster", -1))
-            item["selected"] = chosen == cluster if chosen is not None else index == len(reps) - 1
+            cluster = _rep_attr(rep, "cluster")
+            kind = _rep_attr(rep, "kind")
+            label = _rep_attr(rep, "label")
+            cluster = int(cluster) if cluster is not None else -1
+            lod_error = self._cluster_lod_error(cluster)
+            item = {
+                "node": int(_rep_attr(rep, "node") if _rep_attr(rep, "node") is not None else int(node)),
+                "cluster": cluster,
+                "kind": str(kind if kind is not None else ""),
+                "label": str(label if label else "node %s %s cluster %s" % (node, kind, cluster)),
+                "index": index,
+                "lod_error": lod_error,
+                "is_voxel": bool(str(kind) == "voxel"),
+            }
+            if chosen is not None:
+                item["selected"] = cluster == int(chosen)
+            elif default_cluster is not None:
+                item["selected"] = cluster == int(default_cluster)
+            else:
+                item["selected"] = index == len(reps) - 1
+            item["default"] = default_cluster is not None and cluster == int(default_cluster)
             out.append(item)
         return out
+
+    def _cluster_lod_error(self, cluster: int) -> Optional[float]:
+        if self.resource is None or cluster < 0:
+            return None
+        try:
+            return float(self.resource.clusters["lod_error"][cluster])
+        except Exception:
+            return None
+
+    def default_representation(self, node: int) -> Optional[Tuple[int, int, str]]:
+        """(node, cluster, kind) the viewer shows when the user chose nothing.
+
+        Contract section 9.5 freezes the heuristic, and neither the UI nor the CLI
+        may re-implement it: the coarsest voxel level for a branch node, the mesh
+        for a leaf that owns one, otherwise the finest voxel level. When dev1
+        exposes ``AtreeResource.default_representation`` that result wins, so the
+        rule lives in exactly one place once it lands.
+        """
+        resource = self.require_resource()
+        index = self._check_node(resource, node)
+        own = getattr(resource, "default_representation", None)
+        if callable(own):
+            rep = own(index)
+            if rep is not None:
+                cluster = _rep_attr(rep, "cluster")
+                if cluster is not None:
+                    return (index, int(cluster), str(_rep_attr(rep, "kind") or ""))
+            return None
+        reps = list(resource.representations(index))
+        if not reps:
+            return None
+        voxels = [rep for rep in reps if str(_rep_attr(rep, "kind")) == "voxel"]
+        meshes = [rep for rep in reps if str(_rep_attr(rep, "kind")) == "mesh"]
+        leaf = bool(resource.is_leaf(index))
+        if leaf and meshes:
+            picked = meshes[-1]
+        elif not leaf and voxels:
+            picked = voxels[0]
+        elif voxels:
+            picked = voxels[-1]
+        elif meshes:
+            picked = meshes[-1]
+        else:  # pragma: no cover - representations() only yields the two kinds
+            picked = reps[-1]
+        return (index, int(_rep_attr(picked, "cluster")), str(_rep_attr(picked, "kind")))
 
     def choose(self, node: int, ref: Any) -> Dict[str, Any]:
         """Resolve a representation by list index, cluster index or exact label.
 
-        ``ref`` may be None, which selects the representation the viewer shows by
-        default: the previously picked one if there is one, otherwise the finest
-        level, which is the last entry of representations().
+        ``ref`` may be None, which means the default representation of the node.
         """
         resource = self.require_resource()
         reps = self.representations(node)
         if not reps:
             raise CommandError("node %d has no representation" % int(node))
-        match = None
+        match: Optional[Dict[str, Any]] = None
         if ref is None:
             stored = self.selection.pick(int(node))
             for rep in reps:
                 if stored is not None and int(rep.get("cluster", -1)) == int(stored):
                     match = rep
                     break
+            if match is None:
+                default = self.default_representation(int(node))
+                if default is not None:
+                    for rep in reps:
+                        if int(rep.get("cluster", -1)) == int(default[1]):
+                            match = rep
+                            break
             if match is None:
                 match = reps[-1]
             return self._apply_choice(int(node), match)
@@ -431,6 +890,15 @@ class HeadlessController(object):
             if text and str(rep.get("label", "")) == text:
                 match = rep
                 break
+        if match is None and text in protocol.KINDS:
+            by_kind = [rep for rep in reps if rep.get("kind") == text]
+            if len(by_kind) == 1:
+                match = by_kind[0]
+            elif by_kind:
+                raise CommandError(
+                    "'%s' matches %d representations of node %d, pick one by index: %s"
+                    % (text, len(by_kind), int(node), " ".join(str(rep["index"]) for rep in by_kind))
+                )
         if match is None:
             try:
                 number = int(text, 0)
@@ -459,31 +927,52 @@ class HeadlessController(object):
             "cluster": cluster,
             "kind": str(match.get("kind", "")),
             "label": str(match.get("label", "")),
+            "lod_error": match.get("lod_error"),
+            "space": self._cluster_space(cluster),
             "changed": previous != cluster,
+            "selected": self.selection.nodes(),
         }
+
+    def _cluster_space(self, cluster: int) -> Optional[str]:
+        if self.resource is None or cluster is None or cluster < 0:
+            return None
+        try:
+            return str(self.resource.cluster_space(int(cluster)))
+        except Exception:
+            return None
 
     def selected_nodes(self) -> List[int]:
         return self.selection.nodes()
 
-    def set_selection(self, nodes: Sequence[int], toggle: bool = False) -> Dict[str, Any]:
+    def set_selection(self, nodes: Sequence[int], toggle: bool = False) -> List[int]:
+        """Facade method: replace (or toggle) the selection, return the order."""
+        self.select_nodes(nodes, toggle=toggle)
+        return self.selection.nodes()
+
+    def select_nodes(self, nodes: Sequence[int], toggle: bool = False) -> Dict[str, Any]:
         resource = self.require_resource()
-        total = int(resource.node_count())
+        total = self.node_count()
+        cleaned: List[int] = []
         for node in nodes:
-            if not 0 <= int(node) < total:
-                raise CommandError("node %d is out of range, the asset has %d nodes" % (int(node), total))
+            index = int(node)
+            if not 0 <= index < total:
+                raise CommandError("node %d is out of range, the asset has %d nodes" % (index, total))
+            if index not in cleaned:
+                cleaned.append(index)
         if toggle:
-            for node in nodes:
-                if not self.selection.discard(int(node)):
-                    self.selection.add(int(node))
+            for index in cleaned:
+                if not self.selection.discard(index):
+                    self.selection.add(index)
         else:
-            if nodes:
-                self.selection.add(int(nodes[0]), replace=True)
-                for node in list(nodes)[1:]:
-                    self.selection.add(int(node))
+            if cleaned:
+                self.selection.add(cleaned[0], replace=True)
+                for index in cleaned[1:]:
+                    self.selection.add(index)
             else:
                 self.selection.clear()
-        self.notify("selection", {"selected": self.selection.nodes()})
-        return {"selected": self.selection.nodes()}
+        selected = self.selection.nodes()
+        self.notify("selection", {"selected": selected})
+        return {"selected": selected, "added": cleaned, "count": len(selected)}
 
     def clear_selection(self) -> Dict[str, Any]:
         self.selection.clear()
@@ -499,33 +988,49 @@ class HeadlessController(object):
         return {"selected": self.selection.nodes()}
 
     def chosen_cluster(self, node: int) -> Optional[int]:
-        resource = self.require_resource()
+        self.require_resource()
         pick = self.selection.pick(node)
         if pick is not None:
             return int(pick)
-        reps = list(resource.representations(int(node)))
-        if not reps:
-            return None
-        return int(reps[-1].get("cluster") if isinstance(reps[-1], dict) else getattr(reps[-1], "cluster"))
+        default = self.default_representation(int(node))
+        return None if default is None else int(default[1])
 
     def render_items(self) -> List[Dict[str, Any]]:
         """(node, cluster, geometry, transform) for every selected node."""
         if self.resource is None:
             return []
+        geometry_module = _optional("geometry")
         items: List[Dict[str, Any]] = []
         for node in self.selection.nodes():
             cluster = self.chosen_cluster(int(node))
             if cluster is None:
                 continue
             geometry = self.resource.geometry(int(cluster))
-            try:
-                space = self.resource.cluster_space(int(cluster))
-            except Exception:
-                space = str(getattr(geometry, "space", "part"))
             transform = np.eye(4, dtype=np.float32)
-            if space == "part":
-                transform = np.asarray(self.resource.node_transform(int(node)), dtype=np.float32)
-            items.append({"node": int(node), "cluster": int(cluster), "geometry": geometry, "transform": transform, "space": space})
+            space = str(getattr(geometry, "space", "part"))
+            if geometry_module is not None and hasattr(geometry_module, "transform_for"):
+                try:
+                    transform = np.asarray(
+                        geometry_module.transform_for(self.resource, int(node), int(cluster)), np.float32
+                    )
+                    space = self._cluster_space(int(cluster)) or space
+                except Exception as exc:
+                    self.last_error = "transform_for: %s" % self._one_line(exc)
+            else:
+                space = self._cluster_space(int(cluster)) or space
+                if space == "part":
+                    transform = np.asarray(self.resource.node_transform(int(node)), dtype=np.float32)
+            items.append(
+                {
+                    "node": int(node),
+                    "cluster": int(cluster),
+                    "geometry": geometry,
+                    "transform": transform,
+                    "space": space,
+                    "kind": str(getattr(geometry, "kind", "")),
+                    "label": str(getattr(geometry, "kind", "")),
+                }
+            )
         return items
 
     # -- channels ----------------------------------------------------------------
@@ -533,106 +1038,453 @@ class HeadlessController(object):
     def available_channels(self) -> List[str]:
         if self.resource is None:
             return list(protocol.CHANNELS)
-        probe, _ = self._channels_module()
-        if probe is not None:
+        module = _optional("channels")
+        if module is not None:
             try:
-                names = [str(name) for name in probe(self.resource)]
+                names = [str(name) for name in module.available_channels(self.resource)]
                 if names:
                     return names
-            except Exception:
-                pass
-        resource = self.resource
-        names = ["shade"]
-        names.append("vertex_normal")
-        if getattr(resource, "has_tangents", False):
+            except Exception as exc:
+                self.last_error = "available_channels: %s" % self._one_line(exc)
+        flags = self.summary()
+        names = ["shade", "vertex_normal"]
+        if flags.get("has_tangents"):
             names.append("vertex_tangent")
-        if getattr(resource, "has_vertex_colors", False):
+        if flags.get("has_vertex_colors"):
             names.append("vertex_color")
-        for index in range(int(getattr(resource, "num_tex_coords", 0) or 0)):
+        for index in range(int(flags.get("num_tex_coords", 0) or 0)):
             names.append("uv%d" % index)
         names.extend(["base_color", "detailed_normal"])
         return [name for name in protocol.CHANNELS if name in names]
 
+    def channel_catalog(self) -> List[Dict[str, Any]]:
+        """Per channel availability with the reason a channel is missing."""
+        module = _optional("channels")
+        if module is not None and self.resource is not None and hasattr(module, "describe_channels"):
+            try:
+                return [dict(row) for row in module.describe_channels(self.resource)]
+            except Exception as exc:
+                self.last_error = "describe_channels: %s" % self._one_line(exc)
+        available = self.available_channels()
+        return [
+            {"name": name, "available": name in available, "reason": "" if name in available else "asset lacks the attribute"}
+            for name in protocol.CHANNELS
+        ]
+
     def set_channel(self, name: str) -> Dict[str, Any]:
         if name not in protocol.CHANNELS:
-            raise CommandError("unknown channel '%s', available: %s" % (name, " ".join(protocol.CHANNELS)))
+            raise CommandError("unknown channel '%s', available: %s" % (name, " ".join(self.available_channels())))
         available = self.available_channels()
         if name not in available:
-            missing = "the asset carries no tangents" if name == "vertex_tangent" else "uv set missing" if name.startswith("uv") else "asset lacks the attribute"
-            raise CommandError("channel '%s' is not available: %s (available: %s)" % (name, missing, " ".join(available)))
+            reason = self._channel_reason(name)
+            raise CommandError("channel '%s' is not available: %s (available: %s)" % (name, reason, " ".join(available)))
         self.channel = name
+        self._last_frame = {}
         self.notify("channel", {"channel": name})
-        return {"channel": name, "available": available}
+        return {"channel": name, "available": available, "exclusive": True}
+
+    def _channel_reason(self, name: str) -> str:
+        flags = self.summary() if self.resource is not None else {}
+        if name == "vertex_tangent" and not flags.get("has_tangents"):
+            return "the asset carries no tangents"
+        if name == "vertex_color" and not flags.get("has_vertex_colors"):
+            return "the asset carries no vertex colors"
+        if name.startswith("uv"):
+            try:
+                wanted = int(name[2:])
+            except ValueError:
+                return "malformed uv channel name"
+            return "the asset has %s UV set(s)" % flags.get("num_tex_coords", 0)
+        return "the asset lacks the attribute"
+
+    # -- vertex color, voxel backend and debug overlay ----------------------------
+
+    def set_vertex_color_mode(self, mode: str) -> Dict[str, Any]:
+        if mode not in protocol.COLOR_MODES:
+            raise CommandError("vertex_color mode must be raw or semantic, got '%s'" % mode)
+        self.vertex_color_mode = mode
+        applied = False
+        if self.renderer is not None:
+            setter = getattr(self.renderer, "set_vertex_color_mode", None)
+            if callable(setter):
+                try:
+                    setter(mode)
+                    applied = True
+                except Exception as exc:
+                    raise CommandError("the renderer refused vertex_color mode '%s': %s" % (mode, self._one_line(exc)))
+        self.notify("vertex_color", {"mode": mode})
+        return {"vertex_color": mode, "applied": applied, "semantic_encoding": "rgb*(0.6,0.6,0.15), blue=stored alpha"}
+
+    def _offered_names(self, getter: str, fallback) -> list:
+        """Ask dev2's channel catalog for a list, fall back to the protocol grammar."""
+        module = _optional("channels")
+        names = list(fallback)
+        if module is not None and hasattr(module, getter):
+            try:
+                names = [str(value) for value in getattr(module, getter)()]
+            except Exception:
+                names = list(fallback)
+        return names
+
+    def voxel_backends(self) -> list:
+        return self._offered_names("voxel_backends", protocol.VOXEL_BACKENDS)
+
+    def debug_layers_offered(self) -> list:
+        return self._offered_names("debug_layers", protocol.DEBUG_LAYERS)
+
+    def set_voxel_backend(self, backend: str) -> Dict[str, Any]:
+        if backend not in protocol.VOXEL_BACKENDS:
+            raise CommandError("voxel backend must be boxes or compute, got '%s'" % backend)
+        module = _optional("channels")
+        offered = list(protocol.VOXEL_BACKENDS)
+        if module is not None and hasattr(module, "voxel_backends"):
+            try:
+                offered = [str(name) for name in module.voxel_backends()]
+            except Exception:
+                offered = ["boxes"]
+        if backend not in offered:
+            reason = self._voxel_backend_reason(backend, module)
+            raise CommandError("voxel backend '%s' is not available: %s" % (backend, reason))
+        setter = getattr(self.renderer, "set_voxel_backend", None) if self.renderer is not None else None
+        applied = False
+        if callable(setter):
+            try:
+                setter(backend)
+                applied = True
+            except Exception as exc:
+                raise CommandError("the renderer refused voxel backend '%s': %s" % (backend, self._one_line(exc)))
+        elif backend != "boxes":
+            raise CommandError(
+                "voxel backend '%s' is not available: the active renderer has no set_voxel_backend "
+                "(owner dev2, contract 9.2)" % backend
+            )
+        self.voxel_backend = backend
+        self.notify("voxel_backend", {"backend": backend})
+        return {"voxel_backend": backend, "applied": applied, "offered": offered, "default": "boxes"}
+
+    def _voxel_backend_reason(self, backend: str, module: Any) -> str:
+        if backend != "compute":
+            return "the renderer does not offer it"
+        if module is None:
+            return "atreeviewer.render.channels is missing (owner dev2)"
+        if _import_module("atreeviewer.render.voxel_compute") is None:
+            return "atreeviewer/render/voxel_compute.py does not exist (owner dev2, contract 9.2)"
+        return "the active adapter cannot run the compute backend"
+
+    def set_debug_layer(self, layer: str, enabled: bool) -> Dict[str, Any]:
+        if layer not in protocol.DEBUG_LAYERS:
+            raise CommandError("unknown debug layer '%s', expected: %s" % (layer, " ".join(protocol.DEBUG_LAYERS)))
+        module = _optional("channels")
+        offered: List[str] = []
+        if module is not None and hasattr(module, "debug_layers"):
+            try:
+                offered = [str(name) for name in module.debug_layers()]
+            except Exception:
+                offered = []
+        setter = getattr(self.renderer, "set_debug_layers", None) if self.renderer is not None else None
+        if enabled and not callable(setter):
+            raise CommandError(
+                "debug layer '%s' cannot be enabled: the active renderer has no set_debug_layers "
+                "(owner dev2, contract 9.2)" % layer
+            )
+        if enabled and offered and layer not in offered:
+            raise CommandError(
+                "debug layer '%s' is not offered by atreeviewer.render.channels.debug_layers(): %s"
+                % (layer, " ".join(offered))
+            )
+        self.debug_layers[layer] = bool(enabled)
+        applied = False
+        if callable(setter):
+            try:
+                setter({key: bool(value) for key, value in self.debug_layers.items()})
+                applied = True
+            except Exception as exc:
+                raise CommandError("the renderer refused the debug overlay: %s" % self._one_line(exc))
+        self.notify("debug", {"layer": layer, "enabled": bool(enabled)})
+        return {
+            "layer": layer,
+            "enabled": bool(enabled),
+            "applied": applied,
+            "offered": offered,
+            "state": {name: bool(self.debug_layers.get(name, False)) for name in protocol.DEBUG_LAYERS},
+        }
+
+    def apply_debug_layers(self, target: str, enabled: bool) -> Dict[str, Any]:
+        if target == "all":
+            results = {}
+            for layer in protocol.DEBUG_LAYERS:
+                results[layer] = self.set_debug_layer(layer, enabled)
+            return {"target": "all", "enabled": bool(enabled), "layers": results}
+        if target == "none":
+            if enabled:
+                raise CommandError("the debug target 'none' can only be turned off")
+            for layer in protocol.DEBUG_LAYERS:
+                self.debug_layers[layer] = False
+            setter = getattr(self.renderer, "set_debug_layers", None) if self.renderer is not None else None
+            if callable(setter):
+                try:
+                    setter({name: False for name in protocol.DEBUG_LAYERS})
+                except Exception as exc:
+                    raise CommandError("the renderer refused the debug overlay: %s" % self._one_line(exc))
+            self.notify("debug", {"target": "none", "enabled": False})
+            return {
+                "target": "none",
+                "enabled": False,
+                "state": {name: False for name in protocol.DEBUG_LAYERS},
+                "applied": bool(callable(setter)),
+            }
+        return self.set_debug_layer(target, enabled)
 
     # -- camera --------------------------------------------------------------------
 
     @property
     def camera(self) -> Any:
         if self._camera is None:
-            camera_class, _ = self._camera_class()
-            self._camera = camera_class()
+            module, dotted = self._camera_module()
+            self.camera_backend = dotted
+            self._camera = module.OrbitCamera()
+            if self.resource is not None:
+                self._fit_camera(self._camera)
         return self._camera
+
+    def _reset_camera(self, resource: Any) -> None:
+        module, dotted = self._camera_module()
+        self.camera_backend = dotted
+        self._camera = module.OrbitCamera()
+        self._fit_camera(self._camera)
+
+    def _fit_camera(self, camera: Any) -> None:
+        """Frame the asset and take near, far and the projection from dev2."""
+        bounds = self.bounds()
+        self.camera_revision += 1
+        if bounds is None:
+            return
+        try:
+            camera.fit(np.asarray(bounds, np.float32))
+        except Exception as exc:
+            raise CommandError("camera fit refused the asset bounds: %s" % self._one_line(exc))
+        util = _optional("camera_util")
+        if util is None:
+            return
+        try:
+            view, proj, eye, near, far = util.fit_view(np.asarray(bounds, np.float32), aspect=self.aspect, fov_y_deg=self.fov_deg)
+            self.near = float(near)
+            self.far = float(far)
+        except Exception as exc:
+            self.last_error = "fit_view: %s" % self._one_line(exc)
 
     def drive_camera(self, action: str, args: Sequence[float]) -> Dict[str, Any]:
         self.require_resource()
+        camera = self.camera
         if action == "fit":
-            self.camera.fit(self.resource.bounds_min, self.resource.bounds_max)
+            self._fit_camera(camera)
             self.notify("camera", {"action": "fit"})
-            return {"action": "fit", "camera": self.camera.state()}
-        if action not in ("orbit", "pan", "zoom"):
+            return {"action": "fit", "camera": self.camera_state(), "projection": "camera_util.perspective"}
+        mover = {"orbit": "rotate", "pan": "pan", "zoom": "zoom"}.get(action)
+        if mover is None:
             raise CommandError("unknown camera action '%s', expected fit|orbit|pan|zoom" % action)
-        need = 2 if action in ("orbit", "pan") else 1
+        need = 1 if action == "zoom" else 2
         if len(args) < need:
             raise CommandError("camera %s needs %d number(s)" % (action, need))
         values = [float(v) for v in args[:need]]
-        getattr(self.camera, action)(*values)
+        try:
+            getattr(camera, mover)(*values)
+        except AttributeError as exc:
+            raise CommandError("the camera lacks %s: %s" % (mover, self._one_line(exc)))
+        self.camera_revision += 1
         self.notify("camera", {"action": action, "values": values})
-        return {"action": action, "values": values, "camera": self.camera.state()}
+        return {"action": action, "values": values, "camera": self.camera_state()}
 
     def camera_state(self) -> Dict[str, Any]:
-        state = dict(self.camera.state())
+        """Session camera state, composed from the public OrbitCamera attributes.
+
+        Contract section 9.1.2: ``OrbitCamera`` is view matrix only, so the CLI
+        builds the description itself instead of asking the camera to serialize.
+        """
+        camera = self.camera
+        state: Dict[str, Any] = {"backend": self.camera_backend, "revision": int(self.camera_revision)}
+        for key in ("target", "up"):
+            try:
+                state[key] = [float(v) for v in np.asarray(getattr(camera, key), np.float64).reshape(3)]
+            except Exception:
+                state[key] = None
+        for key in ("distance", "yaw", "pitch"):
+            try:
+                state[key] = float(getattr(camera, key))
+            except Exception:
+                state[key] = None
         try:
-            state["eye"] = [float(v) for v in self.camera.eye()]
+            state["eye"] = [float(v) for v in np.asarray(camera.eye, np.float64).reshape(3)]
         except Exception:
-            pass
+            state["eye"] = None
+        state["fov_deg"] = float(self.fov_deg)
+        state["near"] = float(self.near)
+        state["far"] = float(self.far)
+        state["aspect"] = float(self.aspect)
         return state
+
+    def camera_matrices(self, width: int, height: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """(view, proj, eye) for one frame. Projection is dev2's, never our own."""
+        camera = self.camera
+        util = _optional("camera_util")
+        if util is None:
+            raise CommandError("no projection source: atreeviewer.render.camera_util is missing (owner dev2)")
+        aspect = float(width) / float(max(1, int(height)))
+        self.aspect = aspect
+        view = np.asarray(camera.view_matrix(), np.float32)
+        proj = np.asarray(util.perspective(self.fov_deg, aspect, self.near, self.far), np.float32)
+        eye = np.asarray(np.zeros(3, np.float32) if camera.eye is None else camera.eye, np.float32)
+        return view, proj, eye
 
     # -- materials -----------------------------------------------------------------
 
+    def material_names(self) -> List[str]:
+        if self._materials is not None:
+            try:
+                return [str(name) for name in self._materials.names]
+            except Exception:
+                pass
+        if self.resource is not None:
+            return [str(name) for name in _as_list(getattr(self.resource, "material_names", []))]
+        return []
+
+    def materials(self) -> List[Dict[str, Any]]:
+        """Facade method: the rows the material editor and ``material list`` show."""
+        names = self.material_names()
+        mask = 0
+        if self.resource is not None:
+            try:
+                mask = int(getattr(self.resource, "voxel_materials_mask", 0) or 0)
+            except Exception:
+                mask = 0
+        rows: List[Dict[str, Any]] = []
+        for index, name in enumerate(names):
+            params: Dict[str, Any] = {}
+            if self._materials is not None:
+                try:
+                    params = dict(self._materials.params(index).to_dict())
+                except Exception:
+                    params = {}
+            rows.append(
+                {
+                    "index": index,
+                    "name": name,
+                    "short_name": str(name).rsplit("/", 1)[-1],
+                    "base_color_map": params.get("base_color_map_path") or "",
+                    "normal_map": params.get("normal_map_path") or "",
+                    "alpha_clip": float(params.get("alpha_clip", 0.333)),
+                    "double_sided": params.get("double_sided"),
+                    "used_by_voxels": bool((mask >> index) & 1),
+                }
+            )
+        return rows
+
     def material_list(self) -> Dict[str, Any]:
-        return {"count": len(self._materials), "items": [dict(row) for row in self._materials]}
+        rows = self.materials()
+        return {"count": len(rows), "items": rows, "table": "core" if self._materials is not None else "internal"}
 
     def _material_row(self, index: int) -> Dict[str, Any]:
-        if not self._materials:
+        rows = self.materials()
+        if not rows:
             raise CommandError("no material table, load an asset first")
-        if not 0 <= int(index) < len(self._materials):
-            raise CommandError("material index %d out of range, the asset has %d materials" % (int(index), len(self._materials)))
-        return self._materials[int(index)]
+        if not 0 <= int(index) < len(rows):
+            raise CommandError("material index %d out of range, the asset has %d materials" % (int(index), len(rows)))
+        return rows[int(index)]
+
+    #: contract section 6 spells the map slots bc and normal, dev1's MaterialTable
+    #: uses its own MAP_BASE_COLOR / MAP_NORMAL values; this is the only bridge.
+    _MAP_SLOTS = {"bc": ("base_color", "bc"), "normal": ("normal",)}
+
+    def _map_kind(self, slot: str) -> str:
+        module = _optional("materials")
+        accepted = tuple(str(v) for v in getattr(module, "MAP_KINDS", ())) if module is not None else ()
+        preferred = self._MAP_SLOTS[slot]
+        if module is not None:
+            constant = "MAP_BASE_COLOR" if slot == "bc" else "MAP_NORMAL"
+            value = getattr(module, constant, None)
+            if isinstance(value, str) and (not accepted or value in accepted):
+                return value
+        for candidate in preferred:
+            if not accepted or candidate in accepted:
+                return candidate
+        return slot
 
     def set_material_map(self, index: int, slot: str, path: str) -> Dict[str, Any]:
         row = self._material_row(index)
         if slot not in ("bc", "normal"):
             raise CommandError("material map slot must be bc or normal, got '%s'" % slot)
         if not path:
-            raise CommandError("material map needs a path")
+            raise CommandError("material map needs a path, use 'clear_map' to unset one")
         resolved = os.path.abspath(path)
         if not os.path.isfile(resolved):
             raise CommandError("no such image file: %s" % resolved.replace("\\", "/"))
+        if self._materials is not None:
+            try:
+                self._materials.set_map(int(index), self._map_kind(slot), resolved)
+            except Exception as exc:
+                raise CommandError("MaterialTable.set_map: %s" % self._one_line(exc))
+        self._invalidate_frame()
         key = "base_color_map" if slot == "bc" else "normal_map"
-        row[key] = resolved.replace("\\", "/")
-        self.notify("material", {"index": row["index"], "slot": slot, "path": row[key]})
-        return {"index": row["index"], "name": row["name"], key: row[key]}
+        payload = {"index": row["index"], "name": row["name"], "slot": slot, key: resolved.replace("\\", "/")}
+        self.notify("material", payload)
+        return payload
+
+    def clear_material_map(self, index: int, slot: str) -> Dict[str, Any]:
+        row = self._material_row(index)
+        if slot not in ("bc", "normal"):
+            raise CommandError("material map slot must be bc or normal, got '%s'" % slot)
+        if self._materials is not None:
+            try:
+                self._materials.set_map(int(index), self._map_kind(slot), None)
+            except Exception as exc:
+                raise CommandError("MaterialTable.set_map: %s" % self._one_line(exc))
+        self._invalidate_frame()
+        key = "base_color_map" if slot == "bc" else "normal_map"
+        payload = {"index": row["index"], "name": row["name"], "slot": slot, key: "", "cleared": True}
+        self.notify("material", payload)
+        return payload
 
     def set_alpha_clip(self, index: int, value: float) -> Dict[str, Any]:
         row = self._material_row(index)
         if not 0.0 <= float(value) <= 1.0:
             raise CommandError("alpha_clip must be within 0..1, got %s" % value)
-        row["alpha_clip"] = float(value)
-        self.notify("material", {"index": row["index"], "alpha_clip": row["alpha_clip"]})
-        return {"index": row["index"], "name": row["name"], "alpha_clip": row["alpha_clip"]}
+        if self._materials is not None:
+            try:
+                self._materials.set_alpha_clip(int(index), float(value))
+            except Exception as exc:
+                raise CommandError("MaterialTable.set_alpha_clip: %s" % self._one_line(exc))
+        self._invalidate_frame()
+        payload = {"index": row["index"], "name": row["name"], "alpha_clip": float(value), "default": 0.333}
+        self.notify("material", payload)
+        return payload
 
-    def material_table(self) -> List[Dict[str, Any]]:
-        return [dict(row) for row in self._materials]
+    def set_double_sided(self, index: int, enabled: bool) -> Dict[str, Any]:
+        row = self._material_row(index)
+        setter = getattr(self._materials, "set_double_sided", None) if self._materials is not None else None
+        if not callable(setter):
+            raise CommandError(
+                "double_sided is not editable per material: atreeviewer.core.materials.MaterialTable "
+                "has no set_double_sided and MaterialParams carries no two_sided field (owner dev1, "
+                "contract 9.5); only the global ViewerRenderer.set_two_sided exists and switching every "
+                "material at once is not what 'material <i> double_sided' means"
+            )
+        try:
+            setter(int(index), bool(enabled))
+        except Exception as exc:
+            raise CommandError("MaterialTable.set_double_sided: %s" % self._one_line(exc))
+        self._invalidate_frame()
+        payload = {"index": row["index"], "name": row["name"], "double_sided": bool(enabled)}
+        self.notify("material", payload)
+        return payload
+
+    def material_table(self) -> Any:
+        """The real MaterialTable handed to the renderer, or the mirror rows."""
+        if self._materials is not None:
+            return self._materials
+        return self.materials()
+
+    def _invalidate_frame(self) -> None:
+        self._last_frame = {}
 
     # -- tabs and layout --------------------------------------------------------------
 
@@ -683,153 +1535,460 @@ class HeadlessController(object):
         items = self.render_items()
         if not items:
             raise CommandError("nothing selected, run 'select <node>' before render")
-        if self.renderer is None and self.renderer_backend not in ("wgpu", "stub"):
-            raise CommandError(
-                "no renderer available: atreeviewer.render is not present on this branch "
-                "and no renderer was injected (run with --stub-renderer for a CPU placeholder)"
-            )
-        renderer = self.renderer
-        created = None
-        if renderer is None:
-            renderer = self._create_renderer(width, height)
-            created = renderer
-        else:
-            resize = getattr(renderer, "resize", None)
-            if resize is not None:
-                try:
-                    resize(width, height)
-                except Exception as exc:
-                    raise CommandError("renderer refused size %dx%d: %s" % (width, height, exc))
-        try:
-            self._push_to_renderer(renderer, items)
-        except CommandError:
-            raise
-        except Exception as exc:
-            raise CommandError("renderer refused the frame: %s: %s" % (type(exc).__name__, exc))
+        renderer = self._ensure_renderer(width, height)
+        self._push_to_renderer(renderer, items, width, height)
         started = time.perf_counter()
         try:
-            elapsed = float(renderer.render())
+            reported = renderer.render()
         except Exception as exc:
-            raise CommandError("render failed: %s: %s" % (type(exc).__name__, exc))
+            raise CommandError("render failed: %s: %s" % (type(exc).__name__, self._one_line(exc)))
         total_ms = (time.perf_counter() - started) * 1000.0
-        frame_ms = total_ms if total_ms < elapsed else total_ms
+        gpu_ms = float(reported) if isinstance(reported, (int, float)) else 0.0
         self._renders += 1
-        self._stats["last_render_ms"] = frame_ms
+        self._stats["last_render_ms"] = round(max(total_ms, gpu_ms), 3)
+        frame = self._read_frame(renderer)
         payload: Dict[str, Any] = {
             "width": width,
             "height": height,
             "renderer": type(renderer).__name__,
             "backend": self.renderer_backend,
             "items": len(items),
-            "gpu_ms": round(elapsed, 3),
+            "gpu_ms": round(gpu_ms, 3),
             "ms": round(total_ms, 3),
             "channel": self.channel,
+            "vertex_color_mode": self.vertex_color_mode,
+            "voxel_backend": self._reported_voxel_backend(renderer),
+            "debug_layers": self._reported_debug_layers(renderer),
+            "vertices": self._uploaded.get("vertices"),
+            "indices": self._uploaded.get("indices"),
+            "geometry_notes": self._uploaded.get("notes", []),
         }
+        payload["pixels"] = self._frame_pixels(frame, width, height)
         if png_path:
             try:
-                payload["png"] = self._write_png(renderer, png_path, width, height)
+                payload["png"] = self._write_png(frame, png_path, width, height)
+            except CommandError:
+                raise
             except Exception as exc:
-                raise CommandError("could not write '%s': %s: %s" % (png_path, type(exc).__name__, exc))
-        self.notify("rendered", payload)
-        if created is not None:
-            try:
-                created.dispose()
-            except Exception:
-                pass
+                raise CommandError("could not write '%s': %s: %s" % (png_path, type(exc).__name__, self._one_line(exc)))
+        self._last_frame = payload
+        self.notify("rendered", {key: value for key, value in payload.items() if key != "pixels"})
         return payload
 
+    def _reported_voxel_backend(self, renderer: Any) -> Optional[str]:
+        """Contract section 9.5: null when the runtime cannot report it."""
+        getter = getattr(renderer, "voxel_backend", None)
+        if not callable(getter):
+            return None
+        try:
+            return str(getter())
+        except Exception:
+            return None
+
+    def _reported_debug_layers(self, renderer: Any) -> Optional[Dict[str, bool]]:
+        getter = getattr(renderer, "debug_layers", None)
+        if not callable(getter):
+            return None
+        try:
+            value = getter()
+        except Exception:
+            return None
+        if isinstance(value, dict):
+            return {str(key): bool(flag) for key, flag in value.items()}
+        if isinstance(value, (list, tuple)):
+            return {str(name): True for name in value}
+        return None
+
+    def _ensure_renderer(self, width: int, height: int) -> Any:
+        if self.renderer is None:
+            self.renderer = self._create_renderer(width, height)
+            self._renderer_owned = True
+            self._renderer_size = (int(width), int(height))
+            return self.renderer
+        if self._renderer_size != (int(width), int(height)):
+            resize = getattr(self.renderer, "resize", None)
+            if resize is None:
+                raise CommandError("the injected renderer cannot be resized to %dx%d" % (width, height))
+            try:
+                resize(width, height)
+            except Exception as exc:
+                raise CommandError("renderer refused size %dx%d: %s" % (width, height, self._one_line(exc)))
+            self._renderer_size = (int(width), int(height))
+        return self.renderer
+
     def _create_renderer(self, width: int, height: int) -> Any:
-        if self.renderer_backend == "stub":
+        if self.stub_renderer:
             from atreeviewer.cli import _stub_renderer
 
             return _stub_renderer.StubRenderer(None, "rgba8unorm", width, height)
-        device_module, _ = _first_available(("atreeviewer.render.device",))
-        renderer_module, _ = _first_available(("atreeviewer.render.renderer",))
-        if device_module is None or renderer_module is None:
-            raise CommandError("atreeviewer.render.device or atreeviewer.render.renderer is missing")
-        adapter, device, queue = device_module.get_device()
-        return renderer_module.ViewerRenderer(device, "rgba8unorm", width, height)
+        device_module = _collaborator("device")
+        renderer_module = _collaborator("renderer")
+        try:
+            adapter, device, queue = device_module.get_device()
+        except Exception as exc:
+            raise CommandError(
+                "no wgpu device (a missing driver or adapter is a failure, not a skip): %s: %s"
+                % (type(exc).__name__, self._one_line(exc))
+            )
+        try:
+            self._device_report = dict(device_module.describe())
+        except Exception:
+            self._device_report = {}
+        fmt = str(self._device_report.get("preferred_canvas_format", "rgba8unorm"))
+        if fmt.endswith("-srgb"):
+            fmt = "rgba8unorm"
+        self._pixel_format = fmt
+        return renderer_module.ViewerRenderer(device, fmt, width, height)
 
-    def _push_to_renderer(self, renderer: Any, items: List[Dict[str, Any]]) -> None:
-        if hasattr(renderer, "set_resources"):
-            renderer.set_resources(self.resource)
-        set_items = getattr(renderer, "set_items", None)
-        if set_items is None:
-            return
+    def _push_to_renderer(self, renderer: Any, items: List[Dict[str, Any]], width: int, height: int) -> None:
+        geometry_module = _optional("geometry")
         prepared: List[Any] = []
-        upload = getattr(renderer, "upload", None)
-        geometry_module, _ = _first_available(("atreeviewer.render.geometry",))
+        cache = getattr(renderer, "geometry_cache", None)
+        vertex_bytes = 0
+        index_bytes = 0
+        vertices = 0
+        indices = 0
+        notes: List[str] = []
         for item in items:
             geometry = item["geometry"]
-            if upload is not None:
-                prepared.append(upload(geometry, item["transform"], item["node"], item["cluster"]))
-                continue
-            if geometry_module is not None and hasattr(geometry_module, "RenderItem"):
-                gpu = geometry
-                cache = getattr(renderer, "geometry_cache", None)
-                if cache is not None and hasattr(cache, "upload"):
+            gpu = geometry
+            if cache is not None and hasattr(cache, "upload"):
+                try:
                     gpu = cache.upload(geometry, item["transform"])
-                prepared.append(geometry_module.RenderItem(geo=gpu, node=item["node"], cluster=item["cluster"]))
-                continue
-            prepared.append(item)
-        set_items(prepared)
+                except Exception as exc:
+                    raise CommandError(
+                        "geometry upload failed for cluster %d: %s: %s"
+                        % (int(item["cluster"]), type(exc).__name__, self._one_line(exc))
+                    )
+                vertex_bytes += int(getattr(gpu, "vertex_count", 0)) * 128
+                index_bytes += int(getattr(gpu, "index_count", 0)) * 4
+                vertices += int(getattr(gpu, "vertex_count", 0))
+                indices += int(getattr(gpu, "index_count", 0))
+                notes.extend(str(note) for note in _as_list(getattr(gpu, "notes", [])))
+            if geometry_module is not None and hasattr(geometry_module, "RenderItem"):
+                prepared.append(geometry_module.RenderItem(geo=gpu, node=int(item["node"]), cluster=int(item["cluster"])))
+            else:
+                prepared.append(gpu)
+        self._uploaded = {
+            "vertex_bytes": vertex_bytes,
+            "index_bytes": index_bytes,
+            "items": len(prepared),
+            "vertices": vertices,
+            "indices": indices,
+        }
         set_camera = getattr(renderer, "set_camera", None)
-        if set_camera is not None:
-            view = np.asarray(self.camera.view_matrix(), dtype=np.float32)
-            proj = np.asarray(self.camera.projection_matrix(), dtype=np.float32)
-            eye = np.asarray(self.camera.eye(), dtype=np.float32)
-            set_camera(view, proj, eye)
+        if set_camera is None:
+            raise CommandError("the active renderer has no set_camera (contract section 4)")
+        view, proj, eye = self.camera_matrices(width, height)
+        set_camera(view, proj, eye)
         set_channel = getattr(renderer, "set_channel", None)
         if set_channel is not None:
             set_channel(self.channel)
+        set_mode = getattr(renderer, "set_vertex_color_mode", None)
+        if set_mode is not None:
+            set_mode(self.vertex_color_mode)
+        # Materials first, draw list last: _rebuild_draws skips an item whose
+        # material bind group is missing, so handing it the item list before the
+        # table would silently draw an empty frame.
         set_materials = getattr(renderer, "set_materials", None)
-        if set_materials is not None and self._materials:
-            set_materials(self._material_table_for_renderer())
-
-    def _material_table_for_renderer(self) -> Any:
-        module, _ = _first_available(("atreeviewer.core.materials",))
-        rows = self.material_table()
-        if module is not None and hasattr(module, "MaterialTable"):
+        if set_materials is not None and self._materials is not None:
             try:
-                return module.MaterialTable.from_dicts(rows)
-            except Exception:
-                pass
-        return rows
+                set_materials(self.renderer_materials())
+            except Exception as exc:
+                self.last_error = "set_materials: %s" % self._one_line(exc)
+        set_items = getattr(renderer, "set_items", None)
+        if set_items is None:
+            raise CommandError("the active renderer has no set_items (contract section 4)")
+        set_items(prepared)
+        setter = getattr(renderer, "set_debug_layers", None)
+        if callable(setter) and self.debug_layers:
+            try:
+                setter({key: bool(value) for key, value in self.debug_layers.items()})
+            except Exception as exc:
+                self.last_error = "set_debug_layers: %s" % self._one_line(exc)
+        self._uploaded["notes"] = notes[:4]
 
-    @staticmethod
-    def _write_png(renderer: Any, png_path: str, width: int, height: int) -> str:
-        frame = None
-        for name in ("read_rgba", "read", "to_array", "download", "get_frame"):
-            probe = getattr(renderer, name, None)
-            if probe is not None:
-                frame = probe()
-                break
-        if frame is None and hasattr(renderer, "rgba"):
-            frame = renderer.rgba()
-        if frame is None:
-            raise CommandError("the active renderer cannot return pixels")
-        array = np.asarray(frame, dtype=np.uint8)
+    def renderer_materials(self) -> Any:
+        """The material table in the shape the render layer can read.
+
+        ``atreeviewer.core.materials.MaterialTable`` exposes its rows only
+        through ``names`` and ``params(index)``, while the render side looks for
+        a ``materials``/``params``/``entries`` list or an iterable (see
+        ``render/materials_gpu._iter_materials``). Handing over the object as is
+        yields an empty entry list and, because a missing material bind group
+        skips the item, an empty frame. The normalized rows keep the same values
+        and stay a faithful view of the table, and the table itself is passed
+        through unchanged as soon as it exposes a readable list.
+        """
+        table = self._materials
+        if table is None:
+            return None
+        for name in ("materials", "params", "entries"):
+            if isinstance(getattr(table, name, None), (list, tuple)):
+                return table
+        if hasattr(table, "__iter__"):
+            try:
+                if list(iter(table)):
+                    return table
+            except TypeError:
+                pass
+        return self.materials()
+
+    def _read_frame(self, renderer: Any) -> Optional[np.ndarray]:
+        """Pixel download: the real renderer path first, the stub's alias second."""
+        for name in ("read_pixels", "read_rgba"):
+            reader = getattr(renderer, name, None)
+            if callable(reader):
+                try:
+                    return np.asarray(reader(), np.uint8)
+                except Exception as exc:
+                    raise CommandError("pixel readback failed: %s: %s" % (type(exc).__name__, self._one_line(exc)))
+        return None
+
+    def _validated_frame(self, array: Optional[np.ndarray], width: int, height: int) -> np.ndarray:
+        if array is None:
+            raise CommandError("the active renderer cannot return pixels (contract section 4, offscreen)")
         if array.ndim == 2:
-            array = np.dstack([array, array, array, np.full(array.shape, 255, dtype=np.uint8)])
-        if array.ndim != 3 or array.shape[2] not in (3, 4):
-            raise CommandError("the renderer returned an array of shape %s, expected (H,W,3) or (H,W,4)" % (array.shape,))
-        if array.shape[0] != height or array.shape[1] != width:
-            if array.size != height * width * array.shape[2]:
+            array = array[:, :, None]
+        if array.ndim != 3 or array.shape[2] not in (1, 3, 4):
+            raise CommandError("the renderer returned shape %s, expected (H,W,3) or (H,W,4)" % (array.shape,))
+        if (int(array.shape[0]), int(array.shape[1])) != (int(height), int(width)):
+            if array.size != int(height) * int(width) * int(array.shape[2]):
                 raise CommandError(
-                    "the renderer returned %dx%d pixels, expected %dx%d" % (array.shape[1], array.shape[0], width, height)
+                    "the renderer returned %dx%d pixels, expected %dx%d"
+                    % (array.shape[1], array.shape[0], width, height)
                 )
             array = array.reshape(height, width, array.shape[2])
-        target = os.path.abspath(png_path)
-        if os.path.dirname(target):
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-        from PIL import Image
+        if array.shape[2] == 1:
+            array = np.repeat(array, 3, axis=2)
+        return array
 
-        Image.fromarray(array, mode="RGBA" if array.shape[-1] == 4 else "RGB").save(target)
+    def _frame_pixels(self, array: Optional[np.ndarray], width: int, height: int) -> Dict[str, Any]:
+        """Measure the frame that was just drawn. The renderer is the only source."""
+        frame = self._validated_frame(array, width, height)
+        stats = self._frame_stats(frame)
+        stats["format"] = "%dx%dx%d" % (frame.shape[1], frame.shape[0], frame.shape[2])
+        stats["source"] = "renderer"
+        return stats
+
+    @staticmethod
+    def _frame_stats(array: np.ndarray) -> Dict[str, Any]:
+        """Everything a pixel assertion needs, measured from the downloaded frame.
+
+        The background gradient of contract section 4 is analytic, so a pixel that
+        leaves it by more than BACKGROUND_TOLERANCE is geometry. The hashes make
+        two frames comparable without shipping the buffer in the reply.
+        """
+        height, width = int(array.shape[0]), int(array.shape[1])
+        rgb = array[:, :, :3].astype(np.int32)
+        rows = np.arange(height, dtype=np.float64)
+        span = max(height - 1, 1)
+        expected = np.empty((height, 1, 3), np.float64)
+        for channel in range(3):
+            top = float(BACKGROUND_TOP[channel])
+            bottom = float(BACKGROUND_BOTTOM[channel])
+            expected[:, 0, channel] = top + (bottom - top) * (rows / span)
+        deviation = np.abs(rgb - expected)
+        mask = deviation.max(axis=2) > BACKGROUND_TOLERANCE
+        covered = mask.reshape(height, -1)
+        coverage = float(mask.mean())
+        top_row = rgb[0]
+        bottom_row = rgb[height - 1]
+        foreground = rgb[mask]
+        quantized = (foreground >> 4).astype(np.int64) if foreground.size else np.zeros((0, 3), np.int64)
+        histogram: Dict[str, int] = {}
+        if quantized.size:
+            keys, counts = np.unique(quantized, axis=0, return_counts=True)
+            order = np.argsort(-counts)[:8]
+            histogram = {"%d_%d_%d" % (int(keys[i][0]), int(keys[i][1]), int(keys[i][2])): int(counts[i]) for i in order}
+        return {
+            "width": width,
+            "height": height,
+            "coverage": round(coverage, 5),
+            "covered_pixels": int(mask.sum()),
+            "signature": _digest(rgb.tobytes()),
+            "foreground_signature": _digest(foreground.tobytes()),
+            "foreground_histogram": histogram,
+            "top_row_rgb": [int(v) for v in np.median(top_row, axis=0)],
+            "bottom_row_rgb": [int(v) for v in np.median(bottom_row, axis=0)],
+            "background_top": list(BACKGROUND_TOP),
+            "background_bottom": list(BACKGROUND_BOTTOM),
+            "max_background_deviation": int(deviation.max()),
+            "background_rows": int((~covered).all(axis=1).sum()),
+            "mean_rgb": [int(round(float(v))) for v in rgb.reshape(-1, 3).mean(axis=0)],
+        }
+
+    def _write_png(self, array: Optional[np.ndarray], png_path: str, width: int, height: int) -> str:
+        frame = self._validated_frame(array, width, height)
+        target = os.path.abspath(png_path)
+        directory = os.path.dirname(target)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        module = _optional("offscreen")
+        if module is not None:
+            module.save_png(frame, target.replace("\\", "/"))
+        else:
+            from PIL import Image
+
+            Image.fromarray(frame, mode="RGBA" if frame.shape[-1] == 4 else "RGB").save(target)
         return target.replace("\\", "/")
+
+    # -- describe -----------------------------------------------------------------------
+
+    def describe(self, node: Optional[int] = None, ref: Any = None) -> Dict[str, Any]:
+        """Asset detail for the UI inspector and the CLI, JSON safe and ASCII."""
+        resource = self.require_resource()
+        if node is None:
+            summary = self.summary()
+            return {
+                "target": "session",
+                "backend": self.resource_backend,
+                "path": summary.get("path"),
+                "summary": summary,
+                "selection": self.selected_nodes(),
+                "channel": self.channel,
+                "camera": self.camera_state(),
+                "state": self.state(),
+                "metrics": self.metrics(),
+            }
+        index = self._check_node(resource, node)
+        row = self.node_row(index)
+        cluster = self.chosen_cluster(index)
+        if ref is not None:
+            chosen = self.choose(index, ref)
+            cluster = int(chosen["cluster"])
+            row = self.node_row(index)
+        data: Dict[str, Any] = {
+            "target": "node",
+            "node": index,
+            "node_summary": self._node_summary(index, row),
+            "cluster": cluster,
+            "cluster_summary": None if cluster is None else self._cluster_summary(cluster),
+            "state": self.state(),
+            "metrics": self.metrics(),
+        }
+        return data
+
+    def _node_summary(self, node: int, row: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        resource = self.require_resource()
+        own = getattr(resource, "node_summary", None)
+        if callable(own):
+            try:
+                value = own(int(node))
+                if isinstance(value, dict):
+                    return {str(key): _json_safe(item) for key, item in value.items()}
+            except Exception as exc:
+                self.last_error = "node_summary: %s" % self._one_line(exc)
+        row = row if row is not None else self.node_row(int(node))
+        out = {key: _json_safe(value) for key, value in row.items()}
+        out["transform"] = [
+            [float(v) for v in np.asarray(resource.node_transform(int(node)), np.float32).reshape(4, 4)[r]]
+            for r in range(4)
+        ]
+        return out
+
+    def _cluster_summary(self, cluster: int) -> Dict[str, Any]:
+        resource = self.require_resource()
+        own = getattr(resource, "cluster_summary", None)
+        if callable(own):
+            try:
+                value = own(int(cluster))
+                if isinstance(value, dict):
+                    return {str(key): _json_safe(item) for key, item in value.items()}
+            except Exception as exc:
+                self.last_error = "cluster_summary: %s" % self._one_line(exc)
+        index = int(cluster)
+        rec = resource.clusters[index]
+        out: Dict[str, Any] = {
+            "cluster": index,
+            "kind": "voxel" if resource.is_voxel_cluster(index) else "mesh",
+            "space": self._cluster_space(index),
+            "lod_error": float(rec["lod_error"]),
+            "num_verts": int(rec["num_verts"]),
+            "num_tris": int(rec["num_tris"]),
+            "num_voxels": int(rec["num_voxels"]),
+            "num_bricks": int(rec["num_bricks"]),
+            "num_material_ranges": int(rec["num_material_ranges"]),
+            "attribute_stride": int(rec["attribute_stride"]),
+            "voxel_attribute_stride": int(rec["voxel_attribute_stride"]),
+            "decode_info_index": int(rec["decode_info_index"]),
+            "materials": [],
+            "decoded": index in getattr(resource, "_geometry_cache", {}),
+        }
+        try:
+            ids = resource.material_ids_of_cluster(index)
+            out["materials"] = sorted({int(value) for value in np.asarray(ids).reshape(-1).tolist()})
+        except Exception as exc:
+            self.last_error = "material_ids_of_cluster: %s" % self._one_line(exc)
+        try:
+            info = resource.decode_info(index)
+            out["uv_scale"] = [float(v) for v in np.asarray(info["uv_scale"]).reshape(-1)[:2]]
+            out["uv_bias"] = [float(v) for v in np.asarray(info["uv_bias"]).reshape(-1)[:2]]
+        except Exception:
+            pass
+        return out
+
+    def state(self) -> Dict[str, Any]:
+        """Viewer state that is not part of the asset."""
+        return {
+            "channel": self.channel,
+            "vertex_color_mode": self.vertex_color_mode,
+            "requested_voxel_backend": self.voxel_backend,
+            "debug_layers": {name: bool(self.debug_layers.get(name, False)) for name in protocol.DEBUG_LAYERS},
+            "layout": self.layout,
+            "tabs": len(self.tabs),
+            "selected": self.selected_nodes(),
+            "materials": self.material_names(),
+        }
+
+    def metrics(self) -> Dict[str, Any]:
+        """Contract section 9.5: unmeasured values are None, never a zero."""
+        renderer = self.renderer
+        stats: Dict[str, Any] = {}
+        if renderer is not None:
+            getter = getattr(renderer, "stats", None)
+            if callable(getter):
+                try:
+                    stats = dict(getter())
+                except Exception:
+                    stats = {}
+        geometry_stats = stats.get("geometry") if isinstance(stats.get("geometry"), dict) else {}
+        material_stats = stats.get("materials") if isinstance(stats.get("materials"), dict) else {}
+        reported_backend = self._reported_voxel_backend(renderer) if renderer is not None else None
+        return {
+            "frames": stats.get("frames"),
+            "last_frame_ms": stats.get("last_frame_ms"),
+            "last_submit_ms": stats.get("last_submit_ms"),
+            "sample_format": stats.get("sample_format"),
+            "srgb_target": stats.get("srgb_target"),
+            "renderer_alpha_clip": stats.get("alpha_clip"),
+            "adapter": self._device_report.get("summary"),
+            "gpu_backend": self._device_report.get("backend"),
+            "vertex_bytes_uploaded": self._uploaded.get("vertex_bytes"),
+            "index_bytes_uploaded": self._uploaded.get("index_bytes"),
+            "geometry_uploads": geometry_stats.get("uploads"),
+            "geometry_cache_hits": geometry_stats.get("hits"),
+            "material_decodes": material_stats.get("decodes"),
+            "material_texture_bytes": material_stats.get("texture_bytes"),
+            "voxel_backend": reported_backend,
+            "debug_layers": self._reported_debug_layers(renderer) if renderer is not None else None,
+            "last_render_ms": self._stats.get("last_render_ms"),
+            "last_load_ms": self._stats.get("last_load_ms"),
+        }
 
     # -- stats ---------------------------------------------------------------------------
 
     def stats(self) -> Dict[str, Any]:
+        with self._async_lock:
+            record = self._async
+        pending = None
+        if record is not None:
+            pending = {
+                "path": str(record["path"]).replace("\\", "/"),
+                "state": record.get("state", "running"),
+                "error": record.get("error", ""),
+                "running": bool(record["thread"].is_alive()),
+            }
         return {
             "backends": self.backends(),
             "loaded": self.path.replace("\\", "/") if self.path else "",
@@ -837,7 +1996,7 @@ class HeadlessController(object):
             "layout": self.layout,
             "tabs": len(self.tabs),
             "selected": self.selection.nodes(),
-            "materials": len(self._materials),
+            "materials": len(self.material_names()),
             "loads": self._loads,
             "renders": self._renders,
             "errors": self._errors,
@@ -846,23 +2005,40 @@ class HeadlessController(object):
             "command_peak_ms": {key: round(value, 3) for key, value in self._peaks.items()},
             "session_s": round(time.time() - self._session_start, 3),
             "camera": self.camera_state() if self._camera is not None else {},
+            "state": self.state(),
+            "metrics": self.metrics(),
+            "pending_load": pending,
+            "last_error": self.last_error,
             "counters_total": sum(self._counters.values()),
         }
 
     def dispose(self) -> None:
-        if self.renderer is not None and hasattr(self.renderer, "dispose"):
-            try:
-                self.renderer.dispose()
-            except Exception:
-                pass
+        with self._async_lock:
+            record = self._async
+        if record is not None and record["thread"].is_alive():
+            record["thread"].join(timeout=1.0)
+        with self._async_lock:
+            self._async = None
+        if self.renderer is not None:
+            closer = getattr(self.renderer, "dispose", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    pass
+            self.renderer = None
+        self._materials = None
         self.resource = None
         self._listeners = []
+        self._selection_listeners = []
 
     # -- dispatch --------------------------------------------------------------------------
 
     def execute(self, command: protocol.Command) -> Dict[str, Any]:
         name = command.name
         self._counters[name] = self._counters.get(name, 0) + 1
+        if name in self.REQUIRES_ASSET:
+            self.require_resource()
         started = time.perf_counter()
         try:
             result = self._dispatch(name, command)
@@ -870,12 +2046,11 @@ class HeadlessController(object):
             raise
         except Exception as exc:
             self._errors += 1
-            raise CommandError("%s: %s" % (type(exc).__name__, exc))
+            raise CommandError("%s: %s" % (type(exc).__name__, self._one_line(exc)))
         finally:
             elapsed = (time.perf_counter() - started) * 1000.0
-            key = name
-            self._timings[key] = round(self._timings.get(key, 0.0) + elapsed, 3)
-            self._peaks[key] = round(max(self._peaks.get(key, 0.0), elapsed), 3)
+            self._timings[name] = round(self._timings.get(name, 0.0) + elapsed, 3)
+            self._peaks[name] = round(max(self._peaks.get(name, 0.0), elapsed), 3)
         if name not in ("ping", "help"):
             self._stats["last_%s_ms" % name] = round(elapsed, 3)
         return result
@@ -883,21 +2058,40 @@ class HeadlessController(object):
     def _dispatch(self, name: str, command: protocol.Command) -> Dict[str, Any]:
         args = command.args
         if name == "ping":
-            return {"pong": True, "clock": round(time.time(), 3), "backend": self.backends()["resource"]}
+            return {
+                "pong": True,
+                "clock": round(time.time(), 3),
+                "backend": self.reader_backend(),
+                "reader_backend": self.reader_backend(),
+                "resource_backend": self.resource_backend,
+                "renderer": self.renderer_backend,
+            }
         if name == "load":
-            command.require(1)
+            if not args:
+                raise CommandError("load needs a path, use 'load <file.atree>'")
             return self.load(command.rest(0))
+        if name == "load_async":
+            if not args:
+                raise CommandError("load_async needs a path, use 'load_async <file.atree>'")
+            return self.load_async(command.rest(0))
+        if name == "wait":
+            return self.wait(command.float_at(0, "timeout") if args else None)
         if name == "info":
-            self.require_resource()
             return self.summary()
+        if name == "describe":
+            if not args:
+                return self.describe()
+            first = command.int_at(0, "node")
+            ref = " ".join(args[1:]) if len(args) > 1 else None
+            return self.describe(first, ref)
         if name == "nodes":
             return self.nodes(command.int_at(0, "limit") if args else 20)
         if name == "representations":
             command.require(1)
             node = command.int_at(0, "node")
-            return {"node": node, "items": self.representations(node)}
+            return {"node": node, "items": self.representations(node), "count": len(self.representations(node))}
         if name == "select":
-            return self.set_selection([command.int_at(i, "node") for i in range(len(args))])
+            return self.select_nodes([command.int_at(i, "node") for i in range(len(args))])
         if name == "unselect":
             command.require(1)
             return self.unselect([command.int_at(i, "node") for i in range(len(args))])
@@ -917,8 +2111,35 @@ class HeadlessController(object):
         if name == "channel":
             self.require_resource()
             if not args:
-                return {"channel": self.channel, "available": self.available_channels(), "all": list(protocol.CHANNELS)}
+                return {
+                    "channel": self.channel,
+                    "available": self.available_channels(),
+                    "all": list(protocol.CHANNELS),
+                    "catalog": self.channel_catalog(),
+                    "exclusive": True,
+                    "vertex_color_modes": list(protocol.COLOR_MODES),
+                    "voxel_backends": self.voxel_backends(),
+                    "debug_layers": self.debug_layers_offered(),
+                }
             return self.set_channel(args[0])
+        if name == "vertex_color":
+            self.require_resource()
+            command.require(1)
+            return self.set_vertex_color_mode(args[0])
+        if name == "voxel_backend":
+            self.require_resource()
+            command.require(1)
+            return self.set_voxel_backend(args[0])
+        if name == "debug":
+            self.require_resource()
+            command.require(1)
+            # a bare 'debug none' clears the overlay, every other bare target turns it on
+            enabled = args[0] != "none"
+            if len(args) >= 2:
+                if args[1] not in ("on", "off"):
+                    raise CommandError("debug state must be on or off, got '%s'" % args[1])
+                enabled = args[1] == "on"
+            return self.apply_debug_layers(args[0], enabled)
         if name == "camera":
             command.require(1)
             values = []
@@ -952,18 +2173,30 @@ class HeadlessController(object):
         args = command.args
         if not args or args[0] == "list":
             return self.material_list()
+        if args[0] == "show":
+            return {"material": self._material_row(command.int_at(1, "material index"))}
         index = command.int_at(0, "material index")
         command.require(2)
         sub = args[1]
         if sub == "map":
             command.require(4)
             return self.set_material_map(index, args[2], command.rest(3))
+        if sub == "clear_map":
+            command.require(3)
+            return self.clear_material_map(index, args[2])
         if sub == "alpha_clip":
             command.require(3)
             return self.set_alpha_clip(index, command.float_at(2, "alpha_clip"))
+        if sub == "double_sided":
+            command.require(3)
+            if args[2] not in ("on", "off"):
+                raise CommandError("double_sided state must be on or off, got '%s'" % args[2])
+            return self.set_double_sided(index, args[2] == "on")
         if sub == "show":
-            return {"index": index, "material": dict(self._material_row(index))}
-        raise CommandError("unknown material subcommand '%s'" % sub)
+            return {"index": index, "material": self._material_row(index)}
+        raise CommandError(
+            "unknown material subcommand '%s', expected map|clear_map|alpha_clip|double_sided|show" % sub
+        )
 
     def _dispatch_tab(self, command: protocol.Command) -> Dict[str, Any]:
         args = command.args
@@ -1001,3 +2234,38 @@ class HeadlessController(object):
             if command.name == "quit":
                 break
         return replies
+
+
+def _digest(raw: bytes) -> str:
+    """Short stable fingerprint of a pixel buffer."""
+    return hashlib.sha1(raw).hexdigest()[:16]
+
+
+def _row_int(row: Any, key: str) -> Optional[int]:
+    try:
+        value = int(row[key])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+    if value == 0xFFFFFFFF:
+        return None
+    return value
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, np.ndarray):
+        return [_json_safe(item) for item in value.tolist()]
+    if isinstance(value, (np.integer,)):
+        return int(value)
+    if isinstance(value, (np.floating,)):
+        return float(value)
+    if isinstance(value, (np.bool_,)):
+        return bool(value)
+    if isinstance(value, bytes):
+        return value.decode("ascii", "replace")
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    return str(value)
