@@ -14,6 +14,46 @@ Import rules kept from phase 1:
   only.  A machine without the CLI package gets an error, not a fake tree.
 * Teardown order is what keeps the interpreter from segfaulting at exit; see
   :func:`shutdown`.
+
+The controller this module returns, and how to reach the session behind it
+-------------------------------------------------------------------------
+
+:func:`build_controller` returns ``(facade, error)``, where ``facade`` is the object
+the window talks to.  CONTRACT.md section 10.2 makes ``HeadlessController`` itself the
+facade, so when the real controller already satisfies ``ViewerFacade`` it is handed
+back **unwrapped**, and only an incomplete controller comes back as a
+:class:`atreeviewer.ui.facade.ControllerBridge`.  Callers must therefore not read
+``facade.target``: that attribute exists only on the wrapper, and depending on it was
+the phase 2 failure this section documents away.  The one documented accessor, correct
+whether or not anything was wrapped, is::
+
+    from atreeviewer.ui.facade import controller_target
+    session = controller_target(facade)          # -> the HeadlessController
+
+:func:`atreeviewer.ui.facade.controller_target` returns the wrapper's target when
+there is a wrapper and the facade itself otherwise, so the same expression works for
+the real session, for the fallback bridge and for a test double.
+
+Automated launches: the exit-after switch is the only safe one
+--------------------------------------------------------------
+
+A GUI process that enters ``QApplication.exec()`` never comes back on its own, so any
+launch from a test, a CI job or a script has to bound its own lifetime.  That is what
+:data:`EXIT_AFTER_ENV` (``ATREEVIEWER_GUI_EXIT_AFTER_MS``) and ``--exit-after`` are
+for, and they are the **only** supported way to start this GUI unattended:
+
+* the value is honoured on every platform, ``offscreen`` included;
+* it is clamped to at most :data:`AUTO_EXIT_MAX_MS` (5000) milliseconds, so a caller
+  cannot hand itself an unbounded window;
+* an ``offscreen`` session that asked for nothing still gets
+  :data:`UNATTENDED_EXIT_MS`, which is why a no-argument launch under
+  ``QT_QPA_PLATFORM=offscreen`` exits by itself with code 0 instead of hanging;
+* a *visible* launch that asked for nothing stays open, because that is what a person
+  at the keyboard expects; ``--exit-after -1`` switches the automatic close off
+  explicitly on any platform.
+
+A caller still needs its own subprocess timeout (CONTRACT.md section 10.7 caps it at
+15 s): this switch shortens the child's life, it does not replace the timeout.
 """
 
 from __future__ import annotations
@@ -37,7 +77,27 @@ EXIT_NO_RENDERER = 4
 
 #: CI hook: ``python -m atreeviewer`` cannot forward extra flags (dev4's parser
 #: owns them), so an automated launch closes itself after this many milliseconds.
+#: See the module docstring: this is the only safe switch for an unattended start.
 EXIT_AFTER_ENV = "ATREEVIEWER_GUI_EXIT_AFTER_MS"
+
+#: Hard ceiling on any requested auto-close, so no caller can build an unbounded
+#: automated launch.  CONTRACT.md section 10.7 gives a child process 15 s at most;
+#: the window has to be gone well before that.
+AUTO_EXIT_MAX_MS = 5000
+
+#: Auto-close applied to an offscreen launch that asked for nothing, so a bare
+#: ``python -m atreeviewer`` under ``QT_QPA_PLATFORM=offscreen`` terminates.  It has to
+#: cover the time an unattended start needs to build the window: measured on this
+#: machine, ``make_window`` plus ``show`` plus one event loop turn is about 15 ms of
+#: widget work behind a ~350 ms interpreter and import start, so 350 ms of visible
+#: uptime is more than the window needs to exist and stay a tenth of the 15 second
+#: budget CONTRACT.md section 10.7 gives a GUI child.  Proving that a real frame is
+#: produced is not this value's job: that is what ``tests/test_ui_app.py``'s loaded
+#: canvas child does, with an asset and a selection.
+UNATTENDED_EXIT_MS = 350
+
+#: Sentinel for "never close on my behalf", on any platform.
+NO_AUTO_EXIT_MS = -1
 
 APP_NAME = "ATreeViewer"
 ORG_NAME = "PerLeafLab"
@@ -70,18 +130,60 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _exit_after_ms(args: argparse.Namespace) -> int:
-    """Flag first, then the CI environment hook."""
-    if args.exit_after and args.exit_after > 0:
-        return int(args.exit_after)
+def _requested_exit_after_ms(args: argparse.Namespace) -> Optional[int]:
+    """The delay someone asked for, or ``None`` when nobody asked for one.
+
+    The flag wins over the environment.  A flag of exactly ``0`` is argparse's
+    "not given" default, so it is not a request; a negative value is an explicit
+    refusal and stays negative all the way to :func:`_exit_after_ms`.
+    """
+    flag = getattr(args, "exit_after", 0)
+    try:
+        flag = int(flag or 0)
+    except (TypeError, ValueError):
+        flag = 0
+    if flag < 0:
+        return flag
+    if flag > 0:
+        return flag
     raw = os.environ.get(EXIT_AFTER_ENV, "").strip()
     if not raw:
-        return 0
+        return None
     try:
         value = int(float(raw))
     except ValueError:
+        # Junk is not a request.  Under offscreen the unattended default still
+        # applies, which is what keeps a mis-set variable from hanging a suite.
+        return None
+    if value == 0:
+        # Zero is this switch's own "not given" marker, the same one argparse
+        # uses for the flag: a caller that writes the empty default into the
+        # environment must still get the unattended close, not a 1 ms abort.
+        return None
+    return value
+
+
+def _platform_is_offscreen() -> bool:
+    """True when Qt is drawing to the offscreen integration (no visible window)."""
+    return "offscreen" in str(os.environ.get("QT_QPA_PLATFORM", "")).lower()
+
+
+def _exit_after_ms(args: argparse.Namespace) -> int:
+    """Milliseconds until the window closes itself, 0 meaning "never"".
+
+    Rules, all of them documented in the module docstring: an explicit request wins
+    over the environment, a negative request disables the automatic close, and any
+    positive delay is clamped to :data:`AUTO_EXIT_MAX_MS` so an unattended launch
+    cannot outlive a test timeout.  An offscreen launch with no request at all still
+    gets :data:`UNATTENDED_EXIT_MS`, because a GUI nobody can see has no reason to
+    stay open.
+    """
+    requested = _requested_exit_after_ms(args)
+    if requested is None:
+        return UNATTENDED_EXIT_MS if _platform_is_offscreen() else 0
+    if requested < 0:
         return 0
-    return value if value > 0 else 0
+    return max(1, min(int(requested), AUTO_EXIT_MAX_MS))
 
 
 # ---------------------------------------------------------------------------
@@ -165,7 +267,13 @@ def shutdown(window: Optional[Any] = None, controller: Optional[Any] = None) -> 
     the renderer that owns the device, and both before Qt unwinds.
     """
     if window is not None:
-        dispose = getattr(window, "dispose", None)
+        try:
+            dispose = getattr(window, "dispose", None)
+        except Exception:  # pragma: no cover - C++ object already delivered
+            # dispose() flushes the deferred deletes, so a window that was already
+            # shut down through this function is a dead wrapper by now.  Reading the
+            # attribute is what raises, and there is nothing left to release.
+            dispose = None
         if callable(dispose):
             try:
                 dispose()
@@ -236,6 +344,14 @@ def run_gui(argv: Optional[Sequence[str]] = None) -> int:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Module entry point used by ``python -m atreeviewer`` and by tests."""
     return run_gui(argv)
+
+
+if __name__ == "__main__":  # pragma: no cover - process entry point
+    # ``python -m atreeviewer.app --load FILE --exit-after MS``: the only supported
+    # way to start this GUI from a script.  ``python -m atreeviewer`` (dev4's launcher)
+    # has its own parser and does not forward ``--exit-after`` yet, so an automated
+    # launch of that form relies on ATREEVIEWER_GUI_EXIT_AFTER_MS instead.
+    raise SystemExit(main())
 
 
 def launch_once(argv: Optional[Sequence[str]] = None,
