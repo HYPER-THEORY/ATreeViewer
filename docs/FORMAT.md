@@ -269,6 +269,86 @@ Other conditions that are rejected rather than guessed:
 * material ranges that do not tile the cluster's elements,
 * a cluster that no node references, since then no transform rule applies.
 
+The size disagreements name the unit, because both sides of the comparison are a
+byte count and a bare integer reads like an element count:
+
+    payload_size %d bytes does not match the array table, which needs %d bytes
+    payload holds %d bytes, header promises %d bytes
+    array %s needs %d bytes at offset %d, the payload holds %d bytes
+
+The first is prefixed with the file name by `read_container`, which is the form
+the CLI shows to the user.
+
 Every message is forced onto a single line of printable ASCII by
 `errors.single_line_ascii`, because the CLI writes errors into a one line JSON
 envelope.
+
+## 8. What the reader guarantees
+
+The rules in this section are not stored in the file; the reader derives them,
+and the UI and CLI are expected to consume them instead of re-deriving them.
+
+### 8.1 Representation order
+
+`AtreeResource.representations(node)` returns `RepresentationId` records in the
+order the container stores them, and that order is meaningful:
+
+* voxel levels come first, strictly coarse to fine, that is in descending
+  `lod_error`, so the finest level is last. The stable sort in the reader keeps
+  the stored sequence, and the shipped assets and every synthetic tree built by
+  `tests/fixtures/synth_atree.py` agree with it.
+* a leaf that owns a mesh gets that mesh appended after all of its voxel levels.
+  A mesh is exact, so it is the finest representation there is.
+* `lod_error` is the cluster's own value for a voxel and `0.0` for a mesh.
+
+`AtreeResource.default_representation(node)` is the single answer to "what does
+this node show first": the coarsest voxel level for an internal node, the mesh
+for a leaf that owns one, otherwise the finest voxel level, and `None` only when
+the node has no geometry at all. The labels a UI shows for the pick list are the
+`label` field of those records, `"node %d voxel LOD %d (%.4f)"` with the rank in
+the coarse to fine order, or the mesh label with its triangle count.
+
+### 8.2 JSON safe summaries
+
+`AtreeResource.node_summary(node)` and `AtreeResource.cluster_summary(rep)`
+return plain, JSON safe, pure ASCII dictionaries whose key names are stable
+contract. `cluster_summary` accepts a `RepresentationId` or a bare cluster index.
+`representation_dict(rep)` is the shared serialisation of one representation and
+is what `node_summary["default_representation"]` holds, so the two never drift.
+
+`node_summary` keys: `node`, `leaf`, `child0`, `child1`, `instance`, `part`,
+`mesh_cluster`, `voxel_clusters`, `voxel_levels`, `mip_level`, `lod_error`,
+`parent_lod_error`, `bounds`, `lod_sphere`, `representations`,
+`representation_labels`, `default_representation`, `space`. `representations` is
+a count; the pickable labels are the separate list. Absent indices are `None`,
+never a sentinel number.
+
+`cluster_summary` keys: `cluster`, `node`, `label`, `kind`, `space`, `lod_error`,
+`vertices`, `triangles`, `indices`, `voxels`, `bricks`, `attribute_stride`,
+`owner_node`, `owner_instance`, `materials`, `material_names`, `has_tangents`,
+`has_vertex_colors`, `has_colors`, `num_tex_coords`, `uv_scale`, `uv_bias`.
+`has_tangents`, `has_vertex_colors` and `num_tex_coords` are the header answers
+that the decoded `Geometry` obeys; `has_colors` is the per kind answer, since a
+voxel cluster always carries a color slot.
+
+### 8.3 Brick arrays on a decoded voxel cluster
+
+`Geometry` carries `brick_counts` (`int32`, one entry per brick of the cluster,
+summing to `vertex_count`) and `voxel_brick_index` (`int64`, one entry per voxel,
+giving the index of the brick that owns it). Both are empty for a mesh cluster.
+They are the inverse of each other, so
+
+    np.repeat(np.arange(len(brick_counts)), brick_counts) == voxel_brick_index
+
+holds for every voxel cluster, and an occupancy mask that decodes to all 64 bits
+set is the only way a brick reaches `brick_counts == 64`.
+
+### 8.4 Double sided materials
+
+A material name is the only double sided hint the file carries, so
+`MaterialTable` interprets it once, at build time: the name substring `twosided`
+(case insensitive) means double sided. `MaterialParams.double_sided` is tri-state
+on the way in, `None` meaning "nothing was said", and every parameter set that
+leaves a `MaterialTable` holds a real bool. An explicit bool, from the material
+editor or a preset, is never overwritten. Readers take
+`MaterialTable.double_sided(index)` and do not look at the name.
