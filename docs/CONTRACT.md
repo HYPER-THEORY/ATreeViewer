@@ -337,12 +337,39 @@ message. Any output that is not part of the envelope goes to stderr.
 - No global mutable singletons except `render/device.get_device()`.
 - Dependencies: PySide6, wgpu, rendercanvas, numpy, Pillow, lz4. Test code may
   not import pytest; use `unittest` plus `tests/selftest.py`.
-- `lz4` import strategy: `atreeviewer/core/container.py` imports `lz4.frame`;
-  when the import fails it appends `Path(__file__).resolve().parents[2] /
-  "cache" / "pydeps"` to `sys.path` once and retries, and if that also fails it
-  raises AtreeIoError telling the user to run `pip install lz4`. Never install
-  packages into the system interpreter without the user approving it.
+- `lz4` import strategy: `atreeviewer/_deps.py` (owner dev1) exports
+  `ensure_lz4()` and `assets_dir()`. `ensure_lz4()` tries `import lz4.frame`, and
+  on failure inserts, in order, the directory in `ATREEVIEWER_PYDEPS` and every
+  `<ancestor>/cache/pydeps` found by walking up from the package directory, then
+  retries; if it still fails it raises `AtreeIoError` telling the user to run
+  `pip install lz4`. Never install packages into the system interpreter without
+  the user approving it.
+- `assets_dir()` returns, in order, `ATREEVIEWER_ASSETS` if set, else the first
+  existing `assets/yoshino_cherry_01` found while walking up from the package
+  directory (worktrees are nested under the repository root, so this resolves),
+  else that path under the repository root anyway. All tests must get the asset
+  path from it and must not hardcode an absolute path.
 - Do not modify anything outside your own worktree, and never touch
   `assets/`, `C:/Users/hyper/Desktop/Github/**` or
   `C:/Users/hyper/Desktop/Projects/PerLeafLab/ImprovedAOBaker/**`; read them.
 - Commits: small, one subject line, imperative mood, ASCII only.
+
+## 8. Worktree rules
+
+Each developer works only inside their own worktree root
+(`worktrees/dev1` .. `worktrees/dev4`) on branch `dev/N`, and never writes to the
+repository root, to `main`, or to another worktree. `assets/` is gitignored, so
+the checkouts have no copy of the test assets; read them through
+`atreeviewer._deps.assets_dir()`, which resolves to the repository root copy.
+Run everything with `C:/Users/hyper/AppData/Local/Programs/Python/Python313/python.exe`
+(the WindowsApps `python` stub is not usable) with the worktree root first on
+`PYTHONPATH`. Merge back to `main` is the project manager's job only.
+
+To keep the branches independently importable before integration, each owner
+creates the directories and `__init__.py` files it owns, and imports modules
+owned by others lazily and defensively: `atreeviewer.render` and `atreeviewer.ui`
+must not fail at import time when a sibling package is still missing, and each
+must carry a minimal internal stub for the sibling types it needs (typing only,
+guarded by `TYPE_CHECKING`) so the branch is testable alone. Stubs live in the
+importing package, never in the sibling package directory, so no two branches
+touch the same file.
