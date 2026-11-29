@@ -1,0 +1,398 @@
+"""Representation selection for hierarchy nodes.
+
+A node can expose several representations (multi-level voxel LODs and a mesh).
+When a selected node has more than one, the user has to choose which one is
+visualised, and every ``(node, representation)`` pair keeps its own visibility
+switch (CONTRACT.md section 5).
+
+Two coupled surfaces are provided, and they are always kept in sync so the
+behaviour is consistent rather than two competing widgets:
+
+* :class:`RepresentationPicker` -- the docked side panel, which is the source of
+  truth.  It lists every selected node with the chosen representation and a
+  visibility checkbox, and offers a rectangular ``QComboBox`` for the focused
+  node.
+* :class:`RepresentationPopup` -- the same ``QComboBox`` shown anchored next to
+  the node rectangle in the graph, which is what the brief asks for on click.
+
+Default choice rule, applied per node: the finest voxel level when the node has
+voxels (last voxel entry, since ``representations()`` is coarse to fine with the
+mesh appended), otherwise the mesh.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from PySide6.QtCore import QPoint, QRect, Qt, Signal
+from PySide6.QtWidgets import (
+    QAbstractItemView, QComboBox, QLabel, QListWidget, QListWidgetItem,
+    QSizePolicy, QVBoxLayout, QWidget,
+)
+
+#: A chosen pair, ready to become one RenderItem downstream.
+Pair = Tuple[int, int, str]
+
+
+def default_choice(reps: Sequence[Dict[str, Any]]) -> int:
+    """Index of the default representation: finest voxel, else mesh."""
+    if not reps:
+        return -1
+    last_voxel = -1
+    for index, rep in enumerate(reps):
+        if str(rep.get("kind", "")) == "voxel":
+            last_voxel = index
+    if last_voxel >= 0:
+        return last_voxel
+    for index, rep in enumerate(reps):
+        if str(rep.get("kind", "")) == "mesh":
+            return index
+    return 0
+
+
+def rep_label(rep: Dict[str, Any], index: int = -1) -> str:
+    """ASCII label for one representation entry."""
+    label = rep.get("label")
+    if label:
+        return str(label)
+    node = rep.get("node", "?")
+    kind = rep.get("kind", "?")
+    err = float(rep.get("lod_error") or 0.0)
+    if kind == "voxel":
+        return "node {0} voxel ({1:.4f})".format(node, err)
+    return "node {0} {1}".format(node, kind)
+
+
+def _pair_key(rep: Dict[str, Any]) -> Tuple[int, int]:
+    return (int(rep.get("node", -1)), int(rep.get("cluster", -1)))
+
+
+class RepresentationPicker(QWidget):
+    """Side panel driving per-node representation choice and visibility."""
+
+    #: Emitted with the current ``render_list()`` whenever it changes.
+    changed = Signal(list)
+
+    def __init__(self, controller: Any = None,
+                 parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._facade: Any = controller
+        self._nodes: List[int] = []
+        self._focused: Optional[int] = None
+        # node -> index into that node's representation list
+        self._choices: Dict[int, int] = {}
+        # (node, cluster) -> visible
+        self._visible: Dict[Tuple[int, int], bool] = {}
+        self._reps_cache: Dict[int, List[Dict[str, Any]]] = {}
+        self._syncing = False
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(6)
+        # A usable floor rather than a content driven minimum.
+        self.setMinimumWidth(200)
+
+        self.header = QLabel("No node selected")
+        self.header.setProperty("role", "dim")
+        # Long representation labels must not become the panel's minimum width:
+        # in a three way split that starves the graph next to it.  Ignored lets
+        # the layout shrink the widget and Qt elides the content instead.
+        self.header.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.header.setWordWrap(False)
+        layout.addWidget(self.header)
+
+        self.combo = QComboBox(self)
+        self.combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.combo.setMinimumContentsLength(12)
+        self.combo.setToolTip("Representation used for the focused node")
+        self.combo.currentIndexChanged.connect(self._on_combo_changed)
+        layout.addWidget(self.combo)
+
+        self.list = QListWidget(self)
+        self.list.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.list.setUniformItemSizes(True)
+        self.list.itemChanged.connect(self._on_item_changed)
+        layout.addWidget(self.list, 1)
+
+        self.summary = QLabel("0 pairs")
+        self.summary.setProperty("role", "dim")
+        self.summary.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        layout.addWidget(self.summary)
+        self.setWindowTitle("Representations")
+
+    # ------------------------------------------------------------------ wiring
+    def set_controller(self, controller: Any) -> None:
+        self._facade = controller
+        self._reps_cache.clear()
+        self.set_nodes(self._nodes)
+
+    def _representations(self, node: int) -> List[Dict[str, Any]]:
+        cached = self._reps_cache.get(node)
+        if cached is not None:
+            return cached
+        fn = getattr(self._facade, "representations", None)
+        reps = [dict(r) for r in (fn(node) if callable(fn) else [])] or []
+        self._reps_cache[node] = reps
+        return reps
+
+    # ------------------------------------------------------------- node update
+    def set_nodes(self, nodes: Sequence[int], focus: Optional[int] = None) -> List[int]:
+        """Synchronise the panel with a new selection."""
+        clean = sorted({int(n) for n in nodes})
+        added = [n for n in clean if n not in self._choices]
+        self._nodes = clean
+        for node in clean:
+            if node not in self._choices:
+                reps = self._representations(node)
+                choice = default_choice(reps)
+                self._choices[node] = choice
+                if 0 <= choice < len(reps):
+                    # A freshly selected node is visible by default.
+                    self._visible.setdefault(_pair_key(reps[choice]), True)
+        for node in [n for n in self._choices if n not in clean]:
+            self._choices.pop(node, None)
+        if focus is not None and focus in clean:
+            self._focused = focus
+        elif self._focused not in clean:
+            self._focused = clean[-1] if clean else None
+        self._refresh()
+        self._emit()
+        return added
+
+    def add_nodes(self, nodes: Sequence[int]) -> List[int]:
+        return self.set_nodes(list(self._nodes) + [int(n) for n in nodes])
+
+    def clear(self) -> None:
+        self._nodes = []
+        self._focused = None
+        self._choices.clear()
+        self._refresh()
+        self._emit()
+
+    @property
+    def focused_node(self) -> Optional[int]:
+        return self._focused
+
+    def set_focused_node(self, node: int) -> None:
+        if node in self._nodes:
+            self._focused = node
+            self._refresh()
+
+    def selected_nodes(self) -> List[int]:
+        return list(self._nodes)
+
+    # ------------------------------------------------------------------- combo
+    def populate_combo(self, node: int) -> int:
+        """Fill the dropdown with every representation of ``node``."""
+        outer = self._syncing
+        self._syncing = True
+        try:
+            self.combo.clear()
+            reps = self._representations(node)
+            for rep in reps:
+                self.combo.addItem(rep_label(rep))
+            choice = self._choices.get(node, default_choice(reps))
+            if not (0 <= choice < len(reps)):
+                choice = default_choice(reps)
+                self._choices[node] = choice
+            self.combo.setCurrentIndex(choice)
+            self.combo.setEnabled(bool(reps))
+            return choice
+        finally:
+            self._syncing = outer
+
+    def _on_combo_changed(self, index: int) -> None:
+        if self._syncing or self._focused is None or index < 0:
+            return
+        self.choose(self._focused, index)
+
+    def choose(self, node: int, index: int) -> bool:
+        """Force a specific representation index for ``node``."""
+        reps = self._representations(node)
+        if not (0 <= index < len(reps)):
+            return False
+        previous = self._choices.get(node, -1)
+        if previous == index:
+            return True
+        self._choices[node] = index
+        self._visible.setdefault(_pair_key(reps[index]), True)
+        if node == self._focused:
+            # Mirror into the panel combo without re-entering this method.
+            self.combo.blockSignals(True)
+            self.combo.setCurrentIndex(index)
+            self.combo.blockSignals(False)
+        self._refresh()
+        self._emit()
+        return True
+
+    def choose_cluster(self, node: int, cluster: int) -> bool:
+        for index, rep in enumerate(self._representations(node)):
+            if int(rep.get("cluster", -1)) == int(cluster):
+                return self.choose(node, index)
+        return False
+
+    def current_choice(self, node: int) -> Optional[Dict[str, Any]]:
+        reps = self._representations(node)
+        index = self._choices.get(node, -1)
+        if 0 <= index < len(reps):
+            return reps[index]
+        return None
+
+    # ------------------------------------------------------------------ list
+    def _refresh(self) -> None:
+        self._syncing = True
+        try:
+            if self._focused is not None:
+                self.populate_combo(self._focused)
+            else:
+                self.combo.clear()
+                self.combo.setEnabled(False)
+            self.list.clear()
+            for node in self._nodes:
+                reps = self._representations(node)
+                index = self._choices.get(node, -1)
+                if 0 <= index < len(reps):
+                    rep = reps[index]
+                    key = _pair_key(rep)
+                    text = "N{0}  {1}".format(node, rep_label(rep))
+                    item = QListWidgetItem(text)
+                    item.setData(Qt.UserRole, node)
+                    item.setData(Qt.UserRole + 2, key)
+                    item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                    item.setCheckState(
+                        Qt.Checked if self._visible.get(key, True) else Qt.Unchecked)
+                else:
+                    item = QListWidgetItem("N{0}  (no representation)".format(node))
+                    item.setFlags(Qt.NoItemFlags)
+                if node == self._focused:
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                self.list.addItem(item)
+        finally:
+            self._syncing = False
+        visible = len(self.render_list())
+        self.summary.setText("{0} selected, {1} visible".format(
+            len(self._nodes), visible))
+        if self._focused is not None:
+            count = len(self._representations(self._focused))
+            self.header.setText("Focused node {0} ({1} representation{2})".format(
+                self._focused, count, "" if count == 1 else "s"))
+        elif self._nodes:
+            self.header.setText("{0} nodes selected".format(len(self._nodes)))
+        else:
+            self.header.setText("No node selected")
+
+    def _on_item_changed(self, item: QListWidgetItem) -> None:
+        if self._syncing:
+            return
+        key = item.data(Qt.UserRole + 2)
+        node = item.data(Qt.UserRole)
+        if key is None or node is None:
+            return
+        self._visible[tuple(key)] = item.checkState() == Qt.Checked
+        self._refresh_summary()
+        self._emit()
+
+    def _refresh_summary(self) -> None:
+        self.summary.setText("{0} selected, {1} visible".format(
+            len(self._nodes), len(self.render_list())))
+
+    # ------------------------------------------------------------- visibility
+    def set_pair_visible(self, node: int, cluster: int, visible: bool) -> None:
+        self._visible[(int(node), int(cluster))] = bool(visible)
+        self._refresh()
+        self._emit()
+
+    def is_visible(self, node: int, cluster: int) -> bool:
+        return bool(self._visible.get((int(node), int(cluster)), True))
+
+    # ------------------------------------------------------------- downstream
+    def render_list(self) -> List[Tuple[int, int, str]]:
+        """``(node, cluster, kind)`` triples that should be drawn right now."""
+        out: List[Tuple[int, int, str]] = []
+        for node in self._nodes:
+            rep = self.current_choice(node)
+            if rep is None:
+                continue
+            key = _pair_key(rep)
+            if not self._visible.get(key, True):
+                continue
+            out.append((node, key[1], str(rep.get("kind", "mesh"))))
+        return out
+
+    def render_spaces(self) -> Dict[Tuple[int, int], str]:
+        """Space of every rendered cluster, so the caller picks the transform.
+
+        Assembly-space clusters must not receive an instance transform; this map
+        exists so that rule cannot be silently dropped during integration.
+        """
+        out: Dict[Tuple[int, int], str] = {}
+        for node in self._nodes:
+            rep = self.current_choice(node)
+            if rep is None:
+                continue
+            key = _pair_key(rep)
+            if self._visible.get(key, True):
+                out[key] = str(rep.get("space", "part"))
+        return out
+
+    def _emit(self) -> None:
+        self.changed.emit(self.render_list())
+
+    def snapshot(self) -> Dict[str, Any]:
+        return {
+            "nodes": list(self._nodes),
+            "focused": self._focused,
+            "choices": dict(self._choices),
+            "visible": {str(k): v for k, v in self._visible.items()},
+            "render": self.render_list(),
+        }
+
+
+class RepresentationPopup(QComboBox):
+    """Dropdown anchored next to a node, listing all its representations.
+
+    Shown when the clicked node exposes more than one representation, per the
+    brief.  It is a real ``QComboBox`` (rectangular through the theme) so the
+    interaction matches the side panel, and it commits straight back into the
+    owning :class:`RepresentationPicker`.
+    """
+
+    chosen = Signal(int, int)  # node, representation index
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._node: Optional[int] = None
+        self.currentIndexChanged.connect(self._on_index)
+        self.activated.connect(lambda _i: self.hide())
+
+    def show_for(self, node: int, reps: Sequence[Dict[str, Any]],
+                 current: int, anchor: QRect,
+                 host: Optional[QWidget] = None) -> bool:
+        """Pop up next to ``anchor`` (widget coordinates of the node box)."""
+        if len(reps) < 2:
+            return False
+        self._node = node
+        self.blockSignals(True)
+        try:
+            self.clear()
+            for rep in reps:
+                self.addItem(rep_label(rep))
+            if 0 <= current < len(reps):
+                self.setCurrentIndex(current)
+        finally:
+            self.blockSignals(False)
+        reference = host if host is not None else self.parent()
+        origin = anchor.topRight() + QPoint(6, 0)
+        if reference is not None:
+            origin = reference.mapToGlobal(origin)
+        self.move(origin)
+        self.show()
+        self.raise_()
+        return True
+
+    def _on_index(self, index: int) -> None:
+        if self._node is not None and index >= 0:
+            self.chosen.emit(self._node, index)

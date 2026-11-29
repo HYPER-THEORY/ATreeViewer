@@ -1,0 +1,482 @@
+"""Per-material texture and parameter editing tab.
+
+Editing surface required by the brief:
+    Base Color Map  RGB = colour, A = opacity
+    Normal Map      RG = normal XY, Z reconstructed from XY, BA ignored
+    Alpha Clip      cutout threshold, default 0.333, range 0..1
+
+Material names come from the asset and are USD paths such as
+``/Tree_.../Materials/TwoSided_Material``.  Nothing here parses ``.atree``: the
+controller is asked for the material list and told about edits, and every edit is
+also mirrored locally so the tab stays consistent when the controller is a stub.
+
+The file dialogs are only reached from the browse slots; :meth:`apply_map` and
+:meth:`set_alpha_clip` do the real work, which is what the tests and the CLI
+call so nothing ever blocks on a modal dialog in offscreen runs.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from typing import Any, Dict, List, Optional, Tuple
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
+    QPushButton, QVBoxLayout, QWidget,
+)
+
+from . import theme
+
+#: Contract default for the alpha clip threshold.
+DEFAULT_ALPHA_CLIP = 0.333
+#: Accepted extensions in the map pickers, kept narrow on purpose.
+MAP_FILTER = "Textures (*.tga *.png *.TGA *.PNG);;All files (*)"
+
+BC_KEYS = ("bc", "base", "base_color", "base_color_map")
+NORMAL_KEYS = ("n", "normal", "normal_map")
+
+PRESET_VERSION = 1
+
+
+def normalize_kind(kind: str) -> str:
+    """Map a caller supplied kind onto one of the two stored keys."""
+    lowered = str(kind).strip().lower()
+    if lowered in NORMAL_KEYS:
+        return "normal_map"
+    if lowered in BC_KEYS:
+        return "base_color_map"
+    raise ValueError("unknown material map kind: {0}".format(kind))
+
+
+def describe_kind(kind_key: str) -> str:
+    return "Base Color Map" if kind_key == "base_color_map" else "Normal Map"
+
+
+def sanitize_path(path: str) -> str:
+    """Store paths with forward slashes so presets stay portable and ASCII.
+
+    Windows backslashes are valid but hostile inside JSON, so they are collapsed
+    here; the drive letter and UNC prefix are preserved.
+    """
+    if not path:
+        return ""
+    text = str(path).replace("\\", "/")
+    if not _is_ascii(text):
+        # Non ASCII paths are rejected rather than silently mangled: the brief
+        # forbids non ASCII in the product, and a mojibake preset is worse than
+        # a clear error.
+        raise ValueError("material map path must be ASCII")
+    return text
+
+
+def _is_ascii(text: str) -> bool:
+    try:
+        text.encode("ascii")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def default_material(index: int, name: Optional[str] = None) -> Dict[str, Any]:
+    """A parameter block matching the controller's material dict shape."""
+    return {
+        "index": int(index),
+        "name": name or "material {0}".format(index),
+        "base_color_map": "",
+        "normal_map": "",
+        "alpha_clip": DEFAULT_ALPHA_CLIP,
+        "two_sided": False,
+    }
+
+
+class MaterialEditorTab(QWidget):
+    """Editing panel for every material in the loaded asset."""
+
+    #: (material index, full parameter dict)
+    material_changed = Signal(int, dict)
+    preset_saved = Signal(str)
+    preset_loaded = Signal(str)
+    error = Signal(str)
+
+    def __init__(self, controller: Any = None,
+                 parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._facade: Any = controller
+        self._materials: List[Dict[str, Any]] = []
+        self._current: Optional[int] = None
+        self._loading = False
+        self.change_log: List[Tuple[int, str, Any]] = []
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(theme.SPACING * 2, theme.SPACING * 2,
+                               theme.SPACING * 2, theme.SPACING * 2)
+        root.setSpacing(theme.SPACING)
+
+        header_row = QHBoxLayout()
+        header_row.setSpacing(theme.SPACING)
+        header_row.addWidget(QLabel("Material"))
+        self.material_combo = QComboBox(self)
+        self.material_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.material_combo.currentIndexChanged.connect(self._on_material_selected)
+        header_row.addWidget(self.material_combo, 1)
+        root.addLayout(header_row)
+
+        form = QFormLayout()
+        form.setContentsMargins(0, theme.SPACING, 0, theme.SPACING)
+        form.setSpacing(theme.SPACING)
+        form.setLabelAlignment(Qt.AlignLeft)
+
+        self.bc_edit = _path_label(self)
+        self.normal_edit = _path_label(self)
+        self.clip_spin = QDoubleSpinBox(self)
+        self.clip_spin.setRange(0.0, 1.0)
+        self.clip_spin.setSingleStep(0.01)
+        self.clip_spin.setDecimals(3)
+        self.clip_spin.setValue(DEFAULT_ALPHA_CLIP)
+        self.clip_spin.valueChanged.connect(self._on_clip_changed)
+
+        form.addRow(describe_kind("base_color_map"), self._map_row("bc", self.bc_edit))
+        form.addRow(describe_kind("normal_map"), self._map_row("n", self.normal_edit))
+        form.addRow("Alpha Clip", self.clip_spin)
+        self.two_sided_label = QLabel("-")
+        self.two_sided_label.setProperty("role", "dim")
+        form.addRow("Shading", self.two_sided_label)
+        root.addLayout(form)
+
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(theme.SPACING)
+        self.save_preset_button = QPushButton("Save preset")
+        self.load_preset_button = QPushButton("Load preset")
+        self.save_preset_button.clicked.connect(self._on_save_preset)
+        self.load_preset_button.clicked.connect(self._on_load_preset)
+        preset_row.addWidget(self.save_preset_button)
+        preset_row.addWidget(self.load_preset_button)
+        preset_row.addStretch(1)
+        root.addLayout(preset_row)
+
+        self.hint = QLabel("No asset loaded - material editing is unavailable.")
+        self.hint.setProperty("role", "dim")
+        self.hint.setWordWrap(True)
+        root.addWidget(self.hint)
+        root.addStretch(1)
+
+        self.name_label = QLabel("")
+        self.name_label.setProperty("role", "mono")
+        self.name_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        root.addWidget(self.name_label)
+
+        self._set_enabled(False)
+
+    # ------------------------------------------------------------------ rows
+    def _map_row(self, kind: str, display: QLabel) -> QWidget:
+        row = QWidget(self)
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(theme.SPACING)
+        layout.addWidget(display, 1)
+        browse = QPushButton("Browse")
+        browse.clicked.connect(lambda _checked=False, k=kind: self._on_browse(k))
+        clear = QPushButton("Clear")
+        clear.clicked.connect(lambda _checked=False, k=kind: self._on_clear(k))
+        layout.addWidget(browse)
+        layout.addWidget(clear)
+        return row
+
+    # ------------------------------------------------------------------ model
+    def set_controller(self, controller: Any) -> None:
+        self._facade = controller
+        self.refresh()
+
+    def refresh(self) -> List[Dict[str, Any]]:
+        """Reload the material list from the controller."""
+        getter = getattr(self._facade, "materials", None)
+        raw = list(getter()) if callable(getter) else []
+        self._materials = []
+        for index, item in enumerate(raw):
+            data = dict(item or {})
+            merged = default_material(int(data.get("index", index)),
+                                      data.get("name"))
+            merged.update(data)
+            merged["alpha_clip"] = float(merged.get("alpha_clip",
+                                                    DEFAULT_ALPHA_CLIP))
+            self._materials.append(merged)
+        self._loading = True
+        try:
+            self.material_combo.clear()
+            for material in self._materials:
+                self.material_combo.addItem(_combo_text(material))
+        finally:
+            self._loading = False
+        if self._materials:
+            keep = self._current
+            if keep is None or keep >= len(self._materials):
+                keep = 0
+            self._set_enabled(True)
+            self.hint.setVisible(False)
+            self.select_material(keep)
+        else:
+            self._current = None
+            self._set_enabled(False)
+            self.hint.setVisible(True)
+            self.bc_edit.setText("(none)")
+            self.normal_edit.setText("(none)")
+            self.clip_spin.setValue(DEFAULT_ALPHA_CLIP)
+            self.name_label.setText("")
+            self.two_sided_label.setText("-")
+        return [dict(m) for m in self._materials]
+
+    def materials(self) -> List[Dict[str, Any]]:
+        return [dict(m) for m in self._materials]
+
+    def material(self, index: int) -> Optional[Dict[str, Any]]:
+        for material in self._materials:
+            if int(material["index"]) == int(index):
+                return dict(material)
+        return None
+
+    def current_material(self) -> Optional[Dict[str, Any]]:
+        return self.material(self._current) if self._current is not None else None
+
+    def select_material(self, index: int) -> bool:
+        position = self._position_of(index)
+        if position is None:
+            return False
+        # setCurrentIndex is a no-op when the combo already sits on that row, so
+        # relying on currentIndexChanged alone would leave _current unset for the
+        # first material after a load.  Apply the selection directly.
+        self.material_combo.setCurrentIndex(position)
+        self._current = int(self._materials[position]["index"])
+        self._show_current()
+        return True
+
+    def _position_of(self, index: int) -> Optional[int]:
+        for position, material in enumerate(self._materials):
+            if int(material["index"]) == int(index):
+                return position
+        return None
+
+    def _on_material_selected(self, position: int) -> None:
+        if self._loading or position < 0 or position >= len(self._materials):
+            return
+        self._current = int(self._materials[position]["index"])
+        self._show_current()
+
+    def _show_current(self) -> None:
+        material = self.current_material()
+        if material is None:
+            return
+        self.bc_edit.setText(material.get("base_color_map") or "(none)")
+        self.normal_edit.setText(material.get("normal_map") or "(none)")
+        self.clip_spin.blockSignals(True)
+        self.clip_spin.setValue(float(material.get("alpha_clip",
+                                                   DEFAULT_ALPHA_CLIP)))
+        self.clip_spin.blockSignals(False)
+        self.name_label.setText(str(material.get("name", "")))
+        self.two_sided_label.setText(
+            "two sided" if material.get("two_sided") else "one sided")
+
+    def _set_enabled(self, enabled: bool) -> None:
+        for widget in (self.material_combo, self.bc_edit, self.normal_edit,
+                       self.clip_spin, self.save_preset_button,
+                       self.load_preset_button):
+            widget.setEnabled(bool(enabled))
+        for button in self.findChildren(QPushButton):
+            if button.text() in ("Browse", "Clear"):
+                button.setEnabled(bool(enabled))
+
+    # ------------------------------------------------------------------ edits
+    def apply_map(self, index: int, kind: str, path: str) -> Dict[str, Any]:
+        """Assign a texture file to one material slot."""
+        key = normalize_kind(kind)
+        material = self.material(index)
+        if material is None:
+            raise KeyError("no material {0}".format(index))
+        stored = sanitize_path(path)
+        material[key] = stored
+        position = self._position_of(index)
+        if position is not None:
+            self._materials[position][key] = stored
+        setter = getattr(self._facade, "set_material_map", None)
+        if callable(setter):
+            setter(int(index), "bc" if key == "base_color_map" else "normal", stored)
+        self.change_log.append((int(index), key, stored))
+        if self._current == int(index):
+            self._show_current()
+        self.material_changed.emit(int(index), dict(material))
+        return dict(material)
+
+    def set_alpha_clip(self, index: int, value: float) -> Dict[str, Any]:
+        material = self.material(index)
+        if material is None:
+            raise KeyError("no material {0}".format(index))
+        clamped = max(0.0, min(1.0, float(value)))
+        material["alpha_clip"] = clamped
+        position = self._position_of(index)
+        if position is not None:
+            self._materials[position]["alpha_clip"] = clamped
+        setter = getattr(self._facade, "set_alpha_clip", None)
+        if callable(setter):
+            setter(int(index), clamped)
+        self.change_log.append((int(index), "alpha_clip", clamped))
+        if self._current == int(index):
+            self._show_current()
+        self.material_changed.emit(int(index), dict(material))
+        return dict(material)
+
+    def alpha_clip(self, index: int) -> float:
+        material = self.material(index)
+        return float(material["alpha_clip"]) if material else DEFAULT_ALPHA_CLIP
+
+    def _on_clip_changed(self, value: float) -> None:
+        if self._loading or self._current is None:
+            return
+        self.set_alpha_clip(self._current, value)
+
+    def _on_browse(self, kind: str) -> None:
+        if self._current is None:
+            return
+        path = QFileDialog.getOpenFileName(
+            self, "Select {0}".format(describe_kind(normalize_kind(kind))),
+            _start_dir(), MAP_FILTER)[0]
+        if not path:
+            return
+        try:
+            self.apply_map(self._current, kind, path)
+        except ValueError as exc:
+            self.error.emit(str(exc))
+
+    def _on_clear(self, kind: str) -> None:
+        if self._current is None:
+            return
+        self.apply_map(self._current, kind, "")
+
+    # ---------------------------------------------------------------- presets
+    def preset_state(self) -> Dict[str, Any]:
+        return {
+            "version": PRESET_VERSION,
+            "materials": [
+                {
+                    "index": int(m["index"]),
+                    "name": str(m.get("name", "")),
+                    "base_color_map": str(m.get("base_color_map", "")),
+                    "normal_map": str(m.get("normal_map", "")),
+                    "alpha_clip": float(m.get("alpha_clip", DEFAULT_ALPHA_CLIP)),
+                }
+                for m in self._materials
+            ],
+        }
+
+    def apply_preset_state(self, state: Dict[str, Any]) -> int:
+        entries = (state or {}).get("materials") or []
+        applied = 0
+        self._loading = True
+        try:
+            for entry in entries:
+                index = int(entry.get("index", -1))
+                position = self._position_of(index)
+                if position is None:
+                    continue
+                material = dict(self._materials[position])
+                for key in ("base_color_map", "normal_map"):
+                    if key in entry:
+                        material[key] = sanitize_path(str(entry[key]))
+                if "alpha_clip" in entry:
+                    material["alpha_clip"] = max(
+                        0.0, min(1.0, float(entry["alpha_clip"])))
+                self._materials[position] = material
+                for key in ("base_color_map", "normal_map"):
+                    setter_value = material[key]
+                    setter = getattr(self._facade, "set_material_map", None)
+                    if callable(setter) and setter_value:
+                        setter(index, "bc" if key == "base_color_map" else "normal",
+                               setter_value)
+                setter = getattr(self._facade, "set_alpha_clip", None)
+                if callable(setter):
+                    setter(index, material["alpha_clip"])
+                applied += 1
+                self.material_changed.emit(index, dict(material))
+        finally:
+            self._loading = False
+        if self._current is not None:
+            self._show_current()
+        return applied
+
+    def save_preset(self, path: str) -> str:
+        target = sanitize_path(path)
+        if not target:
+            raise ValueError("preset path must not be empty")
+        parent = os.path.dirname(target)
+        if parent and not os.path.isdir(parent):
+            os.makedirs(parent)
+        with open(target, "w", encoding="ascii") as handle:
+            json.dump(self.preset_state(), handle, indent=2,
+                      ensure_ascii=True, sort_keys=True)
+            handle.write("\n")
+        return target
+
+    def load_preset(self, path: str) -> int:
+        target = sanitize_path(path)
+        with open(target, "r", encoding="ascii") as handle:
+            state = json.load(handle)
+        if int(state.get("version", 0)) != PRESET_VERSION:
+            raise ValueError("unsupported preset version")
+        return self.apply_preset_state(state)
+
+    def _on_save_preset(self) -> None:
+        if not self._materials:
+            return
+        path = QFileDialog.getSaveFileName(self, "Save material preset",
+                                          _start_dir(".json"),
+                                          "Preset (*.json);;All files (*)")[0]
+        if not path:
+            return
+        try:
+            self.save_preset(path)
+        except (OSError, ValueError) as exc:
+            self.error.emit(str(exc))
+            return
+        self.preset_saved.emit(path)
+
+    def _on_load_preset(self) -> None:
+        if not self._materials:
+            return
+        path = QFileDialog.getOpenFileName(self, "Load material preset",
+                                          _start_dir(".json"),
+                                          "Preset (*.json);;All files (*)")[0]
+        if not path:
+            return
+        try:
+            self.load_preset(path)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            self.error.emit(str(exc))
+            return
+        self.preset_loaded.emit(path)
+
+
+def _path_label(parent: QWidget) -> QLabel:
+    label = QLabel("(none)", parent)
+    label.setProperty("role", "mono")
+    label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+    label.setMinimumWidth(180)
+    return label
+
+
+def _combo_text(material: Dict[str, Any]) -> str:
+    name = str(material.get("name", ""))
+    short = name.rsplit("/", 1)[-1] if "/" in name else name
+    return "{0}  {1}".format(material.get("index"), short or name)
+
+
+def _start_dir(suffix: str = "") -> str:
+    """Suggested dialog directory: the asset folder when it exists."""
+    from .facade import assets_dir
+    try:
+        directory = assets_dir()
+    except Exception:  # pragma: no cover - defensive
+        return ""
+    if suffix:
+        return directory
+    material_dir = os.path.join(directory, "Material")
+    return material_dir if os.path.isdir(material_dir) else directory
