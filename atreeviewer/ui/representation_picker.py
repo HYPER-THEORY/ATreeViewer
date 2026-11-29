@@ -564,6 +564,11 @@ class RepresentationPopup(QComboBox):
 
     chosen = Signal(int, int)  # node, representation index
 
+    #: ``QComboBox::drop-down`` width plus its 1px left border in the theme.
+    _ARROW_W = 18
+    #: Item view padding and box border around the text.
+    _PADDING_W = 26
+
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._node: Optional[int] = None
@@ -590,10 +595,40 @@ class RepresentationPopup(QComboBox):
         origin = anchor.topRight() + QPoint(6, 0)
         if reference is not None:
             origin = reference.mapToGlobal(origin)
+        parent = self.parentWidget()
+        # ``mapToGlobal`` above says the point is a screen point, so it has to be
+        # converted back before ``move()``: a popup parented to the window would
+        # otherwise land offset from its node by however far the window sits from the
+        # screen origin.  A windowed popup already takes global coordinates directly.
+        if parent is not None and not self.isWindow():
+            origin = parent.mapFromGlobal(origin)
+        room = int(parent.width() - origin.x() - 8) if parent is not None else 0
+        self.resize_to_items(room)
         self.move(origin)
         self.show()
         self.raise_()
         return True
+
+    def resize_to_items(self, room: int = 0) -> int:
+        """Widen the box until the longest label reads without an ellipsis.
+
+        Under a stylesheet ``QComboBox`` keeps its ~100px default hint, which truncates
+        labels such as ``node 12 voxel LOD 3 (0.0123)`` exactly where the value is.  The
+        panel combo may elide on purpose because a layout has to share it, but this box
+        floats over the graph with its own space, so it sizes to its content.  ``room``
+        is the width still available inside the parent; when it is positive it wins, so a
+        long label can never push the box past the window edge.
+        """
+        metrics = self.fontMetrics()
+        widest = 0
+        for index in range(self.count()):
+            widest = max(widest, metrics.horizontalAdvance(self.itemText(index)))
+        wanted = widest + self._ARROW_W + self._PADDING_W
+        if room > 0:
+            wanted = min(wanted, room)
+        width = max(self.sizeHint().width(), wanted, 120)
+        self.resize(width, self.sizeHint().height())
+        return width
 
     def _on_index(self, index: int) -> None:
         if self._node is not None and index >= 0:

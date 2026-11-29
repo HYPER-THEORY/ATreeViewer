@@ -228,6 +228,9 @@ class MainWindow(QMainWindow):
         toolbar.setObjectName("mainToolbar")
         toolbar.setMovable(False)
         toolbar.setFloatable(False)
+        # The default style is icon-only and this app ships no icons, so the bar would
+        # render as an empty strip with nothing to aim at.  Text is what the action has.
+        toolbar.setToolButtonStyle(Qt.ToolButtonTextOnly)
         self.addToolBar(Qt.TopToolBarArea, toolbar)
         self.action_load.setToolTip(
             "Open an .atree file, or drop one anywhere on this window")

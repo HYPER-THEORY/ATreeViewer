@@ -252,6 +252,13 @@ def make_window(controller: Any, width: int = DEFAULT_WIDTH,
     window = MainWindow(controller=controller, settings=settings,
                         restore_layout=restore_layout, title=title)
     window.resize(int(width), int(height))
+    # A viewport only produces pixels once a canvas is attached, and no other launch
+    # path attaches one: without this the shipped window shows the tab's placeholder
+    # text where the model should be.  ``ensure_render_canvas`` is lazy, idempotent and
+    # returns None when rendercanvas is missing, so a headless install still builds.
+    # The tab records that it created the widget, so ``window.dispose()`` releases it in
+    # the CONTRACT.md section 9.2 order before the controller drops the renderer.
+    window.attach_viewport_canvas()
     return window
 
 

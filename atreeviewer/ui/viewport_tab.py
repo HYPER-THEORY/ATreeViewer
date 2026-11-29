@@ -920,6 +920,10 @@ class ViewportTab(QWidget):
                 self.render_failed.emit(self._frame_error)
             return 0.0
         self._frame_error = ""
+        # A frame that drew is proof the canvas path works, so whatever made an earlier
+        # attempt fail is history.  ``MainWindow.last_error`` reads this field, so
+        # keeping it set would report a failure the user can see is not happening.
+        self._canvas_error = ""
         self._frame_count += 1
         self._last_ms = ms
         self._items_dirty = False
