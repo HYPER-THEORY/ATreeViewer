@@ -47,12 +47,19 @@ class RepresentationId:
 
     ``label`` is unique across the whole resource, ASCII, and stable for a
     given (node, cluster) pair, because the CLI accepts it as a pick argument.
+
+    ``lod_error`` is the geometric error of this representation: the voxel size
+    of a voxel level, and ``0.0`` for a mesh, which is the exact source
+    geometry. Consumers read the fields by attribute; the value is deliberately
+    not a tuple, so ``for part in rep`` stays a TypeError instead of silently
+    depending on field order.
     """
 
     node: int
     cluster: int
     kind: str
     label: str
+    lod_error: float = 0.0
 
     @property
     def is_voxel(self):
@@ -68,6 +75,13 @@ class Geometry:
     here. ``indices`` is populated for mesh clusters only and is local to this
     cluster. ``element_material`` is per triangle for mesh and per brick for
     voxels.
+
+    ``brick_counts`` and ``voxel_brick_index`` describe the voxel brick layout
+    for voxel clusters and stay empty for meshes. ``brick_counts`` is one
+    occupancy count per brick, in stored brick order; ``voxel_brick_index``
+    maps every voxel, in the same order as ``positions``, back to the row of
+    ``brick_counts`` that owns it. Together they let a renderer group voxels by
+    brick without re-decoding the packed occupancy masks.
     """
 
     cluster: int
@@ -87,11 +101,23 @@ class Geometry:
     bounds: np.ndarray = field(
         default_factory=lambda: np.zeros((2, 3), dtype=np.float32)
     )
+    brick_counts: np.ndarray = field(
+        default_factory=lambda: np.zeros(0, dtype=np.int32)
+    )
+    voxel_brick_index: np.ndarray = field(
+        default_factory=lambda: np.zeros(0, dtype=np.int64)
+    )
 
     @property
     def vertex_count(self):
         # type: () -> int
         return int(self.positions.shape[0])
+
+    @property
+    def brick_count(self):
+        # type: () -> int
+        """Number of packed bricks this voxel cluster stores, zero for a mesh."""
+        return int(self.brick_counts.shape[0])
 
     @property
     def is_voxel(self):
@@ -112,6 +138,7 @@ class Geometry:
             "uv_sets": len(self.uv_sets),
             "elements": int(self.element_material.size),
             "voxel_size": self.voxel_size,
+            "bricks": self.brick_count,
             "bounds": [[float(v) for v in row] for row in self.bounds],
         }
 
@@ -334,7 +361,15 @@ class HierarchyIndex(object):
 
     def representations(self, node):
         # type: (int) -> List[RepresentationId]
-        """Voxel levels coarse to fine, then the leaf's mesh if it has one."""
+        """Voxel levels coarse to fine, then the leaf's mesh if it has one.
+
+        The container stores a node's ``voxel_cluster_indices`` already in
+        descending ``lod_error`` order, so the first entry is the coarsest level
+        and the last voxel entry is the finest; the stable sort below only keeps
+        that order honest if a builder ever writes it differently. A leaf that
+        owns a mesh gets the mesh appended after every voxel level, because a
+        mesh carries no LOD error.
+        """
         node = int(node)
         clusters = self.node_voxel_clusters(node)
         out = []  # type: List[RepresentationId]
@@ -350,6 +385,7 @@ class HierarchyIndex(object):
                         cluster=int(ids[pos]),
                         kind=KIND_VOXEL,
                         label=voxel_label(node, int(rank), float(errors[pos])),
+                        lod_error=float(errors[pos]),
                     )
                 )
         mesh = int(self.nodes["mesh_cluster_index"][node])
@@ -360,6 +396,7 @@ class HierarchyIndex(object):
                     cluster=mesh,
                     kind=KIND_MESH,
                     label=mesh_label(node, int(self.clusters["num_tris"][mesh])),
+                    lod_error=0.0,
                 )
             )
         return out

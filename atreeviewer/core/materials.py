@@ -16,13 +16,22 @@ Normal map
     RGBA8, but only RG is used: they are the octahedral style XY of the tangent
     space normal in [-1, 1], and Z is rebuilt as ``sqrt(1 - x*x - y*y)`` clamped
     to zero. B is unused and A carries no meaning for lighting here.
+
+Double sided
+    ``MaterialParams.double_sided`` is tri-state on the way in: ``None`` means
+    the asset and the user said nothing, and :class:`MaterialTable` resolves that
+    to a real bool while it is built, from the material name. A name containing
+    ``twosided`` (case insensitive) is double sided, everything else is single
+    sided. Readers therefore always see a bool and never re-derive it from the
+    name; the resolver runs again for a parameter set that is installed later, so
+    an explicitly edited value is never overwritten.
 """
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Sequence, Union
 
 import numpy as np
 
@@ -31,6 +40,27 @@ from .errors import AtreeFormatError, AtreeIoError
 DEFAULT_ALPHA_CLIP = 0.333
 ALPHA_CLIP_MIN = 0.0
 ALPHA_CLIP_MAX = 1.0
+
+# The builder marks a double sided material by name, and the viewer keeps that
+# rule as the only place the name is interpreted.
+DOUBLE_SIDED_NAME_MARKER = "twosided"
+
+# Aliases accepted by MaterialTable.from_dicts. The CLI, the renderer and the
+# presets have each used more than one key for the same slot, and a row built by
+# any of them must load without a translation layer.
+BASE_COLOR_MAP_KEYS = ("base_color_map_path", "base_color_map", "diffuse_texture")
+NORMAL_MAP_KEYS = ("normal_map_path", "normal_map", "normal_texture")
+DOUBLE_SIDED_KEYS = ("double_sided", "two_sided", "is_two_sided")
+
+
+def _first_key(row, keys):
+    # type: (Dict[str, object], Sequence[str]) -> Optional[object]
+    """First present, non null value among ``keys`` of one row."""
+    for key in keys:
+        value = row.get(key)
+        if value is not None:
+            return value
+    return None
 
 MAP_BASE_COLOR = "base_color"
 MAP_NORMAL = "normal"
@@ -114,16 +144,55 @@ def _clamp_alpha_clip(value):
     return out
 
 
+def double_sided_from_name(name):
+    # type: (Optional[str]) -> bool
+    """Name derived answer used when nothing explicit says otherwise."""
+    if name is None:
+        return False
+    return DOUBLE_SIDED_NAME_MARKER in str(name).lower()
+
+
+def _clean_double_sided(value):
+    # type: (Optional[object]) -> Optional[bool]
+    """``None`` stays unspecified, anything truthy or falsy collapses to a bool.
+
+    ``numpy.bool_`` is accepted next to ``bool`` because a caller reading the flag
+    out of a structured array hands over a numpy scalar, and refusing it would
+    force every reader to cast before it can build a parameter set.
+    """
+    if value is None:
+        return None
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        return bool(value)
+    raise AtreeFormatError(
+        "double sided must be a bool or None, got %r" % (value,)
+    )
+
+
 class MaterialParams(object):
     """Editable per material viewer state."""
 
-    __slots__ = ("_base_color_map_path", "_normal_map_path", "_alpha_clip")
+    __slots__ = (
+        "_base_color_map_path",
+        "_normal_map_path",
+        "_alpha_clip",
+        "_double_sided",
+    )
 
-    def __init__(self, base_color_map_path=None, normal_map_path=None, alpha_clip=DEFAULT_ALPHA_CLIP):
-        # type: (Optional[str], Optional[str], float) -> None
+    def __init__(
+        self,
+        base_color_map_path=None,
+        normal_map_path=None,
+        alpha_clip=DEFAULT_ALPHA_CLIP,
+        double_sided=None,
+    ):
+        # type: (Optional[str], Optional[str], float, Optional[bool]) -> None
         self._base_color_map_path = _clean_path(base_color_map_path)
         self._normal_map_path = _clean_path(normal_map_path)
         self._alpha_clip = _clamp_alpha_clip(alpha_clip)
+        self._double_sided = _clean_double_sided(double_sided)
 
     @property
     def base_color_map_path(self):
@@ -155,6 +224,29 @@ class MaterialParams(object):
         # type: (object) -> None
         self._alpha_clip = _clamp_alpha_clip(value)
 
+    @property
+    def double_sided(self):
+        # type: () -> Optional[bool]
+        """``None`` until a :class:`MaterialTable` resolves it from the name."""
+        return self._double_sided
+
+    @double_sided.setter
+    def double_sided(self, value):
+        # type: (Optional[object]) -> None
+        self._double_sided = _clean_double_sided(value)
+
+    def resolve_double_sided(self, name):
+        # type: (Optional[str]) -> bool
+        """Replace an unspecified double sided flag with the name derived answer.
+
+        Returns the value that stands after the call. An explicit bool, set by
+        the material editor or a preset, is left untouched, so resolving is
+        idempotent and never discards a user edit.
+        """
+        if self._double_sided is None:
+            self._double_sided = double_sided_from_name(name)
+        return self._double_sided
+
     def map_path(self, kind):
         # type: (str) -> Optional[str]
         if kind == MAP_BASE_COLOR:
@@ -174,7 +266,12 @@ class MaterialParams(object):
 
     def copy(self):
         # type: () -> MaterialParams
-        return MaterialParams(self._base_color_map_path, self._normal_map_path, self._alpha_clip)
+        return MaterialParams(
+            self._base_color_map_path,
+            self._normal_map_path,
+            self._alpha_clip,
+            self._double_sided,
+        )
 
     def to_dict(self):
         # type: () -> Dict[str, object]
@@ -182,6 +279,7 @@ class MaterialParams(object):
             "base_color_map_path": self._base_color_map_path,
             "normal_map_path": self._normal_map_path,
             "alpha_clip": self._alpha_clip,
+            "double_sided": self._double_sided,
         }
 
     @staticmethod
@@ -193,6 +291,7 @@ class MaterialParams(object):
             base_color_map_path=data.get("base_color_map_path"),
             normal_map_path=data.get("normal_map_path"),
             alpha_clip=data.get("alpha_clip", DEFAULT_ALPHA_CLIP),
+            double_sided=data.get("double_sided"),
         )
 
     def __eq__(self, other):
@@ -203,15 +302,22 @@ class MaterialParams(object):
 
     def __repr__(self):
         # type: () -> str
-        return "MaterialParams(bc=%s, n=%s, alpha_clip=%.3f)" % (
+        return "MaterialParams(bc=%s, n=%s, alpha_clip=%.3f, double_sided=%s)" % (
             self._base_color_map_path,
             self._normal_map_path,
             self._alpha_clip,
+            self._double_sided,
         )
 
 
 class MaterialTable(object):
-    """The material list of one resource plus its editable parameters."""
+    """The material list of one resource plus its editable parameters.
+
+    Iterating the table, indexing it or reading ``materials`` all yield the live
+    :class:`MaterialParams` objects in name order, which is what the renderer
+    consumes. Every parameter set leaves the constructor with a resolved
+    ``double_sided`` bool.
+    """
 
     def __init__(self, names, params=None):
         # type: (List[str], Optional[List[MaterialParams]]) -> None
@@ -225,6 +331,42 @@ class MaterialTable(object):
                 "material table has %d names but %d parameter sets"
                 % (len(self._names), len(self._params))
             )
+        for index, entry in enumerate(self._params):
+            if not isinstance(entry, MaterialParams):
+                raise AtreeFormatError(
+                    "material parameter set %d is a %s, expected MaterialParams"
+                    % (index, type(entry).__name__)
+                )
+        self._resolve_double_sided()
+
+    def _resolve_double_sided(self):
+        # type: () -> None
+        """Give every unresolved parameter set the double sided answer of its name.
+
+        This is the single place a material name is interpreted, so the renderer,
+        the material editor and the saved presets all read the same bool.
+        """
+        for index, name in enumerate(self._names):
+            self._params[index].resolve_double_sided(name)
+
+    @property
+    def materials(self):
+        # type: () -> List[MaterialParams]
+        """The live parameter objects, in name order.
+
+        Named ``materials`` because that is the attribute the renderer looks for
+        when it normalizes a material table. The list is the table's own, so an
+        edit through it is an edit of the table.
+        """
+        return self._params
+
+    def __iter__(self):
+        # type: () -> object
+        return iter(self._params)
+
+    def __getitem__(self, index):
+        # type: (int) -> MaterialParams
+        return self.params(index)
 
     @staticmethod
     def from_resource(res):
@@ -252,10 +394,16 @@ class MaterialTable(object):
 
     def set_params(self, index, value):
         # type: (int, MaterialParams) -> None
+        """Install one parameter set, resolving its double sided flag from the name.
+
+        The object is stored as handed in, so an unspecified flag becomes a bool
+        on the caller's object too; an explicit one is kept.
+        """
         self._check(index)
         if not isinstance(value, MaterialParams):
             raise AtreeFormatError("material parameters must be a MaterialParams")
         self._params[int(index)] = value
+        value.resolve_double_sided(self._names[int(index)])
 
     def set_map(self, index, kind, path):
         # type: (int, str, Optional[str]) -> None
@@ -272,6 +420,16 @@ class MaterialTable(object):
     def alpha_clip(self, index):
         # type: (int) -> float
         return self.params(index).alpha_clip
+
+    def double_sided(self, index):
+        # type: (int) -> bool
+        """Resolved double sided flag of one material, never ``None``.
+
+        The renderer should read this instead of probing the parameter object, so
+        that a set installed through any path reports the same answer.
+        """
+        params = self.params(index)
+        return bool(params.resolve_double_sided(self._names[int(index)]))
 
     def base_color_map_path(self, index):
         # type: (int) -> Optional[str]
@@ -313,6 +471,31 @@ class MaterialTable(object):
                 raise AtreeFormatError("material preset entry must be an object")
             names.append(str(entry.get("name", "")))
             params.append(MaterialParams.from_dict(entry.get("params", {})))
+        return MaterialTable(names, params)
+
+    @staticmethod
+    def from_dicts(rows):
+        # type: (object) -> MaterialTable
+        """Build a table from flat row dicts, the shape the CLI keeps state in.
+
+        Map paths and the double sided flag are read under every name the viewer
+        and the renderer have used, and an explicit flag wins over the name, so a
+        row that already carries a decision is never second guessed.
+        """
+        names = []  # type: List[str]
+        params = []  # type: List[MaterialParams]
+        for row in rows:
+            if not isinstance(row, dict):
+                raise AtreeFormatError("material row must be an object")
+            names.append(str(row.get("name", "")))
+            params.append(
+                MaterialParams(
+                    base_color_map_path=_first_key(row, BASE_COLOR_MAP_KEYS),
+                    normal_map_path=_first_key(row, NORMAL_MAP_KEYS),
+                    alpha_clip=row.get("alpha_clip", DEFAULT_ALPHA_CLIP),
+                    double_sided=_first_key(row, DOUBLE_SIDED_KEYS),
+                )
+            )
         return MaterialTable(names, params)
 
     def save_preset(self, path):
