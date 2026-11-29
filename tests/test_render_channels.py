@@ -43,7 +43,12 @@ if _ROOT not in sys.path:
 
 from atreeviewer.render import _fake, camera_util, channels, offscreen  # noqa: E402
 from atreeviewer.render import device as device_util  # noqa: E402
-from atreeviewer.render.geometry import VERTEX_STRIDE, RenderItem  # noqa: E402
+from atreeviewer.render.geometry import (  # noqa: E402
+    DRAW_PARAMS_SIZE,
+    GeometryCache,
+    RenderItem,
+    VERTEX_STRIDE,
+)
 from atreeviewer.render.materials_gpu import (  # noqa: E402
     DEFAULT_ALPHA_CLIP,
     MaterialLibrary,
@@ -1459,6 +1464,390 @@ class RenderChannelTest(unittest.TestCase):
         self.assertGreater(decode_ms, 0.0)
         self.assertGreater(bind_ms, 0.0)
         _STATE["material_timing"] = (decode_ms, bind_ms, first)
+
+
+class _StubBuffer:
+    """A buffer that records whether anything called ``destroy`` on it."""
+
+    def __init__(self, size, label):
+        self.size = int(size)
+        self.label = label
+        self.destroyed = False
+
+    def destroy(self):
+        self.destroyed = True
+
+
+class _StubQueue:
+    def write_buffer(self, buffer, offset, data):
+        pass
+
+
+class _StubDevice:
+    """Enough of ``GPUDevice`` for ``GeometryCache.upload``, no GPU involved.
+
+    Byte accounting is computed from the packed arrays, not read back from the
+    device, so the eviction rules can be tested exactly and cheaply here; the
+    drawing consequences are tested against the real device below.
+    """
+
+    def __init__(self):
+        self.queue = _StubQueue()
+        self.buffers = []
+
+    def create_buffer(self, label, size, usage):
+        buffer = _StubBuffer(size, label)
+        self.buffers.append(buffer)
+        return buffer
+
+    def destroyed_count(self):
+        return sum(1 for buffer in self.buffers if buffer.destroyed)
+
+
+class GeometryCacheBudgetTest(unittest.TestCase):
+    """Audit 5-A3: the upload cache has to stop growing at some point.
+
+    Measured on ``Tree_Yoshino_Cherry_01_A.atree``: two hundred single node
+    selections left 1970 MiB of buffers and 502 live GPU buffers in the cache, and
+    a sweep across the tree died at 6657 MiB / 1659 buffers with
+    ``GPUValidationError: Not enough memory left`` raised inside
+    ``wgpuDeviceCreateBuffer``. Every node carries its own instance transform, so
+    the (geometry, transform) key space is the whole tree, and no budget means no
+    ceiling.
+
+    The bound is in bytes rather than entries because one voxel cluster here costs
+    267 MiB while one small mesh costs kilobytes; an entry count would let a single
+    selection empty the device. And eviction retires without destroying, which is
+    the other half of the audit: a buffer that a submitted command still reads
+    aborts the process inside ``wgpuQueueSubmit``, so a cache under pressure must
+    never be the one to call ``destroy()``.
+    """
+
+    def setUp(self):
+        if not _runnable(None):
+            self.skipTest(_STATE.get("skip", "no device"))
+
+    def _unit(self, geo):
+        """Bytes one mesh entry for ``geo`` costs, measured from a real upload."""
+        self.assertEqual(geo.kind, "mesh", "the formula below is the mesh one")
+        device = _StubDevice()
+        cache = GeometryCache(device, max_bytes=-1)
+        entry = cache.upload(geo, np.eye(4, dtype=np.float32))
+        unit = entry.byte_size
+        self.assertEqual(
+            unit,
+            geo.positions.shape[0] * VERTEX_STRIDE + geo.indices.size * 4,
+            "byte_size is not the sum of the buffers the entry created",
+        )
+        self.assertEqual(len(device.buffers), 2)
+        self.assertEqual(cache.stats()["evicted"], 0)
+        cache.clear()
+        self.assertEqual(cache.live_bytes, 0)
+        self.assertEqual(device.destroyed_count(), 2, "clear must still destroy")
+        return unit
+
+    def _shift(self, distance):
+        matrix = np.eye(4, dtype=np.float32)
+        matrix[0, 3] = float(distance)
+        return matrix
+
+    def test_the_budget_bounds_entries_and_live_bytes(self):
+        geo = _STATE["cube"]
+        unit = self._unit(geo)
+        device = _StubDevice()
+        cache = GeometryCache(device, max_bytes=unit * 3)
+        self.assertEqual(cache.max_bytes, unit * 3)
+        entries = {}
+        for step in range(7):
+            entries[step] = cache.upload(geo, self._shift(step))
+            self.assertLessEqual(cache.live_bytes, unit * 3)
+        self.assertEqual(len(cache), 3, "the cache kept more than the budget allows")
+        self.assertEqual(cache.live_bytes, unit * 3)
+        stats = cache.stats()
+        self.assertEqual(stats["uploads"], 7)
+        self.assertEqual(stats["evicted"], 4)
+        self.assertEqual(stats["evicted_bytes"], unit * 4)
+        self.assertEqual(stats["live_bytes"], unit * 3)
+        self.assertEqual(stats["entries"], 3)
+        self.assertEqual(stats["max_bytes"], unit * 3)
+        # The three most recent transforms are the ones that survived.
+        for step in (4, 5, 6):
+            self.assertIn((id(geo), self._shift(step).tobytes()), cache._entries)
+        for step in (0, 1, 2, 3):
+            self.assertNotIn((id(geo), self._shift(step).tobytes()), cache._entries)
+        # Re-uploading a retired transform is a fresh upload, not a dead hit.
+        reborn = cache.upload(geo, self._shift(0))
+        self.assertIsNot(reborn, entries[0])
+        self.assertIsNotNone(reborn.vertex_buffer)
+        # Retiring created no destroy call at all: 12 buffers made for 12 entries
+        # (7 uploads plus the probe), none destroyed by eviction.
+        self.assertEqual(device.destroyed_count(), 0)
+
+    def test_a_hit_moves_the_entry_to_the_recent_end(self):
+        """Reuse counts as recency, or LRU evicts what the UI keeps showing."""
+        geo = _STATE["cube"]
+        unit = self._unit(geo)
+        device = _StubDevice()
+        cache = GeometryCache(device, max_bytes=unit * 3)
+        for step in (0, 1, 2):
+            cache.upload(geo, self._shift(step))
+        self.assertEqual(
+            [key[1] for key in cache._entries],
+            [self._shift(step).tobytes() for step in (0, 1, 2)],
+        )
+        oldest = cache._entries[(id(geo), self._shift(0).tobytes())]
+        hit = cache.upload(geo, self._shift(0))
+        self.assertIs(hit, oldest, "a hit allocated a new entry")
+        self.assertEqual(len(device.buffers), 6, "a hit allocated buffers")
+        stats = cache.stats()
+        self.assertEqual(stats["hits"], 1)
+        self.assertEqual(stats["uploads"], 3, "a hit must not allocate again")
+        self.assertEqual(
+            [key[1] for key in cache._entries],
+            [self._shift(step).tobytes() for step in (1, 2, 0)],
+            "the hit did not become the most recent entry",
+        )
+        cache.upload(geo, self._shift(3))
+        self.assertIn((id(geo), self._shift(0).tobytes()), cache._entries)
+        self.assertNotIn((id(geo), self._shift(1).tobytes()), cache._entries)
+
+    def test_an_explicit_release_still_destroys(self):
+        """Only the caller's release/clear may destroy, and both account for it."""
+        geo = _STATE["cube"]
+        unit = self._unit(geo)
+        device = _StubDevice()
+        cache = GeometryCache(device, max_bytes=-1)
+        ident = np.eye(4, dtype=np.float32)
+        entry = cache.upload(geo, ident)
+        other = cache.upload(geo, self._shift(1))
+        buffers = [entry.vertex_buffer, entry.index_buffer]
+        self.assertEqual(cache.live_bytes, unit * 2)
+        cache.release(geo, ident)
+        self.assertEqual(cache.live_bytes, unit, "release did not account for the entry")
+        self.assertEqual(len(cache), 1)
+        self.assertIsNone(entry.vertex_buffer, "release left the buffers attached")
+        self.assertTrue(all(buffer.destroyed for buffer in buffers))
+        self.assertFalse(other.vertex_buffer.destroyed, "release destroyed a neighbour")
+        # A released entry is re-created on the next upload, not resurrected.
+        fresh = cache.upload(geo, ident)
+        self.assertIsNot(fresh, entry)
+        self.assertFalse(fresh.vertex_buffer.destroyed)
+        cache.clear()
+        self.assertEqual(cache.live_bytes, 0)
+        self.assertEqual(len(cache), 0)
+        self.assertEqual(cache.stats()["evicted"], 0)
+
+    def test_the_default_and_the_environment_override_apply(self):
+        device = _StubDevice()
+        self.assertEqual(
+            GeometryCache(device).max_bytes, GeometryCache.DEFAULT_MAX_BYTES
+        )
+        name = "ATREEVIEWER_GPU_CACHE_BYTES"
+        saved = os.environ.get(name)
+        try:
+            os.environ[name] = "-1"
+            self.assertIsNone(GeometryCache(device).max_bytes)
+            os.environ[name] = "4096"
+            self.assertEqual(GeometryCache(device).max_bytes, 4096)
+            # An argument outranks the environment, which is what a benchmark needs.
+            self.assertEqual(GeometryCache(device, max_bytes=8192).max_bytes, 8192)
+            os.environ[name] = "not a number"
+            self.assertEqual(
+                GeometryCache(device).max_bytes, GeometryCache.DEFAULT_MAX_BYTES
+            )
+        finally:
+            if saved is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = saved
+        # The renderer a controller builds is the bounded one, unasked.
+        self.assertEqual(
+            _STATE["renderer"].geometry_cache.max_bytes,
+            GeometryCache.DEFAULT_MAX_BYTES,
+        )
+
+    def test_eviction_retires_without_destroying_so_a_held_item_still_draws(self):
+        """The buffer a frame may still read outlives its cache entry.
+
+        This is the assertion that keeps the audit's abort finding out of the
+        product: eviction drops the cache reference only. The caller's
+        ``RenderItem`` still points at the same ``GpuGeometry``, and drawing it
+        still paints the cube.
+        """
+        geo = _STATE["cube"]
+        unit = self._unit(geo)
+        cache = GeometryCache(_STATE["device"], max_bytes=unit * 3)
+        ident = np.eye(4, dtype=np.float32)
+        kept = cache.upload(geo, ident)
+        buffer = kept.vertex_buffer
+        for step in range(1, 6):
+            cache.upload(geo, self._shift(step))
+        self.assertNotIn((id(geo), ident.tobytes()), cache._entries)
+        self.assertEqual(cache.stats()["evicted"], 3)
+        self.assertIs(kept.vertex_buffer, buffer, "eviction replaced the buffer")
+        self.assertIsNotNone(kept.vertex_buffer, "eviction dropped the vertex buffer")
+        self.assertIsNotNone(kept.index_buffer, "eviction dropped the index buffer")
+        # Releasing a retired entry finds no key, so it destroys nothing either.
+        cache.release(geo, ident)
+        self.assertIsNotNone(kept.vertex_buffer)
+        item = RenderItem(geo=kept, node=11, cluster=11)
+        pixels = render_plane(
+            "vertex_normal", background=False, items=[item], camera=_STATE["cube_camera"]
+        )
+        self.assertGreater(
+            int(np.count_nonzero(pixels[..., 3] > 0)), 2000,
+            "a retired cache entry stopped drawing",
+        )
+
+    def test_an_oversized_entry_survives_long_enough_to_draw(self):
+        """A geometry larger than the whole budget is still shown, once."""
+        geo = _STATE["voxels"]
+        ident = np.eye(4, dtype=np.float32)
+        probe = GeometryCache(_StubDevice(), max_bytes=-1)
+        unit = probe.upload(geo, ident).byte_size
+        self.assertGreater(unit, 0)
+        cache = GeometryCache(_STATE["device"], max_bytes=unit // 4)
+        entry = cache.upload(geo, ident)
+        self.assertEqual(len(cache), 1, "the entry the caller just asked for was evicted")
+        self.assertGreater(entry.byte_size, cache.max_bytes)
+        self.assertEqual(cache.stats()["evicted"], 0)
+        self.assertEqual(cache.live_bytes, entry.byte_size)
+        item = RenderItem(geo=entry, node=12, cluster=12)
+        pixels = render_plane(
+            "vertex_normal", background=False, items=[item],
+            camera=_STATE["voxel_camera"],
+        )
+        self.assertGreater(
+            int(np.count_nonzero(pixels[..., 3] > 0)), 2000,
+            "the oversized entry could not be drawn",
+        )
+        # Two entries of it cannot both fit, so the older one retires on re-upload.
+        cache.upload(geo, self._shift(1))
+        self.assertEqual(len(cache), 1)
+        self.assertEqual(cache.stats()["evicted"], 1)
+
+
+class _RecordingBuffer:
+    """A real buffer plus a counter of ``destroy`` calls made through the wrapper.
+
+    Only ``size`` and ``destroy`` are used on the draw params buffer while it is
+    being replaced, so the wrapper never reaches a native call: a growth path
+    reads ``size``, optionally destroys, and then installs the new buffer.
+    """
+
+    def __init__(self, buffer):
+        self._buffer = buffer
+        self.destroys = 0
+
+    @property
+    def size(self):
+        return int(self._buffer.size)
+
+    def destroy(self):
+        self.destroys += 1
+
+
+class DrawParamsCapacityTest(unittest.TestCase):
+    """The shared draw params buffer grows by retirement, not destruction.
+
+    ``_rebuild_draws`` needs one ``DRAW_PARAMS_SIZE`` slice per (item, element
+    range) record and starts with room for 16, so any wider selection takes the
+    growth path. A frame submitted before that call still reads the old buffer,
+    and wgpu-native does not tolerate a submitted command naming a destroyed
+    buffer: measured in the phase 5 audit as a Rust panic inside
+    ``wgpuQueueSubmit``, exit code 127, with no Python exception to catch. Growth
+    therefore drops the reference and lets wgpu-py release the native object once
+    the device is done with it, the same rule ``GeometryCache`` eviction follows.
+
+    Both cases install a buffer of known capacity rather than trusting what an
+    earlier class left behind, and upload through their own ``GeometryCache``, so
+    the shared renderer keeps the entry count and item list the other classes
+    assert on.
+    """
+
+    #: 64 records need 8192 bytes, twice the seeded capacity, so growth happens
+    #: whatever the order of the classes in this module is.
+    RECORDS = 64
+    SEED_CAPACITY = 16 * DRAW_PARAMS_SIZE
+
+    def setUp(self):
+        if not _runnable(None):
+            self.skipTest(_STATE.get("skip", "no device"))
+        renderer = _STATE["renderer"]
+        renderer.set_background_enabled(False)
+        renderer.set_channel("shade")
+        renderer.set_camera(*_STATE["cube_camera"])
+        renderer.set_materials(_STATE["default_materials"])
+        renderer.set_alpha_clip(DEFAULT_ALPHA_CLIP)
+
+    def tearDown(self):
+        # Leave the shared renderer holding only geometries that outlive the case.
+        renderer = _STATE["renderer"]
+        renderer.set_items([_STATE["cube_item"]])
+        renderer.render()
+
+    def _items(self):
+        """One cube per record, uploaded through a cache this case owns."""
+        cache = GeometryCache(_STATE["device"])
+        ident = np.eye(4, dtype=np.float32)
+        items = []
+        for step in range(self.RECORDS):
+            shift = ident.copy()
+            shift[3, 0] = 0.01 * step
+            items.append(
+                RenderItem(
+                    geo=cache.upload(_STATE["cube"], shift),
+                    node=11 + step,
+                    cluster=11,
+                )
+            )
+        return items
+
+    def _seed_capacity(self):
+        """Put a known capacity buffer under the renderer, watching destroys."""
+        renderer = _STATE["renderer"]
+        buffer = renderer._device.create_buffer(
+            label="atree-draw-params-seed",
+            size=self.SEED_CAPACITY,
+            usage=int(wgpu.BufferUsage.STORAGE) | int(wgpu.BufferUsage.COPY_DST),
+        )
+        probe = _RecordingBuffer(buffer)
+        renderer._params_buffer = probe
+        return probe
+
+    def test_growth_retires_the_previous_buffer(self):
+        renderer = _STATE["renderer"]
+        items = self._items()
+        probe = self._seed_capacity()
+        renderer.set_items(items)
+        self.assertEqual(
+            probe.destroys, 0,
+            "growing the draw params buffer destroyed a buffer a frame submitted "
+            "earlier may still read, which is the wgpu-native abort class",
+        )
+        self.assertIsNot(renderer._params_buffer, probe, "the buffer was never grown")
+        self.assertGreaterEqual(
+            int(renderer._params_buffer.size), self.RECORDS * DRAW_PARAMS_SIZE,
+            "the new buffer does not hold every record of the selection",
+        )
+        # End to end: the replacement really is what the next frame binds.
+        pixels = offscreen.render_to_array(renderer)
+        self.assertGreater(
+            int(np.count_nonzero(pixels[..., 3] > 0)), 2000,
+            "nothing painted after the params buffer grew",
+        )
+
+    def test_a_smaller_selection_reuses_the_larger_capacity(self):
+        """Capacity is kept, so alternating sizes stop reallocating."""
+        renderer = _STATE["renderer"]
+        items = self._items()
+        self._seed_capacity()
+        renderer.set_items(items)
+        grown = renderer._params_buffer
+        self.assertGreaterEqual(int(grown.size), self.RECORDS * DRAW_PARAMS_SIZE)
+        renderer.set_items([_STATE["cube_item"]])
+        self.assertIs(renderer._params_buffer, grown, "a smaller selection realloced")
+        self.assertEqual(int(renderer._params_buffer.size), int(grown.size))
 
 
 class MaterialReadingTest(unittest.TestCase):

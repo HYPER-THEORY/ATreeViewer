@@ -826,10 +826,17 @@ class ViewerRenderer:
         if records:
             needed = DRAW_PARAMS_SIZE * len(records)
             if needed > self._params_buffer.size:
-                try:
-                    self._params_buffer.destroy()
-                except Exception:
-                    pass
+                # Grow by retiring the old buffer, never by destroying it. A frame
+                # submitted before this call still reads that buffer, and wgpu
+                # aborts the process when a submitted command names a destroyed
+                # buffer: measured in the phase 5 audit as a Rust panic inside
+                # ``wgpuQueueSubmit`` and exit code 127, with no Python exception
+                # to catch. Dropping the reference instead lets wgpu-py release
+                # the native object after the device is done with it, the same
+                # retirement ``GeometryCache`` eviction relies on. The bind groups
+                # that wrapped it were released just above, so this attribute is
+                # the last reference, and a failed allocation leaves the old
+                # buffer in place and usable rather than destroyed.
                 self._params_buffer = self._device.create_buffer(
                     label="atree-draw-params",
                     size=needed,
