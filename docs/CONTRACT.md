@@ -721,18 +721,23 @@ module explicitly rather than rely on it being absent. Owner dev4.
 ### 10.8 Time envelope for merged main
 
 Target: the default self test finishes in at most 45 s of the 60 s hard budget.
-Allocation re-cut from the merged run at feb1973 (516 pass, 1 fail, 0 error,
-1 skip, 32.38 s measured; the single failure is `test_qt_only_in_ui_layer`
-rejecting dev3's acceptance tool, owned by dev4, closed by 10.13): core 3 s
-(measured 2.3), render suites 5 s (measured 3.4), ui suites 14 s (measured
-13.01), cli 14 s (measured 12.99), static checks 3 s (measured 1.5), asset and
-demo steps 3 s (measured 1.5), 8 s of slack.
-`test_ui_docks` already dropped from 20.1 s to 2.2 s, so the earlier squeeze is
-resolved. The old core figure of 8 s was never real and is retired; nobody may
-spend it. The ui and cli figures moved up because the async load rewrite and the
-material table work are real work, not slack, so the envelope follows them rather
-than the other way round. If a suite grows past its figure, the owner trims setup
-and child process cost rather than assertions, and says so in the report.
+Allocation re-cut from the merged run at 32f8208 (621 pass, 0 fail, 0 error,
+1 skip, 33.36 s / 34.70 s / 33.67 s measured over three consecutive clean runs;
+the feb1973 figure of "1 fail" was dev4's Qt static check rejecting dev3's
+acceptance tool and that failure is gone): core 3 s (measured 2.17, counting
+`test_core_format` 2.088 and `test_format_synthetic` 0.081), render suites 5 s
+(measured 2.91: `test_render_channels` 1.270, `test_render_debug` 1.228,
+`test_render_voxel` 0.289, `test_channels_synthetic` 0.117), ui suites 15 s
+(measured 13.51: `test_ui_app` 10.589, `test_ui_docks` 2.915), cli 13 s
+(measured 11.407), static checks 3 s (measured 1.614), asset and demo steps 3 s
+(measured 1.490), 6 s of slack.
+Two items own most of the ui and cli cost and are the first things to trim if a
+suite grows past its figure: `TestCanvasLifetimeProbe.test_canvas_with_real_asset_exits_clean`
+(2454 ms) and `TestProcessExitCodes.test_the_forwarded_switches_build_the_window_they_describe`
+(1786 ms), plus the four `test_cli_end_to_end` child-process cases at 1171-1518 ms.
+The old core figure of 8 s was never real and is retired; nobody may spend it.
+If a suite grows past its figure, the owner trims setup and child process cost
+rather than assertions, and says so in the report.
 
 ### 10.9 Blocked reasons must be re-derived, and three of them are now stale
 
@@ -836,8 +841,12 @@ that the overlay already computes for the selection hull, and always draw the la
 of the selected and hovered nodes. Requirement 1 is a window that starts empty, so a
 session with no asset loaded is a normal state: the status line may not report
 ``render failed`` for it. "Nothing loaded yet" and "the renderer threw" must be
-distinguishable strings. Owners dev3 (both), with the overlay edit scoped to
-``render/overlay.py`` only.
+distinguishable strings. Owners dev3 (both), with the label rule scoped to
+``ui/hierarchy_graph.py`` only. Correction after delivery: this section first
+named ``render/overlay.py``, which does not exist in this repository. dev3
+verified that with ``git ls-files`` and gated on the projected device pixel box
+width (``LABEL_MIN_BOX_PX``) inside the hierarchy graph, demoting ``LABEL_ZOOM``
+to a fallback. Anyone looking for the label rule looks in ``ui``, not ``render``.
 
 ### 10.16 Green means the real asset was drawn
 
@@ -848,6 +857,14 @@ must fail with a distinct exit code when a shipped asset is missing or when ever
 real-asset pixel assertion was skipped, and an explicit ``--quick`` flag is the only
 way to opt out. The negative case is itself a test. This is what makes the user's
 "all tests pass before delivery" statement mean something. Owner dev4.
+
+Delivered value: the distinct code is ``EXIT_ASSETS = 4``, not 3, because 3 is
+already ``EXIT_BUDGET``; dev4 chose the number over the one I suggested and that
+is the right call. Measured on merged main by the project manager: a run with the
+assets genuinely unreachable prints ``NOT GREEN: no shipped asset evidence in
+this run (exit code 4)`` and exits 1 because 7 assertions fail and 2 error out, so
+a missing asset is loud; ``--quick`` exits 0 but prints the opt-out banner and
+names the two items that wanted a shipped asset. No path prints a quiet green.
 
 ### 10.17 One implementation of availability, and no frame rate target
 
@@ -872,3 +889,52 @@ process-wide crash class 10.7 exists to prevent. Rule: a tab close runs the same
 dispose path as ``closeEvent``, the bare except narrows to the documented shape
 difference, and the failure is recorded rather than swallowed. The regression test
 uses the harness that already detects the exit code 139 signature. Owner dev3.
+
+### 10.19 Phase 6 is accepted on merged main
+
+Merged as 044b9d0 (dev/2), a7f2feb (dev/4), 471ac65 (dev/3), 32f8208 (dev/1);
+file sets were disjoint and every merge was clean. Verified by the project
+manager, not by member reports: 621 pass, 0 fail, 0 error, 1 skip in 33.36 s,
+34.70 s and 33.67 s over three consecutive runs, exit 0, shipped asset tiers
+A,B,C,D read. Closed by this round: 10.12 (voxel per brick material ids now
+reach the GPU per voxel, with `test_real_voxel_cluster_paints_two_material_colors`
+as the visible proof), 10.13 (the Qt static check and the acceptance tool agree,
+0 fail), 10.16, 10.17, 10.18 (`TestTabDisposal` asserts the exact order
+`detach_target`, `mark_target_destroyed`, `dispose`), and the async load tick
+bound, which is now self calibrated and held across all three runs.
+Ratified rulings that were open questions: the `_fallback.element_material`
+column is per brick, matching `core/model.py` and section 3, so dev4's change to
+the independent oracle is a correction of the oracle, not overreach; the
+`load_async` reply has no `pid` key, and the measured shape documented in the
+README is the contract; members merge their own branches onto main and re-run,
+they do not rebase a branch that was already merged.
+
+### 10.20 An empty viewport is a rendered frame, not a black rectangle
+
+Requirement 4.3 fixes the background as a gradient from `#bdc3c7` at the top to
+`#2c3e50` at the bottom, and requirement 1 says the application starts as an
+empty 1280x800 window. Those two combine: the gradient must be visible before any
+asset is loaded. The phase 6 acceptance shot `02_01_empty_viewport.png` is black
+with `RENDER 0.00 ms`, while `06_02_viewport_after_load.png` shows the gradient,
+so the background pass is currently tied to having something to draw. Rule: the
+renderer produces the gradient frame when the draw list is empty, and the ui
+requests and presents at least one frame after a target is attached and after the
+last tab is closed. Ownership split so nobody edits the same file: dev2 owns
+`atreeviewer/render/**` and proves it offscreen with pixel assertions on the top
+and bottom rows (no Qt), dev3 owns `atreeviewer/ui/**` and proves the startup and
+post close presents through the existing offscreen window harness. The idle
+detector may still stop after that one frame; `RENDER 0.00 ms` over a correct
+gradient is honest, over black is not.
+
+### 10.21 The CLI must be shown to cover the requirements, not assumed
+
+Requirement 8.1 says the self test drives the CLI interface for all
+functionality. The default run exercises a large verb set, but nothing states
+which requirement each verb answers, so a requirement can silently lose its only
+assertion. Rule: `tests/test_cli_end_to_end.py` carries an explicit requirement
+map, one row per numbered requirement of the original brief, each naming at least
+one CLI command and the test that runs it, and a static check fails when a mapped
+command disappears from `cli/protocol.py` or when a requirement row has no live
+test. Owner dev4, `cli`, `tests/selftest.py`, `tests/harness.py`,
+`tests/test_static_checks.py`, `tests/test_cli_end_to_end.py` and `README.md`
+only; no `ui` or `render` file.
