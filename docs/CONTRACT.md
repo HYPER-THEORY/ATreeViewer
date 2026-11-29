@@ -1,0 +1,348 @@
+# ATreeViewer shared contract
+
+This file is the binding interface contract for all worktrees. Do not change a
+public name or signature here without coordinating with the project manager;
+additive changes are fine. All source files must be pure ASCII.
+
+## 1. Directory layout
+
+```
+ATreeViewer/
+  atreeviewer/
+    __init__.py            version string, no heavy imports
+    __main__.py            `python -m atreeviewer` -> GUI entry point
+    app.py                 QApplication bootstrap, theme install, main window
+    core/                  [owner: dev1] .atree parsing and decoded data model
+      __init__.py
+      container.py         ATRE header, array table, lz4 frame payload
+      resource.py          AtreeResource + numpy views of every array
+      decode.py            octahedral normal/tangent, UV dequantize, brick unpack
+      model.py             hierarchy walk, RepresentationId, selection helpers
+      materials.py         MaterialTable, MaterialParams, presets save/load
+      camera.py            OrbitCamera (left rotate, middle pan, wheel zoom)
+      errors.py            AtreeError, AtreeFormatError, AtreeIoError
+    render/                [owner: dev2] wgpu rendering
+      __init__.py
+      device.py            shared adapter/device/queue, feature probe
+      geometry.py          Geometry + RenderItem, GPU buffer upload, cache
+      channels.py          VisChannel enum and uniform encoding
+      shaders/             wgsl sources (dev2 owns this subtree)
+        common.wgsl
+        mesh.wgsl
+        voxel.wgsl
+        background.wgsl
+      renderer.py          ViewerRenderer: passes, channels, timing
+      offscreen.py         offscreen target used by CLI and tests
+    ui/                    [owner: dev3] Qt widgets
+      __init__.py
+      theme.py             palette, QSS, square (no rounded) controls
+      main_window.py       QMainWindow, docks, menus, layout persistence
+      hierarchy_graph.py   2D node graph tab (zoom, pan, pick, multi-select)
+      representation_picker.py  dropdown listing representations of a node
+      viewport_tab.py      rendercanvas Qt widget wrapping ViewerRenderer
+      material_editor.py   per-material map/parameter tab
+      status_overlay.py    render time and active channel overlay
+      dock_manager.py      tab/dock creation, show/hide, named layouts
+    cli/                   [owner: dev4] interactive command interface
+      __init__.py
+      controller.py        HeadlessController: the only programmatic facade
+      protocol.py          command grammar, JSON reply envelope
+      repl.py              stdin/stdout loop, also `--command` one-shot form
+  tests/                   [owner: dev4 for the harness, each dev owns its files]
+    harness.py             process runner, JSON assertions, timing budget
+    fixtures/synth_atree.py  synthetic .atree writer (tangents, colors, 4 UV sets)
+    test_core_format.py    dev1
+    test_render_channels.py dev2
+    test_ui_docks.py       dev3
+    test_cli_end_to_end.py dev4
+    selftest.py            runs everything, prints PASS/FAIL summary, < 60 s
+  docs/                    ARCHITECTURE.md (dev1), FORMAT.md (dev1)
+  pyproject.toml           dev4, single source of dependency truth
+  requirements.txt         dev4
+  README.md                dev4, English, ASCII
+```
+
+No file at the repository root except `.gitignore`, `pyproject.toml`,
+`requirements.txt`, `README.md`, `AGENTS.md`.
+
+## 2. Container facts (verified against assets/yoshino_cherry_01)
+
+File starts with a 240-byte little-endian header, then the payload
+(LZ4 frame stream when flags bit 0 is set, otherwise raw bytes).
+
+```
+offset 0   char[4]  magic 'ATRE'
+offset 4   u32      container_version (2)
+offset 8   u32      format_version    (3)
+offset 12  u32      flags             (bit0 = lz4 frame compressed)
+offset 16  u64      payload_size      (uncompressed byte total)
+offset 24  u64      voxel_materials_mask
+offset 32  char[64] builder_version, NUL padded
+offset 96  u32      num_rays
+offset 100 f32      ray_backup
+offset 104 u32      separable
+offset 108 u32      voxel_ndf
+offset 112 u32      voxel_opacity
+offset 116 u32      max_cluster_bricks
+offset 120 i32      normal_precision
+offset 124 u32      normal_bits        (always 8)
+offset 128 u32      uv_bits            (always 16)
+offset 132 u32      num_tex_coords     (0..4)
+offset 136 u32      has_tangents       (0/1)
+offset 140 u32      has_vertex_colors  (0/1)
+offset 144 f32[3]   mesh_bounds_min
+offset 156 f32[3]   mesh_bounds_max
+offset 168 f32[4]   mesh_sphere (center xyz, radius)
+offset 184 u32      num_materials
+offset 188 u32[12]  element count of each array, in the order below
+offset 236         4 trailing pad bytes, payload starts at 240
+```
+
+Payload arrays, concatenated in this order, material names first:
+
+| # | array | element size | layout |
+|---|-------|--------------|--------|
+| 0 | material_names | 1 | each name NUL terminated, blob padded with NUL to a multiple of 4 |
+| 1 | instances | 56 | u32 part_index, f32[3][4] transform rows, f32 max_scale |
+| 2 | nodes | 76 | f32[3] bounds_min, f32[3] bounds_max, f32[4] lod_sphere, f32 lod_error, f32 parent_lod_error, u32 mip_level, u32 child0, u32 child1, u32 instance_index, u32 mesh_cluster_index, u32 voxel_index_offset, u32 voxel_index_count |
+| 3 | voxel_cluster_indices | 4 | u32 |
+| 4 | clusters | 64 | u32 flags, f32 lod_error, u32 decode_info_index, u32 first_material_range, u32 num_material_ranges, u32 num_verts, u32 position_offset, u32 num_tris, u32 index_offset, u32 attribute_offset, u32 attribute_stride, u32 num_voxels, u32 brick_offset, u32 num_bricks, u32 voxel_attribute_offset, u32 voxel_attribute_stride |
+| 5 | material_ranges | 12 | u32 first_element, u32 num_elements, u32 material_index |
+| 6 | decode_infos | 64 | f32[4][2] uv_scale then f32[4][2] uv_bias |
+| 7 | mesh_positions | 12 | f32[3] |
+| 8 | mesh_indices | 4 | u32 |
+| 9 | mesh_attributes | 1 | byte stream, stride = 4 + 4*has_tangents + 4*has_vertex_colors + 4*num_tex_coords |
+| 10 | bricks | 20 | u32[2] voxel_mask, u32[2] position_and_max, u32 vertex_offset |
+| 11 | voxel_attributes | 1 | byte stream, stride = 4 + 4*has_tangents + 4 + 4*num_tex_coords |
+
+Attribute byte layout inside one vertex/voxel: normal (4 bytes: octahedral x, y,
+2 pad), tangent (4 bytes: octahedral tangentX x/y, byte 0xFF when tangent.w >= 0
+else 0x00, 1 pad), color (4 bytes RGBA8, only for vertex colors and always for
+voxels), then num_tex_coords UV sets of 2 x u16.
+
+Brick unpack:
+- `voxel_mask = bitreverse32(mask[0]) << 32 | bitreverse32(mask[1])`, voxel bit
+  index is `x | y << 2 | z << 4`.
+- `position_and_max[0] = (blockMax.x-1) | (blockMax.y-1)<<2 | (blockMax.z-1)<<4
+  | (x<<6) | (y<<25)`, `position_and_max[1] = (y>>7) | (z<<12)`; x, y, z are
+  19-bit signed.
+- voxels of a brick are stored consecutively starting at `vertex_offset`, in
+  ascending mask bit order.
+- voxel center = (brick_position + voxel_index_xyz + 0.5) * cluster.lod_error.
+
+Cluster semantics:
+- flags bit 0 set means voxel cluster, clear means mesh cluster.
+- mesh cluster: positions are f32 part space, indices u32 local to the cluster,
+  lod_error 0. One mesh cluster per part, shared by all its instances.
+- part voxel levels are part space; BVH node voxel clusters are assembly space
+  proxies and must not get an instance transform.
+- node 0 is the root, nodes are DFS preorder, kInvalidIndex is 0xFFFFFFFF.
+- leaf node: child0/child1 are invalid, instance_index and mesh_cluster_index are
+  valid, its voxel levels come from the owning part and are read through
+  voxel_index_offset/voxel_index_count.
+- internal node: instance_index and mesh_cluster_index are invalid, its own voxel
+  clusters are the proxy levels.
+
+Measured facts for the shipped assets: container 2, format 3, compressed,
+num_tex_coords 1, has_tangents 0, has_vertex_colors 0, 2 materials per file
+(`/Tree_.../Materials/TwoSided_Material` and `/Tree_.../Materials/Tileable_Material`),
+Y is the up axis, D = 146 instances / 291 nodes / 167 clusters,
+C = 618 / 1235 / 639, B = 787 / 1573 / 843, A = 1181 / 2361 / 1237.
+Because the shipped assets carry no tangents, no vertex colors and only UV0, the
+tangent, vertex color, UV1..UV3 and multi-material code paths must be covered by
+`tests/fixtures/synth_atree.py`, which writes a valid file through the same
+layout using uncompressed payload or lz4 if importable.
+
+## 3. core public API (dev1)
+
+```python
+AtreeResource.load(path: str | Path) -> AtreeResource     # raises AtreeFormatError
+res.format_version: int
+res.num_tex_coords: int
+res.has_tangents: bool
+res.has_vertex_colors: bool
+res.material_names: list[str]
+res.bounds_min / bounds_max: np.ndarray  # (3,) float32, assembly space
+res.lod_sphere: np.ndarray               # (4,) float32
+res.nodes / clusters / instances / material_ranges / decode_infos /
+res.voxel_cluster_indices / res.mesh_positions / res.mesh_indices /
+res.bricks / res.mesh_attributes / res.voxel_attributes      # numpy arrays
+
+res.node_count() -> int
+res.is_leaf(node: int) -> bool
+res.node_voxel_clusters(node: int) -> list[int]
+res.node_children(node: int) -> list[int]
+res.node_instance(node: int) -> int | None
+res.node_transform(node: int) -> np.ndarray   # (4,4) float32, identity for internal
+res.representations(node: int) -> list[RepresentationId]  # coarse to fine, mesh last
+res.instance_of_cluster(cluster: int) -> int | None       # owning part's, for mesh
+res.part_of_mesh_cluster(cluster: int) -> int | None
+res.cluster_space(cluster: int) -> str                    # "part" or "assembly"
+
+res.geometry(cluster: int) -> Geometry        # decoded, cached per cluster
+res.material_ids_of_cluster(cluster: int) -> np.ndarray   # per element (tri or brick)
+res.summary() -> dict                          # json friendly, used by CLI
+```
+
+```python
+@dataclass(frozen=True)
+class RepresentationId:
+    node: int
+    cluster: int
+    kind: str        # "mesh" | "voxel"
+    label: str       # human readable, ASCII, e.g. "node 12 voxel LOD 3 (0.0210)"
+
+@dataclass
+class Geometry:
+    cluster: int
+    kind: str                    # "mesh" | "voxel"
+    space: str                   # "part" | "assembly"
+    lod_error: float
+    positions: np.ndarray        # (N,3) float32
+    indices: np.ndarray          # (M,) uint32, mesh only, empty for voxels
+    normals: np.ndarray          # (N,3) float32
+    tangents: np.ndarray | None  # (N,4) float32, None when the stream has none
+    colors: np.ndarray | None    # (N,4) float32 in 0..1, None for mesh without colors
+    uv_sets: list[np.ndarray]    # up to num_tex_coords entries of (N,2) float32
+    element_material: np.ndarray # mesh: per triangle, voxel: per brick, uint32
+    voxel_size: float            # lod_error for voxels, 0 for mesh
+    bounds: np.ndarray           # (2,3) float32 min,max
+```
+
+`decode.py` must expose `octahedron_decode_xy(x, y, bits) -> (N,3) float32` and
+`unpack_brick(mask0, mask1, pm0, pm1) -> (origin(3,) int32, block_max(3,) int32,
+voxel_offsets (K,3) uint8)` and be usable on numpy batches, not only scalars.
+
+## 4. render public API (dev2)
+
+```python
+VisChannel: str constants in channels.py
+  "shade", "vertex_normal", "vertex_tangent", "vertex_color",
+  "uv0", "uv1", "uv2", "uv3", "base_color", "detailed_normal"
+available_channels(res: AtreeResource) -> list[str]   # hides what the asset lacks
+
+device.py
+  get_device() -> (adapter, device, queue)   # cached process-wide
+
+geometry.py
+  class GeometryCache:
+      def __init__(self, device)
+      def upload(self, geo: Geometry, transform: np.ndarray) -> GpuGeometry
+      def clear(self) -> None
+
+renderer.py
+  class ViewerRenderer:
+      ViewerRenderer(device, sample_format, width, height)
+      def set_items(self, items: list[RenderItem]) -> None
+      def set_camera(self, view: np.ndarray, proj: np.ndarray, eye: np.ndarray) -> None
+      def set_channel(self, name: str) -> None
+      def set_materials(self, table: MaterialTable) -> None
+      def render(self) -> float          # milliseconds of the last frame
+      def last_frame_ms(self) -> float
+      def resize(self, width, height) -> None
+      def dispose(self) -> None
+
+  @dataclass
+  class RenderItem:
+      geo: GpuGeometry
+      node: int
+      cluster: int
+```
+
+Background is a linear vertical gradient, `#bdc3c7` at the top to `#2c3e50` at
+the bottom. Alpha clip default 0.333 applies to the base color alpha of the
+material and the voxel color alpha when that channel is selected. Voxel
+rendering is box expansion per occupied voxel through the standard triangle
+pipeline, one instanced draw per cluster, geometry generation isolated behind
+`voxel_boxes(geo) -> positions, indices` in `render/voxel.py` so a Nanite-style
+software rasterizer can replace it later. Mesh path uses indexed triangles with
+`uint32` indices. Everything the renderer needs is uniform/storage-buffer
+driven; no dependency on Qt, and `offscreen.py` must render into a texture and
+return a `(H,W,4) uint8` numpy array without any window.
+
+## 5. ui public API (dev3)
+
+```python
+class MainWindow(QMainWindow):
+    MainWindow(controller: HeadlessController)
+    def open_path(self, path: str) -> None
+    def add_tab(self, kind: str, title: str) -> QWidget   # "hierarchy" | "viewport" | "material"
+    def tab_titles(self) -> list[str]
+    def set_layout_mode(self, mode: str) -> None          # "tabs" | "split_h" | "split_v" | "grid"
+    selected_nodes: list[int]
+```
+
+Selection model rules:
+- Left click selects one node, Ctrl+click toggles, rubber band or Shift+drag
+  adds. Selecting a node never clears the 3D view.
+- A selected node with more than one representation shows a dropdown anchored to
+  the node with all its representations, default entry is the finest voxel level
+  when the node has voxels, otherwise the mesh.
+- Every (node, chosen representation) pair is visible independently and is sent
+  to the renderer as one RenderItem.
+- Hierarchy graph: wheel = zoom, middle drag = pan, left drag on background =
+  pan or rubber band, left click = pick.
+
+Qt must be importable with `QT_QPA_PLATFORM=offscreen`, and all widgets must be
+constructible without a loaded asset.
+
+## 6. CLI protocol (dev4)
+
+`python -m atreeviewer.cli --json-stdio` reads one command per line from stdin,
+writes one JSON object per line to stdout. `--command "text"` runs one command
+and exits. `python -m atreeviewer --load FILE` starts the GUI with a file.
+
+Grammar (case sensitive, whitespace separated, quoted strings allowed):
+
+```
+ping
+load <path>
+info
+nodes [limit]
+representations <node>
+select <node...>            # empty list clears
+unselect <node...>
+pick <representation-label-or-index>
+channel <name>
+camera fit|orbit <dx> <dy>|pan <dx> <dy>|zoom <delta>
+render <width> <height> [png_path]
+material list
+material <index> map <bc|normal> <path>
+material <index> alpha_clip <value>
+tab new <hierarchy|viewport|material> [title]
+tab list
+tab hide <index> | show <index>
+layout <tabs|split_h|split_v|grid>
+stats
+quit
+```
+
+Reply envelope, always on stdout, exactly one line:
+
+```json
+{"ok": true, "cmd": "load", "data": {}, "ms": 12.3, "err": ""}
+```
+
+`ok` is false when the command failed, then `err` is a single line ASCII
+message. Any output that is not part of the envelope goes to stderr.
+
+## 7. Conventions
+
+- Python 3.10 baseline: `from __future__ import annotations` in every module, no
+  3.11+ syntax, `typing.Optional`/`Union` in runtime signatures, no
+  `tomllib`, no `except*`, no `Self`.
+- Pure ASCII in every file, including docstrings and comments. Tests enforce it.
+- Qt only under `atreeviewer/ui/` and `atreeviewer/app.py`. The renderer and
+  core must import cleanly with no Qt present.
+- No global mutable singletons except `render/device.get_device()`.
+- Dependencies: PySide6, wgpu, rendercanvas, numpy, Pillow, lz4. Test code may
+  not import pytest; use `unittest` plus `tests/selftest.py`.
+- `lz4` import strategy: `atreeviewer/core/container.py` imports `lz4.frame`;
+  when the import fails it appends `Path(__file__).resolve().parents[2] /
+  "cache" / "pydeps"` to `sys.path` once and retries, and if that also fails it
+  raises AtreeIoError telling the user to run `pip install lz4`. Never install
+  packages into the system interpreter without the user approving it.
+- Do not modify anything outside your own worktree, and never touch
+  `assets/`, `C:/Users/hyper/Desktop/Github/**` or
+  `C:/Users/hyper/Desktop/Projects/PerLeafLab/ImprovedAOBaker/**`; read them.
+- Commits: small, one subject line, imperative mood, ASCII only.

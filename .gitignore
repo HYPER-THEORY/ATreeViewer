@@ -1,3 +1,6 @@
 assets/
 __pycache__/
 cache/
+worktrees/
+*.pyc
+.pytest_cache/
