@@ -987,9 +987,20 @@ class NewVerbTest(CliSessionCase):
         self.assertIs(written["readback"], True, "the write path reports the value it stored")
         moved = harness.assert_ok(self.send("material list"), "material list")
         self.assertIs(moved["items"][0]["double_sided"], True, "the row must report the new flag")
-        harness.assert_ok(self.send("channel base_color"), "double sided is a lit pass claim")
-        frame = harness.assert_ok(self.send("render 64 64 %s" % png("ds_on.png")), "render double sided on")
-        harness.assert_geometry_drawn(frame["pixels"], 0.002, "double sided frame")
+        #: ``base_color`` is only selectable with a map bound now (the availability list follows
+        #: the live material table, contract 9.2), so the lit pass claim below is made on a
+        #: channel this session can actually feed, and the map is released afterwards.
+        harness.assert_ok(
+            self.send("material 0 map bc %s" % _make_map("ds_bc.png", ((240, 40, 40), (40, 240, 40)))),
+            "bind a base colour map so the material channel is real",
+        )
+        try:
+            harness.assert_ok(self.send("channel base_color"), "double sided is a lit pass claim")
+            frame = harness.assert_ok(self.send("render 64 64 %s" % png("ds_on.png")), "render double sided on")
+            harness.assert_geometry_drawn(frame["pixels"], 0.002, "double sided frame")
+        finally:
+            harness.assert_ok(self.send("material 0 clear_map bc"), "release the base colour map")
+            harness.assert_ok(self.send("channel shade"), "leave the session on a channel it can always feed")
         harness.assert_ok(self.send("material 0 double_sided off"), "double_sided off")
         back = harness.assert_ok(self.send("material list"), "material list")
         self.assertIs(back["items"][0]["double_sided"], False, "the flag has to switch back")
@@ -1075,42 +1086,63 @@ class PixelEvidenceTest(unittest.TestCase):
         harness.assert_frames_match(first, second, "a re-render of the same view")
 
     def test_channels_are_mutually_exclusive(self):
-        """Every available channel paints its own pixels, contract 9.2/9.4."""
-        available = self.controller.available_channels()
-        self.assertGreater(len(available), 3)
-        seen = {}
-        for name in available:
-            seen[name] = self.measure(channel=name)[0]
-        for name, pixels in seen.items():
-            harness.assert_geometry_drawn(pixels, self.coverage_floor, "%s frame" % name)
-            harness.assert_background_gradient(pixels)
-        equal = []
-        for index, left in enumerate(available):
-            for right in available[index + 1 :]:
-                if seen[left]["signature"] == seen[right]["signature"]:
-                    equal.append(tuple(sorted((left, right))))
-        # shade is the plain albedo pass and detailed_normal degenerates to it while
-        # no normal map is bound, so that single pair may collide; nothing else may.
-        self.assertEqual(
-            [pair for pair in equal if pair != ("detailed_normal", "shade")],
-            [],
-            "two channels drew the identical frame",
-        )
-        coverages = set(round(float(pixels["coverage"]), 6) for pixels in seen.values())
-        self.assertEqual(len(coverages), 1, "switching a channel recolours, it must not redraw: %s" % sorted(coverages))
-        plain_normal = seen["detailed_normal"]
-        plain_shade = seen["shade"]
-        self.controller.set_material_map(0, "normal", _make_map("pixel_normal.png", ((128, 128, 255), (100, 140, 250))))
+        """Every channel this session can feed paints its own pixels, contract 9.2/9.4.
+
+        Both map channels are bound first on purpose: the availability list follows the live
+        material table now (dev1 finding 1), so with no map assigned this loop would quietly
+        draw two channels fewer than contract 9.2 names, and the mutual exclusion claim would
+        have been made about a shorter list than the one the user asked for.
+        """
+        bc_map = _make_map("pixel_bc.png", ((240, 40, 40), (40, 240, 40)))
+        normal_a = _make_map("pixel_normal_a.png", ((128, 128, 255), (100, 140, 250)))
+        normal_b = _make_map("pixel_normal_b.png", ((140, 110, 240), (90, 160, 250)))
+        self.controller.set_material_map(0, "bc", bc_map)
+        self.controller.set_material_map(0, "normal", normal_a)
         try:
-            bound_normal, _path = self.measure(channel="detailed_normal")
+            available = self.controller.available_channels()
+            self.assertGreater(len(available), 3)
+            for name in ("base_color", "detailed_normal"):
+                self.assertIn(name, available, "a bound map has to make its channel feedable: %s" % available)
+            seen = {}
+            for name in available:
+                seen[name] = self.measure(channel=name)[0]
+            for name, pixels in seen.items():
+                harness.assert_geometry_drawn(pixels, self.coverage_floor, "%s frame" % name)
+                harness.assert_background_gradient(pixels)
+            equal = []
+            for index, left in enumerate(available):
+                for right in available[index + 1 :]:
+                    if seen[left]["signature"] == seen[right]["signature"]:
+                        equal.append(tuple(sorted((left, right))))
+            # shade is the plain albedo pass and detailed_normal degenerates to it while
+            # no normal map is bound, so that single pair may collide; nothing else may.
+            self.assertEqual(
+                [pair for pair in equal if pair != ("detailed_normal", "shade")],
+                [],
+                "two channels drew the identical frame",
+            )
+            coverages = set(round(float(pixels["coverage"]), 6) for pixels in seen.values())
+            self.assertEqual(len(coverages), 1, "switching a channel recolours, it must not redraw: %s" % sorted(coverages))
+            mapped_normal = seen["detailed_normal"]
+            plain_shade = seen["shade"]
+            #: The unbound detailed_normal pass is no longer reachable through the protocol
+            #: (the channel is not offered without a map), so the sampling claim is made the
+            #: stronger way: a different bound normal map has to change the pixels.
+            self.controller.set_material_map(0, "normal", normal_b)
+            swapped_normal, _path = self.measure(channel="detailed_normal")
+            harness.assert_frames_differ(mapped_normal, swapped_normal, "swapping the bound normal map")
+            harness.assert_frames_differ(mapped_normal, plain_shade, "a normal mapped pass against plain shade")
         finally:
             self.controller.clear_material_map(0, "normal")
-        harness.assert_frames_differ(plain_normal, bound_normal, "binding a normal map")
-        harness.assert_frames_differ(bound_normal, plain_shade, "a normal mapped pass against plain shade")
+            self.controller.clear_material_map(0, "bc")
+            self.controller.set_channel("shade")
 
     def test_alpha_clip_discards_fragments(self):
         """The 0.333 default and higher clip values only ever remove pixels."""
         self.controller.set_material_map(0, "bc", _make_map("pixel_alpha.png", ((240, 40, 40), (40, 240, 40))))
+        #: ``detailed_normal`` is a map channel too, so the second leg of this loop needs its
+        #: own map bound; the availability list will not offer it without one.
+        self.controller.set_material_map(0, "normal", _make_map("clip_normal.png", ((128, 128, 255), (100, 140, 250))))
         try:
             for channel in ("base_color", "detailed_normal"):
                 steps = []
@@ -1137,6 +1169,7 @@ class PixelEvidenceTest(unittest.TestCase):
                         )
         finally:
             self.controller.clear_material_map(0, "bc")
+            self.controller.clear_material_map(0, "normal")
             self.controller.set_alpha_clip(0, 0.333)
 
     def test_shade_is_not_map_driven(self):
@@ -1161,18 +1194,36 @@ class PixelEvidenceTest(unittest.TestCase):
         harness.assert_frames_match(plain, mapped, "shade against a base colour map")
 
     def test_material_maps_sample_into_the_colour_channels(self):
-        """A bound base colour map changes the foreground palette (contract 9.2/9.5)."""
-        without, _path = self.measure(channel="base_color", alpha_clip=0.01)
-        self.controller.set_material_map(0, "bc", _make_map("sample_bc.png", ((240, 40, 40), (40, 240, 40))))
+        """The bound base colour map decides the foreground palette (contract 9.2/9.5).
+
+        The original form compared a no-map draw with a mapped one.  That baseline no longer
+        exists through the protocol: ``base_color`` is not offered while the table holds no
+        base colour map (dev1 finding 1), so the claim is made on two different maps instead,
+        which proves the same thing and proves it about the pixels rather than about a channel
+        the viewer refuses to select.
+        """
+        first_map = _make_map("sample_bc.png", ((240, 40, 40), (40, 240, 40)))
+        second_map = _make_map("sample_bc_alt.png", ((40, 60, 220), (220, 200, 40)))
+        self.controller.set_material_map(0, "bc", first_map)
         try:
             with_map, _path = self.measure(channel="base_color", alpha_clip=0.01)
+            harness.assert_geometry_drawn(with_map, self.coverage_floor, "base colour frame")
+            self.controller.set_material_map(0, "bc", second_map)
+            other_map, _path = self.measure(channel="base_color", alpha_clip=0.01)
         finally:
             self.controller.clear_material_map(0, "bc")
             self.controller.set_alpha_clip(0, 0.333)
-        harness.assert_histogram_shift(without, with_map, "base colour map", minimum=1)
-        harness.assert_frames_differ(without, with_map, "base colour map")
-        new_bins = set(with_map["foreground_histogram"]) - set(without["foreground_histogram"])
-        self.assertTrue(new_bins, "the map introduced no foreground colour the flat material never had")
+        harness.assert_histogram_shift(with_map, other_map, "a different base colour map", minimum=1)
+        harness.assert_frames_differ(with_map, other_map, "a different base colour map")
+        new_bins = set(other_map["foreground_histogram"]) - set(with_map["foreground_histogram"])
+        self.assertTrue(new_bins, "the second map introduced no foreground colour the first never had")
+        #: and the channel really does come and go with the table, which is the availability
+        #: half of the same claim (contract 4.5 of the user list).
+        self.assertNotIn(
+            "base_color",
+            self.controller.available_channels(),
+            "clearing the last base colour map has to take the channel out of the list",
+        )
 
     def test_vertex_color_modes_are_visible_on_screen(self):
         raw, _path = self.measure(channel="vertex_color", vertex_color="raw")
@@ -1442,14 +1493,56 @@ class RealAssetTest(unittest.TestCase):
     def test_channels_absent_from_the_asset_are_reported(self):
         with harness.CliProcess(args=DEFAULT_ARGS) as proc:
             harness.assert_ok(proc.send("load %s" % self.path), "load")
-            available = harness.assert_ok(proc.send("channel"), "channel read")["available"]
+            data = harness.assert_ok(proc.send("channel"), "channel read")
+            available = data["available"]
             self.assertNotIn("vertex_tangent", available, "D stores no tangents")
             self.assertNotIn("vertex_color", available, "D stores no vertex colors")
-            self.assertIn("base_color", available)
+            #: The user list 4.5 spells the map channels "Base Color (if a BC map is set)" and
+            #: "Detailed Normal (if an N map is set)".  A baked asset carries material names but
+            #: no resolved texture path, so both have to be absent with a reason that names the
+            #: missing map (dev1 finding 1: the table was never handed to the channel authority).
+            for name, slot in (("base_color", "base color"), ("detailed_normal", "normal")):
+                self.assertNotIn(name, available, "asset D binds no %s map" % slot)
+                row = [item for item in data["catalog"] if item["name"] == name]
+                self.assertEqual(len(row), 1, "the catalog has to answer for %s: %s" % (name, data["catalog"]))
+                self.assertFalse(row[0]["available"], row[0])
+                self.assertIn(slot, row[0]["reason"], "the reason has to name the map that is missing: %r" % row[0])
+                self.assertNotEqual(row[0]["reason"], "", row[0])
+                err = harness.assert_failed(proc.send("channel %s" % name), "not available", "channel refusal")
+                self.assertIn(name, err, err)
+                self.assertIn(slot, err, "the refusal repeats the catalog reason: %s" % err)
             for name in ("vertex_tangent", "uv1"):
                 err = harness.assert_failed(proc.send("channel %s" % name), "not available", "channel")
                 self.assertIn(name, err)
+            #: Set / clear, across the JSON protocol: the map channels appear with the table and
+            #: disappear without it, and one map never unlocks the other channel.
+            bc = _make_map("asset_bc.png", ((240, 40, 40), (40, 240, 40)))
+            normal = _make_map("asset_normal.png", ((128, 128, 255), (100, 140, 250)))
+            harness.assert_ok(proc.send("material 0 map bc %s" % bc), "bind a base colour map")
+            bound = harness.assert_ok(proc.send("channel"), "channel read with a base colour map")
+            self.assertIn("base_color", bound["available"], bound)
+            self.assertNotIn("detailed_normal", bound["available"], "a base colour map may not unlock the normal pass")
+            row = [item for item in bound["catalog"] if item["name"] == "base_color"][0]
+            self.assertTrue(row["available"], row)
+            self.assertEqual(row["reason"], "", "an available channel has no reason to give: %r" % row)
             self.assertEqual(harness.assert_ok(proc.send("channel base_color"), "base_color")["channel"], "base_color")
+            harness.assert_ok(proc.send("material 0 clear_map bc"), "clear the base colour map")
+            cleared = harness.assert_ok(proc.send("channel"), "channel read after the clear")
+            self.assertNotIn("base_color", cleared["available"], "the channel has to go with its map")
+            harness.assert_failed(proc.send("channel base_color"), "not available", "channel after clearing")
+            harness.assert_ok(proc.send("material 0 map normal %s" % normal), "bind a normal map")
+            normal_bound = harness.assert_ok(proc.send("channel"), "channel read with a normal map")
+            self.assertIn("detailed_normal", normal_bound["available"], normal_bound)
+            self.assertNotIn("base_color", normal_bound["available"], normal_bound)
+            self.assertEqual(
+                harness.assert_ok(proc.send("channel detailed_normal"), "detailed_normal")["channel"],
+                "detailed_normal",
+            )
+            harness.assert_ok(proc.send("material 0 clear_map normal"), "clear the normal map")
+            both_cleared = harness.assert_ok(proc.send("channel"), "channel read with no map bound")
+            for name in ("base_color", "detailed_normal"):
+                self.assertNotIn(name, both_cleared["available"], both_cleared)
+            harness.assert_ok(proc.send("channel shade"), "leave the session on a channel it can always feed")
 
     def test_axis_and_transform_convention(self):
         import numpy as np
@@ -1575,6 +1668,69 @@ class RealAssetTest(unittest.TestCase):
 # -----------------------------------------------------------------------------
 
 
+class PixelHistogramTest(unittest.TestCase):
+    """The packed row unique that replaced np.unique(axis=0) must return the same thing."""
+
+    @staticmethod
+    def _old(quantized):
+        import numpy as np
+
+        return np.unique(quantized, axis=0, return_counts=True)
+
+    def _check(self, triples):
+        import numpy as np
+
+        from atreeviewer.cli.controller import _unique_row_counts
+
+        array = np.asarray(triples, np.int64).reshape(-1, 3)
+        old_keys, old_counts = self._old(array)
+        new_keys, new_counts = _unique_row_counts(array)
+        self.assertTrue(np.array_equal(old_keys, new_keys), "distinct colours differ:\n%s\n%s" % (old_keys, new_keys))
+        self.assertTrue(np.array_equal(old_counts, new_counts), "the counts per colour differ")
+        return old_keys
+
+    def test_agrees_with_the_axis_unique_on_quantized_colours(self):
+        import random
+
+        rng = random.Random(20261130)
+        triples = [(red, green, blue) for red in range(16) for green in range(16) for blue in range(16)]
+        triples.extend((rng.randrange(16), rng.randrange(16), rng.randrange(16)) for _ in range(5000))
+        rng.shuffle(triples)
+        keys = self._check(triples)
+        self.assertEqual(len(keys), 4096, "three 4 bit channels give every combination")
+
+    def test_an_empty_foreground_stays_empty(self):
+        import numpy as np
+
+        from atreeviewer.cli.controller import _unique_row_counts
+
+        keys, counts = _unique_row_counts(np.zeros((0, 3), np.int64))
+        self.assertEqual(keys.shape, (0, 3), keys.shape)
+        self.assertEqual(list(counts), [], counts.tolist())
+        self._check([])
+
+    def test_agrees_on_degenerate_inputs(self):
+        self._check([(1, 2, 3)])
+        self._check([(0, 0, 0), (0, 0, 0), (0, 0, 0)])
+        self._check([(15, 15, 15), (0, 0, 0), (15, 15, 15), (0, 0, 0), (7, 8, 9)])
+
+    def test_agrees_outside_the_packed_range_and_keeps_its_shape(self):
+        """A colour that does not fit 16 bits per channel must still come back correct."""
+        import numpy as np
+
+        from atreeviewer.cli.controller import _unique_row_counts
+
+        wide = [(0, 0, 0), (65535, 1, 2), (70000, 3, 4), (65535, 1, 2)]
+        keys, counts = _unique_row_counts(np.asarray(wide, np.int64))
+        self.assertEqual(keys.shape, (3, 3), keys.shape)
+        self.assertEqual(sorted(counts.tolist()), [1, 1, 2], counts.tolist())
+        self._check(wide)
+        columns = np.asarray([(1, 2), (1, 2), (3, 4)], np.int64)
+        fallback_keys, fallback_counts = _unique_row_counts(columns)
+        self.assertEqual(fallback_keys.shape[1], 2, "a non triple array keeps its width")
+        self.assertEqual(fallback_counts.tolist(), [2, 1], fallback_counts.tolist())
+
+
 class ControllerBehaviourTest(unittest.TestCase):
     """In process checks on the facade the GUI reuses, on the real device."""
 
@@ -1646,6 +1802,100 @@ class ControllerBehaviourTest(unittest.TestCase):
             self.assertEqual(lonely.stats()["renders"], before, "a failed frame must not be counted")
         finally:
             lonely.dispose()
+
+    def test_a_material_table_that_cannot_be_built_is_an_error(self):
+        """Contract section 5: a broken table is an error, a missing texture file is a degradation.
+
+        Silently dropping the table leaves every cluster at material_index -1, which draws
+        a constant colour while ``load`` answers ok.  The user has to see the failure, and
+        the reply has to say what broke.
+        """
+        from atreeviewer.core import materials as core_materials
+
+        original = getattr(core_materials.MaterialTable, "from_resource", None)
+
+        def broken(resource):
+            raise RuntimeError("material blob 17 is not readable")
+
+        core_materials.MaterialTable.from_resource = staticmethod(broken)
+        try:
+            replies = self.controller.run_line("load %s" % self.path)
+        finally:
+            if original is not None:
+                core_materials.MaterialTable.from_resource = original
+        self.assertEqual(len(replies), 1, replies)
+        ok, name, data, _ms, err = replies[0]
+        self.assertEqual(name, "load")
+        self.assertFalse(ok, "a load whose material table failed may not answer ok: %s" % (err,))
+        self.assertTrue(str(err or ""), "the failure has to carry a message")
+        self.assertEqual(data, {}, "a refused command returns no payload")
+        self.assertIn("material table", err.lower(), err)
+        self.assertIn("material blob 17 is not readable", err, "the original exception summary is kept: %s" % err)
+        self.assertIsNone(self.controller.resource, "a failed load may not leave a half adopted resource")
+        recovered = self.controller.run_line("load %s" % self.path)
+        self.assertTrue(recovered[0][0], "the same load is fine once the table builds: %s" % recovered[0][4])
+        self.assertIsNotNone(self.controller.material_table(), "and the table really is installed again")
+
+    def test_a_renderer_that_refuses_the_material_table_is_an_error(self):
+        """The other half: handing a built table to the renderer may not fail into ok:true."""
+        self.controller.load(self.path)
+        self.controller.set_selection([2])
+        self.controller.render(32, 32)
+        renderer = self.controller.renderer
+        self.assertTrue(callable(getattr(renderer, "set_materials", None)), "the real renderer binds materials")
+        original = renderer.set_materials
+
+        def refuse(rows):
+            raise RuntimeError("bind group creation failed")
+
+        renderer.set_materials = refuse
+        try:
+            png = harness.unique_path("broken_materials.png", "png").replace("\\", "/")
+            replies = self.controller.run_line("render 32 32 %s" % png)
+        finally:
+            renderer.set_materials = original
+        ok, name, data, _ms, err = replies[0]
+        self.assertFalse(ok, "a frame drawn without its material table may not be reported: %s" % (err,))
+        self.assertIn("material", err.lower(), err)
+        self.assertIn("bind group creation failed", err, "the renderer said why: %s" % err)
+        self.assertFalse(os.path.isfile(png), "nothing was written for a frame that was refused")
+        again = self.controller.run_line("render 32 32 %s" % png)
+        self.assertTrue(again[0][0], "the frame works again once the renderer accepts the table: %s" % again[0][4])
+        self.assertTrue(os.path.isfile(png), "and it writes the png it promised")
+
+    def test_a_map_path_that_vanished_still_degrades_without_an_error(self):
+        """Contract section 5, the other side of the line: an unreadable texture is not an error.
+
+        The table itself built fine and the map is still assigned, so the render layer
+        falls back to a constant colour. That must stay a silent degradation: a frame is
+        drawn, the channel stays available and no command turns red.
+        """
+        path = _make_map("vanished_bc.png", ((230, 60, 60), (60, 200, 120)))
+        try:
+            self.controller.load(self.path)
+            self.controller.set_selection([2])
+            self.controller.set_material_map(0, "bc", path)
+            self.assertIn("base_color", self.controller.available_channels())
+            os.remove(path)
+            self.assertFalse(os.path.isfile(path), "the map file is gone before the frame is drawn")
+            channel_reply = self.controller.run_line("channel base_color")[0]
+            self.assertTrue(
+                channel_reply[0],
+                "the map is still assigned, so the channel stays available: %s" % channel_reply[4],
+            )
+            self.assertIn("base_color", (channel_reply[2] or {}).get("available") or [], channel_reply[2])
+            png = harness.unique_path("vanished_frame.png", "png").replace("\\", "/")
+            replies = self.controller.run_line("render 32 32 %s" % png)
+            ok, _name, data, _ms, err = replies[0]
+            self.assertTrue(ok, "a missing texture file degrades, it does not fail the frame: %s" % err)
+            self.assertEqual(data.get("channel"), "base_color", data.get("channel"))
+            self.assertIn("base_color", self.controller.available_channels(), "the map is still assigned")
+            self.assertTrue(os.path.isfile(png), "a frame was really drawn")
+            self.assertEqual(self.controller.available_channels().count("detailed_normal"), 0)
+        finally:
+            self.controller.clear_material_map(0, "bc")
+            if os.path.isfile(path):
+                os.remove(path)
 
     def test_camera_state_is_composed_from_public_attributes(self):
         """OrbitCamera has no state property, so camera_state() must derive it."""
@@ -2147,7 +2397,12 @@ class MalformedContainerTest(CliSessionCase):
 
 
 class FallbackParityTest(unittest.TestCase):
-    """The explicit fallback must still read the same container (contract 9.4)."""
+    """The explicit fallback must still read the same container (contract 9.4).
+
+    ``atreeviewer.cli/_fallback.py`` is a test only reference oracle. It is not a
+    shipping code path: the default load uses atreeviewer.core, a run that reads it
+    through the fallback fails, and only --fallback-reader lets it serve at all.
+    """
 
     @classmethod
     def setUpClass(cls):
@@ -2179,6 +2434,146 @@ class FallbackParityTest(unittest.TestCase):
             self.assertEqual(core.node_voxel_clusters(node), fallback.node_voxel_clusters(node), "node %d" % node)
         self.assertEqual(core.mesh_positions.shape, fallback.mesh_positions.shape)
         self.assertEqual(core.mesh_indices.shape, fallback.mesh_indices.shape)
+
+    def test_the_two_readers_agree_on_values_not_just_on_shapes(self):
+        """Contract 8 parity at the value level, which is the only parity worth having.
+
+        ``atreeviewer.cli/_fallback.py`` is a test only reference oracle, not a shipping
+        code path: it re-reads the container from the raw bytes with its own struct and
+        numpy code. Matching array names, shapes and dtypes would let a completely
+        different decode pass unnoticed, so every element of all twelve arrays is compared,
+        the packed brick words are decoded by both implementations, the material name blob
+        is decoded by both, and one voxel cluster is decoded into vertices, colours, sizes
+        and per brick materials by both.
+        """
+        import numpy as np
+
+        from atreeviewer.cli import _fallback
+        from atreeviewer.core import decode
+
+        path = harness.asset_file("D")
+        reader = real_resource(path)
+        oracle = _fallback.FallbackResource.load(path)
+        from atreeviewer.core import container as core_container
+
+        self.assertEqual(
+            tuple(_fallback.ARRAY_NAMES),
+            tuple(core_container.ARRAY_NAMES),
+            "the oracle and the reader disagree about the array table itself",
+        )
+        self.assertEqual(
+            tuple(_fallback.ELEMENT_SIZES),
+            tuple(core_container.ARRAY_ELEMENT_SIZES),
+            "the oracle and the reader disagree about the element sizes",
+        )
+        self.assertEqual(list(oracle.material_names), list(reader.material_names), "the name blob decodes to other strings")
+        self.assertGreaterEqual(len(reader.material_names), 1)
+        for name in reader.material_names:
+            self.assertTrue(name, "a decoded material name may not be empty")
+            self.assertEqual(name, name.strip(), "padding survived the decode: %r" % name)
+            self.assertNotIn("\x00", name, "the terminator leaked into %r" % name)
+            self.assertNotIn("\n", name, "a name blob decode that crosses a record boundary: %r" % name)
+        for array_name in _fallback.ARRAY_NAMES:
+            if array_name == "material_names":
+                continue
+            left = np.asarray(getattr(reader, array_name))
+            right = np.asarray(getattr(oracle, array_name))
+            self.assertEqual(left.shape, right.shape, "%s shape" % array_name)
+            self.assertEqual(left.dtype, right.dtype, "%s dtype" % array_name)
+            if left.dtype.fields is not None:
+                self.assertEqual(sorted(left.dtype.fields), sorted(right.dtype.fields), "%s fields" % array_name)
+                self.assertEqual(
+                    [str(left.dtype.fields[key][0]) for key in sorted(left.dtype.fields)],
+                    [str(right.dtype.fields[key][0]) for key in sorted(right.dtype.fields)],
+                    "%s field offsets" % array_name,
+                )
+            if not np.array_equal(left, right):
+                index = 0
+                flat_left = left.reshape(-1)
+                flat_right = right.reshape(-1)
+                while index < flat_left.size and bool(np.array_equal(flat_left[index], flat_right[index])):
+                    index += 1
+                self.fail(
+                    "%s differs at element %d: reader %r against oracle %r, so one of the two decodes is wrong"
+                    % (array_name, index, flat_left[index], flat_right[index])
+                )
+        bricks = np.asarray(reader.bricks)
+        self.assertEqual(bricks.shape[0], np.asarray(oracle.bricks).shape[0])
+        origin, block_max, offsets = decode.unpack_brick(
+            bricks["voxel_mask"][:, 0],
+            bricks["voxel_mask"][:, 1],
+            bricks["position_and_max"][:, 0],
+            bricks["position_and_max"][:, 1],
+        )
+        _o, _b, _of, brick_index, counts, mask64 = decode.brick_fields(
+            bricks["voxel_mask"][:, 0],
+            bricks["voxel_mask"][:, 1],
+            bricks["position_and_max"][:, 0],
+            bricks["position_and_max"][:, 1],
+        )
+        self.assertEqual(origin.shape, (bricks.shape[0], 3), "the brick table must decode to one origin per brick")
+        sample = sorted(set([0, bricks.shape[0] // 3, bricks.shape[0] // 2, (2 * bricks.shape[0]) // 3, bricks.shape[0] - 1]))
+        for index in sample:
+            row = oracle.bricks[index]
+            info = _fallback.unpack_brick(
+                int(row["voxel_mask"][0]),
+                int(row["voxel_mask"][1]),
+                int(row["position_and_max"][0]),
+                int(row["position_and_max"][1]),
+            )
+            self.assertEqual(tuple(int(v) for v in origin[index]), info["position"], "brick %d origin" % index)
+            self.assertEqual(tuple(int(v) for v in block_max[index]), info["block_max"], "brick %d size" % index)
+            self.assertEqual(int(counts[index]), info["count"], "brick %d voxel count" % index)
+            self.assertEqual(int(mask64[index]), int(info["mask"]), "brick %d occupancy mask" % index)
+            self.assertEqual(info["bits"], sorted(info["bits"]), "brick %d bit slots must come back ascending" % index)
+            cursor = int(np.flatnonzero(brick_index == index)[0]) if int(counts[index]) else 0
+            self.assertEqual(
+                [tuple(int(v) for v in cell) for cell in offsets[cursor : cursor + int(counts[index])]],
+                [tuple(int(v) for v in cell) for cell in info["offsets"]],
+                "brick %d voxel offsets" % index,
+            )
+        voxel_cluster = next(i for i in range(oracle.cluster_count()) if oracle.is_voxel_cluster(i))
+        self.assertTrue(reader.is_voxel_cluster(voxel_cluster), "both readers must agree the cluster is voxels")
+        left = reader.geometry(voxel_cluster)
+        right = oracle.geometry(voxel_cluster)
+        # dev1 exposes vertex_count as a field and the oracle as a method, so the count is
+        # read from the positions both of them have to carry.
+        self.assertEqual(len(np.asarray(left.positions)), len(np.asarray(right.positions)), "different voxel counts")
+        self.assertGreater(len(np.asarray(left.positions)), 8, "the reference asset must offer a real voxel cluster")
+        for field in ("positions", "indices", "element_material"):
+            a = np.asarray(getattr(left, field))
+            b = np.asarray(getattr(right, field))
+            self.assertEqual(a.shape, b.shape, "%s shape on cluster %d" % (field, voxel_cluster))
+            self.assertTrue(np.array_equal(a, b), "%s values on cluster %d differ" % (field, voxel_cluster))
+        self.assertEqual(
+            int(left.element_material.size),
+            int(reader.clusters["num_bricks"][voxel_cluster]),
+            "contract 3 keeps element_material per brick, the reader is the authority",
+        )
+        self.assertEqual(
+            int(right.element_material.size),
+            int(oracle.clusters["num_bricks"][voxel_cluster]),
+            "the oracle has to keep element_material per brick too",
+        )
+        self.assertEqual(float(left.voxel_size), float(right.voxel_size), "the voxel size is the cluster lod error")
+        self.assertEqual(float(left.lod_error), float(right.lod_error))
+        for field in ("normals", "colors"):
+            a = np.asarray(getattr(left, field), np.float64)
+            b = np.asarray(getattr(right, field), np.float64)
+            self.assertEqual(a.shape, b.shape, "%s shape" % field)
+            # The two decoders scale a stored integer by a different float32 constant, so
+            # the last bit can differ. The stored byte is what has to be identical.
+            self.assertTrue(
+                np.allclose(a, b, rtol=0.0, atol=1e-6),
+                "%s differs by more than float rounding: max %g" % (field, float(np.abs(a - b).max())),
+            )
+            self.assertTrue(np.array_equal(np.rint(a * 255.0), np.rint(b * 255.0)), "%s bytes differ" % field)
+        self.assertEqual(len(left.uv_sets), len(right.uv_sets), "the uv set count differs")
+        for index in range(len(right.uv_sets)):
+            self.assertTrue(
+                np.array_equal(np.asarray(left.uv_sets[index]), np.asarray(right.uv_sets[index])),
+                "uv set %d values differ" % index,
+            )
 
     def test_the_fallback_never_replaces_the_default_reader(self):
         """Contract 9.4: --fallback-reader permits the bundled reader, it does not prefer it."""
@@ -2411,6 +2806,76 @@ for _ in range(24):
 controller.dispose()
 print(json.dumps({"steps": steps}))
 '''
+
+
+class AssetGateTest(unittest.TestCase):
+    """A self test run without shipped asset evidence may not report green.
+
+    The gate lives in ``tests/selftest.py``; it is proven from the outside here, in a
+    child whose ``ATREEVIEWER_ASSETS`` points at an empty directory, because the exit
+    code is the deliverable and an in-process call would only prove the intent.
+    """
+
+    empty_dir = ""
+    script = ""
+
+    @classmethod
+    def setUpClass(cls):
+        if not harness.has_asset("D"):
+            raise unittest.SkipTest("assets/yoshino_cherry_01 is not present in this checkout")
+        cls.empty_dir = harness.cache_dir("no_shipped_assets")
+        for entry in os.listdir(cls.empty_dir):
+            path = os.path.join(cls.empty_dir, entry)
+            if os.path.isfile(path):
+                os.remove(path)
+        cls.script = harness.REPO_ROOT.replace("\\", "/") + "/tests/selftest.py"
+
+    def _runner(self, argv, assets):
+        """Run the self test entry point far enough to reach the asset verdict only."""
+        return harness.run_script(
+            self.script,
+            argv,
+            env={"ATREEVIEWER_ASSETS": assets, "ATREEVIEWER_SKIP_ASSETS": ""},
+            timeout=25.0,
+        )
+
+    def test_missing_shipped_assets_are_not_green(self):
+        selftest = importlib.import_module("tests.selftest")
+        out = self._runner(["--assets-check"], self.empty_dir)
+        detail = "rc=%s\n%s\n%s" % (out.returncode, out.stdout[-600:], out.stderr[-400:])
+        self.assertEqual(out.returncode, selftest.EXIT_ASSETS, detail)
+        self.assertEqual(out.returncode, 4, "the asset verdict has its own exit code, not 1 or 3: %s" % detail)
+        for tier in ("A", "B", "C", "D"):
+            self.assertIn(tier, out.stdout, "the report names what is missing: %s" % detail)
+        self.assertIn(selftest.ASSET_ASSERTION_SITES[0][0], out.stdout, "it names what the run would have proved")
+        self.assertIn("--quick", out.stdout, "and it says how to opt out on purpose: %s" % detail)
+
+    def test_opting_out_knowingly_is_green(self):
+        out = self._runner(["--assets-check", "--quick"], self.empty_dir)
+        detail = "rc=%s\n%s\n%s" % (out.returncode, out.stdout[-600:], out.stderr[-400:])
+        self.assertEqual(out.returncode, 0, "--quick is the explicit opt in to no asset evidence: %s" % detail)
+        self.assertIn("knowingly", out.stdout, detail)
+
+    def test_assets_on_disk_are_green(self):
+        out = self._runner(["--assets-check"], harness.assets_dir())
+        detail = "rc=%s\n%s\n%s" % (out.returncode, out.stdout[-600:], out.stderr[-400:])
+        self.assertEqual(out.returncode, 0, "the gate is not simply always red: %s" % detail)
+        self.assertIn("shipped asset evidence", out.stdout, detail)
+
+    def test_a_narrowing_skip_is_not_an_asset_gap(self):
+        """--full tier breadth narrows the run on purpose; a suppressed asset does not."""
+        selftest = importlib.import_module("tests.selftest")
+        narrowing = [["cli", "RealAssetTest.test_other_tiers_load", "SKIP", 0.0,
+                      "only asset D is loaded by default, pass --full for A/B/C"]]
+        verdict = selftest.asset_verdict(narrowing, opted_out=False)
+        self.assertEqual(verdict["blocked"], [], "the tier breadth note must not fail the gate")
+        self.assertFalse(verdict["blocks_green"], verdict)
+        suppressed = [["cli", "RealAssetTest.test_stats_match_the_reader", "SKIP", 0.0,
+                       "ATREEVIEWER_SKIP_ASSETS=1, shipped assets are not read"]]
+        blocked = selftest.asset_verdict(suppressed, opted_out=False)
+        self.assertTrue(blocked["blocks_green"], "an item that wanted an asset is a gap: %s" % blocked)
+        self.assertEqual(len(blocked["blocked"]), 1, blocked)
+        self.assertFalse(selftest.asset_verdict(suppressed, opted_out=True)["blocks_green"])
 
 
 class GuiLinkageTest(unittest.TestCase):

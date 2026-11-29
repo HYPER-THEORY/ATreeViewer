@@ -131,7 +131,31 @@ always carries a non empty `err`, diagnostics go to stderr and never into stdout
 Channels are `shade`, `vertex_normal`, `vertex_tangent`, `vertex_color`, `uv0`
 to `uv3`, `base_color`, `detailed_normal`. `channel` without an argument reports
 which of them the loaded asset can actually feed, so a missing tangent stream
-never renders as a silent black. `vertex_color` picks `raw` or `semantic`
+never renders as a silent black. The two material channels follow the **live
+material table**, not the file header: `base_color` is available only while some
+material has a base colour map assigned and `detailed_normal` only while some
+material has a normal map, and both drop out again when the map is cleared with
+`material <i> clear_map <bc|normal>`. `channel base_color` on a resource with no
+map is refused with
+
+```
+channel 'base_color' is not available: no material has a base color map assigned, set one with 'material <i> map bc <path>' (available: shade vertex_normal uv0)
+```
+
+and the same sentence, without the fix hint, is the `reason` on that channel's row
+of the `catalog` in every `channel` reply, while `available` stays the list you may
+actually switch to. A channel whose map is assigned but whose file has since
+disappeared remains available and degrades to a constant colour (contract section 5),
+which is a different case from an unassigned map.
+
+A material table that cannot be built is an error, not a degradation. `load` answers
+`ok: false` with `building the material table failed (<Exception>: <detail>), so
+materials cannot be used; the resource names ...`, and the resource is not adopted at
+all, so no half configured session is left behind. The same holds when the renderer
+refuses the table for a frame: the reply says `the renderer refused the material table
+(...)`, and neither a frame nor a png is reported. Only a file that went missing after
+it was assigned stays silent, because that table itself is fine.
+`vertex_color` picks `raw` or `semantic`
 (`rgb*(0.6, 0.6, 0.15)` with blue carrying the stored alpha), `voxel_backend`
 picks `boxes` or `compute` and `debug` toggles the six overlay layers named in
 contract section 9.2. Every one of them answers `applied: false` when the active
@@ -154,6 +178,15 @@ set instead of a remembered list.
 (coverage, per row endpoints of the `#bdc3c7` to `#2c3e50` background gradient,
 foreground histogram) so a black or empty draw fails rather than passing. The
 first frame in a process also pays the adapter and shader set-up, about 1.4 s.
+The histogram step packs each quantized RGB triple into one `int64`
+(`(r << 32) | (g << 16) | b`) and takes the unique rows in one dimension, because
+`numpy.unique(axis=0, return_counts=True)` on that buffer was the only step over
+100 ms in a frame: profiled at 152.51 ms inside a live session, and 35.6 ms isolated
+best of repeats on a 1024 x 1024 readback. The packed form measures 0.60 ms there,
+0.04 ms on a 256 x 256 frame, and takes the whole `_frame_stats` call from 150.91 ms
+to 78.00 ms cold on asset D. Keys, counts and the top eight colours are unchanged;
+ties among equally frequent colours are now broken by ascending packed value rather
+than by an unstable sort, which makes the reported order reproducible.
 The same path backs the facade methods `atreeviewer/ui/facade.py` probes
 (`render_to_target`, `last_frame_ms`), which attach a target, draw and detach it
 again, and report `attached` and `draws` with the measured pixels.
@@ -186,11 +219,56 @@ quit
 {"ok": true, "cmd": "quit", "data": {"bye": true}, "ms": 0.0, "err": ""}
 ```
 
+### Waiting for a background load
+
+`load` blocks until the container is parsed. A driver that has to keep a window
+responsive (or a test that must not exceed a launch budget) uses the async pair and
+polls, all of it inside the same one JSON reply per line protocol:
+
+```
+$ python -m atreeviewer.cli --json-stdio
+load_async cache/selftest/synth/default_lz4.atree
+{"ok": true, "cmd": "load_async", "data": {"backend": "core", "path": "C:/.../default_lz4.atree", "pending": true, "state": "running", "thread": "atreeviewer-load"}, "ms": 6.02, "err": ""}
+stats
+{"ok": true, "cmd": "stats", "data": {"loaded": "", "pending_load": {"error": "", "path": "cache/selftest/synth/default_lz4.atree", "running": true, "state": "running"}, ...}, "ms": 0.07, "err": ""}
+wait 2
+{"ok": true, "cmd": "wait", "data": {"backend": "core", "pending": false, "state": "ready", "waited_ms": 8.3, "nodes": 5, "clusters": 9, "channels": ["shade", "vertex_normal", "vertex_tangent", "vertex_color", "uv0", "uv1", "uv2", "uv3"], ...}, "ms": 8.35, "err": ""}
+stats
+{"ok": true, "cmd": "stats", "data": {"loaded": "C:/.../default_lz4.atree", "pending_load": null, ...}, "ms": 0.07, "err": ""}
+```
+
+The recipe, in words:
+
+- `load_async <path>` never waits. Its `data` is `{pending: true, path, backend, state:
+  "running", thread}` and the reply `ms` is the time it took to *start* the parse, not to
+  finish it. A second `load_async` while one is running is refused with
+  `an async load is already running: <path>`.
+- Poll with either `stats` (non blocking: `data.pending_load` is `null` once the resource
+  is adopted, otherwise `{path, state, error, running}`) or `wait <timeout_s>` (blocks up
+  to that many seconds and then returns the same payload `load` would have returned, with
+  `pending: false`, `state: "ready"` and the measured `waited_ms`).
+- Poll every **25 ms**. That is what the harness waits with
+  (`tests/harness.py`, `wait_idle`) and what the GUI readiness timer uses
+  (`atreeviewer/ui/main_window.py`, `LOAD_AWAIT_MS`), so a poll loop that is good for one
+  of them is good for all three. Polling faster only buys latency nobody measures, and a
+  slower interval pushes the total against the launch budget.
+- When the budget runs out the reply is a plain error, not a silent timeout:
+  `ok: false` with
+  `err: "the async load of <path> is still running after <timeout_s> s"`, or
+  `err: "async load failed: <Exception>: <message>"` if the parse itself threw. Both
+  count the session's `errors` in `stats`, and the pending record stays readable through
+  `stats.pending_load`, so a driver can decide between waiting longer and giving up.
+- The GUI forwards the same rules: `--width` and `--height` are forwarded to the window
+  unconditionally (no `default=None`, because the window defaults live in the ui layer and
+  the entry point must not duplicate them), while `--exit-after MS` is forwarded **only
+  when it was given**, so an interactive launch never picks up an auto exit.
+
 ## Self test
 
 ```
 python -m tests.selftest [--suite NAME] [--budget 45] [--full] [--quick]
-                         [--refresh] [--no-demo] [--quiet] [--list] [--json PATH]
+                         [--refresh] [--no-demo] [--quiet] [--list] [--assets-check]
+                         [--json PATH]
 ```
 
 One command runs everything: synthetic asset generation, the container format
@@ -201,54 +279,79 @@ path really uses), the contract members still owed by each owner and the blocked
 assertion list, plus the total against the default 45 second budget of contract 10.8
 (60 s hard cap, `--budget` raises only the guard).
 
+Exit codes:
+
+| code | meaning |
+|------|---------|
+| 0 | green, and the shipped assets were really read |
+| 1 | an item failed or errored |
+| 2 | the harness or the command line broke |
+| 3 | the wall clock budget was exceeded |
+| 4 | no shipped asset evidence: a tier is missing, or an item that reads one was skipped |
+
+Code 4 exists because a run that never opened a real asset proves far less than one
+that did, and the CLI degrades to a synthetic-only tier when `assets/yoshino_cherry_01`
+is not checked out: without this rule that run reported green. The gate reads two
+things, both from this very run: whether tiers A, B, C and D are on disk under the
+resolved assets directory, and whether any item was skipped with a note saying an
+asset was absent or suppressed. The assertions that go away are the real asset ones:
+`RealAssetTest` (channel availability, tier counts, stats, materials, pixels),
+`FallbackParityTest` (oracle parity on a real container), `GuiLinkageTest` (the
+offscreen window over asset D and its 1024 px frame), `test_render_debug`'s
+`RealAssetOverlayTest` and `test_ui_app`'s `TestRealAssetLaunch`. `--quick` (or
+`ATREEVIEWER_SKIP_ASSETS=1`) is the only way to accept their absence and still be
+green, and the run says so out loud. `--assets-check` prints just that verdict and
+returns its code, which is what the negative test in
+`tests/test_cli_end_to_end.AssetGateTest` drives with an empty `ATREEVIEWER_ASSETS`.
+
 Measured on CPython 3.13.11, an NVIDIA RTX 4060 Laptop GPU through Vulkan and
 offscreen Qt, with the four shipped assets present:
 
 | invocation | items | wall clock |
 |------------|-------|------------|
-| `python -m tests.selftest` | 509 pass, 1 skip (0 blocked), 0 fail, 0 error | 34.5 s of the 45 s budget |
-| `python -m tests.selftest --quick` | 496 pass, 3 skip (0 blocked), 0 fail, 0 error | 31.0 s of the 45 s budget |
-| `python -m tests.selftest --full --budget 120` | 510 pass, 0 skip (0 blocked), 0 fail, 0 error | 32.8 s of the 120 s budget |
+| `python -m tests.selftest` | 531 pass, 1 skip (0 blocked), 0 fail, 0 error | 32.29 s of the 45 s budget |
+| `python -m tests.selftest --quick` | 517 pass, 3 skip (0 blocked), 0 fail, 0 error | 31.35 s of the 45 s budget |
+| `python -m tests.selftest --full --budget 120` | 532 pass, 0 skip (0 blocked), 0 fail, 0 error | 34.32 s of the 120 s budget |
 
 Every dev4 suite is green and no self test row is blocked: no contract member this
-run depends on is still owed, including the `--exit-after` launch switch that used to
-carry a BLOCKED skip naming dev4. The default skip is
+run depends on is still owed. The default skip is
 `RealAssetTest.test_other_tiers_load`, which `--full` executes. Repeat runs of the
-default invocation land between 32 and 36 s, the sibling suites being the variable
+default invocation land between 32 and 35 s, the sibling suites being the variable
 part, and one dev3 timing assertion fails in roughly one run of four (Known
-limitations).
+limitations). A run whose `ATREEVIEWER_ASSETS` points at an empty directory still
+passes every row it can (23 pass, 0 fail, 3.22 s over the static suite) and exits
+**4**, which is the negative case `AssetGateTest` proves from the outside.
 
 Per suite, from the default run above, against the contract 10.8 slices:
 
 | suite | items | ms | slice |
 |-------|-------|----|-------|
-| `test_cli_end_to_end` (dev4) | 80 pass, 1 skip | 12885 | cli 12 s |
-| `test_format_synthetic` (dev4) | 31 pass | 105 | cli 12 s |
-| `test_static_checks` (dev4) | 16 pass | 1656 | static 2 s |
-| `test_core_format` (dev1) | 121 pass | 2651 | core 8 s |
-| `test_render_channels` (dev2) | 54 pass | 1316 | render 3 s |
-| `test_render_debug` (dev2) | 43 pass | 1042 | render 3 s |
-| `test_render_voxel` (dev2) | 11 pass | 91 | render 3 s |
-| `test_ui_app` (dev3) | 54 pass | 10654 | ui 10 s |
-| `test_ui_docks` (dev3) | 94 pass | 2358 | ui 10 s |
-| steps, the four assets and the JSON demo | 5 pass | 1591 | steps 6 s |
+| `test_cli_end_to_end` (dev4) | 92 pass, 1 skip | 12028 | cli 14 s |
+| `test_format_synthetic` (dev4) | 31 pass | 91 | cli 14 s |
+| `test_static_checks` (dev4) | 18 pass | 1496 | static 2 s |
+| `test_core_format` (dev1) | 121 pass | 2092 | core 8 s |
+| `test_render_channels` (dev2) | 62 pass | 1221 | render 3 s |
+| `test_render_debug` (dev2) | 43 pass | 1263 | render 3 s |
+| `test_render_voxel` (dev2) | 11 pass | 235 | render 3 s |
+| `test_ui_app` (dev3) | 54 pass | 9962 | ui 10 s |
+| `test_ui_docks` (dev3) | 94 pass | 2296 | ui 10 s |
+| steps, the four assets and the JSON demo | 5 pass | 1464 | steps 6 s |
 
-That is 34.3 s of item time inside a 34.5 s wall clock, so the nine discovered suites
+That is 32.2 s of item time inside a 32.3 s wall clock, so the nine discovered suites
 and the steps are all accounted for: the `steps` row times only the asset generation
-and the demo, never the suites around it. Measured against the 10.8 allocation:
-static 1.7 of 2 s, core 2.7 of 8 s, render 2.4 of 3 s and steps 1.6 of 6 s sit inside
-their slices, while cli (13.0 s of 12) and ui (13.0 s of 10) are over theirs. The cli
-surplus is the pooled child warming its first frames plus the two live Qt children
-contract 5 now needs; the ui surplus is dev3's phase 4 growth, where a single
+and the demo, never the suites around it. Measured against the 10.8 allocation, every
+slice but one now fits: static 1.5 of 2 s, core 2.1 of 8 s, render 2.7 of 3 s, steps
+1.5 of 6 s and cli 12.1 s of 14 s sit inside theirs, while ui (12.3 s of 10) is over
+its own. The ui surplus is dev3's phase 4 growth, where a single
 forwarding test (`test_the_forwarded_switches_build_the_window_they_describe`) costs
-1.9 s. Together the two overruns already spend the 4 s of slack, so the next round on
-either side is a slice re-allocation, not an assertion cut; dev4 trims session setup
+1.9 s. dev4 is 1.9 s under its cli slice after this round and asks for no reallocation;
+the ui line is dev3's to report. dev4 trims session setup
 cost (one warm child per pool user, a shared wgpu device), never assertions. The suite
 is pooled anyway: a fresh CLI child costs 0.25 s and its first frame 1.4 to 2.1 s.
 Every GUI child sets `ATREEVIEWER_GUI_EXIT_AFTER_MS` and waits at most 15 s, which is
-contract 10.7's rule against a hung subprocess. Exit codes: `0` clean, `1` a test
-failed, `2` the harness could not run, `3` the time budget was exceeded. `--full`
-additionally decodes assets A, B and C; `--quick` never reads the shipped assets.
+contract 10.7's rule against a hung subprocess. The exit codes, including the new `4`
+for a run with no shipped asset evidence, are in the table above; `--full`
+additionally decodes assets A, B and C, and `--quick` never reads the shipped assets.
 Suites are plain `unittest`, pytest is not used anywhere
 (`tests/test_static_checks.py` fails the build if it comes back).
 
@@ -290,7 +393,15 @@ every file is read back and verified by the writer itself.
 
 `torture_*` carries one brick per blockMax combination, `default_*` carries the
 wider attribute matrix. Both are cross read by `tests/test_format_synthetic.py`
-against `atreeviewer/cli/_fallback.py`, which is an independent decoder.
+against `atreeviewer/cli/_fallback.py`. That file is a test only reference oracle for
+the format, not a shipping code path: its own docstring says so, the CLI reaches it
+only when `atreeviewer.core` cannot be imported at all, and `stats` reports the live
+backend either way. It duplicates dev1's `ARRAY_NAMES` and element sizes on purpose,
+and `tests/test_cli_end_to_end.FallbackParityTest` compares the two readers on a real
+container down to the values, not the shapes: every element of all twelve arrays, the
+brick origin, blockMax, count, occupancy mask and voxel offsets of sampled bricks, the
+decoded material name blob, and one voxel cluster decoded into positions, indices,
+per brick materials, sizes and lod error (normals and colours within one stored byte).
 
 ## Repository rules that tests enforce
 
@@ -298,9 +409,18 @@ against `atreeviewer/cli/_fallback.py`, which is an independent decoder.
 * every module parses on Python 3.10 and avoids 3.11 plus library entries
   (`tools/check_py310.py`);
 * `from __future__ import annotations` in every module;
-* Qt is imported only under `atreeviewer/ui/`, in `atreeviewer/app.py` and in
-  `tests/test_ui_*`; `atreeviewer/cli`, `atreeviewer/core` and `atreeviewer/render`
-  are scanned and the test fails the rule is silent (`test_qt_only_in_ui_layer`);
+* Qt is imported only in the files enumerated by `QT_ALLOWED_FILES` in
+  `tests/test_static_checks.py`: the `atreeviewer/ui/` modules, `atreeviewer/app.py`,
+  `tests/test_ui_*`, and `tools/visual_acceptance.py`, whose entry carries its purpose
+  (it opens a real desktop window to screenshot the renderer, so Qt there is the tool
+  doing its job). The whitelist is per file, every entry must state a use, and
+  `atreeviewer/cli`, `atreeviewer/core` and `atreeviewer/render` are scanned so a new
+  import there fails the run (`test_qt_only_in_ui_layer`);
+* `atreeviewer/**` may not import anything under `tools/**`, and the self test may not
+  launch `tools/visual_acceptance.py`. Those two rules keep the acceptance tool an
+  outside observer instead of a dependency of the product or of the green run
+  (`test_the_product_does_not_reach_the_tools_directory`,
+  `test_the_selftest_does_not_launch_the_visual_acceptance_tool`);
 * test code may not import pytest, the harness is `unittest` (`test_no_pytest`);
 * `.wgsl` sources live under `atreeviewer/render/shaders` (`test_shaders_live_in_render`);
 * no absolute machine path is written into any delivered file;

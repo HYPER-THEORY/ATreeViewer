@@ -159,46 +159,182 @@ class StaticCheckTest(unittest.TestCase):
                 missing.append(path)
         self.assertFalse(missing, "modules without 'from __future__ import annotations':" + os.linesep + os.linesep.join(missing))
 
-    #: Contract section 7 keeps Qt inside the ui layer. The exemption list is exactly
-    #: the three shapes the contract names and nothing else: the widgets under
-    #: atreeviewer/ui, the application shell dev3 owns in atreeviewer/app.py, and the
-    #: ui tests that have to import a binding to drive those widgets. atreeviewer/cli,
-    #: atreeviewer/core and atreeviewer/render stay outside it and are scanned.
-    QT_ALLOWED_PREFIXES = ("atreeviewer/ui/", "tests/test_ui_")
-    QT_ALLOWED_FILES = ("atreeviewer/app.py",)
+    #: Contract section 7 keeps Qt inside the ui layer.  The exemption list is enumerated
+    #: file by file, each entry carrying the purpose that earns it: a directory prefix is
+    #: how a Qt import ends up in a folder nobody was reading, and it is also how the rule
+    #: goes quiet (an exempt prefix that matches nothing looks identical to a clean tree).
+    #: Adding a file here is a contract decision with an owner, not a way to make a red
+    #: test green, so the entries name the owner and what that file does with the binding.
+    #: The tool entry is the deliberate exception PM ruled for the real desktop capture:
+    #: importing Qt is the job of that file, and the assertions below keep it out of the
+    #: product and out of the self test instead of pretending it does not exist.
+    QT_ALLOWED_FILES = {
+        # dev3's application shell: the only production entry point allowed to build a window.
+        "atreeviewer/app.py": "dev3: the GUI shell, it owns QApplication lifetime and MainWindow",
+        # dev3's widget layer: Qt is what these files are, not an escape from the boundary.
+        "atreeviewer/ui/dock_manager.py": "dev3: dock and pane layout widgets, plus the shiboken liveness probe",
+        "atreeviewer/ui/hierarchy_graph.py": "dev3: the node graph widget",
+        "atreeviewer/ui/main_window.py": "dev3: the window, its tabs, its status bar and the readiness QTimer",
+        "atreeviewer/ui/material_editor.py": "dev3: the material editing widgets",
+        "atreeviewer/ui/representation_picker.py": "dev3: the representation chooser widget",
+        "atreeviewer/ui/status_overlay.py": "dev3: the in-viewport overlay widget",
+        "atreeviewer/ui/theme.py": "dev3: the Qt palette and stylesheet layer",
+        "atreeviewer/ui/viewport_tab.py": "dev3: the rendercanvas Qt widget host and its paint route",
+        # The ui tests have to import a binding to drive those widgets offscreen.
+        "tests/test_ui_app.py": "dev3: drives the real shell and window, so it needs the binding",
+        "tests/test_ui_docks.py": "dev3: drives the dock layout widgets, so it needs the binding",
+        # dev3's real desktop acceptance capture.  A tool, not a test: see the two
+        # assertions that follow, which are what make this entry safe to keep.
+        "tools/visual_acceptance.py": "dev3: one-shot visible-window capture, ruled into section 7 by PM",
+    }
     QT_FREE_LAYERS = ("atreeviewer/cli/", "atreeviewer/core/", "atreeviewer/render/")
+    #: A Qt binding may not be reached through the tools directory from anywhere the
+    #: product or the self test runs, which is what the two extra assertions check.
+    TOOLS_DIR = "tools/"
 
-    def qt_allowed(self, relative: str) -> bool:
-        return relative.startswith(self.QT_ALLOWED_PREFIXES) or relative in self.QT_ALLOWED_FILES
-
-    def test_qt_only_in_ui_layer(self):
-        offenders = []
-        scanned_layers = set()
-        exempt = set()
+    def qt_bound_files(self):
+        """``{relative path: bindings}`` for every module that really imports Qt."""
+        found = {}
         for path in iter_files((".py",)):
-            relative = path.replace("\\", "/")
-            if self.qt_allowed(relative):
-                exempt.add(relative.split("/")[0] + "/" + relative.split("/")[1] + "/")
-                continue
-            for layer in self.QT_FREE_LAYERS:
-                if relative.startswith(layer):
-                    scanned_layers.add(layer)
             tree = tree_for(path)
             if tree is None:
                 continue
-            for name in _imported_roots(tree):
-                if name in QT_IMPORTS:
-                    offenders.append("%s imports %s" % (relative, name))
-        self.assertFalse(offenders, "Qt must stay inside atreeviewer/ui, app.py and tests/test_ui_*:" + os.linesep + os.linesep.join(offenders))
+            names = sorted(name for name in _imported_roots(tree) if name in QT_IMPORTS)
+            if names:
+                found[path.replace("\\", "/")] = names
+        return found
+
+    def test_qt_only_in_ui_layer(self):
+        offenders = []
+        qt_files = self.qt_bound_files()
+        for relative, names in sorted(qt_files.items()):
+            if relative not in self.QT_ALLOWED_FILES:
+                offenders.append("%s imports %s and is not on the enumerated whitelist" % (relative, ",".join(names)))
+        stale = []
+        for relative, purpose in sorted(self.QT_ALLOWED_FILES.items()):
+            if relative not in qt_files:
+                stale.append("%s (whitelisted for: %s)" % (relative, purpose))
+        scanned_layers = set()
+        for path in iter_files((".py",)):
+            relative = path.replace("\\", "/")
+            for layer in self.QT_FREE_LAYERS:
+                if relative.startswith(layer):
+                    scanned_layers.add(layer)
+        self.assertFalse(
+            offenders,
+            "Qt is contract 7 property of atreeviewer/ui, atreeviewer/app.py, the ui tests and "
+            "tools/visual_acceptance.py; a new file needs its own entry naming an owner and a "
+            "purpose, which is a ruling rather than an edit:" + os.linesep + os.linesep.join(offenders),
+        )
+        self.assertFalse(
+            stale,
+            "the whitelist may not keep exempting files that no longer import Qt, it would be "
+            "exempting a directory nobody reads:" + os.linesep + os.linesep.join(stale),
+        )
         self.assertEqual(
             scanned_layers,
             set(self.QT_FREE_LAYERS),
             "the rule has to actually scan cli, core and render, it scanned %s" % sorted(scanned_layers),
         )
         self.assertTrue(
-            any(entry.startswith("atreeviewer/ui/") for entry in exempt)
-            and any(entry.startswith("tests/test_ui_") for entry in exempt),
-            "the whitelist went quiet, it exempted %s" % sorted(exempt),
+            any(entry.startswith("atreeviewer/ui/") for entry in self.QT_ALLOWED_FILES)
+            and any(entry.startswith("tests/test_ui_") for entry in self.QT_ALLOWED_FILES)
+            and all(entry.strip() for entry in self.QT_ALLOWED_FILES.values()),
+            "every whitelist entry has to state the purpose that earns it",
+        )
+
+    #: Call names that can pull another module or process in from the outside.
+    REACH_CALLS = ("import_module", "run_module", "run", "Popen", "call", "check_call", "check_output")
+
+    def _tool_reaches(self, tree):
+        """How a module could reach ``tools/**``: import it, or spawn it.
+
+        Contract 7's boundary is about who loads Qt.  A production module that imported a
+        Qt tool would break it through the back door, and one that launched the tool as a
+        child would break it in the only way that matters at runtime, so both shapes are
+        read here.  Docstring references to the tool's measurements stay legal, which is
+        why this walks the syntax tree instead of the text.
+        """
+        routes = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.split(".")[0] == "tools":
+                        routes.append("%d imports %s" % (node.lineno, alias.name))
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                if node.module.split(".")[0] == "tools":
+                    routes.append("%d imports %s" % (node.lineno, node.module))
+            elif isinstance(node, ast.Call):
+                func = node.func
+                tail = ""
+                if isinstance(func, ast.Attribute):
+                    tail = func.attr
+                elif isinstance(func, ast.Name):
+                    tail = func.id
+                if tail not in self.REACH_CALLS:
+                    continue
+                for arg in node.args:
+                    for literal in ast.walk(arg):
+                        if not isinstance(literal, ast.Constant) or not isinstance(literal.value, str):
+                            continue
+                        text = literal.value.replace("\\", "/")
+                        if "visual_acceptance" in text or text.startswith("tools/") or "/tools/" in text:
+                            routes.append("%d %s(...) references %r" % (node.lineno, tail, text[-60:]))
+        return routes
+
+    def test_the_product_does_not_reach_the_tools_directory(self):
+        """Acceptance tooling may not become a production dependency (contract 7).
+
+        ``tools/visual_acceptance.py`` is on the Qt whitelist above because it is a real
+        desktop tool.  That exemption is only safe while nothing inside the package depends
+        on it: if ``atreeviewer/**`` ever imported or launched it, the shipped viewer would
+        need a Qt tool and a visible desktop in order to work.
+        """
+        offenders = []
+        scanned = 0
+        for path in iter_files((".py",)):
+            relative = path.replace("\\", "/")
+            if not relative.startswith("atreeviewer/"):
+                continue
+            tree = tree_for(path)
+            if tree is None:
+                continue
+            scanned += 1
+            for route in self._tool_reaches(tree):
+                offenders.append("%s %s" % (relative, route))
+        self.assertGreater(scanned, 20, "this rule has to actually read the package, it read %d files" % scanned)
+        self.assertFalse(
+            offenders,
+            "atreeviewer/** may not import or launch tools/**, the product cannot depend on the "
+            "desktop acceptance tool:" + os.linesep + os.linesep.join(offenders),
+        )
+
+    def test_the_selftest_does_not_launch_the_visual_acceptance_tool(self):
+        """The default self test runs offscreen and must not drive the desktop tool.
+
+        The tool needs a visible screen, its own budget, and it writes real PNGs; the self
+        test runs inside contract 10.8's 45 second envelope under ``QT_QPA_PLATFORM=offscreen``
+        on purpose, where that tool answers ``EXIT_NO_ENVIRONMENT``.  Mixing the two would
+        report evidence nobody could look at, so the boundary is asserted rather than
+        assumed: no module under ``tests/`` may import from ``tools`` or spawn it.
+        """
+        offenders = []
+        scanned = 0
+        for path in iter_files((".py",)):
+            relative = path.replace("\\", "/")
+            if not relative.startswith("tests/"):
+                continue
+            tree = tree_for(path)
+            if tree is None:
+                continue
+            scanned += 1
+            for route in self._tool_reaches(tree):
+                offenders.append("%s %s" % (relative, route))
+        self.assertGreater(scanned, 6, "this rule has to actually read the test modules, it read %d" % scanned)
+        self.assertFalse(
+            offenders,
+            "tools/visual_acceptance.py is a real desktop tool and stays out of the self test "
+            "path, which runs offscreen under the 10.8 budget:" + os.linesep + os.linesep.join(offenders),
         )
 
     def test_no_pytest(self):
