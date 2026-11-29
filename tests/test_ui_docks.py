@@ -32,10 +32,10 @@ if _PKG_ROOT not in sys.path:
 _TMP_DIR = os.path.join(_PKG_ROOT, "cache", "ui_selftest")
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QSettings, Qt  # noqa: E402
-from PySide6.QtGui import QWheelEvent  # noqa: E402
+from PySide6.QtGui import QColor, QImage, QWheelEvent  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
-    QApplication, QDockWidget, QMainWindow, QLabel, QWidget,
+    QApplication, QDockWidget, QGraphicsItem, QMainWindow, QLabel, QWidget,
 )
 import shiboken6  # noqa: E402
 
@@ -50,7 +50,8 @@ from atreeviewer.ui.facade import (  # noqa: E402
     describe_available_channels, facade_attempt, facade_probe, facade_value,
 )
 from atreeviewer.ui.hierarchy_graph import (  # noqa: E402
-    MAX_ZOOM, MIN_ZOOM, ZOOM_STEP, HierarchyGraph, HierarchyGraphTab,
+    LABEL_MIN_BOX_PX, LABEL_ZOOM, MAX_ZOOM, MIN_ZOOM, NODE_W, ZOOM_STEP,
+    HierarchyGraph, HierarchyGraphTab,
 )
 from atreeviewer.ui.main_window import MainWindow, _first_supported_file  # noqa: E402
 from atreeviewer.ui.material_editor import (  # noqa: E402
@@ -1315,6 +1316,404 @@ class TestHierarchyGraph(unittest.TestCase):
         self.assertLess(build_ms, 3000.0, "rebuild took {0:.0f} ms".format(build_ms))
         self.assertLess(select_ms, 1500.0,
                         "selection churn took {0:.0f} ms".format(select_ms))
+
+
+# ---------------------------------------------------------------------------
+# label visibility criterion (ruling R9)
+# ---------------------------------------------------------------------------
+
+class TestLabelWidthCriterion(unittest.TestCase):
+    """Ruling R9: node text follows the projected box width, and the nodes in play always keep it.
+
+    ``LABEL_ZOOM`` used to be the whole rule: one comparison, every node the same answer, so a
+    graph fitted to a wide tree named nothing -- including the node that had just been
+    clicked.  The criterion is now the width a box is actually painted at in device pixels,
+    which follows the zoom, the layout and the screen density, and a selected or hovered node
+    is exempt.  Both halves are asserted on the view's own numbers and then on pixels, because
+    a flag flip in a scene item is only worth anything if the glyphs land on the surface.
+    """
+
+    def setUp(self):
+        self.app = _app()
+        self.controller = FakeController(20)
+        self.tab = HierarchyGraphTab(controller=self.controller)
+        self.tab.resize(460, 320)
+        self.graph = self.tab.graph
+        self.tab.show()
+        _pump()
+        self.graph.fit_to_scene()
+        _pump()
+
+    def tearDown(self):
+        _pump()
+        _destroy(self.tab)
+
+    # -- helpers ---------------------------------------------------------
+    def _zoom_below_width(self):
+        """Drive the projected box width under the threshold and hand back (left, right)."""
+        view = self.graph
+        view.set_selected_nodes([])
+        view.set_hover_node(-1)
+        view.set_labels_visible(True)
+        width = view.label_box_width_px()
+        self.assertTrue(width, view.scene_stats())
+        if width > LABEL_MIN_BOX_PX:
+            view.zoom_by(0.5 * LABEL_MIN_BOX_PX / width)
+        _pump()
+        built = view.built_nodes()
+        self.assertGreater(len(built), 2, built)
+        left = min(built, key=lambda node: view.node_view_rect(node).x())
+        right = max(built, key=lambda node: view.node_view_rect(node).x())
+        self.assertNotEqual(left, right, built)
+        self.assertFalse(view.label_allowed(None), view.scene_stats())
+        return left, right
+
+    def _grab(self):
+        image = self.graph.viewport().grab().toImage()
+        self.assertFalse(image.isNull())
+        return image.convertToFormat(QImage.Format_RGB32)
+
+    def _scan(self, image, area):
+        """(count, bbox) of exact theme-foreground pixels in a device rect of the viewport."""
+        target = QColor(theme_module.PALETTE["fg"]).rgb() & 0xFFFFFF
+        x0 = max(0, int(area[0]))
+        y0 = max(0, int(area[1]))
+        x1 = min(image.width(), int(area[2]))
+        y1 = min(image.height(), int(area[3]))
+        self.assertLessEqual(x0, x1, area)
+        self.assertLessEqual(y0, y1, area)
+        hits = 0
+        box = None
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                if (image.pixel(x, y) & 0xFFFFFF) == target:
+                    hits += 1
+                    if box is None:
+                        box = [x, y, x, y]
+                    else:
+                        box[0] = min(box[0], x)
+                        box[1] = min(box[1], y)
+                        box[2] = max(box[2], x)
+                        box[3] = max(box[3], y)
+        return hits, box
+
+    def _viewport_ink(self):
+        image = self._grab()
+        return self._scan(image, (0, 0, image.width(), image.height()))
+
+    def _box_ink(self, node, inset=2):
+        """Ink inside one node box, in device pixels: a scaled label belongs on its own box.
+
+        The interior is inset so the box border -- painted in the same theme foreground --
+        cannot be mistaken for text.
+        """
+        rect = self.graph.node_view_rect(node)
+        self.assertIsNotNone(rect, node)
+        dpr = float(self.graph.devicePixelRatioF())
+        self.assertGreater(dpr, 0.0)
+        area = (rect.x() * dpr + inset, rect.y() * dpr + inset,
+                rect.right() * dpr - inset, rect.bottom() * dpr - inset)
+        hits, box = self._scan(self._grab(), area)
+        return hits, box, rect, dpr
+
+    def _label_flags(self, node):
+        """Whether each of a node's text lines keeps its own size instead of the scene's.
+
+        Reads the scene items directly: :meth:`label_allowed` is the decision, the item flag
+        is the consequence, and an exemption whose text stayed scaled to a fifth of its size
+        would be a name nobody can read -- which is the whole reason the callout mode exists.
+        """
+        flag = QGraphicsItem.ItemIgnoresTransformations
+        return [bool(item.flags() & flag) for item in self.graph._labels[node]]
+
+    # -- the criterion ---------------------------------------------------
+    def test_the_criterion_is_the_measured_projected_box_width(self):
+        view = self.graph
+        width = view.label_box_width_px()
+        self.assertIsNotNone(width, view.scene_stats())
+        # It is the mapped box, not a constant times a zoom number: whatever the painter used
+        # for node 0, expressed in device pixels.
+        rect = view.node_view_rect(0)
+        self.assertIsNotNone(rect)
+        self.assertAlmostEqual(width, rect.width() * view.devicePixelRatioF(), places=3)
+        self.assertEqual(view.label_allowed(None), width >= LABEL_MIN_BOX_PX,
+                         view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_visible"],
+                         width >= LABEL_MIN_BOX_PX, view.scene_stats())
+        self.assertEqual(view.scene_stats()["label_box_px"], width)
+
+    def test_the_labels_are_painted_in_the_theme_foreground(self):
+        """The pixel scan below counts theme fg; the text items have to actually use it."""
+        fg = QColor(theme_module.PALETTE["fg"])
+        for node in self.graph.built_nodes()[:3]:
+            items = self.graph._labels[node]
+            self.assertEqual(len(items), 2, node)
+            for item in items:
+                self.assertEqual(item.brush().color().rgb() & 0xFFFFFF,
+                                 fg.rgb() & 0xFFFFFF, node)
+
+    def test_the_threshold_measures_the_reference_box_the_labels_are_anchored_to(self):
+        """Guard on the threshold's derivation: it is a box width, not an arbitrary pixel count.
+
+        The number was picked as "the old zoom gate, expressed as the width a node box is
+        painted at", which is only coherent while the box the criterion measures is the box the
+        labels are anchored to.  A layout that changed the box without the threshold would move
+        the readability cutoff in silence.
+        """
+        view = self.graph
+        rect = view.node_rect(0)
+        self.assertIsNotNone(rect)
+        self.assertAlmostEqual(rect.width(), NODE_W, places=3)
+        self.assertAlmostEqual(LABEL_MIN_BOX_PX, rect.width() * LABEL_ZOOM, delta=2.0)
+
+    def test_zooming_past_the_width_drops_every_label_and_zooming_back_restores_them(self):
+        view = self.graph
+        view.set_labels_visible(True)
+        view.set_selected_nodes([])
+        view.set_hover_node(-1)
+        _pump()
+        self.assertTrue(view.label_allowed(None), view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_drawn"],
+                         view.scene_stats()["labels"], view.scene_stats())
+        for node in view.built_nodes():
+            self.assertTrue(view.label_visible(node), node)
+        width = view.label_box_width_px()
+        view.zoom_by(0.4 * LABEL_MIN_BOX_PX / width)
+        _pump()
+        self.assertLess(view.label_box_width_px(), LABEL_MIN_BOX_PX)
+        self.assertFalse(view.label_allowed(None), view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_drawn"], 0, view.scene_stats())
+        for node in view.built_nodes():
+            self.assertFalse(view.label_visible(node), node)
+        view.zoom_by(width / view.label_box_width_px())
+        _pump()
+        self.assertTrue(view.label_allowed(None), view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_drawn"],
+                         view.scene_stats()["labels"], view.scene_stats())
+
+    def test_the_fallback_zoom_gate_only_applies_when_no_width_can_be_measured(self):
+        """LABEL_ZOOM is the fallback, and it is reachable only when the box is unmeasurable."""
+
+        class _BlindGraph(HierarchyGraph):
+            def label_box_width_px(self, node=None):
+                return None
+
+        view = _BlindGraph(controller=self.controller)
+        view.resize(460, 320)
+        self.addCleanup(_destroy, view)
+        view.show()
+        _pump()
+        self.assertIsNone(view.label_box_width_px())
+        self.assertIsNone(view.scene_stats()["label_box_px"], view.scene_stats())
+        view.set_labels_visible(True)
+        view._zoom = LABEL_ZOOM * 0.5
+        self.assertFalse(view.label_allowed(None), view.zoom_level())
+        view._zoom = LABEL_ZOOM * 4.0
+        self.assertTrue(view.label_allowed(None), view.zoom_level())
+        # A measurable view never consults it: the same zoom with a real width decides.
+        self.assertTrue(self.graph.label_box_width_px() > 0.0,
+                        self.graph.scene_stats())
+
+    def test_labels_turned_off_hide_the_exempt_nodes_too(self):
+        left, right = self._zoom_below_width()
+        self.graph.set_selected_nodes([left])
+        _pump()
+        self.assertTrue(self.graph.label_allowed(left))
+        self.graph.set_labels_visible(False)
+        _pump()
+        self.assertFalse(self.graph.label_allowed(None))
+        self.assertFalse(self.graph.label_allowed(left),
+                         "the user switch outranks the exemption")
+        self.assertEqual(self.graph.scene_stats()["labels_drawn"], 0,
+                         self.graph.scene_stats())
+
+    # -- the exemptions --------------------------------------------------
+    def test_a_selected_node_keeps_its_name_below_the_width(self):
+        left, right = self._zoom_below_width()
+        view = self.graph
+        self.assertFalse(view.label_allowed(left), view.scene_stats())
+        view.set_selected_nodes([left])
+        _pump()
+        self.assertTrue(view.label_allowed(left), view.scene_stats())
+        self.assertTrue(view.label_visible(left), view.scene_stats())
+        self.assertFalse(view.label_allowed(right), view.scene_stats())
+        self.assertFalse(view.label_visible(right), view.scene_stats())
+        # Exactly one node's two lines, not the whole tree.
+        self.assertEqual(view.scene_stats()["labels_drawn"], 2, view.scene_stats())
+        self.assertFalse(view.label_allowed(None), view.scene_stats())
+        view.set_selected_nodes([])
+        _pump()
+        self.assertFalse(view.label_visible(left), view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_drawn"], 0, view.scene_stats())
+
+    def test_a_hovered_node_keeps_its_name_and_the_cursor_loses_it(self):
+        left, right = self._zoom_below_width()
+        view = self.graph
+        view.center_on_node(left)
+        _pump()
+        rect = view.node_view_rect(left)
+        self.assertIsNotNone(rect)
+        QTest.mouseMove(view.viewport(), QPoint(int(rect.center().x()),
+                                                int(rect.center().y())))
+        _pump()
+        self.assertEqual(view.hover_node(), left, view.view_state())
+        self.assertTrue(view.label_allowed(left), view.scene_stats())
+        self.assertTrue(view.label_visible(left), view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_drawn"], 2, view.scene_stats())
+        QTest.mouseMove(view.viewport(), QPoint(1, 1))
+        _pump()
+        self.assertEqual(view.hover_node(), -1, view.view_state())
+        self.assertFalse(view.label_visible(left), view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_drawn"], 0, view.scene_stats())
+
+    def test_selected_and_hovered_nodes_are_both_named(self):
+        left, right = self._zoom_below_width()
+        view = self.graph
+        view.set_selected_nodes([left])
+        view.set_hover_node(right)
+        _pump()
+        self.assertTrue(view.label_visible(left), view.scene_stats())
+        self.assertTrue(view.label_visible(right), view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_drawn"], 4, view.scene_stats())
+        third = next(node for node in view.built_nodes()
+                     if node not in (left, right))
+        self.assertFalse(view.label_visible(third), view.scene_stats())
+
+    def test_a_rebuild_rejudges_the_new_items_and_keeps_the_selection(self):
+        """The exemption cache cannot survive a scene swap, and must not try to.
+
+        ``rebuild`` throws the scene away and re-frames the tree, so every text item the cache
+        described is gone with it.  The remembered *selection* is still the user's, so it has to
+        earn its label again on the new items; the *hover* pointer is not, because the node id
+        it holds belonged to a scene that no longer exists.
+        """
+        view = self.graph
+        left, right = self._zoom_below_width()
+        view.set_selected_nodes([left])
+        view.set_hover_node(right)
+        _pump()
+        self.assertEqual(view.scene_stats()["labels_drawn"], 4, view.scene_stats())
+        view.rebuild()
+        _pump()
+        self.assertEqual(view.hover_node(), -1, view.scene_stats())
+        self.assertEqual(view.selected_nodes(), [left], view.scene_stats())
+        self.assertTrue(view.label_allowed(None), view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_drawn"],
+                         view.scene_stats()["labels"], view.scene_stats())
+        view.zoom_by(0.4 * LABEL_MIN_BOX_PX / view.label_box_width_px())
+        _pump()
+        self.assertFalse(view.label_allowed(None), view.scene_stats())
+        self.assertTrue(view.label_visible(left), view.scene_stats())
+        self.assertFalse(view.label_visible(right), view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_drawn"], 2, view.scene_stats())
+
+    def test_the_view_reports_the_numbers_the_criterion_ran_on(self):
+        view = self.graph
+        for key in ("label_box_px", "labels_shown", "hover_node", "labels_visible"):
+            self.assertIn(key, view.view_state())
+        left, right = self._zoom_below_width()
+        view.set_hover_node(right)
+        state = view.view_state()
+        self.assertEqual(state["hover_node"], right)
+        self.assertFalse(state["labels_shown"], state)
+        self.assertLess(state["label_box_px"], LABEL_MIN_BOX_PX, state)
+        # The switch round-trips through a saved state; the measurements do not, because
+        # they describe what the view was doing, not what the user asked it to do.
+        view.set_labels_visible(False)
+        saved = view.view_state()
+        self.assertFalse(saved["labels_visible"], saved)
+        view.set_labels_visible(True)
+        view.set_selected_nodes([left])
+        view.set_hover_node(right)
+        view.set_view_state(saved)
+        _pump()
+        self.assertFalse(view.labels_enabled(), view.scene_stats())
+        self.assertFalse(view.label_allowed(left), view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_drawn"], 0, view.scene_stats())
+
+    # -- pixels ----------------------------------------------------------
+    def test_the_exempt_label_is_painted_and_nothing_else_is(self):
+        """The pixel half of ruling R9: the name is on the surface, and only for the node in play.
+
+        Counted over the whole viewport, because a constant-size callout is wider than a
+        zoomed-out box and a region test around the box alone would miss it.  With nothing
+        selected and nothing hovered the grab holds no text at all -- the "non selected have
+        none" half -- and exempting one node adds one callout, anchored on that node's box and
+        clear of it.  The theme foreground is also the box border colour, so the band has to be
+        judged by where it is, not only by how much of it there is.
+        """
+        left, right = self._zoom_below_width()
+        view = self.graph
+        view.center_on_node(left)
+        _pump()
+        bare, bare_box = self._viewport_ink()
+        self.assertEqual(bare, 0, "a zoomed-out graph must paint no text at all: %r"
+                         % (bare_box,))
+        self.assertIsNone(bare_box, view.scene_stats())
+        view.set_selected_nodes([left])
+        _pump()
+        hits, box = self._viewport_ink()
+        rect = view.node_view_rect(left)
+        dpr = float(view.devicePixelRatioF())
+        self.assertGreater(hits, 200, "the selected node painted no text: %r" % (box,))
+        self.assertIsNotNone(box, rect)
+        # Anchored at the box it belongs to: the label starts at its own box's left edge, and
+        # a band as wide as two boxes would mean the heap of every node's text again.
+        self.assertLessEqual(abs(box[0] - int(rect.x() * dpr) - 5), 6, (box, rect, dpr))
+        self.assertLessEqual(box[2] - box[0], NODE_W * dpr + 8.0, (box, rect, dpr))
+        # Lifted clear of the box as a callout, and tall enough to be both lines.
+        self.assertLessEqual(box[3], int(rect.y() * dpr) + 6, (box, rect, dpr))
+        self.assertGreaterEqual(box[3] - box[1], 10, (box, rect, dpr))
+        self.assertEqual(self._label_flags(left), [True, True], left)
+        # Move the exemption to another node: the first name disappears, the second appears on
+        # its own box.  A leftover band is the old heap bug back again.
+        view.set_selected_nodes([])
+        view.set_hover_node(right)
+        _pump()
+        other_hits, other_box = self._viewport_ink()
+        other_rect = view.node_view_rect(right)
+        self.assertGreater(other_hits, 200, "the hovered node painted no text")
+        self.assertLessEqual(abs(other_box[0] - int(other_rect.x() * dpr) - 5), 6,
+                             (other_box, other_rect, dpr))
+        self.assertLessEqual(other_box[3], int(other_rect.y() * dpr) + 6,
+                             (other_box, other_rect, dpr))
+        self.assertGreater(other_box[0], box[0], (other_box, box))
+
+    def test_a_normal_zoom_paints_every_label_on_its_own_box(self):
+        """The other side of the ruling: at a readable width the tree keeps its scaled names.
+
+        The exempt callout mode must not leak into the case the old gate already allowed, and
+        the scaled label has to be painted inside its own box -- which is the part that was
+        broken before this task, because the boxes carry their layout position in item
+        coordinates, so a child at (5, 3) landed at the scene origin for every node at once.
+        """
+        view = self.graph
+        view.set_labels_visible(True)
+        view.set_selected_nodes([])
+        view.set_hover_node(-1)
+        self.assertTrue(view.label_allowed(None), view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_drawn"],
+                         view.scene_stats()["labels"], view.scene_stats())
+        node = view.built_nodes()[0]
+        other = max(view.built_nodes(), key=lambda n: view.node_view_rect(n).x())
+        self.assertNotEqual(node, other, view.built_nodes())
+        hits, box, rect, dpr = self._box_ink(node)
+        self.assertGreater(hits, 20, "no scaled text inside the box: %r %r" % (box, rect))
+        self.assertIsNotNone(box, rect)
+        other_hits, other_box, other_rect, _ = self._box_ink(other)
+        self.assertGreater(other_hits, 20, "the second box painted no text: %r" % (other_box,))
+        # Each name sits on its own box.  Before this task the boxes carried their layout
+        # position in item coordinates while the labels were offset from the parent's origin, so
+        # every node's text landed at the same scene point -- one heap instead of a labelled
+        # tree.  Two boxes holding their own ink, at different places, is the proof that ended.
+        self.assertNotEqual(box, other_box, (rect, other_rect))
+        self.assertGreater(other_box[0], box[0] + 20, (box, other_box, rect, other_rect))
+        self.assertEqual(self._label_flags(node), [False, False],
+                         "a readable box must keep the scaled label, not a callout")
+        view.set_labels_visible(False)
+        _pump()
+        off, off_box = self._box_ink(node)[:2]
+        self.assertEqual(off, 0, "switching labels off left text on the box: %r" % (off_box,))
 
 
 # ---------------------------------------------------------------------------

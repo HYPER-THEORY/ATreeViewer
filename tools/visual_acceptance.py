@@ -1064,30 +1064,115 @@ class Capture:
                    graph is not None and summary["graph_nodes"] > 0,
                    "nodes %r edges %r" % (summary["graph_nodes"],
                                           summary["graph_edges"]))
-        # ``HierarchyGraphView._refresh_labels`` only draws node text from LABEL_ZOOM
-        # upward, so the honest question is what the fitted view actually shows: the
-        # bars, or the names.  Measured from the view's own state, not from the PNG.
+        # Ruling R9: node text follows the projected box width (LABEL_MIN_BOX_PX, in device
+        # pixels) instead of a bare zoom constant, and a selected or hovered node keeps its
+        # name whatever that width says.  Both halves are read from the view's own numbers --
+        # the width it measured and the items it drove -- and the exemption is then shown on
+        # pixels at a zoom where the width criterion says no.
         view_state = {}
         view = self.graph_view()
         if view is not None:
             view_state = _plain(view.view_state())
             view_state["node_box"] = str(view.node_view_rect(0))
         summary["graph_view"] = view_state
-        from atreeviewer.ui.hierarchy_graph import LABEL_ZOOM
+        from atreeviewer.ui.hierarchy_graph import LABEL_MIN_BOX_PX, LABEL_ZOOM
+        box_px = view_state.get("label_box_px")
         zoom = float(view_state.get("zoom") or 0.0)
-        self.check("02 the graph at this zoom names its nodes",
-                   bool(view_state.get("labels_visible")) and zoom >= LABEL_ZOOM,
-                   "zoom %r, node text is drawn from %r, node 0 box is %r -- below "
-                   "the threshold the graph draws %d bars and no names"
-                   % (zoom, LABEL_ZOOM, view_state.get("node_box"),
-                      summary["graph_nodes"]))
+        measured = box_px is not None
+        self.check("02 the label criterion is the projected box width",
+                   measured and bool(view_state.get("labels_shown"))
+                   == (float(box_px) >= LABEL_MIN_BOX_PX),
+                   "node box projects to %r device px, text is drawn from %r px, zoom %r "
+                   "(the fallback zoom gate is %r, node 0 box is %r)"
+                   % (box_px, LABEL_MIN_BOX_PX, zoom, LABEL_ZOOM,
+                      view_state.get("node_box")))
+        total_text = int(stats.get("labels") or 0)
+        drawn_text = int(stats.get("labels_drawn") or 0)
+        exempt = [int(n) for n in (view_state.get("label_exempt")
+                                   or stats.get("label_exempt") or [])]
+        # A fitted 2300 node tree projects its boxes at a few pixels, and at that width text
+        # is not a label -- it is a grey smear.  Refusing to draw is the correct answer here,
+        # so this check does not ask for names; it asks that what is on screen is exactly what
+        # the width criterion plus the exemptions decided, and step 02b then photographs the
+        # half that matters: a node a person selected still says what it is.
+        expected = total_text if view_state.get("labels_shown") else 2 * len(exempt)
+        self.check("02 the graph names what its width allows",
+                   bool(view_state.get("labels_visible")) and drawn_text == expected,
+                   "labels enabled %r, width criterion %r at %r px -> %d of %d text items "
+                   "drawn, exempt nodes %r of %d boxes"
+                   % (view_state.get("labels_visible"),
+                      view_state.get("labels_shown"), box_px, drawn_text,
+                      total_text, exempt, summary["graph_nodes"]))
         self.data("load", summary)
         self.shot("02_hierarchy_tab", graph, "widget", "hierarchy graph", summary)
+        self._graph_label_exempt_proof(view, graph)
         self.ensure_frame()
         self.shot("02_loaded_window", win, "widget", "loaded window",
                   {"hud": self.hud().get("overlay")})
         self.shot("02_viewport_after_load", self.host(), "widget",
                   "viewport after the load adopted the asset", self.hud())
+
+    def _graph_label_exempt_proof(self, view, graph) -> None:
+        """Zoom the graph past its label width and show that the selection keeps its name.
+
+        This is ruling R9's visible half.  Below :data:`LABEL_MIN_BOX_PX` a 2300 node tree is
+        bars, and that is the right answer -- but the node a person selected has to say what
+        it is, which is exactly what the old single zoom gate refused to do.  The grab is
+        taken at that zoom with one node selected, next to the view's own per node yes/no, and
+        the zoom, scroll and selection the run had before are put back afterwards.
+        """
+        if view is None or graph is None:
+            self.missing("02b_label_exemption", "no graph view to probe")
+            return
+        built = view.built_nodes()
+        if len(built) < 2:
+            self.missing("02b_label_exemption",
+                         "graph has %d boxes" % len(built))
+            return
+        from atreeviewer.ui.hierarchy_graph import LABEL_MIN_BOX_PX
+        before = view.view_state()
+        selected = built[0]
+        other = next((node for node in built if node != selected), -1)
+        try:
+            # Drive the projected width under the threshold from the live measurement, so the
+            # proof does not depend on how the tree happened to fit this dock.
+            width = view.label_box_width_px()
+            if width and width > LABEL_MIN_BOX_PX:
+                view.zoom_by(0.5 * LABEL_MIN_BOX_PX / width)
+            view.set_selected_nodes([selected])
+            # At this zoom the whole tree is a handful of pixels wide, so the selected box can
+            # easily sit outside the dock: centre it, or the photograph shows an empty panel
+            # and the proof is invisible even when it passed.
+            view.center_on_node(selected)
+            self.settle(80.0)
+            record = {
+                "selected": selected,
+                "other": other,
+                "label_box_px": view.label_box_width_px(),
+                "min_box_px": LABEL_MIN_BOX_PX,
+                "any_allowed": bool(view.label_allowed(None)),
+                "selected_allowed": bool(view.label_allowed(selected)),
+                "selected_visible": bool(view.label_visible(selected)),
+                "other_allowed": bool(view.label_allowed(other)),
+                "other_visible": bool(view.label_visible(other)),
+                "labels_drawn": int(view.scene_stats().get("labels_drawn") or 0),
+                "selected_box": _ascii(str(view.node_view_rect(selected))),
+                "zoom": round(float(view.zoom_level()), 6),
+            }
+            self.shot("02b_selected_node_keeps_its_name", graph, "widget",
+                      "hierarchy graph zoomed past the label width, node %d selected"
+                      % selected, record)
+            self.check("02b a selected node is named below the label width",
+                       (not record["any_allowed"]) and record["selected_allowed"]
+                       and record["selected_visible"] and not record["other_visible"],
+                       "box %r px of %r: selection drawn %r, plain node drawn %r, "
+                       "labels on screen %d"
+                       % (record["label_box_px"], record["min_box_px"],
+                          record["selected_visible"], record["other_visible"],
+                          record["labels_drawn"]))
+        finally:
+            view.set_view_state(before)
+            self.settle(60.0)
 
     # --------------------------------------------------------------- step 3
     def scan_representations(self) -> dict:
