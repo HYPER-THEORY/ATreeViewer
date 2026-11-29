@@ -665,7 +665,7 @@ which is why the render menu came back as `{'color': {}, 'layers': {}}` in
 
 `ViewerRenderer.set_debug_layers` draws nothing until the caller also feeds
 `set_debug_source(resource_or_node_table)` and
-`set_debug_selection(node_ids)` (dev2's requirement from §9.2). The controller
+`set_debug_selection(node_ids)` (dev2's requirement from contract 9.2). The controller
 owns that wiring, so `debug <layer> on` from the CLI and the GUI menu both change
 pixels. `PixelEvidenceTest.test_debug_layers_change_pixels` currently fails with
 `debug layer bvh_box produced an identical frame (signature 56adcb48d44aac58)`,
@@ -692,8 +692,13 @@ dev1 deliberately made `MaterialTable` iterable (`__iter__`, `__getitem__`,
 `pending_rows` treats `found in (None, False)` as missing. A dataclass field whose
 default is `0.0` therefore compares equal to `False`: `RepresentationId.lod_error`
 is reported `BLOCKED` although `atreeviewer/core/model.py` declares it. Fix the
-check to `found is None or found is False`, keep the `len(NAME)==N` form, and add a
-regression case that a `0.0` default probes as resolved. Owner dev4.
+check to a pure identity test (`found is None` after `getattr(target, part, None)`,
+with a `__dataclass_fields__` fallback for declared fields), keep the `len(NAME)==N`
+form, and add a regression case that a `0.0` default probes as resolved.  Comparing
+with `== False` stays wrong: a declared `is_voxel: bool = False` default would then
+read as missing.  Delivered as `tests/harness.py::resolve_member`, which returns
+`(value, stopped)` so a blocked row can name the exact link that is absent.  Owner
+dev4, amended after the phase 3 report.
 
 ### 10.6 Key sets follow the sibling, not the memory
 
