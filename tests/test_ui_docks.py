@@ -84,6 +84,21 @@ def _pump(times: int = 6) -> None:
         QApplication.processEvents()
 
 
+def _settle(milliseconds: float = 30.0, times: int = 6) -> None:
+    """Let ``milliseconds`` of real time pass with the event loop turning.
+
+    ``processEvents`` alone does not advance the clock, so a ``QTimer`` interval that
+    has not expired yet will not fire no matter how often the loop is pumped.  Anything
+    that waits for the viewport pump therefore needs wall clock time, which is what this
+    is for.  It stays short: CONTRACT.md section 10.8 pays the UI suites 10 s in total.
+    """
+    deadline = time.perf_counter() + max(0.0, float(milliseconds)) / 1000.0
+    while time.perf_counter() < deadline:
+        time.sleep(0.005)
+        QApplication.processEvents()
+    _pump(times)
+
+
 def _destroy(*widgets: QWidget) -> None:
     """Release the C++ side of every widget a test built.
 
@@ -371,6 +386,11 @@ class TestMainWindow(unittest.TestCase):
         self.window = MainWindow(controller=self.controller,
                                  settings=self.settings,
                                  restore_layout=False)
+        # The viewport pumps as soon as the window is on screen, and a session with no
+        # frame source at all is a failure the tab reports (one status line).  This
+        # class is about dock and status surface, so it gets the renderer a real
+        # session has, instead of racing that line against the load message.
+        self.window.set_renderer(FakeRenderer())
         self.window.resize(1280, 800)
         self.window.show()
         _pump()
@@ -386,6 +406,23 @@ class TestMainWindow(unittest.TestCase):
         self.assertEqual(self.window.width(), 1280)
         self.assertEqual(self.window.height(), 800)
         self.assertTrue(self.window.acceptDrops())
+
+    def test_dispose_releases_a_panel_that_never_got_a_tab(self):
+        """A lazily built panel nobody mounted must not outlive the window.
+
+        The panel factories are reachable from paths that only need the object, and
+        until a tab adopts a panel it has no parent, which makes it a top level window
+        to Qt.  Closing the window cannot reach it, so without an explicit release it
+        stays alive after teardown, stays on screen and shows up as a leak.
+        """
+        panel = self.window._ensure_hierarchy()
+        self.assertIsNone(panel.parentWidget(),
+                          'the panel is meant to be unmounted in this test')
+        before = len(self.app.topLevelWidgets())
+        self.window.dispose()
+        self.assertFalse(shiboken6.isValid(panel),
+                         'an unmounted panel survived the window teardown')
+        self.assertLessEqual(len(self.app.topLevelWidgets()), before)
 
     def test_viewport_tab_exists_before_any_asset(self):
         # CONTRACT.md 9.2 makes the canvas a startup lifetime, not a load side
@@ -1297,6 +1334,7 @@ class TestMaterialEditor(unittest.TestCase):
                 raw = handle.read()
             self.assertTrue(_is_ascii_bytes(raw))
             other = MaterialEditorTab(controller=FakeController(9, materials=2))
+            self.addCleanup(_destroy, other)
             other.refresh()
             self.assertEqual(other.load_preset(saved), 2)
             self.assertAlmostEqual(other.alpha_clip(0), 0.42, places=6)
@@ -1307,6 +1345,7 @@ class TestMaterialEditor(unittest.TestCase):
 
     def test_empty_state_disables_without_crash(self):
         empty = MaterialEditorTab(controller=FakeController(4, materials=0))
+        self.addCleanup(_destroy, empty)
         empty.resize(500, 300)
         empty.show()
         _pump()
@@ -1362,14 +1401,23 @@ class TestWindowWiring(unittest.TestCase):
 
     def test_graph_selection_drives_picker_and_viewport(self):
         graph = self.window.hierarchy_tab().graph
+        # Raise the viewport: the idle pump is gated on visibility, so a frame is only
+        # produced for a view somebody can see.  Raising the panel is what the user
+        # does, and it is the documented way (``add_tab`` of an open kind).
+        self.window.add_tab("viewport")
         graph.set_selected_nodes([8])
         _pump()
         self.assertEqual(self.window.selected_nodes, [8])
         items = self.window.viewport_tab().render_items()
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0][0], 8)
-        # The renderer saw a frame request after the selection.
-        self.assertGreater(self.renderer.render_count, 0)
+        # The renderer saw a frame request after the selection.  Frames come from the
+        # idle pump, so this waits one real pump interval rather than pretending
+        # processEvents is a clock: a hidden viewport is not handed GPU time, and a
+        # visible one only draws once the interval has actually expired.
+        _settle(60.0)
+        self.assertGreater(self.renderer.render_count, 0,
+                           self.window.viewport_tab().snapshot())
 
     def test_multi_selection_yields_one_item_per_node(self):
         graph = self.window.hierarchy_tab().graph
@@ -1544,10 +1592,33 @@ def main() -> int:
                                      resultclass=_TimedResult)
     result = runner.run(suite)
     elapsed = time.perf_counter() - start
+    _flush_deletes()
     leaked = len(QApplication.instance().topLevelWidgets())
     _remove_temp_dir()
     _print_timing(result, elapsed, leaked)
     return _exit_code(result, elapsed, leaked)
+
+
+def _flush_deletes() -> None:
+    """Run the deferred deletions the fixtures posted, so the leak count is honest.
+
+    A fixture that tears itself down with ``deleteLater()`` only queues the work:
+    Qt performs it on the next event loop turn, and this suite never enters one.
+    Counting top level widgets without flushing therefore reports widgets that are
+    already scheduled to die, which would force a meaningless budget.
+    """
+    instance = QApplication.instance()
+    if instance is not None:
+        instance.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
+def _live_top_names(limit: int = 8) -> str:
+    """Class names of the live top level widgets, for the leak report."""
+    instance = QApplication.instance()
+    if instance is None:
+        return ""
+    names = [type(widget).__name__ for widget in instance.topLevelWidgets()]
+    return ", ".join(names[:limit]) + (" ..." if len(names) > limit else "")
 
 
 class _TimedResult(unittest.TextTestResult):
@@ -1568,17 +1639,20 @@ class _TimedResult(unittest.TextTestResult):
 
 #: Set to 2 for a normal run, 1 when only the timing summary matters.
 VERBOSITY = 2
-#: Hard ceiling for the whole offscreen UI process, in seconds.
-TIME_BUDGET_S = 15.0
-#: Live top level widgets after the suite.  The fixtures own every window they
-#: build, so only what the module level import leaves behind is allowed here.
-WIDGET_BUDGET = 4
+#: Hard ceiling for the whole offscreen UI process, in seconds.  CONTRACT.md section
+#: 10.8 gives the two UI suites 10 s of the default run; this one measured 2.2 s and
+#: holds itself to 3.5 s, leaving the rest of the split to ``test_ui_app``.
+TIME_BUDGET_S = 3.5
+#: Live top level widgets after the suite.  Every fixture owns the windows it builds
+#: and destroys them through ``_destroy``, and the count is taken after a DeferredDelete
+#: flush, so nothing at all is allowed to survive.
+WIDGET_BUDGET = 0
 
 
 def _print_timing(result, elapsed: float, leaked: int = 0) -> None:
     timings = getattr(result, "_timings", []) or []
     total = sum(ms for ms, _ in timings)
-    print("\nUI tests finished in {0:.2f} s (budget {1:.0f} s)".format(
+    print("\nUI tests finished in {0:.2f} s (budget {1:.1f} s)".format(
         elapsed, TIME_BUDGET_S))
     print("tests run: {0}  failures: {1}  errors: {2}  skipped: {3}".format(
         result.testsRun, len(result.failures), len(result.errors),
@@ -1601,7 +1675,8 @@ def _exit_code(result, elapsed: float, leaked: int = 0) -> int:
         print("FAIL: over the time budget")
         return 1
     if leaked > WIDGET_BUDGET:
-        print("FAIL: {0} top level widgets outlived their fixture".format(leaked))
+        print("FAIL: {0} top level widgets outlived their fixture: {1}".format(
+            leaked, _live_top_names() or "unnamed"))
         return 1
     return 0 if result.wasSuccessful() else 1
 
