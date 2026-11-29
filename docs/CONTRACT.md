@@ -721,15 +721,18 @@ module explicitly rather than rely on it being absent. Owner dev4.
 ### 10.8 Time envelope for merged main
 
 Target: the default self test finishes in at most 45 s of the 60 s hard budget.
-Allocation re-cut from the merged run at 36ccf45 (504 pass, 1 fail, 0 error,
-2 skip, 28.39 s measured): core 3 s (measured 2.2), render suites 4 s (measured
-2.6), ui suites 13 s (measured 11.8), cli 12 s (measured 9.1, and the async
-wait rewrite below is expected to add about 1 s), static checks 2 s (measured
-1.0), asset and demo steps 3 s (measured 1.5), 8 s of slack.
+Allocation re-cut from the merged run at feb1973 (516 pass, 1 fail, 0 error,
+1 skip, 32.38 s measured; the single failure is `test_qt_only_in_ui_layer`
+rejecting dev3's acceptance tool, owned by dev4, closed by 10.13): core 3 s
+(measured 2.3), render suites 5 s (measured 3.4), ui suites 14 s (measured
+13.01), cli 14 s (measured 12.99), static checks 3 s (measured 1.5), asset and
+demo steps 3 s (measured 1.5), 8 s of slack.
 `test_ui_docks` already dropped from 20.1 s to 2.2 s, so the earlier squeeze is
 resolved. The old core figure of 8 s was never real and is retired; nobody may
-spend it. If a suite grows past its figure, the owner trims setup and child
-process cost rather than assertions, and says so in the report.
+spend it. The ui and cli figures moved up because the async load rewrite and the
+material table work are real work, not slack, so the envelope follows them rather
+than the other way round. If a suite grows past its figure, the owner trims setup
+and child process cost rather than assertions, and says so in the report.
 
 ### 10.9 Blocked reasons must be re-derived, and three of them are now stale
 
@@ -782,4 +785,90 @@ behind the switch, `NewVerbTest.test_debug_layer_grammar` PASS 1.16 s asserting
 PASS 721 ms paints every one of the six layers on the real asset. Grammar only
 coverage is no longer the state of the tree, so the 10.9 rule stands as satisfied.
 The one remaining BLOCKED item is `TestProcessExitCodes.test_module_entry_forwards_the_launch_switches_it_accepts`,
-owned by dev4, waiting on `python -m atreeviewer` to accept `--exit-after`.
+owned by dev4, waiting on `python -m atreeviewer` to accept `--exit-after`. That
+switch shipped in phase 5 and the test is green on merged main, so 10.9 and 10.11
+together leave nothing blocked.
+
+### 10.12 Voxel material ids are per brick and must reach the GPU as per voxel
+
+``core`` stores ``element_material`` for a voxel cluster one id per brick, while the
+renderer needs one id per voxel. ``render/geometry.element_ranges`` used to compare
+the two sizes, find them unequal, and draw the whole cluster with material 0 while
+recording a note. That is a silent wrong answer on the user's requirement 5.1, and
+the measured cost was real: asset A loses 221460 of 1574331 voxels (14.1 per cent)
+and asset D loses 17804 of 198670 (9.0 per cent) to that fallback.
+Rule: expand with ``np.repeat(material_ids, geo.brick_counts)`` or index through
+``geo.voxel_brick_index`` (dev1 verified the two agree element for element), and
+raise instead of degrading when neither is available. ``render/_fake.FakeGeometry``
+must carry ``brick_counts`` / ``voxel_brick_index`` / ``brick_count``, because a
+fixture that omits them only proves the broken shape. At least one test must assert
+that a real voxel cluster yields more than one ``ElementRange`` and that the ranges
+paint differently. Owner dev2.
+
+### 10.13 ``tools/visual_acceptance.py`` is the only Qt consumer outside ``ui``
+
+The Qt isolation rule exists to keep wgpu and PySide6 out of ``core``, ``render``
+and ``cli`` so the headless paths stay importable. dev3's acceptance harness drives
+the real desktop window, so Qt is its job, and it goes on the allowlist as an
+explicit single file with a comment. Three guards keep the exception cheap: nothing
+under ``atreeviewer/`` may import from ``tools/``, the default self test may not
+launch the harness, and the allowlist stays an enumerated list rather than a glob or
+a directory rule. Moving the tool into ``ui`` to dodge the check is the wrong fix;
+it would put a desktop screenshot driver inside the shipped package. Owner dev4.
+
+### 10.14 ``alpha_clip`` 0.0 is a value, not a sentinel
+
+Requirement 5.4 fixes the default at 0.333 and the UI slider plus the CLI validator
+both accept 0. The shader treated ``alpha_clip <= 0`` as "unset" and fell back to the
+frame default, so the extreme the user can select was unreachable. Rule: 0.0 means
+"clip nothing" and must reach the comparison; the unset marker is a negative value
+chosen by the packing side, never a legal setting. ``DEFAULT_ALPHA_CLIP`` in
+``core/materials.py`` stays the single source of the 0.333 spelling that ``ui`` and
+``shaders`` read. A test must show that 0.0 keeps strictly more fragments than 0.333
+on a real map. Owner dev2.
+
+### 10.15 Node labels follow projected size, and an empty session is not an error
+
+``LABEL_ZOOM = 0.28`` was a raw zoom constant, so label visibility depended on the
+zoom number instead of what the node looks like on screen; the same setting reads
+differently at 1280x800 and on a 4K panel. Rule: gate on the projected box width
+that the overlay already computes for the selection hull, and always draw the label
+of the selected and hovered nodes. Requirement 1 is a window that starts empty, so a
+session with no asset loaded is a normal state: the status line may not report
+``render failed`` for it. "Nothing loaded yet" and "the renderer threw" must be
+distinguishable strings. Owners dev3 (both), with the overlay edit scoped to
+``render/overlay.py`` only.
+
+### 10.16 Green means the real asset was drawn
+
+The default self test used to print a warning and pass when the shipped assets were
+absent, because the tier selector read the missing environment as tier A and every
+real-asset pixel assertion skipped. That is not acceptance. Rule: the default run
+must fail with a distinct exit code when a shipped asset is missing or when every
+real-asset pixel assertion was skipped, and an explicit ``--quick`` flag is the only
+way to opt out. The negative case is itself a test. This is what makes the user's
+"all tests pass before delivery" statement mean something. Owner dev4.
+
+### 10.17 One implementation of availability, and no frame rate target
+
+``ui/facade.default_available_channels`` duplicated the ``render/channels`` rules and
+had already drifted (it returned all four UV sets unconditionally and dropped
+``has_tangents``). Rule: ``ui`` delegates availability to ``render/channels`` and
+owns no channel predicate of its own, and the ``cli`` must pass the live material
+table so 10.13 of section 9.2 can decide the two map channels.
+Measured throughput on the RTX 4060 is 17.4 fps for the 5.3 million voxel case with
+the idle detector producing 57 per cent fewer presents. Requirement 4.4 asks for the
+frame time to be visible and for rendering to stop when the view is static; it sets
+no minimum frame rate, so no test may assert one. Owners dev4 (controller wiring),
+dev3 (facade delegation).
+
+### 10.18 Closing a tab must release the GPU surface
+
+``DockManager.close_tab`` reparented and deleted the dock but never called the panel
+chain that releases the wgpu surface, and a broad ``except Exception: pass`` in
+``MainWindow`` turned the mismatch into silence. With several visualization tabs
+opened and closed the renderer keeps a surface that no window owns, which is the
+process-wide crash class 10.7 exists to prevent. Rule: a tab close runs the same
+dispose path as ``closeEvent``, the bare except narrows to the documented shape
+difference, and the failure is recorded rather than swallowed. The regression test
+uses the harness that already detects the exit code 139 signature. Owner dev3.
