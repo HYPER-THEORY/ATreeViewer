@@ -44,7 +44,7 @@ from atreeviewer.ui.dock_manager import (  # noqa: E402
 )
 from atreeviewer.ui.facade import (  # noqa: E402
     FallbackOrbitCamera, FakeController, FakeRenderer,
-    default_available_channels,
+    controller_target, default_available_channels,
 )
 from atreeviewer.ui.hierarchy_graph import (  # noqa: E402
     MAX_ZOOM, MIN_ZOOM, ZOOM_STEP, HierarchyGraph, HierarchyGraphTab,
@@ -84,13 +84,29 @@ def _pump(times: int = 6) -> None:
         QApplication.processEvents()
 
 
+def _load(window, path: str, wait_ms: int = 2000) -> dict:
+    """Open ``path`` through the window's own background load and hand back the summary.
+
+    CONTRACT.md section 5 put decoding on the controller's worker thread, so ``open_path``
+    now returns while the load is still running and the tabs refresh when it reports.  Dock
+    tests assert on the loaded UI, so they ask for the same bounded wait the startup path
+    uses: the worker still owns the decode and only the readiness poll is driven by hand.
+    ``wait_ms`` is a ceiling rather than a sleep, so an already finished load returns inside
+    one poll interval and this stays cheap enough for the 12 s section 10.8 UI quota.
+    """
+    summary = window.open_path(path, wait_ms=wait_ms)
+    _pump(2)
+    return summary
+
+
 def _settle(milliseconds: float = 30.0, times: int = 6) -> None:
     """Let ``milliseconds`` of real time pass with the event loop turning.
 
     ``processEvents`` alone does not advance the clock, so a ``QTimer`` interval that
     has not expired yet will not fire no matter how often the loop is pumped.  Anything
     that waits for the viewport pump therefore needs wall clock time, which is what this
-    is for.  It stays short: CONTRACT.md section 10.8 pays the UI suites 10 s in total.
+    is for.  It stays short: CONTRACT.md section 10.8 pays both UI suites 12 s together, and
+    this file is the cheaper half of that.
     """
     deadline = time.perf_counter() + max(0.0, float(milliseconds)) / 1000.0
     while time.perf_counter() < deadline:
@@ -444,24 +460,33 @@ class TestMainWindow(unittest.TestCase):
         self.assertFalse(shiboken6.isValid(canvas))
 
     def test_open_path_creates_and_reuses_tabs(self):
-        self.window.open_path(os.path.join("assets", "Tree_D.atree"))
-        _pump()
+        _load(self.window, os.path.join("assets", "Tree_D.atree"))
         titles = self.window.tab_titles()
         self.assertIn("Hierarchy graph", titles)
         self.assertIn("3D viewport", titles)
         self.assertIn("Material editor", titles)
         self.assertEqual(len(self.window.tab_ids()), 3)
         # Reopening must not stack duplicates.
-        self.window.open_path(os.path.join("assets", "Tree_D.atree"))
-        _pump()
+        _load(self.window, os.path.join("assets", "Tree_D.atree"))
         self.assertEqual(len(self.window.tab_ids()), 3)
 
     def test_rejects_unsupported_extension(self):
-        self.window.open_path("C:/tmp/not_a_tree.txt")
+        controller = controller_target(self.window.controller)
+        before = getattr(controller, "async_load_count", None)
+        _load(self.window, "C:/tmp/not_a_tree.txt")
         # The viewport exists from startup; a rejected path must not add the
         # asset driven tabs or clear the ones already open.
         self.assertEqual(self.window.tab_titles(), ["3D viewport"])
         self.assertIn("unsupported file type", self.window.last_error())
+        # Section 5: a path the window will not load may never reach the worker thread,
+        # so the load report says nothing was started rather than hiding a running load.
+        state = self.window.load_state()
+        self.assertEqual(state.get("phase", ""), "", state)
+        self.assertFalse(state.get("pending"), state)
+        self.assertEqual(state.get("worker", ""), "", state)
+        if before is not None:
+            self.assertEqual(controller.async_load_count, before,
+                             "an unsupported path still started a background load")
 
     def test_add_tab_validates_kind(self):
         with self.assertRaises(ValueError):
@@ -470,17 +495,23 @@ class TestMainWindow(unittest.TestCase):
         self.assertIsInstance(widget, MaterialEditorTab)
 
     def test_status_bar_reports_file_and_nodes(self):
-        self.window.open_path("C:/data/Tree_Yoshino_Cherry_01_A.atree")
-        _pump()
+        _load(self.window, "C:/data/Tree_Yoshino_Cherry_01_A.atree")
         message = self.window.statusBar().currentMessage()
         self.assertIn("Tree_Yoshino_Cherry_01_A.atree", message)
         self.assertIn("nodes 21", message)
+        # Section 5 asks the window for a loading state, so the finished load has to say
+        # which route it took and where it ended, from the window's own report.
+        state = self.window.load_state()
+        self.assertEqual(state.get("phase"), "ready", state)
+        self.assertEqual(state.get("mode"), "async", state)
+        self.assertEqual(state.get("worker"), "atreeviewer-load", state)
+        self.assertFalse(state.get("pending"), state)
+        self.assertGreaterEqual(float(state.get("elapsed_ms") or 0.0), 0.0, state)
 
     def test_three_tabs_do_not_inflate_the_window(self):
         # Regression: the viewport placeholder label's size hint once pushed the
         # minimum width past 1280, so a split layout grew the window on load.
-        self.window.open_path("C:/data/Tree_D.atree")
-        _pump()
+        _load(self.window, "C:/data/Tree_D.atree")
         self.assertLessEqual(self.window.minimumSizeHint().width(), 1280)
         for mode in LAYOUT_MODES:
             self.window.set_layout_mode(mode)
@@ -515,8 +546,7 @@ class TestMainWindow(unittest.TestCase):
         self.assertTrue(self.window.action_load.isEnabled())
 
     def test_view_menu_toggles_tab_visibility(self):
-        self.window.open_path("C:/data/Tree_D.atree")
-        _pump()
+        _load(self.window, "C:/data/Tree_D.atree")
         self.window._sync_view_actions()
         _pump()
         view_menu = self._menu("View")
@@ -561,8 +591,7 @@ class TestMainWindow(unittest.TestCase):
     def test_close_disposes_renderer_once(self):
         renderer = FakeRenderer()
         self.window.set_renderer(renderer)
-        self.window.open_path("C:/data/Tree_D.atree")
-        _pump()
+        _load(self.window, "C:/data/Tree_D.atree")
         self.window.close()
         _pump()
         self.assertEqual(renderer.dispose_count, 1)
@@ -1387,7 +1416,7 @@ class TestWindowWiring(unittest.TestCase):
         self.window = MainWindow(controller=self.controller,
                                  settings=self.settings, restore_layout=False)
         self.window.set_renderer(self.renderer)
-        self.window.open_path("C:/data/Tree_Yoshino_Cherry_01_D.atree")
+        _load(self.window, "C:/data/Tree_Yoshino_Cherry_01_D.atree")
         self.window.resize(1280, 800)
         self.window.show()
         _pump(10)
@@ -1477,6 +1506,15 @@ class TestWindowWiring(unittest.TestCase):
         _pump()
         self.assertIs(self.window.controller, replacement)
         self.assertEqual(self.window.hierarchy_tab().graph.scene_stats()["nodes"], 9)
+        # The swap reloads the same path through the background route, so the report is
+        # about the new session and has left the loading state, not a half one.
+        state = self.window.load_state()
+        self.assertEqual(state.get("phase"), "ready", state)
+        self.assertEqual(state.get("mode"), "async", state)
+        self.assertEqual(state.get("loaded_path"), "C:/data/Tree_Yoshino_Cherry_01_D.atree")
+        self.assertEqual(replacement.load_count, 0,
+                         "the controller swap fell back to a synchronous load")
+        self.assertEqual(replacement.async_load_count, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -1640,9 +1678,11 @@ class _TimedResult(unittest.TextTestResult):
 #: Set to 2 for a normal run, 1 when only the timing summary matters.
 VERBOSITY = 2
 #: Hard ceiling for the whole offscreen UI process, in seconds.  CONTRACT.md section
-#: 10.8 gives the two UI suites 10 s of the default run; this one measured 2.2 s and
-#: holds itself to 3.5 s, leaving the rest of the split to ``test_ui_app``.
-TIME_BUDGET_S = 3.5
+#: 10.8 pays the two UI suites 12 s of the default run together; this one carries no GPU
+#: child and measured 2.3 s, so it holds itself to 3.0 s and leaves the remaining 9.0 s to
+#: ``test_ui_app``, whose own ceiling tracks the measured canvas child.  A change here has
+#: to be checked against the other file.
+TIME_BUDGET_S = 3.0
 #: Live top level widgets after the suite.  Every fixture owns the windows it builds
 #: and destroys them through ``_destroy``, and the count is taken after a DeferredDelete
 #: flush, so nothing at all is allowed to survive.

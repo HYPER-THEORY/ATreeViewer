@@ -227,11 +227,9 @@ class ViewportTab(QWidget):
         # A new session brings its own frame source, so how frames reach the widget
         # has to be worked out again (and the old bitmap context dropped).
         if self._canvas is not None:
-            self._canvas_present = ""
-            self._bitmap_context = None
+            self._reset_present_route()
             self._presented = 0
             self._presented_shape = []
-            self._blit_frame = -1
             self._bind_canvas()
         # A new session owns the channel truth again: the flag derived fallback is
         # only allowed until refresh_from_controller reads the new controller list.
@@ -462,11 +460,9 @@ class ViewportTab(QWidget):
         self._canvas = widget
         # A new widget has no context taken from it yet, so the presentation
         # route has to be decided again (and the old bitmap context dropped).
-        self._canvas_present = ""
-        self._bitmap_context = None
+        self._reset_present_route()
         self._presented = 0
         self._presented_shape = []
-        self._blit_frame = -1
         # An injected canvas stays the caller's responsibility; only
         # ensure_render_canvas() marks a canvas as owned.
         self._canvas_owned = False
@@ -483,6 +479,23 @@ class ViewportTab(QWidget):
         self.mark_dirty()
         return widget
 
+    def _reset_present_route(self) -> None:
+        """Forget how frames reached this canvas so far, and why that stopped.
+
+        :data:`_canvas_note` is the answer to "how do frames get presented *now*", so a
+        route that is about to be worked out again has to drop the explanation it collected
+        for the old one.  Without this a retired attempt (a blit asked for before the frame
+        source had pixels to hand back) keeps reporting "bitmap presentation stopped" while
+        the bitmap route is in fact drawing frames, which makes the snapshot contradict
+        itself.
+        """
+        self._canvas_present = ""
+        self._canvas_note = ""
+        self._bitmap_context = None
+        self._canvas_wgpu_dead = False
+        self._canvas_bitmap_dead = False
+        self._blit_frame = -1
+
     def _bind_canvas(self) -> None:
         """Hand the canvas to whichever frame source can present to it.
 
@@ -498,10 +511,7 @@ class ViewportTab(QWidget):
         if canvas is None:
             return
         self._canvas_bound = ""
-        self._canvas_present = ""
-        self._bitmap_context = None
-        self._canvas_wgpu_dead = False
-        self._canvas_bitmap_dead = False
+        self._reset_present_route()
         width, height = self.physical_size()
         # ``_target_holders`` also yields the renderer the controller publishes, which
         # is the only object here that knows how to take a canvas widget.

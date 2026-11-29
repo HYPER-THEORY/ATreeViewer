@@ -3,7 +3,8 @@
 Delivers the CONTRACT.md section 5 surface:
 
     MainWindow(controller)
-    open_path(path)
+    open_path(path, wait_ms=0) -> dict
+    load_state() -> dict
     add_tab(kind, title) -> QWidget
     tab_titles() -> list[str]
     set_layout_mode(mode) -> None
@@ -17,14 +18,22 @@ The controller is the duck typed facade from :mod:`atreeviewer.ui.facade`; no
 module in ``atreeviewer/ui`` imports ``atreeviewer.core``, ``atreeviewer.render``
 or ``atreeviewer.cli`` at module scope.  A renderer, camera or canvas can be
 injected into the viewport tab by the integration layer at any time.
+
+Loading runs on the controller's worker thread (CONTRACT.md section 5):
+:meth:`MainWindow.open_path` starts the controller's own background command, polls
+the controller's own readiness report from a QTimer, and refreshes the tabs when the
+load is adopted.  Nothing here decodes or parses: :meth:`MainWindow.load_state` only
+reports what the session says, and a session without a background command loads
+synchronously with the fallback reported instead of hidden.
 """
 
 from __future__ import annotations
 
 import os
+import time
 from typing import Any, Dict, List, Optional, Sequence
 
-from PySide6.QtCore import QEvent, QSettings, Qt, Signal
+from PySide6.QtCore import QEvent, QTimer, QSettings, Qt, Signal
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QMainWindow, QMessageBox, QToolBar, QWidget,
@@ -32,8 +41,10 @@ from PySide6.QtWidgets import (
 
 from .dock_manager import DockManager, LAYOUT_MODES, ascii_slug
 from .facade import (
-    FakeController, assets_dir, boundary_shape_note, controller_target,
-    facade_call, representation_items, reset_boundary_shape_note, wrap_controller,
+    FakeController, assets_dir, async_load_pending, await_async_load,
+    boundary_shape_note, controller_target, facade_call, representation_items,
+    reset_boundary_shape_note, start_async_load, supports_async_load,
+    wrap_controller,
 )
 from .hierarchy_graph import HierarchyGraphTab
 from .material_editor import MaterialEditorTab
@@ -51,6 +62,25 @@ TAB_KINDS = {
     "viewport": ("Viewport", "3D viewport"),
     "material": ("Materials", "Material editor"),
 }
+
+#: Milliseconds between two readiness polls of an in-flight background load.  The
+#: decode itself never runs here: CONTRACT.md section 5 puts it on a worker thread,
+#: and this timer only asks the controller whether that thread has reported.  15 ms
+#: is under the interval a responsiveness probe uses, so a pump that is starved by a
+#: blocking load shows up as a missing tick rather than as a passing test.
+LOAD_POLL_MS = 15
+
+#: Upper bound for one background load before the window stops waiting and reports.
+#: Generous on purpose: the measured self test asset decodes in tens of milliseconds,
+#: so anything approaching this is a hung worker, not a slow disk.
+LOAD_TIMEOUT_S = 20.0
+
+#: How long an entry point that never enters ``QApplication.exec()`` is allowed to
+#: drive the same readiness poll by hand.  Used by ``atreeviewer.app.launch_once``
+#: and the reload-on-controller-swap path, both of which have no event loop to hand
+#: the QTimer to; it changes where the polling happens, never where the decoding
+#: happens.
+LOAD_AWAIT_MS = 8000
 
 
 class MainWindow(QMainWindow):
@@ -72,6 +102,12 @@ class MainWindow(QMainWindow):
         self._last_error = ""
         self._status_log: List[str] = []
         self._viewport_error = ""
+        #: Background loading report: path, mode, phase, timings, worker, error.
+        self._load_state: Dict[str, Any] = {}
+        #: Loads refused because one was already in flight (section 5 reentry).
+        self._load_rejections = 0
+        self._load_timer: Optional[QTimer] = None
+        self._sync_load_reported = False
         self._disposed = False
         self._layout_restored = False
         self._restore_layout = bool(restore_layout)
@@ -374,7 +410,11 @@ class MainWindow(QMainWindow):
                 if callable(binder):
                     binder(wrapped)
         if self._loaded_path:
-            self.open_path(self._loaded_path)
+            # The swap reloads the same asset on the new session.  A controller can be
+            # installed from a path that never enters an event loop (the launch check,
+            # a test fixture), so this caller uses the bounded hand driven wait instead
+            # of leaving the window showing the old session's data.
+            self.open_path(self._loaded_path, wait_ms=LOAD_AWAIT_MS)
         self.refresh_render_menu()
 
     # ----------------------------------------------------------- status report
@@ -534,25 +574,222 @@ class MainWindow(QMainWindow):
         return self.docks.layout_mode()
 
     # ---------------------------------------------------------------- loading
-    def open_path(self, path: str) -> Dict[str, Any]:
-        """Load ``path`` through the controller and refresh every dependent tab."""
-        if not path:
+    def open_path(self, path: str, wait_ms: int = 0) -> Dict[str, Any]:
+        """Start a background load of ``path``; the tabs refresh when it reports.
+
+        CONTRACT.md section 5 puts the decode on a worker thread and asks the window
+        for a loading state instead of a blocked UI.  This method therefore hands the
+        path to the controller's own background command, watches the controller's own
+        readiness report from a QTimer, and only then runs the refresh that used to
+        happen inline.  Every entry point (menu, drop, ``--load``, reload, controller
+        swap) comes through here, which is what keeps one in-flight load and exactly
+        one finished state.
+
+        ``wait_ms`` is the documented escape for a caller that has no event loop to
+        hand the timer to (:func:`atreeviewer.app.launch_once`, the controller swap
+        reload).  It drives the same readiness poll by hand; the decoding still happens
+        on the controller's worker thread, and a load that has not reported when the
+        wait ends is reported as failed rather than left silently pending.
+
+        Returns the controller's load summary once the asset is in, ``{}`` when the
+        load was refused or did not start.  A second call while one load is in flight
+        is refused with a visible status line: two half-initialised states never
+        coexist.
+        """
+        started = self._start_load(path)
+        if not started.get("started"):
             return {}
+        if started.get("mode") == "sync" or int(wait_ms) > 0:
+            self.wait_for_load(int(wait_ms) if int(wait_ms) > 0 else LOAD_AWAIT_MS)
+        state = self._load_state
+        if state.get("phase") == "ready":
+            summary = state.get("summary")
+            return dict(summary) if isinstance(summary, dict) else {}
+        return {"pending": True, "path": str(path),
+                "mode": str(state.get("mode", ""))}
+
+    def _start_load(self, path: str) -> Dict[str, Any]:
+        """Hand one path to the controller's background load, or say why not."""
+        if self._disposed:
+            # A queued drop or a late menu activation after teardown: there is no
+            # widget left to refresh, and asking for one raises inside Qt.
+            self._last_error = "window disposed"
+            return {"started": False, "reason": "disposed"}
+        if not path:
+            return {"started": False, "reason": "no path"}
         if not _supported(path):
             self._last_error = "unsupported file type: {0}".format(path)
-            self.statusBar().showMessage(self._last_error, 6000)
-            return {}
+            self.report_status(self._last_error, 6000)
+            return {"started": False, "reason": "unsupported"}
+        if self._load_state.get("phase") == "running":
+            # Single flight rule: the load already in progress owns the session, so a
+            # second path is refused with a report instead of racing the first.  The
+            # existing state is left untouched, which is what keeps the window from
+            # holding two half-initialised assets.
+            busy = str(self._load_state.get("path") or path)
+            note = "load refused: {0} is still loading".format(
+                os.path.basename(busy) or busy)
+            self._load_rejections += 1
+            self._load_state["rejected"] = note
+            self._load_state["rejected_path"] = str(path)
+            self._last_error = note
+            self.report_status(note, 8000)
+            return {"started": False, "reason": "busy"}
         self._last_error = ""
+        async_capable = supports_async_load(self._controller)
+        reply: Dict[str, Any] = {}
+        if async_capable:
+            try:
+                reply = start_async_load(self._controller, str(path))
+            except Exception as exc:
+                # dev4's own refusal arrives here ("an async load of ... is still
+                # running, run 'wait' first"): quote the controller, keep the loaded
+                # asset, and start nothing.
+                note = _one_line("{0}: {1}".format(type(exc).__name__, exc))
+                self._load_rejections += 1
+                self._last_error = note
+                if self._load_state:
+                    self._load_state["rejected"] = note
+                    self._load_state["rejected_path"] = str(path)
+                self.report_status("load refused: " + note, 8000)
+                return {"started": False, "reason": "refused"}
+            if not reply.get("pending"):
+                # The command exists but nothing was queued.  Loading inline is still
+                # correct, but only with the mode reported.
+                async_capable = False
+        state: Dict[str, Any] = {
+            "path": str(path),
+            "mode": "async" if async_capable else "sync",
+            "phase": "running",
+            "clock0": time.perf_counter(),
+            "elapsed_ms": 0.0,
+            "polls": 0,
+            "worker": str(reply.get("thread") or ""),
+            "backend": str(reply.get("backend") or ""),
+            "error": "",
+            "summary": {},
+            "rejected": "",
+            "rejected_path": "",
+        }
+        self._load_state = state
+        self.report_status("loading {0} ...".format(
+            os.path.basename(str(path))), 0)
+        if not async_capable:
+            self._report_sync_fallback()
+            self._load_sync(path)
+            return {"started": True, "mode": "sync"}
+        self._arm_load_timer()
+        return {"started": True, "mode": "async"}
+
+    def _report_sync_fallback(self) -> None:
+        """State once, out loud, that this session has no background load.
+
+        A silent fallback would make the CONTRACT.md section 5 guarantee untestable
+        and unreadable: the mode is in :meth:`load_state` and the reason is in the
+        status bar.
+        """
+        if self._sync_load_reported:
+            return
+        self._sync_load_reported = True
+        self.report_status(
+            "controller has no background load: loading synchronously", 6000)
+
+    def _load_sync(self, path: str) -> None:
+        """The explicit synchronous fallback, same completion handler as async."""
         try:
             result = facade_call(self._controller,
                                  ("load", "open_file", "open_path", "load_file"),
                                  str(path))
         except Exception as exc:
-            self._last_error = "{0}: {1}".format(type(exc).__name__, exc)
-            self.statusBar().showMessage("load failed: " + self._last_error, 8000)
-            return {}
-        self._loaded_path = str(path)
-        summary = result if isinstance(result, dict) else {}
+            self._fail_load(exc)
+            return
+        self._finish_load(result if isinstance(result, dict) else {})
+
+    def _arm_load_timer(self) -> None:
+        timer = self._load_timer
+        if timer is None:
+            timer = QTimer(self)
+            timer.setInterval(int(LOAD_POLL_MS))
+            timer.timeout.connect(self._poll_load)
+            self._load_timer = timer
+        timer.start()
+
+    def _stop_load_timer(self) -> None:
+        timer = self._load_timer
+        if timer is None:
+            return
+        try:
+            timer.stop()
+        except Exception:  # pragma: no cover - wrapper already gone
+            pass
+
+    def _poll_load(self) -> None:
+        """Collect the background load once the controller reports it finished."""
+        state = self._load_state
+        if self._disposed or state.get("phase") != "running":
+            self._stop_load_timer()
+            return
+        state["polls"] = int(state.get("polls", 0)) + 1
+        state["elapsed_ms"] = self._load_elapsed_ms()
+        pending = async_load_pending(self._controller)
+        if pending.get("running"):
+            self._show_loading_progress()
+            if float(state["elapsed_ms"]) >= LOAD_TIMEOUT_S * 1000.0:
+                self._fail_load("load did not finish within {0:.0f} s"
+                                .format(LOAD_TIMEOUT_S))
+            return
+        self._stop_load_timer()
+        try:
+            summary = await_async_load(self._controller, LOAD_TIMEOUT_S)
+        except Exception as exc:
+            # A failed background load is the controller's report, not a crash: the
+            # asset that is already loaded stays loaded.
+            self._fail_load(exc)
+            return
+        self._finish_load(summary if isinstance(summary, dict) else {})
+
+    def _load_elapsed_ms(self) -> float:
+        clock0 = float(self._load_state.get("clock0", 0.0) or 0.0)
+        if not clock0:
+            return 0.0
+        return round((time.perf_counter() - clock0) * 1000.0, 3)
+
+    def _show_loading_progress(self) -> None:
+        """Keep the loading line honest while the worker runs (adds no log entry)."""
+        name = os.path.basename(str(self._load_state.get("path") or ""))
+        try:
+            self.statusBar().showMessage("loading {0} ... {1:.0f} ms".format(
+                name, self._load_elapsed_ms()), 0)
+        except Exception:  # pragma: no cover - status bar gone with the window
+            pass
+
+    def _fail_load(self, error: Any) -> None:
+        """Turn any load rejection into exactly one readable status line."""
+        if isinstance(error, BaseException):
+            text = "{0}: {1}".format(type(error).__name__, error)
+        else:
+            text = str(error)
+        for prefix in ("CommandError: async load failed: ", "async load failed: "):
+            if prefix in text:
+                text = text.split(prefix, 1)[1]
+                break
+        line = _one_line(text)
+        state = self._load_state
+        state["phase"] = "failed"
+        state["error"] = line
+        state["elapsed_ms"] = self._load_elapsed_ms()
+        self._last_error = line
+        self._stop_load_timer()
+        self.report_status("load failed: " + line, 8000)
+
+    def _finish_load(self, summary: Dict[str, Any]) -> None:
+        """Adopt a reported load: the one place a dependent tab is refreshed."""
+        state = self._load_state
+        self._loaded_path = str(state.get("path") or self._loaded_path or "")
+        state["phase"] = "ready"
+        state["elapsed_ms"] = self._load_elapsed_ms()
+        state["error"] = ""
+        state["summary"] = dict(summary)
         # A fresh asset starts with a clean boundary report: a violation recorded
         # against the previous controller must not follow it here.
         reset_boundary_shape_note()
@@ -560,7 +797,57 @@ class MainWindow(QMainWindow):
         self._ensure_default_tabs()
         self._refresh_after_load(summary)
         self.loaded.emit(self._loaded_path)
-        return summary
+
+    def load_state(self) -> Dict[str, Any]:
+        """Report of the current or last load: mode, phase, timings, refusals.
+
+        ``phase`` is ``running`` / ``ready`` / ``failed`` / ``abandoned`` (closed
+        mid-load), ``mode`` says whether the
+        session decoded on its own worker (``async``) or the window had to fall back
+        to the synchronous command (``sync``, reported through
+        :meth:`_report_sync_fallback`), ``worker`` names the thread that did the
+        decoding, and ``rejections`` counts the loads this window refused because one
+        was already in flight.  This is the loading state CONTRACT.md section 5 asks
+        the UI to report.
+        """
+        out = dict(self._load_state)
+        out.pop("clock0", None)
+        out["pending"] = bool(out.get("phase") == "running")
+        out["rejections"] = int(self._load_rejections)
+        out["loaded_path"] = self._loaded_path or ""
+        out["summary"] = None
+        if out.get("phase") == "running":
+            out["elapsed_ms"] = self._load_elapsed_ms()
+        timer = self._load_timer
+        polling = False
+        if timer is not None:
+            try:
+                # After teardown the QTimer's C++ side is gone with the window, and a
+                # report accessor must still answer for a disposed window.
+                polling = bool(timer.isActive())
+            except Exception:  # pragma: no cover - wrapper already delivered
+                polling = False
+        out["polling"] = polling
+        return out
+
+    def wait_for_load(self, timeout_ms: int = LOAD_AWAIT_MS) -> Dict[str, Any]:
+        """Drive the readiness poll by hand until the load reports or time runs out.
+
+        For callers that never enter ``QApplication.exec()``; only *where the polling
+        is driven* differs from the timer, the worker thread is still the
+        controller's.  Returns :meth:`load_state`.
+        """
+        limit = max(0, int(timeout_ms))
+        deadline = time.perf_counter() + limit / 1000.0
+        while self._load_state.get("phase") == "running":
+            self._poll_load()
+            if self._load_state.get("phase") != "running":
+                break
+            if time.perf_counter() >= deadline:
+                self._fail_load("load did not finish within {0} ms".format(limit))
+                break
+            time.sleep(0.002)
+        return self.load_state()
 
     def _ensure_default_tabs(self) -> None:
         """Hierarchy plus viewport exist after a load; materials too if present."""
@@ -756,10 +1043,14 @@ class MainWindow(QMainWindow):
     def _on_load_clicked(self) -> None:
         path = _prompt_open_path(self, self._loaded_path)
         if path:
+            # Entry point 1 of 3 (menu): the same background load as the drop and the
+            # command line switch, no separate code path.
             self.open_path(path)
 
     def _on_reload_clicked(self) -> None:
         if self._loaded_path:
+            # Reload is a load: the event loop is running when a person asks for it, so
+            # the readiness timer is what collects it.
             self.open_path(self._loaded_path)
 
     def _on_close_active_tab(self) -> None:
@@ -800,6 +1091,8 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         event.acceptProposedAction()
+        # Entry point 2 of 3 (drag and drop): identical background load path, so a drop
+        # onto a window that is already loading is refused rather than queued twice.
         self.open_path(path)
 
     # ------------------------------------------------------------- lifecycle
@@ -848,6 +1141,15 @@ class MainWindow(QMainWindow):
         return self._disposed
 
     def _release_widgets(self) -> None:
+        # Stop asking about the load before anything is released: a readiness poll
+        # that outlives the widgets it refreshes would rebuild panels on a dead window.
+        # The worker thread itself belongs to the controller, which disposes it.
+        if self._load_state.get("phase") == "running":
+            # Closed while the worker still decoded.  Nothing is refreshed any more and
+            # the report says so: a load that can never be adopted is not "running".
+            self._load_state["phase"] = "abandoned"
+            self._load_state["elapsed_ms"] = self._load_elapsed_ms()
+        self._stop_load_timer()
         self.docks.persist()
         for widget in (self._viewport, self._materials, self._graph, self._picker):
             dispose = getattr(widget, "dispose", None)
@@ -922,6 +1224,9 @@ class MainWindow(QMainWindow):
             "render_menu": self.render_menu_state(),
             "status": self.status_messages(),
             "error": self._last_error,
+            # CONTRACT.md section 5: the loading state is part of what the window is,
+            # so a snapshot has to carry it (mode, phase, worker, timings, refusals).
+            "load": self.load_state(),
             # A CONTRACT 10.1 violation the UI survived but must not hide.
             "boundary": boundary_shape_note(facade=controller_target(self._controller)),
         }
@@ -948,6 +1253,22 @@ def _prompt_open_path(window: "MainWindow",
 
 def _supported(path: str) -> bool:
     return str(path).lower().endswith(SUPPORTED_SUFFIXES)
+
+
+def _one_line(value: Any, limit: int = 240) -> str:
+    """Fold ``value`` into one ASCII line that fits the status bar.
+
+    A controller load error carries the whole absolute path and may span several
+    lines.  The window owes the user a single readable line, so whitespace is folded,
+    non-ASCII is escaped rather than dropped, and the text is cut to ``limit``.  This
+    is presentation only: the reason for the failure still comes from the controller.
+    """
+    text = " ".join(str(value).split())
+    if not text.isascii():
+        text = text.encode("ascii", "backslashreplace").decode("ascii")
+    if len(text) > limit:
+        text = text[:limit].rstrip() + "..."
+    return text
 
 
 def _event_has_supported_file(event) -> bool:

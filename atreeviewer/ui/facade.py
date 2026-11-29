@@ -17,6 +17,8 @@ from __future__ import annotations
 import inspect
 import math
 import os
+import threading
+import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 try:  # Python 3.8+ has Protocol in typing, keep a soft fallback anyway.
@@ -70,6 +72,18 @@ class ViewerFacade(Protocol):
     """
 
     def load(self, path: str) -> Dict[str, Any]:
+        ...
+
+    # Optional background loading (CONTRACT.md section 5).  Not in
+    # FACADE_METHODS: :func:`supports_async_load` reports the capability, and a
+    # facade without it stays usable through the window's explicit synchronous path.
+    def load_async(self, path: str) -> Dict[str, Any]:
+        ...
+
+    def wait(self, timeout_s: Optional[float] = None) -> Dict[str, Any]:
+        ...
+
+    def pending_load(self) -> Dict[str, Any]:
         ...
 
     @property
@@ -231,6 +245,90 @@ def controller_target(facade: Any) -> Any:
     if isinstance(facade, ControllerBridge):
         return facade.target
     return facade
+
+
+# ---------------------------------------------------------------------------
+# asynchronous loading (CONTRACT.md section 5: "Load runs on a background thread")
+# ---------------------------------------------------------------------------
+#: Names a controller may answer a background load with.  These are deliberately
+#: **not** part of :data:`FACADE_METHODS`: a session that can only load
+#: synchronously still satisfies the facade, and the window has to notice that and
+#: say so instead of failing to open the file at all.  The UI never decodes or
+#: parses anything itself -- it starts the controller's own command, polls the
+#: controller's own readiness report and finishes on the UI thread.
+ASYNC_START_METHODS = ("load_async", "start_load", "load_background")
+ASYNC_WAIT_METHODS = ("wait", "wait_for_load", "await_load")
+#: Readiness members, then ``stats()["pending_load"]`` as the documented fallback.
+ASYNC_PENDING_MEMBERS = ("pending_load", "load_pending", "async_load_state")
+
+
+def supports_async_load(target: Any) -> bool:
+    """True when ``target`` can start a load itself and report when it finished.
+
+    Both halves are needed: a start command nobody can await would leave the window
+    showing "loading" forever, so a facade with only one of them is treated as
+    synchronous.  A :class:`ControllerBridge` answers through its own
+    ``can_async_load``, because the bridge forwards both names whether or not the
+    controller behind it has them, and a forwarded call into nothing would load the
+    asset silently rather than through the documented synchronous path.
+    """
+    if target is None:
+        return False
+    gate = getattr(target, "can_async_load", None)
+    if callable(gate):
+        try:
+            return bool(gate())
+        except Exception:
+            return False
+    if not any(callable(getattr(target, name, None)) for name in ASYNC_START_METHODS):
+        return False
+    return any(callable(getattr(target, name, None)) for name in ASYNC_WAIT_METHODS)
+
+
+def start_async_load(target: Any, path: str) -> Dict[str, Any]:
+    """Ask the controller to load ``path`` on its own worker thread.
+
+    Returns the controller's own reply (``{"pending": True, "path": ..., "state":
+    "running", "thread": ...}`` for the real session).  Exceptions are **not**
+    swallowed here: a refusal such as dev4's "an async load of ... is still
+    running, run 'wait' first" is the reportable outcome the window has to show.
+    """
+    reply = facade_call(target, ASYNC_START_METHODS, str(path))
+    return dict(reply) if isinstance(reply, dict) else {}
+
+
+def async_load_pending(target: Any) -> Dict[str, Any]:
+    """``{"running", "state", "path", "error"}`` for the load in flight, or ``{}``.
+
+    An empty dict means the controller reports no load in flight and none waiting to
+    be adopted.  Read through the controller's own accessor, then through
+    ``stats()["pending_load"]``, which is where CONTRACT.md section 10.2 puts it.
+    """
+    raw = facade_value(target, ASYNC_PENDING_MEMBERS)
+    if not isinstance(raw, dict):
+        stats = facade_value(target, ("stats", "summary"))
+        raw = stats.get("pending_load") if isinstance(stats, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    state = str(raw.get("state") or ("running" if raw.get("running") else ""))
+    return {
+        "running": bool(raw.get("running", state == "running")),
+        "state": state,
+        "path": str(raw.get("path") or ""),
+        "error": str(raw.get("error") or ""),
+    }
+
+
+def await_async_load(target: Any, timeout_s: float) -> Dict[str, Any]:
+    """Collect a finished background load, returning the controller's load summary.
+
+    ``timeout_s`` is always positive: dev4's ``wait`` rejects a zero timeout, and an
+    "is still running after N s" error is a reportable outcome for the window, not a
+    reason to spin without a bound.
+    """
+    limit = max(0.001, float(timeout_s))
+    reply = facade_call(target, ASYNC_WAIT_METHODS, limit)
+    return dict(reply) if isinstance(reply, dict) else {}
 
 
 def frame_ms(result: Any, default: float = -1.0) -> float:
@@ -562,14 +660,30 @@ class FakeController:
     matches the cluster semantics in CONTRACT.md section 2.  Selection,
     materials, tabs and stats are all in-memory so the UI suite needs no
     renderer, no GPU and no ``.atree`` file.
+
+    The background loading surface of CONTRACT.md section 5 is mirrored too
+    (:meth:`load_async`, :meth:`wait`, :meth:`pending_load`, refused reentry
+    included) on a real worker thread, so the async path is testable in-process:
+    ``load_delay_s`` stretches the loading window and ``load_error`` makes the
+    worker fail.  This class stays unreachable from ``atreeviewer.app.main``.
     """
 
-    def __init__(self, node_count: int = 21, materials: Optional[int] = 2) -> None:
+    def __init__(self, node_count: int = 21, materials: Optional[int] = 2,
+                 load_delay_s: float = 0.0,
+                 load_error: Optional[str] = None) -> None:
         self._path: Optional[str] = None
         self._selection: List[int] = []
         self._listeners: List[Callable[[List[int]], None]] = []
         self.load_count = 0
+        self.async_load_count = 0
         self.selection_calls = 0
+        #: Seconds the background worker "decodes" for, so a UI test can watch a
+        #: real loading window on the event loop without a GPU or an asset file.
+        self.load_delay_s = float(load_delay_s)
+        #: When set, the background load reports this as its failure text.
+        self.load_error = load_error
+        self._pending: Optional[Dict[str, Any]] = None
+        self._pending_lock = threading.Lock()
         self.nodes: Dict[int, Dict[str, Any]] = {}
         self.reps: Dict[int, List[Dict[str, Any]]] = {}
         self._cluster_seq = 0
@@ -667,6 +781,114 @@ class FakeController:
         self._path = path
         self.load_count += 1
         return self.summary()
+
+    # ---- background loading (mirrors dev4's load_async/wait/pending trio) --
+    def load_async(self, path: str) -> Dict[str, Any]:
+        """Start a worker thread, same report shape as the real controller.
+
+        The thread changes no tree data: this stand-in already holds its nodes, and
+        the point of the delay is only that the window has a loading *window* to
+        stay responsive through.  A second call while one is running is refused with
+        the controller's own wording, because that refusal is what the UI must show.
+        """
+        if not path:
+            raise ValueError("load_async needs a path")
+        with self._pending_lock:
+            live = self._pending
+            if live is not None and live["thread"].is_alive():
+                raise RuntimeError(
+                    "an async load of %s is still running, run 'wait' first"
+                    % str(live["path"]).replace("\\", "/"))
+            record: Dict[str, Any] = {
+                "path": str(path),
+                "state": "running",
+                "error": "",
+                "started": time.perf_counter(),
+                "elapsed_ms": 0.0,
+            }
+            thread = threading.Thread(
+                target=self._load_worker, args=(path, record),
+                name="atreeviewer-load", daemon=True)
+            record["thread"] = thread
+            self._pending = record
+            self.async_load_count += 1
+        thread.start()
+        return {
+            "pending": True,
+            "path": os.path.abspath(str(path)).replace("\\", "/"),
+            "backend": "fake",
+            "state": "running",
+            "thread": thread.name,
+        }
+
+    def _load_worker(self, path: str, record: Dict[str, Any]) -> None:
+        """The decode stand-in, on the worker thread (never the UI thread)."""
+        record["worker_ident"] = threading.get_ident()
+        if self.load_delay_s > 0:
+            time.sleep(self.load_delay_s)
+        if self.load_error:
+            record["error"] = str(self.load_error)
+            record["state"] = "failed"
+            return
+        record["state"] = "ready"
+        record["elapsed_ms"] = round(
+            (time.perf_counter() - float(record["started"])) * 1000.0, 3)
+
+    def pending_load(self) -> Dict[str, Any]:
+        """Readiness report of the load in flight, ``{}`` when there is none."""
+        with self._pending_lock:
+            record = self._pending
+        if record is None:
+            return {}
+        thread = record["thread"]
+        if not thread.is_alive() and record["state"] == "running":
+            # The worker is gone but nobody collected it yet: same meaning as the
+            # real controller's "running: false, state: ready" pair.
+            record["elapsed_ms"] = round(
+                (time.perf_counter() - float(record["started"])) * 1000.0, 3)
+            record["state"] = "ready"
+        return {
+            "path": str(record["path"]).replace("\\", "/"),
+            "state": str(record.get("state", "running")),
+            "error": str(record.get("error", "")),
+            "running": bool(thread.is_alive()),
+            "thread": str(thread.name),
+            "worker_ident": int(record.get("worker_ident", 0)),
+        }
+
+    def wait(self, timeout_s: Optional[float] = None) -> Dict[str, Any]:
+        """Adopt a finished background load, or say why it cannot be adopted."""
+        limit = 2.0 if timeout_s is None else float(timeout_s)
+        if limit <= 0.0:
+            raise ValueError("wait timeout must be a positive number of seconds")
+        with self._pending_lock:
+            record = self._pending
+        if record is None:
+            return {"pending": False, "ready": self._path is not None,
+                    "waited_ms": 0.0, "state": "idle"}
+        started = time.perf_counter()
+        deadline = started + limit
+        while record["thread"].is_alive() and time.perf_counter() < deadline:
+            time.sleep(0.002)
+        waited = round((time.perf_counter() - started) * 1000.0, 3)
+        state = str(record.get("state", "running"))
+        if state == "running":
+            raise RuntimeError("the async load of %s is still running after %.3f s"
+                               % (str(record["path"]).replace("\\", "/"), limit))
+        if state == "failed":
+            error = str(record.get("error", ""))
+            with self._pending_lock:
+                self._pending = None
+            raise RuntimeError("async load failed: %s" % error)
+        path = str(record["path"])
+        with self._pending_lock:
+            self._pending = None
+        self._path = path
+        data = self.summary()
+        data["pending"] = False
+        data["waited_ms"] = waited
+        data["state"] = "ready"
+        return data
 
     @property
     def loaded_path(self) -> Optional[str]:
@@ -958,6 +1180,25 @@ class ControllerBridge(object):
         self._clear_cache()
         self._path = result.get("path") or self.loaded_path
         return result
+
+    def load_async(self, path: str) -> Dict[str, Any]:
+        """Forward the controller's own background load, no shape invention."""
+        result = start_async_load(self._controller, path)
+        self._clear_cache()
+        return result
+
+    def wait(self, timeout_s: Optional[float] = None) -> Dict[str, Any]:
+        result = await_async_load(self._controller, _as_float(timeout_s, 2.0))
+        if isinstance(result, dict):
+            self._path = result.get("path") or self.loaded_path
+        return result
+
+    def pending_load(self) -> Dict[str, Any]:
+        return async_load_pending(self._controller)
+
+    def can_async_load(self) -> bool:
+        """Ask the wrapped controller, not the bridge, whether loading is async."""
+        return supports_async_load(self._controller)
 
     @property
     def loaded_path(self) -> Optional[str]:
