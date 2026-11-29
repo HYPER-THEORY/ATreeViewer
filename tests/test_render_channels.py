@@ -1,0 +1,1458 @@
+"""Channel and pipeline tests for atreeviewer.render (owner: dev2).
+
+Runnable three ways, no pytest:
+
+    python tests/test_render_channels.py            # all cases, timings printed
+    python tests/test_render_channels.py -v
+    python -m unittest tests.test_render_channels    # from the worktree root
+
+Every case here uses the fake geometries in ``atreeviewer/render/_fake.py``, so
+the render branch is testable before ``atreeviewer.core`` is merged. A real GPU
+device is required; when wgpu cannot create one the whole module skips with a
+reason instead of failing, so a machine without a working backend still gets a
+clean self-test line.
+
+The pixel expectations are derived from the formulas documented in
+``atreeviewer/render/shaders/common.wgsl`` and ``background.wgsl``. Where a
+channel can only be checked by geometry (the uvN checkerboard period) the test
+recomputes the analytic result rather than comparing against a stored image, so
+there are no golden files and no tolerance drift.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import sys
+import time
+import unittest
+
+import numpy as np
+
+# Make the package importable when run as a script from the worktree root or
+# from the tests directory.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(_HERE)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from atreeviewer.render import _fake, camera_util, channels, offscreen  # noqa: E402
+from atreeviewer.render import device as device_util  # noqa: E402
+from atreeviewer.render.geometry import VERTEX_STRIDE, RenderItem  # noqa: E402
+from atreeviewer.render.materials_gpu import DEFAULT_ALPHA_CLIP  # noqa: E402
+from atreeviewer.render import renderer as renderer_module  # noqa: E402
+from atreeviewer.render.renderer import ShaderCompileError, ViewerRenderer  # noqa: E402
+from atreeviewer.render.voxel import (  # noqa: E402
+    INDICES_PER_VOXEL,
+    TRIS_PER_VOXEL,
+    VERTS_PER_VOXEL,
+    voxel_boxes,
+)
+
+#: Gradient endpoints required by contract section 4, as display space bytes.
+SKY_TOP = np.array([189, 195, 199], np.int16)
+GROUND_BOTTOM = np.array([44, 62, 80], np.int16)
+#: Bytes allowed by the "within 2 LSB" acceptance rule.
+LSB_TOLERANCE = 2
+
+#: Longest edge used for the shared offscreen target. 480 keeps a row exactly
+#: two 256 byte aligned readback rows wide, and 300 is not a multiple of 64, so
+#: the padding path in offscreen.py is exercised by every frame.
+WIDTH = 480
+HEIGHT = 300
+
+_STATE = {}
+
+
+def _device_or_skip():
+    """Return ``(device, reason)``; reason is None on success."""
+    try:
+        from atreeviewer.render import device as device_module
+
+        _adapter, dev, _queue = device_module.get_device()
+        return dev, None
+    except Exception as exc:  # pragma: no cover - environment dependent
+        return None, renderer_module.one_line(renderer_module.sanitize(str(exc)))
+
+
+def setUpModule():
+    device, reason = _device_or_skip()
+    if device is None:
+        _STATE["skip"] = "no wgpu device: %s" % reason
+        return
+    renderer = ViewerRenderer(device, "rgba8unorm", WIDTH, HEIGHT)
+    _STATE["renderer"] = renderer
+    _STATE["skip"] = None
+
+    ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+    # aspect matched plane so it fills the frame when viewed down -Z
+    aspect = float(WIDTH) / float(HEIGHT)
+    half_y = 1.0
+    plane = _fake.uv_plane_geometry(cluster=10, half_x=half_y * aspect, half_y=half_y)
+    cube = _fake.cube_geometry(cluster=11, half=0.7)
+    voxels = _fake.brick_voxel_geometry(cluster=12, lod_error=0.12)
+    _STATE["plane"] = plane
+    _STATE["cube"] = cube
+    _STATE["voxels"] = voxels
+    # One shared plain table so every case starts from the same material state,
+    # and a distinct tinted table for the scene shots. Building them here rather
+    # than per call keeps the bind group count stable.
+    _STATE["default_materials"] = _fake.material_table(count=1)
+    _STATE["scene_materials"] = _fake.material_table(
+        count=2, color=(0.85, 0.55, 0.35, 1.0)
+    )
+    _STATE["materials"] = _STATE["default_materials"]
+    _STATE["plane_item"] = RenderItem(
+        geo=renderer.geometry_cache.upload(plane, ident), node=10, cluster=10
+    )
+    _STATE["cube_item"] = RenderItem(
+        geo=renderer.geometry_cache.upload(cube, ident), node=11, cluster=11
+    )
+    _STATE["voxel_item"] = RenderItem(
+        geo=renderer.geometry_cache.upload(voxels, ident), node=12, cluster=12
+    )
+    _STATE["plane_camera"] = _plane_camera(half_y, aspect)
+    _STATE["cube_camera"] = camera_util.fit_view(cube.bounds, aspect)[:3]
+    _STATE["voxel_camera"] = camera_util.fit_view(voxels.bounds, aspect)[:3]
+    _STATE["scene_camera"] = camera_util.fit_view(
+        _fake.scene_bounds((cube, voxels)), aspect
+    )[:3]
+
+
+def tearDownModule():
+    renderer = _STATE.get("renderer")
+    if renderer is not None:
+        renderer.dispose()
+    _STATE.clear()
+
+
+def _plane_camera(half_y, aspect, fov_y_deg=50.0):
+    """View that makes an XY plane exactly fill the viewport.
+
+    ``half_y`` is the plane half height in world units. The distance follows
+    from the vertical field of view, so the plane edges land on the viewport
+    edges; sampling is then done a few pixels inside to stay off the seam.
+    """
+    distance = float(half_y) / math.tan(math.radians(fov_y_deg) * 0.5)
+    eye = np.array([0.0, 0.0, distance], np.float32)
+    view = camera_util.look_at(eye, [0.0, 0.0, 0.0])
+    proj = camera_util.perspective(fov_y_deg, aspect, distance * 0.01, distance * 8.0)
+    return view, proj, eye
+
+
+def render_plane(channel, background=True, items=None, camera=None, alpha_clip=None,
+                 materials=None):
+    """Draw with the shared renderer and return ``(H, W, 4)`` uint8.
+
+    Every piece of renderer state this test family depends on is written here,
+    including the frame alpha clip. Cases run in name order inside one shared
+    renderer, so a case that left a threshold behind would silently change the
+    fragment discard rate of the next one.
+    """
+    renderer = _STATE["renderer"]
+    renderer.set_background_enabled(background)
+    renderer.set_channel(channel)
+    renderer.set_camera(*(camera if camera is not None else _STATE["plane_camera"]))
+    renderer.set_materials(
+        materials if materials is not None else _STATE["materials"]
+    )
+    renderer.set_alpha_clip(
+        DEFAULT_ALPHA_CLIP if alpha_clip is None else float(alpha_clip)
+    )
+    renderer.set_items(list(items if items is not None else [_STATE["plane_item"]]))
+    return offscreen.render_to_array(renderer)
+
+
+def _runnable(case):
+    """Skip decorator body: true when a device exists."""
+    return _STATE.get("skip") is None
+
+
+class RenderChannelTest(unittest.TestCase):
+    """Contract section 4 acceptance cases."""
+
+    def setUp(self):
+        if not _runnable(None):
+            self.skipTest(_STATE.get("skip", "no device"))
+
+    # -- background -------------------------------------------------------
+
+    def test_background_gradient_endpoints(self):
+        """Top and bottom rows must be the literal required bytes."""
+        pixels = render_plane("shade", background=True, items=[])
+        top = pixels[0, WIDTH // 2, :3].astype(np.int16)
+        bottom = pixels[-1, WIDTH // 2, :3].astype(np.int16)
+        self.assertLessEqual(
+            int(np.max(np.abs(top - SKY_TOP))), LSB_TOLERANCE,
+            "top row %s differs from %s" % (top.tolist(), SKY_TOP.tolist()),
+        )
+        self.assertLessEqual(
+            int(np.max(np.abs(bottom - GROUND_BOTTOM))), LSB_TOLERANCE,
+            "bottom row %s differs from %s" % (bottom.tolist(), GROUND_BOTTOM.tolist()),
+        )
+        # Same across the whole width: the gradient is vertical only.
+        for column in (0, WIDTH // 3, WIDTH - 1):
+            self.assertLessEqual(
+                int(np.max(np.abs(pixels[0, column, :3].astype(np.int16) - SKY_TOP))),
+                LSB_TOLERANCE,
+            )
+        # Monotonic down the image, which a two band clear/fill would break.
+        column = pixels[:, WIDTH // 2, 0].astype(np.int16)
+        deltas = np.diff(column)
+        self.assertLessEqual(int(deltas.max()), 1, "red channel is not monotonic")
+        self.assertLess(int(deltas.sum()), -100, "red channel barely changes top to bottom")
+        middle = pixels[HEIGHT // 2, WIDTH // 2, :3].astype(np.int16)
+        self.assertTrue(
+            np.all(middle > GROUND_BOTTOM) and np.all(middle < SKY_TOP),
+            "mid row %s is not between the endpoints" % middle.tolist(),
+        )
+
+    # -- geometry visibility ---------------------------------------------
+
+    def test_camera_fit_geometry_covers_centre(self):
+        """A fitted cube must own the centre pixels, not the background."""
+        renderer = _STATE["renderer"]
+        view_only = render_plane("shade", background=True, items=[])
+        with_background = self._render_scene(
+            [_STATE["cube_item"], _STATE["voxel_item"]], _STATE["scene_camera"]
+        )
+        centre = HEIGHT // 2
+        self.assertNotEqual(
+            with_background[centre, WIDTH // 2].tolist(),
+            view_only[centre, WIDTH // 2].tolist(),
+            "the fitted scene did not change the centre pixel",
+        )
+        changed = np.count_nonzero(np.any(with_background != view_only, axis=2))
+        total = WIDTH * HEIGHT
+        self.assertGreater(
+            changed, total * 0.05,
+            "only %d of %d pixels changed, object is probably tiny or off screen"
+            % (changed, total),
+        )
+
+    def test_node_transform_moves_the_object_on_screen(self):
+        """The transform convention must be world = M @ local.
+
+        ``geometry.pack_vertices`` and ``mesh.wgsl`` both document that the
+        translation lives in the last column. If a caller writes it into the
+        last row instead, the value ends up in the homogeneous w and the object
+        is stretched toward the far edge of the frame instead of moved, so this
+        checks the direction and that the silhouette size survives.
+        """
+        renderer = _STATE["renderer"]
+        geo = _STATE["cube"]
+        camera = camera_util.fit_view(
+            np.array([[-2.6, -0.8, -0.8], [2.6, 0.8, 0.8]], np.float32),
+            WIDTH / HEIGHT,
+        )[:3]
+        left = RenderItem(
+            geo=renderer.geometry_cache.upload(geo, np.eye(4, dtype=np.float32)),
+            node=31, cluster=geo.cluster,
+        )
+        moved = RenderItem(
+            geo=renderer.geometry_cache.upload(
+                geo, camera_util.translate([1.6, 0.0, 0.0])),
+            node=31, cluster=geo.cluster,
+        )
+        frames = {}
+        for label, item in (("left", left), ("moved", moved)):
+            frames[label] = self._render_scene(
+                [item], camera, channel="shade", background=False,
+                materials=_STATE["default_materials"],
+            )
+        centres = {}
+        widths = {}
+        for label in frames:
+            mask = frames[label][..., 3] > 0
+            columns = np.nonzero(mask.any(axis=0))[0]
+            rows = np.nonzero(mask.any(axis=1))[0]
+            centres[label] = float(columns.mean())
+            widths[label] = (int(columns.max() - columns.min()),
+                             int(rows.max() - rows.min()))
+            self.assertGreater(int(mask.sum()), 3000, label + " drew nothing")
+        self.assertGreater(
+            centres["moved"], centres["left"] + 40,
+            "a +1.6 X translation moved the silhouette from column %.1f to %.1f"
+            % (centres["left"], centres["moved"]),
+        )
+        # A wrong convention puts the translation into w, which scales the
+        # silhouette instead of shifting it. Perspective alone only changes the
+        # size a little here because both objects sit near the look at point.
+        for axis in (0, 1):
+            self.assertLess(
+                abs(widths["moved"][axis] - widths["left"][axis]),
+                widths["left"][axis] * 0.35,
+                "the silhouette changed size from %s to %s" % (widths["left"], widths["moved"]),
+            )
+
+    def _render_scene(self, items, camera, channel="shade", background=True,
+                      materials=None):
+        """Draw a scene the way the viewport would, with fully specified state."""
+        renderer = _STATE["renderer"]
+        renderer.set_background_enabled(background)
+        renderer.set_channel(channel)
+        renderer.set_camera(*camera)
+        renderer.set_materials(
+            materials if materials is not None else _STATE["scene_materials"]
+        )
+        renderer.set_alpha_clip(DEFAULT_ALPHA_CLIP)
+        renderer.set_items(list(items))
+        return offscreen.render_to_array(renderer)
+
+    # -- channels ---------------------------------------------------------
+
+    def test_every_channel_paints_the_geometry(self):
+        """No channel may leave the covered area transparent or unpainted."""
+        for name in channels.ALL_CHANNELS:
+            pixels = render_plane(name, background=False)
+            painted = pixels[..., 3] > 0
+            self.assertGreater(
+                int(painted.sum()), WIDTH * HEIGHT * 0.95,
+                "channel %s painted only %d pixels" % (name, int(painted.sum())),
+            )
+            centre = pixels[HEIGHT // 2, WIDTH // 2]
+            self.assertNotEqual(
+                centre.tolist(), [0, 0, 0, 0],
+                "channel %s drew nothing at the centre" % name,
+            )
+
+    def test_channels_are_pairwise_distinct_except_the_documented_pair(self):
+        """Channel switching must actually change the image.
+
+        ``detailed_normal`` with no normal map is required by contract section 4
+        to degrade to plain shading, so that one pair is expected to be
+        identical. Every other pair must differ, otherwise two channels share a
+        code path and the switch is a no-op.
+        """
+        frames = {}
+        for name in channels.ALL_CHANNELS:
+            frames[name] = render_plane(name, background=False)
+        # base_color on a white material would legitimately equal vertex_color on
+        # a white plane, so give it a distinct constant color first.
+        frames[channels.BASE_COLOR] = render_plane(
+            channels.BASE_COLOR, background=False,
+            materials=_fake.material_table(count=1, color=(0.3, 0.6, 0.9, 1.0)),
+        )
+        collisions = set()
+        names = channels.ALL_CHANNELS
+        for index, left in enumerate(names):
+            for right in names[index + 1:]:
+                if np.array_equal(frames[left], frames[right]):
+                    collisions.add(frozenset((left, right)))
+        expected = {frozenset((channels.SHADE, channels.DETAILED_NORMAL))}
+        # Decision 11 gives every uv set the same formula and no per set hue, so
+        # sets that carry identical data must render identically. The plane
+        # fixture repeats one uv map across all four sets.
+        for index, left in enumerate(channels.UV_CHANNELS):
+            for right in channels.UV_CHANNELS[index + 1:]:
+                expected.add(frozenset((left, right)))
+        extra = sorted(sorted(pair) for pair in collisions - expected)
+        missing = sorted(sorted(pair) for pair in expected - collisions)
+        self.assertEqual(
+            collisions, expected,
+            "unexpected identical channel pairs %s, expected pair not equal: %s"
+            % (extra, missing),
+        )
+        # On geometry whose four sets hold different numbers the sets must
+        # separate. That is what proves the shader picks the attribute for the
+        # channel instead of always reading uv0. The shared cube carries one set
+        # only, so build a four set cube for this assertion.
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        multi = _fake.cube_geometry(cluster=16, half=0.7, with_uv=4)
+        self.assertEqual(len(multi.uv_sets), 4)
+        item = RenderItem(
+            geo=_STATE["renderer"].geometry_cache.upload(multi, ident),
+            node=16, cluster=16,
+        )
+        camera = camera_util.fit_view(multi.bounds, float(WIDTH) / float(HEIGHT))[:3]
+        cube = {}
+        for name in channels.UV_CHANNELS:
+            cube[name] = render_plane(
+                name, background=False, items=[item], camera=camera,
+            )
+            self.assertGreater(
+                int(np.count_nonzero(cube[name][..., 3] > 0)), 4000,
+                "%s drew nothing on the four set cube" % name,
+            )
+        pairs = [(channels.UV0, channels.UV1), (channels.UV1, channels.UV2),
+                 (channels.UV2, channels.UV3)]
+        for left, right in pairs:
+            self.assertFalse(
+                np.array_equal(cube[left], cube[right]),
+                "%s and %s were the same image on geometry whose uv sets differ"
+                % (left, right),
+            )
+
+    def test_vertex_normal_channel_matches_geometry(self):
+        """normal * 0.5 + 0.5 in display bytes; the plane normal is +Z."""
+        pixels = render_plane("vertex_normal", background=False)
+        centre = pixels[HEIGHT // 2, WIDTH // 2, :3]
+        # (0, 0, 1) -> (0.5, 0.5, 1.0) -> (128, 128, 255), and 0.5*255 rounds to
+        # 128 with numpy's round-half-away-from-zero on the byte conversion.
+        self.assertEqual(int(centre[2]), 255)
+        for index in (0, 1):
+            self.assertLessEqual(abs(int(centre[index]) - 128), 1)
+
+    def test_vertex_tangent_channel_matches_geometry(self):
+        """The plane tangent is +X, so red is high and green/blue are mid."""
+        pixels = render_plane("vertex_tangent", background=False)
+        centre = pixels[HEIGHT // 2, WIDTH // 2, :3]
+        self.assertEqual(int(centre[0]), 255, "tangent x should map to 1.0")
+        for index in (1, 2):
+            self.assertLessEqual(abs(int(centre[index]) - 128), 1)
+        # The shipped assets have no tangents, so a tangentless draw must fall
+        # back to the documented placeholder instead of printing whatever the
+        # zero filled vertex slot happens to encode with the sign bit set.
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        bare = _fake.cube_geometry(cluster=21, half=0.7, with_tangents=False)
+        self.assertIsNone(bare.tangents)
+        item = RenderItem(
+            geo=_STATE["renderer"].geometry_cache.upload(bare, ident),
+            node=21, cluster=21,
+        )
+        fallback = render_plane(
+            "vertex_tangent", background=False, items=[item],
+            camera=camera_util.fit_view(bare.bounds, WIDTH / HEIGHT)[:3],
+        )
+        flat = fallback[HEIGHT // 2, WIDTH // 2, :3].tolist()
+        # 0.5 maps to 127 or 128 depending on the rounding rule of the format
+        # conversion, so the placeholder is checked with one LSB of slack.
+        self.assertTrue(
+            all(abs(value - 128) <= 1 for value in flat),
+            "unexpected tangent placeholder: %s" % flat,
+        )
+        self.assertNotEqual(flat, centre.tolist(), "the has_tangent flag was ignored")
+
+    def test_vertex_color_channel_carries_geometry_colors(self):
+        """A color ramp in the geometry must show up; a constant must not vary."""
+        flat = render_plane("vertex_color", background=False)
+        flat_centre = flat[HEIGHT // 2, WIDTH // 2, :3]
+        self.assertEqual(flat_centre.tolist(), [255, 255, 255])
+
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        ramp = _fake.uv_plane_geometry(cluster=13, color_ramp=True,
+                                       half_x=WIDTH / HEIGHT, half_y=1.0)
+        item = RenderItem(
+            geo=_STATE["renderer"].geometry_cache.upload(ramp, ident), node=13, cluster=13
+        )
+        graded = render_plane("vertex_color", background=False, items=[item])
+        left = graded[HEIGHT // 2, 8, :3].astype(np.int16)
+        right = graded[HEIGHT // 2, WIDTH - 9, :3].astype(np.int16)
+        self.assertLess(int(left[0]), 40, "left edge red should be near 0: %s" % left)
+        self.assertGreater(int(right[0]), 215, "right edge red should be near 255: %s" % right)
+        for index in (0, 1):
+            self.assertLessEqual(abs(int(graded[HEIGHT // 2, WIDTH // 2, index]) - 128), 3)
+        # blue is constant 0.5 across the ramp
+        self.assertLessEqual(abs(int(right[2]) - 128), 2)
+
+    def test_uv_channels_follow_the_documented_formula(self):
+        """Decision 11: rgb = (u, v, 0) times a checkerboard of uv * N."""
+        scale = channels.UV_CHECKER_SCALE
+        dark = channels.UV_CHECKER_DARK
+        self.assertEqual(scale, 8.0, "the shared constant moved without a decision")
+        row = HEIGHT // 2
+        column = WIDTH // 2
+        for name in (channels.UV0, channels.UV3):
+            pixels = render_plane(name, background=False)
+            covered = pixels[..., 3] > 0
+            self.assertGreater(
+                int(np.count_nonzero(covered)), WIDTH * HEIGHT // 2,
+                "%s painted almost nothing" % name,
+            )
+            self.assertEqual(
+                int(np.count_nonzero(pixels[..., 2][covered] > 1)), 0,
+                "%s must keep blue at zero" % name,
+            )
+            # The plane fills the frame and carries uv 0..1 corner to corner, so
+            # texel (x, y) holds u = (x + 0.5) / W and v = 1 - (y + 0.5) / H.
+            xs = np.arange(4, WIDTH - 4)
+            u = (xs + 0.5) / float(WIDTH)
+            v_row = 1.0 - (row + 0.5) / float(HEIGHT)
+            parity = (
+                np.floor(u * scale).astype(np.int64)
+                + int(math.floor(v_row * scale))
+            ) % 2
+            checker = np.where(parity == 0, 1.0, dark)
+            self.assertEqual(sorted(set(parity.tolist())), [0, 1],
+                             "%s did not alternate cells" % name)
+            want_r = 255.0 * u * checker
+            got_r = pixels[row, xs, 0].astype(np.float64)
+            self.assertLessEqual(
+                int(np.max(np.abs(got_r - want_r))), 2,
+                "%s red lane: max error %d px against (u, v, 0) * checker"
+                % (name, int(np.max(np.abs(got_r - want_r)))),
+            )
+            ys = np.arange(4, HEIGHT - 4)
+            v_col = 1.0 - (ys + 0.5) / float(HEIGHT)
+            parity_col = (
+                int(math.floor((column + 0.5) / float(WIDTH) * scale))
+                + np.floor(v_col * scale).astype(np.int64)
+            ) % 2
+            want_g = 255.0 * v_col * np.where(parity_col == 0, 1.0, dark)
+            got_g = pixels[ys, column, 1].astype(np.float64)
+            self.assertLessEqual(
+                int(np.max(np.abs(got_g - want_g))), 2,
+                "%s green lane: max error %d px" % (name, int(np.max(np.abs(got_g - want_g)))),
+            )
+        # One formula for all four sets: the plane repeats a single uv map, so
+        # every set has to produce the identical image.
+        frames = {}
+        for name in channels.UV_CHANNELS:
+            frames[name] = render_plane(name, background=False)
+        for name in channels.UV_CHANNELS[1:]:
+            self.assertTrue(
+                np.array_equal(frames[channels.UV0], frames[name]),
+                "%s differs from uv0 on identical uv data" % name,
+            )
+
+    def test_base_color_channel_uses_the_material_constant(self):
+        """Without a base color map the channel is the material color."""
+        color = (0.85, 0.55, 0.35, 1.0)
+        materials = _fake.material_table(count=1, color=color)
+        pixels = render_plane("base_color", background=False, materials=materials)
+        centre = pixels[HEIGHT // 2, WIDTH // 2, :3].astype(np.int16)
+        want = np.round(np.array(color[:3]) * 255.0).astype(np.int16)
+        self.assertLessEqual(
+            int(np.max(np.abs(centre - want))), 1,
+            "base_color %s, expected %s" % (centre.tolist(), want.tolist()),
+        )
+        other = render_plane(
+            "base_color", background=False,
+            materials=_fake.material_table(count=1, color=(0.1, 0.9, 0.2, 1.0)),
+        )
+        self.assertFalse(np.array_equal(centre, other[HEIGHT // 2, WIDTH // 2, :3]))
+
+    def test_detailed_normal_falls_back_without_a_map(self):
+        """No normal map must degrade to plain shading, never to black."""
+        detailed = render_plane("detailed_normal", background=False)
+        shade = render_plane("shade", background=False)
+        self.assertTrue(
+            np.array_equal(detailed, shade),
+            "detailed_normal without a map should equal shade",
+        )
+        centre = detailed[HEIGHT // 2, WIDTH // 2, :3]
+        self.assertGreater(int(centre.sum()), 300, "degraded channel drew black")
+
+    def test_detailed_normal_uses_a_real_normal_map(self):
+        """A generated normal map must perturb the lighting."""
+        path = _write_normal_map(_STATE.get("tmpdir"))
+        materials = _fake.material_table(count=1, normal_map_path=path)
+        plain = render_plane("detailed_normal", background=False,
+                             materials=_STATE["default_materials"])
+        perturbed = render_plane("detailed_normal", background=False, materials=materials)
+        self.assertFalse(
+            np.array_equal(plain, perturbed),
+            "binding a normal map changed nothing in detailed_normal",
+        )
+        changed = int(np.count_nonzero(np.any(plain != perturbed, axis=2)))
+        self.assertGreater(
+            changed, WIDTH * HEIGHT * 0.05,
+            "only %d pixels changed, the map is not being sampled" % changed,
+        )
+        entry = _STATE["renderer"].material_library.entry(0)
+        self.assertIsNotNone(entry, "the material table produced no entry 0")
+        self.assertTrue(
+            entry.has_normal_map,
+            "the frame changed but the normal map flag is off: %s" % entry.notes,
+        )
+        self.assertFalse(
+            entry.has_base_color_map,
+            "a normal map must not be reported as a base color map",
+        )
+        self.assertGreaterEqual(
+            int(np.unique(perturbed[..., :3].reshape(-1, 3), axis=0).shape[0]), 2,
+            "the perturbed frame is a single flat color",
+        )
+        interior = perturbed[HEIGHT // 2, WIDTH // 4:WIDTH - WIDTH // 4]
+        self.assertEqual(int(interior[..., 3].min()), 255, "the map clipped geometry")
+        self.assertEqual(int(plain[HEIGHT // 2, WIDTH // 2, 0]), int(plain[..., 0].max()))
+
+    # -- alpha clipping ---------------------------------------------------
+
+    def test_alpha_clip_thresholds_are_monotonic(self):
+        """Raising the threshold must discard strictly more pixels."""
+        ramp = _alpha_ramp_geometry()
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        item = RenderItem(
+            geo=_STATE["renderer"].geometry_cache.upload(ramp, ident),
+            node=14, cluster=14,
+        )
+        counts = []
+        for clip in (0.1, 0.333, 0.9):
+            pixels = render_plane(
+                "shade", background=False, items=[item],
+                materials=_fake.material_table(count=1, alpha_clip=clip),
+            )
+            discarded = int(np.count_nonzero(pixels[..., 3] == 0))
+            counts.append(discarded)
+        self.assertLess(counts[0], counts[1], "0.1 vs 0.333: %s" % counts)
+        self.assertLess(counts[1], counts[2], "0.333 vs 0.9: %s" % counts)
+        # The frame level default only applies when the material has none.
+        fallback = render_plane(
+            "shade", background=False, items=[item],
+            materials=_fake.material_table(count=1, alpha_clip=0.0),
+            alpha_clip=0.9,
+        )
+        self.assertEqual(
+            int(np.count_nonzero(fallback[..., 3] == 0)), counts[2],
+            "material alpha_clip 0 should fall back to the frame threshold",
+        )
+
+    def test_alpha_clip_only_applies_to_the_material_channels(self):
+        """Confirmed decisions: attribute channels ignore the clip threshold.
+
+        ``shade``, ``base_color`` and ``detailed_normal`` read a material map, so
+        they discard fragments under the threshold. ``vertex_normal``,
+        ``vertex_tangent``, ``vertex_color`` and ``uv0..uv3`` are diagnostics and
+        must paint every covered pixel fully, otherwise a clipped asset hides its
+        own attributes.
+        """
+        ramp = _alpha_ramp_geometry(cluster=15)
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        item = RenderItem(
+            geo=_STATE["renderer"].geometry_cache.upload(ramp, ident),
+            node=15, cluster=15,
+        )
+        materials = _fake.material_table(count=1, alpha_clip=0.0)
+        cleared = {}
+        for name in ("shade", "base_color", "detailed_normal", "vertex_normal",
+                     "vertex_color", "uv0"):
+            pixels = render_plane(
+                name, background=False, items=[item], materials=materials,
+                alpha_clip=0.9,
+            )
+            cleared[name] = int(np.count_nonzero(pixels[..., 3] == 0))
+        for name in ("shade", "base_color", "detailed_normal"):
+            self.assertGreater(
+                cleared[name], 100,
+                "%s must clip: %s" % (name, cleared),
+            )
+        for name in ("vertex_normal", "vertex_color", "uv0"):
+            self.assertEqual(
+                cleared[name], 0,
+                "%s must ignore alpha clipping: %s" % (name, cleared),
+            )
+
+    def test_vertex_color_modes_switch_the_encoding(self):
+        """``set_vertex_color_mode`` toggles raw and semantic without a reload."""
+        renderer = _STATE["renderer"]
+        self.assertEqual(renderer.vertex_color_mode(), "raw", "default is raw")
+        self.assertEqual(channels.color_modes(), ["raw", "semantic"])
+        with self.assertRaises(ValueError):
+            renderer.set_vertex_color_mode("luminance")
+        self.assertEqual(renderer.vertex_color_mode(), "raw")
+        kwargs = dict(
+            background=False,
+            items=[_STATE["cube_item"]],
+            camera=_STATE["cube_camera"],
+        )
+        try:
+            raw = render_plane("vertex_color", **kwargs)
+            self.assertEqual(renderer.stats()["vertex_color_mode"], "raw")
+            renderer.set_vertex_color_mode("semantic")
+            self.assertEqual(renderer.vertex_color_mode(), "semantic")
+            semantic = render_plane("vertex_color", **kwargs)
+            self.assertEqual(renderer.stats()["vertex_color_mode"], "semantic")
+        finally:
+            renderer.set_vertex_color_mode("raw")
+        restored = render_plane("vertex_color", **kwargs)
+        self.assertEqual(raw.shape, semantic.shape)
+        self.assertEqual(semantic.shape, (HEIGHT, WIDTH, 4))
+        covered = raw[..., 3] > 0
+        self.assertGreater(int(np.count_nonzero(covered)), 2000, "the cube did not draw")
+        # Every pixel the geometry reaches stays fully opaque in both modes: the
+        # alpha channel is coverage here, not the stored vertex alpha.
+        self.assertEqual(int(np.count_nonzero(raw[..., 3][covered] < 255)), 0)
+        self.assertEqual(int(np.count_nonzero(semantic[..., 3][covered] < 255)), 0)
+        changed = int(np.count_nonzero(np.any(raw != semantic, axis=2) & covered))
+        self.assertGreater(changed, 200, "the semantic mode changed nothing")
+        self.assertEqual(
+            int(np.count_nonzero((raw[..., 3] > 0) != (semantic[..., 3] > 0))), 0,
+            "the modes disagreed about which pixels the geometry covers",
+        )
+        self.assertTrue(
+            np.array_equal(restored, raw), "raw did not restore the exact frame",
+        )
+
+    def test_backend_and_overlay_capability_tables(self):
+        """The UI builds its toggles from these, so they must be honest lists."""
+        backends = channels.voxel_backends()
+        self.assertIsInstance(backends, list)
+        self.assertIn("boxes", backends)
+        for name in backends:
+            self.assertTrue(name.isascii() and name, "backend name is not usable")
+        # A backend that cannot run must not be advertised: voxel_compute.py is
+        # not part of this deliverable, so only boxes may appear.
+        self.assertFalse(
+            "compute" in backends and not os.path.isfile(
+                os.path.join(_ROOT, "atreeviewer", "render", "voxel_compute.py")
+            ),
+            "compute was advertised without a module behind it",
+        )
+        layers = channels.debug_layers()
+        self.assertEqual(
+            layers,
+            ["bvh_box", "lod_sphere", "cluster_bounds", "mip_label", "selection_hull"],
+            "the overlay layer names are public API",
+        )
+        self.assertEqual(layers, channels.debug_layers(), "the order must be stable")
+
+    # -- voxel expansion --------------------------------------------------
+
+    def test_voxel_box_expansion(self):
+        """Counts and centres must follow the contract brick formula."""
+        bricks = [((0, 0, 0), [(0, 0, 0), (1, 0, 0)]), ((0, 2, 0), [(0, 0, 0)])]
+        geo = _fake.brick_voxel_geometry(cluster=99, lod_error=0.25, bricks=bricks)
+        positions, indices = voxel_boxes(geo)
+        voxel_count = sum(len(offsets) for _origin, offsets in bricks)
+        self.assertEqual(positions.shape, (voxel_count * VERTS_PER_VOXEL, 3))
+        self.assertEqual(indices.shape, (voxel_count * INDICES_PER_VOXEL,))
+        self.assertEqual(indices.dtype, np.uint32)
+        self.assertLess(int(indices.max()), positions.shape[0])
+        self.assertEqual(indices.size // 3, voxel_count * TRIS_PER_VOXEL)
+
+        centres = []
+        for origin, offsets in bricks:
+            for (x, y, z) in offsets:
+                centres.append(
+                    (np.array(origin, np.float32) + np.array([x, y, z], np.float32) + 0.5)
+                    * np.float32(0.25)
+                )
+        for index, centre in enumerate(centres):
+            block = positions[index * VERTS_PER_VOXEL:(index + 1) * VERTS_PER_VOXEL]
+            got = block.mean(axis=0)
+            self.assertLess(
+                float(np.max(np.abs(got - centre))), 1.0e-5,
+                "voxel %d centre %s, expected %s" % (index, got.tolist(), centre.tolist()),
+            )
+            # Box edge length equals lod_error in every axis.
+            extent = block.max(axis=0) - block.min(axis=0)
+            self.assertLess(float(np.max(np.abs(extent - 0.25))), 1.0e-5)
+
+    def test_voxel_cluster_renders_and_matches_mesh(self):
+        """A voxel cluster must draw with the same channel semantics.
+
+        The background is switched off so ``alpha > 0`` really means "this texel
+        was written by the geometry". With the gradient enabled every empty
+        pixel carries alpha 1 and the mask would select the background instead.
+        """
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        # A solid 2x2x2 block reads better than DEFAULT_BRICKS here: the shared
+        # fake cluster is deliberately sparse, so a coverage fraction would have
+        # to be tuned to the spread of the brick origins instead of the pipeline.
+        offsets = [
+            (x, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)
+        ]
+        dense = _fake.brick_voxel_geometry(
+            cluster=22, lod_error=0.12, bricks=[((0, 0, 0), offsets)]
+        )
+        self.assertEqual(dense.positions.shape[0], 8)
+        item = RenderItem(
+            geo=_STATE["renderer"].geometry_cache.upload(dense, ident),
+            node=22, cluster=22,
+        )
+        scene = [item]
+        camera = camera_util.fit_view(dense.bounds, WIDTH / HEIGHT)[:3]
+        pixels = self._render_scene(scene, camera, channel="shade",
+                                    background=False)
+        painted = pixels[..., 3] > 0
+        self.assertGreater(
+            int(painted.sum()), WIDTH * HEIGHT * 0.25,
+            "the fitted voxel cluster covered only %d pixels" % int(painted.sum()),
+        )
+        self.assertLess(
+            int(painted.sum()), WIDTH * HEIGHT,
+            "the voxels covered the whole frame, the camera is not fitted",
+        )
+        normals = self._render_scene(scene, camera,
+                                     channel="vertex_normal", background=False)
+        # The fake voxel attribute is a flat +Z normal, so every drawn texel is
+        # the same color, which also proves the attributes survived expansion.
+        values = np.unique(normals[painted][:, :3], axis=0)
+        self.assertEqual(
+            int(values.shape[0]), 1, "voxel normals vary: %s" % values[:4].tolist()
+        )
+        self.assertTrue(all(abs(int(v) - 128) <= 1 for v in values[0][:2]))
+        self.assertEqual(int(values[0][2]), 255)
+        # The shared sparse cluster from setUpModule must draw too, because the
+        # scene shots depend on it.
+        sparse = self._render_scene([_STATE["voxel_item"]], _STATE["voxel_camera"],
+                                    channel="vertex_normal", background=False)
+        self.assertGreater(
+            int(np.count_nonzero(sparse[..., 3] > 0)), 1000,
+            "the sparse DEFAULT_BRICKS cluster did not draw",
+        )
+        # The same cluster drawn in another channel must own the same pixels,
+        # otherwise box expansion is only partially wired into the pipeline.
+        for channel in ("base_color", "vertex_color", "uv0"):
+            other = self._render_scene(scene, camera, channel=channel,
+                                       background=False)
+            self.assertEqual(
+                int(np.count_nonzero(other[..., 3] > 0)), int(painted.sum()),
+                "channel %s changed the covered pixel count of the voxel cluster"
+                % channel,
+            )
+
+    # -- timing, sizing, lifetime ----------------------------------------
+
+    def test_last_frame_ms_positive_and_grows_with_work(self):
+        renderer = _STATE["renderer"]
+        small = [_STATE["cube_item"]]
+        large = [_STATE["cube_item"], _STATE["voxel_item"]] * 24
+        self.assertGreater(_time_frames(renderer, small, 5), 0.0)
+        # A single cluster of the same size as the small scene: same draw count,
+        # so the first number is a real duration and not a stub.
+        small_ms = _median_frame_ms(renderer, small)
+        large_ms = _median_frame_ms(renderer, large)
+        self.assertGreater(
+            large_ms, small_ms,
+            "%d draws did not cost more than 1: %.3f vs %.3f ms"
+            % (len(large), large_ms, small_ms),
+        )
+        self.assertGreater(renderer.last_frame_ms(), 0.0)
+        self.assertGreaterEqual(renderer.last_submit_ms(), 0.0)
+        self.assertGreater(renderer.frame_count, 0)
+
+    def test_resize_still_renders(self):
+        renderer = _STATE["renderer"]
+        renderer.set_channel("shade")
+        renderer.set_items([_STATE["cube_item"]])
+        renderer.set_camera(*_STATE["cube_camera"])
+        before = offscreen.render_to_array(renderer)
+        self.assertEqual(before.shape, (HEIGHT, WIDTH, 4))
+        # Widths that are not multiples of 64 force readback row padding.
+        for width, height in ((97, 61), (64, 64), (320, 240)):
+            renderer.resize(width, height)
+            pixels = offscreen.render_to_array(renderer)
+            self.assertEqual(pixels.shape, (height, width, 4))
+            self.assertGreater(
+                int(np.count_nonzero(np.any(pixels != pixels[0, 0], axis=2))), 0,
+                "frame at %dx%d is a single flat color" % (width, height),
+            )
+            self.assertGreater(renderer.last_frame_ms(), 0.0)
+        renderer.resize(WIDTH, HEIGHT)
+        after = offscreen.render_to_array(renderer)
+        self.assertEqual(before.tobytes(), after.tobytes(),
+                         "resizing back did not restore the frame")
+
+    def test_idle_frame_is_not_cleared(self):
+        """Reading twice without re-rendering must return the same image."""
+        renderer = _STATE["renderer"]
+        renderer.set_items([_STATE["cube_item"]])
+        renderer.set_camera(*_STATE["cube_camera"])
+        renderer.set_channel("shade")
+        first = offscreen.render_to_array(renderer)
+        second = offscreen.render_to_array(renderer, present=False)
+        self.assertEqual(first.tobytes(), second.tobytes())
+
+    def test_dispose_releases_and_rejects_later_frames(self):
+        device = _STATE["renderer"]._device
+        orphan = ViewerRenderer(device, "rgba8unorm", 64, 64)
+        orphan.set_items([_STATE["cube_item"]])
+        orphan.render()
+        orphan.dispose()
+        orphan.dispose()  # idempotent
+        with self.assertRaises(RuntimeError):
+            orphan.render()
+        # The shared renderer must survive the orphan's teardown.
+        self.assertGreater(offscreen.render_to_array(_STATE["renderer"]).size, 0)
+
+    def test_unknown_channel_is_rejected(self):
+        with self.assertRaises(KeyError):
+            channels.channel_code("nope")
+        with self.assertRaises(KeyError):
+            _STATE["renderer"].set_channel("nope")
+
+    def test_geometry_cache_reuses_uploads(self):
+        """Same geometry and transform must reuse the buffers, new transform may not."""
+        renderer = _STATE["renderer"]
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        stats = renderer.geometry_cache.stats()
+        uploads, entries, hits = stats["uploads"], stats["entries"], stats["hits"]
+        self.assertGreater(entries, 0, "setUpModule uploaded nothing")
+        again = renderer.geometry_cache.upload(_STATE["cube"], ident)
+        after = renderer.geometry_cache.stats()
+        self.assertIs(again, _STATE["cube_item"].geo)
+        self.assertEqual(after["uploads"], uploads, "a cache hit counted as an upload")
+        self.assertEqual(after["entries"], entries)
+        self.assertEqual(after["hits"], hits + 1)
+        moved = np.diag([2.0, 2.0, 2.0, 1.0]).astype(np.float32)
+        other = renderer.geometry_cache.upload(_STATE["cube"], moved)
+        self.assertIsNot(other, again)
+        after = renderer.geometry_cache.stats()
+        self.assertEqual(after["uploads"], uploads + 1)
+        self.assertEqual(after["entries"], entries + 1)
+        expect_bytes = int(_STATE["cube"].positions.shape[0]) * VERTEX_STRIDE
+        self.assertEqual(
+            after["vertex_bytes"] - stats["vertex_bytes"], expect_bytes,
+            "vertex_bytes must account for the packed stride, not the raw xyz",
+        )
+        # release(geo) without a transform drops every entry for that geometry,
+        # so both cube entries go and the live entry count falls below the start.
+        renderer.geometry_cache.release(_STATE["cube"])
+        final = renderer.geometry_cache.stats()
+        self.assertEqual(final["entries"], entries - 1)
+        self.assertEqual(final["uploads"], uploads + 1, "release must not re-upload")
+        fresh = renderer.geometry_cache.upload(_STATE["cube"], ident)
+        self.assertIsNot(fresh, again, "the released entry was not really dropped")
+        # The release above destroyed the buffers the shared item points at, so
+        # hand the live entry back. Without this every later case (name order)
+        # that draws _STATE["cube_item"] renders an empty frame.
+        _STATE["cube_item"].geo = fresh
+        drawn = render_plane(
+            "vertex_color", background=False, items=[_STATE["cube_item"]],
+            camera=_STATE["cube_camera"],
+        )
+        self.assertGreater(
+            int(np.count_nonzero(drawn[..., 3] > 0)), 2000,
+            "the restored cube item does not draw after re-upload",
+        )
+
+    def test_geometry_cache_detects_a_recycled_id(self):
+        """A reused address must not inherit another geometry's buffers.
+
+        The cache key contains ``id(geo)``, and CPython hands the same address
+        to the next object as soon as the old one is collected, so an entry has
+        to prove it still belongs to the object being uploaded. Waiting for the
+        allocator to repeat an address is not reproducible, so the test
+        installs the collision itself: the buffers of a dead geometry are put
+        under the live geometry's key, and ``upload`` must refuse them.
+        """
+        cache = _STATE["renderer"].geometry_cache
+        ident = np.eye(4, dtype=np.float32)
+        victim = _fake.cube_geometry(cluster=41, half=0.5)
+        entry = cache.upload(victim, ident)
+        self.assertEqual(entry.cluster, 41)
+        key = (id(victim), ident.tobytes())
+        self.assertIn(key, cache._entries, "the upload did not register a key")
+
+        heir = _fake.cube_geometry(cluster=42, half=0.25)
+        before = cache.stats()
+        cache._entries[(id(heir), ident.tobytes())] = entry
+        try:
+            again = cache.upload(heir, ident)
+        finally:
+            cache.release(heir)
+        self.assertIsNot(again, entry, "the cache served the dead geometry buffers")
+        self.assertEqual(again.cluster, 42)
+        self.assertEqual(again.vertex_count, heir.positions.shape[0])
+        self.assertLess(
+            float(again.bounds[1][0]), float(entry.bounds[1][0]),
+            "the new entry kept the wider bounds of the dead geometry",
+        )
+        after = cache.stats()
+        self.assertEqual(after["stale"], before["stale"] + 1)
+        self.assertEqual(after["uploads"], before["uploads"] + 1)
+        self.assertEqual(after["hits"], before["hits"], "a stale hit must count as a miss")
+        # release(heir) must not touch the entry that still belongs to another
+        # object under a different key.
+        self.assertEqual(after["entries"], before["entries"])
+        self.assertIn(key, cache._entries, "release dropped an unrelated entry")
+        cache.release(victim)
+        self.assertNotIn(key, cache._entries, "the original entry must be droppable")
+        self.assertEqual(
+            cache.stats()["entries"], before["entries"] - 1,
+            "the entry count after releasing both cubes is wrong",
+        )
+
+    def test_device_and_channel_helpers(self):
+        self.assertEqual(
+            channels.channel_name(channels.channel_code("uv2")), channels.UV2
+        )
+        flags = _fake.FakeResourceFlags(num_tex_coords=1)
+        described = channels.describe_channels(flags)
+        self.assertEqual([item["name"] for item in described], channels.ALL_CHANNELS)
+        self.assertEqual(
+            [item["name"] for item in described if item["available"]],
+            channels.available_channels(flags),
+        )
+        hidden = [item for item in described if not item["available"]]
+        self.assertTrue(all(item["reason"] for item in hidden),
+                        "an unavailable channel must say why")
+
+    def test_device_describe_reports_the_environment(self):
+        """``describe()`` feeds the CLI ``stats`` command, so it must be honest.
+
+        Every value has to be JSON friendly and ASCII, and a limit the runtime
+        does not expose must come back as None. Reporting an unreported limit as
+        zero would tell a caller that no index buffer is allowed.
+        """
+        info = device_util.describe()
+        dev = device_util.get_device()[1]
+        for key in ("summary", "backend", "device", "vendor", "adapter_type"):
+            self.assertIsInstance(info[key], str)
+            self.assertTrue(info[key].isascii(), "%s is not ASCII" % key)
+        self.assertTrue(info["summary"], "no adapter summary was reported")
+        self.assertIn(info["backend"], ("Vulkan", "D3D12", "Metal", "GL", "OpenGL"))
+        self.assertIsInstance(info["features"], list)
+        self.assertGreater(len(info["features"]), 0)
+        self.assertTrue(all(isinstance(f, str) and f.isascii() for f in info["features"]))
+        self.assertIsInstance(info["requested_features"], list)
+        limits = info["limits"]
+        self.assertIn("max_texture_dimension_2d", limits)
+        self.assertGreaterEqual(limits["max_texture_dimension_2d"], 2048)
+        self.assertGreaterEqual(limits["max_storage_buffer_binding_size"], 1 << 20)
+        reported = dict(dev.limits)
+        for name, value in limits.items():
+            if name.replace("_", "-") not in reported:
+                self.assertIsNone(
+                    value, "%s is not exposed by this runtime and must not be a zero"
+                    % name
+                )
+        # The snake_case and kebab-case spellings must read the same limit.
+        self.assertEqual(
+            device_util.limit(dev, "max_bind_groups"),
+            device_util.limit(dev, "max-bind-groups"),
+        )
+        self.assertEqual(
+            device_util.limit(dev, "not-a-limit", 7), 7,
+            "an unknown limit must fall back to the caller default",
+        )
+
+    # -- availability table ------------------------------------------------
+
+    def test_available_channels_hides_what_the_asset_lacks(self):
+        """The shipped assets have no tangents, no colors and only UV0."""
+        shipped = _fake.FakeResourceFlags(
+            has_tangents=False, has_vertex_colors=False, num_tex_coords=1
+        )
+        got = channels.available_channels(shipped)
+        self.assertNotIn(channels.VERTEX_TANGENT, got)
+        self.assertNotIn(channels.VERTEX_COLOR, got)
+        self.assertNotIn(channels.UV1, got)
+        self.assertIn(channels.UV0, got)
+        for always in (channels.SHADE, channels.VERTEX_NORMAL, channels.BASE_COLOR,
+                       channels.DETAILED_NORMAL):
+            self.assertIn(always, got)
+        self.assertEqual(got, channels.available_channels(shipped))  # stable order
+
+        full = _fake.FakeResourceFlags(
+            has_tangents=True, has_vertex_colors=True, num_tex_coords=4
+        )
+        self.assertEqual(channels.available_channels(full), channels.ALL_CHANNELS)
+
+        two = _fake.FakeResourceFlags(
+            has_tangents=True, has_vertex_colors=False, num_tex_coords=2
+        )
+        self.assertEqual(
+            channels.available_channels(two),
+            [name for name in channels.ALL_CHANNELS
+             if name not in (channels.VERTEX_COLOR, channels.UV2, channels.UV3)],
+        )
+
+        # A plain dict must work too, so the CLI can pass raw json.
+        self.assertEqual(
+            channels.available_channels(
+                {"has_tangents": True, "has_vertex_colors": True, "num_tex_coords": 4}
+            ),
+            channels.ALL_CHANNELS,
+        )
+
+    # -- no Qt ------------------------------------------------------------
+
+    def test_render_package_needs_no_qt(self):
+        """``import atreeviewer.render.renderer`` must not pull Qt in."""
+        import subprocess
+
+        python = sys.executable
+        code = (
+            "import sys; import atreeviewer.render.renderer as r; "
+            "qt = [m for m in sys.modules if 'PySide' in m or 'PyQt' in m]; "
+            "print(len(qt), bool(r.ViewerRenderer))"
+        )
+        env = dict(os.environ)
+        env["PYTHONPATH"] = _ROOT + os.pathsep + env.get("PYTHONPATH", "")
+        result = subprocess.run(
+            [python, "-c", code], cwd=_ROOT, env=env,
+            capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-800:])
+        self.assertEqual(result.stdout.strip(), "0 True", result.stdout + result.stderr)
+
+    def test_offscreen_module_has_no_canvas_dependency(self):
+        import subprocess
+
+        code = (
+            "import sys; from atreeviewer.render import offscreen; "
+            "bad = [m for m in sys.modules if 'rendercanvas' in m or 'PySide' in m]; "
+            "print(len(bad))"
+        )
+        env = dict(os.environ)
+        env["PYTHONPATH"] = _ROOT + os.pathsep + env.get("PYTHONPATH", "")
+        result = subprocess.run(
+            [python_executable(), "-c", code], cwd=_ROOT, env=env,
+            capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-800:])
+        self.assertEqual(result.stdout.strip(), "0", result.stdout + result.stderr)
+
+    # -- shader diagnostics ----------------------------------------------
+
+    def test_shader_compile_error_is_captured(self):
+        """A broken wgsl source raises ShaderCompileError with one ASCII line."""
+        original = renderer_module.read_shader
+        renderer_module.read_shader = lambda name: (
+            original("background") + "\nfn broken() -> f32 { return not_a_symbol; }\n"
+        )
+        try:
+            with self.assertRaises(ShaderCompileError) as caught:
+                ViewerRenderer(_STATE["renderer"]._device, "rgba8unorm", 32, 32)
+        finally:
+            renderer_module.read_shader = original
+        message = str(caught.exception)
+        # The capture is deliberately one ASCII line: wgpu reports validation
+        # errors as multi line blocks with backslash paths and non ASCII bytes,
+        # and the CLI prints this straight to a terminal.
+        self.assertNotIn("\n", message, "the error was not collapsed to one line")
+        self.assertIn("not_a_symbol", message, "the parser detail was dropped")
+        self.assertIn("background", message, "the failing shader is not named")
+        self.assertTrue(message.isascii(), "error message is not ASCII: %r" % message)
+        self.assertLessEqual(len(message), 600, "the message is not bounded")
+
+    def test_non_ascii_shader_source_is_reported(self):
+        from atreeviewer.render.renderer import ShaderSourceError
+
+        # Written with escapes: the worktree rule is that every source file is
+        # pure ASCII, so the offending bytes have to be spelled out.
+        original = renderer_module.common_source
+        renderer_module.common_source = (
+            lambda: "fn x() -> f32 { return 1.0; } " + chr(0xE9) + chr(0x20AC) + " end"
+        )
+        try:
+            with self.assertRaises(ShaderSourceError):
+                renderer_module.read_shader("background")
+        finally:
+            renderer_module.common_source = original
+
+    def test_all_shaders_are_pure_ascii(self):
+        shader_dir = renderer_module.SHADER_DIR
+        names = sorted(
+            name for name in os.listdir(shader_dir) if name.endswith(".wgsl")
+        )
+        self.assertEqual(
+            names,
+            ["background.wgsl", "common.wgsl", "mesh.wgsl", "voxel.wgsl"],
+        )
+        for name in names:
+            with open(os.path.join(shader_dir, name), "rb") as handle:
+                raw = handle.read()
+            try:
+                raw.decode("ascii")
+            except UnicodeDecodeError as exc:
+                self.fail("%s is not pure ASCII at byte %d" % (name, exc.start))
+            self.assertIn(b"@", raw, "%s declares no bindings" % name)
+
+    # -- artifacts --------------------------------------------------------
+
+    def test_offscreen_pngs_are_written(self):
+        """Produce the acceptance images and assert what each one proves.
+
+        The scene is ``_fake.fake_scene()``: a mesh cube translated to -X and a
+        voxel cluster standing at the origin, so one frame contains both
+        representations the contract requires. Four images are written into the
+        gitignored ``cache/shots`` directory; the assertions below are the ones
+        quoted in the handoff, and each is tied to a contract rule rather than
+        to a stored reference image.
+        """
+        out = os.path.join(_ROOT, "cache", "shots")
+        os.makedirs(out, exist_ok=True)
+        renderer = _STATE["renderer"]
+        geos, transforms, materials, _flags = _fake.fake_scene()
+        items = [
+            RenderItem(
+                geo=renderer.geometry_cache.upload(geo, matrix),
+                node=index + 1,
+                cluster=geo.cluster,
+            )
+            for index, (geo, matrix) in enumerate(zip(geos, transforms))
+        ]
+        camera = camera_util.fit_view(
+            _fake.transformed_bounds(geos, transforms), WIDTH / HEIGHT
+        )[:3]
+
+        # Which pixels belong to which representation, established by drawing
+        # each alone with the background off. The combined frame must then be
+        # exactly the union, which is what proves both items reached the pass.
+        solo = {}
+        for label, item in (("cube", items[0]), ("voxels", items[1])):
+            solo[label] = self._render_scene(
+                [item], camera, channel="shade", background=False, materials=materials
+            )
+        cube_mask = solo["cube"][..., 3] > 0
+        voxel_mask = solo["voxels"][..., 3] > 0
+        self.assertGreater(int(cube_mask.sum()), 4000, "the cube drew almost nothing")
+        self.assertGreater(int(voxel_mask.sum()), 300, "the voxel cluster drew nothing")
+
+        written = []
+        frames = {}
+        objects = {}
+        for channel in ("shade", "uv0", "base_color", "vertex_color"):
+            # Two passes per channel: one without the background so the alpha
+            # channel really is a coverage mask, and the shot itself with the
+            # gradient on. The object pixels must be identical in both, which is
+            # the only way to see that the background pass leaves them alone.
+            bare = self._render_scene(
+                items, camera, channel=channel, background=False, materials=materials
+            )
+            pixels = self._render_scene(
+                items, camera, channel=channel, background=True, materials=materials
+            )
+            path = offscreen.save_png(pixels, os.path.join(out, "%s.png" % channel))
+            self.assertTrue(os.path.isfile(path))
+            self.assertGreater(os.path.getsize(path), 500, path)
+            written.append(path)
+            frames[channel] = pixels
+            objects[channel] = bare
+            covered = bare[..., 3] > 0
+            self.assertEqual(
+                int(np.count_nonzero(covered ^ (cube_mask | voxel_mask))), 0,
+                "%s: the two items together did not cover the union of their parts"
+                % channel,
+            )
+            inside = np.any(bare != pixels, axis=2) & covered
+            self.assertEqual(
+                int(np.count_nonzero(inside)), 0,
+                "%s: the background pass changed a geometry pixel" % channel,
+            )
+            self.assertEqual(
+                int(np.count_nonzero(pixels[..., 3] > 0)), WIDTH * HEIGHT,
+                "%s: with the background on nothing may stay transparent" % channel,
+            )
+
+        shade = frames["shade"]
+        # 1. gradient endpoints, verbatim from contract section 4.
+        self.assertLessEqual(
+            int(np.max(np.abs(shade[0, WIDTH // 2, :3].astype(np.int16) - SKY_TOP))),
+            LSB_TOLERANCE, "the shot lost the sky end of the gradient",
+        )
+        self.assertLessEqual(
+            int(np.max(np.abs(shade[-1, WIDTH // 2, :3].astype(np.int16) - GROUND_BOTTOM))),
+            LSB_TOLERANCE, "the shot lost the ground end of the gradient",
+        )
+        # 2. uv0 is the red tinted set and must only appear on the cube, which
+        #    is the object carrying four sets.
+        def red_dominant(image):
+            arr = image[..., :3].astype(np.int16)
+            return (arr[..., 0] > 60) & (arr[..., 0] - np.maximum(arr[..., 1], arr[..., 2]) > 40)
+
+        uv = frames["uv0"]
+        red_uv = red_dominant(uv)
+        self.assertGreater(int(red_uv.sum()), 400, "uv0 drew no red tinted texels")
+        self.assertLess(
+            int(np.count_nonzero(red_uv & ~cube_mask)), int(red_uv.sum()) * 0.02,
+            "uv0 leaked onto the voxel cluster, which has a single zeroed uv set",
+        )
+        # 3. base_color is the material constant, on both representations.
+        want = np.array([217, 140, 89], np.int16)
+        near = np.max(
+            np.abs(frames["base_color"][..., :3].astype(np.int16) - want), axis=2
+        ) <= 2
+        self.assertGreater(
+            int(np.count_nonzero(near & cube_mask)), 500,
+            "the material color never appeared on the cube",
+        )
+        self.assertGreater(
+            int(np.count_nonzero(near & voxel_mask)), 100,
+            "the material color never appeared on the voxels",
+        )
+        # 4. vertex_color carries the per face cube colors but the voxels have a
+        #    constant white attribute, so the two objects must look different.
+        colors = frames["vertex_color"]
+        cube_colors = np.unique(colors[cube_mask][:, :3], axis=0)
+        voxel_colors = np.unique(colors[voxel_mask][:, :3], axis=0)
+        self.assertGreaterEqual(
+            int(cube_colors.shape[0]), 6,
+            "the cube faces collapsed to %d colors" % cube_colors.shape[0],
+        )
+        self.assertEqual(
+            int(voxel_colors.shape[0]), 1,
+            "the voxel cluster should be one flat color, got %s" % voxel_colors.tolist(),
+        )
+        self.assertEqual(voxel_colors[0].tolist(), [255, 255, 255])
+        self.assertNotEqual(
+            frames["shade"].tobytes(), frames["uv0"].tobytes(),
+            "shade and uv0 produced identical frames",
+        )
+        _STATE["artifacts"] = written
+        _STATE["artifact_masks"] = (int(cube_mask.sum()), int(voxel_mask.sum()))
+
+    def test_material_maps_load_and_downscale(self):
+        """A real 4096 map must load, downscale to max_size and bind.
+
+        The library counters are cumulative for the whole module, so the case
+        diffs them around its own uploads instead of asserting absolute values,
+        and it restores the shared material table in a finally block: a leaked
+        map with a variable alpha would make the fragment clip discard pixels in
+        later cases and the failures would look unrelated.
+        """
+        library = _STATE["renderer"].material_library
+        path = _write_large_tga(_STATE.get("tmpdir"))
+        from atreeviewer.render.materials_gpu import load_image_rgba
+
+        started = time.perf_counter()
+        pixels, size, original = load_image_rgba(path, max_size=2048)
+        decode_ms = (time.perf_counter() - started) * 1000.0
+        self.assertEqual(pixels.dtype, np.uint8)
+        self.assertEqual(pixels.shape[2], 4)
+        self.assertEqual(max(size), 2048)
+        self.assertEqual(original, (4096, 4096))
+        self.assertEqual(pixels.shape[0], size[1])
+        self.assertEqual(pixels.shape[1], size[0])
+
+        materials = _fake.material_table(count=1, base_color_map_path=path)
+        before = library.counters()
+        try:
+            started = time.perf_counter()
+            rendered = render_plane("base_color", background=False, materials=materials)
+            bind_ms = (time.perf_counter() - started) * 1000.0
+            first = library.counters()
+            self.assertEqual(
+                first["decodes"] - before["decodes"], 1,
+                "the map was decoded more than once on first bind",
+            )
+            self.assertGreaterEqual(
+                first["texture_bytes"] - before["texture_bytes"], 2048 * 2048 * 4,
+                "the downscaled texture was not accounted for",
+            )
+            entry = library.entry(0)
+            self.assertIsNotNone(entry)
+            self.assertTrue(entry.has_base_color_map)
+            self.assertFalse(entry.has_normal_map)
+            centre = rendered[HEIGHT // 2, WIDTH // 2, :3].astype(np.int16)
+            self.assertGreater(int(centre.sum()), 0, "the map drew black")
+            # Rebinding the same table must be a cache hit, not a second decode.
+            render_plane("base_color", background=False, materials=materials)
+            second = library.counters()
+            self.assertEqual(second["decodes"], first["decodes"], "decoded twice")
+            self.assertGreaterEqual(second["cache_hits"], first["cache_hits"] + 1)
+            self.assertEqual(second["texture_bytes"], first["texture_bytes"])
+        finally:
+            _STATE["materials"] = _STATE["default_materials"]
+            render_plane("shade", background=True, items=[])
+        self.assertGreater(decode_ms, 0.0)
+        self.assertGreater(bind_ms, 0.0)
+        _STATE["material_timing"] = (decode_ms, bind_ms, first)
+
+
+def python_executable():
+    return sys.executable
+
+
+def _alpha_ramp_geometry(cluster=14):
+    """A quad whose interpolated vertex alpha sweeps 0..1 across the screen."""
+    aspect = float(WIDTH) / float(HEIGHT)
+    geo = _fake.uv_plane_geometry(cluster=cluster, half_x=aspect, half_y=1.0)
+    geo.colors = np.array(
+        [[1, 1, 1, 0.0], [1, 1, 1, 1.0], [1, 1, 1, 1.0], [1, 1, 1, 0.0]], np.float32
+    )
+    return geo
+
+
+def _time_frames(renderer, items, repeat):
+    renderer.set_items(list(items))
+    renderer.set_camera(*_STATE["cube_camera"])
+    renderer.set_channel("shade")
+    for _ in range(repeat):
+        renderer.render()
+    return renderer.last_frame_ms()
+
+
+def _median_frame_ms(renderer, items, repeat=5):
+    renderer.set_items(list(items))
+    renderer.set_camera(*_STATE["cube_camera"])
+    renderer.set_channel("shade")
+    samples = []
+    for _ in range(repeat):
+        started = time.perf_counter()
+        renderer.render()
+        samples.append((time.perf_counter() - started) * 1000.0)
+    samples.sort()
+    return samples[len(samples) // 2]
+
+
+def _tmp_dir():
+    directory = os.path.join(_ROOT, "cache", "material_probe")
+    os.makedirs(directory, exist_ok=True)
+    return directory
+
+
+def _write_normal_map(_unused=None):
+    """A tangent space map whose +XY diagonal tilt must perturb lighting."""
+    import PIL.Image
+
+    directory = _tmp_dir()
+    path = os.path.join(directory, "tilt_normal.png")
+    if not os.path.isfile(path):
+        size = 64
+        array = np.zeros((size, size, 4), np.uint8)
+        array[..., 0] = np.linspace(90, 165, size, dtype=np.uint8)[None, :]
+        array[..., 1] = np.linspace(90, 165, size, dtype=np.uint8)[:, None]
+        array[..., 2] = 255
+        array[..., 3] = 255
+        PIL.Image.fromarray(array, "RGBA").save(path)
+    return path
+
+
+def _write_large_tga(_unused=None):
+    """A 4096x4096 TGA, the size class the real assets ship."""
+    import PIL.Image
+
+    directory = _tmp_dir()
+    path = os.path.join(directory, "big_4096.tga")
+    if not os.path.isfile(path) or os.path.getsize(path) < 1000000:
+        rng = np.random.RandomState(7)
+        block = rng.randint(0, 256, (128, 128, 4), dtype=np.uint8)
+        array = np.tile(block, (32, 32, 1))
+        PIL.Image.fromarray(array, "RGBA").save(path)
+    return path
+
+
+class _TimingResult(unittest.TextTestResult):
+    """Per test wall clock, printed at the end."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.timings = []
+        self._started = 0.0
+
+    def startTest(self, test):
+        self._started = time.perf_counter()
+        super().startTest(test)
+
+    def addSuccess(self, test):
+        self.timings.append((test.id().split(".")[-1], (time.perf_counter() - self._started) * 1000.0))
+        super().addSuccess(test)
+
+    def addFailure(self, test, err):
+        self.timings.append((test.id().split(".")[-1], (time.perf_counter() - self._started) * 1000.0))
+        super().addFailure(test, err)
+
+    def addError(self, test, err):
+        self.timings.append((test.id().split(".")[-1], (time.perf_counter() - self._started) * 1000.0))
+        super().addError(test, err)
+
+
+def main():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    runner = unittest.TextTestRunner(verbosity=2, resultclass=_TimingResult)
+    started = time.perf_counter()
+    result = runner.run(suite)
+    total = (time.perf_counter() - started) * 1000.0
+    print("")
+    print("=" * 68)
+    print("%-46s %9s" % ("case", "ms"))
+    for name, ms in getattr(result, "timings", []):
+        print("%-46s %9.1f" % (name, ms))
+    print("=" * 68)
+    if _STATE.get("skip"):
+        print("skipped: %s" % _STATE["skip"])
+    info = _STATE.get("material_timing")
+    if info:
+        print("material decode %.1f ms, first render with map %.1f ms, vram %d bytes"
+              % (info[0], info[1], info[2]["texture_bytes"]))
+    print("total %.1f ms for %d tests" % (total, result.testsRun))
+    return 0 if result.wasSuccessful() else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
