@@ -47,6 +47,19 @@ LOAD_FAILED = "load failed"
 #: Prefix of a load the window would not even start, because one is already running.
 LOAD_REFUSED = "load refused"
 
+#: Prefix of an export that had pixels and could not write them.  Deliberately not
+#: :data:`RENDER_FAILED`: an export that cannot encode a file says nothing about whether
+#: the renderer is healthy, and a report must not be able to read one as the other.
+IMAGE_FAILED = "image save failed"
+
+#: Nothing was drawn, so there is nothing to export.  Same "no frame" state :func:`NO_ASSET`
+#: describes, phrased around the action the user took.
+NO_IMAGE = "no rendered frame to save yet"
+
+#: The success line's word. A person needs to see where the file went, so the builders below
+#: append the path and the size rather than saying only "saved".
+IMAGE_SAVED = "saved render image"
+
 #: Wordings a frame source uses when the session has no asset yet.  Matched case
 #: insensitively against the refusal the controller itself raised, so an empty window reads
 #: as empty instead of as crashed; a renderer that fails on a loaded asset never says this.
@@ -174,6 +187,42 @@ def load_refused(detail: Any) -> str:
     return one_line("{0}: {1}".format(LOAD_REFUSED, body)) if body else LOAD_REFUSED
 
 
+def image_saved(path: Any, width: Any = 0, height: Any = 0,
+                bytes_written: Any = 0) -> str:
+    """The success line for an export: which file, what size, how much data.
+
+    The size is the image's own, not the widget's: an export that quietly wrote a 1x1
+    file is exactly the failure this line makes visible, so it is reported and not
+    assumed.  ``bytes_written`` is the file on disk, which is what proves the write
+    finished rather than that a buffer was handed to Qt.
+    """
+    parts: List[str] = [IMAGE_SAVED]
+    place = one_line(path)
+    if place:
+        parts.append(place)
+    if int(width or 0) > 0 and int(height or 0) > 0:
+        parts.append("{0}x{1} px".format(int(width), int(height)))
+    if int(bytes_written or 0) > 0:
+        parts.append("{0} KB".format(max(1, int(bytes_written) // 1024)))
+    return " | ".join(parts)
+
+
+def image_refused(detail: Any = None) -> str:
+    """One line saying no file was written, worded to match why.
+
+    An empty session is not a broken exporter, so :data:`NO_IMAGE` carries it and the
+    line never reads as a render failure.  A source that had pixels and could not write
+    them gets :data:`IMAGE_FAILED` with its own reason, because that is a real defect and
+    has to be findable in a log.
+    """
+    reason = detail_text(detail)
+    if not reason:
+        return NO_IMAGE
+    if is_not_loaded(reason):
+        return "{0} ({1})".format(NO_IMAGE, reason)
+    return one_line("{0}: {1}".format(IMAGE_FAILED, reason))
+
+
 def session_line(name: Optional[str] = "", nodes: Any = 0, tabs: Any = 0,
                 layout: Optional[str] = "", note: str = "") -> str:
     """The window's summary line: which asset, how much of it, how the docks are arranged.
@@ -211,4 +260,7 @@ def fallback_strings() -> Dict[str, str]:
         "render_failed": RENDER_FAILED,
         "load_failed": LOAD_FAILED,
         "load_refused": LOAD_REFUSED,
+        "image_failed": IMAGE_FAILED,
+        "no_image": NO_IMAGE,
+        "image_saved": IMAGE_SAVED,
     }

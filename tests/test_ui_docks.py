@@ -48,12 +48,14 @@ from atreeviewer.ui.facade import (  # noqa: E402
     FallbackOrbitCamera, FakeController, FakeRenderer,
     channel_reason, controller_target, default_available_channels,
     describe_available_channels, facade_attempt, facade_probe, facade_value,
+    wrap_controller,
 )
 from atreeviewer.ui.hierarchy_graph import (  # noqa: E402
     LABEL_MIN_BOX_PX, LABEL_ZOOM, MAX_ZOOM, MIN_ZOOM, NODE_W, ZOOM_STEP,
     HierarchyGraph, HierarchyGraphTab,
 )
 from atreeviewer.ui.main_window import MainWindow, _first_supported_file  # noqa: E402
+import atreeviewer.ui.main_window as ui_main  # noqa: E402  (for the dialog seams)
 from atreeviewer.ui.material_editor import (  # noqa: E402
     DEFAULT_ALPHA_CLIP, MaterialEditorTab, normalize_kind, sanitize_path,
 )
@@ -192,6 +194,56 @@ class _SilentMaterialController(object):
     def set_alpha_clip(self, index, value):
         self._rows[index]["alpha_clip"] = float(value)
         return dict(self._rows[index])
+
+
+class _RowSideController(object):
+    """Materials plus the row-scoped shading door, so a write has somewhere to land.
+
+    ``FakeController`` deliberately implements no ``set_double_sided``, which is what made
+    the switch's forwarding unobservable: the bridge answered ``None`` and the editor only
+    updated its own copy.  Recording the calls makes the *scope* of a write assertable --
+    one row in, one row out, every other row untouched.
+    """
+
+    def __init__(self, count: int = 3) -> None:
+        self._rows = [{"index": i, "name": "mat%d" % i, "base_color_map": "",
+                       "normal_map": "", "alpha_clip": 0.333,
+                       "two_sided": i % 2 == 0}
+                      for i in range(count)]
+        self.side_calls: List = []
+
+    def materials(self):
+        return [dict(row) for row in self._rows]
+
+    def set_double_sided(self, index, enabled):
+        self.side_calls.append((int(index), bool(enabled)))
+        self._rows[int(index)]["two_sided"] = bool(enabled)
+        return dict(self._rows[int(index)])
+
+
+class _GlobalSideController(object):
+    """A controller whose only shading door is one switch with no row index.
+
+    This is the shape dev1's finding 14 was afraid of.  The editor cannot reach it: the
+    door it names takes ``(index, enabled)``, so a global-only controller is refused and
+    reported rather than silently flipped for every material.
+    """
+
+    def __init__(self, count: int = 3) -> None:
+        self._rows = [{"index": i, "name": "mat%d" % i, "base_color_map": "",
+                       "normal_map": "", "alpha_clip": 0.333,
+                       "two_sided": i % 2 == 0}
+                      for i in range(count)]
+        self.global_calls: List = []
+
+    def materials(self):
+        return [dict(row) for row in self._rows]
+
+    def set_two_sided(self, enabled):
+        self.global_calls.append(bool(enabled))
+        for row in self._rows:
+            row["two_sided"] = bool(enabled)
+        return {"two_sided": bool(enabled)}
 
 
 class _FakeMime:
@@ -532,6 +584,15 @@ class TestMainWindow(unittest.TestCase):
         self.assertIn("Load atree...", [a.text().replace("&", "")
                                         for a in file_menu.actions()])
         self.assertIn("Quit", [a.text() for a in file_menu.actions()])
+        # Requirement 6 puts the common file functions in the menu bar, so the whole File
+        # menu is recorded here in order -- separators included, because the export sitting
+        # between the two of them is the statement that it is a file function and not a
+        # render knob.  A reordered menu is a changed product decision, not a cosmetic diff.
+        self.assertEqual([a.text().replace("&", "") or "--"
+                          for a in file_menu.actions()],
+                         ["Load atree...", "Reload current", "--",
+                          "Save render image...", "--", "Close active tab", "--",
+                          "Quit"])
         layout_menu = self._menu("Layout")
         self.assertEqual([a.text() for a in layout_menu.actions()],
                          ["Tabs", "Split horizontal", "Split vertical", "Grid"])
@@ -2091,6 +2152,426 @@ class TestViewportTab(unittest.TestCase):
 # status overlay
 # ---------------------------------------------------------------------------
 
+class _PixelBuffer(object):
+    """The ``shape``/``dtype``/``tobytes`` face of an ``(H, W, 4)`` uint8 array.
+
+    :meth:`ViewportTab.capture_png` reads exactly those three members of what
+    ``read_pixels`` hands back, which is what lets the export be tested with a plain
+    object instead of pulling numpy and a GPU into the ui suite.
+    """
+
+    def __init__(self, rows) -> None:
+        self.rows = rows
+        self.shape = (len(rows), len(rows[0]) if rows else 0, 4)
+        self.dtype = "uint8"
+
+    def tobytes(self) -> bytes:
+        return b"".join(bytes(channel for pixel in row
+                              for channel in tuple(pixel)[:4])
+                        for row in self.rows)
+
+
+class _PixelRenderer(FakeRenderer):
+    """A frame source that publishes readable pixels, the way ``ViewerRenderer`` does.
+
+    The image is synthetic and known pixel by pixel, because the point of the export is the
+    conversion: row order, stride and the alpha byte.  ``resize`` deliberately does not
+    resample the buffer (:class:`FakeRenderer` only counts the call), so the assertions can
+    name the size the file has to come back with.
+    """
+
+    def __init__(self, width: int = 23, height: int = 17) -> None:
+        FakeRenderer.__init__(self)
+        self.width = int(width)
+        self.height = int(height)
+        self.rows = [[(4, 8, 15, 255)] * self.width for _ in range(self.height)]
+        self.read_count = 0
+
+    def set_pixel(self, x: int, y: int, rgba) -> None:
+        self.rows[int(y)][int(x)] = tuple(rgba)
+
+    def read_pixels(self):
+        self.read_count += 1
+        return _PixelBuffer(self.rows)
+
+
+class _WriterRenderer(_PixelRenderer):
+    """A frame source that writes the file itself, which is the door dev2 has not added.
+
+    ``capture_png`` is probed before the tab's own conversion and ``read_pixels`` stays
+    available underneath it, so the case that uses this double can assert the source's own
+    writer wins: one owner decides how the image is encoded, and the tab does not re-read a
+    frame the renderer had already exported.
+    """
+
+    def __init__(self, payload: bytes = b"") -> None:
+        _PixelRenderer.__init__(self)
+        self.payload = payload
+        self.writer_calls: List = []
+
+    def capture_png(self, path):
+        self.writer_calls.append(str(path))
+        if not self.payload:
+            return None
+        with open(str(path), "wb") as handle:
+            handle.write(self.payload)
+        return str(path)
+
+
+class _BytesSource(object):
+    """A frame source that answers ``capture_bytes`` and nothing else.
+
+    No readback door on purpose: that way a case can tell "the byte door was rejected"
+    apart from "the tab quietly fell back to reading pixels", which is the difference
+    between an honest refusal and a file whose suffix lies.
+    """
+
+    def __init__(self, payload: bytes = b"") -> None:
+        self.payload = payload
+        self.bytes_calls = 0
+        self.render_count = 0
+
+    def capture_bytes(self):
+        self.bytes_calls += 1
+        return self.payload
+
+    def render(self):
+        self.render_count += 1
+        return 1.0
+
+    def resize(self, width, height):
+        return None
+
+
+class _UnloadedSource(object):
+    """A frame source that reads pixels back but cannot draw yet: the empty session.
+
+    Right after launch the renderer and its target exist and ``render`` refuses because
+    nothing has been loaded.  An export then has to speak the empty-session wording, not the
+    broken-exporter wording -- ruling R10 applies to this line exactly as it does to the
+    status bar.
+    """
+
+    def __init__(self) -> None:
+        self.render_count = 0
+
+    def render(self):
+        self.render_count += 1
+        raise RuntimeError("no asset loaded")
+
+    def read_pixels(self):
+        return None
+
+    def resize(self, width, height):
+        return None
+
+
+class TestRenderImageExport(unittest.TestCase):
+    """``File > Save render image``: the viewport writes what the source drew.
+
+    The suite must not need a GPU, and an export that only proved "a file appeared" would
+    not catch the ways this can be quietly wrong: a stale frame from a target the canvas
+    never wrote, a vertical flip, a 1x1 stub, raw RGBA saved under a .png suffix, or a
+    refusal that leaves an empty file on disk.  Each case below pins one of those.
+    """
+
+    def setUp(self):
+        self.app = _app()
+        os.makedirs(_TMP_DIR, exist_ok=True)
+        self.controller = FakeController(12)
+        self.renderer = _PixelRenderer(23, 17)
+        self.tab = ViewportTab(controller=self.controller, renderer=self.renderer)
+        self.tab.resize(300, 220)
+        self.tab.show()
+        _pump()
+        self.paths: List = []
+
+    def tearDown(self):
+        self.tab.dispose()
+        _pump()
+        _destroy(self.tab)
+        for path in self.paths:
+            try:
+                if os.path.isfile(path):
+                    os.remove(path)
+            except OSError:  # pragma: no cover - defensive
+                pass
+
+    def _out(self, name: str) -> str:
+        path = os.path.join(_TMP_DIR, name)
+        self.paths.append(path)
+        if os.path.isfile(path):
+            os.remove(path)
+        return path
+
+    @staticmethod
+    def _rgb(image, x: int, y: int):
+        color = image.pixelColor(int(x), int(y))
+        return (color.red(), color.green(), color.blue())
+
+    def test_the_export_writes_the_pixels_the_source_reads_back(self):
+        self.renderer.set_pixel(2, 3, (10, 200, 30, 255))
+        self.renderer.set_pixel(22, 16, (250, 5, 5, 255))
+        path = self._out("export_rgba.png")
+        saved, line = self.tab.capture_png(path)
+        self.assertEqual(line, "", line)
+        self.assertEqual(saved, path)
+        self.assertTrue(os.path.isfile(path), path)
+        self.assertGreater(os.path.getsize(path), 0)
+        image = QImage(path)
+        self.assertFalse(image.isNull(), path)
+        self.assertEqual((image.width(), image.height()), (23, 17))
+        # Row order is the readback's own: the first array row is the first image row, the
+        # same convention atreeviewer/render/offscreen.py writes PNGs with.  A flip here
+        # would put the mark in the wrong corner and every screenshot review would miss it.
+        self.assertEqual(self._rgb(image, 2, 3), (10, 200, 30))
+        self.assertEqual(self._rgb(image, 22, 16), (250, 5, 5))
+        self.assertEqual(self._rgb(image, 0, 0), (4, 8, 15))
+        report = self.tab.last_capture()
+        self.assertEqual((report["width"], report["height"]), (23, 17))
+        self.assertEqual(report["path"], os.path.abspath(path))
+        self.assertEqual(report["error"], "")
+
+    def test_an_export_draws_a_frame_but_does_not_count_as_one(self):
+        # The live canvas is fed by render_to_canvas, which never touches the readable
+        # internal target, so an export has to ask for a frame instead of reading back a
+        # frame that predates the camera move.
+        frames = self.tab.frame_count()
+        renders = self.renderer.render_count
+        target = self._out("export_frame.png")
+        saved, line = self.tab.capture_png(target)
+        self.assertEqual(saved, target, line)
+        self.assertGreater(self.renderer.render_count, renders,
+                           "an export must draw the state it is asked to save")
+        self.assertEqual(self.tab.frame_count(), frames,
+                         "an export is not a frame the view needed: the pump counters "
+                         "and the idle rule must not move")
+        self.assertEqual(self.tab.last_capture()["frames"], frames)
+
+    def test_a_second_export_follows_the_changed_frame(self):
+        first = self._out("export_first.png")
+        second = self._out("export_second.png")
+        self.tab.capture_png(first)
+        self.renderer.set_pixel(5, 8, (1, 2, 3, 255))
+        self.tab.capture_png(second)
+        with open(first, "rb") as handle:
+            before = handle.read()
+        with open(second, "rb") as handle:
+            after = handle.read()
+        self.assertNotEqual(before, after,
+                            "the second file repeated the first: the export is cached")
+
+    def test_a_source_with_no_readback_refuses_and_leaves_no_file(self):
+        plain = FakeRenderer()
+        self.tab.set_renderer(plain)
+        path = self._out("export_absent.png")
+        saved, line = self.tab.capture_png(path)
+        self.assertEqual(saved, "")
+        self.assertFalse(os.path.exists(path),
+                         "a refusal must not leave an empty file with a .png name")
+        self.assertTrue(line.isascii(), line)
+        self.assertNotIn("\n", line, line)
+        self.assertEqual(line, " ".join(line.split()), line)
+        self.assertTrue(line.startswith(status_text.IMAGE_FAILED), line)
+        self.assertIn("pixel readback", line, line)
+        self.assertIn("no frame source publishes a pixel readback", line)
+        self.assertEqual(self.tab.last_capture()["path"], "")
+
+    def test_a_refusal_from_the_draw_door_is_reported_as_no_frame(self):
+        # An empty session draws nothing and says so; that is not a broken exporter, and it
+        # must not be worded like one (ruling R10 applies to this line as much as to the
+        # status bar).
+        blind = _UnloadedSource()
+        self.tab.set_renderer(blind)
+        path = self._out("export_empty.png")
+        saved, line = self.tab.capture_png(path)
+        self.assertEqual(saved, "")
+        self.assertTrue(line.startswith(status_text.NO_IMAGE), line)
+        self.assertNotIn(status_text.RENDER_FAILED, line, line)
+        self.assertIn("no asset loaded", line, line)
+        self.assertGreater(blind.render_count, 0)
+        self.assertFalse(os.path.exists(path))
+
+    def test_raw_bytes_under_a_capture_bytes_name_are_not_saved_as_png(self):
+        raw = _BytesSource(payload=bytes(bytearray(range(256))))
+        self.tab.set_renderer(raw)
+        path = self._out("export_raw.png")
+        saved, line = self.tab.capture_png(path)
+        self.assertEqual(raw.bytes_calls, 1)
+        self.assertFalse(os.path.exists(path),
+                         "a source that hands back raw RGBA does not get a .png file "
+                         "written from it: the suffix would lie")
+        self.assertEqual(saved, "")
+        self.assertTrue(line.startswith(status_text.IMAGE_FAILED), line)
+
+    def test_encoded_bytes_from_a_source_are_written_as_they_came(self):
+        seed = self._out("export_seed.png")
+        image = QImage(7, 5, QImage.Format_RGBA8888)
+        image.fill(QColor(9, 99, 9))
+        self.assertTrue(image.save(seed, "PNG"))
+        with open(seed, "rb") as handle:
+            payload = handle.read()
+        self.assertTrue(payload.startswith(b"\x89PNG"), payload[:4])
+        writer = _WriterRenderer(payload=payload)
+        self.tab.set_renderer(writer)
+        target = self._out("export_door.png")
+        saved, line = self.tab.capture_png(target)
+        self.assertEqual(saved, target, line)
+        self.assertEqual(writer.writer_calls, [target])
+        self.assertEqual(writer.read_count, 0,
+                         "a source that exports by itself must be used, not re-read")
+        with open(target, "rb") as handle:
+            self.assertEqual(handle.read(), payload)
+        self.assertEqual(self.tab.last_capture()["door"], "capture_png")
+
+    def test_a_byte_door_is_used_for_bytes_that_are_actually_a_png(self):
+        seed = self._out("export_seed2.png")
+        image = QImage(9, 4, QImage.Format_RGBA8888)
+        image.fill(QColor(3, 4, 5))
+        self.assertTrue(image.save(seed, "PNG"))
+        with open(seed, "rb") as handle:
+            payload = handle.read()
+        source = _BytesSource(payload=payload)
+        self.tab.set_renderer(source)
+        target = self._out("export_bytes.png")
+        saved, line = self.tab.capture_png(target)
+        self.assertEqual(saved, target, line)
+        self.assertEqual(self.tab.last_capture()["door"], "capture_bytes")
+        self.assertEqual(source.bytes_calls, 1)
+        with open(target, "rb") as handle:
+            self.assertEqual(handle.read(), payload,
+                             "the source's own encoding is written as it came")
+
+
+class TestImageExportMenu(unittest.TestCase):
+    """Requirement 6: the export is a menu bar function, and it reports what it did.
+
+    ``atreeviewer.ui.main_window._prompt_save_path`` is replaced, not bypassed: the dialog
+    is the only blocking part of the action, and the handler under test has to be the one
+    the menu triggers.
+    """
+
+    def setUp(self):
+        self.app = _app()
+        os.makedirs(_TMP_DIR, exist_ok=True)
+        self.settings = _fresh_settings()
+        self.controller = FakeController(21)
+        self.window = MainWindow(controller=self.controller,
+                                 settings=self.settings,
+                                 restore_layout=False)
+        self.renderer = _PixelRenderer(19, 11)
+        self.window.set_renderer(self.renderer)
+        self.window.resize(1000, 700)
+        self.window.show()
+        _pump()
+        self.paths: List = []
+        self.original = getattr(ui_main, "_prompt_save_path")
+
+    def tearDown(self):
+        ui_main._prompt_save_path = self.original
+        self.window.dispose()
+        self.settings.clear()
+        self.settings.sync()
+        _pump()
+        _destroy(self.window)
+        for path in self.paths:
+            try:
+                if os.path.isfile(path):
+                    os.remove(path)
+            except OSError:  # pragma: no cover - defensive
+                pass
+
+    def _out(self, name: str) -> str:
+        path = os.path.join(_TMP_DIR, name)
+        self.paths.append(path)
+        if os.path.isfile(path):
+            os.remove(path)
+        return path
+
+    def _file_menu(self):
+        for action in self.window.menuBar().actions():
+            if action.text() == "File":
+                return action.menu()
+        self.fail("no File menu")
+
+    def test_the_file_menu_offers_the_export(self):
+        texts = [action.text().replace("&", "")
+                 for action in self._file_menu().actions()]
+        self.assertIn("Save render image...", texts)
+        # A common function belongs in the menu bar (requirement 6), which means it is
+        # reachable by keyboard as well as by mouse.
+        self.assertEqual(self.window.action_save_image.shortcut().toString(),
+                         "Ctrl+Shift+S")
+        self.assertTrue(self.window.action_save_image.isEnabled())
+        self.assertTrue(self.window.action_save_image.text().isascii())
+        self.assertTrue(self.window.action_save_image.toolTip().isascii())
+
+    def test_triggering_the_item_writes_the_file_and_reports_it(self):
+        target = self._out("menu_export.png")
+        ui_main._prompt_save_path = lambda window, suggested="": target
+        before = len(self.window.status_messages())
+        self.window.action_save_image.trigger()
+        _pump()
+        self.assertTrue(os.path.isfile(target), "the menu item wrote no file")
+        self.assertGreater(os.path.getsize(target), 0)
+        image = QImage(target)
+        self.assertEqual((image.width(), image.height()), (19, 11))
+        lines = self.window.status_messages()
+        self.assertGreater(len(lines), before)
+        line = lines[-1]
+        self.assertTrue(line.startswith(status_text.IMAGE_SAVED), line)
+        self.assertIn(status_text.IMAGE_SAVED, line)
+        self.assertIn("19x11 px", line, line)
+        self.assertIn(target.replace("\\", "/").split("/")[-1],
+                      line.replace("\\", "/"), line)
+        self.assertTrue(line.isascii(), line)
+        self.assertNotIn(status_text.RENDER_FAILED, line, line)
+        self.assertEqual(self.window.suggested_image_path(),
+                         os.path.join(_TMP_DIR, "render.png"),
+                         "the dialog reopens where the last export went")
+
+    def test_an_export_starts_from_a_plain_name(self):
+        # No asset, no previous export: the suggestion still has to be a name a person can
+        # press Return on, and it has to stay inside the current directory rather than
+        # pointing at a path that does not exist.
+        self.assertEqual(self.window.suggested_image_path(), "render.png")
+
+    def test_the_suggested_name_follows_the_loaded_asset(self):
+        self.assertEqual(self.window.suggested_image_path(), "render.png")
+        ui_main._prompt_save_path = lambda window, suggested="": ""
+        _load(self.window, "C:/data/Tree_D.atree")
+        # C:/data does not exist, so the name stays bare rather than pointing a dialog at a
+        # directory that cannot be written into.
+        self.assertEqual(self.window.suggested_image_path(), "Tree_D_render.png")
+        self.assertFalse(os.path.isdir("C:/data"))
+        folder = os.path.join(_TMP_DIR, "asset_dir")
+        os.makedirs(folder, exist_ok=True)
+        self.window._loaded_path = os.path.join(folder, "Tree_E.atree")
+        self.assertEqual(self.window.suggested_image_path(),
+                         os.path.join(folder, "Tree_E_render.png"))
+
+    def test_a_cancelled_dialog_neither_writes_nor_reports(self):
+        ui_main._prompt_save_path = lambda window, suggested="": ""
+        before = len(self.window.status_messages())
+        self.window.action_save_image.trigger()
+        _pump()
+        self.assertEqual(len(self.window.status_messages()), before,
+                         "a cancelled export has nothing to say")
+        self.assertEqual(self.renderer.read_count, 0)
+
+    def test_a_refused_export_is_reported_and_not_shown_as_a_render_failure(self):
+        self.window.set_renderer(FakeRenderer())
+        target = self._out("menu_refused.png")
+        ui_main._prompt_save_path = lambda window, suggested="": target
+        self.window.action_save_image.trigger()
+        _pump()
+        self.assertFalse(os.path.exists(target))
+        line = self.window.status_messages()[-1]
+        self.assertTrue(line.startswith(status_text.IMAGE_FAILED), line)
+        self.assertNotIn(status_text.RENDER_FAILED, line, line)
+        self.assertEqual(self.window._saved_image_path, None)
+
+
 class TestStatusOverlay(unittest.TestCase):
     def test_follows_host_resize_and_stays_top_right(self):
         host = QWidget()
@@ -2241,6 +2722,60 @@ class TestMaterialEditor(unittest.TestCase):
         self.assertFalse(quiet.two_sided_check.isEnabled())
         self.assertIn("not reported", quiet.two_sided_label.text())
         _destroy(quiet)
+
+    def test_the_shading_switch_writes_exactly_one_row(self):
+        """Every write of the shading side carries a row index, and only that row.
+
+        dev1's finding 14 asked for the overlap between a hypothetical global
+        ``set_two_sided`` and this per-row switch to be removed.  There is no global write
+        in ``atreeviewer/ui`` to remove -- the guard below is what keeps it that way: with a
+        controller that *can* record calls, flipping one row reaches one row, the other rows
+        keep their own values, and the change log says the same.  The controller is put
+        behind :func:`wrap_controller`, the bridge :class:`MainWindow` uses for a controller
+        that is not already a facade, so the forwarding is covered and not just the panel.
+        """
+        controller = _RowSideController(3)
+        tab = MaterialEditorTab(controller=wrap_controller(controller))
+        tab.refresh()
+        _pump()
+        self.assertEqual([tab.double_sided(i) for i in range(3)],
+                         [True, False, True])
+        self.assertTrue(tab.set_double_sided(1, True))
+        self.assertEqual(controller.side_calls, [(1, True)])
+        self.assertEqual([tab.double_sided(i) for i in range(3)],
+                         [True, True, True])
+        self.assertEqual(controller.materials()[0]["two_sided"], True)
+        self.assertEqual(controller.materials()[2]["two_sided"], True)
+        self.assertEqual(controller.materials()[1]["two_sided"], True)
+        self.assertEqual(tab.change_log, [(1, "double_sided", True)])
+        # An unknown row writes nothing anywhere: the index is not dropped on the way.
+        self.assertFalse(tab.set_double_sided(7, False))
+        self.assertEqual(controller.side_calls, [(1, True)])
+        _destroy(tab)
+
+    def test_a_controller_with_only_a_global_switch_is_refused_not_used(self):
+        """The ui cannot fall back to a view-wide shading write.
+
+        A one-argument ``set_two_sided`` does not accept the index the editor sends, so the
+        call raises and the row keeps its value: the switch reports the mismatch instead of
+        quietly deciding that "this material is double sided" means "every material is".
+        """
+        controller = _GlobalSideController(3)
+        tab = MaterialEditorTab(controller=wrap_controller(controller))
+        tab.refresh()
+        _pump()
+        errors = []
+        tab.error.connect(errors.append)
+        self.assertFalse(tab.set_double_sided(0, False))
+        self.assertEqual(controller.global_calls, [])
+        self.assertEqual(tab.change_log, [])
+        self.assertEqual(tab.double_sided(0), True,
+                         "a refused write must not change the row it refused to write")
+        self.assertEqual([controller.materials()[i]["two_sided"]
+                          for i in range(3)], [True, False, True])
+        self.assertTrue(errors, "the refusal has to reach the status bar")
+        self.assertIn("TypeError", tab.last_map_error)
+        _destroy(tab)
 
     def test_sanitize_rejects_non_ascii(self):
         with self.assertRaises(ValueError):
@@ -2433,6 +2968,7 @@ class TestModuleHygiene(unittest.TestCase):
         os.path.join(UI_DIR, "representation_picker.py"),
         os.path.join(UI_DIR, "viewport_tab.py"),
         os.path.join(UI_DIR, "status_overlay.py"),
+        os.path.join(UI_DIR, "status_text.py"),
         os.path.join(UI_DIR, "material_editor.py"),
         os.path.join(_PKG_ROOT, "tests", "test_ui_docks.py"),
     )
@@ -2470,6 +3006,43 @@ class TestModuleHygiene(unittest.TestCase):
             with open(path, "r", encoding="utf-8") as handle:
                 source = handle.read()
             self.assertIn("from __future__ import annotations", source, entry)
+
+    def test_the_shading_side_is_written_only_with_a_row_index(self):
+        """No ui module but the material editor may touch the shading side at all.
+
+        dev1's finding 14 asked for a global ``set_two_sided`` write in ``main_window.py``
+        to be deleted or marked as an override.  There is no such write to delete -- the
+        merged tree has exactly one ui writer, the row switch in ``material_editor.py`` -- so
+        what the finding can actually have is this guard: a second spelling appearing anywhere
+        else in the package fails the suite instead of being reviewed by eye.  ``facade.py``
+        is allowed to name the door because it is the bridge, and the bridge has to carry an
+        index, which the second half of this case checks in the source itself.
+        """
+        speaking = ("two_sided", "double_sided")
+        for entry in sorted(os.listdir(self.UI_DIR)):
+            if not entry.endswith(".py") or entry in ("facade.py",
+                                                      "material_editor.py"):
+                continue
+            path = os.path.join(self.UI_DIR, entry)
+            with open(path, "r", encoding="utf-8") as handle:
+                source = handle.read()
+            for name in speaking:
+                self.assertNotIn(name, source,
+                                 "{0} mentions {1}: the shading side belongs to the "
+                                 "material rows only".format(entry, name))
+        with open(os.path.join(self.UI_DIR, "facade.py"), "r",
+                  encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        forwarded = [line for line in lines if "set_two_sided" in line
+                     or "def set_double_sided" in line]
+        self.assertTrue(forwarded, "the bridge no longer forwards the shading door")
+        for line in forwarded:
+            if "def " in line:
+                self.assertIn("index: int", line, line)
+                continue
+            self.assertIn("int(index)", line,
+                          "the shading door is forwarded without a row index: {0}"
+                          .format(line))
 
     def test_import_works_in_clean_subprocess(self):
         script = (

@@ -100,6 +100,9 @@ class MainWindow(QMainWindow):
         self._controller: Any = wrap_controller(
             controller if controller is not None else FakeController(0))
         self._loaded_path: Optional[str] = None
+        #: Last image this window exported, so the save dialog reopens where the user
+        #: was working instead of at the asset directory every time.
+        self._saved_image_path: Optional[str] = None
         self._last_error = ""
         self._status_log: List[str] = []
         self._viewport_error = ""
@@ -156,6 +159,15 @@ class MainWindow(QMainWindow):
         self.action_reload.setShortcut(QKeySequence("Ctrl+R"))
         self.action_reload.triggered.connect(self._on_reload_clicked)
 
+        # Requirement 6 puts the common functions in the menu bar, and an export is a
+        # file operation, so it lives beside the load rather than in the Render menu
+        # (which holds switches that change what is drawn, not what leaves the app).
+        self.action_save_image = QAction("Save render image...", self)
+        self.action_save_image.setShortcut(QKeySequence("Ctrl+Shift+S"))
+        self.action_save_image.setToolTip(
+            "Write the viewport's current frame to a PNG file")
+        self.action_save_image.triggered.connect(self._on_save_image)
+
         self.action_close_tab = QAction("Close active tab", self)
         self.action_close_tab.setShortcut(QKeySequence("Ctrl+W"))
         self.action_close_tab.triggered.connect(self._on_close_active_tab)
@@ -186,6 +198,8 @@ class MainWindow(QMainWindow):
         file_menu = bar.addMenu("File")
         file_menu.addAction(self.action_load)
         file_menu.addAction(self.action_reload)
+        file_menu.addSeparator()
+        file_menu.addAction(self.action_save_image)
         file_menu.addSeparator()
         file_menu.addAction(self.action_close_tab)
         file_menu.addSeparator()
@@ -1120,6 +1134,52 @@ class MainWindow(QMainWindow):
             # the readiness timer is what collects it.
             self.open_path(self._loaded_path)
 
+    def _on_save_image(self) -> None:
+        """File > Save render image...: hand a path to the viewport and report the line.
+
+        The window never touches pixels: :meth:`ViewportTab.capture_png` owns the doors
+        that reach the frame source, because the viewport is what knows whether a renderer
+        is attached and what it can read back.  A cancelled dialog reports nothing -- the
+        user asked for no file -- and a refusal is reported in the status bar, never as a
+        dialog that steals focus.
+        """
+        if self._viewport is None:
+            self.report_status(status_text.image_refused(
+                "this window has no viewport tab open"), 6000)
+            return
+        path = _prompt_save_path(self, self.suggested_image_path())
+        if not path:
+            return
+        saved, line = self._viewport.capture_png(path)
+        if not saved:
+            self.report_status(line, 8000)
+            return
+        self._saved_image_path = saved
+        info = self._viewport.last_capture()
+        self.report_status(status_text.image_saved(
+            saved, info.get("width"), info.get("height"), info.get("bytes")), 8000)
+
+    def suggested_image_path(self) -> str:
+        """The name the save dialog starts with, next to the file being viewed.
+
+        Derived from the loaded asset so an export of ``Tree_D.atree`` offers
+        ``Tree_D_render.png`` beside it; with no asset loaded the window still offers a
+        usable name rather than an empty field.
+        """
+        stem = ""
+        directory = ""
+        if self._loaded_path:
+            full = str(self._loaded_path)
+            stem = os.path.splitext(os.path.basename(full))[0]
+            directory = os.path.dirname(full)
+        elif self._saved_image_path:
+            directory = os.path.dirname(str(self._saved_image_path))
+        if not directory or not os.path.isdir(directory):
+            directory = ""
+        slug = ascii_slug(stem) if stem else ""
+        name = "{0}_render.png".format(slug) if slug else "render.png"
+        return os.path.join(directory, name) if directory else name
+
     def _on_close_active_tab(self) -> None:
         active = self.docks.active_tab()
         if active:
@@ -1368,6 +1428,22 @@ def _prompt_open_path(window: "MainWindow",
     return QFileDialog.getOpenFileName(
         window, "Load atree", start,
         "AssemblyTree ({0});;All files (*)".format(patterns))[0]
+
+
+def _prompt_save_path(window: "MainWindow", suggested: str = "") -> str:
+    """Save dialog for the rendered image, forced onto a ``.png`` name.
+
+    A module function for the same reason :func:`_prompt_open_path` is one: the dialog is
+    the only blocking thing an export does, and replacing it is how a test drives the
+    handler without a mouse.  The suffix is appended here rather than trusted from the
+    dialog, because a user who types ``frame`` and gets ``frame`` written as a PNG is a
+    file that does not open under the name it has.
+    """
+    start = str(suggested or "").strip() or "render.png"
+    if not start.lower().endswith(".png"):
+        start = start + ".png"
+    return QFileDialog.getSaveFileName(
+        window, "Save render image", start, "PNG image (*.png)")[0]
 
 
 def _supported(path: str) -> bool:
