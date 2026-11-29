@@ -242,7 +242,9 @@ The recipe, in words:
 - `load_async <path>` never waits. Its `data` is `{pending: true, path, backend, state:
   "running", thread}` and the reply `ms` is the time it took to *start* the parse, not to
   finish it. A second `load_async` while one is running is refused with
-  `an async load is already running: <path>`.
+  `an async load of <path> is still running, run 'wait' first`, and any dependent command
+  (`render`, `describe`, `stats` reaching for the resource) with
+  `the async load of <path> is still running, run 'wait' first`.
 - Poll with either `stats` (non blocking: `data.pending_load` is `null` once the resource
   is adopted, otherwise `{path, state, error, running}`) or `wait <timeout_s>` (blocks up
   to that many seconds and then returns the same payload `load` would have returned, with
