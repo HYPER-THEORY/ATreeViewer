@@ -367,11 +367,11 @@ QProgressBar::chunk { background: {accent}; border-radius: 0; }
 )
 
 
-def build_qss(accent: Optional[str] = None) -> str:
-    """Return the full stylesheet.
+def palette_for(accent: Optional[str] = None) -> Dict[str, str]:
+    """The palette roles with ``accent`` applied.
 
-    ``accent`` overrides :data:`ACCENT` for every derived role so a caller can
-    retheme without touching the module constants.
+    :func:`build_qss` and :func:`build_palette` both need this derivation, and a second
+    copy of the accent rule would let the sheet and the palette disagree.
     """
     p = dict(PALETTE)
     if accent:
@@ -379,6 +379,16 @@ def build_qss(accent: Optional[str] = None) -> str:
         p["accent_dim"] = _darken(accent)
         p["selection"] = accent
         p["hover"] = _mix(accent, p["bg"], 0.86)
+    return p
+
+
+def build_qss(accent: Optional[str] = None) -> str:
+    """Return the full stylesheet.
+
+    ``accent`` overrides :data:`ACCENT` for every derived role so a caller can
+    retheme without touching the module constants.
+    """
+    p = palette_for(accent)
     ctx = {
         "bg": p["bg"], "bg_alt": p["bg_alt"], "bg_dark": p["bg_dark"],
         "fg": p["fg"], "fg_dim": p["fg_dim"], "fg_on": p["fg_on_accent"],
@@ -426,6 +436,63 @@ def _render(block: str, ctx: Dict[str, object]) -> str:
     return out
 
 
+def build_palette(accent: Optional[str] = None):
+    """A QPalette that says the same thing as :func:`build_qss`.
+
+    A stylesheet only restyles the widgets it names.  Whatever Qt still paints from the
+    palette -- the window canvas, native selection inside item views, tooltips,
+    placeholder text, disabled rows -- keeps the platform default, and on Windows that
+    is a grey window with a blue highlight.  The brief is black, white and one accent, so
+    the palette is derived from the same roles the sheet uses instead of being a second
+    set of colors.
+
+    Returns ``None`` when QtGui is unavailable, which keeps this module importable for
+    headless callers that only want the sheet text.
+    """
+    try:
+        from PySide6.QtGui import QColor, QPalette
+    except Exception:  # pragma: no cover - depends on install
+        return None
+    p = palette_for(accent)
+    bg = QColor(p["bg"])
+    fg = QColor(p["fg"])
+    palette = QPalette()
+
+    def set(role, hex_value):
+        palette.setColor(role, QColor(hex_value))
+
+    set(QPalette.Window, p["bg"])
+    set(QPalette.WindowText, p["fg"])
+    set(QPalette.Base, p["bg"])
+    set(QPalette.AlternateBase, p["bg_alt"])
+    set(QPalette.Text, p["fg"])
+    set(QPalette.Button, p["bg_alt"])
+    set(QPalette.ButtonText, p["fg"])
+    set(QPalette.ToolTipBase, p["bg_dark"])
+    set(QPalette.ToolTipText, p["bg"])
+    set(QPalette.BrightText, p["bg"])
+    set(QPalette.Highlight, p["selection"])
+    set(QPalette.HighlightedText, p["fg_on_accent"])
+    set(QPalette.Link, p["accent_dim"])
+    set(QPalette.PlaceholderText, p["fg_dim"])
+    for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText):
+        palette.setColor(QPalette.Disabled, role, QColor(p["disable"]))
+    return palette
+
+
+def apply_palette(app, accent: Optional[str] = None):
+    """Install :func:`build_palette` on ``app``; returns what it applied or None."""
+    palette = build_palette(accent)
+    if palette is None or app is None:
+        return palette
+    try:
+        if app.palette() != palette:
+            app.setPalette(palette)
+    except Exception:  # pragma: no cover - a stub app in a test harness
+        return None
+    return palette
+
+
 def apply_theme(app, accent: Optional[str] = None) -> str:
     """Install the stylesheet on ``app`` and return the sheet text.
 
@@ -433,10 +500,15 @@ def apply_theme(app, accent: Optional[str] = None) -> str:
     identical sheet is pure cost: the GUI calls this once per process and the
     test fixtures call it once per case.  The text is still returned so callers
     can assert on it either way.
+
+    The palette travels with the sheet: a widget Qt draws natively has to land on the
+    same black/white/accent set as one the sheet styles, or selection highlight comes out
+    platform blue.
     """
     qss = build_qss(accent)
     if app.styleSheet() != qss:
         app.setStyleSheet(qss)
+    apply_palette(app, accent)
     return qss
 
 
