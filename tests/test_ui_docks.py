@@ -30,12 +30,13 @@ if _PKG_ROOT not in sys.path:
 #: the worktree (``cache/`` is gitignored) so the suite never writes elsewhere.
 _TMP_DIR = os.path.join(_PKG_ROOT, "cache", "ui_selftest")
 
-from PySide6.QtCore import QPoint, QPointF, QSettings, Qt  # noqa: E402
+from PySide6.QtCore import QEvent, QPoint, QPointF, QSettings, Qt  # noqa: E402
 from PySide6.QtGui import QWheelEvent  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QDockWidget, QMainWindow, QLabel, QWidget,
 )
+import shiboken6  # noqa: E402
 
 from atreeviewer.ui import theme as theme_module  # noqa: E402
 from atreeviewer.ui.dock_manager import (  # noqa: E402
@@ -83,10 +84,45 @@ def _pump(times: int = 6) -> None:
         QApplication.processEvents()
 
 
+def _destroy(*widgets: QWidget) -> None:
+    """Release the C++ side of every widget a test built.
+
+    ``deleteLater`` is only honoured by a running event loop and these tests
+    never start one, so the suite used to leave more than 400 live top level
+    windows behind; every later ``processEvents`` then paid for layout, polish
+    and timer dispatch across all of them.  Flushing DeferredDelete here keeps
+    the fixture count at zero, which is what puts the run inside its budget.
+    """
+    app = QApplication.instance()
+    for widget in widgets:
+        if widget is None:
+            continue
+        try:
+            widget.setParent(None)
+            widget.deleteLater()
+        except RuntimeError:  # pragma: no cover - SIP wrapper already dead
+            pass
+    app.sendPostedEvents(None, QEvent.DeferredDelete)
+
+
 def _content(name: str) -> QWidget:
     label = QLabel(name)
     label.setObjectName("content_" + ascii_slug(name, "x"))
     return label
+
+
+def _texture(name: str) -> str:
+    """A real file on disk, because the editor validates map paths."""
+    os.makedirs(_TMP_DIR, exist_ok=True)
+    path = os.path.join(_TMP_DIR, name)
+    with open(path, "wb") as handle:
+        handle.write(b"BM\x00\x00")
+    return path.replace("\\", "/")
+
+
+def _missing_texture(name: str) -> str:
+    """A path inside the scratch directory that was never created."""
+    return os.path.join(_TMP_DIR, name).replace("\\", "/")
 
 
 def _send_wheel(widget: QWidget, pos: QPoint, steps: int) -> None:
@@ -101,6 +137,26 @@ def _send_middle_drag(view: QWidget, start: QPoint, end: QPoint) -> None:
     QTest.mousePress(view, Qt.MiddleButton, Qt.NoModifier, start)
     QTest.mouseMove(view, end)
     QTest.mouseRelease(view, Qt.MiddleButton, Qt.NoModifier, end)
+
+
+class _SilentMaterialController(object):
+    """Materials without any shading side, like dev4's controller today."""
+
+    def __init__(self, count: int = 2) -> None:
+        self._rows = [{"index": i, "name": "mat%d" % i, "base_color_map": "",
+                       "normal_map": "", "alpha_clip": 0.333}
+                      for i in range(count)]
+
+    def materials(self):
+        return [dict(row) for row in self._rows]
+
+    def set_material_map(self, index, slot, path):
+        self._rows[index]["bc" if slot == "bc" else slot + "_map"] = path
+        return dict(self._rows[index])
+
+    def set_alpha_clip(self, index, value):
+        self._rows[index]["alpha_clip"] = float(value)
+        return dict(self._rows[index])
 
 
 class _FakeMime:
@@ -185,8 +241,8 @@ class TestDockManager(unittest.TestCase):
         self.docks.clear_persisted()
         self.settings.clear()
         self.settings.sync()
-        self.window.deleteLater()
         _pump()
+        _destroy(self.window)
 
     def _add(self, names=("A", "B", "C")):
         for name in names:
@@ -320,15 +376,35 @@ class TestMainWindow(unittest.TestCase):
         _pump()
 
     def tearDown(self):
-        self.window.close()
+        self.window.dispose()
         self.settings.clear()
         self.settings.sync()
         _pump()
+        _destroy(self.window)
 
     def test_default_size_and_drop_target(self):
         self.assertEqual(self.window.width(), 1280)
         self.assertEqual(self.window.height(), 800)
         self.assertTrue(self.window.acceptDrops())
+
+    def test_viewport_tab_exists_before_any_asset(self):
+        # CONTRACT.md 9.2 makes the canvas a startup lifetime, not a load side
+        # effect: the viewport is there from the first frame, so releasing it on
+        # close is always exercised.
+        self.assertEqual(self.window.tab_titles(), ["3D viewport"])
+        tab = self.window.viewport_tab()
+        self.assertIsNotNone(tab)
+        self.assertIs(self.window.add_tab("viewport", "3D viewport"), tab)
+        self.assertEqual(tab.render_items(), [])
+        self.assertEqual(tab.snapshot()["items"], 0)
+        canvas = tab.ensure_render_canvas()
+        _pump()
+        self.assertIsNotNone(canvas, tab.canvas_error())
+        self.window.dispose()
+        self.assertIsNone(tab.canvas())
+        # Window disposal deletes the widget for real, which is what keeps the
+        # canvas from outliving the renderer that owns its device.
+        self.assertFalse(shiboken6.isValid(canvas))
 
     def test_open_path_creates_and_reuses_tabs(self):
         self.window.open_path(os.path.join("assets", "Tree_D.atree"))
@@ -345,7 +421,9 @@ class TestMainWindow(unittest.TestCase):
 
     def test_rejects_unsupported_extension(self):
         self.window.open_path("C:/tmp/not_a_tree.txt")
-        self.assertEqual(self.window.tab_titles(), [])
+        # The viewport exists from startup; a rejected path must not add the
+        # asset driven tabs or clear the ones already open.
+        self.assertEqual(self.window.tab_titles(), ["3D viewport"])
         self.assertIn("unsupported file type", self.window.last_error())
 
     def test_add_tab_validates_kind(self):
@@ -376,7 +454,8 @@ class TestMainWindow(unittest.TestCase):
     def test_menus_exist_and_are_triggerable(self):
         bar = self.window.menuBar()
         titles = [a.text() for a in bar.actions()]
-        self.assertEqual(titles, ["File", "View", "Layout", "Tabs", "Help"])
+        self.assertEqual(titles,
+                         ["File", "View", "Layout", "Render", "Tabs", "Help"])
         file_menu = self._menu("File")
         self.assertIn("Load atree...", [a.text().replace("&", "")
                                         for a in file_menu.actions()])
@@ -386,6 +465,12 @@ class TestMainWindow(unittest.TestCase):
                          ["Tabs", "Split horizontal", "Split vertical", "Grid"])
         help_menu = self._menu("Help")
         self.assertIn("About", [a.text() for a in help_menu.actions()])
+
+        render_menu = self._menu("Render")
+        self.assertEqual([a.text() for a in render_menu.actions()],
+                         ["Fit view", "Channel", "Voxel backend", "Vertex color",
+                          "Debug layers", "Stop rendering when still", ""])
+        self.assertTrue(render_menu.actions()[0].isEnabled())
 
         layout_menu.actions()[2].trigger()
         _pump()
@@ -468,8 +553,8 @@ class TestHierarchyGraph(unittest.TestCase):
         _pump()
 
     def tearDown(self):
-        self.tab.deleteLater()
         _pump()
+        _destroy(self.tab)
 
     def test_constructor_controller_is_drawn_immediately(self):
         # Regression: the scene stayed empty until someone called rebuild().
@@ -712,8 +797,8 @@ class TestRepresentationPicker(unittest.TestCase):
         _pump()
 
     def tearDown(self):
-        self.picker.deleteLater()
         _pump()
+        _destroy(self.picker)
 
     def _multi_rep_node(self, want_mesh=True):
         """A leaf exposes voxel levels plus a mesh; an internal node only voxels."""
@@ -865,8 +950,8 @@ class TestViewportTab(unittest.TestCase):
 
     def tearDown(self):
         self.tab.dispose()
-        self.tab.deleteLater()
         _pump()
+        _destroy(self.tab)
 
     def test_overlay_shows_frame_ms_and_channel(self):
         self.tab.set_available_channels(["shade", "vertex_normal", "uv0"])
@@ -947,7 +1032,9 @@ class TestViewportTab(unittest.TestCase):
         self.assertTrue(self.tab.overlay.is_idle())
         baseline = self.tab.frame_count()
         renderer_calls = self.renderer.render_count
-        deadline = time.monotonic() + 0.5
+        # 250 ms is 25 pump intervals at the 10 ms tick this test asked for, so a
+        # pump that never stopped would still be caught.
+        deadline = time.monotonic() + 0.25
         while time.monotonic() < deadline:
             _pump(1)
         self.assertEqual(self.tab.frame_count(), baseline)
@@ -1058,6 +1145,8 @@ class TestStatusOverlay(unittest.TestCase):
         overlay.set_idle(True)
         self.assertIn("IDLE", overlay.status_text())
         self.assertLess(overlay.overlay_geometry()["y"], host.height() // 2)
+        _destroy(overlay)
+        _destroy(host)
 
 
 # ---------------------------------------------------------------------------
@@ -1076,8 +1165,8 @@ class TestMaterialEditor(unittest.TestCase):
         _pump()
 
     def tearDown(self):
-        self.tab.deleteLater()
         _pump()
+        _destroy(self.tab)
 
     def test_default_alpha_clip(self):
         self.assertEqual(DEFAULT_ALPHA_CLIP, 0.333)
@@ -1141,17 +1230,51 @@ class TestMaterialEditor(unittest.TestCase):
         self.assertEqual(normalize_kind("NORMAL"), "normal_map")
         with self.assertRaises(ValueError):
             normalize_kind("roughness")
-        self.tab.apply_map(0, "bc", "C:/assets/Material/base_color.TGA")
-        self.tab.apply_map(0, "normal", "C:/assets/Material/normal.TGA")
+        bc = _texture("base_color.TGA")
+        normal = _texture("normal.TGA")
+        self.tab.apply_map(0, "bc", bc)
+        self.tab.apply_map(0, "normal", normal)
         material = self.tab.material(0)
-        self.assertEqual(material["base_color_map"], "C:/assets/Material/base_color.TGA")
-        self.assertEqual(material["normal_map"], "C:/assets/Material/normal.TGA")
+        self.assertEqual(material["base_color_map"], bc)
+        self.assertEqual(material["normal_map"], normal)
         # Backslashes are collapsed so presets stay JSON portable.
-        self.tab.apply_map(1, "bc", "C:\\assets\\Material\\tile.TGA")
-        self.assertEqual(self.tab.material(1)["base_color_map"],
-                         "C:/assets/Material/tile.TGA")
-        self.assertEqual(self.controller.materials()[1]["base_color_map"],
-                         "C:/assets/Material/tile.TGA")
+        tile = _texture("tile.TGA")
+        self.tab.apply_map(1, "bc", tile.replace("/", "\\"))
+        self.assertEqual(self.tab.material(1)["base_color_map"], tile)
+        self.assertEqual(self.controller.materials()[1]["base_color_map"], tile)
+
+    def test_missing_map_file_is_reported_not_applied(self):
+        missing = _missing_texture("absent.TGA")
+        self.assertFalse(os.path.exists(missing))
+        before = dict(self.tab.material(0))
+        messages = []
+        self.tab.error.connect(messages.append)
+        self.tab.apply_map(0, "bc", missing)
+        self.assertEqual(self.tab.material(0)["base_color_map"],
+                         before["base_color_map"])
+        self.assertEqual(self.controller.materials()[0]["base_color_map"],
+                         before["base_color_map"])
+        self.assertIn("no such image file", self.tab.last_map_error)
+        self.assertTrue(messages, "the rejection must reach the status bar")
+
+    def test_double_sided_switch_forwards_and_reports_unknown(self):
+        # FakeController reports two_sided, so the switch is live and forwards.
+        self.tab.select_material(0)
+        self.assertTrue(self.tab.two_sided_check.isEnabled())
+        start = self.tab.double_sided(0)
+        self.tab.two_sided_check.setChecked(not start)
+        _pump()
+        self.assertEqual(self.tab.double_sided(0), not start)
+        self.assertIn((0, "double_sided", not start), self.tab.change_log)
+        # A controller that says nothing about shading leaves the switch dead
+        # rather than showing a default the asset never declared.
+        blind = _SilentMaterialController()
+        quiet = MaterialEditorTab(controller=blind)
+        quiet.refresh()
+        self.assertIsNone(quiet.double_sided(0))
+        self.assertFalse(quiet.two_sided_check.isEnabled())
+        self.assertIn("not reported", quiet.two_sided_label.text())
+        _destroy(quiet)
 
     def test_sanitize_rejects_non_ascii(self):
         with self.assertRaises(ValueError):
@@ -1162,7 +1285,8 @@ class TestMaterialEditor(unittest.TestCase):
             self.tab.apply_map(77, "bc", "x.png")
 
     def test_preset_round_trip_is_ascii_json(self):
-        self.tab.apply_map(0, "bc", "C:/assets/base.png")
+        texture = _texture("preset_base.png")
+        self.tab.apply_map(0, "bc", texture)
         self.tab.set_alpha_clip(0, 0.42)
         target = os.path.join(_TMP_DIR,
                               "ui_preset_probe.json")
@@ -1176,8 +1300,7 @@ class TestMaterialEditor(unittest.TestCase):
             other.refresh()
             self.assertEqual(other.load_preset(saved), 2)
             self.assertAlmostEqual(other.alpha_clip(0), 0.42, places=6)
-            self.assertEqual(other.material(0)["base_color_map"],
-                             "C:/assets/base.png")
+            self.assertEqual(other.material(0)["base_color_map"], texture)
         finally:
             if os.path.isfile(target):
                 os.remove(target)
@@ -1231,10 +1354,11 @@ class TestWindowWiring(unittest.TestCase):
         _pump(10)
 
     def tearDown(self):
-        self.window.close()
+        self.window.dispose()
         self.settings.clear()
         self.settings.sync()
         _pump()
+        _destroy(self.window)
 
     def test_graph_selection_drives_picker_and_viewport(self):
         graph = self.window.hierarchy_tab().graph
@@ -1416,16 +1540,68 @@ def main() -> int:
     start = time.perf_counter()
     suite = unittest.defaultTestLoader.loadTestsFromModule(
         sys.modules[__name__])
-    runner = unittest.TextTestRunner(verbosity=2)
+    runner = unittest.TextTestRunner(verbosity=VERBOSITY,
+                                     resultclass=_TimedResult)
     result = runner.run(suite)
     elapsed = time.perf_counter() - start
+    leaked = len(QApplication.instance().topLevelWidgets())
     _remove_temp_dir()
-    print("\nUI tests finished in {0:.2f} s (budget 25 s)".format(elapsed))
+    _print_timing(result, elapsed, leaked)
+    return _exit_code(result, elapsed, leaked)
+
+
+class _TimedResult(unittest.TextTestResult):
+    """Per test wall clock, so the suite can prove it fits the time budget."""
+
+    def startTest(self, test):
+        self._timings = getattr(self, "_timings", [])
+        self._started = time.perf_counter()
+        super().startTest(test)
+
+    def stopTest(self, test):
+        self._timings.append(
+            ((time.perf_counter() - self._started) * 1000.0,
+             "{0}.{1}".format(test.__class__.__name__,
+                              getattr(test, "_testMethodName", "setUpClass"))))
+        super().stopTest(test)
+
+
+#: Set to 2 for a normal run, 1 when only the timing summary matters.
+VERBOSITY = 2
+#: Hard ceiling for the whole offscreen UI process, in seconds.
+TIME_BUDGET_S = 15.0
+#: Live top level widgets after the suite.  The fixtures own every window they
+#: build, so only what the module level import leaves behind is allowed here.
+WIDGET_BUDGET = 4
+
+
+def _print_timing(result, elapsed: float, leaked: int = 0) -> None:
+    timings = getattr(result, "_timings", []) or []
+    total = sum(ms for ms, _ in timings)
+    print("\nUI tests finished in {0:.2f} s (budget {1:.0f} s)".format(
+        elapsed, TIME_BUDGET_S))
     print("tests run: {0}  failures: {1}  errors: {2}  skipped: {3}".format(
         result.testsRun, len(result.failures), len(result.errors),
         len(result.skipped)))
-    if elapsed >= 25.0:
+    print("timed body: {0:.0f} ms over {1} tests, process {2:.0f} ms, "
+          "live widgets {3} (budget {4})".format(
+              total, len(timings), elapsed * 1000.0, leaked, WIDGET_BUDGET))
+    for ms, name in sorted(timings, reverse=True)[:10]:
+        print("  slowest  {0:8.1f} ms  {1}".format(ms, name))
+    by_class = {}
+    for ms, name in timings:
+        key = name.split(".")[0]
+        by_class[key] = by_class.get(key, 0.0) + ms
+    for name, ms in sorted(by_class.items(), key=lambda kv: -kv[1]):
+        print("  class    {0:8.1f} ms  {1}".format(ms, name))
+
+
+def _exit_code(result, elapsed: float, leaked: int = 0) -> int:
+    if elapsed >= TIME_BUDGET_S:
         print("FAIL: over the time budget")
+        return 1
+    if leaked > WIDGET_BUDGET:
+        print("FAIL: {0} top level widgets outlived their fixture".format(leaked))
         return 1
     return 0 if result.wasSuccessful() else 1
 

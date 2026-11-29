@@ -427,9 +427,16 @@ def _render(block: str, ctx: Dict[str, object]) -> str:
 
 
 def apply_theme(app, accent: Optional[str] = None) -> str:
-    """Install the stylesheet on ``app`` and return the sheet text."""
+    """Install the stylesheet on ``app`` and return the sheet text.
+
+    Setting a sheet makes Qt re-polish every live widget, so re-installing an
+    identical sheet is pure cost: the GUI calls this once per process and the
+    test fixtures call it once per case.  The text is still returned so callers
+    can assert on it either way.
+    """
     qss = build_qss(accent)
-    app.setStyleSheet(qss)
+    if app.styleSheet() != qss:
+        app.setStyleSheet(qss)
     return qss
 
 

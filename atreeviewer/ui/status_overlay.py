@@ -11,11 +11,14 @@ following every resize.
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt
 from PySide6.QtGui import QColor, QFont
-from PySide6.QtWidgets import QLabel, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QLabel, QMenu, QSizePolicy, QToolButton,
+    QVBoxLayout, QWidget,
+)
 
 from . import theme
 
@@ -168,6 +171,198 @@ class StatusOverlay(QWidget):
         rect = self.geometry()
         near_right = abs(host.width() - (rect.x() + rect.width())) <= MARGIN + 2
         return bool(near_right and rect.y() <= MARGIN + 2)
+
+    # --------------------------------------------------------------- controls
+    def enable_controls(self) -> "OverlayControls":
+        """Add the render switch row to the panel (CONTRACT.md section 5).
+
+        Built once and kept: the viewport refreshes the entries whenever a new
+        asset or controller arrives, and an entry the controller cannot serve is
+        left disabled rather than silently doing nothing.
+        """
+        controls = getattr(self, "_controls", None)
+        if controls is not None:
+            return controls
+        controls = OverlayControls(self)
+        self._controls = controls
+        self.layout().addWidget(controls)
+        self.reposition()
+        return controls
+
+    def controls(self) -> Optional["OverlayControls"]:
+        return getattr(self, "_controls", None)
+
+
+class OverlayControls(QWidget):
+    """Voxel backend, vertex color sub mode, debug layers and the idle switch.
+
+    The panel holds no policy: it only lists what the controller reported and
+    forwards the user's choice.  Every setter is idempotent and blocks its own
+    signal while refreshing, so a programmatic refresh never looks like a user
+    change and never re-enters the controller.
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._refreshing = False
+        self._layers: List[str] = []
+
+        row = QVBoxLayout(self)
+        row.setContentsMargins(0, 2, 0, 0)
+        row.setSpacing(2)
+
+        mono = QFont("Consolas")
+        mono.setStyleHint(QFont.Monospace)
+        mono.setPointSize(9)
+
+        self.backend_combo = _make_combo("backend", self)
+        self.mode_combo = _make_combo("color mode", self)
+        self._on_layer = None
+        self.layers_button = QToolButton(self)
+        self.layers_button.setText("debug layers")
+        self.layers_button.setFont(mono)
+        self.layers_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.layers_menu = QMenu(self.layers_button)
+        self.layers_button.setMenu(self.layers_menu)
+        self.idle_check = QCheckBox("stop when still", self)
+        self.idle_check.setChecked(True)
+        self.idle_check.setFont(mono)
+        self.idle_check.setStyleSheet(
+            "QCheckBox { color: %s; background: transparent; border: none;"
+            " border-radius: 0; }" % theme.ACCENT)
+
+        for widget in (self.backend_combo, self.mode_combo,
+                       self.layers_button, self.idle_check):
+            row.addWidget(widget)
+
+        self.setStyleSheet(
+            "OverlayControls { background: transparent; border: none; }"
+            "OverlayControls QComboBox { background: %s; color: %s;"
+            " border: 1px solid %s; border-radius: 0; padding: 0 2px; }"
+            "OverlayControls QComboBox:disabled { color: %s; border-color: %s; }"
+            "OverlayControls QToolButton { background: %s; color: %s;"
+            " border: 1px solid %s; border-radius: 0; padding: 0 2px;"
+            " text-align: left; }"
+            "OverlayControls QToolButton:disabled { color: %s; }"
+            "QMenu { background: %s; color: %s; border: 1px solid %s;"
+            " border-radius: 0; }"
+            % (theme.PALETTE["bg_dark"], theme.ACCENT, theme.ACCENT,
+               theme.PALETTE["disable"], theme.PALETTE["disable"],
+               theme.PALETTE["bg_dark"], theme.ACCENT, theme.ACCENT,
+               theme.PALETTE["disable"],
+               theme.PALETTE["bg_dark"], theme.ACCENT, theme.ACCENT))
+
+    # ------------------------------------------------------------------ fills
+    def set_backends(self, names: Sequence[str], current: str = "") -> None:
+        self._fill(self.backend_combo, names, current,
+                   "voxel backend (controller has none)")
+
+    def set_color_modes(self, names: Sequence[str], current: str = "") -> None:
+        self._fill(self.mode_combo, names, current,
+                   "vertex color mode (controller has none)")
+
+    def _fill(self, combo: QComboBox, names: Sequence[str], current: str,
+              empty_tip: str) -> None:
+        self._refreshing = True
+        try:
+            combo.blockSignals(True)
+            combo.clear()
+            items = [str(name) for name in names or ()]
+            if not items:
+                combo.addItem("-")
+                combo.setEnabled(False)
+                combo.setToolTip(empty_tip)
+            else:
+                combo.addItems(items)
+                combo.setEnabled(True)
+                index = combo.findText(str(current))
+                combo.setCurrentIndex(index if index >= 0 else 0)
+                combo.setToolTip(combo.currentText())
+            combo.blockSignals(False)
+        finally:
+            self._refreshing = False
+
+    def set_layers(self, names: Sequence[str], state: Optional[Dict[str, bool]] = None) -> None:
+        """Rebuild the layer menu; ``names`` comes from the controller."""
+        state = state or {}
+        self._refreshing = True
+        try:
+            self.layers_menu.clear()
+            self._layers = [str(name) for name in names or ()]
+            for name in self._layers:
+                action = self.layers_menu.addAction(name)
+                action.setCheckable(True)
+                action.setChecked(bool(state.get(name, False)))
+                action.toggled.connect(
+                    lambda checked, name=name: self._layer_toggled(name, checked))
+            if not self._layers:
+                self.layers_button.setEnabled(False)
+                self.layers_button.setToolTip("debug layers (controller has none)")
+            else:
+                self.layers_button.setEnabled(True)
+                self.layers_button.setToolTip(", ".join(self._layers))
+        finally:
+            self._refreshing = False
+
+    def _layer_toggled(self, name: str, checked: bool) -> None:
+        if self._refreshing:
+            return
+        callback = getattr(self, "_on_layer", None)
+        if callable(callback):
+            callback(name, checked)
+
+    def on_layer(self, callback) -> None:
+        """Register the single ``(layer, enabled) -> None`` forwarder."""
+        self._on_layer = callback
+
+    # ----------------------------------------------------------------- getters
+    def backend(self) -> str:
+        return self.backend_combo.currentText() if self.backend_combo.isEnabled() else ""
+
+    def color_mode(self) -> str:
+        return self.mode_combo.currentText() if self.mode_combo.isEnabled() else ""
+
+    def layer_names(self) -> List[str]:
+        return list(self._layers)
+
+    def layer_state(self) -> Dict[str, bool]:
+        out: Dict[str, bool] = {}
+        for action in self.layers_menu.actions():
+            out[str(action.text())] = bool(action.isChecked())
+        return out
+
+    def idle_stop_enabled(self) -> bool:
+        return self.idle_check.isChecked()
+
+    def set_idle_stop_enabled(self, enabled: bool) -> None:
+        self.idle_check.blockSignals(True)
+        self.idle_check.setChecked(bool(enabled))
+        self.idle_check.blockSignals(False)
+
+    def values(self) -> Dict[str, Any]:
+        return {
+            "backend": self.backend(),
+            "backends": [self.backend_combo.itemText(i)
+                         for i in range(self.backend_combo.count())],
+            "color_mode": self.color_mode(),
+            "color_modes": [self.mode_combo.itemText(i)
+                            for i in range(self.mode_combo.count())],
+            "layers": self.layer_state(),
+            "layer_names": self.layer_names(),
+            "idle_stop": self.idle_stop_enabled(),
+        }
+
+
+def _make_combo(tip: str, parent: QWidget) -> QComboBox:
+    combo = QComboBox(parent)
+    combo.setObjectName("overlayCombo")
+    combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+    combo.setToolTip(tip)
+    mono = QFont("Consolas")
+    mono.setStyleHint(QFont.Monospace)
+    mono.setPointSize(9)
+    combo.setFont(mono)
+    return combo
 
 
 def _make_label(text: str, font: QFont, parent: QWidget) -> QLabel:
