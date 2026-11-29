@@ -861,6 +861,7 @@ class AtreeBuilder(object):
             "mesh_attribute_stride": self.mesh_attribute_stride(),
             "voxel_attribute_stride": self.voxel_attribute_stride(),
             "counts": dict(zip(ARRAY_NAMES, [int(c) for c in counts])),
+            "arrays": arrays,
             "bounds_min": [float(v) for v in arrays["bounds_min"]],
             "bounds_max": [float(v) for v in arrays["bounds_max"]],
             "lod_sphere": [float(v) for v in arrays["sphere"]],
