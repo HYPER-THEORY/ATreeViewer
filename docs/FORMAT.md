@@ -1,0 +1,274 @@
+# The `.atree` (Assembly Tree) file format
+
+This document describes the bytes that `atreeviewer.core` reads. It is written
+from, and kept in sync with, the builder sources:
+
+    ARP/Source/AssemblyTree/Builder/AssemblyTreeResources.h
+    ARP/Source/AssemblyTree/Builder/AssemblyTreeResources.cpp
+    ARP/Source/AssemblyTree/Builder/AssemblyTreeDefinitions.h
+    ARP/Source/AssemblyTree/Builder/Encode/AssemblyTreeEncode.cpp
+
+Everything is little endian with no implicit padding. The builder pins each
+structure size with `static_assert`, and `container.py` pins the same sizes with
+module level asserts, so a silent layout change fails loudly at import time.
+
+## 1. File layout
+
+    offset 0        header                240 bytes, never compressed
+    offset 240      payload               payload_size bytes, lz4 frame or raw
+
+The payload is the twelve arrays of section 3 concatenated in table order. There
+is no index, no trailer and no second copy of anything: the header's element
+counts are the only description of where each array starts.
+
+`flags & 1` selects compression. When set, the payload bytes form one standard
+LZ4 frame (magic `04 22 4D 18`), decoded whole because the stream cannot seek.
+When clear, the payload follows verbatim.
+
+## 2. Header (240 bytes)
+
+| Offset | Size | Type | Field | Meaning |
+| --- | --- | --- | --- | --- |
+| 0 | 4 | char[4] | `magic` | `ATRE` |
+| 4 | 4 | u32 | `container_version` | layout of header plus arrays, currently 2 |
+| 8 | 4 | u32 | `format_version` | layout of the decoded content, currently 3 |
+| 12 | 4 | u32 | `flags` | bit 0: payload is an LZ4 frame |
+| 16 | 8 | u64 | `payload_size` | uncompressed byte size of all twelve arrays |
+| 24 | 8 | u64 | `voxel_materials_mask` | bit i set when material i owns voxels |
+| 32 | 64 | char[64] | `builder_version` | NUL terminated build identifier |
+| 96 | 4 | u32 | `num_rays` | builder setting |
+| 100 | 4 | f32 | `ray_backup` | builder setting |
+| 104 | 4 | u32 | `separable` | builder setting, boolean |
+| 108 | 4 | u32 | `voxel_ndf` | builder setting, boolean |
+| 112 | 4 | u32 | `opacity` | builder setting, boolean |
+| 116 | 4 | u32 | `max_cluster_bricks` | builder budget, not a format limit |
+| 120 | 4 | i32 | `normal_precision` | builder setting |
+| 124 | 4 | u32 | `normal_bits` | octahedral bits per axis, 8 for shipped assets |
+| 128 | 4 | u32 | `uv_bits` | UV quantization bits, 16 |
+| 132 | 4 | u32 | `num_tex_coords` | UV sets per vertex, 0..4 |
+| 136 | 4 | u32 | `has_tangents` | tangent field present in both streams |
+| 140 | 4 | u32 | `has_vertex_colors` | color field present in the mesh stream |
+| 144 | 12 | f32[3] | `mesh_bounds_min` | assembly space AABB |
+| 156 | 12 | f32[3] | `mesh_bounds_max` | assembly space AABB |
+| 168 | 16 | f32[4] | `mesh_sphere` | LOD sphere: center xyz, radius w |
+| 184 | 4 | u32 | `num_materials` | number of NUL terminated names in the blob |
+| 188 | 48 | u32[12] | `counts` | element count of each array, table order |
+| 236 | 4 | pad | -- | always zero, reserved |
+
+`payload_size` must equal `sum(counts[i] * element_size[i])`; the reader
+verifies it before touching the payload.
+
+## 3. Array table
+
+The element sizes are fixed by the format, the counts come from the header.
+
+| # | Name | Element size | Element |
+| --- | --- | --- | --- |
+| 0 | `material_names` | 1 | NUL terminated names, blob padded to 4 bytes |
+| 1 | `instances` | 56 | `PackedInstance` |
+| 2 | `nodes` | 76 | `PackedNode` |
+| 3 | `voxel_cluster_indices` | 4 | u32 cluster index |
+| 4 | `clusters` | 64 | `PackedCluster` |
+| 5 | `material_ranges` | 12 | `PackedMaterialRange` |
+| 6 | `decode_infos` | 64 | `PackedDecodeInfo` |
+| 7 | `mesh_positions` | 12 | f32 x, y, z |
+| 8 | `mesh_indices` | 4 | u32 vertex index, local to the cluster |
+| 9 | `mesh_attributes` | 1 | bytes, see section 5 |
+| 10 | `bricks` | 20 | `PackedBrick` |
+| 11 | `voxel_attributes` | 1 | bytes, see section 5 |
+
+## 4. Structures
+
+### PackedInstance (56 bytes)
+
+| Offset | Type | Field | Meaning |
+| --- | --- | --- | --- |
+| 0 | u32 | `part_index` | part this placement refers to |
+| 4 | f32[3][4] | `transform` | rows 0..2 of the part-to-assembly matrix |
+| 52 | f32 | `max_scale` | largest axis scale of the transform |
+
+The matrix acts on **column vectors**, so the translation lives in column 3:
+`p' = M @ p`, with the implicit last row `0 0 0 1`. `model.instance_matrix`
+lifts the three rows to a 4x4 and `model.matrix_for_row_vectors` produces the
+transposed form a row-vector shader wants.
+
+`max_scale` matters for LOD selection: a part space cluster's assembly space
+error is `cluster.lod_error * instance.max_scale`.
+
+### PackedNode (76 bytes)
+
+| Offset | Type | Field | Meaning |
+| --- | --- | --- | --- |
+| 0 | f32[3] | `bounds_min` | subtree box, assembly space |
+| 12 | f32[3] | `bounds_max` | subtree box, assembly space |
+| 24 | f32[4] | `lod_sphere` | LOD sphere center xyz, radius w |
+| 40 | f32 | `lod_error` | error of the node's coarsest voxel level |
+| 44 | f32 | `parent_lod_error` | parent's finest error, `1e10` at the root |
+| 48 | u32 | `mip_level` | 0 at a leaf, `1 + max(children)` above |
+| 52 | u32 | `child0` | `0xFFFFFFFF` for a leaf |
+| 56 | u32 | `child1` | `0xFFFFFFFF` for a leaf or a single-child node |
+| 60 | u32 | `instance_index` | leaf only, else `0xFFFFFFFF` |
+| 64 | u32 | `mesh_cluster_index` | leaf only, else `0xFFFFFFFF` |
+| 68 | u32 | `voxel_index_offset` | first entry in `voxel_cluster_indices` |
+| 72 | u32 | `voxel_index_count` | how many, ordered coarse to fine |
+
+Node 0 is the root and the array is in DFS preorder, so a subtree occupies the
+contiguous range `[node, node + size)` and every child index is larger than its
+parent's index.
+
+### PackedCluster (64 bytes)
+
+| Offset | Type | Field | Meaning |
+| --- | --- | --- | --- |
+| 0 | u32 | `flags` | 0 = mesh, 1 = voxel; the other payload is zero |
+| 4 | f32 | `lod_error` | voxel size for a voxel cluster, 0 for a mesh cluster |
+| 8 | u32 | `decode_info_index` | index into `decode_infos` |
+| 12 | u32 | `first_material_range` | index into `material_ranges` |
+| 16 | u32 | `num_material_ranges` | count of them |
+| 20 | u32 | `num_verts` | mesh only |
+| 24 | u32 | `position_offset` | mesh only, index into `mesh_positions` |
+| 28 | u32 | `num_tris` | mesh only |
+| 32 | u32 | `index_offset` | mesh only, index into `mesh_indices` |
+| 36 | u32 | `attribute_offset` | mesh only, byte offset into `mesh_attributes` |
+| 40 | u32 | `attribute_stride` | mesh only, bytes per vertex |
+| 44 | u32 | `num_voxels` | voxel only |
+| 48 | u32 | `brick_offset` | voxel only, index into `bricks` |
+| 52 | u32 | `num_bricks` | voxel only |
+| 56 | u32 | `voxel_attribute_offset` | voxel only, byte offset into `voxel_attributes` |
+| 60 | u32 | `voxel_attribute_stride` | voxel only, bytes per voxel |
+
+Mesh clusters tile `mesh_positions`: the clusters of one part are disjoint
+ranges and their union is the whole array, so the sum of `num_verts` over mesh
+clusters equals `counts[mesh_positions] / 3`.
+
+### PackedMaterialRange (12 bytes)
+
+`first_element` (u32) is relative to the cluster's first triangle, or first
+brick for a voxel cluster; `num_elements` (u32); `material_index` (u32) indexes
+the material table. The ranges of a cluster are contiguous and cover every
+element exactly once.
+
+### PackedDecodeInfo (64 bytes)
+
+`uv_scale` f32[4][2] then `uv_bias` f32[4][2], one pair of components per UV
+set. Sets at or beyond `num_tex_coords` are zero. Dequantization is
+`uv = bias + q * scale` with `q` the stored 16-bit value.
+
+### PackedBrick (20 bytes)
+
+| Offset | Type | Field |
+| --- | --- | --- |
+| 0 | u32[2] | `voxel_mask` |
+| 8 | u32[2] | `position_and_max` |
+| 16 | u32 | `vertex_offset` |
+
+A brick is a 4x4x4 block of the cluster's voxel grid. The occupancy bit of voxel
+`(x, y, z)` inside the brick is `x | y << 2 | z << 4`, and the mask is stored
+bit reversed so the builder can count leading zeros:
+
+    mask64 = (reverse_bits_32(voxel_mask[0]) << 32) | reverse_bits_32(voxel_mask[1])
+
+`position_and_max[0]` packs, least significant bit first: `block_max.x - 1` in
+bits 0..1, `block_max.y - 1` in bits 2..3, `block_max.z - 1` in bits 4..5, then
+the 19 bit signed origin `x` in bits 6..24 and the low 7 bits of `y` in bits
+25..31. `position_and_max[1]` holds bits 7..18 of `y` in bits 0..11 and `z` in
+bits 12..30. Each component is sign extended from 19 bits, so it spans
+`-262144..262143`.
+
+`vertex_offset` is the **global** index of the brick's first voxel in
+`voxel_attributes`, that is `cluster.voxel_attribute_offset / voxel_attribute_stride`
+for the cluster's first brick. Bricks inside a cluster are ordered by strictly
+increasing `vertex_offset`, and a brick's voxels occupy
+`[vertex_offset, vertex_offset + popcount(mask))` in ascending mask bit order.
+Consequently the per cluster voxel count equals the sum of the mask popcounts.
+
+The center of a voxel, in the space the cluster lives in, is
+
+    (brick_origin + brick_offset + (0.5, 0.5, 0.5)) * lod_error
+
+`decode.brick_fields` and `decode.unpack_brick` do all of this in one vectorized
+pass.
+
+## 5. Attribute streams
+
+Both streams are fixed stride records. `normal_bits` is 8 for the shipped
+assets, so each octahedral pair is two bytes followed by two padding bytes.
+
+Mesh record, `attribute_stride` bytes:
+
+    normal   u8[2]  octahedral x, y
+    tangent  u8[3]  only when has_tangents: octahedral x, y of tangentX, then
+                    0xFF when tangent.w >= 0 else 0x00 (byte 3 is padding)
+    color    u8[4]  only when has_vertex_colors: RGBA8
+    uv0..n   u16[2] num_tex_coords pairs
+
+Voxel record, `voxel_attribute_stride` bytes: identical, except the color field
+is always present (the builder writes white when the source lacked colors).
+
+    mesh_stride  = 4 + 4*has_tangents + 4*has_vertex_colors + 4*num_tex_coords
+    voxel_stride = 4 + 4*has_tangents + 4                  + 4*num_tex_coords
+
+Octahedral decoding mirrors `octahedronDecode`:
+
+    fx = x * (2 / (2^bits - 1)) - 1
+    fy = y * (2 / (2^bits - 1)) - 1
+    fz = 1 - |fx| - |fy|
+    t  = clamp(-fz, 0, 1)
+    fx += (fx >= 0 ? -t : t)
+    fy += (fy >= 0 ? -t : t)
+    n  = normalize(fx, fy, fz)
+
+`(0, 0)` decodes to -Z and the grid center decodes to +Z, which is what the
+builder's encoder produces for an axis aligned normal.
+
+Colors normalize by 255. The alpha channel of a voxel color carries the NDF
+anisotropy or the coverage, not opacity, so the viewer's own opacity comes from
+the material editor instead.
+
+## 6. Spaces: part versus assembly
+
+This is the rule the renderer must never get wrong:
+
+* A **mesh cluster** is a whole part in part space. Draw it with the leaf's
+  instance transform.
+* A **voxel cluster referenced by a leaf node** is one of the part's own LOD
+  levels, so it is part space as well and takes the same instance transform.
+* A **voxel cluster referenced by an internal node** is a BVH proxy that the
+  builder already merged in assembly space. Its transform is the identity;
+  applying the instance matrix to it would double transform it.
+
+`AtreeResource.cluster_space(cluster)` returns `"part"` or `"assembly"` and
+`AtreeResource.transformed_positions(node, cluster)` applies the rule for the
+caller. Node bounds, LOD spheres and `mesh_bounds_*` in the header are all
+assembly space.
+
+A mesh cluster is shared by every instance of its part, so several leaf nodes
+reference one cluster. `instance_of_cluster` and `part_of_mesh_cluster` report
+the lowest numbered owning leaf, purely so the answer is stable across loads.
+
+## 7. Versions and rejection rules
+
+`container_version` describes the header and the array table, `format_version`
+describes the decoded content. They change independently. The reader accepts
+exactly container version 2 and format version 3 and raises
+`AtreeFormatError` naming the numbers otherwise, because anything else would
+produce plausible looking garbage.
+
+Other conditions that are rejected rather than guessed:
+
+* fewer than 240 bytes on disk,
+* a magic other than `ATRE`,
+* `num_tex_coords` outside 0..4,
+* `num_materials` larger than the material name blob,
+* a payload shorter than `payload_size`,
+* an LZ4 stream that fails to decode,
+* a brick mask whose popcount disagrees with `num_voxels`,
+* a cluster whose first brick `vertex_offset` disagrees with
+  `voxel_attribute_offset`,
+* non monotonic or out of range brick vertex offsets,
+* material ranges that do not tile the cluster's elements,
+* a cluster that no node references, since then no transform rule applies.
+
+Every message is forced onto a single line of printable ASCII by
+`errors.single_line_ascii`, because the CLI writes errors into a one line JSON
+envelope.
