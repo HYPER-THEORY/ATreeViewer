@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import os
 import time
+import weakref
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -95,6 +96,29 @@ def sanitize(text: str) -> str:
     text = "".join(char if 32 <= ord(char) < 127 else " " for char in text)
     text = " ".join(text.split())
     return text.encode("ascii", "backslashreplace").decode("ascii")
+
+
+def _weak_or_none(value: Any) -> Any:
+    """A weak reference to ``value``, or ``None`` when it refuses one.
+
+    Target views are tracked by identity through a weak reference so the renderer can
+    recognise a view it was told is destroyed without being the reason that view stays
+    alive. Objects that cannot be weak referenced (a plain stand-in in a test) are
+    simply not remembered, which leaves the per entry flag as the only guard.
+    """
+    if value is None:
+        return None
+    try:
+        return weakref.ref(value)
+    except TypeError:
+        return None
+
+
+def _same_object(reference: Any, value: Any) -> bool:
+    """Whether ``reference`` is a live weak reference to exactly ``value``."""
+    if reference is None or value is None:
+        return False
+    return reference() is value
 
 
 def read_source_file(name: str) -> str:
@@ -305,6 +329,14 @@ class ViewerRenderer:
         self._overlay_dirty = True
         #: Externally attached target (a canvas view), see attach_target.
         self._attached: Optional[Dict[str, Any]] = None
+        #: Weak reference to the target the caller most recently detached, so a
+        #: ``mark_target_destroyed`` that arrives after ``detach_target`` (the order
+        #: the canvas teardown uses) still knows which view died.
+        self._detached_ref: Any = None
+        #: Weak reference to the view that was marked destroyed. A destroyed view can
+        #: never be submitted again, so ``_active_target`` refuses it by identity and
+        #: a freshly created swapchain view stays usable.
+        self._destroyed_ref: Any = None
         #: Device level notes (backend fallbacks, dead targets), see _note.
         self._runtime_notes: List[str] = []
 
@@ -989,13 +1021,24 @@ class ViewerRenderer:
         if fmt and fmt != self._sample_format:
             self.set_target_format(fmt)
         self._width, self._height = width, height
-        self._attached = {"view": view, "width": width, "height": height,
-                          "format": fmt or self._sample_format}
+        entry = {"view": view, "width": width, "height": height,
+                 "format": fmt or self._sample_format}
+        if _same_object(self._destroyed_ref, view):
+            # The caller handed back a view it had already announced as destroyed.
+            # It stays dead as far as this renderer is concerned, so _active_target
+            # falls back instead of submitting it and aborting the process.
+            entry["destroyed"] = True
+        self._attached = entry
+        self._detached_ref = None
         self._ensure_targets()
         return None
 
     def detach_target(self) -> None:
         """Drop the attached canvas view and fall back to the internal target."""
+        if self._attached is not None:
+            # Only a weak reference is kept: the acceptance rule is that a detached
+            # view may not stay alive because the renderer cached it.
+            self._detached_ref = _weak_or_none(self._attached.get("view"))
         self._attached = None
         return None
 
@@ -1008,9 +1051,22 @@ class ViewerRenderer:
         or swapchain rebuild should call this, or ``detach_target`` when the whole
         surface goes away. The next ``render`` drops the entry and draws into the
         internal target instead.
+
+        The mark is recorded against the view object, not only against the current
+        entry, so it holds in either call order. The canvas teardown detaches first
+        and marks afterwards, and a flag kept purely on ``_attached`` was a no-op in
+        exactly that order: the entry was already gone, so a later submit of the dead
+        view was never stopped.
         """
+        view = None
         if self._attached is not None:
             self._attached["destroyed"] = True
+            view = self._attached.get("view")
+        if view is None and self._detached_ref is not None:
+            view = self._detached_ref()
+        if view is not None:
+            self._destroyed_ref = _weak_or_none(view)
+        return None
 
     @property
     def target_attached(self) -> bool:
@@ -1029,7 +1085,7 @@ class ViewerRenderer:
             return self._color_view, self._width, self._height
         try:
             view = attached["view"]
-            if attached.get("destroyed"):
+            if attached.get("destroyed") or _same_object(self._destroyed_ref, view):
                 raise RuntimeError("attached target was marked destroyed")
             width = int(attached["width"])
             height = int(attached["height"])
@@ -1039,6 +1095,9 @@ class ViewerRenderer:
             return view, width, height
         except Exception as exc:
             self._note("attached target unusable (%s), using the internal target" % sanitize(str(exc)))
+            # Keep the weak reference so a mark_target_destroyed that follows this
+            # still names the view that failed, exactly like the detach path.
+            self._detached_ref = _weak_or_none(attached.get("view"))
             self._attached = None
             self._ensure_targets()
             return self._color_view, self._width, self._height
