@@ -606,16 +606,99 @@ class RenderChannelTest(unittest.TestCase):
         self.assertGreater(counts[0], 0, "no threshold discarded anything: %s" % counts)
         self.assertLess(counts[0], counts[1], "0.1 vs 0.333: %s" % counts)
         self.assertLess(counts[1], counts[2], "0.333 vs 0.9: %s" % counts)
-        # The frame level default only applies when the material has none.
-        fallback = render_plane(
+        # Two different questions, and phase 6 split them apart. A row that declares
+        # no threshold inherits the frame value; a row that declares 0.0 asked for
+        # "discard nothing" and must keep every pixel even against a frame threshold
+        # of 0.9. The old shader read ``0.0`` as "unset", so both landed on the frame
+        # value and a deliberate user 0 was silently turned into 0.9.
+        inherit = render_plane(
             "base_color", background=False, items=[item],
-            materials=_fake.material_table(count=1, alpha_clip=0.0),
+            materials=_fake.material_table(count=1, alpha_clip=None),
             alpha_clip=0.9,
         )
         self.assertEqual(
-            _blank_pixels(fallback), counts[2],
-            "material alpha_clip 0 should fall back to the frame threshold",
+            _blank_pixels(inherit), counts[2],
+            "a material row that declares nothing must inherit the frame threshold",
         )
+        for clip in (0.9, DEFAULT_ALPHA_CLIP):
+            explicit_zero = render_plane(
+                "base_color", background=False, items=[item],
+                materials=_fake.material_table(count=1, alpha_clip=0.0),
+                alpha_clip=clip,
+            )
+            self.assertEqual(
+                _blank_pixels(explicit_zero), 0,
+                "material alpha_clip 0.0 discarded pixels at frame threshold %s: %s"
+                % (clip, _blank_pixels(explicit_zero)),
+            )
+        self.assertNotEqual(
+            _blank_pixels(explicit_zero), _blank_pixels(inherit),
+            "an explicit 0.0 and a silent row must not read the same",
+        )
+        self.assertLess(
+            _blank_pixels(explicit_zero), counts[1],
+            "a declared 0.0 must keep more pixels than the 0.333 threshold: blank "
+            "%d at 0.0 versus %d at 0.333" % (0, counts[1]),
+        )
+
+    def test_alpha_clip_unset_is_a_negative_sentinel(self):
+        """The packed record, not the pixels, is where unset has to be visible.
+
+        ``0.0`` is inside the legal user range (``core.materials.ALPHA_CLIP_MIN``),
+        so "the material says nothing" needs its own value. Both ends of the ABI are
+        pinned here: the packer writes the sentinel, and the shader source that reads
+        it is checked to compare against zero rather than against ``> 0.0``.
+        """
+        from atreeviewer.render.geometry import ALPHA_CLIP_UNSET, pack_material
+
+        self.assertEqual(ALPHA_CLIP_UNSET, -1.0)
+        self.assertLess(ALPHA_CLIP_UNSET, 0.0)
+        self.assertTrue(
+            np.all(np.isfinite(np.asarray([ALPHA_CLIP_UNSET], np.float32)))
+        )
+        silent = pack_material((1.0, 1.0, 1.0, 1.0), None, 0, 0, 0)
+        self.assertEqual(float(silent[4]), ALPHA_CLIP_UNSET)
+        zero = pack_material((1.0, 1.0, 1.0, 1.0), 0.0, 0, 0, 0)
+        self.assertEqual(float(zero[4]), 0.0)
+        self.assertNotEqual(float(silent[4]), float(zero[4]))
+        # The library keeps the two cases apart end to end, including the synthetic
+        # no table row, and re-packing for a two sided change must not lose it.
+        library = MaterialLibrary(_STATE["device"])
+        try:
+            # Before any table: the synthetic row is the "nothing declared" case, so
+            # it has to inherit the frame threshold instead of carrying a constant.
+            before = library.fallback_entry()
+            self.assertEqual(before.index, -1, "a table row was already installed")
+            self.assertEqual(float(before.packed[4]), ALPHA_CLIP_UNSET,
+                             "the no table row must inherit the frame threshold")
+            entries = library.sync(
+                _fake.material_table(count=2, alpha_clip=None,
+                                     color=(1.0, 1.0, 1.0, 1.0))
+            )
+            self.assertEqual([entry.alpha_clip for entry in entries],
+                             [ALPHA_CLIP_UNSET, ALPHA_CLIP_UNSET])
+            entries = library.sync(_fake.material_table(count=1, alpha_clip=0.0))
+            self.assertEqual(float(entries[0].packed[4]), 0.0)
+            # Flipping the global two sided fallback re-packs the record: the explicit
+            # 0.0 has to survive that round trip.
+            self.assertTrue(library.set_two_sided_default(True))
+            self.assertEqual(float(entries[0].packed[4]), 0.0,
+                             "re-packing lost the declared threshold")
+            # With a table installed the fallback answers with material 0, which kept
+            # the declared 0.0 rather than the sentinel.
+            self.assertEqual(float(library.fallback_entry().packed[4]), 0.0)
+        finally:
+            library.dispose()
+        source = renderer_module.read_source_file("common")
+        self.assertIn("mat.alpha_clip >= 0.0", source)
+        self.assertNotIn("mat.alpha_clip > 0.0", source)
+        # The default stays what core calls the default, wherever it is applied.
+        from atreeviewer.core.materials import ALPHA_CLIP_MIN, DEFAULT_ALPHA_CLIP as CORE_DEFAULT
+        from atreeviewer.core.materials import ALPHA_CLIP_MAX
+
+        self.assertEqual(DEFAULT_ALPHA_CLIP, CORE_DEFAULT)
+        self.assertTrue(ALPHA_CLIP_MIN <= DEFAULT_ALPHA_CLIP <= ALPHA_CLIP_MAX)
+        self.assertLess(ALPHA_CLIP_UNSET, ALPHA_CLIP_MIN)
 
     def test_alpha_clip_only_applies_to_the_material_channels(self):
         """Contract 9.2: shade reads no map, so it cannot be clipped either.
@@ -633,7 +716,10 @@ class RenderChannelTest(unittest.TestCase):
             geo=_STATE["renderer"].geometry_cache.upload(ramp, ident),
             node=15, cluster=15,
         )
-        materials = _fake.material_table(count=1, alpha_clip=0.0)
+        # The row stays silent so the frame threshold is the one doing the clipping:
+        # phase 6 made ``0.0`` a legal declared value, and a declared 0.0 would ask
+        # for no clipping at all rather than inherit anything.
+        materials = _fake.material_table(count=1, alpha_clip=None)
         cleared = {}
         for name in ("shade", "base_color", "detailed_normal", "vertex_normal",
                      "vertex_color", "uv0"):
@@ -656,6 +742,19 @@ class RenderChannelTest(unittest.TestCase):
             self.assertEqual(
                 cleared[name], 0,
                 "%s must ignore alpha clipping: %s" % (name, cleared),
+            )
+        # The other half of the same rule: a material that declares 0.0 asks for no
+        # discard, and then not even the two map channels may lose a pixel. This is
+        # the case the old shader could not express at all.
+        zero = _fake.material_table(count=1, alpha_clip=0.0)
+        for name in ("base_color", "detailed_normal"):
+            pixels = render_plane(
+                name, background=False, items=[item], materials=zero,
+                alpha_clip=0.9,
+            )
+            self.assertEqual(
+                _blank_pixels(pixels), 0,
+                "%s clipped against a declared alpha_clip 0.0" % name,
             )
 
     def test_shade_ignores_the_map_altogether(self):
@@ -2442,6 +2541,73 @@ class RenderTargetLifecycleTest(unittest.TestCase):
         )
         notes = renderer.stats()["runtime_notes"]
         self.assertTrue(any("destroyed" in n for n in notes), str(notes))
+
+    def test_mark_after_detach_still_blocks_the_dead_view(self):
+        """The canvas teardown detaches first and marks afterwards.
+
+        ``atreeviewer/ui/viewport_tab.py`` calls ``_release_targets()`` (detach) and
+        then ``_mark_targets_destroyed()`` (mark), and that order is pinned by the ui
+        suite, so the mark may not depend on an entry that is already gone. It used to:
+        with ``_attached`` cleared the flag was written nowhere, the guard never fired,
+        and the only thing standing between the viewer and a wgpu-native abort was that
+        nobody re-attached the dead view. The mark now records the view object itself,
+        weakly, so the same view stays refused while a new swapchain view is drawn into.
+        """
+        if _STATE.get("skip"):
+            self.skipTest(_STATE["skip"])
+        renderer = _STATE["renderer"]
+        self._scene()
+        texture, view = self._make_target(WIDTH, HEIGHT)
+        renderer.attach_target(view, WIDTH, HEIGHT)
+        renderer.render()
+        renderer.detach_target()
+        self.assertFalse(renderer.target_attached)
+        # The order the ui uses: mark with nothing attached.
+        renderer.mark_target_destroyed()
+        texture.destroy()
+        self.assertEqual(
+            self._held_views(renderer, view), [],
+            "remembering a destroyed view may not keep it alive",
+        )
+        try:
+            # Re-attaching that same view is refused, and the frame still draws.
+            renderer.attach_target(view, WIDTH, HEIGHT)
+            self.assertTrue(renderer.target_attached)
+            renderer.render()
+            self.assertFalse(
+                renderer.target_attached,
+                "a view marked destroyed while detached survived the frame",
+            )
+            notes = renderer.stats()["runtime_notes"]
+            self.assertTrue(
+                any("destroyed" in n for n in notes),
+                "the detached-then-marked view was not reported: %s" % notes,
+            )
+            pixels = renderer.read_pixels()
+            self.assertGreater(
+                int(np.count_nonzero(pixels[..., 3] > 0)), 2000,
+                "the fallback frame drew nothing",
+            )
+            # A new swapchain view is a different object and must not be poisoned by
+            # the mark that came before it.
+            fresh, fresh_view = self._make_target(WIDTH, HEIGHT)
+            try:
+                renderer.attach_target(fresh_view, WIDTH, HEIGHT)
+                renderer.render()
+                self.assertTrue(
+                    renderer.target_attached,
+                    "the mark poisoned a view that was never destroyed",
+                )
+                painted = self._read(fresh, WIDTH, HEIGHT)
+                self.assertGreater(
+                    int(np.count_nonzero(painted[..., 3] > 0)), 2000,
+                    "the new view was not drawn into",
+                )
+            finally:
+                self._detach()
+                fresh.destroy()
+        finally:
+            self._detach()
 
     def test_attach_target_argument_validation(self):
         renderer = _STATE["renderer"]
