@@ -1,0 +1,35 @@
+# ATreeViewer runtime dependencies, contract section 1 owner dev4.
+# The authoritative ranges are in pyproject.toml. This file records the versions
+# that were actually measured on the development interpreter (CPython 3.13.11),
+# so a fresh environment can be rebuilt byte for byte.
+#
+#   pip install -r requirements.txt
+#
+# Nothing here is new: contract section 7 fixed the dependency set to
+# PySide6, wgpu, rendercanvas, numpy, Pillow, lz4. Tests use unittest plus
+# tests/selftest.py, so pytest is deliberately absent.
+
+# --- core: needed by the CLI, the format reader and the self test -------------
+numpy==2.5.1
+Pillow==12.2.0
+
+# --- compressed containers (flags bit 0) --------------------------------------
+# The shipped assets are lz4 frame compressed. When the package is missing,
+# atreeviewer/_deps.py (dev1) and atreeviewer/cli/_fallback.py fall back to an
+# unpacked wheel in the first <ancestor>/cache/pydeps directory, or the path in
+# ATREEVIEWER_PYDEPS. On this machine that bootstrap resolves to
+# cache/pydeps/lz4, so a plain checkout works even without this line.
+lz4==4.4.5
+
+# --- gui extras: pip install -e ".[gui]" --------------------------------------
+PySide6==6.11.2
+wgpu==0.33.0
+rendercanvas==3.0.0
+
+# wgpu pulls in cffi itself, PySide6 pulls in shiboken6 and its two wheels.
+# They are listed so a resolver conflict is visible in this file instead of at
+# runtime:
+#   cffi>=1.15.0
+#   shiboken6==6.11.2
+#   PySide6_Essentials==6.11.2
+#   PySide6_Addons==6.11.2
