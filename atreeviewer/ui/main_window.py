@@ -49,6 +49,7 @@ from .facade import (
 from .hierarchy_graph import HierarchyGraphTab
 from .material_editor import MaterialEditorTab
 from .representation_picker import RepresentationPicker
+from . import status_text
 from .viewport_tab import ViewportTab
 
 #: File extensions accepted by the drop target and the load dialog.
@@ -102,6 +103,9 @@ class MainWindow(QMainWindow):
         self._last_error = ""
         self._status_log: List[str] = []
         self._viewport_error = ""
+        #: Last neutral "nothing to draw yet" line pushed to the status bar, so the
+        #: empty session is reported once per change and never as a failure.
+        self._viewport_note = ""
         #: Background loading report: path, mode, phase, timings, worker, error.
         self._load_state: Dict[str, Any] = {}
         #: Loads refused because one was already in flight (section 5 reentry).
@@ -246,7 +250,10 @@ class MainWindow(QMainWindow):
         status = self.statusBar()
         status.setObjectName("mainStatus")
         self.status_file = status
-        status.showMessage("No file loaded - use Load atree or drop an .atree file")
+        # One spelling for the empty session, owned by :mod:`atreeviewer.ui.status_text`.
+        # This is the first line a person reads, and it used to be written inline here while
+        # the viewport tab was busy describing the same state as a render failure.
+        status.showMessage(status_text.NO_ASSET_HINT)
 
     def _sync_view_actions(self, *_ignored: Any) -> None:
         """Rebuild the View menu's per-tab show/hide checkable actions."""
@@ -510,9 +517,24 @@ class MainWindow(QMainWindow):
         return tab
 
     def _on_render_failed(self, message: str) -> None:
-        """Surface one viewport frame failure, once per distinct message."""
+        """Surface one viewport frame failure, once per distinct message.
+
+        A frame source that refused because the session holds no asset is not a failure and
+        never reaches this slot as one (``ViewportTab._apply_frame`` keeps it in
+        :meth:`ViewportTab.idle_note`).  The guard stays anyway: a controller whose refusal
+        arrives through another route must not turn an empty window into a red line, because
+        the two claims have to stay distinguishable in the log a report is built from.
+        """
         text = str(message or "")
-        if not text or text == self._viewport_error:
+        if not text:
+            return
+        if status_text.is_not_loaded(text):
+            note = status_text.not_loaded_note(text)
+            if note != self._viewport_note:
+                self._viewport_note = note
+                self.report_status(note, 6000)
+            return
+        if text == self._viewport_error:
             return
         self._viewport_error = text
         self.report_status(text)
@@ -635,8 +657,8 @@ class MainWindow(QMainWindow):
             # existing state is left untouched, which is what keeps the window from
             # holding two half-initialised assets.
             busy = str(self._load_state.get("path") or path)
-            note = "load refused: {0} is still loading".format(
-                os.path.basename(busy) or busy)
+            note = status_text.load_refused(
+                "{0} is still loading".format(os.path.basename(busy) or busy))
             self._load_rejections += 1
             self._load_state["rejected"] = note
             self._load_state["rejected_path"] = str(path)
@@ -659,7 +681,7 @@ class MainWindow(QMainWindow):
                 if self._load_state:
                     self._load_state["rejected"] = note
                     self._load_state["rejected_path"] = str(path)
-                self.report_status("load refused: " + note, 8000)
+                self.report_status(status_text.load_refused(note), 8000)
                 return {"started": False, "reason": "refused"}
             if not reply.get("pending"):
                 # The command exists but nothing was queued.  Loading inline is still
@@ -788,7 +810,7 @@ class MainWindow(QMainWindow):
         state["elapsed_ms"] = self._load_elapsed_ms()
         self._last_error = line
         self._stop_load_timer()
-        self.report_status("load failed: " + line, 8000)
+        self.report_status(status_text.load_failure(line), 8000)
 
     def _finish_load(self, summary: Dict[str, Any]) -> None:
         """Adopt a reported load: the one place a dependent tab is refreshed."""
@@ -802,6 +824,9 @@ class MainWindow(QMainWindow):
         # against the previous controller must not follow it here.
         reset_boundary_shape_note()
         self._viewport_error = ""
+        # ... and the empty session note goes with it: a loaded asset has its own
+        # state to report.
+        self._viewport_note = ""
         self._ensure_default_tabs()
         self._refresh_after_load(summary)
         self.loaded.emit(self._loaded_path)
@@ -938,9 +963,10 @@ class MainWindow(QMainWindow):
             getter = getattr(self._controller, "node_ids", None)
             nodes = len(getter()) if callable(getter) else 0
         name = os.path.basename(self._loaded_path) if self._loaded_path else ""
-        message = "{0} | nodes {1} | tabs {2} | layout {3}".format(
-            name or "no file", nodes, len(self.docks.tab_ids()),
-            self.docks.layout_mode())
+        idle = self._viewport.idle_note() if self._viewport is not None else ""
+        message = status_text.session_line(
+            name=name, nodes=nodes, tabs=len(self.docks.tab_ids()),
+            layout=self.docks.layout_mode(), note=idle)
         self.statusBar().showMessage(message)
         self._surface_viewport_error()
 
@@ -965,6 +991,15 @@ class MainWindow(QMainWindow):
         if error and error != self._viewport_error:
             self._viewport_error = error
             self.report_status(error)
+            return error
+        # Nothing failed, there is just nothing to draw yet: say so, in the window's own
+        # neutral words, and only when that state changed.  Requirement 4 of this phase is
+        # precisely that this line and ``render failed:`` cannot be confused for one another.
+        idle = self._viewport.idle_note() if self._viewport is not None else ""
+        if idle != self._viewport_note:
+            self._viewport_note = idle
+            if idle and not self._loaded_path:
+                self.report_status(idle, 6000)
         return error
 
     def loaded_path(self) -> Optional[str]:

@@ -55,6 +55,7 @@ from PySide6.QtCore import QEvent, QTimer, QSettings  # noqa: E402
 from PySide6.QtWidgets import QApplication, QWidget  # noqa: E402
 
 from atreeviewer import app as app_module  # noqa: E402
+from atreeviewer.ui import status_text  # noqa: E402
 from atreeviewer.ui.facade import (  # noqa: E402
     REPRESENTATION_KEYS, ControllerBridge, FakeController, assets_dir,
     boundary_shape_note, controller_target, default_representation, facade_value,
@@ -64,7 +65,7 @@ from atreeviewer.ui.facade import (  # noqa: E402
 from atreeviewer.ui.main_window import (  # noqa: E402
     DEFAULT_HEIGHT, DEFAULT_WIDTH, LOAD_AWAIT_MS, MainWindow,
 )
-from atreeviewer.ui.viewport_tab import ViewportTab  # noqa: E402
+from atreeviewer.ui.viewport_tab import DEFAULT_IDLE_MS, ViewportTab  # noqa: E402
 
 # dev4's harness owns the BLOCKED convention of CONTRACT.md section 9.4: a gate whose
 # subject has not landed yet keeps its assertions and stops with a greppable line, so
@@ -1495,6 +1496,83 @@ class TestRealAssetLaunch(unittest.TestCase):
             time.sleep(0.008)
             _pump(1)
 
+    def test_an_untouched_window_reads_as_an_empty_session(self):
+        """Ruling R10 against the real controller: the first screen must not claim failure.
+
+        ``launch_once([])`` is the mandated startup -- a window, the real controller, no
+        asset handed to it.  Every line of that window used to say
+        ``render failed: RuntimeError: controller offers no render path``, so the first
+        thing a person saw reported that the renderer had broken.  The status bar, the
+        reported message log, the tab's own error field and the exit report all have to
+        agree that nothing is loaded, and the tab has to stay ready to draw the moment
+        something is.
+        """
+        info = self.launch([])
+        window = info["window"]
+        window.show()
+        _pump(3)
+        tab = window.viewport_tab()
+        self.assertIsNotNone(tab)
+        tab.step(2)
+        _pump(3)
+        snap = tab.snapshot()
+        self.assertEqual(tab.frame_error(), "", snap)
+        self.assertEqual(tab.idle_note(), status_text.NO_ASSET_HINT, snap)
+        self.assertEqual(snap["idle_note"], status_text.NO_ASSET_HINT, snap)
+        self.assertEqual(snap["frames"], 0, snap)
+        messages = list(window.status_messages())
+        joined = " | ".join(messages)
+        self.assertNotIn(status_text.RENDER_FAILED, joined, messages)
+        self.assertNotIn(status_text.RENDER_FAILED, window.last_error(), messages)
+        self.assertIn(status_text.NO_ASSET, window.statusBar().currentMessage(),
+                      window.statusBar().currentMessage())
+        self.assertNotIn(status_text.RENDER_FAILED,
+                         window.statusBar().currentMessage())
+        # ``snapshot()["status"]`` is the reported-message log: an untouched window has
+        # nothing in it, because there was nothing to report.  The empty session is stated
+        # by the status bar, and only a change of state may add a line.
+        self.assertEqual([line for line in window.snapshot()["status"]
+                          if status_text.RENDER_FAILED in line], [], window.snapshot())
+        # An empty session is a state the pump has to survive: a tab that stopped here
+        # would need somebody to re-arm it before the first frame of the next load.
+        self.assertTrue(tab.pump_active(), snap)
+        self.assertEqual(window.dispose_errors(), [], window.snapshot())
+
+    def test_a_load_in_flight_is_not_reported_as_a_render_failure(self):
+        """The window between asking and getting is the second place the old wording lied.
+
+        dev4's refusal for a decode that has not finished names the same missing asset, and
+        it arrives inside the tick window every load passes through.  Reporting it as a
+        failed render while the worker is still running is the R10 defect on a shorter
+        timescale, so the in-flight window is gated here rather than trusted to the double.
+        """
+        info = self.launch([])
+        window = info["window"]
+        window.show()
+        _pump(3)
+        tab = window.viewport_tab()
+        summary = window.open_path(_ASSET, wait_ms=0)
+        phase = str(window.load_state().get("phase", ""))
+        tab.step(2)
+        _pump(3)
+        messages = list(window.status_messages())
+        joined = " | ".join(messages)
+        self.assertNotIn(status_text.RENDER_FAILED, joined, messages)
+        self.assertEqual(tab.frame_error(), "", tab.snapshot())
+        if phase == "running":
+            self.assertTrue(summary.get("pending"), summary)
+            self.assertEqual(tab.idle_note(), status_text.ASSET_LOADING,
+                             tab.snapshot())
+            self.assertNotIn("load atree", tab.idle_note(), "a waiting user is not being told to load")
+            self.assertTrue(tab.pump_active(), tab.snapshot())
+        else:
+            # Nothing was refused: the worker reported and the tab adopted the asset, which
+            # is the only other legitimate outcome of this window.
+            self.assertEqual(phase, "ready", window.load_state())
+            self.assertGreaterEqual(tab.snapshot()["frames"], 1, tab.snapshot())
+            self.assertEqual(tab.idle_note(), "", tab.snapshot())
+        self.assertFalse(window.is_disposed())
+
     def test_a_real_render_failure_degrades_to_one_status_line(self):
         """A broken frame source is a message, not a stack or a message storm.
 
@@ -2820,6 +2898,24 @@ def child_loaded_session(asset: str = "") -> int:
     print("pump_visible", bool(tab and tab.pump_active()))
     print("pump_idle", bool(tab and tab.is_idle()))
     print("empty_frames", -1 if tab is None else int(tab.frame_count()))
+    # Ruling R10 on a real launch: the empty session is a state, so the tab reports it in
+    # its own field and leaves the failure field empty.  Before that ruling the only reason
+    # the pump was standing down below was a bogus "render failed", which is why the wording
+    # and the pump are now proven separately.
+    print("empty_error", (tab.frame_error() or "none") if tab is not None else "no tab")
+    print("empty_note", (tab.idle_note() or "none") if tab is not None else "no tab")
+    if tab is not None:
+        # "An idle empty window must not keep asking the GPU for work" is the pump's idle
+        # budget doing its job, not a render failure doing it.  The budget is driven to zero
+        # so the stand-down is measurable without spending DEFAULT_IDLE_MS of the ui quota on
+        # every run; the default itself is pinned in the in-process cases.
+        tab.set_idle_ms(0.0)
+        _settle_pump(qt, 90.0)
+        print("pump_after_idle", bool(tab.pump_active()))
+        print("idle_after_idle", bool(tab.is_idle()))
+        print("frames_after_idle", int(tab.frame_count()))
+        print("error_after_idle", tab.frame_error() or "none")
+        tab.set_idle_ms(DEFAULT_IDLE_MS)
     canvas = tab.ensure_render_canvas() if tab is not None else None
     print("canvas_widget", canvas is not None)
     print("canvas_type", type(canvas).__name__)
@@ -3120,23 +3216,33 @@ class TestCanvasLifetimeProbe(unittest.TestCase):
         return _child('canvas_loaded')
 
     def test_offscreen_launch_with_canvas_exits_clean(self):
-        """An empty session owns a canvas and burns no frame budget on it.
+        """An empty session owns a canvas, reports itself honestly and burns no frame budget.
 
         The viewport exists from startup, so a window with nothing loaded still has a
         real canvas widget that has to be released before the process leaves (section
-        9.2), and once the pump finds no frame to produce it has to stand down: an idle
-        empty window must not keep asking the GPU for work.  With the asset present the
-        loaded child below goes through exactly that state on its way to a real frame
-        (it shows the window before it loads anything), so CONTRACT.md section 10.8's ui
-        budget is not spent on a second interpreter for the same evidence; without it
-        that child is skipped and this one runs the probe on its own.
+        9.2).  Ruling R10 split what that proof rests on: an empty session is a *state*, so
+        the pump is no longer stopped by a fake failure -- it stands down on its own idle
+        budget, and the tab has to stay ready to draw the first real frame without anybody
+        re-arming it.  Both halves are pinned here, on the launch that owns a real canvas:
+        the wording (no failure line, a neutral note), the zero frame count, and the
+        stand-down once the idle budget expires.  With the asset present the loaded child
+        below goes through exactly that state on its way to a real frame (it shows the
+        window before it loads anything), so CONTRACT.md section 10.8's ui budget is not
+        spent on a second interpreter for the same evidence; without it that child is
+        skipped and this one runs the probe on its own.
         """
         result = (self._loaded_probe() if _has_asset() else _child('canvas_empty'))
         out = result.stdout
         self.assert_clean(result, expect_canvas=_has_asset())
-        self.assertIn("pump_visible False", out, out)
-        self.assertIn("pump_idle True", out, out)
+        self.assertIn("pump_visible True", out, out)
+        self.assertIn("pump_after_idle False", out, out)
+        self.assertIn("idle_after_idle True", out, out)
+        self.assertEqual(_probe_value(out, "empty_error"), "none", out)
+        self.assertEqual(_probe_value(out, "error_after_idle"), "none", out)
+        self.assertEqual(_probe_value(out, "empty_note"),
+                         status_text.NO_ASSET_HINT, out)
         self.assertEqual(_probe_value(out, "empty_frames"), "0", out)
+        self.assertEqual(_probe_value(out, "frames_after_idle"), "0", out)
 
     @unittest.skipUnless(_has_asset(), "self test asset is not checked out")
     def test_canvas_with_real_asset_exits_clean(self):

@@ -38,10 +38,10 @@ from PySide6.QtWidgets import (
     QComboBox, QLabel, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from . import theme
+from . import status_text, theme
 from .facade import (
-    FallbackOrbitCamera, default_available_channels, facade_call, facade_value,
-    frame_ms, frame_pixels,
+    FallbackOrbitCamera, default_available_channels, facade_attempt, facade_call,
+    facade_probe, facade_value, frame_ms, frame_pixels,
 )
 from .status_overlay import StatusOverlay, MARGIN
 
@@ -121,6 +121,9 @@ class ViewportTab(QWidget):
         self._last_pixels: Dict[str, Any] = {}
         self._frame_source = ""
         self._frame_error = ""
+        # Neutral "nothing to draw yet" line, kept out of ``_frame_error`` so an empty
+        # session can never be reported as a renderer that failed.
+        self._idle_note = ""
         # Last frame error already pushed through render_failed.  A pump that keeps
         # failing must report one line, not one line per tick, so the comparison is
         # against what was emitted rather than against what is stored.
@@ -911,8 +914,20 @@ class ViewportTab(QWidget):
                      error: Optional[Exception]) -> float:
         """Bookkeeping shared by every way a frame can be produced."""
         if error is not None:
-            self._frame_error = "render failed: {0}: {1}".format(
-                type(error).__name__, error)
+            if status_text.is_not_loaded(error):
+                # "There is nothing to draw yet" is a state, not a failure: it belongs in the
+                # neutral note, and neither ``frame_error`` nor ``render_failed`` may carry it,
+                # because every reader of those -- the window, the overlay, the tests, the
+                # acceptance report -- means "the renderer broke" when it sees them.  The pump
+                # keeps running: an asset can arrive at any moment and the first frame after it
+                # has to be drawn without anybody re-arming the tab.
+                self._idle_note = status_text.not_loaded_note(error)
+                self._frame_error = ""
+                self._canvas_error = ""
+                self._reported_error = ""
+                return 0.0
+            self._idle_note = ""
+            self._frame_error = status_text.render_failure(error)
             self._canvas_error = self._frame_error
             self._pump.stop_pump()
             if self._frame_error != self._reported_error:
@@ -920,6 +935,7 @@ class ViewportTab(QWidget):
                 self.render_failed.emit(self._frame_error)
             return 0.0
         self._frame_error = ""
+        self._idle_note = ""
         # A frame that drew is proof the canvas path works, so whatever made an earlier
         # attempt fail is history.  ``MainWindow.last_error`` reads this field, so
         # keeping it set would report a failure the user can see is not happening.
@@ -992,17 +1008,75 @@ class ViewportTab(QWidget):
             except Exception as exc:
                 return 0.0, exc
         if self._facade is not None:
-            reply = facade_value(self._facade, ("render_to_target",),
-                                 int(width), int(height))
+            # ``facade_value`` cannot tell these two apart -- both come back ``None`` -- and
+            # only one of them is a failure: a controller with no asset loaded refuses the
+            # draw command, a controller with no draw command at all is broken.  Asking the
+            # same names through :func:`facade_attempt` keeps the refusal, which is what the
+            # neutral status line is built from.
+            reply, refusal = facade_attempt(self._facade, ("render_to_target",),
+                                            int(width), int(height))
             if reply is not None:
                 return self._record_frame(reply, "render_to_target", self._facade)
-            reply = facade_value(self._facade, ("render",), int(width), int(height))
-            if reply is None:
-                # The controller answered nothing at all: that is a missing frame
-                # path, which must be reported instead of counting a frame.
-                return 0.0, RuntimeError("controller offers no render path")
-            return self._record_frame(reply, "render", self._facade)
+            nothing_loaded = status_text.is_not_loaded(refusal)
+            if not nothing_loaded:
+                reply, second = facade_attempt(self._facade, ("render",),
+                                               int(width), int(height))
+                if reply is not None:
+                    return self._record_frame(reply, "render", self._facade)
+                refusal = refusal or second
+                nothing_loaded = status_text.is_not_loaded(refusal)
+            if nothing_loaded or self._asset_state() is False:
+                # Nothing to draw yet -- no asset in hand, or a decode still running -- which
+                # is a state, not a failure (CONTRACT.md section 5's loading state).  The
+                # structural check is what keeps the wording honest when dev4 rephrases a
+                # refusal; a refusal cannot be the only evidence, because the frame path can
+                # also fail for a session that has everything loaded.
+                return 0.0, status_text.NothingLoaded(refusal)
+            if refusal:
+                # The asset is loaded and a frame door exists, so whatever that door said is
+                # the failure.  Dropping it and reporting "no render path" instead would
+                # describe a missing feature where the driver named a real one.
+                return 0.0, status_text.FrameRefused(refusal)
+            # The controller answered neither name with an asset in hand: that is a missing
+            # frame path, which must be reported instead of counting a frame.
+            return 0.0, RuntimeError(status_text.NO_RENDER_PATH)
         return 0.0, RuntimeError("no renderer and no controller")
+
+    def _asset_state(self) -> Optional[bool]:
+        """``True`` loaded, ``False`` nothing to draw, ``None`` the facade does not say.
+
+        :attr:`ViewerFacade.loaded_path` is the documented accessor for this, and the node
+        count is the fallback for a facade that publishes content but no path.  ``None`` is
+        deliberately not folded into ``False``: an unknown state must keep reporting a real
+        frame failure rather than hiding one.  The reads go through :func:`facade_probe`
+        rather than :func:`facade_value` because this is a question about emptiness: a value
+        helper that drops ``""`` and ``[]`` as "no answer" cannot tell an empty session from
+        a facade that never reports, and the difference is the whole status line.
+        """
+        facade = self._facade
+        if facade is None:
+            return None
+        for name in ("loaded_path", "resource_path", "asset_path"):
+            answered, value = facade_probe(facade, name)
+            if not answered:
+                continue
+            if value is None:
+                return False
+            if isinstance(value, str):
+                return bool(value.strip())
+            return bool(value)
+        for name in ("node_ids", "nodes", "node_count"):
+            answered, value = facade_probe(facade, name)
+            if not answered:
+                continue
+            if value is None:
+                return False
+            if isinstance(value, (list, tuple)):
+                return bool(value)
+            if isinstance(value, int):
+                return value > 0
+            return None
+        return None
 
     def _record_frame(self, result: Any, source: str = "",
                       holder: Any = None) -> Tuple[float, Optional[Exception]]:
@@ -1105,6 +1179,15 @@ class ViewportTab(QWidget):
     def frame_error(self) -> str:
         """Why the last frame failed, "" while frames are being produced."""
         return self._frame_error
+
+    def idle_note(self) -> str:
+        """The neutral reason nothing is on screen yet, "" once a frame has drawn.
+
+        Kept apart from :meth:`frame_error` on purpose: an empty session has to be readable as
+        an empty session, and every consumer of ``frame_error`` treats a line there as a
+        renderer that failed.
+        """
+        return self._idle_note
 
     def frame_count(self) -> int:
         return self._frame_count
@@ -1584,6 +1667,7 @@ class ViewportTab(QWidget):
             "items": len(self._items),
             "canvas": type(self._canvas).__name__ if self._canvas else "",
             "canvas_error": self._canvas_error,
+            "idle_note": self._idle_note,
             "canvas_bound": self._canvas_bound,
             "canvas_note": self._canvas_note,
             "canvas_hooked": self._canvas_hooked,

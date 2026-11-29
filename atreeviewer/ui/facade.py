@@ -195,6 +195,98 @@ def facade_value(target: Any, names: Sequence[str], *args: Any,
     return default
 
 
+def facade_attempt(target: Any, names: Sequence[str], *args: Any,
+                   **kwargs: Any) -> Tuple[Any, str]:
+    """Call the first named member that answers, and report why one refused.
+
+    :func:`facade_value` folds a raising accessor into ``None``, which is the right thing for
+    reading published state and the wrong thing for producing a frame: "this controller has no
+    render entry point" and "the controller refused because nothing is loaded yet" are both
+    ``None`` to that helper, and only the second one is not a failure.  Returns
+    ``(value, refusal)``, at most one of them set, where ``refusal`` is one ASCII line naming
+    the exception the last candidate raised.
+    """
+    refusal = ""
+    if target is None:
+        return None, "no facade"
+    for name in names:
+        member = getattr(target, name, None)
+        if member is None:
+            continue
+        if not callable(member):
+            if _has_content(member):
+                return member, ""
+            continue
+        call_args = tuple(args)
+        span = _positional_span(member)
+        if span is not None:
+            required, maximum = span
+            if maximum is not None:
+                call_args = call_args[:maximum]
+            if len(call_args) < required:
+                continue
+        try:
+            value = member(*call_args, **kwargs)
+        except TypeError:
+            if span is not None:
+                continue
+            if not call_args:
+                continue
+            try:
+                value = member(**kwargs)
+            except Exception as exc:
+                refusal = "{0}: {1}".format(type(exc).__name__, exc)
+            else:
+                if _has_content(value):
+                    return value, ""
+        except Exception as exc:
+            # The reason matters here: the caller has to tell an empty session apart from a
+            # broken renderer, and "it raised" is the only evidence a facade gives back.
+            refusal = "{0}: {1}".format(type(exc).__name__, exc)
+            continue
+        if _has_content(value):
+            return value, ""
+    return None, " ".join(refusal.split())
+
+
+def facade_probe(target: Any, name: str) -> Tuple[bool, Any]:
+    """Read one named member and report ``(answered, value)`` without a content filter.
+
+    :func:`facade_value` stops at the first member that answers with something non-empty,
+    which is the right pass-through rule for publishing state and the wrong one for asking
+    "is this session empty?": an empty path and an empty node list both read as "accessor
+    missing", so a caller cannot tell ``""`` from "this facade never said".  This helper
+    returns the raw answer -- including ``None``, ``""`` and ``[]`` -- and only reports
+    ``answered=False`` when there is genuinely no such member or reading it raised.  A member
+    that exists and returns ``None`` counts as an answer: ``loaded_path`` is documented as
+    ``Optional[str]``, so ``None`` is the accessor saying "nothing".
+    """
+    if target is None or not name:
+        return False, None
+    own = getattr(target, "__dict__", None)
+    if not (hasattr(type(target), name) or (isinstance(own, dict) and name in own)):
+        return False, None
+    try:
+        member = getattr(target, name, None)
+    except Exception:
+        # A property that refuses to be read is "no answer", the same as a missing accessor:
+        # the caller asks this helper whether a facade *reports* a state, not what its
+        # internals throw.
+        return False, None
+    if member is None:
+        return True, None
+    if not callable(member):
+        return True, member
+    span = _positional_span(member)
+    if span is not None and span[0] > 0:
+        # The member needs arguments a read cannot invent, so it does not answer here.
+        return False, None
+    try:
+        return True, member()
+    except Exception:
+        return False, None
+
+
 def _positional_span(member: Any) -> Optional[Tuple[int, Optional[int]]]:
     """Return ``(required, maximum)`` positional slots for ``member``.
 

@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 import unittest
+from typing import List, Optional, Sequence  # noqa: E402
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -38,6 +39,7 @@ from PySide6.QtWidgets import (  # noqa: E402
 )
 import shiboken6  # noqa: E402
 
+from atreeviewer.ui import status_text  # noqa: E402
 from atreeviewer.ui import theme as theme_module  # noqa: E402
 from atreeviewer.ui.dock_manager import (  # noqa: E402
     DockManager, LAYOUT_MODES, ascii_slug,
@@ -45,7 +47,7 @@ from atreeviewer.ui.dock_manager import (  # noqa: E402
 from atreeviewer.ui.facade import (  # noqa: E402
     FallbackOrbitCamera, FakeController, FakeRenderer,
     channel_reason, controller_target, default_available_channels,
-    describe_available_channels,
+    describe_available_channels, facade_attempt, facade_probe, facade_value,
 )
 from atreeviewer.ui.hierarchy_graph import (  # noqa: E402
     MAX_ZOOM, MIN_ZOOM, ZOOM_STEP, HierarchyGraph, HierarchyGraphTab,
@@ -809,6 +811,265 @@ class TestTabDisposal(unittest.TestCase):
         _pump(6)
         self.assertEqual(self.window.dispose_errors(), [])
         self.assertEqual(self.window.docks.close_errors(), [])
+
+
+# ---------------------------------------------------------------------------
+# empty-session wording (ruling R10)
+# ---------------------------------------------------------------------------
+
+class CommandError(RuntimeError):
+    """Named like dev4's refusal class so the reported line reads as it does in production."""
+
+
+class _RefusingFacade:
+    """A frame source that answers the way the real controller does with nothing in hand.
+
+    dev4's refusal is ``CommandError: no asset loaded, run 'load <path>' first``, and while a
+    decode is still running it is ``CommandError: no asset loaded, the async load of x.atree
+    is still running, run 'wait' first``.  Both say "there is nothing to draw yet"; before
+    ruling R10 the viewport turned either one into ``render failed: ...``, which is a claim
+    about a broken renderer.  This double keeps the refusal text real and lets the tests say
+    which of the three states they are probing:
+    refused, still running, or genuinely broken (``reply`` set to an error, or no frame door
+    at all with an asset loaded).
+    """
+
+    def __init__(self, refusal: str = status_text.NO_ASSET, *,
+                 loaded_path: str = "", frame_ms: Optional[float] = None,
+                 doors: Sequence[str] = ("render_to_target", "render")) -> None:
+        self.refusal = refusal
+        self.loaded_path = loaded_path
+        self.frame_ms = frame_ms
+        self.calls: List[str] = []
+        # A door this facade does not offer is set to None rather than deleted: the class
+        # stays intact for every other test, and facade_attempt skips a None member.
+        for name in ("render_to_target", "render"):
+            if name not in doors:
+                setattr(self, name, None)
+
+    def node_ids(self) -> list:
+        self.calls.append("node_ids")
+        return []
+
+    def _answer(self, door: str, width: int, height: int):
+        self.calls.append("{0}:{1}x{2}".format(door, int(width), int(height)))
+        if self.frame_ms is not None:
+            return float(self.frame_ms)
+        raise CommandError(self.refusal)
+
+    def render_to_target(self, width: int, height: int) -> float:
+        return self._answer("render_to_target", width, height)
+
+    def render(self, width: int, height: int) -> float:
+        return self._answer("render", width, height)
+
+    def dispose(self) -> None:
+        self.calls.append("dispose")
+
+
+class TestEmptySessionWording(unittest.TestCase):
+    """Ruling R10: an empty session must read as empty, never as a failed render.
+
+    The wording, the pump state and the ``render_failed`` signal all belong to the
+    distinction, so each is pinned here: a not-loaded refusal sets ``idle_note`` and leaves
+    ``frame_error`` empty and the signal silent, a real failure keeps the old line and stops
+    the pump, and a frame clears both.  ``status_text`` owns the strings so no second copy
+    can drift, which the last test in this class asserts.
+    """
+
+    NOT_LOADED = "no asset loaded, run 'load <path>' first"
+    IN_FLIGHT = ("no asset loaded, the async load of a.atree is still running, "
+                 "run 'wait' first")
+    DRIVER_ERROR = "wgpu error: validation failed on submit"
+
+    def setUp(self):
+        self.app = _app()
+
+    def _tab(self, facade) -> ViewportTab:
+        tab = ViewportTab(controller=facade)
+        self.addCleanup(_destroy, tab)
+        tab.resize(320, 240)
+        return tab
+
+    def test_facade_attempt_keeps_the_refusal_that_facade_value_drops(self):
+        """The reason a frame door refused is the whole point of the new helper.
+
+        ``facade_value`` turns a raising accessor into ``None``, which is correct for reading
+        published state and fatal for wording: "no render entry point" and "nothing is loaded
+        yet" both arrive as ``None``.  Both helpers must still agree that there is no frame.
+        """
+        refusing = _RefusingFacade(self.NOT_LOADED)
+        self.assertIsNone(facade_value(refusing, ("render_to_target",), 8, 8))
+        value, refusal = facade_attempt(refusing, ("render_to_target",), 8, 8)
+        self.assertIsNone(value)
+        self.assertEqual(refusal, "CommandError: " + self.NOT_LOADED)
+        self.assertTrue(refusal.isascii(), refusal)
+        self.assertNotIn("\n", refusal)
+        drawing = _RefusingFacade(frame_ms=6.5)
+        value, refusal = facade_attempt(drawing, ("render_to_target",), 8, 8)
+        self.assertEqual(value, 6.5, drawing.calls)
+        self.assertEqual(refusal, "")
+        self.assertEqual(facade_attempt(None, ("render",)), (None, "no facade"))
+
+    def test_facade_probe_tells_an_empty_answer_from_no_answer(self):
+        """Whether a facade says "nothing loaded" has to be readable, not inferred.
+
+        ``facade_value`` drops ``""`` and ``[]`` as "no content, keep looking", which is the
+        pass-through rule its callers want but makes an empty session indistinguishable from
+        a facade with no such accessor.  :func:`facade_probe` is the unfiltered read the
+        idle/failure decision needs, so its four shapes are pinned directly.
+        """
+        empty = _RefusingFacade()
+        self.assertEqual(facade_probe(empty, "loaded_path"), (True, ""))
+        self.assertEqual(facade_probe(empty, "node_ids"), (True, []))
+        self.assertEqual(facade_probe(empty, "resource_path"), (False, None))
+        self.assertEqual(facade_probe(None, "loaded_path"), (False, None))
+
+        class _MethodFacade:
+            def loaded_path(self):
+                return None
+
+        self.assertEqual(facade_probe(_MethodFacade(), "loaded_path"), (True, None))
+
+        class _RaisingFacade:
+            @property
+            def loaded_path(self):
+                raise RuntimeError("internal")
+
+        self.assertEqual(facade_probe(_RaisingFacade(), "loaded_path"), (False, None))
+
+        class _NeedingArgs:
+            def nodes(self, depth):
+                return [1]
+
+        self.assertEqual(facade_probe(_NeedingArgs(), "nodes"), (False, None))
+
+    def test_a_refusal_about_a_missing_asset_is_idle_not_failure(self):
+        facade = _RefusingFacade(self.NOT_LOADED)
+        tab = self._tab(facade)
+        signals: list = []
+        tab.render_failed.connect(lambda text: signals.append(text))
+        tab.step(1)
+        self.assertEqual(tab.frame_error(), "", tab.snapshot())
+        self.assertEqual(tab.idle_note(), status_text.NO_ASSET_HINT, tab.snapshot())
+        self.assertEqual(signals, [], tab.snapshot())
+        self.assertEqual(tab.snapshot()["frames"], 0, tab.snapshot())
+        self.assertEqual(tab.snapshot()["idle_note"], status_text.NO_ASSET_HINT)
+        self.assertEqual(tab.frame_source(), "", "an idle refusal drew no frame")
+        self.assertTrue(any(call.startswith("render_to_target:")
+                            for call in facade.calls), facade.calls)
+        self.assertNotIn("render failed", tab.idle_note())
+        # An asset can arrive at any moment, and the first frame after it has to be drawn
+        # without anybody re-arming the tab: stopping the pump here is the bug.
+        tab.show()
+        _pump(2)
+        tab.step(1)
+        self.assertTrue(tab.isVisible(), tab.snapshot())
+        self.assertTrue(tab.pump_active(), tab.snapshot())
+
+    def test_an_in_flight_decode_says_wait_not_load(self):
+        """Telling a waiting user to load the file they are waiting for is its own wrong claim."""
+        facade = _RefusingFacade(self.IN_FLIGHT)
+        tab = self._tab(facade)
+        tab.step(1)
+        self.assertEqual(tab.idle_note(), status_text.ASSET_LOADING, tab.snapshot())
+        self.assertEqual(tab.frame_error(), "", tab.snapshot())
+        self.assertNotIn("load a file", tab.idle_note().lower())
+
+    def test_the_structural_check_catches_a_rephrased_refusal(self):
+        """A facade that never names the empty session still reads as empty when it has nothing.
+
+        The markers are dev4's wording, not ours; when that wording changes the loaded-path
+        probe is what keeps the status line honest, so it is pinned on its own.
+        """
+        facade = _RefusingFacade("CommandError: the viewport has no content right now",
+                                 loaded_path="", doors=())
+        tab = self._tab(facade)
+        tab.step(1)
+        self.assertIs(False, tab._asset_state(), facade.loaded_path)
+        self.assertEqual(tab.idle_note(), status_text.NO_ASSET_HINT, tab.snapshot())
+        self.assertEqual(tab.frame_error(), "", tab.snapshot())
+
+    def test_a_frame_failure_with_an_asset_loaded_still_reports(self):
+        """The other half of ruling R10: neutral wording must not swallow a real breakage."""
+        facade = _RefusingFacade(self.DRIVER_ERROR, loaded_path="a.atree")
+        tab = self._tab(facade)
+        signals: list = []
+        tab.render_failed.connect(lambda text: signals.append(text))
+        tab.show()
+        _pump(2)
+        tab.step(1)
+        self.assertIn("render failed", tab.frame_error(), tab.snapshot())
+        self.assertIn("validation failed", tab.frame_error(), tab.snapshot())
+        self.assertEqual(tab.idle_note(), "", tab.snapshot())
+        self.assertEqual(len(signals), 1, signals)
+        self.assertTrue(signals[0].startswith(status_text.RENDER_FAILED), signals)
+        self.assertFalse(tab.pump_active(), "a broken frame source must not be retried")
+
+    def test_a_loaded_session_without_any_frame_door_is_a_failure(self):
+        """No refusal text and an asset in hand means the frame path is missing, not idle."""
+        facade = _RefusingFacade(self.NOT_LOADED, loaded_path="a.atree", doors=())
+        tab = self._tab(facade)
+        tab.step(1)
+        self.assertEqual(tab.frame_error(),
+                         "render failed: RuntimeError: " + status_text.NO_RENDER_PATH,
+                         tab.snapshot())
+        self.assertEqual(tab.idle_note(), "", tab.snapshot())
+
+    def test_a_frame_clears_the_idle_note(self):
+        facade = _RefusingFacade(self.NOT_LOADED)
+        tab = self._tab(facade)
+        tab.step(1)
+        self.assertEqual(tab.idle_note(), status_text.NO_ASSET_HINT, tab.snapshot())
+        facade.loaded_path = "a.atree"
+        facade.frame_ms = 4.0
+        tab.step(1)
+        self.assertEqual(tab.idle_note(), "", tab.snapshot())
+        self.assertEqual(tab.frame_error(), "", tab.snapshot())
+        self.assertEqual(tab.snapshot()["frames"], 1, tab.snapshot())
+        self.assertEqual(tab.frame_source(), "render_to_target", tab.snapshot())
+
+    def test_fallback_strings_are_one_line_ascii_and_distinct(self):
+        strings = status_text.fallback_strings()
+        self.assertTrue(strings, strings)
+        self.assertEqual(len(set(strings.values())), len(strings), strings)
+        for key, line in sorted(strings.items()):
+            self.assertTrue(line, key)
+            self.assertTrue(line.isascii(), key)
+            self.assertNotIn("\n", line, key)
+            self.assertEqual(line, " ".join(line.split()), key)
+        for prefix in (status_text.RENDER_FAILED, status_text.LOAD_FAILED,
+                       status_text.LOAD_REFUSED):
+            self.assertTrue(prefix.isascii(), prefix)
+        self.assertNotEqual(status_text.RENDER_FAILED, status_text.LOAD_FAILED)
+        self.assertNotEqual(status_text.load_failure("x"),
+                            status_text.render_failure("x"))
+        self.assertNotEqual(status_text.load_refused("x"),
+                            status_text.load_failure("x"))
+        # A failure line keeps its reason, and the neutral lines never claim a failure.
+        self.assertEqual(status_text.render_failure("boom"), "render failed: boom")
+        self.assertEqual(status_text.load_failure(""), "")
+        self.assertEqual(status_text.not_loaded_note(), status_text.NO_ASSET_HINT)
+        for note in (status_text.NO_ASSET_HINT, status_text.ASSET_LOADING):
+            self.assertNotIn(status_text.RENDER_FAILED, note)
+
+    def test_session_line_carries_the_note_without_inventing_a_path(self):
+        empty = status_text.session_line(name="", nodes=0, tabs=0, layout="tabs",
+                                         note=status_text.NO_ASSET_HINT)
+        self.assertEqual(
+            empty,
+            "no asset loaded | nodes 0 | tabs 0 | layout tabs "
+            "| use File > Load atree, or drop an .atree file here", empty)
+        self.assertNotEqual(empty.count(status_text.NO_ASSET), 2, empty)
+        with_note = status_text.session_line(name="a.atree", nodes=7, tabs=2,
+                                             layout="grid",
+                                             note=status_text.ASSET_LOADING)
+        self.assertIn("a.atree", with_note)
+        self.assertIn(status_text.ASSET_LOADING, with_note)
+        self.assertEqual(with_note.split(" | ")[0], "a.atree")
+        self.assertTrue(with_note.isascii(), with_note)
+        self.assertEqual(status_text.session_line(name="a.atree"),
+                         "a.atree | nodes 0 | tabs 0 | layout tabs")
 
 
 # ---------------------------------------------------------------------------

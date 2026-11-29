@@ -1,0 +1,214 @@
+"""The shell's status wording, in one place (owner: dev3).
+
+Requirement 6 puts the state of the session in the status bar, and until now every line the
+shell could show without an asset behind it was written inline -- in ``_build_status``, in
+``_update_status``, and in the viewport tab's frame error formatting.  The one a person reads
+first was the worst of them: an untouched window reported
+``render failed: RuntimeError: controller offers no render path``, which is a statement about
+a broken renderer rather than about a session that has nothing loaded yet.  The very first
+thing the mandated empty startup window said was that the program had failed.
+
+So the strings and the one classifier that separates "nothing to draw yet" from "a frame
+really failed" live here, and the window, the viewport tab and the tests all spell them the
+same way.  ``sanitize`` only keeps a line printable; it deliberately does not decide what a
+message *means*, which is the whole point of :func:`is_not_loaded`.
+
+No Qt: these helpers have to stay usable from a headless test, and none of them needs a
+widget.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
+#: The short form, for a summary line that has to stay on one row.
+NO_ASSET = "no asset loaded"
+
+#: The empty session, with what it offers instead.
+NO_ASSET_HINT = "no asset loaded - use File > Load atree, or drop an .atree file here"
+
+#: A decode the controller has not finished.  Same "nothing to draw" consequence, different
+#: state to report: telling a waiting user to load a file they are already loading is as
+#: wrong as telling them the renderer failed.
+ASSET_LOADING = "asset load in progress - the viewport draws as soon as the asset is ready"
+
+#: The frame source exists but cannot produce a frame from it.  With an asset loaded that is
+#: a defect and stays a failure; alone in an empty session it means the same as ``NO_ASSET``.
+NO_RENDER_PATH = "controller offers no render path"
+
+#: Prefix of a genuine frame failure.  Tests and the CLI grep for this word; it must never
+#: appear for a session that simply has nothing loaded.
+RENDER_FAILED = "render failed"
+
+#: Prefix of a real *load* failure, kept distinct from a frame failure so one line cannot be
+#: mistaken for the other.
+LOAD_FAILED = "load failed"
+
+#: Prefix of a load the window would not even start, because one is already running.
+LOAD_REFUSED = "load refused"
+
+#: Wordings a frame source uses when the session has no asset yet.  Matched case
+#: insensitively against the refusal the controller itself raised, so an empty window reads
+#: as empty instead of as crashed; a renderer that fails on a loaded asset never says this.
+_NOT_LOADED_MARKERS = (
+    "no asset loaded",
+    "nothing loaded",
+    "no asset has been loaded",
+    "no scene loaded",
+    "no resource",
+    "run 'load",
+    # A decode the controller has not finished yet is the same state as far as a frame is
+    # concerned: there is nothing to draw, and saying so beats reporting a failed render for
+    # the loading window every user passes through.
+    "still running",
+    "still loading",
+    "run 'wait",
+)
+
+#: The subset of the markers above that means "wait a moment" rather than "load something".
+_LOADING_MARKERS = ("still running", "still loading", "run 'wait")
+
+
+class NothingLoaded(Exception):
+    """A frame source refused because there is no asset yet, not because drawing failed.
+
+    The viewport tab raises this for the refusals it can name, so the distinction survives
+    :func:`atreeviewer.ui.facade.facade_attempt` turning an exception into a refusal line.
+    """
+
+
+class FrameRefused(Exception):
+    """A frame source had an asset, offered a frame door, and that door refused.
+
+    The refusal line already names the class the controller raised, so this wrapper exists to
+    carry it across the tab boundary without adding a second, meaningless prefix to a status
+    bar that a person -- and a report -- has to read.
+    """
+
+
+#: Our own carrier classes: their name is internal vocabulary, their message is the report.
+#: Both are unwrapped by :func:`detail_text` so a status line reads what the controller said.
+_CARRIERS = (NothingLoaded, FrameRefused)
+
+
+def one_line(text: Any) -> str:
+    """Collapse whitespace so a refusal from a driver stays a single status bar line."""
+    return " ".join(str(text or "").split())
+
+
+def detail_text(detail: Any) -> str:
+    """The message behind ``detail``, whether it is an exception, an args tuple or text.
+
+    An exception's ``args`` are joined rather than printed as a tuple, so the line a user
+    reads is ``CommandError: no asset loaded`` and not ``('CommandError: no asset loaded',)``.
+    :data:`_CARRIERS` are unwrapped to their message: their class names belong to this module,
+    not to a status bar.
+    """
+    if isinstance(detail, BaseException):
+        body = " ".join(one_line(part) for part in detail.args if str(part))
+        if isinstance(detail, _CARRIERS):
+            return one_line(body)
+        name = type(detail).__name__
+        return one_line("{0}: {1}".format(name, body) if body else name)
+    return one_line(detail)
+
+
+def is_not_loaded(detail: Any) -> bool:
+    """True when ``detail`` says "there is nothing to draw yet", not "drawing broke".
+
+    Accepts the exception object, its message, or a formatted line.  The markers are the
+    documented refusal texts of the frame sources; anything else -- a driver error, a
+    representation that arrived as a tuple -- is a failure and keeps its own line.
+    """
+    if isinstance(detail, NothingLoaded):
+        return True
+    text = detail_text(detail).lower()
+    return any(marker in text for marker in _NOT_LOADED_MARKERS)
+
+
+def not_loaded_note(detail: Any = None) -> str:
+    """One neutral line naming why nothing is on screen, never claiming a failure.
+
+    A refusal that only repeats the hint ("no asset loaded") is dropped instead of printed
+    twice; a decode that is still running gets :data:`ASSET_LOADING`, because telling a
+    waiting user to open the file they are already waiting for is its own wrong statement.
+    Anything else that still counts as "nothing to draw" keeps the reason in parentheses.
+    """
+    reason = detail_text(detail)
+    lowered = reason.lower()
+    if reason and any(marker in lowered for marker in _LOADING_MARKERS):
+        return ASSET_LOADING
+    if not reason or is_not_loaded(reason):
+        return NO_ASSET_HINT
+    return "{0} ({1})".format(NO_ASSET_HINT, reason)
+
+
+def render_failure(detail: Any) -> str:
+    """The user facing line for a frame that really failed to be produced.
+
+    Distinct from :func:`not_loaded_note`: this is the only spelling that carries the
+    ``render failed`` prefix, so a report, a test or a screenshot that says the renderer
+    broke cannot be describing a window that was simply never given an asset.
+    """
+    if detail is None:
+        return ""
+    body = detail_text(detail)
+    if not body:
+        return ""
+    return one_line("{0}: {1}".format(RENDER_FAILED, body))
+
+
+def load_failure(detail: Any) -> str:
+    """The user facing line for an asset that could not be opened."""
+    body = detail_text(detail)
+    return one_line("{0}: {1}".format(LOAD_FAILED, body)) if body else ""
+
+
+def load_refused(detail: Any) -> str:
+    """The user facing line for a load the window would not start.
+
+    Kept apart from :func:`load_failure` because the two need different things from the user:
+    one is "this file cannot be opened", the other is "wait for the one already running".
+    """
+    body = detail_text(detail)
+    return one_line("{0}: {1}".format(LOAD_REFUSED, body)) if body else LOAD_REFUSED
+
+
+def session_line(name: Optional[str] = "", nodes: Any = 0, tabs: Any = 0,
+                layout: Optional[str] = "", note: str = "") -> str:
+    """The window's summary line: which asset, how much of it, how the docks are arranged.
+
+    ``note`` is an extra neutral state (the viewport's own "nothing to draw yet" reason, for
+    instance); a real failure never arrives through it, because the tab reports those through
+    :func:`render_failure` and the window logs them separately.  A note that only repeats the
+    empty-state word the name field already carries keeps its guidance and loses the
+    duplication: ``no asset loaded | ... | use File > Load atree`` reads as one statement,
+    the same line twice reads as a bug.
+    """
+    parts = [name or NO_ASSET,
+             "nodes {0}".format(int(nodes or 0)),
+             "tabs {0}".format(int(tabs or 0)),
+             "layout {0}".format(layout or "tabs")]
+    extra = one_line(note)
+    if extra.lower().startswith(NO_ASSET):
+        extra = extra[len(NO_ASSET):].lstrip(" -:|")
+    if extra:
+        parts.append(extra)
+    return " | ".join(parts)
+
+
+def fallback_strings() -> Dict[str, str]:
+    """Every line this module owns, so a test can assert the set instead of grepping.
+
+    ASCII and one line each are guarantees the status bar depends on: a wrapped or non ASCII
+    message truncates in the log the CLI and the acceptance report both read.
+    """
+    return {
+        "no_asset": NO_ASSET,
+        "no_asset_hint": NO_ASSET_HINT,
+        "asset_loading": ASSET_LOADING,
+        "no_render_path": NO_RENDER_PATH,
+        "render_failed": RENDER_FAILED,
+        "load_failed": LOAD_FAILED,
+        "load_refused": LOAD_REFUSED,
+    }
