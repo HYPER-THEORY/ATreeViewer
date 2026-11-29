@@ -29,6 +29,7 @@ import time
 import unittest
 
 import numpy as np
+import wgpu
 
 # Make the package importable when run as a script from the worktree root or
 # from the tests directory.
@@ -1426,6 +1427,265 @@ class RenderChannelTest(unittest.TestCase):
         self.assertGreater(decode_ms, 0.0)
         self.assertGreater(bind_ms, 0.0)
         _STATE["material_timing"] = (decode_ms, bind_ms, first)
+
+
+class RenderTargetLifecycleTest(unittest.TestCase):
+    """Contract 9.2 ``attach_target`` / ``detach_target`` ownership rules.
+
+    The canvas owns the swapchain texture, so the renderer may only borrow the
+    view. Two properties matter and both are checked against a real texture: the
+    borrowed view is the one that receives the draw, and after ``detach_target``
+    the renderer holds nothing that a destroyed canvas can make it touch.
+    """
+
+    def _make_target(self, width, height, fmt="rgba8unorm"):
+        renderer = _STATE["renderer"]
+        device = renderer._device
+        texture = device.create_texture(
+            label="atree-external-target",
+            size=(width, height, 1),
+            sample_count=1,
+            dimension="2d",
+            mip_level_count=1,
+            format=fmt,
+            usage=int(wgpu.TextureUsage.RENDER_ATTACHMENT)
+            | int(wgpu.TextureUsage.COPY_SRC),
+        )
+        return texture, texture.create_view()
+
+    def _read(self, texture, width, height):
+        renderer = _STATE["renderer"]
+        stride = ((width * 4 + 255) // 256) * 256
+        buffer = renderer._device.create_buffer(
+            label="atree-external-read",
+            size=stride * height,
+            usage=int(wgpu.BufferUsage.COPY_DST) | int(wgpu.BufferUsage.MAP_READ),
+        )
+        encoder = renderer._device.create_command_encoder(label="atree-external-copy")
+        encoder.copy_texture_to_buffer(
+            {"texture": texture, "mip_level": 0, "origin": (0, 0, 0)},
+            {"buffer": buffer, "offset": 0, "bytes_per_row": stride,
+             "rows_per_image": height},
+            (width, height, 1),
+        )
+        renderer._queue.submit([encoder.finish()])
+        try:
+            buffer.map_sync(wgpu.MapMode.READ)
+            raw = np.frombuffer(buffer.read_mapped()[: stride * height], np.uint8)
+        finally:
+            try:
+                buffer.unmap()
+            except Exception:
+                pass
+        return raw.reshape(height, stride // 4, 4)[:, :width, :].copy()
+
+    def _scene(self):
+        renderer = _STATE["renderer"]
+        renderer.set_background_enabled(False)
+        renderer.set_channel("shade")
+        renderer.set_camera(*_STATE["cube_camera"])
+        renderer.set_materials(_STATE["default_materials"])
+        renderer.set_voxel_backend("boxes")
+        renderer.set_items([_STATE["cube_item"]])
+
+    def _detach(self):
+        renderer = _STATE["renderer"]
+        renderer.detach_target()
+        renderer.resize(WIDTH, HEIGHT)
+        self._scene()
+
+    def test_attach_renders_into_the_callers_view(self):
+        if _STATE.get("skip"):
+            self.skipTest(_STATE["skip"])
+        renderer = _STATE["renderer"]
+        self._scene()
+        self.assertFalse(renderer.target_attached, "a fresh renderer is attached")
+        self.assertEqual(renderer.stats()["attached"], False)
+        texture, view = self._make_target(WIDTH, HEIGHT)
+        try:
+            before_internal = renderer.read_pixels()
+            renderer.attach_target(view, WIDTH, HEIGHT)
+            self.assertTrue(renderer.target_attached)
+            self.assertEqual(renderer.stats()["attached"], True)
+            took_ms = renderer.render()
+            self.assertGreater(took_ms, 0.0)
+            pixels = self._read(texture, WIDTH, HEIGHT)
+            self.assertEqual(pixels.shape, (HEIGHT, WIDTH, 4))
+            painted = int(np.count_nonzero(pixels[..., 3] > 0))
+            self.assertGreater(painted, 2000, "nothing landed in the attached view")
+            # The internal target must not have been drawn as well, or the
+            # renderer would pay for two attachments every frame. It still holds
+            # an earlier frame, so what is asserted is that it did not change.
+            after_internal = renderer.read_pixels()
+            self.assertTrue(
+                np.array_equal(before_internal, after_internal),
+                "the internal target was redrawn while a view was attached",
+            )
+            self.assertGreater(
+                int(np.count_nonzero(after_internal[..., 3] > 0)), 0,
+                "the internal target is blank, so the comparison proves nothing",
+            )
+            # A size the caller reports is the size the renderer draws at.
+            small, small_view = self._make_target(WIDTH // 2, HEIGHT // 2)
+            renderer.attach_target(small_view, WIDTH // 2, HEIGHT // 2)
+            self.assertEqual((renderer.width, renderer.height),
+                             (WIDTH // 2, HEIGHT // 2))
+            renderer.render()
+            half = self._read(small, WIDTH // 2, HEIGHT // 2)
+            self.assertEqual(half.shape, (HEIGHT // 2, WIDTH // 2, 4))
+            self.assertGreater(
+                int(np.count_nonzero(half[..., 3] > 0)), 400,
+                "the resized attachment drew nothing at the new size",
+            )
+        finally:
+            self._detach()
+            texture.destroy()
+
+    def _held_views(self, renderer, view):
+        """Names of renderer attributes that still reference ``view``."""
+        held = []
+        for name, value in vars(renderer).items():
+            if value is view:
+                held.append(name)
+            elif isinstance(value, dict):
+                if any(item is view for item in value.values()):
+                    held.append(name)
+            elif isinstance(value, (list, tuple)):
+                if any(item is view for item in value):
+                    held.append(name)
+        return held
+
+    def test_detach_leaves_no_reference_to_a_destroyed_view(self):
+        """The acceptance rule: destroy the canvas view, then keep rendering."""
+        if _STATE.get("skip"):
+            self.skipTest(_STATE["skip"])
+        renderer = _STATE["renderer"]
+        self._scene()
+        texture, view = self._make_target(WIDTH, HEIGHT)
+        renderer.attach_target(view, WIDTH, HEIGHT)
+        renderer.render()
+        self.assertEqual(self._held_views(renderer, view), ["_attached"],
+                         "attach_target copied the view somewhere unexpected")
+        renderer.detach_target()
+        self.assertFalse(renderer.target_attached)
+        self.assertIsNone(renderer._attached, "detach kept the entry alive")
+        # Now destroy it. A renderer that cached the view would submit it here.
+        texture.destroy()
+        self.assertEqual(
+            self._held_views(renderer, view), [],
+            "the renderer still references a view the canvas destroyed",
+        )
+        renderer.render()
+        pixels = renderer.read_pixels()
+        self.assertEqual(pixels.shape, (HEIGHT, WIDTH, 4))
+        self.assertGreater(int(np.count_nonzero(pixels[..., 3] > 0)), 2000,
+                           "the frame after detach is empty")
+        self.assertEqual(renderer.stats()["attached"], False)
+
+    def test_stale_view_falls_back_instead_of_failing(self):
+        """Attached, then unusable underneath: ``render`` must still draw.
+
+        A wgpu view whose texture was destroyed cannot be probed from Python, and
+        submitting one aborts inside wgpu-native rather than raising, so the live
+        failure path is exercised with a view object that reports itself dead the
+        way ``mark_target_destroyed`` makes a real one do.
+        """
+        if _STATE.get("skip"):
+            self.skipTest(_STATE["skip"])
+        renderer = _STATE["renderer"]
+        self._scene()
+
+        class _GoneView:
+            def __getattr__(self, name):
+                raise RuntimeError("the canvas took this view back")
+
+        view = _GoneView()
+        renderer.attach_target(view, WIDTH, HEIGHT)
+        self.assertTrue(renderer.target_attached)
+        try:
+            renderer.render()
+        except Exception as exc:  # pragma: no cover - the point of the case
+            self.fail("render() raised on a view the canvas took back: %s" % exc)
+        self.assertFalse(
+            renderer.target_attached,
+            "a failed attachment must be dropped, notes %s"
+            % renderer.stats()["runtime_notes"],
+        )
+        pixels = renderer.read_pixels()
+        self.assertGreater(int(np.count_nonzero(pixels[..., 3] > 0)), 2000)
+        notes = renderer.stats()["runtime_notes"]
+        self.assertTrue(
+            any("attached target" in n for n in notes),
+            "the fallback was not reported: %s" % notes,
+        )
+        self._detach()
+
+    def test_mark_target_destroyed_stops_the_next_submit(self):
+        """The flag the canvas teardown sets must be the one ``render`` reads."""
+        if _STATE.get("skip"):
+            self.skipTest(_STATE["skip"])
+        renderer = _STATE["renderer"]
+        self._scene()
+        texture, view = self._make_target(WIDTH, HEIGHT)
+        renderer.attach_target(view, WIDTH, HEIGHT)
+        renderer.render()
+        renderer.mark_target_destroyed()
+        self.assertTrue(renderer.target_attached, "marking is not detaching")
+        try:
+            renderer.render()
+        finally:
+            texture.destroy()
+        self.assertFalse(
+            renderer.target_attached,
+            "a marked view must not survive into the next frame",
+        )
+        self.assertGreater(
+            int(np.count_nonzero(renderer.read_pixels()[..., 3] > 0)), 2000
+        )
+        notes = renderer.stats()["runtime_notes"]
+        self.assertTrue(any("destroyed" in n for n in notes), str(notes))
+
+    def test_attach_target_argument_validation(self):
+        renderer = _STATE["renderer"]
+        if _STATE.get("skip"):
+            self.skipTest(_STATE["skip"])
+        with self.assertRaises(ValueError):
+            renderer.attach_target(None, WIDTH, HEIGHT)
+        self.assertFalse(renderer.target_attached)
+        # A canvas that is being minimized reports a zero extent. Clamping keeps
+        # the renderer on a one pixel attachment instead of raising inside the
+        # draw handler, which is what a live window does every resize.
+        texture, view = self._make_target(64, 48)
+        try:
+            renderer.attach_target(view, 0, 0)
+            self.assertEqual((renderer.width, renderer.height), (1, 1))
+            self.assertTrue(renderer.target_attached)
+            renderer.render()
+        finally:
+            self._detach()
+            texture.destroy()
+        self.assertEqual((renderer.width, renderer.height), (WIDTH, HEIGHT))
+        renderer.render()
+        self.assertGreater(int(np.count_nonzero(renderer.read_pixels()[..., 3] > 0)),
+                           2000, "the renderer never recovered its own size")
+
+    def test_render_to_view_alias_leaves_nothing_attached(self):
+        """Phase one callers pass the view per frame; that must keep working."""
+        if _STATE.get("skip"):
+            self.skipTest(_STATE["skip"])
+        renderer = _STATE["renderer"]
+        self._scene()
+        texture, view = self._make_target(WIDTH, HEIGHT)
+        try:
+            took_ms = renderer.render_to_view(view, WIDTH, HEIGHT)
+            self.assertGreater(took_ms, 0.0)
+            self.assertFalse(renderer.target_attached,
+                             "render_to_view stored a reference")
+            pixels = self._read(texture, WIDTH, HEIGHT)
+            self.assertGreater(int(np.count_nonzero(pixels[..., 3] > 0)), 2000)
+        finally:
+            texture.destroy()
+            self._detach()
 
 
 def python_executable():

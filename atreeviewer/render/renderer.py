@@ -850,9 +850,24 @@ class ViewerRenderer:
 
         Uses the view handed over by ``attach_target`` while it is valid,
         otherwise the internal offscreen target that ``read_pixels`` downloads.
+        A view the canvas destroyed underneath the renderer is dropped and the
+        frame is redrawn into the internal target, so ``render`` either draws or
+        raises for a reason that is not a dangling attachment.
         """
         view, width, height = self._active_target()
-        return self._render(view, width, height)
+        attached = self._attached is not None
+        try:
+            return self._render(view, width, height)
+        except Exception as exc:
+            if not attached:
+                raise
+            self._note(
+                "attached target failed (%s), using the internal target"
+                % sanitize(str(exc))
+            )
+            self.detach_target()
+            self._ensure_targets()
+            return self._render(self._color_view, self._width, self._height)
 
     def render_to_canvas(self, canvas: Any) -> float:
         """Draw into a rendercanvas wgpu backbuffer.
@@ -885,6 +900,11 @@ class ViewerRenderer:
         what must happen before the canvas destroys the swapchain texture, and
         ``_render`` re-validates the cached view on every frame so a stale one can
         never be submitted.
+
+        A destroyed wgpu view is not recoverable from Python: handing one to
+        ``queue.submit`` aborts inside wgpu-native, so liveness is tracked here
+        instead. ``mark_target_destroyed`` records that the caller took the
+        texture back, and ``_active_target`` refuses to use a view marked that way.
         """
         if view is None:
             raise ValueError("attach_target needs a texture view")
@@ -904,6 +924,19 @@ class ViewerRenderer:
         self._attached = None
         return None
 
+    def mark_target_destroyed(self) -> None:
+        """Record that the caller destroyed the texture behind the attached view.
+
+        wgpu-native aborts the process when a submit references a destroyed
+        texture, and a Python exception handler cannot catch that, so the renderer
+        keeps its own liveness flag rather than probing the view. A canvas close
+        or swapchain rebuild should call this, or ``detach_target`` when the whole
+        surface goes away. The next ``render`` drops the entry and draws into the
+        internal target instead.
+        """
+        if self._attached is not None:
+            self._attached["destroyed"] = True
+
     @property
     def target_attached(self) -> bool:
         return self._attached is not None
@@ -921,6 +954,8 @@ class ViewerRenderer:
             return self._color_view, self._width, self._height
         try:
             view = attached["view"]
+            if attached.get("destroyed"):
+                raise RuntimeError("attached target was marked destroyed")
             width = int(attached["width"])
             height = int(attached["height"])
             if view is None:
@@ -1061,22 +1096,32 @@ class ViewerRenderer:
         return raster.select(jobs, boxes, planes)
 
     def _encode_voxel_compute(self, encoder, width, height):
-        """Record the compute passes. Returns the jobs that survived culling."""
+        """Record the compute passes.
+
+        Returns the jobs that survived culling, or ``None`` when this frame has no
+        voxel pass at all: no voxel cluster, or no raster could be built. The
+        caller must not draw the resolve in that case, and must fall back to the
+        box pipeline, because the cell buffers then hold an older frame.
+        """
         if not any(bool(d.voxel) for d in self._draws):
-            return []
+            return None
         try:
             raster = self._ensure_raster()
         except Exception as exc:
             self._note("compute raster unavailable (%s), drawing boxes" % sanitize(str(exc)))
             self._voxel_backend = "boxes"
-            return []
+            return None
         if (raster.width, raster.height) != (int(width), int(height)):
             raster.resize(int(width), int(height))
         jobs = self._voxel_jobs()
-        if not jobs:
-            return []
+        # Clearing and finalizing happen even with zero visible jobs. Skipping the
+        # reset would leave last frame's cells in the buffer, and a fully culled
+        # frame would then resolve a stale image; the zero instance indirect draw
+        # is the intended way to publish "nothing was rasterized", not an early
+        # return that leaves the arguments of the previous frame in place.
         raster.begin_frame(encoder)
-        raster.encode_raster(encoder, jobs, self._frame_group)
+        if jobs:
+            raster.encode_raster(encoder, jobs, self._frame_group)
         raster.encode_finalize(encoder)
         return jobs
 
@@ -1097,13 +1142,14 @@ class ViewerRenderer:
         started = time.perf_counter()
         encoder = self._device.create_command_encoder(label="atree-frame")
         compute = self._voxel_backend == "compute"
-        jobs: List[Any] = []
+        jobs: Optional[List[Any]] = None
         if compute:
             # The compute passes are recorded before the render pass so the cell
             # buffers are complete when the resolve reads them, and the finalize
-            # pass is what publishes the indirect arguments. All of it is a no-op
-            # when there is no raster or no voxel cluster.
+            # pass is what publishes the indirect arguments. A ``None`` result means
+            # there is no voxel pass this frame, so the box pipeline stays in use.
             jobs = self._encode_voxel_compute(encoder, width, height)
+        resolve = jobs is not None
         # The load op is always clear. Skipping render() entirely is what keeps
         # the previous frame visible; clearing inside render() is what stops
         # geometry from accumulating across redraws of the same target.
@@ -1130,7 +1176,7 @@ class ViewerRenderer:
             render_pass.set_bind_group(0, self._frame_group)
             render_pass.draw(3, 1)
         for draw in self._draws:
-            if compute and draw.voxel:
+            if resolve and draw.voxel:
                 # Replaced by the cell resolve.
                 continue
             shader = "voxel" if draw.voxel else "mesh"
@@ -1154,13 +1200,14 @@ class ViewerRenderer:
                 first_index=draw.first_index,
                 base_vertex=0,
             )
-        if compute:
+        if resolve:
             # Drawn last: the resolve writes voxel colour and depth with a normal
             # less comparison, so mesh geometry recorded above still occludes a
-            # farther voxel and the voxels cover whatever is behind them.
-            if jobs:
-                self._raster.draw_resolve(render_pass)
-            self._last_jobs = jobs
+            # farther voxel and the voxels cover whatever is behind them. The draw
+            # is unconditional because the finalize pass already published zero
+            # instances for a frame whose clusters were all culled.
+            self._raster.draw_resolve(render_pass)
+        self._last_jobs = jobs or []
         render_pass.end()
         submitted = time.perf_counter()
         self._queue.submit([encoder.finish()])
