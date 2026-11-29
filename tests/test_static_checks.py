@@ -36,25 +36,50 @@ _PYTEST = "py" + "test"
 _USER = "/Use" + "rs/"
 _ABSOLUTE_PATH_MARKERS = ("C:" + _USER, "D:" + _USER, "HOME" + "=" + "/")
 
+# The rules all look at the same checkout, so the scan runs once per suffix set.
+_TOOL_CACHE: dict = {}
+_FILE_CACHE: dict = {}
+_SOURCE_CACHE: dict = {}
+_TREE_CACHE: dict = {}
+
 
 def _load_tool(name: str):
+    cached = _TOOL_CACHE.get(name)
+    if cached is not None:
+        return cached
     spec = importlib.util.spec_from_file_location("atreeviewer_tool_" + name, os.path.join(TOOLS, name + ".py"))
     if spec is None or spec.loader is None:
         raise RuntimeError("cannot import tools/%s.py" % name)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
+    _TOOL_CACHE[name] = module
     return module
 
 
 def iter_files(suffixes=SOURCE_SUFFIXES):
-    scan = _load_tool("_scan")
-    return list(scan.iter_source_files(ROOT, suffixes))
+    """The file set is stable inside one run, so the nine rules share it."""
+    key = tuple(suffixes)
+    if key not in _FILE_CACHE:
+        scan = _load_tool("_scan")
+        _FILE_CACHE[key] = list(scan.iter_source_files(ROOT, suffixes))
+    return _FILE_CACHE[key]
 
 
 def read(path: str) -> str:
-    with io.open(path, "rb") as handle:
-        return handle.read().decode("utf-8", "replace")
+    cached = _SOURCE_CACHE.get(path)
+    if cached is None:
+        with io.open(path, "rb") as handle:
+            cached = handle.read().decode("utf-8", "replace")
+        _SOURCE_CACHE[path] = cached
+    return cached
+
+
+def tree_for(path: str):
+    """One syntax tree per file, reused by every rule that walks the imports."""
+    if path not in _TREE_CACHE:
+        _TREE_CACHE[path] = _parse(read(path))
+    return _TREE_CACHE[path]
 
 
 class StaticCheckTest(unittest.TestCase):
@@ -87,32 +112,59 @@ class StaticCheckTest(unittest.TestCase):
         for path in iter_files((".py",)):
             if os.path.basename(path) in ("__init__.py",) and not read(path).strip():
                 continue
-            try:
-                tree = ast.parse(read(path), filename=path)
-            except SyntaxError:
+            tree = tree_for(path)
+            if tree is None:
                 continue
             if not _has_future_annotations(tree):
                 missing.append(path)
         self.assertFalse(missing, "modules without 'from __future__ import annotations':" + os.linesep + os.linesep.join(missing))
 
+    #: Contract section 7 keeps Qt inside the ui layer. The exemption list is exactly
+    #: the three shapes the contract names and nothing else: the widgets under
+    #: atreeviewer/ui, the application shell dev3 owns in atreeviewer/app.py, and the
+    #: ui tests that have to import a binding to drive those widgets. atreeviewer/cli,
+    #: atreeviewer/core and atreeviewer/render stay outside it and are scanned.
+    QT_ALLOWED_PREFIXES = ("atreeviewer/ui/", "tests/test_ui_")
+    QT_ALLOWED_FILES = ("atreeviewer/app.py",)
+    QT_FREE_LAYERS = ("atreeviewer/cli/", "atreeviewer/core/", "atreeviewer/render/")
+
+    def qt_allowed(self, relative: str) -> bool:
+        return relative.startswith(self.QT_ALLOWED_PREFIXES) or relative in self.QT_ALLOWED_FILES
+
     def test_qt_only_in_ui_layer(self):
         offenders = []
+        scanned_layers = set()
+        exempt = set()
         for path in iter_files((".py",)):
             relative = path.replace("\\", "/")
-            if "/ui/" in relative or relative.endswith("atreeviewer/app.py"):
+            if self.qt_allowed(relative):
+                exempt.add(relative.split("/")[0] + "/" + relative.split("/")[1] + "/")
                 continue
-            tree = _parse(read(path))
+            for layer in self.QT_FREE_LAYERS:
+                if relative.startswith(layer):
+                    scanned_layers.add(layer)
+            tree = tree_for(path)
             if tree is None:
                 continue
             for name in _imported_roots(tree):
                 if name in QT_IMPORTS:
                     offenders.append("%s imports %s" % (relative, name))
-        self.assertFalse(offenders, "Qt must stay inside atreeviewer/ui and app.py:" + os.linesep + os.linesep.join(offenders))
+        self.assertFalse(offenders, "Qt must stay inside atreeviewer/ui, app.py and tests/test_ui_*:" + os.linesep + os.linesep.join(offenders))
+        self.assertEqual(
+            scanned_layers,
+            set(self.QT_FREE_LAYERS),
+            "the rule has to actually scan cli, core and render, it scanned %s" % sorted(scanned_layers),
+        )
+        self.assertTrue(
+            any(entry.startswith("atreeviewer/ui/") for entry in exempt)
+            and any(entry.startswith("tests/test_ui_") for entry in exempt),
+            "the whitelist went quiet, it exempted %s" % sorted(exempt),
+        )
 
     def test_no_pytest(self):
         offenders = []
         for path in iter_files((".py",)):
-            tree = _parse(read(path))
+            tree = tree_for(path)
             if tree is None:
                 continue
             for node in ast.walk(tree):

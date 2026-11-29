@@ -8,7 +8,9 @@ Responsibilities:
 * discover tests/test_*.py by file path, run them per suite and keep every
   item's duration;
 * print the PASS/FAIL/SKIP summary and fail the run when the total budget is
-  exceeded.
+  exceeded;
+* hold the shared pixel evidence helpers and the BLOCKED mechanism that reports a
+  capability a sibling module has not landed yet (contract section 9.4).
 
 The interpreter is always ``sys.executable``: the machine specific Python path is
 documented in the contract but never written into delivered code.
@@ -34,8 +36,20 @@ FIXTURES = os.path.join(HERE, "fixtures")
 CACHE = os.path.join(REPO_ROOT, "cache")
 TEST_CACHE = os.path.join(CACHE, "selftest")
 
-DEFAULT_BUDGET_S = 60.0
+#: Contract section 9.4 asks for a default run under 45 seconds. 60 seconds stays
+#: available as the hard cap (--budget 60) for a machine without a GPU cache.
+DEFAULT_BUDGET_S = 45.0
+HARD_BUDGET_S = 60.0
 DEFAULT_COMMAND_TIMEOUT_S = 20.0
+
+#: The analytic background gradient of contract section 4, the reference the pixel
+#: assertions measure against.
+BACKGROUND_TOP = (189, 195, 199)
+BACKGROUND_BOTTOM = (44, 62, 80)
+BACKGROUND_TOLERANCE = 6
+
+#: Prefix every blocked capability carries, so a run reports what siblings owe.
+BLOCKED_TAG = "BLOCKED"
 
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
@@ -70,6 +84,8 @@ def child_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     env["PYTHONPATH"] = REPO_ROOT + ((os.pathsep + existing) if existing else "")
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    # the offscreen smoke test drives real Qt widgets, it must never need a display
+    env.setdefault("QT_QPA_PLATFORM", "offscreen")
     if extra:
         env.update(extra)
     return env
@@ -260,6 +276,273 @@ def assert_raises(callable_: Callable[[], Any], exception: type, contains: str =
             raise HarnessError("%s: %s message %r lacks %r" % (what, type(exc).__name__, str(exc), contains))
         return exc
     raise HarnessError("%s: expected %s, nothing was raised" % (what, exception.__name__))
+
+
+# -----------------------------------------------------------------------------
+# blocked capabilities
+# -----------------------------------------------------------------------------
+
+
+def blocked_message(owner: str, section: str, detail: str) -> str:
+    who = owner if owner.startswith("dev") or "/" in owner else str(owner).replace("owner", "").strip()
+    return "%s(owner %s, contract %s): %s" % (BLOCKED_TAG, who, str(section).replace("contract", "").strip(), detail)
+
+
+def skip_blocked(owner: str, section: str, detail: str) -> None:
+    """Skip a test whose requirement lives in a sibling module that has not landed.
+
+    Contract section 9.4 forbids silently loosening an assertion when the code it
+    checks is missing. The test keeps its full assertion set and stops here with a
+    greppable BLOCKED(owner, section) line instead, so the run stays green while the
+    debt stays visible in the summary and in the delivered report.
+    """
+    raise unittest.SkipTest(blocked_message(owner, section, detail))
+
+
+def is_blocked(note: str) -> bool:
+    return BLOCKED_TAG in str(note)
+
+
+def count_blocked(rows: Sequence[Sequence[Any]]) -> List[List[Any]]:
+    """One line per blocked test: suite, item and the owner that owes the fix."""
+    out: List[List[Any]] = []
+    for row in rows:
+        if str(row[2]) != "SKIP" or not is_blocked(row[4] if len(row) > 4 else ""):
+            continue
+        note = str(row[4])
+        owner = section = ""
+        if "(" in note and ")" in note:
+            head = note.split("(", 1)[1].split(")", 1)[0]
+            bits = [bit.strip().replace("owner", "").replace("contract", "").strip() for bit in head.split(",")]
+            owner = bits[0] if bits else ""
+            section = bits[1] if len(bits) > 1 else ""
+        out.append([str(row[0]), str(row[1]), owner or "?", section or "?", note.split("): ", 1)[-1][:120]])
+    return out
+
+
+# -----------------------------------------------------------------------------
+# real device and pixel evidence
+# -----------------------------------------------------------------------------
+
+_GPU_STATE: List[Optional[Any]] = [None, None]
+
+
+def gpu_state(force: bool = False) -> Tuple[bool, Dict[str, Any]]:
+    """Ask dev2's device module once, remember the answer for the whole run.
+
+    get_device() is the contract's process wide singleton, so this deliberately
+    does not release anything: the same device is what the controller and the GUI
+    will find afterwards, which keeps one wgpu init (~1.5s) for the whole suite.
+    """
+    if _GPU_STATE[0] is not None and not force:
+        return _GPU_STATE[0], _GPU_STATE[1]
+    info: Dict[str, Any] = {}
+    ready = False
+    try:
+        module = importlib.import_module("atreeviewer.render.device")
+        adapter, device, queue = module.get_device()
+        if device is not None:
+            ready = True
+            info = {"summary": str(getattr(adapter, "summary", ""))}
+            try:
+                capabilities = module.describe()
+                info["backend"] = capabilities.get("backend", "")
+                info["device"] = capabilities.get("description", "") or capabilities.get("device", "")
+            except Exception:
+                pass
+    except Exception as exc:
+        info = {"error": "%s: %s" % (type(exc).__name__, exc)}
+    _GPU_STATE[0] = ready
+    _GPU_STATE[1] = info
+    return ready, info
+
+
+def require_gpu(what: str = "the render path") -> Dict[str, Any]:
+    """Contract section 9.4: a missing driver or adapter is a failure, never a skip."""
+    ready, info = gpu_state()
+    if not ready:
+        raise HarnessError(
+            "%s needs a wgpu device and none is available: %s" % (what, info.get("error", "get_device() returned no device"))
+        )
+    return info
+
+
+def pixels_of(reply: Dict[str, Any], what: str = "render") -> Dict[str, Any]:
+    """The measured pixel block of a successful render reply."""
+    assert_ok(reply, what)
+    data = reply.get("data") or {}
+    pixels = data.get("pixels")
+    if not isinstance(pixels, dict):
+        raise HarnessError("%s reply has no pixel measurements, keys were %s" % (what, sorted(data)))
+    return pixels
+
+
+def assert_background_gradient(pixels: Dict[str, Any], tolerance: int = BACKGROUND_TOLERANCE) -> None:
+    """Both endpoints of the analytic gradient have to survive the round trip."""
+    for key, expected in (("top_row_rgb", BACKGROUND_TOP), ("bottom_row_rgb", BACKGROUND_BOTTOM)):
+        got = pixels.get(key)
+        if not isinstance(got, (list, tuple)) or len(got) != 3:
+            raise HarnessError("pixels.%s is %r, expected three channels" % (key, got))
+        for index in range(3):
+            delta = abs(int(got[index]) - int(expected[index]))
+            if delta > tolerance:
+                raise HarnessError(
+                    "pixels.%s %s differs from the contract gradient %s by %d on channel %d"
+                    % (key, list(got), list(expected), delta, index)
+                )
+
+
+def assert_geometry_drawn(pixels: Dict[str, Any], minimum: float = 0.001, what: str = "frame") -> float:
+    """Coverage is the share of pixels that left the background gradient."""
+    coverage = pixels.get("coverage")
+    if coverage is None:
+        raise HarnessError("%s pixels carry no coverage measurement" % what)
+    if float(coverage) <= minimum:
+        raise HarnessError(
+            "%s covered %.5f of the frame, expected more than %.5f of geometry" % (what, float(coverage), minimum)
+        )
+    if int(pixels.get("covered_pixels") or 0) <= 0:
+        raise HarnessError("%s reported coverage but no covered pixels" % what)
+    return float(coverage)
+
+
+def assert_undrawn(pixels: Dict[str, Any], what: str = "frame") -> None:
+    if int(pixels.get("covered_pixels") or 0) != 0:
+        raise HarnessError("%s drew %d pixels where nothing was expected" % (what, int(pixels["covered_pixels"])))
+
+
+def assert_frames_differ(first: Dict[str, Any], second: Dict[str, Any], what: str) -> None:
+    if first.get("signature") == second.get("signature"):
+        raise HarnessError(
+            "%s produced an identical frame (signature %s), the switch changed no pixel"
+            % (what, first.get("signature"))
+        )
+
+
+def assert_frames_match(first: Dict[str, Any], second: Dict[str, Any], what: str) -> None:
+    if first.get("signature") != second.get("signature"):
+        raise HarnessError(
+            "%s changed the frame: %s != %s" % (what, first.get("signature"), second.get("signature"))
+        )
+
+
+def assert_foreground_differs(first: Dict[str, Any], second: Dict[str, Any], what: str) -> None:
+    """Channel evidence: the coloured pixels, not the empty background, must change."""
+    if first.get("foreground_signature") == second.get("foreground_signature"):
+        raise HarnessError(
+            "%s recoloured nothing, the foreground hash %s is shared" % (what, first.get("foreground_signature"))
+        )
+
+
+def histogram_shift(first: Dict[str, Any], second: Dict[str, Any]) -> int:
+    """Number of quantised foreground bins that differ between two frames."""
+    left = dict(first.get("foreground_histogram") or {})
+    right = dict(second.get("foreground_histogram") or {})
+    keys = set(left) | set(right)
+    return sum(1 for key in keys if int(left.get(key, -1)) != int(right.get(key, -1)))
+
+
+def assert_histogram_shift(first: Dict[str, Any], second: Dict[str, Any], what: str, minimum: int = 1) -> int:
+    shift = histogram_shift(first, second)
+    if shift < minimum:
+        raise HarnessError(
+            "%s left the foreground palette untouched: %s vs %s" % (what, first.get("foreground_histogram"), second.get("foreground_histogram"))
+        )
+    return shift
+
+
+def assert_coverage_order(points: Sequence[Tuple[Any, Dict[str, Any]]], what: str, tolerance: float = 0.0) -> List[float]:
+    """Assert coverage falls (or holds) as the points are walked in order.
+
+    ``points`` is an ordered list of (label, pixels). Used for alpha clip, where a
+    higher clip value can only discard fragments, never add them.
+    """
+    values = [float(pixels.get("coverage") or 0.0) for _, pixels in points]
+    for index in range(1, len(values)):
+        if values[index] > values[index - 1] + tolerance:
+            raise HarnessError(
+                "%s is not monotonic: %s after %s at step %d (%s)"
+                % (what, values[index], values[index - 1], index, "-> ".join(str(label) for label, _ in points))
+            )
+    return values
+
+
+def load_png(path: str):
+    """Decode a rendered PNG back into an (H, W, 4) uint8 array."""
+    import numpy as np
+    from PIL import Image
+
+    with Image.open(path) as image:
+        image.load()
+        array = np.asarray(image)
+    if array.ndim == 2:
+        array = np.dstack([array] * 3 + [np.full(array.shape, 255, dtype=np.uint8)])
+    if array.shape[2] == 3:
+        array = np.dstack([array, np.full(array.shape[:2], 255, dtype=np.uint8)])
+    return array
+
+
+def _foreground_mask(array) -> "Any":
+    import numpy as np
+
+    height, width = int(array.shape[0]), int(array.shape[1])
+    rgb = array[:, :, :3].astype(np.int32)
+    rows = np.arange(height, dtype=np.float64)
+    span = max(height - 1, 1)
+    gradient = np.empty((height, 1, 3), np.float64)
+    for channel in range(3):
+        top = float(BACKGROUND_TOP[channel])
+        bottom = float(BACKGROUND_BOTTOM[channel])
+        gradient[:, 0, channel] = top + (bottom - top) * (rows / span)
+    return np.abs(rgb - gradient).max(axis=2) > BACKGROUND_TOLERANCE
+
+
+def compare_frames(left_path: str, right_path: str, centre_fraction: float = 0.5) -> Dict[str, Any]:
+    """Silhouette agreement between two rendered frames, contract section 9.2.
+
+    Returns the coverage of each frame, how far apart the silhouettes are and the
+    mean absolute channel difference measured inside the central region, which is
+    what the boxes and compute voxel backends are required to agree on.
+    """
+    import numpy as np
+
+    left = load_png(left_path)
+    right = load_png(right_path)
+    if left.shape != right.shape:
+        raise HarnessError("frames differ in shape: %s vs %s" % (left.shape, right.shape))
+    left_mask = _foreground_mask(left)
+    right_mask = _foreground_mask(right)
+    height, width = left_mask.shape
+    margin_y = int(round(height * (1.0 - centre_fraction) / 2.0))
+    margin_x = int(round(width * (1.0 - centre_fraction) / 2.0))
+    box = (
+        slice(margin_y, max(margin_y + 1, height - margin_y)),
+        slice(margin_x, max(margin_x + 1, width - margin_x)),
+    )
+    difference = np.abs(left[:, :, :3].astype(np.int32) - right[:, :, :3].astype(np.int32))
+    union = left_mask | right_mask
+    return {
+        "coverage_left": round(float(left_mask.mean()), 5),
+        "coverage_right": round(float(right_mask.mean()), 5),
+        "coverage_delta": round(abs(float(left_mask.mean()) - float(right_mask.mean())), 5),
+        "silhouette_mismatch": round(float((left_mask ^ right_mask).mean()), 5),
+        "centre_mean_abs_diff": round(float(difference[box].mean()), 3),
+        "centre_union_pixels": int(union[box].sum()),
+        "max_abs_diff": int(difference.max()),
+    }
+
+
+def assert_silhouette_close(measured: Dict[str, Any], what: str, max_coverage_delta: float = 0.05, max_centre_diff: float = 12.0) -> None:
+    if measured["coverage_delta"] > max_coverage_delta:
+        raise HarnessError(
+            "%s silhouette coverage differs by %.5f, allowed %.5f (%.5f vs %.5f)"
+            % (what, measured["coverage_delta"], max_coverage_delta, measured["coverage_left"], measured["coverage_right"])
+        )
+    if measured["centre_mean_abs_diff"] > max_centre_diff:
+        raise HarnessError(
+            "%s centre pixels differ by %.3f LSB on average, allowed %.3f"
+            % (what, measured["centre_mean_abs_diff"], max_centre_diff)
+        )
 
 
 # -----------------------------------------------------------------------------

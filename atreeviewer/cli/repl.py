@@ -32,19 +32,38 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--command", metavar="TEXT", help="run one command line, print the reply and exit")
     mode.add_argument("--commands", metavar="TEXT", help="run several ';' separated command lines, print one reply per command")
     parser.add_argument("--load", metavar="FILE", help="load an .atree file before serving commands")
-    parser.add_argument("--stub-renderer", action="store_true", help="render on the CPU with the built in placeholder renderer")
+    parser.add_argument(
+        "--stub-renderer",
+        action="store_true",
+        help="opt in to the CPU placeholder renderer instead of the real wgpu device",
+    )
+    parser.add_argument(
+        "--fallback-reader",
+        action="store_true",
+        help="opt in to the bundled reader when atreeviewer.core.resource is missing",
+    )
     parser.add_argument("--stop-on-error", action="store_true", help="exit after the first failed command")
     parser.add_argument("--print-help", action="store_true", help="print the command grammar and exit")
     return parser
 
 
 def make_controller(args: argparse.Namespace) -> HeadlessController:
+    """Build the session object the REPL and the GUI share (contract section 9.6).
+
+    The default is the real stack: core resource, core camera, render device and
+    ViewerRenderer. Both placeholder paths are opt in, so a self test run never
+    measures them by accident (contract section 9.4).
+    """
     renderer = None
     if args.stub_renderer:
         from atreeviewer.cli import _stub_renderer
 
         renderer = _stub_renderer.StubRenderer(None, "rgba8unorm", 64, 64)
-    controller = HeadlessController(renderer=renderer)
+    controller = HeadlessController(
+        renderer=renderer,
+        fallback_reader=bool(getattr(args, "fallback_reader", False)),
+        stub_renderer=bool(args.stub_renderer),
+    )
     if renderer is not None:
         controller.renderer_backend = "stub"
     return controller

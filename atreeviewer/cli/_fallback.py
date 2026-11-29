@@ -688,7 +688,17 @@ class FallbackResource(object):
 
     def summary(self) -> Dict[str, object]:
         clusters = self.clusters
-        voxel_clusters = int(np.count_nonzero((clusters["flags"] & 1) != 0)) if clusters.shape[0] else 0
+        flags = clusters["flags"] if clusters.shape[0] else np.zeros(0, dtype="<u4")
+        is_voxel = (flags & 1) != 0
+        voxel_clusters = int(np.count_nonzero(is_voxel)) if clusters.shape[0] else 0
+        mesh_clusters = int(clusters.shape[0]) - voxel_clusters
+        voxels = int(sum(int(v) for v in clusters["num_voxels"][is_voxel])) if clusters.shape[0] else 0
+        triangles = (
+            int(sum(int(v) for v in clusters["num_tris"][~is_voxel])) if clusters.shape[0] else 0
+        )
+        instances = self.instances
+        parts = sorted(set(int(p) for p in instances["part_index"])) if instances.shape[0] else []
+        leaf_nodes = int(sum(1 for i in range(self.node_count()) if self.is_leaf(i)))
         return {
             "path": self.path.replace("\\", "/"),
             "backend": "fallback",
@@ -709,12 +719,18 @@ class FallbackResource(object):
             "bounds_min": [float(v) for v in self.bounds_min],
             "bounds_max": [float(v) for v in self.bounds_max],
             "lod_sphere": [float(v) for v in self.lod_sphere],
-            "counts": dict(self.counts),
+            "counts": {name: int(value) for name, value in dict(self.counts).items()},
             "nodes": self.node_count(),
             "clusters": int(clusters.shape[0]),
             "voxel_clusters": voxel_clusters,
-            "mesh_clusters": int(clusters.shape[0]) - voxel_clusters,
-            "leaf_nodes": int(sum(1 for i in range(self.node_count()) if self.is_leaf(i))),
+            "mesh_clusters": mesh_clusters,
+            "voxels": voxels,
+            "triangles": triangles,
+            "bricks": int(self.bricks.shape[0]),
+            "instances": int(self.instances.shape[0]),
+            "parts": parts,
+            "leaf_nodes": leaf_nodes,
+            "internal_nodes": self.node_count() - leaf_nodes,
         }
 
 

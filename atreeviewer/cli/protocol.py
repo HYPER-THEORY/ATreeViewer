@@ -19,16 +19,22 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 COMMANDS: Tuple[Tuple[str, str, str], ...] = (
     ("ping", "", "liveness check, returns the process time"),
     ("load", "<path>", "parse an .atree file and reset the session"),
+    ("load_async", "<path>", "start a background parse, readiness is reported by info and wait"),
+    ("wait", "[timeout_s]", "block until a pending async load finishes"),
     ("info", "", "container header and array table of the loaded asset"),
+    ("describe", "[node] [representation]", "asset detail, node summary and cluster summary"),
     ("nodes", "[limit]", "node list with children, instance and representation count"),
     ("representations", "<node>", "representations of one node, coarse voxel to mesh"),
     ("select", "<node...>", "replace the selection, no argument clears it"),
     ("unselect", "<node...>", "remove nodes from the selection"),
-    ("pick", "[node] [index-or-label]", "choose the representation drawn for a node, defaults to the finest one"),
+    ("pick", "[node] [index-or-label]", "choose the representation drawn for a node, no argument restores the default one"),
     ("channel", "[name]", "read or set the visualization channel"),
+    ("vertex_color", "<raw|semantic>", "how the vertex color channel is interpreted"),
+    ("voxel_backend", "<boxes|compute>", "how voxel clusters are drawn"),
+    ("debug", "<layer|all|none> [on|off]", "toggle a debug overlay layer"),
     ("camera", "fit|orbit <dx> <dy>|pan <dx> <dy>|zoom <delta>", "drive the orbit camera"),
-    ("render", "<width> <height> [png_path]", "draw one frame offscreen"),
-    ("material", "list | <index> map <bc|normal> <path> | <index> alpha_clip <value>", "material editing"),
+    ("render", "<width> <height> [png_path]", "draw one frame offscreen and measure the pixels"),
+    ("material", "list | show <i> | <i> map <bc|normal> <path> | <i> clear_map <bc|normal> | <i> alpha_clip <value> | <i> double_sided <on|off>", "material editing"),
     ("tab", "new <hierarchy|viewport|material> [title] | list | hide <index> | show <index>", "tab model"),
     ("layout", "<tabs|split_h|split_v|grid>", "dock layout mode"),
     ("stats", "", "session counters, timings and active backends"),
@@ -40,6 +46,15 @@ COMMAND_NAMES = tuple(name for name, _usage, _doc in COMMANDS)
 
 TABS = ("hierarchy", "viewport", "material")
 LAYOUTS = ("tabs", "split_h", "split_v", "grid")
+
+#: The two representation kinds an .atree asset can carry (contract section 3).
+KINDS = ("mesh", "voxel")
+
+# Contract section 9.2: three independent toggles that the renderer must honour.
+COLOR_MODES = ("raw", "semantic")
+VOXEL_BACKENDS = ("boxes", "compute")
+DEBUG_LAYERS = ("bvh_box", "lod_sphere", "cluster_bounds", "mip_label", "selection_hull", "voxel_grid_hint")
+
 CHANNELS = (
     "shade",
     "vertex_normal",
