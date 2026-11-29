@@ -113,8 +113,10 @@ class FakeResource:
     """The two things ``render.debug_overlay`` reads off a loaded resource.
 
     ``nodes`` is the structured table and ``node_transform`` maps a node row to the
-    world matrix the core assembly step would apply. Render code is not allowed to
-    import core, so this stand-in is what the debug layer tests walk.
+    part to assembly matrix a *geometry* upload needs. Render code is not allowed to
+    import core, so this stand-in is what the debug layer tests walk. The node rows
+    stay assembly space either way (docs/FORMAT.md), which is why no overlay layer
+    multiplies them by this matrix; ``tests/test_render_debug.py`` pins that.
     """
 
     nodes: Any
@@ -134,6 +136,7 @@ NODE_COLUMNS = [
     ("bounds_max", "<f4", (3,)),
     ("lod_sphere", "<f4", (4,)),
     ("lod_error", "<f4"),
+    ("parent_lod_error", "<f4"),
     ("mip_level", "<u4"),
     ("child0", "<u4"),
     ("child1", "<u4"),
@@ -569,7 +572,9 @@ def node_table(
 
     ``columns`` drops named columns, which is how the tests prove a missing column
     produces a note instead of an empty layer. ``with_transforms`` gives every row
-    its own world matrix so the overlay has to transform the box, not assume it.
+    its own part to assembly matrix, the shape a real ``AtreeResource`` has, so the
+    tests can pin that the overlay leaves the assembly space rows where the table
+    puts them instead of transforming them a second time.
     """
     keep = None if columns is None else set(columns)
     fields = [
@@ -598,6 +603,8 @@ def node_table(
             rows["lod_sphere"][index] = [center[0], center[1], center[2], radius]
         if "lod_error" in settable:
             rows["lod_error"][index] = 0.25 / float(index + 1)
+        if "parent_lod_error" in settable:
+            rows["parent_lod_error"][index] = 0.5 / float(index + 1)
         if "mip_level" in settable:
             rows["mip_level"][index] = index
         if "child0" in settable:

@@ -189,6 +189,7 @@ def setUpModule():
         _STATE["skip"] = renderer_module.sanitize(str(exc))
         return
     _STATE["skip"] = None
+    _STATE["device"] = device
     renderer = ViewerRenderer(device, "rgba8unorm", WIDTH, HEIGHT)
     (cube, voxels), transforms, materials, _flags = _fake.fake_scene()
     cube_geo = renderer.geometry_cache.upload(cube, transforms[0])
@@ -215,6 +216,9 @@ def setUpModule():
 
 
 def tearDownModule():
+    real = _STATE.get("real")
+    if real is not None:
+        real["renderer"].dispose()
     renderer = _STATE.get("renderer")
     if renderer is not None:
         renderer.dispose()
@@ -1063,5 +1067,258 @@ class DebugOverlayPixelTest(unittest.TestCase):
         self.assertLess(overlay_shot, 250.0, "a debug frame cannot be read back")
 
 
+#: Reference asset for the real data overlay evidence. Asset D is the smallest
+#: shipped tree, and only every ``REAL_NODE_STEP`` th node is uploaded: drawing all
+#: 291 default representations costs about 166 MB of vertex buffers and two seconds,
+#: every sixth one still covers both a mesh leaf and a voxel proxy path.
+REAL_ASSET = "D"
+REAL_NODE_STEP = 6
+#: Layers contract section 10 asks to see painted on a real tree.
+REAL_REQUIRED_LAYERS = ("bvh_box", "lod_sphere", "cluster_bounds", "mip_label")
+
+
+def _real_state():
+    """Load the reference asset into its own renderer, once per module run.
+
+    Raises ``unittest.SkipTest`` when the asset is not on this machine, so the
+    synthetic evidence above still runs from a checkout without the trees.
+    """
+    if _STATE.get("real") is not None:
+        return _STATE["real"]
+    from tests import harness
+
+    if not harness.has_asset(REAL_ASSET):
+        raise unittest.SkipTest(
+            "asset %s is not under %s"
+            % (REAL_ASSET, harness.assets_dir().replace("\\", "/"))
+        )
+    from atreeviewer.core.materials import MaterialTable
+    from atreeviewer.core.resource import AtreeResource
+
+    started = time.perf_counter()
+    resource = AtreeResource.load(harness.asset_file(REAL_ASSET))
+    load_ms = (time.perf_counter() - started) * 1000.0
+    renderer = ViewerRenderer(_STATE["device"], "rgba8unorm", WIDTH, HEIGHT)
+    started = time.perf_counter()
+    renderer.set_materials(MaterialTable.from_resource(resource))
+    cache = renderer.geometry_cache
+    ident = np.eye(4, dtype=np.float32)
+    items = []
+    nodes = []
+    for node in range(resource.node_count()):
+        if node % REAL_NODE_STEP:
+            continue
+        rep = resource.default_representation(node)
+        if rep is None:
+            continue
+        geo = resource.geometry(rep.cluster)
+        # docs/FORMAT.md: a part space mesh needs the instance matrix, an assembly
+        # space voxel proxy must not get it a second time.
+        matrix = resource.node_transform(node) if geo.space == "part" else ident
+        items.append(
+            RenderItem(geo=cache.upload(geo, matrix), node=node, cluster=int(rep.cluster))
+        )
+        nodes.append((node, int(rep.cluster), str(rep.kind)))
+    renderer.set_items(items)
+    upload_ms = (time.perf_counter() - started) * 1000.0
+    bounds = np.array([resource.bounds_min, resource.bounds_max], np.float32)
+    camera = camera_util.fit_view(bounds, WIDTH / HEIGHT)[:3]
+    renderer.set_camera(*camera)
+    renderer.set_background_enabled(False)
+    renderer.set_debug_source(resource)
+    selection = [nodes[0][0], nodes[len(nodes) // 2][0]]
+    renderer.set_debug_selection(selection)
+    _STATE["real"] = {
+        "renderer": renderer,
+        "resource": resource,
+        "nodes": nodes,
+        "selection": selection,
+        "bounds": bounds,
+        "camera": camera,
+        "load_ms": load_ms,
+        "upload_ms": upload_ms,
+    }
+    return _STATE["real"]
+
+
+class RealAssetOverlayTest(unittest.TestCase):
+    """Overlay evidence on a shipped tree, not a synthetic fixture.
+
+    Three things can only be shown against real data: the node rows of
+    ``AtreeResource`` reach the hierarchy layers in the assembly space dev1 writes
+    (a fake table that happens to be centred on the origin cannot catch a doubled
+    instance matrix), the draw records of a decoded asset give ``voxel_grid_hint`` a
+    pitch, so it does not fall back to its "no voxel pitch" note, and the labels of
+    ``mip_label`` sit on clusters the renderer actually resolved.
+    """
+
+    def setUp(self):
+        if _STATE.get("skip"):
+            self.skipTest("no wgpu device: %s" % _STATE["skip"])
+        self.state = _real_state()
+        self.renderer = self.state["renderer"]
+        self.resource = self.state["resource"]
+
+    def _shoot(self, layers):
+        self.renderer.set_debug_layers(layers)
+        self.renderer.render()
+        return self.renderer.read_pixels()
+
+    def test_every_layer_paints_on_the_real_tree(self):
+        plain = self._shoot([])
+        self.assertGreater(
+            int(np.count_nonzero(plain[..., 3] > 0)), 0, "the asset drew nothing"
+        )
+        counts = {}
+        for name in LAYER_NAMES:
+            pixels = self._shoot([name])
+            counts[name] = _layer_pixels(pixels, plain, name)
+            self.assertGreater(
+                counts[name], 0, "%s painted no pixel on the real asset" % name
+            )
+            notes = self.renderer.stats()["overlay"]["notes"]
+            self.assertEqual(notes, [], "%s notes %s" % (name, notes))
+        for name in REAL_REQUIRED_LAYERS:
+            self.assertGreater(counts[name], 0, name)
+        every = self._shoot(LAYER_NAMES)
+        overlay = self.renderer.stats()["overlay"]
+        self.assertEqual(overlay["notes"], [], overlay["notes"])
+        self.assertGreater(overlay["glyphs"], 0, "no mip_label text on a real tree")
+        self.assertGreater(overlay["line_vertices"], 0)
+        self.assertGreaterEqual(overlay["rebuilt"], len(LAYER_NAMES) + 1)
+        evidence = " ".join(
+            "%s=%d" % (name, counts[name]) for name in LAYER_NAMES
+        )
+        print(
+            "real asset %s: %d nodes, %d uploaded, %d draws, %d vertices, "
+            "load %.1f ms, upload %.1f ms"
+            % (
+                os.path.basename(self.resource.path or REAL_ASSET),
+                self.resource.node_count(),
+                len(self.state["nodes"]),
+                self.renderer.stats()["draws"],
+                self.renderer.stats()["vertices"],
+                self.state["load_ms"],
+                self.state["upload_ms"],
+            )
+        )
+        print("real asset layer pixels: %s, all layers %d px" % (
+            evidence, int(np.count_nonzero(np.any(every != plain, axis=-1)))))
+        directory = _STATE["shots"]
+        _write_png(os.path.join(directory, "real_asset_plain.png"), plain)
+        _write_png(os.path.join(directory, "real_asset_all_layers.png"), every)
+
+    def test_hierarchy_rows_are_drawn_in_assembly_space(self):
+        """The instance matrix must not be applied a second time to node rows.
+
+        docs/FORMAT.md fixes ``bounds_min``/``bounds_max``/``lod_sphere`` as assembly
+        space. Asset D has 146 leaf nodes whose ``node_transform`` is a real part to
+        assembly matrix, so a layer that multiplied the rows by it would push their
+        boxes outside the resource bounds, which is exactly what this asserts against.
+        """
+        layers = {name: name == "bvh_box" for name in LAYER_NAMES}
+        out, rows, notes = overlay_module.hierarchy_lines(
+            self.resource, layers, LAYER_COLORS
+        )
+        self.assertEqual(notes, [], notes)
+        self.assertEqual(rows, self.resource.node_count())
+        verts = _rows(out)
+        self.assertEqual(verts.shape[0], rows * 24, "one wire box per node row")
+        anchor = verts[:, 4:7]
+        lo = np.asarray(self.resource.bounds_min, np.float32)
+        hi = np.asarray(self.resource.bounds_max, np.float32)
+        self.assertTrue(
+            bool(np.all(anchor >= lo - 1e-3)) and bool(np.all(anchor <= hi + 1e-3)),
+            "bvh_box left the assembly space bounds: min %s max %s, asset %s..%s"
+            % (np.round(anchor.min(axis=0), 4), np.round(anchor.max(axis=0), 4),
+               np.round(lo, 4), np.round(hi, 4)),
+        )
+        # The union of the subtree boxes is the asset bounds, so the layer covers the
+        # tree without being pushed outward by an instance matrix.
+        np.testing.assert_allclose(anchor.min(axis=0), lo, atol=1e-3)
+        np.testing.assert_allclose(anchor.max(axis=0), hi, atol=1e-3)
+        # Same rule for the sphere rings, and for the node branch of the hull.
+        spheres, used, notes = overlay_module.hierarchy_lines(
+            self.resource, {name: name == "lod_sphere" for name in LAYER_NAMES},
+            LAYER_COLORS,
+        )
+        self.assertEqual((used, notes), (rows, []))
+        centre = np.asarray(self.resource.nodes["lod_sphere"], np.float32)[:, :3]
+        self.assertTrue(
+            bool(np.all(centre >= lo)) and bool(np.all(centre <= hi)),
+            "lod_sphere centres are not assembly space",
+        )
+        hull = self._shoot(["selection_hull"])
+        self.assertGreater(_layer_pixels(hull, self._shoot([]), "selection_hull"), 0)
+        # And the shape level guarantee, with a fake resource that does expose
+        # per row transforms: the drawn rows must not move.
+        moved = overlay_module.hierarchy_lines(
+            _fake.node_table(with_transforms=True),
+            layers, LAYER_COLORS,
+        )
+        plain_rows = overlay_module.hierarchy_lines(
+            _fake.node_table(), layers, LAYER_COLORS
+        )
+        self.assertEqual(moved[0], plain_rows[0], "node rows were transformed twice")
+
+    def test_voxel_grid_hint_finds_a_pitch_in_real_geometry(self):
+        """The phase 2 gap: a decoded Geometry carries voxel_size, so the hint draws."""
+        draws = [draw for draw in self.renderer._draws if bool(draw.voxel)]
+        self.assertGreater(len(draws), 0, "asset D has no voxel cluster uploaded")
+        pitches = sorted({round(float(draw.voxel_size), 6) for draw in draws})
+        self.assertTrue(all(pitch > 0.0 for pitch in pitches), pitches)
+        self.assertLess(pitches[0], 1.0, "a tree is not a metre of voxels")
+        print(
+            "real asset voxel_grid_hint: %d voxel draws, pitch %.4f .. %.4f, %d kinds"
+            % (len(draws), pitches[0], pitches[-1], len(pitches))
+        )
+        pixels = self._shoot(["voxel_grid_hint"])
+        stats = self.renderer.stats()["overlay"]
+        self.assertEqual(
+            [note for note in stats["notes"] if "voxel pitch" in note], [], stats["notes"]
+        )
+        self.assertGreater(stats["line_vertices"], 0, "the hint built no vertices")
+        self.assertGreater(_layer_pixels(pixels, self._shoot([]), "voxel_grid_hint"), 0)
+
+    def test_node_table_columns_match_the_core_dtype(self):
+        """The mirror in ``_fake`` has to keep up with dev1's node record.
+
+        The hierarchy layers read by column name, so a renamed column would degrade
+        into a note rather than a crash. Comparing the layouts here turns that into a
+        failure at the moment the two sides drift apart.
+        """
+        from atreeviewer.core.container import NODE_DTYPE
+
+        names = list(NODE_DTYPE.names or ())
+        self.assertEqual(
+            names, [entry[0] for entry in _fake.NODE_COLUMNS],
+            "core.NODE_DTYPE and _fake.NODE_COLUMNS disagree",
+        )
+        for column in ("bounds_min", "bounds_max", "lod_sphere", "mip_level"):
+            self.assertIn(column, names)
+        mirror = np.dtype(_fake.NODE_COLUMNS)
+        self.assertEqual(mirror.itemsize, NODE_DTYPE.itemsize)
+        self.assertEqual(
+            [NODE_DTYPE.fields[name][1] for name in names],
+            [mirror.fields[name][1] for name in names],
+            "the field offsets moved",
+        )
+        self.assertEqual(
+            [NODE_DTYPE.fields[name][0].shape for name in names],
+            [mirror.fields[name][0].shape for name in names],
+            "a fixed width column changed shape",
+        )
+        table = self.resource.nodes
+        self.assertEqual(table.dtype.itemsize, NODE_DTYPE.itemsize)
+        self.assertEqual(list(table.dtype.names or ()), names)
+        # The overlay reads the real table, not a copy, and finds every column.
+        self.assertIs(overlay_module.nodes_of(self.resource), table)
+        mips = overlay_module.node_mip_levels(self.resource)
+        self.assertEqual(int(mips.shape[0]), self.resource.node_count())
+        levels = sorted(set(int(v) for v in mips))
+        self.assertGreaterEqual(len(levels), 2, "one mip level cannot show a label")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
