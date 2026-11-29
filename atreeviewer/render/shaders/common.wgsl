@@ -75,13 +75,10 @@ const CH_UV3: u32 = 7u;
 const CH_BASE_COLOR: u32 = 8u;
 const CH_DETAILED_NORMAL: u32 = 9u;
 
-// Per UV set hues so four sets are distinguishable at a glance.
-const UV_TINTS: array<vec3<f32>, 4> = array<vec3<f32>, 4>(
-    vec3<f32>(1.00, 0.34, 0.34),
-    vec3<f32>(0.34, 1.00, 0.34),
-    vec3<f32>(0.36, 0.44, 1.00),
-    vec3<f32>(1.00, 0.92, 0.30)
-);
+// UV checkerboard, mirrored by channels.UV_CHECKER_SCALE so the tests can
+// evaluate the same expression the shader uses. One scale for all four sets.
+const UV_CHECKER_SCALE: f32 = 8.0;
+const UV_CHECKER_DARK: f32 = 0.35;
 
 struct Varyings {
     @builtin(position) clip: vec4<f32>,
@@ -175,39 +172,29 @@ fn decode_normal_map(sample_xy: vec2<f32>) -> vec3<f32> {
 // UV visualization
 // ---------------------------------------------------------------------------
 
-/// Mapping formula for the uvN channels, spelled out because the UI shows it:
+/// Mapping formula for the uvN channels, fixed by decision 11 and spelled out
+/// because the UI shows it:
 ///
-///   scale   = 8 << N                         (uv0 -> 8, uv1 -> 16, uv2 -> 32,
-///                                             uv3 -> 64, so the tiling period
-///                                             differs per set and halves the
-///                                             checker cell each set over)
-///   cell_u  = floor(u*scale)
-///   cell    = (cell_u + floor(v*scale)) mod 2
-///   checker = cell == 0 ? 1.00 : 0.18        (hard edges reveal seams)
-///   ramp    = fract(u*scale)                 (per cell brightness gradient)
-///   shade   = checker * (0.55 + 0.40*ramp)   (non zero at ramp 0)
-///   rgb     = UV_TINTS[N] * shade
+///   cell_u  = floor(u * UV_CHECKER_SCALE)
+///   cell    = (cell_u + floor(v * UV_CHECKER_SCALE)) mod 2
+///   checker = cell == 0 ? 1.00 : UV_CHECKER_DARK
+///   rgb     = vec3(u, v, 0.0) * checker
 ///
-/// The distinct hue separates the four sets and the checkerboard makes the
-/// repeat period and any wrap seam visible. Two properties are deliberate
-/// because tests/test_render_channels.py counts cells along one image row:
-///
-/// * the ramp depends on u only, so the dark/bright boundary along a row is
-///   exactly the checker boundary and a row contains exactly ``scale`` cells;
-///   ramping with v as well would add a second set of boundaries.
-/// * the shade never reaches zero, so the bright and dark cells cannot collide
-///   with a black clear value while counting.
-fn uv_view(uv_in: vec2<f32>, index: u32) -> vec3<f32> {
-    let scale = f32(8u << index);
-    let su = uv_in.x * scale;
-    let sv = uv_in.y * scale;
+/// Red is uv.x, green is uv.y, blue stays zero, and the checkerboard makes the
+/// repeat period, any wrap seam and stretched regions readable. UV1..UV3 use the
+/// identical formula with the same constant: a set is told apart by its own data,
+/// never by a hue, which is why the four sets of an asset that repeats one UV map
+/// render the same. ``tests/test_render_channels.py`` evaluates this expression
+/// per texel against the plane fixture, so the constants below are ABI.
+fn uv_view(uv_in: vec2<f32>) -> vec3<f32> {
+    let su = uv_in.x * UV_CHECKER_SCALE;
+    let sv = uv_in.y * UV_CHECKER_SCALE;
     let cu = i32(clamp(floor(su), -1048576.0, 1048576.0));
     let cv = i32(clamp(floor(sv), -1048576.0, 1048576.0));
     // i32 modulo keeps the sign of the dividend, so normalise into {0, 1}.
     let parity = ((cu + cv) % 2 + 2) % 2;
-    let checker = select(1.0, 0.18, parity == 1);
-    let ramp = fract(su);
-    return UV_TINTS[index] * (checker * (0.55 + 0.40 * ramp));
+    let checker = select(1.0, UV_CHECKER_DARK, parity == 1);
+    return vec3<f32>(uv_in.x, uv_in.y, 0.0) * checker;
 }
 
 fn uv_for_channel(channel: u32, v: Varyings) -> vec2<f32> {
@@ -292,8 +279,7 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
                             + vec3<f32>(0.0, 0.0, v.color.a), alpha);
         }
     } else if (frame.channel >= CH_UV0 && frame.channel <= CH_UV3) {
-        let uv_index = frame.channel - CH_UV0;
-        out = vec4<f32>(uv_view(uv_for_channel(frame.channel, v), uv_index), alpha);
+        out = vec4<f32>(uv_view(uv_for_channel(frame.channel, v)), alpha);
     } else if (frame.channel == CH_BASE_COLOR) {
         let tint = select(mat.base_color, mat.base_color * bc_sample,
                           mat.has_base_color_map > 0u);

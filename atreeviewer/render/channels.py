@@ -47,7 +47,14 @@ CHANNEL_NAME = {code: name for name, code in CHANNEL_CODE.items()}
 ALL_CHANNELS = list(CHANNEL_CODE.keys())
 
 #: Channels that need UV data, in UV-set order.
+#: channel names that show a uv set, in dropdown order
 UV_CHANNELS = (UV0, UV1, UV2, UV3)
+
+#: UV view constants, mirrored by ``shaders/common.wgsl``. Decision 11 fixes the
+#: mapping to ``rgb = vec3(u, v, 0) * checker(fract(uv * UV_CHECKER_SCALE))`` and
+#: the same scale for all four sets, so the tests can evaluate it per texel.
+UV_CHECKER_SCALE = 8.0
+UV_CHECKER_DARK = 0.35
 
 
 def channel_code(name: str) -> int:

@@ -340,6 +340,12 @@ class RenderChannelTest(unittest.TestCase):
                 if np.array_equal(frames[left], frames[right]):
                     collisions.add(frozenset((left, right)))
         expected = {frozenset((channels.SHADE, channels.DETAILED_NORMAL))}
+        # Decision 11 gives every uv set the same formula and no per set hue, so
+        # sets that carry identical data must render identically. The plane
+        # fixture repeats one uv map across all four sets.
+        for index, left in enumerate(channels.UV_CHANNELS):
+            for right in channels.UV_CHANNELS[index + 1:]:
+                expected.add(frozenset((left, right)))
         extra = sorted(sorted(pair) for pair in collisions - expected)
         missing = sorted(sorted(pair) for pair in expected - collisions)
         self.assertEqual(
@@ -347,6 +353,35 @@ class RenderChannelTest(unittest.TestCase):
             "unexpected identical channel pairs %s, expected pair not equal: %s"
             % (extra, missing),
         )
+        # On geometry whose four sets hold different numbers the sets must
+        # separate. That is what proves the shader picks the attribute for the
+        # channel instead of always reading uv0. The shared cube carries one set
+        # only, so build a four set cube for this assertion.
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        multi = _fake.cube_geometry(cluster=16, half=0.7, with_uv=4)
+        self.assertEqual(len(multi.uv_sets), 4)
+        item = RenderItem(
+            geo=_STATE["renderer"].geometry_cache.upload(multi, ident),
+            node=16, cluster=16,
+        )
+        camera = camera_util.fit_view(multi.bounds, float(WIDTH) / float(HEIGHT))[:3]
+        cube = {}
+        for name in channels.UV_CHANNELS:
+            cube[name] = render_plane(
+                name, background=False, items=[item], camera=camera,
+            )
+            self.assertGreater(
+                int(np.count_nonzero(cube[name][..., 3] > 0)), 4000,
+                "%s drew nothing on the four set cube" % name,
+            )
+        pairs = [(channels.UV0, channels.UV1), (channels.UV1, channels.UV2),
+                 (channels.UV2, channels.UV3)]
+        for left, right in pairs:
+            self.assertFalse(
+                np.array_equal(cube[left], cube[right]),
+                "%s and %s were the same image on geometry whose uv sets differ"
+                % (left, right),
+            )
 
     def test_vertex_normal_channel_matches_geometry(self):
         """normal * 0.5 + 0.5 in display bytes; the plane normal is +Z."""
@@ -411,52 +446,64 @@ class RenderChannelTest(unittest.TestCase):
         self.assertLessEqual(abs(int(right[2]) - 128), 2)
 
     def test_uv_channels_follow_the_documented_formula(self):
-        """uvN must tile 8 << N checker cells and use its own tint."""
-        expected_scale = {
-            channels.UV0: 8,
-            channels.UV1: 16,
-            channels.UV2: 32,
-            channels.UV3: 64,
-        }
+        """Decision 11: rgb = (u, v, 0) times a checkerboard of uv * N."""
+        scale = channels.UV_CHECKER_SCALE
+        dark = channels.UV_CHECKER_DARK
+        self.assertEqual(scale, 8.0, "the shared constant moved without a decision")
         row = HEIGHT // 2
-        tints = {}
-        for name, scale in expected_scale.items():
+        column = WIDTH // 2
+        for name in (channels.UV0, channels.UV3):
             pixels = render_plane(name, background=False)
-            # Interior columns only: the very edge texels are half covered by the
-            # viewport boundary and can drop a cell.
-            strip = pixels[row, 4:WIDTH - 4, :3].astype(np.int16)
-            bright = strip.sum(axis=1)
-            # Quantise to light / dark cells with the midpoint between the two
-            # dominant levels instead of a magic constant.
-            threshold = (int(bright.max()) + int(bright.min())) // 2
-            state = bright > threshold
-            runs = int(np.count_nonzero(np.diff(state.astype(np.int8)))) + 1
-            self.assertEqual(
-                runs, scale,
-                "%s: expected %d checker cells across one uv period, saw %d"
-                % (name, scale, runs),
+            covered = pixels[..., 3] > 0
+            self.assertGreater(
+                int(np.count_nonzero(covered)), WIDTH * HEIGHT // 2,
+                "%s painted almost nothing" % name,
             )
-            # Cell width must be uniform (affine projection of a flat plane).
-            # Only the distances between transitions are compared: the first and
-            # last measured run are cut by the strip margins, so their widths are
-            # expected to be smaller.
-            edges = np.flatnonzero(np.diff(state.astype(np.int8))) + 1
-            if edges.size > 2:
-                widths = np.diff(edges)
-                self.assertLessEqual(
-                    int(widths.max() - widths.min()), 2,
-                    "%s cells are not uniform width: %s" % (name, widths.tolist()),
-                )
-                self.assertGreaterEqual(
-                    int(widths.min()), (WIDTH - 8) // scale - 2,
-                    "%s cells are too narrow for scale %d: %s"
-                    % (name, scale, widths.tolist()),
-                )
-            tints[name] = strip[state][:5].mean(axis=0) if state.any() else None
-        # Four distinct hues, otherwise the sets are indistinguishable.
-        hues = np.stack([value for value in tints.values()])
-        self.assertEqual(len({tuple(np.round(v).astype(int)) for v in hues}), 4,
-                         "uv tints collided: %s" % hues.tolist())
+            self.assertEqual(
+                int(np.count_nonzero(pixels[..., 2][covered] > 1)), 0,
+                "%s must keep blue at zero" % name,
+            )
+            # The plane fills the frame and carries uv 0..1 corner to corner, so
+            # texel (x, y) holds u = (x + 0.5) / W and v = 1 - (y + 0.5) / H.
+            xs = np.arange(4, WIDTH - 4)
+            u = (xs + 0.5) / float(WIDTH)
+            v_row = 1.0 - (row + 0.5) / float(HEIGHT)
+            parity = (
+                np.floor(u * scale).astype(np.int64)
+                + int(math.floor(v_row * scale))
+            ) % 2
+            checker = np.where(parity == 0, 1.0, dark)
+            self.assertEqual(sorted(set(parity.tolist())), [0, 1],
+                             "%s did not alternate cells" % name)
+            want_r = 255.0 * u * checker
+            got_r = pixels[row, xs, 0].astype(np.float64)
+            self.assertLessEqual(
+                int(np.max(np.abs(got_r - want_r))), 2,
+                "%s red lane: max error %d px against (u, v, 0) * checker"
+                % (name, int(np.max(np.abs(got_r - want_r)))),
+            )
+            ys = np.arange(4, HEIGHT - 4)
+            v_col = 1.0 - (ys + 0.5) / float(HEIGHT)
+            parity_col = (
+                int(math.floor((column + 0.5) / float(WIDTH) * scale))
+                + np.floor(v_col * scale).astype(np.int64)
+            ) % 2
+            want_g = 255.0 * v_col * np.where(parity_col == 0, 1.0, dark)
+            got_g = pixels[ys, column, 1].astype(np.float64)
+            self.assertLessEqual(
+                int(np.max(np.abs(got_g - want_g))), 2,
+                "%s green lane: max error %d px" % (name, int(np.max(np.abs(got_g - want_g)))),
+            )
+        # One formula for all four sets: the plane repeats a single uv map, so
+        # every set has to produce the identical image.
+        frames = {}
+        for name in channels.UV_CHANNELS:
+            frames[name] = render_plane(name, background=False)
+        for name in channels.UV_CHANNELS[1:]:
+            self.assertTrue(
+                np.array_equal(frames[channels.UV0], frames[name]),
+                "%s differs from uv0 on identical uv data" % name,
+            )
 
     def test_base_color_channel_uses_the_material_constant(self):
         """Without a base color map the channel is the material color."""
