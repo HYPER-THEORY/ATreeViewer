@@ -17,17 +17,22 @@ The pixel expectations are derived from the formulas documented in
 channel can only be checked by geometry (the uvN checkerboard period) the test
 recomputes the analytic result rather than comparing against a stored image, so
 there are no golden files and no tolerance drift.
+
+The whole ``shaders/`` directory is pinned by name here, so a new ``.wgsl`` file
+has to be added to that list on purpose; ``debug.wgsl`` joined it with the overlay.
 """
 
 from __future__ import annotations
 
 import math
 import os
+import re
 import sys
 import time
 import unittest
 
 import numpy as np
+import wgpu
 
 # Make the package importable when run as a script from the worktree root or
 # from the tests directory.
@@ -39,7 +44,10 @@ if _ROOT not in sys.path:
 from atreeviewer.render import _fake, camera_util, channels, offscreen  # noqa: E402
 from atreeviewer.render import device as device_util  # noqa: E402
 from atreeviewer.render.geometry import VERTEX_STRIDE, RenderItem  # noqa: E402
-from atreeviewer.render.materials_gpu import DEFAULT_ALPHA_CLIP  # noqa: E402
+from atreeviewer.render.materials_gpu import (  # noqa: E402
+    DEFAULT_ALPHA_CLIP,
+    MaterialLibrary,
+)
 from atreeviewer.render import renderer as renderer_module  # noqa: E402
 from atreeviewer.render.renderer import ShaderCompileError, ViewerRenderer  # noqa: E402
 from atreeviewer.render.voxel import (  # noqa: E402
@@ -81,6 +89,7 @@ def setUpModule():
         _STATE["skip"] = "no wgpu device: %s" % reason
         return
     renderer = ViewerRenderer(device, "rgba8unorm", WIDTH, HEIGHT)
+    _STATE["device"] = device
     _STATE["renderer"] = renderer
     _STATE["skip"] = None
 
@@ -447,8 +456,8 @@ class RenderChannelTest(unittest.TestCase):
 
     def test_uv_channels_follow_the_documented_formula(self):
         """Decision 11: rgb = (u, v, 0) times a checkerboard of uv * N."""
-        scale = channels.UV_CHECKER_SCALE
-        dark = channels.UV_CHECKER_DARK
+        scale = channels.UV_TILE_N
+        dark = channels.UV_DARK
         self.assertEqual(scale, 8.0, "the shared constant moved without a decision")
         row = HEIGHT // 2
         column = WIDTH // 2
@@ -570,7 +579,12 @@ class RenderChannelTest(unittest.TestCase):
     # -- alpha clipping ---------------------------------------------------
 
     def test_alpha_clip_thresholds_are_monotonic(self):
-        """Raising the threshold must discard strictly more pixels."""
+        """Raising the threshold must discard strictly more pixels.
+
+        Measured on ``base_color``, one of the two channels contract 9.2 lets
+        clip. ``shade`` is deliberately not used here any more: it ignores the
+        threshold entirely, which is the next case.
+        """
         ramp = _alpha_ramp_geometry()
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
         item = RenderItem(
@@ -580,32 +594,33 @@ class RenderChannelTest(unittest.TestCase):
         counts = []
         for clip in (0.1, 0.333, 0.9):
             pixels = render_plane(
-                "shade", background=False, items=[item],
+                "base_color", background=False, items=[item],
                 materials=_fake.material_table(count=1, alpha_clip=clip),
             )
-            discarded = int(np.count_nonzero(pixels[..., 3] == 0))
-            counts.append(discarded)
+            counts.append(_blank_pixels(pixels))
+        self.assertGreater(counts[0], 0, "no threshold discarded anything: %s" % counts)
         self.assertLess(counts[0], counts[1], "0.1 vs 0.333: %s" % counts)
         self.assertLess(counts[1], counts[2], "0.333 vs 0.9: %s" % counts)
         # The frame level default only applies when the material has none.
         fallback = render_plane(
-            "shade", background=False, items=[item],
+            "base_color", background=False, items=[item],
             materials=_fake.material_table(count=1, alpha_clip=0.0),
             alpha_clip=0.9,
         )
         self.assertEqual(
-            int(np.count_nonzero(fallback[..., 3] == 0)), counts[2],
+            _blank_pixels(fallback), counts[2],
             "material alpha_clip 0 should fall back to the frame threshold",
         )
 
     def test_alpha_clip_only_applies_to_the_material_channels(self):
-        """Confirmed decisions: attribute channels ignore the clip threshold.
+        """Contract 9.2: shade reads no map, so it cannot be clipped either.
 
-        ``shade``, ``base_color`` and ``detailed_normal`` read a material map, so
-        they discard fragments under the threshold. ``vertex_normal``,
-        ``vertex_tangent``, ``vertex_color`` and ``uv0..uv3`` are diagnostics and
-        must paint every covered pixel fully, otherwise a clipped asset hides its
-        own attributes.
+        Only ``base_color`` and ``detailed_normal`` sample a material map, so they
+        are the only channels where a map texel can reject a fragment.
+        ``shade`` is lambert of the vertex normal: an asset with a fully
+        transparent diffuse texture still has to show its silhouette.
+        ``vertex_normal``, ``vertex_tangent``, ``vertex_color`` and ``uv0..uv3``
+        are diagnostics and must paint every covered pixel fully.
         """
         ramp = _alpha_ramp_geometry(cluster=15)
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
@@ -621,17 +636,120 @@ class RenderChannelTest(unittest.TestCase):
                 name, background=False, items=[item], materials=materials,
                 alpha_clip=0.9,
             )
-            cleared[name] = int(np.count_nonzero(pixels[..., 3] == 0))
-        for name in ("shade", "base_color", "detailed_normal"):
+            cleared[name] = _blank_pixels(pixels)
+        for name in ("base_color", "detailed_normal"):
             self.assertGreater(
                 cleared[name], 100,
                 "%s must clip: %s" % (name, cleared),
             )
+        # The inverted phase 1 expectation: shade clips nothing at any threshold.
+        self.assertEqual(
+            cleared["shade"], 0,
+            "shade must ignore alpha clipping: %s" % cleared,
+        )
         for name in ("vertex_normal", "vertex_color", "uv0"):
             self.assertEqual(
                 cleared[name], 0,
                 "%s must ignore alpha clipping: %s" % (name, cleared),
             )
+
+    def test_shade_ignores_the_map_altogether(self):
+        """Evidence for 9.2: shade is identical with and without a map.
+
+        A base color map that is the exact inverse of the material color is
+        attached, then removed. ``base_color`` has to change because it multiplies
+        the map, ``detailed_normal`` may change through the normal map, and
+        ``shade`` must be bit identical because it never reads one.
+        """
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        plain = _fake.uv_plane_geometry(cluster=16)
+        item = RenderItem(
+            geo=_STATE["renderer"].geometry_cache.upload(plain, ident),
+            node=16, cluster=16,
+        )
+        path = _write_base_color_map(_STATE.get("tmpdir"))
+        mapped = _fake.material_table(count=1, base_color_map_path=path,
+                                      color=(1.0, 1.0, 1.0, 1.0))
+        unmapped = _fake.material_table(count=1, color=(1.0, 1.0, 1.0, 1.0))
+        if not mapped.materials[0].base_color_map_path:
+            self.skipTest("no material map fixture available")
+        frames = {}
+        for label, table in (("mapped", mapped), ("plain", unmapped)):
+            for name in ("shade", "base_color"):
+                frames[(label, name)] = render_plane(
+                    name, background=False, items=[item], materials=table,
+                )
+        self.assertFalse(
+            np.array_equal(frames[("mapped", "base_color")],
+                           frames[("plain", "base_color")]),
+            "base_color ignored the map it is supposed to sample",
+        )
+        self.assertTrue(
+            np.array_equal(frames[("mapped", "shade")], frames[("plain", "shade")]),
+            "shade changed when a material map appeared, so it reads the map",
+        )
+        # And the frame is not empty, which is what makes the equality above a
+        # statement about shading rather than about drawing nothing.
+        self.assertGreater(
+            int(np.count_nonzero(frames[("plain", "shade")][..., 3] > 0)), 2000,
+        )
+
+    def test_shared_uv_constants_match_the_shader_source(self):
+        """Contract 9.2: one name and one value in Python and in WGSL."""
+        source = renderer_module.read_source_file("common")
+        for name, want in ((channels.UV_TILE_N, "UV_TILE_N"), (channels.UV_DARK, "UV_DARK")):
+            match = re.search(
+                r"^const\s+%s:\s*f32\s*=\s*([0-9.]+)u?\s*;" % re.escape(want),
+                source, re.MULTILINE,
+            )
+            self.assertIsNotNone(match, "%s is missing from common.wgsl" % want)
+            self.assertAlmostEqual(
+                float(match.group(1)), float(name), places=6,
+                msg="%s differs between Python (%s) and WGSL (%s)"
+                    % (want, name, match.group(1)),
+            )
+        self.assertEqual(channels.UV_TILE_N, 8.0, "9.2 freezes UV_TILE_N = 8")
+        self.assertEqual(channels.UV_DARK, 0.35, "9.2 freezes UV_DARK = 0.35")
+        # The semantic vertex color encoding is the other shared literal.
+        self.assertIn(
+            "vec3<f32>(0.6, 0.6, 0.15)", source,
+            "the semantic encoding from 9.2 must stay in the shader",
+        )
+        self.assertEqual(channels.VERTEX_COLOR_SEMANTIC_SCALE, (0.6, 0.6, 0.15))
+
+    def test_backend_and_overlay_capability_tables(self):
+        """The UI builds its toggles from these, so they must be honest lists."""
+        backends = channels.voxel_backends()
+        self.assertIsInstance(backends, list)
+        self.assertIn("boxes", backends)
+        self.assertEqual(backends[0], "boxes", "boxes must stay the advertised default")
+        for name in backends:
+            self.assertTrue(name.isascii() and name, "backend name is not usable")
+        for name in backends:
+            if name == "boxes":
+                continue
+            self.assertTrue(
+                os.path.isfile(
+                    os.path.join(_ROOT, "atreeviewer", "render", "voxel_compute.py")
+                ),
+                "backend %s was advertised without a module behind it" % name,
+            )
+        self.assertTrue(
+            renderer_module.ViewerRenderer.set_voxel_backend
+            is not None,
+            "the renderer must expose the backend switch",
+        )
+        layers = channels.debug_layers()
+        self.assertEqual(
+            layers,
+            ["bvh_box", "lod_sphere", "cluster_bounds", "mip_label",
+             "selection_hull", "voxel_grid_hint"],
+            "the overlay layer names are public API",
+        )
+        self.assertEqual(layers, channels.debug_layers(), "the order must be stable")
+        for name in layers:
+            self.assertTrue(channels.is_debug_layer(name))
+        self.assertFalse(channels.is_debug_layer("no_such_layer"))
 
     def test_vertex_color_modes_switch_the_encoding(self):
         """``set_vertex_color_mode`` toggles raw and semantic without a reload."""
@@ -673,29 +791,6 @@ class RenderChannelTest(unittest.TestCase):
         self.assertTrue(
             np.array_equal(restored, raw), "raw did not restore the exact frame",
         )
-
-    def test_backend_and_overlay_capability_tables(self):
-        """The UI builds its toggles from these, so they must be honest lists."""
-        backends = channels.voxel_backends()
-        self.assertIsInstance(backends, list)
-        self.assertIn("boxes", backends)
-        for name in backends:
-            self.assertTrue(name.isascii() and name, "backend name is not usable")
-        # A backend that cannot run must not be advertised: voxel_compute.py is
-        # not part of this deliverable, so only boxes may appear.
-        self.assertFalse(
-            "compute" in backends and not os.path.isfile(
-                os.path.join(_ROOT, "atreeviewer", "render", "voxel_compute.py")
-            ),
-            "compute was advertised without a module behind it",
-        )
-        layers = channels.debug_layers()
-        self.assertEqual(
-            layers,
-            ["bvh_box", "lod_sphere", "cluster_bounds", "mip_label", "selection_hull"],
-            "the overlay layer names are public API",
-        )
-        self.assertEqual(layers, channels.debug_layers(), "the order must be stable")
 
     # -- voxel expansion --------------------------------------------------
 
@@ -1131,7 +1226,15 @@ class RenderChannelTest(unittest.TestCase):
         )
         self.assertEqual(
             names,
-            ["background.wgsl", "common.wgsl", "mesh.wgsl", "voxel.wgsl"],
+            [
+                "background.wgsl",
+                "common.wgsl",
+                "debug.wgsl",
+                "mesh.wgsl",
+                "voxel.wgsl",
+                "voxel_compute.wgsl",
+                "voxel_resolve.wgsl",
+            ],
         )
         for name in names:
             with open(os.path.join(shader_dir, name), "rb") as handle:
@@ -1141,6 +1244,30 @@ class RenderChannelTest(unittest.TestCase):
             except UnicodeDecodeError as exc:
                 self.fail("%s is not pure ASCII at byte %d" % (name, exc.start))
             self.assertIn(b"@", raw, "%s declares no bindings" % name)
+        # The overlay shader is the newest member of the set, and debug_overlay.py
+        # builds its pipelines against this exact text: both vertex and both fragment
+        # entry points, the four vertex attributes and the three private bindings.
+        with open(os.path.join(shader_dir, "debug.wgsl"), "rb") as handle:
+            debug_source = handle.read().decode("ascii")
+        for want in (
+            "fn vs_lines(",
+            "fn vs_labels(",
+            "fn fs_lines(",
+            "fn fs_labels(",
+            "fn anchor_pixel(",
+            "fn pixel_to_clip(",
+            "@group(0) @binding(0)",
+            "@group(1) @binding(0)",
+            "@group(1) @binding(1)",
+            "@group(1) @binding(2)",
+            "@location(0) corner",
+            "@location(1) anchor",
+            "@location(2) color",
+            "@location(3) uv",
+        ):
+            self.assertIn(want, debug_source, "debug.wgsl is missing %s" % want)
+        self.assertEqual(debug_source.count("@vertex"), 2)
+        self.assertEqual(debug_source.count("@fragment"), 2)
 
     # -- artifacts --------------------------------------------------------
 
@@ -1334,6 +1461,455 @@ class RenderChannelTest(unittest.TestCase):
         _STATE["material_timing"] = (decode_ms, bind_ms, first)
 
 
+class MaterialReadingTest(unittest.TestCase):
+    """Contract 9.5 material reading: the real table shape and the two sided chain.
+
+    ``atreeviewer.core.materials.MaterialTable`` is not iterable: it offers
+    ``len(table)``, ``params(index)`` and a ``names`` list. Reading it with
+    ``list(table)`` produced an empty material list, which looks exactly like an
+    asset without textures. One reader, ``channels.material_entries``, now knows
+    every shape, and two sided resolves as resolved field, then an older spelling,
+    then the material name rule of decision 15, then the renderer wide fallback.
+    """
+
+    def setUp(self):
+        if not _runnable(None):
+            self.skipTest(_STATE.get("skip", "no device"))
+
+    def test_core_table_is_read_without_being_iterable(self):
+        from atreeviewer.core.materials import MaterialParams, MaterialTable
+
+        table = MaterialTable(
+            ["/Tree/Materials/Bark", "/Tree/Materials/Leaf_TwoSided"],
+            [
+                MaterialParams(
+                    base_color_map_path="textures/bark.png", alpha_clip=0.25
+                ),
+                MaterialParams(normal_map_path="textures/leaf_n.png"),
+            ],
+        )
+        with self.assertRaises(TypeError):
+            list(table)
+        entries = channels.material_entries(table)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(
+            [entry["name"] for entry in entries],
+            ["/Tree/Materials/Bark", "/Tree/Materials/Leaf_TwoSided"],
+        )
+        self.assertEqual(entries[0]["base_color_map_path"], "textures/bark.png")
+        self.assertIsNone(entries[0]["normal_map_path"])
+        self.assertEqual(entries[1]["normal_map_path"], "textures/leaf_n.png")
+        self.assertEqual(entries[0]["alpha_clip"], 0.25)
+        self.assertEqual(entries[1]["alpha_clip"], DEFAULT_ALPHA_CLIP)
+        # No dev1 field yet, so decision 15 answers through the name.
+        self.assertFalse(entries[0]["double_sided"])
+        self.assertTrue(entries[1]["double_sided"])
+
+    def test_resolved_field_beats_the_name_rule(self):
+        rows = channels.material_entries(
+            [
+                {"name": "/M/Tileable_TwoSided_Material", "double_sided": False},
+                {"name": "/M/Bark", "double_sided": True},
+                {"name": "/M/Bark", "two_sided": True},
+                {"name": "/M/Bark", "is_two_sided": True},
+                {"name": "/M/Bark"},
+            ]
+        )
+        self.assertEqual(
+            [row["double_sided"] for row in rows], [False, True, True, True, False]
+        )
+
+    def test_table_without_an_answer_leaves_it_undetermined(self):
+        rows = channels.material_entries([{"alpha_clip": 0.5}])
+        self.assertEqual(len(rows), 1)
+        self.assertIsNone(rows[0]["double_sided"], "a name was invented for the rule")
+        self.assertEqual(rows[0]["alpha_clip"], 0.5)
+        self.assertEqual(
+            channels.material_entries(None), [], "an absent table is not a material"
+        )
+        self.assertEqual(channels.material_entries([]), [])
+
+    def test_library_sync_reads_the_core_table(self):
+        from atreeviewer.core.materials import MaterialParams, MaterialTable
+
+        table = MaterialTable(
+            ["/Tree/Materials/Bark", "/Tree/Materials/Leaf_TwoSided"],
+            [
+                MaterialParams(alpha_clip=0.4),
+                MaterialParams(base_color_map_path="missing/leaf.png"),
+            ],
+        )
+        library = MaterialLibrary(_STATE["device"])
+        try:
+            entries = library.sync(table)
+            self.assertEqual(len(entries), 2, "the core table uploaded no materials")
+            self.assertEqual(entries[0].alpha_clip, 0.4)
+            self.assertFalse(entries[0].has_base_color_map)
+            self.assertTrue(entries[1].two_sided, "the name rule was ignored")
+            self.assertEqual(entries[1].index, 1)
+            self.assertTrue(
+                any("base_color map missing" in note for note in library.notes),
+                library.notes,
+            )
+            self.assertEqual(library.entry(1).name, "/Tree/Materials/Leaf_TwoSided")
+        finally:
+            library.dispose()
+
+    def test_global_two_sided_is_a_fallback_not_an_override(self):
+        silent = [{"alpha_clip": DEFAULT_ALPHA_CLIP}, {"name": "/M/Leaf_TwoSided"}]
+        library = MaterialLibrary(_STATE["device"])
+        try:
+            off = library.sync(silent, two_sided=False)
+            self.assertEqual(
+                [entry.two_sided for entry in off], [False, True],
+                "the fallback reached a row that declares its own answer",
+            )
+            on = library.sync(silent, two_sided=True)
+            self.assertEqual([entry.two_sided for entry in on], [True, True])
+            self.assertFalse(on[0].two_sided_declared)
+            self.assertTrue(on[1].two_sided_declared)
+            self.assertTrue(
+                any("global default on" in note for note in library.notes),
+                library.notes,
+            )
+            # Flipping the default re packs only the silent rows, no re decode.
+            counters = library.counters()
+            self.assertTrue(library.set_two_sided_default(False))
+            self.assertFalse(on[0].two_sided)
+            self.assertTrue(on[1].two_sided, "a declared material was overridden")
+            self.assertEqual(library.counters(), counters, "textures were re decoded")
+            self.assertFalse(library.set_two_sided_default(False))
+            stats = library.stats()
+            self.assertEqual(stats["two_sided_declared"], 1)
+            self.assertEqual(stats["two_sided_fallback"], 1)
+            self.assertFalse(stats["two_sided_default"])
+            for key in ("name", "index", "two_sided", "two_sided_declared"):
+                self.assertTrue(hasattr(on[1], key), "MaterialEntry lacks %s" % key)
+        finally:
+            library.dispose()
+
+    def test_two_sided_reaches_the_pixels(self):
+        """A back facing quad is culled unless the material says two sided."""
+        renderer = _STATE["renderer"]
+        aspect = float(WIDTH) / float(HEIGHT)
+        plane = _fake.uv_plane_geometry(cluster=10, half_x=aspect, half_y=1.0)
+        # A half turn about X: the normal points away from the camera and the screen
+        # winding reverses, so every triangle of the quad is a back face.
+        flip = np.diag([1.0, -1.0, -1.0, 1.0]).astype(np.float32)
+        item = RenderItem(
+            geo=renderer.geometry_cache.upload(plane, flip), node=10, cluster=10
+        )
+        front = render_plane("shade", background=False)
+        single = render_plane(
+            "shade", background=False, items=[item],
+            materials=_fake.material_table(count=1, two_sided=False),
+        )
+        double = render_plane(
+            "shade", background=False, items=[item],
+            materials=_fake.material_table(count=1, two_sided=True),
+        )
+        front_pixels = int(np.count_nonzero(front[..., 3] > 0))
+        single_pixels = int(np.count_nonzero(single[..., 3] > 0))
+        double_pixels = int(np.count_nonzero(double[..., 3] > 0))
+        print(
+            "two sided culling: front %d px, back single sided %d px, "
+            "back two sided %d px" % (front_pixels, single_pixels, double_pixels)
+        )
+        self.assertGreater(front_pixels, WIDTH * HEIGHT * 0.9)
+        self.assertEqual(single_pixels, 0, "a culled back face still painted")
+        self.assertGreater(double_pixels, WIDTH * HEIGHT * 0.9)
+
+    def test_renderer_two_sided_default_reaches_a_silent_material(self):
+        renderer = _STATE["renderer"]
+        aspect = float(WIDTH) / float(HEIGHT)
+        plane = _fake.uv_plane_geometry(cluster=10, half_x=aspect, half_y=1.0)
+        flip = np.diag([1.0, -1.0, -1.0, 1.0]).astype(np.float32)
+        item = RenderItem(
+            geo=renderer.geometry_cache.upload(plane, flip), node=10, cluster=10
+        )
+        silent = [{"alpha_clip": DEFAULT_ALPHA_CLIP}]
+        try:
+            renderer.set_two_sided(False)
+            hidden = render_plane("shade", background=False, items=[item],
+                                  materials=silent)
+            renderer.set_two_sided(True)
+            shown = render_plane("shade", background=False, items=[item],
+                                 materials=silent)
+            self.assertEqual(int(np.count_nonzero(hidden[..., 3] > 0)), 0)
+            self.assertGreater(
+                int(np.count_nonzero(shown[..., 3] > 0)), WIDTH * HEIGHT * 0.9,
+                "the global fallback never reached the pipeline",
+            )
+            # Turning the default off has to re pack without a new table, which is
+            # what set_two_sided_default is for.
+            renderer.set_two_sided(False)
+            renderer.render()
+            again = renderer.read_pixels()
+            self.assertEqual(int(np.count_nonzero(again[..., 3] > 0)), 0)
+        finally:
+            renderer.set_two_sided(False)
+            render_plane("shade", background=True, items=[])
+
+
+class RenderTargetLifecycleTest(unittest.TestCase):
+    """Contract 9.2 ``attach_target`` / ``detach_target`` ownership rules.
+
+    The canvas owns the swapchain texture, so the renderer may only borrow the
+    view. Two properties matter and both are checked against a real texture: the
+    borrowed view is the one that receives the draw, and after ``detach_target``
+    the renderer holds nothing that a destroyed canvas can make it touch.
+    """
+
+    def _make_target(self, width, height, fmt="rgba8unorm"):
+        renderer = _STATE["renderer"]
+        device = renderer._device
+        texture = device.create_texture(
+            label="atree-external-target",
+            size=(width, height, 1),
+            sample_count=1,
+            dimension="2d",
+            mip_level_count=1,
+            format=fmt,
+            usage=int(wgpu.TextureUsage.RENDER_ATTACHMENT)
+            | int(wgpu.TextureUsage.COPY_SRC),
+        )
+        return texture, texture.create_view()
+
+    def _read(self, texture, width, height):
+        renderer = _STATE["renderer"]
+        stride = ((width * 4 + 255) // 256) * 256
+        buffer = renderer._device.create_buffer(
+            label="atree-external-read",
+            size=stride * height,
+            usage=int(wgpu.BufferUsage.COPY_DST) | int(wgpu.BufferUsage.MAP_READ),
+        )
+        encoder = renderer._device.create_command_encoder(label="atree-external-copy")
+        encoder.copy_texture_to_buffer(
+            {"texture": texture, "mip_level": 0, "origin": (0, 0, 0)},
+            {"buffer": buffer, "offset": 0, "bytes_per_row": stride,
+             "rows_per_image": height},
+            (width, height, 1),
+        )
+        renderer._queue.submit([encoder.finish()])
+        try:
+            buffer.map_sync(wgpu.MapMode.READ)
+            raw = np.frombuffer(buffer.read_mapped()[: stride * height], np.uint8)
+        finally:
+            try:
+                buffer.unmap()
+            except Exception:
+                pass
+        return raw.reshape(height, stride // 4, 4)[:, :width, :].copy()
+
+    def _scene(self):
+        renderer = _STATE["renderer"]
+        renderer.set_background_enabled(False)
+        renderer.set_channel("shade")
+        renderer.set_camera(*_STATE["cube_camera"])
+        renderer.set_materials(_STATE["default_materials"])
+        renderer.set_voxel_backend("boxes")
+        renderer.set_items([_STATE["cube_item"]])
+
+    def _detach(self):
+        renderer = _STATE["renderer"]
+        renderer.detach_target()
+        renderer.resize(WIDTH, HEIGHT)
+        self._scene()
+
+    def test_attach_renders_into_the_callers_view(self):
+        if _STATE.get("skip"):
+            self.skipTest(_STATE["skip"])
+        renderer = _STATE["renderer"]
+        self._scene()
+        self.assertFalse(renderer.target_attached, "a fresh renderer is attached")
+        self.assertEqual(renderer.stats()["attached"], False)
+        texture, view = self._make_target(WIDTH, HEIGHT)
+        try:
+            before_internal = renderer.read_pixels()
+            renderer.attach_target(view, WIDTH, HEIGHT)
+            self.assertTrue(renderer.target_attached)
+            self.assertEqual(renderer.stats()["attached"], True)
+            took_ms = renderer.render()
+            self.assertGreater(took_ms, 0.0)
+            pixels = self._read(texture, WIDTH, HEIGHT)
+            self.assertEqual(pixels.shape, (HEIGHT, WIDTH, 4))
+            painted = int(np.count_nonzero(pixels[..., 3] > 0))
+            self.assertGreater(painted, 2000, "nothing landed in the attached view")
+            # The internal target must not have been drawn as well, or the
+            # renderer would pay for two attachments every frame. It still holds
+            # an earlier frame, so what is asserted is that it did not change.
+            after_internal = renderer.read_pixels()
+            self.assertTrue(
+                np.array_equal(before_internal, after_internal),
+                "the internal target was redrawn while a view was attached",
+            )
+            self.assertGreater(
+                int(np.count_nonzero(after_internal[..., 3] > 0)), 0,
+                "the internal target is blank, so the comparison proves nothing",
+            )
+            # A size the caller reports is the size the renderer draws at.
+            small, small_view = self._make_target(WIDTH // 2, HEIGHT // 2)
+            renderer.attach_target(small_view, WIDTH // 2, HEIGHT // 2)
+            self.assertEqual((renderer.width, renderer.height),
+                             (WIDTH // 2, HEIGHT // 2))
+            renderer.render()
+            half = self._read(small, WIDTH // 2, HEIGHT // 2)
+            self.assertEqual(half.shape, (HEIGHT // 2, WIDTH // 2, 4))
+            self.assertGreater(
+                int(np.count_nonzero(half[..., 3] > 0)), 400,
+                "the resized attachment drew nothing at the new size",
+            )
+        finally:
+            self._detach()
+            texture.destroy()
+
+    def _held_views(self, renderer, view):
+        """Names of renderer attributes that still reference ``view``."""
+        held = []
+        for name, value in vars(renderer).items():
+            if value is view:
+                held.append(name)
+            elif isinstance(value, dict):
+                if any(item is view for item in value.values()):
+                    held.append(name)
+            elif isinstance(value, (list, tuple)):
+                if any(item is view for item in value):
+                    held.append(name)
+        return held
+
+    def test_detach_leaves_no_reference_to_a_destroyed_view(self):
+        """The acceptance rule: destroy the canvas view, then keep rendering."""
+        if _STATE.get("skip"):
+            self.skipTest(_STATE["skip"])
+        renderer = _STATE["renderer"]
+        self._scene()
+        texture, view = self._make_target(WIDTH, HEIGHT)
+        renderer.attach_target(view, WIDTH, HEIGHT)
+        renderer.render()
+        self.assertEqual(self._held_views(renderer, view), ["_attached"],
+                         "attach_target copied the view somewhere unexpected")
+        renderer.detach_target()
+        self.assertFalse(renderer.target_attached)
+        self.assertIsNone(renderer._attached, "detach kept the entry alive")
+        # Now destroy it. A renderer that cached the view would submit it here.
+        texture.destroy()
+        self.assertEqual(
+            self._held_views(renderer, view), [],
+            "the renderer still references a view the canvas destroyed",
+        )
+        renderer.render()
+        pixels = renderer.read_pixels()
+        self.assertEqual(pixels.shape, (HEIGHT, WIDTH, 4))
+        self.assertGreater(int(np.count_nonzero(pixels[..., 3] > 0)), 2000,
+                           "the frame after detach is empty")
+        self.assertEqual(renderer.stats()["attached"], False)
+
+    def test_stale_view_falls_back_instead_of_failing(self):
+        """Attached, then unusable underneath: ``render`` must still draw.
+
+        A wgpu view whose texture was destroyed cannot be probed from Python, and
+        submitting one aborts inside wgpu-native rather than raising, so the live
+        failure path is exercised with a view object that reports itself dead the
+        way ``mark_target_destroyed`` makes a real one do.
+        """
+        if _STATE.get("skip"):
+            self.skipTest(_STATE["skip"])
+        renderer = _STATE["renderer"]
+        self._scene()
+
+        class _GoneView:
+            def __getattr__(self, name):
+                raise RuntimeError("the canvas took this view back")
+
+        view = _GoneView()
+        renderer.attach_target(view, WIDTH, HEIGHT)
+        self.assertTrue(renderer.target_attached)
+        try:
+            renderer.render()
+        except Exception as exc:  # pragma: no cover - the point of the case
+            self.fail("render() raised on a view the canvas took back: %s" % exc)
+        self.assertFalse(
+            renderer.target_attached,
+            "a failed attachment must be dropped, notes %s"
+            % renderer.stats()["runtime_notes"],
+        )
+        pixels = renderer.read_pixels()
+        self.assertGreater(int(np.count_nonzero(pixels[..., 3] > 0)), 2000)
+        notes = renderer.stats()["runtime_notes"]
+        self.assertTrue(
+            any("attached target" in n for n in notes),
+            "the fallback was not reported: %s" % notes,
+        )
+        self._detach()
+
+    def test_mark_target_destroyed_stops_the_next_submit(self):
+        """The flag the canvas teardown sets must be the one ``render`` reads."""
+        if _STATE.get("skip"):
+            self.skipTest(_STATE["skip"])
+        renderer = _STATE["renderer"]
+        self._scene()
+        texture, view = self._make_target(WIDTH, HEIGHT)
+        renderer.attach_target(view, WIDTH, HEIGHT)
+        renderer.render()
+        renderer.mark_target_destroyed()
+        self.assertTrue(renderer.target_attached, "marking is not detaching")
+        try:
+            renderer.render()
+        finally:
+            texture.destroy()
+        self.assertFalse(
+            renderer.target_attached,
+            "a marked view must not survive into the next frame",
+        )
+        self.assertGreater(
+            int(np.count_nonzero(renderer.read_pixels()[..., 3] > 0)), 2000
+        )
+        notes = renderer.stats()["runtime_notes"]
+        self.assertTrue(any("destroyed" in n for n in notes), str(notes))
+
+    def test_attach_target_argument_validation(self):
+        renderer = _STATE["renderer"]
+        if _STATE.get("skip"):
+            self.skipTest(_STATE["skip"])
+        with self.assertRaises(ValueError):
+            renderer.attach_target(None, WIDTH, HEIGHT)
+        self.assertFalse(renderer.target_attached)
+        # A canvas that is being minimized reports a zero extent. Clamping keeps
+        # the renderer on a one pixel attachment instead of raising inside the
+        # draw handler, which is what a live window does every resize.
+        texture, view = self._make_target(64, 48)
+        try:
+            renderer.attach_target(view, 0, 0)
+            self.assertEqual((renderer.width, renderer.height), (1, 1))
+            self.assertTrue(renderer.target_attached)
+            renderer.render()
+        finally:
+            self._detach()
+            texture.destroy()
+        self.assertEqual((renderer.width, renderer.height), (WIDTH, HEIGHT))
+        renderer.render()
+        self.assertGreater(int(np.count_nonzero(renderer.read_pixels()[..., 3] > 0)),
+                           2000, "the renderer never recovered its own size")
+
+    def test_render_to_view_alias_leaves_nothing_attached(self):
+        """Phase one callers pass the view per frame; that must keep working."""
+        if _STATE.get("skip"):
+            self.skipTest(_STATE["skip"])
+        renderer = _STATE["renderer"]
+        self._scene()
+        texture, view = self._make_target(WIDTH, HEIGHT)
+        try:
+            took_ms = renderer.render_to_view(view, WIDTH, HEIGHT)
+            self.assertGreater(took_ms, 0.0)
+            self.assertFalse(renderer.target_attached,
+                             "render_to_view stored a reference")
+            pixels = self._read(texture, WIDTH, HEIGHT)
+            self.assertGreater(int(np.count_nonzero(pixels[..., 3] > 0)), 2000)
+        finally:
+            texture.destroy()
+            self._detach()
+
+
 def python_executable():
     return sys.executable
 
@@ -1346,6 +1922,18 @@ def _alpha_ramp_geometry(cluster=14):
         [[1, 1, 1, 0.0], [1, 1, 1, 1.0], [1, 1, 1, 1.0], [1, 1, 1, 0.0]], np.float32
     )
     return geo
+
+
+def _blank_pixels(pixels: np.ndarray) -> int:
+    """Count pixels nothing was written to.
+
+    With the background pass disabled the attachment clears to (0, 0, 0, 0), so a
+    discarded fragment is exactly all zero. Testing the alpha byte alone would
+    also catch a fragment that *painted* with alpha 0, which is what contract 9.2
+    allows ``shade`` to do: its alpha is the material opacity, and the alpha ramp
+    fixture reaches 0 at its edges without clipping.
+    """
+    return int(np.count_nonzero(np.all(np.asarray(pixels) == 0, axis=-1)))
 
 
 def _time_frames(renderer, items, repeat):
@@ -1388,6 +1976,22 @@ def _write_normal_map(_unused=None):
         array[..., 0] = np.linspace(90, 165, size, dtype=np.uint8)[None, :]
         array[..., 1] = np.linspace(90, 165, size, dtype=np.uint8)[:, None]
         array[..., 2] = 255
+        array[..., 3] = 255
+        PIL.Image.fromarray(array, "RGBA").save(path)
+    return path
+
+
+def _write_base_color_map(_unused=None):
+    """A flat opaque red RGBA map: multiplies any white material tint away."""
+    import PIL.Image
+
+    directory = _tmp_dir()
+    path = os.path.join(directory, "base_color_flat.png")
+    if not os.path.isfile(path):
+        array = np.zeros((16, 16, 4), np.uint8)
+        array[..., 0] = 210
+        array[..., 1] = 40
+        array[..., 2] = 60
         array[..., 3] = 255
         PIL.Image.fromarray(array, "RGBA").save(path)
     return path

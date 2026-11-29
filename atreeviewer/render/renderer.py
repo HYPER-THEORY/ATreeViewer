@@ -38,6 +38,7 @@ import numpy as np
 import wgpu
 
 from . import channels as channels_module
+from . import debug_overlay as debug_overlay_module
 from .device import srgb_target_is_linearizing
 from .geometry import (
     DRAW_PARAMS_SIZE,
@@ -160,6 +161,69 @@ class _Draw:
     node: int
     cluster: int
     material_index: int
+    #: Per voxel record buffer of the source geometry, ``None`` for a mesh cluster
+    #: or a cluster that was never uploaded as voxels. The compute backend binds a
+    #: slice of it instead of drawing the expanded boxes.
+    voxel_buffer: Any = None
+    #: Cluster local bounds and the model matrix, used for the frustum test.
+    bounds: Any = None
+    model: Any = None
+    #: Box edge length of a voxel cluster, 0.0 for a mesh cluster. Only the debug
+    #: overlay reads it, to place the voxel lattice of ``voxel_grid_hint``.
+    voxel_size: float = 0.0
+    #: The compute raster job, filled on demand by ``VoxelComputeRaster.job_for``.
+    #: It lives and dies with this record because it wraps this record's bind groups.
+    voxel_job: Any = None
+
+
+def world_aabb(bounds: Any, transform: Any) -> Optional[np.ndarray]:
+    """Return the ``(2, 3)`` world space box of one cluster, or ``None``.
+
+    The cluster bounds and the model matrix both live in local space, so the
+    corners have to be transformed before the frustum test means anything. A
+    missing or degenerate box yields ``None``, which the caller treats as
+    "cannot cull" rather than "cull".
+    """
+    try:
+        local = np.asarray(bounds, np.float32).reshape(2, 3)
+    except Exception:
+        return None
+    if not np.all(np.isfinite(local)) or np.any(local[1] < local[0]):
+        return None
+    matrix = np.eye(4, dtype=np.float32) if transform is None else np.asarray(
+        transform, np.float32
+    ).reshape(4, 4)
+    xs = (local[0][0], local[1][0])
+    ys = (local[0][1], local[1][1])
+    zs = (local[0][2], local[1][2])
+    corners = np.array(
+        [(x, y, z, 1.0) for x in xs for y in ys for z in zs], np.float32
+    )
+    world = corners @ matrix.T
+    return np.stack([world[:, :3].min(0), world[:, :3].max(0)]).astype(np.float32)
+
+
+def frustum_planes_for(camera: Dict[str, Any]) -> Optional[np.ndarray]:
+    """Six inward planes for the active camera, or ``None`` when unusable.
+
+    ``None`` means "do not cull", which is the safe answer before the first
+    ``set_camera`` call has produced a projection matrix.
+    """
+    try:
+        from .voxel_compute import frustum_planes
+    except Exception:
+        return None
+    view = camera.get("view")
+    proj = camera.get("proj")
+    if view is None or proj is None:
+        return None
+    try:
+        planes = frustum_planes(view, proj)
+    except Exception:
+        return None
+    if not np.all(np.isfinite(planes)):
+        return None
+    return planes
 
 
 @dataclass
@@ -224,6 +288,25 @@ class ViewerRenderer:
         self._two_sided_default = 0
         self._mip = 0
         self._color_mode = 0
+        #: "boxes" (default, CPU expanded triangle boxes) or "compute" (the screen
+        #: cell rasterizer in render/voxel_compute.py).
+        self._voxel_backend = "boxes"
+        self._raster: Any = None
+        self._last_jobs: List[Any] = []
+        self._debug_layers = {name: False for name in channels_module.DEBUG_LAYER_NAMES}
+        self._overlay: Any = None
+        #: Node table for the bvh/lod/mip layers, see set_debug_source. The
+        #: renderer never imports core, so whoever owns the resource hands it in.
+        self._debug_source: Any = None
+        #: Node ids the UI reports as selected, see set_debug_selection.
+        self._debug_selection: List[int] = []
+        #: Set whenever overlay content depends on state that just changed. The
+        #: vertex buffer is static in world space, so a camera move never sets it.
+        self._overlay_dirty = True
+        #: Externally attached target (a canvas view), see attach_target.
+        self._attached: Optional[Dict[str, Any]] = None
+        #: Device level notes (backend fallbacks, dead targets), see _note.
+        self._runtime_notes: List[str] = []
 
         self._frame_block = pack_frame_uniform(
             self._camera["view"],
@@ -243,12 +326,18 @@ class ViewerRenderer:
         )
         self._queue.write_buffer(self._frame_buffer, 0, self._frame_block.tobytes())
 
+        # VERTEX | FRAGMENT | COMPUTE: the frame uniform is read by the raster
+        # stage too, and one bind group has to serve the mesh, box, voxel compute
+        # and resolve passes.
+        _all_stages = int(
+            wgpu.ShaderStage.VERTEX | wgpu.ShaderStage.FRAGMENT | wgpu.ShaderStage.COMPUTE
+        )
         self._frame_layout = device.create_bind_group_layout(
             label="atree-frame-layout",
             entries=[
                 {
                     "binding": 0,
-                    "visibility": int(wgpu.ShaderStage.VERTEX | wgpu.ShaderStage.FRAGMENT),
+                    "visibility": _all_stages,
                     "buffer": {
                         "type": str(wgpu.BufferBindingType.uniform),
                         "has_dynamic_offset": False,
@@ -267,7 +356,7 @@ class ViewerRenderer:
             entries=[
                 {
                     "binding": 0,
-                    "visibility": int(wgpu.ShaderStage.VERTEX | wgpu.ShaderStage.FRAGMENT),
+                    "visibility": _all_stages,
                     "buffer": {
                         "type": str(wgpu.BufferBindingType.read_only_storage),
                         "has_dynamic_offset": False,
@@ -436,6 +525,15 @@ class ViewerRenderer:
         )
         self._queue.write_buffer(self._frame_buffer, 0, self._frame_block.tobytes())
         self._build_pipelines()
+        # The resolve pipeline captures the target format at creation time, so the
+        # compute backend is rebuilt rather than reused after a switch.
+        self._dispose_raster()
+        # Same reason for the overlay pipelines: their color target is the format
+        # the canvas reports, so a switch invalidates them.
+        self._dispose_overlay()
+        # _ensure_targets caches by size: drop the key or the color texture keeps
+        # the old format while the new pipelines expect the new one.
+        self._target_size = None
         self._ensure_targets()
 
     # -- targets ------------------------------------------------------------
@@ -524,6 +622,7 @@ class ViewerRenderer:
         """Select a visualization channel by public name."""
         self._channel_code = channels_module.channel_code(name)
         self._channel = name
+        self._overlay_dirty = True
         self._write_frame()
 
     @property
@@ -542,13 +641,23 @@ class ViewerRenderer:
         self._clear_color = NO_BACKGROUND_CLEAR if not enabled else (0.0, 0.0, 0.0, 1.0)
 
     def set_two_sided(self, enabled: bool) -> None:
-        """Global default for materials that do not declare two sided."""
+        """Global default for materials that do not declare two sided.
+
+        Contract 9.5: a material whose table resolves ``double_sided`` keeps that
+        answer, so this only reaches the rows the asset is silent about, plus the
+        synthetic fallback entry used before any table is loaded.
+        """
         self._two_sided_default = 1 if enabled else 0
+        if self._materials.set_two_sided_default(bool(enabled)):
+            # A packed record changed, and a record's two sided flag selects the
+            # pipeline, so the draw list has to be resolved again.
+            self._rebuild_draws()
         self._write_frame()
 
     def set_mip(self, level: int) -> None:
         """Explicit texture mip level used when sampling maps."""
         self._mip = max(0, int(level))
+        self._overlay_dirty = True
         self._write_frame()
 
     def _write_frame(self) -> None:
@@ -584,8 +693,16 @@ class ViewerRenderer:
         return "raw" if self._color_mode == 0 else "semantic"
 
     def set_materials(self, table: Any, roots: Optional[List[str]] = None) -> None:
-        """Upload material parameters and maps, then rebuild the draw list."""
-        self._material_entries = list(self._materials.sync(table, roots))
+        """Upload material parameters and maps, then rebuild the draw list.
+
+        The current global two sided default is handed to the library so a table
+        synced after ``set_two_sided`` still honours it, see contract 9.5.
+        """
+        self._material_entries = list(
+            self._materials.sync(
+                table, roots, two_sided=bool(self._two_sided_default)
+            )
+        )
         self._fallback_group = None
         if self._material_entries:
             self._fallback_group = self._material_entries[0].bind_group
@@ -715,9 +832,14 @@ class ViewerRenderer:
                     node=node,
                     cluster=cluster,
                     material_index=material_index,
+                    voxel_buffer=getattr(geo, "voxel_buffer", None),
+                    bounds=geo.bounds,
+                    model=geo.transform,
+                    voxel_size=float(getattr(geo, "voxel_size", 0.0) or 0.0),
                 )
             )
         self._draws = draws
+        self._overlay_dirty = True
         self._stats = RenderStats(
             draws=len(draws),
             items=len(self._items),
@@ -734,6 +856,11 @@ class ViewerRenderer:
                 draw.params_group._release()
             except Exception:
                 pass
+            # The compute job wraps the same groups, so it goes with them. Leaving
+            # it behind is how a later frame would bind a destroyed group.
+            draw.voxel_job = None
+        if self._raster is not None:
+            self._raster.invalidate_jobs()
         self._draws = []
 
     def _params_bind_group(self, offset: int) -> Any:
@@ -755,14 +882,28 @@ class ViewerRenderer:
     # -- rendering ----------------------------------------------------------
 
     def render(self) -> float:
-        """Draw into the internal target and return CPU milliseconds."""
-        return self._render(self._color_view, self._width, self._height)
+        """Draw the current scene and return CPU milliseconds.
 
-    def render_to_view(self, view: Any, width: int, height: int, format: str = "") -> float:
-        """Draw directly into an external texture view (a canvas backbuffer)."""
-        if format:
-            self.set_target_format(format)
-        return self._render(view, int(width), int(height))
+        Uses the view handed over by ``attach_target`` while it is valid,
+        otherwise the internal offscreen target that ``read_pixels`` downloads.
+        A view the canvas destroyed underneath the renderer is dropped and the
+        frame is redrawn into the internal target, so ``render`` either draws or
+        raises for a reason that is not a dangling attachment.
+        """
+        view, width, height = self._active_target()
+        attached = self._attached is not None
+        try:
+            return self._render(view, width, height)
+        except Exception as exc:
+            if not attached:
+                raise
+            self._note(
+                "attached target failed (%s), using the internal target"
+                % sanitize(str(exc))
+            )
+            self.detach_target()
+            self._ensure_targets()
+            return self._render(self._color_view, self._width, self._height)
 
     def render_to_canvas(self, canvas: Any) -> float:
         """Draw into a rendercanvas wgpu backbuffer.
@@ -784,11 +925,366 @@ class ViewerRenderer:
             self.set_target_format(fmt)
         return self._render(texture.create_view(), width, height)
 
+    # -- externally owned target (contract 9.2) ------------------------------
+
+    def attach_target(self, view: Any, width: int, height: int,
+                      pixel_format: str = "") -> None:
+        """Remember a canvas view so ``render()`` can draw into it.
+
+        The renderer keeps no GPU resource of its own for the attachment: only the
+        view object and its size. ``detach_target`` drops the reference, which is
+        what must happen before the canvas destroys the swapchain texture, and
+        ``_render`` re-validates the cached view on every frame so a stale one can
+        never be submitted.
+
+        A destroyed wgpu view is not recoverable from Python: handing one to
+        ``queue.submit`` aborts inside wgpu-native, so liveness is tracked here
+        instead. ``mark_target_destroyed`` records that the caller took the
+        texture back, and ``_active_target`` refuses to use a view marked that way.
+        """
+        if view is None:
+            raise ValueError("attach_target needs a texture view")
+        width = max(1, int(width))
+        height = max(1, int(height))
+        fmt = str(pixel_format or "")
+        if fmt and fmt != self._sample_format:
+            self.set_target_format(fmt)
+        self._width, self._height = width, height
+        self._attached = {"view": view, "width": width, "height": height,
+                          "format": fmt or self._sample_format}
+        self._ensure_targets()
+        return None
+
+    def detach_target(self) -> None:
+        """Drop the attached canvas view and fall back to the internal target."""
+        self._attached = None
+        return None
+
+    def mark_target_destroyed(self) -> None:
+        """Record that the caller destroyed the texture behind the attached view.
+
+        wgpu-native aborts the process when a submit references a destroyed
+        texture, and a Python exception handler cannot catch that, so the renderer
+        keeps its own liveness flag rather than probing the view. A canvas close
+        or swapchain rebuild should call this, or ``detach_target`` when the whole
+        surface goes away. The next ``render`` drops the entry and draws into the
+        internal target instead.
+        """
+        if self._attached is not None:
+            self._attached["destroyed"] = True
+
+    @property
+    def target_attached(self) -> bool:
+        return self._attached is not None
+
+    def _active_target(self):
+        """Return ``(view, width, height)`` for the next frame.
+
+        An attached view is only usable while the canvas is alive, so the entry is
+        validated here rather than trusted: a swapchain that was resized or
+        destroyed underneath us yields ``None`` and the internal target takes over.
+        """
+        attached = self._attached
+        if attached is None:
+            self._ensure_targets()
+            return self._color_view, self._width, self._height
+        try:
+            view = attached["view"]
+            if attached.get("destroyed"):
+                raise RuntimeError("attached target was marked destroyed")
+            width = int(attached["width"])
+            height = int(attached["height"])
+            if view is None:
+                raise RuntimeError("attached view is None")
+            self._ensure_targets()
+            return view, width, height
+        except Exception as exc:
+            self._note("attached target unusable (%s), using the internal target" % sanitize(str(exc)))
+            self._attached = None
+            self._ensure_targets()
+            return self._color_view, self._width, self._height
+
+    def render_to_view(self, view: Any, width: int, height: int, format: str = "") -> float:
+        """Draw once into an external texture view (a canvas backbuffer).
+
+        Per frame spelling of ``attach_target`` for callers written against phase
+        one. It leaves no reference behind, which is exactly what a caller does not
+        want when the canvas owns the swapchain.
+        """
+        if format:
+            self.set_target_format(format)
+        return self._render(view, int(width), int(height))
+
+    # -- debug overlay -----------------------------------------------------------
+
+    def set_debug_layers(self, layers: Any) -> None:
+        """Turn overlay layers on and off; unknown names are ignored.
+
+        Two accepted forms, because two kinds of caller exist:
+
+        * a mapping ``{name: bool}`` patches the listed flags and leaves the other
+          layers as they are, which is what a checkbox does;
+        * an iterable of names is the complete enabled set, so every other layer is
+          switched off. ``set_debug_layers([])`` therefore clears the overlay, which
+          is what the CLI ``debug a b`` form needs. ``None`` clears it too: no names
+          means no layers, which is what a detached UI state hands in.
+
+        Only the names listed by ``channels.debug_layers()`` are stored so a typo
+        cannot silently disable the whole overlay.
+        """
+        if layers is None:
+            layers = ()
+        known = list(channels_module.DEBUG_LAYER_NAMES)
+        if isinstance(layers, dict):
+            for name, value in layers.items():
+                key = str(name).strip().lower()
+                if key in self._debug_layers:
+                    self._debug_layers[key] = bool(value)
+        else:
+            enabled = set(str(name).strip().lower() for name in layers)
+            for key in known:
+                self._debug_layers[key] = key in enabled
+        self._sync_overlay()
+        return None
+
+    def debug_layers(self) -> Dict[str, bool]:
+        """Return ``{layer_name: enabled}`` for every known layer."""
+        return {name: bool(self._debug_layers.get(name)) for name in channels_module.DEBUG_LAYER_NAMES}
+
+    def _sync_overlay(self) -> None:
+        """Forward the layer flags and mark the overlay content stale.
+
+        The overlay object itself is created on the first frame that needs it, so a
+        UI that never enables a layer never pays for a pipeline. The flags are
+        pushed even when everything is off: an overlay that was active and is now
+        switched off has to stop drawing, which is the other half of the
+        ``set_debug_layers`` semantics.
+        """
+        self._overlay_dirty = True
+        if self._overlay is not None:
+            self._overlay.set_layers(self._debug_layers)
+
+    def set_debug_source(self, source: Any) -> None:
+        """Attach the node table the ``bvh_box``/``lod_sphere``/``mip_label`` read.
+
+        Accepts anything ``debug_overlay.nodes_of`` understands: a core
+        ``Resource``, its ``.nodes`` structured array, or a plain dict of columns.
+        ``None`` clears it. The draw list layers (``cluster_bounds``,
+        ``selection_hull``, ``voxel_grid_hint``) work without it; the node layers
+        record a note in ``stats()["overlay"]["notes"]`` instead of guessing.
+        """
+        self._debug_source = source
+        self._overlay_dirty = True
+
+    def debug_source(self) -> Any:
+        return self._debug_source
+
+    def set_debug_selection(self, nodes: Any) -> None:
+        """Record which node ids the UI selects, for the selection aware layers.
+
+        ``selection_hull`` hulls those nodes and ``mip_label`` draws their text in
+        the accent. The renderer owns no selection model of its own: contract 5
+        keeps it in the UI, which forwards its ``selected_nodes`` list here. An
+        empty list clears it, and anything that is not an integer is dropped.
+        """
+        kept: List[int] = []
+        for value in nodes or ():
+            try:
+                kept.append(int(value))
+            except (TypeError, ValueError):
+                continue
+        self._debug_selection = kept
+        self._overlay_dirty = True
+
+    def debug_selection(self) -> List[int]:
+        return list(self._debug_selection)
+
+    def _ensure_overlay(self) -> Any:
+        """Create the overlay on first use, with the active target format."""
+        if self._overlay is None:
+            from .debug_overlay import DebugOverlay
+
+            self._overlay = DebugOverlay(
+                self._device,
+                self._queue,
+                self._sample_format,
+                self._depth_format,
+                self._frame_layout,
+            )
+            self._overlay.set_layers(self._debug_layers)
+        return self._overlay
+
+    def _refresh_overlay(self) -> None:
+        """Rebuild the overlay vertex content from the current renderer state."""
+        overlay = self._ensure_overlay()
+        try:
+            atlas = overlay.atlas_metrics()
+            lines, labels, notes = debug_overlay_module.build_scene(
+                self._debug_layers,
+                self._draws,
+                source=self._debug_source,
+                channel=self._channel,
+                mip=self._mip,
+                backend=self._voxel_backend,
+                atlas_size=atlas[:2],
+                cell=atlas[2:],
+                world_aabb=world_aabb,
+                selection=self._debug_selection,
+            )
+            overlay.set_content(lines, labels, notes)
+        except Exception as exc:
+            self._note("debug overlay unavailable (%s)" % sanitize(str(exc)))
+            self._overlay_dirty = False
+            return
+        self._overlay_dirty = False
+
+    def _dispose_overlay(self) -> None:
+        """Release the overlay. Called on teardown and on a target format switch."""
+        overlay = self._overlay
+        self._overlay = None
+        self._overlay_dirty = True
+        if overlay is not None:
+            try:
+                overlay.dispose()
+            except Exception:
+                pass
+
+    # -- voxel backend -------------------------------------------------------
+
+    def set_voxel_backend(self, backend: str) -> None:
+        """Select "boxes" or "compute" for voxel clusters.
+
+        The compute raster is created on first use at the current target size and
+        follows every later ``resize``. A device that cannot build it keeps the
+        previous backend and records why in ``stats()["notes"]``, so the UI can
+        show the option as unavailable instead of crashing on the next frame.
+        """
+        name = str(backend).strip().lower()
+        accepted = list(channels_module.voxel_backends())
+        if name not in accepted:
+            raise ValueError(
+                "unknown voxel backend %r, expected one of: %s" % (backend, ", ".join(accepted))
+            )
+        if name == self._voxel_backend:
+            return
+        if name == "compute":
+            try:
+                self._ensure_raster()
+            except Exception as exc:
+                self._note("compute voxel backend unavailable (%s)" % sanitize(str(exc)))
+                raise RuntimeError(
+                    "compute voxel backend is unavailable: %s" % sanitize(str(exc))
+                ) from exc
+        self._voxel_backend = name
+        # The status block of mip_label spells the active backend, so the glyph
+        # vertices change even though no box moved.
+        self._overlay_dirty = True
+        return None
+
+    def voxel_backend(self) -> str:
+        return self._voxel_backend
+
+    def _ensure_raster(self):
+        """Build the compute raster for the current size, or return the cached one."""
+        raster = self._raster
+        if raster is not None:
+            if (raster.width, raster.height) != (self._width, self._height):
+                raster.resize(self._width, self._height)
+            return raster
+        from atreeviewer.render.voxel_compute import VoxelComputeRaster
+
+        raster = VoxelComputeRaster(
+            self._device,
+            frame_layout=self._frame_layout,
+            draw_layout=self._draw_layout,
+            material_layout=self._materials.bind_group_layout,
+            color_format=self._sample_format,
+            depth_format=self._depth_format,
+            width=self._width,
+            height=self._height,
+        )
+        self._raster = raster
+        return raster
+
+    def _voxel_jobs(self):
+        """Collect one job per voxel range, then frustum cull it.
+
+        ``select`` is what records the per frame counts, so it always runs, even
+        when the camera is degenerate; ``planes`` is ``None`` in that case and
+        nothing is dropped. A job is one material range of one cluster, mirroring
+        the box path record for record.
+        """
+        raster = self._raster
+        if raster is None:
+            return []
+        planes = frustum_planes_for(self._camera)
+        jobs = []
+        boxes = []
+        for draw in self._draws:
+            if not draw.voxel:
+                continue
+            job = raster.job_for(draw)
+            if job is None:
+                continue
+            jobs.append(job)
+            boxes.append(world_aabb(draw.bounds, draw.model))
+        return raster.select(jobs, boxes, planes)
+
+    def _encode_voxel_compute(self, encoder, width, height):
+        """Record the compute passes.
+
+        Returns the jobs that survived culling, or ``None`` when this frame has no
+        voxel pass at all: no voxel cluster, or no raster could be built. The
+        caller must not draw the resolve in that case, and must fall back to the
+        box pipeline, because the cell buffers then hold an older frame.
+        """
+        if not any(bool(d.voxel) for d in self._draws):
+            return None
+        try:
+            raster = self._ensure_raster()
+        except Exception as exc:
+            self._note("compute raster unavailable (%s), drawing boxes" % sanitize(str(exc)))
+            self._voxel_backend = "boxes"
+            return None
+        if (raster.width, raster.height) != (int(width), int(height)):
+            raster.resize(int(width), int(height))
+        jobs = self._voxel_jobs()
+        # Clearing and finalizing happen even with zero visible jobs. Skipping the
+        # reset would leave last frame's cells in the buffer, and a fully culled
+        # frame would then resolve a stale image; the zero instance indirect draw
+        # is the intended way to publish "nothing was rasterized", not an early
+        # return that leaves the arguments of the previous frame in place.
+        raster.begin_frame(encoder)
+        if jobs:
+            raster.encode_raster(encoder, jobs, self._frame_group)
+        raster.encode_finalize(encoder)
+        return jobs
+
+    def _note(self, text: str) -> None:
+        """Record a runtime note, deduplicated and capped.
+
+        Separate from ``RenderStats.notes``: that one is rebuilt by every
+        ``set_items`` call, while these describe device level events that have to
+        stay visible for the whole session.
+        """
+        notes = self._runtime_notes
+        if text not in notes and len(notes) < 32:
+            notes.append(text)
+
     def _render(self, view: Any, width: int, height: int) -> float:
         if self._disposed:
             raise RuntimeError("ViewerRenderer was disposed")
         started = time.perf_counter()
         encoder = self._device.create_command_encoder(label="atree-frame")
+        compute = self._voxel_backend == "compute"
+        jobs: Optional[List[Any]] = None
+        if compute:
+            # The compute passes are recorded before the render pass so the cell
+            # buffers are complete when the resolve reads them, and the finalize
+            # pass is what publishes the indirect arguments. A ``None`` result means
+            # there is no voxel pass this frame, so the box pipeline stays in use.
+            jobs = self._encode_voxel_compute(encoder, width, height)
+        resolve = jobs is not None
         # The load op is always clear. Skipping render() entirely is what keeps
         # the previous frame visible; clearing inside render() is what stops
         # geometry from accumulating across redraws of the same target.
@@ -815,6 +1311,9 @@ class ViewerRenderer:
             render_pass.set_bind_group(0, self._frame_group)
             render_pass.draw(3, 1)
         for draw in self._draws:
+            if resolve and draw.voxel:
+                # Replaced by the cell resolve.
+                continue
             shader = "voxel" if draw.voxel else "mesh"
             try:
                 pipeline = self._pipeline(shader, self._sample_format, draw.two_sided)
@@ -836,6 +1335,27 @@ class ViewerRenderer:
                 first_index=draw.first_index,
                 base_vertex=0,
             )
+        if resolve:
+            # Drawn last: the resolve writes voxel colour and depth with a normal
+            # less comparison, so mesh geometry recorded above still occludes a
+            # farther voxel and the voxels cover whatever is behind them. The draw
+            # is unconditional because the finalize pass already published zero
+            # instances for a frame whose clusters were all culled.
+            self._raster.draw_resolve(render_pass)
+        self._last_jobs = jobs or []
+        if any(self._debug_layers.values()):
+            # Recorded last: depth writes are off and the comparison is forced, so a
+            # debug box stays visible while it is inside geometry. The vertex content
+            # is static in world space, so only a state change rebuilds it, and the
+            # projection happens in the vertex shader from the frame uniform. That is
+            # why set_camera does not mark the overlay dirty.
+            overlay = self._ensure_overlay()
+            if self._overlay_dirty:
+                self._refresh_overlay()
+            try:
+                overlay.draw(render_pass, self._frame_group, width, height)
+            except Exception as exc:
+                self._note("debug overlay draw failed (%s)" % sanitize(str(exc)))
         render_pass.end()
         submitted = time.perf_counter()
         self._queue.submit([encoder.finish()])
@@ -901,6 +1421,16 @@ class ViewerRenderer:
         self._height = height
         self._target_size = None
         self._ensure_targets()
+        # One cell per pixel: the buffer only changes size here, never per frame.
+        if self._raster is not None:
+            self._raster.resize(width, height)
+        if self._attached is not None:
+            self._attached["width"] = width
+            self._attached["height"] = height
+        if self._overlay is not None:
+            # Screen anchored labels and the pixel space of the line list both
+            # depend on the extent, so the viewport uniform has to be rewritten.
+            self._overlay.resize(width, height)
 
     # -- readback -----------------------------------------------------------
 
@@ -954,6 +1484,13 @@ class ViewerRenderer:
 
     def stats(self) -> Dict[str, Any]:
         data = self._stats.as_dict()
+        if self._raster is not None:
+            data["voxel_compute"] = self._raster.stats()
+        data["overlay"] = (
+            self._overlay.stats()
+            if self._overlay is not None
+            else debug_overlay_module.idle_stats(self._debug_layers)
+        )
         data.update(
             {
                 "frames": self._frames,
@@ -966,12 +1503,26 @@ class ViewerRenderer:
                 "srgb_target": bool(self._srgb_target),
                 "alpha_clip": self._alpha_clip,
                 "size": [self._width, self._height],
+                "voxel_backend": self._voxel_backend,
+                "debug_layers": self.debug_layers(),
+                "attached": bool(self._attached is not None),
+                "runtime_notes": list(self._runtime_notes),
                 "geometry": self._cache.stats(),
                 "materials": self._materials.stats(),
                 "material_notes": self._materials.notes,
             }
         )
         return data
+
+    def _dispose_raster(self) -> None:
+        """Release the compute backend. Safe when it was never built."""
+        raster = self._raster
+        self._raster = None
+        if raster is not None:
+            try:
+                raster.dispose()
+            except Exception:
+                pass
 
     def dispose(self) -> None:
         """Release every GPU object owned by the renderer. Idempotent."""
@@ -980,6 +1531,12 @@ class ViewerRenderer:
         self._disposed = True
         self._draws = []
         self._items = []
+        self._attached = None
+        self._last_jobs = []
+        self._debug_source = None
+        self._debug_selection = []
+        self._dispose_overlay()
+        self._dispose_raster()
         self._cache.clear()
         if self._owns_materials:
             self._materials.dispose()

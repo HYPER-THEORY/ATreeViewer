@@ -90,6 +90,14 @@ class GpuGeometry:
     #: the object dies, so an entry is only valid while this still resolves to
     #: the same object. See ``GeometryCache.upload``.
     owner: Optional[Any] = None
+    #: Storage buffer of the ``(N, 24)`` float32 voxel records used by the compute
+    #: backend, ``None`` for a mesh cluster. It is the same per voxel data the box
+    #: expansion repeats over eight corners, which is why both backends shade a
+    #: covered pixel identically.
+    voxel_buffer: Optional[Any] = None
+    voxel_count: int = 0
+    #: Box edge length the records carry, from ``voxel._center_size``.
+    voxel_size: float = 0.0
 
     @property
     def is_voxel(self) -> bool:
@@ -97,7 +105,7 @@ class GpuGeometry:
 
     def release(self) -> None:
         """Destroy the GPU buffers. Safe to call more than once."""
-        for buffer in (self.vertex_buffer, self.index_buffer):
+        for buffer in (self.vertex_buffer, self.index_buffer, self.voxel_buffer):
             if buffer is None:
                 continue
             try:
@@ -106,6 +114,7 @@ class GpuGeometry:
                 pass
         self.vertex_buffer = None
         self.index_buffer = None
+        self.voxel_buffer = None
 
 
 @dataclass
@@ -186,6 +195,48 @@ def vertex_attributes():
         {"shader_location": slot, "format": "float32x4", "offset": slot * 16}
         for slot in range(8)
     ]
+#: float32 slots per voxel record: six vec4 lanes, mirrored by the ``Voxel``
+#: struct in ``shaders/voxel_compute.wgsl``.
+VOXEL_RECORD_FLOATS = 24
+#: bytes per voxel record, also the storage alignment step (6 x 16).
+VOXEL_RECORD_SIZE = VOXEL_RECORD_FLOATS * 4
+
+
+def pack_voxel_records(geo: Any) -> Tuple[np.ndarray, float]:
+    """Return the ``(N, 24)`` float32 per voxel records and the box side length.
+
+    The compute backend reads these instead of an expanded mesh, so the content
+    must equal what ``_expand_voxel_attributes`` writes into the eight corners of
+    voxel ``i``: centre, size, normal, tangent, color and the four uv pairs. An
+    absent attribute is zero filled exactly the same way, which is what makes a
+    channel such as ``vertex_tangent`` agree between the two backends.
+
+    ``(zeros, 0.0)`` is returned for a mesh cluster; callers must not upload it.
+    """
+    from . import voxel as voxel_module
+
+    centers = np.asarray(getattr(geo, "positions", np.zeros((0, 3), np.float32)))
+    centers = centers.reshape(-1, 3).astype(np.float32, copy=False)
+    count = int(centers.shape[0])
+    if getattr(geo, "kind", "mesh") != "voxel" or count == 0:
+        return np.zeros((0, VOXEL_RECORD_FLOATS), np.float32), 0.0
+    _positions, side = voxel_module._center_size(geo)
+    normals = _zeros(geo, "normals", count, 3)
+    tangents = _zeros(geo, "tangents", count, 4)
+    colors = _zeros(geo, "colors", count, 4)
+    uv_sets = [np.asarray(uv, np.float32).reshape(count, -1)[:, :2]
+               for uv in (getattr(geo, "uv_sets", None) or [])[:4]]
+    block = np.zeros((count, VOXEL_RECORD_FLOATS), np.float32)
+    block[:, 0:3] = centers
+    block[:, 3] = np.float32(side)
+    block[:, 4:7] = normals
+    block[:, 8:12] = tangents
+    block[:, 12:16] = colors
+    for index, pairs in enumerate(uv_sets):
+        block[:, 16 + index * 2:18 + index * 2] = pairs
+    return np.ascontiguousarray(block), float(side)
+
+
 def _expand_voxel_attributes(geo: Any, count: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, List[np.ndarray]]:
     """Repeat per voxel attributes eight times to match box expansion.
 
@@ -536,6 +587,22 @@ class GeometryCache:
             device.queue.write_buffer(index_buffer, 0, indices.tobytes())
 
         notes = list(meta["notes"])
+        voxel_buffer = None
+        voxel_count = 0
+        voxel_size = 0.0
+        if str(getattr(geo, "kind", "mesh")) == "voxel" and block.shape[0]:
+            records, voxel_size = pack_voxel_records(geo)
+            voxel_count = int(records.shape[0])
+            if voxel_count:
+                voxel_buffer = device.create_buffer(
+                    label="atree-voxels-%s" % getattr(geo, "cluster", -1),
+                    size=max(16, int(records.nbytes)),
+                    usage=wgpu_buffer_usage("STORAGE", "COPY_DST"),
+                )
+                device.queue.write_buffer(voxel_buffer, 0, records.tobytes())
+                self._stats["voxel_bytes"] = (
+                    self._stats.get("voxel_bytes", 0) + int(records.nbytes)
+                )
         # element_ranges may append a note through this side channel.
         geo_notes: List[str] = []
         try:
@@ -565,6 +632,9 @@ class GeometryCache:
             transform=matrix,
             notes=notes,
             owner=_owner(geo),
+            voxel_buffer=voxel_buffer,
+            voxel_count=voxel_count,
+            voxel_size=voxel_size,
         )
         self._entries[key] = entry
         self._stats["uploads"] += 1

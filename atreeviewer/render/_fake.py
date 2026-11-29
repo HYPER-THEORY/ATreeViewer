@@ -73,7 +73,16 @@ class FakeMaterialParams:
     normal_map_path: Optional[str] = None
     alpha_clip: float = 0.333
     base_color: tuple = (1.0, 1.0, 1.0, 1.0)
-    two_sided: bool = False
+    #: ``None`` means the table declares nothing, which is the state the renderer's
+    #: global ``set_two_sided`` fallback is there for. Pass ``two_sided=None`` to
+    #: ``material_table`` to exercise that path.
+    two_sided: Optional[bool] = False
+
+    def set_two_sided(self, value):
+        # type: (Optional[bool]) -> None
+        """The resolved bool dev1 will expose, mirrored so tests can cover both."""
+        self.double_sided = None if value is None else bool(value)
+        self.two_sided = value
 
 
 @dataclass
@@ -81,6 +90,13 @@ class FakeMaterialTable:
     """Mirror of ``core.materials.MaterialTable`` (list view)."""
 
     materials: List[FakeMaterialParams] = field(default_factory=list)
+
+    def set_two_sided(self, value):
+        # type: (Optional[bool]) -> None
+        """Apply ``set_two_sided`` to every row, as the material editor would."""
+        for row in self.materials:
+            row.set_two_sided(value)
+        return self
 
 
 @dataclass
@@ -90,6 +106,42 @@ class FakeResourceFlags:
     has_tangents: bool = False
     has_vertex_colors: bool = False
     num_tex_coords: int = 1
+
+
+@dataclass
+class FakeResource:
+    """The two things ``render.debug_overlay`` reads off a loaded resource.
+
+    ``nodes`` is the structured table and ``node_transform`` maps a node row to the
+    world matrix the core assembly step would apply. Render code is not allowed to
+    import core, so this stand-in is what the debug layer tests walk.
+    """
+
+    nodes: Any
+    transforms: Optional[List[np.ndarray]] = None
+
+    def node_transform(self, index: int) -> np.ndarray:
+        if self.transforms is not None and 0 <= int(index) < len(self.transforms):
+            return np.asarray(self.transforms[int(index)], np.float32).reshape(4, 4)
+        return np.eye(4, dtype=np.float32)
+
+
+#: Node columns the overlay reads, field for field with ``core.container.NODE_DTYPE``.
+#: Declared here rather than imported because ``atreeviewer.render`` must not
+#: depend on core; ``tests/test_render_debug.py`` compares the two lists.
+NODE_COLUMNS = [
+    ("bounds_min", "<f4", (3,)),
+    ("bounds_max", "<f4", (3,)),
+    ("lod_sphere", "<f4", (4,)),
+    ("lod_error", "<f4"),
+    ("mip_level", "<u4"),
+    ("child0", "<u4"),
+    ("child1", "<u4"),
+    ("instance_index", "<u4"),
+    ("mesh_cluster_index", "<u4"),
+    ("voxel_index_offset", "<u4"),
+    ("voxel_index_count", "<u4"),
+]
 
 
 # ---------------------------------------------------------------------------
@@ -500,3 +552,85 @@ def uv_plane_geometry(
         voxel_size=0.0,
         bounds=_bounds_of(positions),
     )
+
+
+def node_table(
+    half: float = 1.6,
+    with_transforms: bool = False,
+    columns: Optional[List[str]] = None,
+) -> Any:
+    """A three row BVH node table shaped like ``core.container.NODE_DTYPE``.
+
+    Row 0 is the root box, rows 1 and 2 its children, offset along x so the two
+    child boxes are separable on screen. ``lod_sphere`` is the circumscribed sphere
+    of each row, which is what makes ``lod_sphere`` visibly larger than
+    ``bvh_box`` for a thin branch. The mip levels are distinct (0, 1, 2) so a label
+    test can tell the rows apart.
+
+    ``columns`` drops named columns, which is how the tests prove a missing column
+    produces a note instead of an empty layer. ``with_transforms`` gives every row
+    its own world matrix so the overlay has to transform the box, not assume it.
+    """
+    keep = None if columns is None else set(columns)
+    fields = [
+        entry for entry in NODE_COLUMNS if keep is None or entry[0] in keep
+    ]
+    dtype = np.dtype(fields)
+    rows = np.zeros(3, dtype=dtype)
+    settable = set(dtype.names or ())
+    centers = [
+        np.array([0.0, 0.0, 0.0], np.float32),
+        np.array([-half * 0.5, 0.0, 0.0], np.float32),
+        np.array([half * 0.5, 0.0, 0.0], np.float32),
+    ]
+    sizes = [
+        np.array([half, half, half], np.float32),
+        np.array([half * 0.5, half, half], np.float32),
+        np.array([half * 0.5, half * 0.6, half * 0.7], np.float32),
+    ]
+    for index, (center, size) in enumerate(zip(centers, sizes)):
+        if "bounds_min" in settable:
+            rows["bounds_min"][index] = center - size
+        if "bounds_max" in settable:
+            rows["bounds_max"][index] = center + size
+        if "lod_sphere" in settable:
+            radius = float(np.linalg.norm(size))
+            rows["lod_sphere"][index] = [center[0], center[1], center[2], radius]
+        if "lod_error" in settable:
+            rows["lod_error"][index] = 0.25 / float(index + 1)
+        if "mip_level" in settable:
+            rows["mip_level"][index] = index
+        if "child0" in settable:
+            rows["child0"][index] = 1 if index == 0 else 0xFFFFFFFF
+        if "child1" in settable:
+            rows["child1"][index] = 2 if index == 0 else 0xFFFFFFFF
+        if "instance_index" in settable:
+            rows["instance_index"][index] = 0 if index == 0 else index
+        if "mesh_cluster_index" in settable:
+            rows["mesh_cluster_index"][index] = 1 if index == 1 else 0xFFFFFFFF
+        if "voxel_index_offset" in settable:
+            rows["voxel_index_offset"][index] = 0 if index == 2 else 0xFFFFFFFF
+        if "voxel_index_count" in settable:
+            rows["voxel_index_count"][index] = 1 if index == 2 else 0
+    transforms = None
+    if with_transforms:
+        # Row 1 is pushed down in y, row 2 scaled up, so a layer that ignored the
+        # transform lands on the wrong pixels in a detectable way.
+        lift = translate_matrix(0.0, -0.7, 0.0)
+        stretch = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        stretch[1, 1] = 1.6
+        transforms = [np.eye(4, dtype=np.float32), lift, stretch]
+    return FakeResource(nodes=rows, transforms=transforms)
+
+
+def translate_matrix(x: float, y: float, z: float) -> np.ndarray:
+    """Column major friendly translation matrix, translation in the last column.
+
+    Same convention as ``camera_util.translate`` and the shaders: ``world = M @
+    local``.
+    """
+    matrix = np.eye(4, dtype=np.float32)
+    matrix[0, 3] = float(x)
+    matrix[1, 3] = float(y)
+    matrix[2, 3] = float(z)
+    return matrix
