@@ -31,7 +31,10 @@ from PySide6.QtWidgets import (
 )
 
 from .dock_manager import DockManager, LAYOUT_MODES, ascii_slug
-from .facade import FakeController, assets_dir, facade_call, wrap_controller
+from .facade import (
+    FakeController, assets_dir, boundary_shape_note, controller_target,
+    facade_call, representation_items, reset_boundary_shape_note, wrap_controller,
+)
 from .hierarchy_graph import HierarchyGraphTab
 from .material_editor import MaterialEditorTab
 from .representation_picker import RepresentationPicker
@@ -171,6 +174,8 @@ class MainWindow(QMainWindow):
         self.render_menu.addSeparator()
         self.render_menu.aboutToShow.connect(self.refresh_render_menu)
         self._render_actions: Dict[str, List[QAction]] = {}
+        #: Submenus the controller could not fill, with the reason why.
+        self._render_unavailable: Dict[str, str] = {}
 
         tab_menu = bar.addMenu("Tabs")
         for kind in ("hierarchy", "viewport", "material"):
@@ -242,6 +247,7 @@ class MainWindow(QMainWindow):
         """
         tab = self._viewport
         groups: Dict[str, List[QAction]] = {}
+        unavailable: Dict[str, str] = {}
         for key, menu in (("channel", self.channel_menu),
                           ("backend", self.backend_menu),
                           ("color", self.color_menu),
@@ -249,10 +255,16 @@ class MainWindow(QMainWindow):
             menu.clear()
             if tab is None:
                 menu.addAction("(no viewport)").setEnabled(False)
+                unavailable[key] = "viewport"
                 continue
             names, current, state = self._render_options(key, tab)
             if not names:
+                # The submenu says what is true instead of silently offering
+                # nothing: an empty menu cannot be told apart from a broken one
+                # by a person, and a test must be able to tell "the controller
+                # exposes no such accessor" from "the menu was never built".
                 menu.addAction("(not offered by controller)").setEnabled(False)
+                unavailable[key] = "controller"
                 continue
             for name in names:
                 text = str(name)
@@ -268,6 +280,7 @@ class MainWindow(QMainWindow):
                 menu.addAction(action)
             groups[key] = list(menu.actions())
         self._render_actions = groups
+        self._render_unavailable = unavailable
         if tab is not None:
             self.action_continuous.blockSignals(True)
             self.action_continuous.setChecked(tab.idle_stop_enabled())
@@ -287,8 +300,11 @@ class MainWindow(QMainWindow):
     def render_menu_state(self) -> Dict[str, Any]:
         """Checkable state of the Render menu, for tests and bug reports.
 
-        All four groups are always present; an empty dict means the controller
-        exposed no accessor for it, which is a different fact from "no entries".
+        All four groups are always present.  ``unavailable`` names the groups that
+        could not be filled and why (``"controller"`` when the live session exposes
+        no such accessor, ``"viewport"`` when there is no tab to ask), which is a
+        different fact from "the group is empty" and the only way a test can check
+        the menu without hardcoding what this build of the controller offers.
         """
         out: Dict[str, Any] = {}
         for key, actions in self._render_actions.items():
@@ -297,6 +313,7 @@ class MainWindow(QMainWindow):
         for key in ("channel", "backend", "color", "layers"):
             out.setdefault(key, {})
         out["idle_stop"] = bool(self.action_continuous.isChecked())
+        out["unavailable"] = dict(self._render_unavailable)
         return out
 
     def _apply_render_option(self, key: str, name: str) -> None:
@@ -415,6 +432,13 @@ class MainWindow(QMainWindow):
     def _ensure_hierarchy(self) -> HierarchyGraphTab:
         if self._graph is not None:
             return self._graph
+        # Panels are built parentless and mounted by the tab code, which reparents
+        # them into the window's own tree.  They must not be constructed with
+        # ``parent=self``: a parented panel that a path builds without ever mounting
+        # (selection handling only needs the object) is laid out inside the window
+        # and paints over its content as soon as the window is shown.  A parentless
+        # widget is a top level window to Qt, so the ones that never get a tab are
+        # released explicitly in :meth:`_release_widgets`.
         tab = HierarchyGraphTab(controller=self._controller)
         tab.graph.selection_changed.connect(self._on_graph_selection)
         tab.node_activated.connect(self._on_node_activated)
@@ -426,10 +450,33 @@ class MainWindow(QMainWindow):
             return self._viewport
         tab = ViewportTab(controller=self._controller,
                           camera=self._injected_camera)
+        # A frame that cannot be produced must be visible in the status bar the
+        # moment it happens, not only the next time the status line refreshes.
+        tab.render_failed.connect(self._on_render_failed)
+        # Capability lists can appear with the first real frame (the controller
+        # builds its renderer lazily), so the menu follows the tab's signal.
+        tab.capabilities_changed.connect(self._on_capabilities_changed)
         if self._injected_renderer is not None:
             tab.set_renderer(self._injected_renderer)
         self._viewport = tab
         return tab
+
+    def _on_render_failed(self, message: str) -> None:
+        """Surface one viewport frame failure, once per distinct message."""
+        text = str(message or "")
+        if not text or text == self._viewport_error:
+            return
+        self._viewport_error = text
+        self.report_status(text)
+
+    def _on_capabilities_changed(self, _state: Any = None) -> None:
+        """Rebuild the Render menu when the controller starts offering more.
+
+        The controller builds its renderer on the first frame, so a capability list
+        that was empty at load time can fill in right after.  Rebuilding only on a
+        reported change keeps the menu from being reconstructed every frame.
+        """
+        self.refresh_render_menu()
 
     def _ensure_materials(self) -> MaterialEditorTab:
         if self._materials is not None:
@@ -506,6 +553,10 @@ class MainWindow(QMainWindow):
             return {}
         self._loaded_path = str(path)
         summary = result if isinstance(result, dict) else {}
+        # A fresh asset starts with a clean boundary report: a violation recorded
+        # against the previous controller must not follow it here.
+        reset_boundary_shape_note()
+        self._viewport_error = ""
         self._ensure_default_tabs()
         self._refresh_after_load(summary)
         self.loaded.emit(self._loaded_path)
@@ -579,11 +630,19 @@ class MainWindow(QMainWindow):
 
         A controller that refuses the frame leaves a black viewport, which reads as
         a UI bug unless the reason is visible; repeating the same line every frame
-        would be noise, so only a changed message is reported.
+        would be noise, so only a changed message is reported.  A CONTRACT.md
+        section 10.1 boundary violation (a representation that crossed as a tuple
+        instead of a dict) is reported the same way: the UI survived it, but the
+        user and the test suite get to see that the controller owns the defect.
         """
-        if self._viewport is None:
-            return ""
-        error = self._viewport.canvas_error() or self._viewport.switch_error()
+        error = ""
+        if self._viewport is not None:
+            error = (self._viewport.frame_error()
+                     or self._viewport.canvas_error()
+                     or self._viewport.switch_error())
+        note = boundary_shape_note(facade=controller_target(self._controller))
+        if note:
+            error = error or note
         if error and error != self._viewport_error:
             self._viewport_error = error
             self.report_status(error)
@@ -618,7 +677,10 @@ class MainWindow(QMainWindow):
         if not nodes or self._graph is None or self._picker is None:
             return
         node = int(nodes[-1])
-        reps = facade_call(self._controller, ("representations",), node) or []
+        # Rows come from the facade helper, never raw: CONTRACT.md section 10.1
+        # freezes a dict shape, and a controller that answers with a sequence would
+        # otherwise raise "no attribute 'get'" inside a selection handler.
+        reps = representation_items(self._controller, node)
         if len(reps) < 2:
             return
         rect = self._graph.graph.node_view_rect(node)
@@ -751,6 +813,11 @@ class MainWindow(QMainWindow):
         same code through :meth:`closeEvent`.
         """
         if self._disposed:
+            # Reached by the path where closeEvent already released the widgets (the
+            # auto close timer, a window manager close).  Releasing is done, but a
+            # posted delete is only a request until a loop runs it and the caller may
+            # never enter one, so the delivery still has to happen here.
+            self._delete_widgets()
             return
         self._disposed = True
         self._release_widgets()
@@ -789,6 +856,27 @@ class MainWindow(QMainWindow):
                     dispose()
                 except Exception:  # pragma: no cover - driver dependent
                     pass
+            self._release_unmounted(widget)
+
+    def _release_unmounted(self, widget: Any) -> None:
+        """Delete a panel that never got a tab so it cannot outlive the window.
+
+        The window's teardown walks its own widget tree, and a panel that no tab
+        ever adopted is not in it: Qt treats a parentless widget as a top level
+        window, which stays on screen after ``close()`` and keeps the process from
+        ending with the free-of-windows guarantee the UI tests measure.  Mounted
+        panels have a parent by then and are deleted with the window, so this only
+        ever fires on the panel nobody showed.
+        """
+        if widget is None:
+            return
+        try:
+            if widget.parentWidget() is not None:
+                return
+            widget.close()
+            widget.deleteLater()
+        except Exception:  # pragma: no cover - wrapper already gone
+            pass
         # The viewport already disposes the renderer it was given; only fall back
         # to an explicit dispose when no viewport tab ever existed.
         dispose = getattr(self._injected_renderer, "dispose", None)
@@ -803,6 +891,19 @@ class MainWindow(QMainWindow):
         self._disposed = True
         if not was:
             self._release_widgets()
+            """Request the deletion, do not deliver it here.
+
+            Closing by hand has to end up with the same release order dispose()
+            documents, so the deferred delete is posted as soon as the widgets are
+            out of the way.  It is not flushed inside this handler: deleting a widget
+            while its own closeEvent is still running is not safe, and the entry point
+            calls dispose() after the event loop has returned, which is where the
+            delivery happens.
+            """
+            try:
+                self.deleteLater()
+            except Exception:  # pragma: no cover - wrapper already gone
+                pass
         super().closeEvent(event)
 
     def snapshot(self) -> Dict[str, Any]:
@@ -821,6 +922,8 @@ class MainWindow(QMainWindow):
             "render_menu": self.render_menu_state(),
             "status": self.status_messages(),
             "error": self._last_error,
+            # A CONTRACT 10.1 violation the UI survived but must not hide.
+            "boundary": boundary_shape_note(facade=controller_target(self._controller)),
         }
 
 

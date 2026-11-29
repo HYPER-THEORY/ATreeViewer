@@ -18,6 +18,13 @@ selection change restarts it; when nothing has needed a frame for
 stopped pump never clears the framebuffer, so the last presented image stays
 visible, which is what the brief asks for ("stop rendering while the view is
 still").
+
+Visibility rule: the pump only runs while this widget can actually be seen.  A
+hidden tab (another tab is current, the window is closed or iconified) has no
+surface to show a frame, so it must not spend GPU time producing one; the dirty
+flags stay set and :meth:`ViewportTab.showEvent` restarts the pump.
+:meth:`ViewportTab.step` deliberately bypasses this gate: it is the forced-draw
+door a caller uses when it wants a frame now, visible or not.
 """
 
 from __future__ import annotations
@@ -33,7 +40,8 @@ from PySide6.QtWidgets import (
 
 from . import theme
 from .facade import (
-    FallbackOrbitCamera, default_available_channels, facade_call,
+    FallbackOrbitCamera, default_available_channels, facade_call, facade_value,
+    frame_ms, frame_pixels,
 )
 from .status_overlay import StatusOverlay, MARGIN
 
@@ -48,6 +56,13 @@ WHEEL_UNIT = 120.0
 class ViewportTab(QWidget):
     """Tab hosting the 3D canvas with orbit controls and a corner overlay."""
 
+    #: One ASCII line whenever a frame could not be produced, emitted once per
+    #: failure (the pump stops), so the window can put it in the status bar.
+    render_failed = Signal(str)
+    #: Emitted when the controller's switch surface changed, which is how a menu
+    #: learns that a capability only appeared after the first real frame.
+    capabilities_changed = Signal(dict)
+
     def __init__(self, parent: Optional[QWidget] = None, controller: Any = None,
                  camera: Any = None, renderer: Any = None) -> None:
         super().__init__(parent)
@@ -59,11 +74,57 @@ class ViewportTab(QWidget):
         # belongs to the caller, so teardown releases it instead of destroying it.
         self._canvas_owned = False
         self._canvas_error = ""
+        # True once this tab installed its draw handler on the canvas, so frames
+        # are produced through the canvas and presented by it.
+        self._canvas_hooked = False
+        # Which object (renderer or controller) took the canvas widget, "" when
+        # nothing did: that is the reason a canvas can stay black on screen.
+        self._canvas_bound = ""
+        # How frames reach the widget: "" while undecided, then "attach" (a frame
+        # source took the widget), "wgpu" (``render_to_canvas`` through a canvas
+        # context this tab configured), "bitmap" (the frame source's own pixel
+        # readback handed to the canvas) or "none" (nothing can present).  Only
+        # one context can ever be taken from a rendercanvas widget, so the route
+        # is decided once per canvas instead of being retried every frame.
+        self._canvas_present = ""
+        self._bitmap_context: Any = None
+        # A route this canvas already refused.  Retrying it would raise once per tick
+        # (an exception storm at pump rate) and, for the bitmap route, push the same
+        # stale image forever, so a refusal ends that route for the canvas.  A new
+        # canvas or a new frame source clears them.
+        self._canvas_wgpu_dead = False
+        self._canvas_bitmap_dead = False
+        # Frames pushed to the widget through the bitmap route.
+        self._presented = 0
+        # Shape of the last image pushed to the widget, so a test can tell a real
+        # frame apart from a 1x1 stub.
+        self._presented_shape: List[int] = []
+        # One frame is never pushed to the widget twice, so the pump and a canvas
+        # draw handler cannot double the readback cost.
+        self._blit_frame = -1
+        # True once the controller itself handed over a channel list, so the asset
+        # capability fallback below stops overriding it.
+        self._channels_from_controller = False
+        # Why a frame source declined the canvas.  Reported, never fatal: the draw
+        # handler path installed below still produces real frames.
+        self._canvas_note = ""
+        # Teardown bookkeeping for the CONTRACT 9.2 detach ordering test.
+        self._released: List[str] = []
         self._items: List[Tuple[int, int, str]] = []
         self._channels: List[str] = ["shade"]
         self._channel = "shade"
         self._frame_count = 0
         self._last_ms = 0.0
+        # Normalized view of the last frame reply: milliseconds plus whatever
+        # pixel readback evidence the renderer handed back with it.
+        self._last_frame: Dict[str, Any] = {}
+        self._last_pixels: Dict[str, Any] = {}
+        self._frame_source = ""
+        self._frame_error = ""
+        # Last frame error already pushed through render_failed.  A pump that keeps
+        # failing must report one line, not one line per tick, so the comparison is
+        # against what was emitted rather than against what is stored.
+        self._reported_error = ""
         self._needs_render = True
         self._items_dirty = True
         self._idle_ms = DEFAULT_IDLE_MS
@@ -163,6 +224,18 @@ class ViewportTab(QWidget):
         """
         self._facade = controller
         self._camera_path = None
+        # A new session brings its own frame source, so how frames reach the widget
+        # has to be worked out again (and the old bitmap context dropped).
+        if self._canvas is not None:
+            self._canvas_present = ""
+            self._bitmap_context = None
+            self._presented = 0
+            self._presented_shape = []
+            self._blit_frame = -1
+            self._bind_canvas()
+        # A new session owns the channel truth again: the flag derived fallback is
+        # only allowed until refresh_from_controller reads the new controller list.
+        self._channels_from_controller = False
         camera = facade_call(controller, ("camera",)) if controller is not None else None
         if camera is not None:
             self._camera = camera
@@ -173,15 +246,25 @@ class ViewportTab(QWidget):
         """Re-read channels and render switches from the controller."""
         names: List[str] = []
         if self._facade is not None:
-            names = [str(n) for n in (facade_call(self._facade, ("available_channels",)) or [])]
-            current = facade_call(self._facade, ("channel",))
+            names = [str(n) for n in (
+                facade_value(self._facade, ("available_channels",)) or [])]
+            current = facade_value(self._facade, ("channel",))
             if current:
                 self._channel = str(current)
+        self._channels_from_controller = bool(names)
         self.set_available_channels(names)
         self._refresh_switches()
         return self._channels
 
     def _refresh_switches(self) -> None:
+        """Copy the controller's switch surface into the corner panel.
+
+        CONTRACT.md section 10.2 lets the controller answer these either as a
+        method or as a plain attribute, so every read goes through
+        :func:`facade_value`, which accepts both.  An empty list is kept empty on
+        purpose: the menu then says ``(not offered by controller)`` instead of
+        hiding the fact that the accessor does not exist.
+        """
         facade = self._facade
         if facade is None:
             self.controls.set_backends([], "")
@@ -189,14 +272,38 @@ class ViewportTab(QWidget):
             self.controls.set_layers([], {})
             return
         self.controls.set_backends(
-            facade_call(facade, ("voxel_backends",)) or [],
-            facade_call(facade, ("voxel_backend",)) or "")
+            facade_value(facade, ("voxel_backends",)) or [],
+            facade_value(facade, ("voxel_backend",)) or "")
         self.controls.set_color_modes(
-            facade_call(facade, ("color_modes", "vertex_color_modes")) or [],
-            facade_call(facade, ("color_mode", "vertex_color_mode")) or "")
-        layers = facade_call(facade, ("debug_layers",)) or []
-        state = facade_call(facade, ("debug_state", "debug_layers_state")) or {}
+            facade_value(facade, ("color_modes", "vertex_color_modes")) or [],
+            facade_value(facade, ("color_mode", "vertex_color_mode")) or "")
+        layers = facade_value(facade, ("debug_layers_offered", "debug_layers")) or []
+        state = facade_value(facade, ("debug_state", "debug_layers_state",
+                                     "debug_layers")) or {}
+        if not isinstance(state, dict):
+            # A sequence answer is the set of *enabled* layers rather than a state
+            # table, so the check marks are built against the offered names.
+            enabled = set(str(name) for name in state)
+            names = [str(name) for name in (layers or enabled)]
+            state = dict((name, name in enabled) for name in names)
+            layers = layers or names
         self.controls.set_layers(layers, state)
+
+    def _sync_switches(self) -> None:
+        """Re-read the controller's switch surface after a change it accepted.
+
+        The menu and the corner panel have to show what the controller *has*, not
+        what was asked for: a debug layer that switched on comes back checked, one it
+        refused comes back unchecked.  Skipping the re-read is how a checkbox ends up
+        contradicting the renderer, which is the symptom CONTRACT.md section 10.2 was
+        written about.
+        """
+        if self._facade is None:
+            return
+        before = self.controls.values()
+        self._refresh_switches()
+        if self.controls.values() != before:
+            self.capabilities_changed.emit(self.switch_state())
 
     def _on_backend_choice(self, index: int) -> None:
         self.select_backend(self.controls.backend())
@@ -206,12 +313,13 @@ class ViewportTab(QWidget):
         name = str(name or "")
         if not name or self._facade is None:
             return self._switch_error
-        self._switch_error = _error_text(
-            facade_call(self._facade, ("set_voxel_backend",), name))
+        self._switch_error = _send_command(
+            self._facade, ("set_voxel_backend",), name)
         if not self._switch_error:
             self.controls.set_backends(
                 [item for item in self.controls.values().get("backends") or []
                  if item != "-"], name)
+            self._sync_switches()
         return self._switch_error
 
     def _on_mode_choice(self, index: int) -> None:
@@ -222,30 +330,38 @@ class ViewportTab(QWidget):
         name = str(name or "")
         if not name or self._facade is None:
             return self._switch_error
-        self._switch_error = _error_text(
-            facade_call(self._facade, ("set_color_mode", "set_vertex_color_mode"), name))
+        self._switch_error = _send_command(
+            self._facade, ("set_color_mode", "set_vertex_color_mode"), name)
         if not self._switch_error:
             self.controls.set_color_modes(
                 [item for item in self.controls.values().get("color_modes") or []
                  if item != "-"], name)
             self.mark_dirty()
+            self._sync_switches()
         return self._switch_error
 
     def _on_layer_toggle(self, layer: str, enabled: bool) -> None:
         self.toggle_layer(layer, enabled)
 
     def toggle_layer(self, layer: str, enabled: bool) -> str:
-        """Debug layer switch; keeps the menu checkbox in sync on rejection."""
+        """Debug layer switch, then the menu is told what actually happened.
+
+        dev2's renderer only accepts layer names once it exists, so an early toggle
+        can be refused; either way the reported state is re-read from the controller
+        instead of assumed, so the checkbox cannot drift away from the renderer.
+        """
         if self._facade is None:
             return self._switch_error
-        self._switch_error = _error_text(
-            facade_call(self._facade, ("set_debug_layer",), str(layer), bool(enabled)))
+        self._switch_error = _send_command(
+            self._facade, ("set_debug_layer", "set_debug_layers"),
+            str(layer), bool(enabled))
         if not self._switch_error:
             self.mark_dirty()
         else:
             state = self.controls.layer_state()
             state[str(layer)] = not bool(enabled)
             self.controls.set_layers(self.controls.layer_names(), state)
+        self._sync_switches()
         return self._switch_error
 
     def switch_error(self) -> str:
@@ -263,10 +379,14 @@ class ViewportTab(QWidget):
         self._idle_stop = bool(enabled)
         if self._idle_stop:
             self.mark_dirty()
-        else:
+            return
+        # Continuous drawing is still drawing, so the visibility gate applies here too:
+        # a hidden viewport with the halt switched off would otherwise spin at the pump
+        # interval into a widget nobody can see.  The request is not lost, because
+        # showEvent runs mark_dirty when the tab comes back.
+        if self._has_frame_source() and self.isVisible():
             self.overlay.set_idle(False)
-            if self._renderer is not None or self._facade is not None:
-                self._pump.start_pump()
+            self._pump.start_pump()
 
     def idle_stop_enabled(self) -> bool:
         return self._idle_stop
@@ -293,6 +413,28 @@ class ViewportTab(QWidget):
     def canvas_error(self) -> str:
         return self._canvas_error
 
+    def canvas_route(self) -> str:
+        """How frames reach the widget, decided once per canvas.
+
+        "" while undecided, then "attach" (a frame source took the widget), "wgpu"
+        (``render_to_canvas`` through a context this tab configured), "bitmap" (the
+        source's own pixel readback handed to the canvas) or "none" (nothing can
+        present).  A test must fail on "" and on "none": both mean a black viewport.
+        """
+        return self._canvas_present
+
+    def canvas_note(self) -> str:
+        """Why a presentation route was refused, "" while nothing was refused."""
+        return self._canvas_note
+
+    def presented_frames(self) -> int:
+        """How many frames actually reached the widget over the chosen route."""
+        return self._presented
+
+    def presented_shape(self) -> List[int]:
+        """Rows and columns of the last image pushed to the widget, [] before one."""
+        return list(self._presented_shape)
+
     # ----------------------------------------------------------------- canvas
     def attach_canvas(self, widget: QWidget) -> QWidget:
         """Insert ``widget`` (a rendercanvas QRenderWidget or any QWidget)."""
@@ -302,8 +444,13 @@ class ViewportTab(QWidget):
             outgoing = self._canvas
             owned = self._canvas_owned
             self._canvas = None
+            self._canvas_hooked = False
+            self._canvas_bound = ""
             outgoing.removeEventFilter(self)
             self.host_layout.removeWidget(outgoing)
+            # Replacing a canvas means the frame source still points at a texture
+            # this widget is about to destroy, so release it first (section 9.2).
+            self._release_targets()
             outgoing.close()
             outgoing.setParent(None)
             if owned:
@@ -313,6 +460,13 @@ class ViewportTab(QWidget):
             self.placeholder.setParent(None)
             self.placeholder = None
         self._canvas = widget
+        # A new widget has no context taken from it yet, so the presentation
+        # route has to be decided again (and the old bitmap context dropped).
+        self._canvas_present = ""
+        self._bitmap_context = None
+        self._presented = 0
+        self._presented_shape = []
+        self._blit_frame = -1
         # An injected canvas stays the caller's responsibility; only
         # ensure_render_canvas() marks a canvas as owned.
         self._canvas_owned = False
@@ -330,24 +484,287 @@ class ViewportTab(QWidget):
         return widget
 
     def _bind_canvas(self) -> None:
-        """Hand the canvas to a renderer that knows how to present to it.
+        """Hand the canvas to whichever frame source can present to it.
 
-        dev2's ``ViewerRenderer`` in CONTRACT.md section 4 takes its target at
-        construction time, so a real integration either builds the renderer with
-        this canvas or exposes a setter.  Both are probed here; whichever exists
-        is used, and nothing breaks if neither does.
+        The injected renderer wins over the controller, and both are probed for the
+        two widget taking names.  Only ``attach_canvas``/``set_canvas`` are tried:
+        dev2's ``attach_target`` takes a *texture view*, so handing it a widget would
+        be a bug, and the UI never builds a view of its own.  When nothing takes the
+        widget, :meth:`_ensure_canvas_route` decides how the frames get there instead;
+        a canvas nobody bound and nothing routes to is the black viewport bug, which
+        is why the choice is recorded in :meth:`snapshot`.
         """
-        renderer = self._renderer
-        if renderer is None or self._canvas is None:
+        canvas = self._canvas
+        if canvas is None:
             return
-        for name in ("set_canvas", "attach_canvas", "set_target"):
-            binder = getattr(renderer, name, None)
-            if callable(binder):
-                try:
-                    binder(self._canvas)
-                except TypeError:
+        self._canvas_bound = ""
+        self._canvas_present = ""
+        self._bitmap_context = None
+        self._canvas_wgpu_dead = False
+        self._canvas_bitmap_dead = False
+        width, height = self.physical_size()
+        # ``_target_holders`` also yields the renderer the controller publishes, which
+        # is the only object here that knows how to take a canvas widget.
+        for holder in self._target_holders():
+            for name in ("attach_canvas", "set_canvas"):
+                binder = getattr(holder, name, None)
+                if not callable(binder):
                     continue
-                return
+                # dev2's canvas entry point takes the widget plus the size it is
+                # drawing at; an older or simpler one takes the widget alone.  Both
+                # spellings are tried before the name is given up on.
+                for args in ((canvas,), (canvas, int(width), int(height))):
+                    try:
+                        binder(*args)
+                    except TypeError:
+                        continue
+                    except Exception as exc:  # pragma: no cover - renderer specific
+                        # A refused attachment is reported, not fatal: the draw
+                        # handler installed below still produces real frames.
+                        self._canvas_note = "{0}.{1} refused the canvas: {2}: {3}".format(
+                            type(holder).__name__, name, type(exc).__name__, exc)
+                        break
+                    self._canvas_bound = "{0}.{1}".format(type(holder).__name__, name)
+                    break
+                if self._canvas_bound:
+                    break
+            if self._canvas_bound:
+                break
+        if self._canvas_bound:
+            # The frame source took the widget, so it owns presentation.
+            self._canvas_present = "attach"
+            self._hook_draw_handler()
+            return
+        self._ensure_canvas_route()
+
+    def _canvas_device(self) -> Any:
+        """The wgpu device a frame source draws with, if it publishes one.
+
+        Configuring a canvas context needs exactly that object, and CONTRACT.md
+        section 10.2 keeps GPU ownership inside the renderer, so this only asks the
+        published objects for a ``device``/``get_device`` accessor.  The UI never
+        reaches into a private attribute and never asks wgpu for a device of its
+        own: when nothing publishes one, the canvas cannot take a wgpu context and
+        :meth:`_ensure_canvas_route` records that as the reason.
+        """
+        for holder in self._target_holders():
+            device = facade_value(holder, ("device", "get_device"))
+            if device is not None and callable(getattr(device, "create_texture", None)):
+                return device
+        return None
+
+    def _configure_canvas_context(self, holder: Any) -> bool:
+        """Configure the canvas wgpu context with the frame source's device.
+
+        ``ViewerRenderer.render_to_canvas`` requires an already configured context,
+        and the context belongs to the widget this tab owns, so configuring it here
+        is the missing wiring.  Any refusal is recorded and returns False: a canvas
+        that will not take a context is a presentation limitation, not a render
+        failure, and must never stop the pump.
+        """
+        canvas = self._canvas
+        getter = getattr(canvas, "get_wgpu_context", None)
+        device = self._canvas_device()
+        if not callable(getter) or device is None:
+            if device is None:
+                self._canvas_note = (
+                    "canvas wgpu presentation needs a device and no frame source "
+                    "publishes one (renderer exposes no device accessor)")
+            return False
+        try:
+            context = getter()
+        except Exception as exc:
+            self._canvas_note = "canvas offers no wgpu context: {0}: {1}".format(
+                type(exc).__name__, exc)
+            return False
+        if context is None:
+            self._canvas_note = "canvas returned no wgpu context"
+            return False
+        try:
+            if context.get_configuration() is not None:
+                return True
+        except Exception:  # pragma: no cover - context implementation detail
+            pass
+        formats: List[str] = []
+        sample = getattr(holder, "sample_format", None)
+        if isinstance(sample, str) and sample:
+            formats.append(sample)
+        try:
+            adapter = getattr(device, "adapter", None)
+            preferred = context.get_preferred_format(adapter) if adapter else None
+            if isinstance(preferred, str) and preferred:
+                formats.append(preferred)
+        except Exception:  # pragma: no cover - canvas capability detail
+            pass
+        formats.append("rgba8unorm")
+        tried: List[str] = []
+        for fmt in formats:
+            if fmt in tried:
+                continue
+            tried.append(fmt)
+            try:
+                context.configure(device=device, format=fmt,
+                                  usage="RENDER_ATTACHMENT", alpha_mode="opaque")
+            except Exception as exc:
+                self._canvas_note = "canvas context refused {0}: {1}: {2}".format(
+                    fmt, type(exc).__name__, exc)
+                continue
+            try:
+                if context.get_configuration() is not None:
+                    return True
+            except Exception:  # pragma: no cover - context implementation detail
+                continue
+        return False
+
+    def _ensure_canvas_route(self) -> str:
+        """Decide once how frames reach the mounted widget, and say why not.
+
+        Routes, best first: a frame source that took the widget (handled by
+        :meth:`_bind_canvas`), ``render_to_canvas`` through a canvas context
+        configured with a published device (``wgpu``), and the canvas' bitmap context
+        fed by :meth:`_readback_array` (``bitmap``).  The decision is made once per
+        canvas because rendercanvas accepts exactly one context per widget: asking a
+        canvas for its wgpu context when nothing publishes a device would lock out the
+        bitmap route and leave a black widget for the rest of the session.  A route a
+        canvas refused earlier (:data:`_canvas_wgpu_dead`,
+        :data:`_canvas_bitmap_dead`) is skipped rather than retried every frame.
+        """
+        if self._canvas is None or self._canvas_present:
+            return self._canvas_present
+        holder = self._draw_target()
+        if (holder is not None and not self._canvas_wgpu_dead
+                and self._canvas_device() is not None):
+            if self._configure_canvas_context(holder) and self._hook_draw_handler():
+                self._canvas_note = ""
+                self._canvas_present = "wgpu"
+                return self._canvas_present
+            # A surface that will not configure, or a canvas that will not take the
+            # draw handler, is out for this widget: fall through to the bitmap route
+            # instead of declaring the canvas unfeedable.
+            self._canvas_wgpu_dead = True
+        if not self._canvas_bitmap_dead:
+            canvas = self._canvas
+            getter = getattr(canvas, "get_bitmap_context", None)
+            if callable(getter):
+                try:
+                    context = getter()
+                except Exception as exc:
+                    if not self._canvas_note:
+                        self._canvas_note = "canvas bitmap context refused: {0}: {1}".format(
+                            type(exc).__name__, exc)
+                    self._canvas_bitmap_dead = True
+                    self._canvas_present = "none"
+                    return self._canvas_present
+                if context is not None and callable(getattr(context, "set_bitmap", None)):
+                    self._bitmap_context = context
+                    self._canvas_present = "bitmap"
+                    return self._canvas_present
+                if not self._canvas_note:
+                    self._canvas_note = "canvas bitmap context offers no set_bitmap"
+                self._canvas_bitmap_dead = True
+        if not self._canvas_note:
+            self._canvas_note = ("no frame source can present to this canvas: it takes "
+                                 "no widget, publishes no device for a wgpu context "
+                                 "and offers no bitmap context")
+        self._canvas_present = "none"
+        return self._canvas_present
+
+    def _readback_array(self) -> Any:
+        """Pixels the frame source read back from the frame it just drew.
+
+        Readback belongs to the frame source, never to this tab: the documented
+        renderer name for it is ``read_pixels`` (``atreeviewer/render/offscreen.py``
+        builds its images with the same call), and an injected test renderer may
+        spell it ``readback`` or ``get_pixels``.  The reply has to be a 2D uint8
+        image, which is what ``BitmapContext.set_bitmap`` takes; anything else means
+        there is nothing to present.  The controller is probed last so a controller
+        that ever publishes pixels directly is used without touching the renderer.
+        """
+        for holder in self._target_holders():
+            array = facade_value(holder, ("read_pixels", "readback", "get_pixels"))
+            shape = getattr(array, "shape", None)
+            if array is None or shape is None or len(shape) < 2:
+                continue
+            if str(getattr(array, "dtype", "")) not in ("uint8", "ubyte"):
+                continue
+            return array
+        return None
+
+    def _blit_bitmap(self) -> None:
+        """Feed the last drawn frame to the canvas' bitmap context.
+
+        Cheap by construction: a route that turns out to be unusable is retired with
+        a recorded reason instead of being retried, and one frame is never pushed
+        twice, so the pump and a canvas draw handler cannot double the readback cost.
+        """
+        canvas = self._canvas
+        if canvas is None or self._disposed:
+            return
+        if self._canvas_present != "bitmap":
+            return
+        context = self._bitmap_context
+        if self._blit_frame == self._frame_count:
+            return
+        array = self._readback_array() if context is not None else None
+        if context is None or array is None:
+            if not self._canvas_note:
+                self._canvas_note = ("bitmap presentation stopped: the frame source "
+                                     "publishes no uint8 pixel readback")
+            self._bitmap_context = None
+            self._canvas_bitmap_dead = True
+            self._canvas_present = "none"
+            return
+        try:
+            context.set_bitmap(array)
+        except Exception as exc:
+            if not self._canvas_note:
+                self._canvas_note = ("canvas bitmap presentation refused: {0}: {1}"
+                                     .format(type(exc).__name__, exc))
+            self._bitmap_context = None
+            self._canvas_bitmap_dead = True
+            self._canvas_present = "none"
+            return
+        self._blit_frame = self._frame_count
+        self._presented += 1
+        self._presented_shape = [int(dim) for dim in tuple(getattr(array, "shape", ()))]
+        repaint = getattr(canvas, "update", None)
+        if callable(repaint):
+            try:
+                repaint()
+            except Exception:  # pragma: no cover - Qt detail
+                pass
+
+    def _draw_target(self) -> Any:
+        """The object that can draw into this canvas, renderer before controller.
+
+        The controller-owned renderer counts as a renderer here: CONTRACT.md section
+        10.2 keeps the ``ViewerRenderer`` behind its documented ``renderer`` accessor,
+        and only that object offers ``render_to_canvas``.  Skipping it drops the tab to
+        the controller's ``render(width, height)``, which draws into an internal target
+        and presents nothing, so the widget stayed black while the frame counter rose.
+        """
+        for holder in self._target_holders():
+            if callable(getattr(holder, "render_to_canvas", None)):
+                return holder
+        return None
+
+    def _hook_draw_handler(self) -> bool:
+        """Install :meth:`_present_frame` as the canvas draw handler."""
+        canvas = self._canvas
+        request_draw = getattr(canvas, "request_draw", None)
+        holder = self._draw_target()
+        if canvas is None or holder is None or not callable(request_draw):
+            self._canvas_hooked = False
+            return False
+        try:
+            request_draw(self._present_frame)
+        except Exception as exc:  # pragma: no cover - canvas implementation detail
+            self._canvas_hooked = False
+            self._canvas_error = "canvas draw handler refused: {0}: {1}".format(
+                type(exc).__name__, exc)
+            return False
+        self._canvas_hooked = True
+        return True
 
     def ensure_render_canvas(self, present_method: str = "bitmap") -> Optional[QWidget]:
         """Create a rendercanvas Qt canvas lazily.
@@ -394,7 +811,11 @@ class ViewportTab(QWidget):
             return
         self._needs_render = True
         self._last_activity = time.monotonic()
-        if self._has_frame_source():
+        if self._has_frame_source() and self.isVisible():
+            # The request stands either way, only the pump is gated: a hidden tab has
+            # no surface to show a frame, so it must not spend GPU time making one.
+            # The dirty flags survive, and :meth:`showEvent` (or a host Resize/Show in
+            # eventFilter) calls this method again when the tab is on screen.
             self.overlay.set_idle(False)
             self._pump.start_pump()
 
@@ -406,7 +827,19 @@ class ViewportTab(QWidget):
         if not self._has_frame_source() or self._disposed:
             self._pump.stop_pump()
             return
-        if self._needs_render or self._items_dirty or self._camera_dirty():
+        if not self.isVisible():
+            # The pump can also outlive the widget becoming hidden (tab switch, window
+            # minimized): stop it here rather than keep drawing into nothing.
+            self._pump.stop_pump()
+            return
+        self._tick_body()
+
+    def _tick_body(self) -> None:
+        """One pump tick, with the visibility gate already passed or bypassed."""
+        if (self._needs_render or self._items_dirty or self._camera_dirty()
+                or not self._idle_stop):
+            # Requirement 4.4: turning the idle stop off means keep rendering, not
+            # "render the one frame that is pending and then sit on a live pump".
             self._draw()
         if self._idle_elapsed():
             self._pump.stop_pump()
@@ -414,68 +847,176 @@ class ViewportTab(QWidget):
     def _draw(self) -> None:
         if self._disposed or not self._has_frame_source():
             return
+        if self._canvas is not None and not self._canvas_present:
+            # Retrying is the point: the controller builds its ViewerRenderer on the
+            # first frame, so when the canvas was mounted there was nothing yet that
+            # could present to it.  Without this second look the tab keeps drawing into
+            # an internal target and a real window shows a black widget while its frame
+            # counter climbs.
+            self._ensure_canvas_route()
+        if self._canvas_hooked and self._present_now():
+            return
         width, height = self.physical_size()
         ms, error = self._draw_once(int(width), int(height))
+        self._apply_frame(ms, error)
+        if self._canvas is not None and not self._canvas_present:
+            # A frame has just been drawn, which is the moment the controller builds
+            # its ViewerRenderer.  Deciding the route here rather than only at mount
+            # time is what lets an untouched window show the tree instead of staying
+            # black while the frame counter climbs.
+            self._ensure_canvas_route()
+        if self._canvas_present == "bitmap":
+            self._blit_bitmap()
+
+    def _present_now(self) -> bool:
+        """Have the canvas draw and present right now; True if a frame landed.
+
+        ``request_draw()`` only schedules, so it cannot be used to prove a frame
+        here; ``force_draw()`` is rendercanvas' documented synchronous path and
+        runs the handler this tab installed.  When it is unavailable (a plain
+        widget was injected, or the platform refuses a sync present) the caller
+        falls back to drawing through the renderer directly.
+        """
+        canvas = self._canvas
+        force = getattr(canvas, "force_draw", None)
+        if not callable(force):
+            return False
+        before = self._frame_count
+        try:
+            force()
+        except Exception as exc:  # pragma: no cover - platform dependent
+            self._canvas_hooked = False
+            self._canvas_error = "canvas present failed: {0}: {1}".format(
+                type(exc).__name__, exc)
+            return False
+        return self._frame_count > before
+
+    def _present_frame(self) -> float:
+        """Draw handler registered on the canvas: one frame, timing recorded."""
+        width, height = self.physical_size()
+        ms, error = self._draw_once(int(width), int(height))
+        return self._apply_frame(ms, error)
+
+    def _apply_frame(self, ms: float,
+                     error: Optional[Exception]) -> float:
+        """Bookkeeping shared by every way a frame can be produced."""
         if error is not None:
-            self._canvas_error = "render failed: {0}: {1}".format(
+            self._frame_error = "render failed: {0}: {1}".format(
                 type(error).__name__, error)
+            self._canvas_error = self._frame_error
             self._pump.stop_pump()
-            return
+            if self._frame_error != self._reported_error:
+                self._reported_error = self._frame_error
+                self.render_failed.emit(self._frame_error)
+            return 0.0
+        self._frame_error = ""
         self._frame_count += 1
         self._last_ms = ms
         self._items_dirty = False
         self._needs_render = False
         self._consume_camera_dirty()
         self.overlay.set_frame_ms(self.last_frame_ms())
+        self.overlay.set_channel(self._channel)
         self.overlay.set_idle(False)
         self._last_activity = time.monotonic()
+        # dev4's capability lists come out of the renderer, which the controller
+        # only builds when it draws its first frame.  Reading the switch surface
+        # again after that first frame is what lets the Render menu show the
+        # backends and debug layers that exist instead of claiming none do.
+        if self._frame_count == 1:
+            before = self.controls.values()
+            self._refresh_switches()
+            if self.controls.values() != before:
+                self.capabilities_changed.emit(self.switch_state())
+        self._blit_bitmap()
+        return ms
 
     def _draw_once(self, width: int, height: int) -> Tuple[float, Optional[Exception]]:
-        """Produce exactly one frame, preferring the real presentation target.
+        """Produce exactly one frame and read its timing and pixel evidence.
 
-        Order matters.  ``ViewerRenderer.render()`` draws into the renderer's own
-        offscreen texture, so using it while a live canvas is on screen would
-        show nothing.  The canvas aware entry points come first:
-        ``render_to_canvas`` (dev2's documented draw handler, which presents
-        through the canvas and is what keeps the last image visible when the
-        pump stops), then ``render_to_view``, then a plain ``render()`` for an
-        injected headless renderer or the test double, and finally the
-        controller's own frame path when no renderer was injected at all.
+        Order matters.  A canvas routed to ``wgpu`` (this tab configured its context)
+        or to ``attach`` (a frame source took the widget) is drawn through
+        ``render_to_canvas``: dev2's documented draw handler presents through the
+        canvas, which is what keeps the last image visible when the pump stops.  Any
+        other route draws through the frame source's own target (``render()`` for an
+        injected renderer, ``render_to_target``/``render`` for the controller) and the
+        result reaches the widget by the route :meth:`_ensure_canvas_route` picked.
+        ``render_to_view`` is deliberately not tried: it takes a texture view, and the
+        UI never builds a GPU resource of its own.
+
+        Every reply is read through :func:`frame_ms` and :func:`frame_pixels`:
+        CONTRACT.md sections 4 and 10.2 make the frame reply a dict carrying ``ms``
+        and ``pixels``, while a test double returns the number alone.  A reply
+        without a usable ``ms`` is a missing frame path, not a zero millisecond
+        frame, so it is reported instead of being counted.
         """
-        renderer = self._renderer
         canvas = self._canvas
-        if renderer is not None and canvas is not None:
-            to_canvas = getattr(renderer, "render_to_canvas", None)
-            if callable(to_canvas):
+        if canvas is not None and self._canvas_present in ("wgpu", "attach"):
+            holder = self._draw_target()
+            if holder is not None:
                 try:
-                    return float(to_canvas(canvas)), None
+                    return self._record_frame(holder.render_to_canvas(canvas),
+                                              "render_to_canvas", holder)
                 except Exception as exc:
-                    return 0.0, exc
-            to_view = getattr(renderer, "render_to_view", None)
-            if callable(to_view):
-                try:
-                    return float(to_view(canvas, width, height)), None
-                except Exception as exc:
-                    return 0.0, exc
+                    # A canvas that stops taking frames is a presentation problem, not
+                    # a failed render: drop the route for good, draw through the frame
+                    # source below and let :meth:`_ensure_canvas_route` fall back to the
+                    # bitmap context, so a real render failure stays the only reported
+                    # failure and the refusal is not repeated every tick.
+                    self._canvas_note = "render_to_canvas refused: {0}: {1}".format(
+                        type(exc).__name__, exc)
+                    self._canvas_present = ""
+                    self._canvas_wgpu_dead = True
+                    self._canvas_hooked = False
+        renderer = self._renderer
         if renderer is not None:
             render = getattr(renderer, "render", None)
             if not callable(render):
                 return 0.0, RuntimeError("renderer exposes no render()")
             try:
-                return float(render()), None
+                return self._record_frame(render(), "render", renderer)
             except Exception as exc:
                 return 0.0, exc
         if self._facade is not None:
-            try:
-                value = float(self._facade.render(width, height))
-            except Exception as exc:
-                return 0.0, exc
-            # A negative ms means the controller offered no frame path at all;
-            # report that instead of counting a frame that never happened.
-            if value < 0.0:
+            reply = facade_value(self._facade, ("render_to_target",),
+                                 int(width), int(height))
+            if reply is not None:
+                return self._record_frame(reply, "render_to_target", self._facade)
+            reply = facade_value(self._facade, ("render",), int(width), int(height))
+            if reply is None:
+                # The controller answered nothing at all: that is a missing frame
+                # path, which must be reported instead of counting a frame.
                 return 0.0, RuntimeError("controller offers no render path")
-            return value, None
+            return self._record_frame(reply, "render", self._facade)
         return 0.0, RuntimeError("no renderer and no controller")
+
+    def _record_frame(self, result: Any, source: str = "",
+                      holder: Any = None) -> Tuple[float, Optional[Exception]]:
+        """Normalize one frame reply into ``(ms, error)``, keeping its evidence.
+
+        The reply is whatever the entry point returned: CONTRACT.md section 4 gives a
+        dict carrying ``ms`` and ``pixels``, and a canvas draw returns the CPU
+        milliseconds alone.  With a bare number there is no pixel block to keep, so
+        the drawer's own documented ``stats`` report is asked for it instead: that is
+        the renderer's readback evidence, and the UI never samples a texture itself.
+        """
+        if result is None:
+            return 0.0, RuntimeError("no frame reply")
+        ms = frame_ms(result)
+        self._last_frame = result if isinstance(result, dict) else {"ms": ms}
+        pixels = frame_pixels(result)
+        if not pixels and holder is not None:
+            stats = facade_value(holder, ("stats", "render_stats"))
+            pixels = frame_pixels(stats)
+        self._last_pixels = pixels
+        if ms < 0.0:
+            return 0.0, RuntimeError("frame reply carries no ms")
+        self._frame_source = source
+        return ms, None
+
+    def frame_source(self) -> str:
+        """Which documented entry point produced the last frame, "" before one."""
+        return self._frame_source
 
     def _camera_dirty(self) -> bool:
         value = getattr(self._camera, "dirty", None)
@@ -511,10 +1052,52 @@ class ViewportTab(QWidget):
                 return float(reader())
             except Exception:  # pragma: no cover - defensive
                 return self._last_ms
+        # CONTRACT.md section 10.2 lets the controller report the CPU milliseconds
+        # of the last frame it produced; when it does, that number is the source.
+        reported = facade_value(self._facade, ("last_frame_ms",))
+        if isinstance(reported, (int, float)):
+            return float(reported)
         return self._last_ms
+
+    def last_frame(self) -> Dict[str, Any]:
+        """The normalized reply of the last frame (``{}`` before the first)."""
+        return dict(self._last_frame)
+
+    def last_pixels(self) -> Dict[str, Any]:
+        """Pixel evidence for the last frame, ``{}`` when nothing can report any.
+
+        Two shapes exist.  A controller frame reply carries the measured ``pixels``
+        block CONTRACT.md section 10.2 documents, and that is what :meth:`_record_frame`
+        keeps.  A canvas draw returns the CPU milliseconds alone, so when the stored
+        reply has no block the tab asks the controller's documented frame path once,
+        lazily, and keeps what it measures.  Reading back on every tick would stall the
+        pump for a full texture download, and the UI never samples a texture itself:
+        the numbers come from the controller, which owns the measurement.
+        """
+        if self._last_pixels:
+            return dict(self._last_pixels)
+        if self._facade is None or self._frame_count == 0 or self._disposed:
+            return {}
+        width, height = self.physical_size()
+        reply = facade_value(self._facade, ("render_to_target",),
+                             int(width), int(height))
+        if reply is None:
+            reply = facade_value(self._facade, ("render",), int(width), int(height))
+        pixels = frame_pixels(reply)
+        if pixels:
+            self._last_pixels = pixels
+        return dict(pixels)
+
+    def frame_error(self) -> str:
+        """Why the last frame failed, "" while frames are being produced."""
+        return self._frame_error
 
     def frame_count(self) -> int:
         return self._frame_count
+
+    def is_disposed(self) -> bool:
+        """True once :meth:`dispose` has run; the tab is then inert."""
+        return self._disposed
 
     def is_idle(self) -> bool:
         return self._pump.isStopped()
@@ -536,9 +1119,17 @@ class ViewportTab(QWidget):
         return self._pump.interval()
 
     def step(self, count: int = 1) -> int:
-        """Drive the pump manually; used by tests that avoid wall clock waits."""
+        """Drive the pump manually; used by tests that avoid wall clock waits.
+
+        This is the forced-draw door: it runs the tick body even while the widget is
+        hidden, which is what makes a headless check of the draw path possible without
+        pretending a window is on screen.  The ``QTimer`` pump itself honors the
+        visibility rule described in the module docstring.
+        """
         for _ in range(int(count)):
-            self._on_tick()
+            if self._disposed or not self._has_frame_source():
+                break
+            self._tick_body()
         return self._frame_count
 
     def wait_idle(self, timeout_ms: float = 2000.0) -> bool:
@@ -554,14 +1145,39 @@ class ViewportTab(QWidget):
         return self.is_idle()
 
     def physical_size(self) -> Tuple[int, int]:
-        getter = getattr(self._canvas, "get_physical_size", None)
+        """Frame size in device pixels: the canvas surface, else the widget box.
+
+        rendercanvas reports the surface it composites to, which is the right target
+        for a frame.  Where no surface exists yet (Qt's offscreen plugin answers
+        ``1x1`` for a widget that is 320x240 on screen) that number is useless: the
+        tab would draw a single pixel, the reported milliseconds would measure
+        nothing, and the bitmap route would stretch one dot over the viewport.  The
+        widget's own box is used instead, and a canvas fed through
+        :meth:`_blit_bitmap` stretches whatever it is given to fit.
+        """
+        canvas = self._canvas
+        width = height = 0
+        getter = getattr(canvas, "get_physical_size", None)
         if callable(getter):
             try:
-                width, height = getter()
-                return int(width), int(height)
+                reported = getter()
+                width, height = int(reported[0]), int(reported[1])
             except Exception:  # pragma: no cover - defensive
-                pass
-        return max(1, self.host.width()), max(1, self.host.height())
+                width = height = 0
+        if width >= 2 and height >= 2:
+            return width, height
+        widget = canvas if canvas is not None else self.host
+        ratio = 1.0
+        dpr = getattr(widget, "devicePixelRatioF", None)
+        if callable(dpr):
+            try:
+                ratio = max(1.0, float(dpr()))
+            except Exception:  # pragma: no cover - Qt detail
+                ratio = 1.0
+        logical_w, logical_h = widget.width(), widget.height()
+        if logical_w < 2 or logical_h < 2:
+            logical_w, logical_h = self.host.width(), self.host.height()
+        return max(1, int(logical_w * ratio)), max(1, int(logical_h * ratio))
 
     # --------------------------------------------------------------- channels
     def set_available_channels(self, names: Sequence[str]) -> None:
@@ -575,15 +1191,45 @@ class ViewportTab(QWidget):
         return list(self._channels)
 
     def set_channel(self, name: str) -> bool:
+        """Switch the visualization channel, controller first.
+
+        CONTRACT.md section 10.2 puts both the accepted names and the resulting state
+        in the controller, so a menu choice has to reach it: updating only the local
+        label renamed the overlay while the renderer kept drawing the old channel, and
+        a test reading the controller back saw no change at all.  The controller
+        answers a success with a dict and refuses a name it will not take by raising
+        ``CommandError``, which becomes :meth:`switch_error` for the status bar.  With
+        no controller mounted (an injected renderer, or a unit test) the tab's own list
+        stays the source of truth.
+        """
         if name not in self._channels:
             return False
+        facade = self._facade
+        if facade is not None:
+            self._switch_error = _send_command(facade, ("set_channel",), str(name))
+            if self._switch_error:
+                return False
+            accepted = facade_value(facade, ("channel",))
+            if accepted and str(accepted) != str(name):
+                # The call was taken and a different channel reported: the menu
+                # follows the state the controller publishes, not the click.
+                self._switch_error = "controller kept channel '%s'" % str(accepted)
+                name = str(accepted)
+                if name not in self._channels:
+                    return False
         changed = name != self._channel
         self._channel = name
+        self._sync_switches()
         self._sync_combo()
         self.overlay.set_channel(name)
         setter = getattr(self._renderer, "set_channel", None)
         if callable(setter):
-            setter(name)
+            try:
+                setter(name)
+            except Exception as exc:  # pragma: no cover - device dependent
+                # dev2's renderer may reject a channel for a target it cannot build;
+                # that is a reportable switch failure, never a reason to lose the tab.
+                self._switch_error = "{0}: {1}".format(type(exc).__name__, exc)
         if changed:
             self.mark_dirty()
         return True
@@ -605,7 +1251,18 @@ class ViewportTab(QWidget):
             self.set_channel(self._channels[index])
 
     def apply_capabilities(self, flags: Dict[str, Any]) -> List[str]:
-        """Derive the channel list from an asset capability dict."""
+        """Derive the channel list from an asset capability dict.
+
+        This is the fallback for a session that does not answer
+        ``available_channels()``.  Once the controller has published its own list it
+        wins: CONTRACT.md section 10.2 makes the controller the facade, and a channel
+        the menu offers has to be one the renderer accepts.  Overriding it with the
+        flag table is what turned five controller channels into the three the asset
+        summary could infer, so the menu silently lost ``base_color`` and
+        ``detailed_normal``.
+        """
+        if self._channels_from_controller:
+            return self.available_channels()
         names = default_available_channels(flags)
         self.set_available_channels(names)
         return names
@@ -722,6 +1379,17 @@ class ViewportTab(QWidget):
             resize(int(width), int(height))
         self.mark_dirty()
 
+    def showEvent(self, event):  # noqa: N802 - Qt naming
+        """Becoming visible is the second half of the pump gate.
+
+        :meth:`mark_dirty` will not start the pump for a hidden widget, so whatever
+        was requested while the tab was off screen has to be picked up here.  Asking
+        for a frame on every show is also correct on its own: a resize, a camera
+        change or a selection made in another tab landed while nothing was drawing.
+        """
+        super().showEvent(event)
+        self.mark_dirty()
+
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         """Translate canvas/host mouse input into orbit camera motion."""
         if watched not in (self.host, self._canvas):
@@ -794,11 +1462,16 @@ class ViewportTab(QWidget):
             self._canvas = None
             canvas.removeEventFilter(self)
             self.host_layout.removeWidget(canvas)
-            # A rendercanvas QRenderWidget that is merely hidden (or left as a
-            # child of a closing window) segfaults the process at interpreter
-            # exit: its wgpu/GPU resources outlive the Qt teardown order.  It has
-            # to be detached from both the layout and the parent before we drop
-            # the last reference.
+            # CONTRACT.md section 9.2, as dev2 restated it after the phase 2 merge:
+            # wgpu-native aborts the process (uncatchable from Python) when a submit
+            # references a texture the canvas already destroyed.  Both release calls
+            # therefore have to happen *before* the widget goes away: detach drops the
+            # attachment, mark_target_destroyed records that the texture is about to be
+            # gone, and only then may Qt take the widget down.  Disposal is last, and
+            # only for a renderer this tab was handed.  The ordering test in
+            # tests/test_ui_app.py fails if any step moves.
+            self._release_targets()
+            self._mark_targets_destroyed()
             try:
                 canvas.close()
             except Exception:  # pragma: no cover - defensive
@@ -807,13 +1480,80 @@ class ViewportTab(QWidget):
             if self._canvas_owned:
                 canvas.deleteLater()
             self._canvas_owned = False
-        dispose = getattr(self._renderer, "dispose", None)
+            self._dispose_renderer()
+        else:
+            self._release_targets()
+            self._mark_targets_destroyed()
+            self._dispose_renderer()
+        self._renderer = None
+
+    def _for_each_target(self, name: str) -> None:
+        """Call one documented release step on every frame source, once each."""
+        seen: List[int] = []
+        for holder in self._target_holders():
+            if holder is None or id(holder) in seen:
+                continue
+            seen.append(id(holder))
+            release = getattr(holder, name, None)
+            if not callable(release):
+                continue
+            try:
+                release()
+            except Exception:  # pragma: no cover - driver dependent
+                continue
+            self._released.append("{0}.{1}".format(type(holder).__name__, name))
+
+    def _release_targets(self) -> None:
+        """Detach every frame source that may still hold the canvas texture.
+
+        Three sources are asked, in this order: the renderer injected into this tab,
+        the renderer the controller publishes through its documented ``renderer``
+        accessor (CONTRACT.md section 10.2 keeps the renderer controller-owned, so a
+        frame produced through the controller can have this canvas attached there),
+        and finally the controller itself in case it forwards.  Only
+        ``detach_target`` belongs before the widget goes away; the matching
+        ``mark_target_destroyed`` report is made afterwards by
+        :meth:`_mark_targets_destroyed`, which is the sequence dev2 documents.  No
+        source is disposed here: dev2's rule is that a renderer whose canvas is still
+        alive must not be disposed, and disposal belongs to whoever built it.
+        """
+        self._for_each_target("detach_target")
+
+    def _mark_targets_destroyed(self) -> None:
+        """Tell every frame source that the canvas texture is now gone."""
+        self._for_each_target("mark_target_destroyed")
+
+    def _target_holders(self) -> List[Any]:
+        """Objects that could hold a canvas attachment, most direct first."""
+        holders: List[Any] = [self._renderer]
+        owned = facade_value(self._facade, ("renderer",))
+        if owned is not None and not isinstance(owned, str):
+            holders.append(owned)
+        holders.append(self._facade)
+        return [holder for holder in holders if holder is not None]
+
+    def released_targets(self) -> List[str]:
+        """Names of the ``detach_target`` style calls this tab actually made."""
+        return list(self._released)
+
+    def _dispose_renderer(self) -> None:
+        """Dispose only the renderer this tab was handed, and only once detached.
+
+        dev2's rule is that a renderer whose canvas is still alive must not be
+        disposed, so this runs after the canvas is gone.  The controller's own
+        renderer is never disposed from here: the controller owns its lifecycle, and
+        ``MainWindow.dispose`` hands the controller to ``atreeviewer.app``, which
+        disposes it last.
+        """
+        renderer = self._renderer
+        if renderer is None:
+            return
+        dispose = getattr(renderer, "dispose", None)
         if callable(dispose):
             try:
                 dispose()
             except Exception:  # pragma: no cover - driver dependent
                 pass
-        self._renderer = None
 
     def closeEvent(self, event):  # noqa: N802 - Qt naming
         self.dispose()
@@ -830,10 +1570,27 @@ class ViewportTab(QWidget):
             "items": len(self._items),
             "canvas": type(self._canvas).__name__ if self._canvas else "",
             "canvas_error": self._canvas_error,
+            "canvas_bound": self._canvas_bound,
+            "canvas_note": self._canvas_note,
+            "canvas_hooked": self._canvas_hooked,
+            # Presentation route evidence: how frames reach the widget, and how many
+            # frames actually went that way.  "" means never decided, "none" means a
+            # canvas nobody could feed, both of which a test must fail on.
+            "canvas_present": self._canvas_present,
+            "presented": self._presented,
+            "presented_shape": list(self._presented_shape),
             "size": list(self.physical_size()),
             "overlay": self.overlay.values(),
             "switches": self.switch_state(),
             "idle_stop": self._idle_stop,
+            # Frame evidence, so a test can assert a real frame instead of reading
+            # an error string: which entry point drew it and what came back.
+            "frame_source": self._frame_source,
+            "frame_error": self._frame_error,
+            "frame": dict(self._last_frame),
+            "pixels": dict(self._last_pixels),
+            "released": list(self._released),
+            "disposed": self._disposed,
         }
 
 
@@ -846,6 +1603,23 @@ def _error_text(result: Any) -> str:
     if result is None or isinstance(result, dict):
         return ""
     return "{0}: {1}".format(type(result).__name__, result)
+
+
+def _send_command(facade: Any, names: Sequence[str],
+                  *args: Any) -> str:
+    """Send one controller command and describe a refusal in one ASCII line.
+
+    ``HeadlessController.set_channel`` and friends raise ``CommandError`` for a name
+    they will not take (CONTRACT.md section 10.2 keeps the decision in the
+    controller), and an exception escaping a menu slot is what turns a refused switch
+    into a dead process.  The answer therefore comes back as a message the caller can
+    show; "" means the controller accepted it.
+    """
+    try:
+        reply = facade_call(facade, names, *args)
+    except Exception as exc:
+        return "{0}: {1}".format(type(exc).__name__, exc)
+    return _error_text(reply)
 
 
 class _Pump(QObject):

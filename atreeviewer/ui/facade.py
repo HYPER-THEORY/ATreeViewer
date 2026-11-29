@@ -14,6 +14,7 @@ not hinge on exact naming in dev4's controller.
 
 from __future__ import annotations
 
+import inspect
 import math
 import os
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -119,6 +120,276 @@ def facade_call(target: Any, names: Sequence[str], *args: Any,
         if callable(fn):
             return fn(*args, **kwargs)
     return None
+
+
+def facade_value(target: Any, names: Sequence[str], *args: Any,
+                 default: Any = None) -> Any:
+    """Read the first named member of ``target``, callable **or** plain data.
+
+    CONTRACT.md section 10.2 lists the accessors dev4 still has to add, and the
+    merged controller answers some of them as plain attributes rather than
+    methods: ``channel`` and ``voxel_backend`` are strings, ``debug_layers`` is a
+    dict.  :func:`facade_call` skips those because ``callable()`` is false, which
+    silently emptied the Render menu.  This helper takes the value either way, so
+    the UI reads the state the controller really publishes; it makes no decision
+    of its own, it only accepts both shapes.
+
+    Pass-through rule: the first member answering with a non-empty value wins.
+    ``False`` and ``0`` are answers, so they survive; only ``None``, ``""`` and
+    empty containers fall through to the next name and finally to ``default``.
+    """
+    if target is None:
+        return default
+    for name in names:
+        member = getattr(target, name, None)
+        if member is None:
+            continue
+        if callable(member):
+            call_args = tuple(args)
+            span = _positional_span(member)
+            if span is not None:
+                required, maximum = span
+                if maximum is not None:
+                    call_args = call_args[:maximum]
+                if len(call_args) < required:
+                    # The accessor wants arguments a read cannot invent, so it is
+                    # not this member's turn; keep looking instead of passing a
+                    # short tuple and letting TypeError hide the next name.
+                    continue
+            try:
+                value = member(*call_args)
+            except TypeError:
+                # Only a callable whose signature we could not read may still be
+                # guessed at: the canvas aware form takes the canvas, the plain
+                # form takes nothing.  When the signature was known the call above
+                # already matched it, so a TypeError here came from inside the
+                # accessor and must not be re-tried into a fake "absent" answer.
+                if span is not None:
+                    continue
+                if not call_args:
+                    continue
+                try:
+                    value = member()
+                except Exception:
+                    continue
+            except Exception:
+                continue
+        else:
+            value = member
+        if _has_content(value):
+            return value
+    return default
+
+
+def _positional_span(member: Any) -> Optional[Tuple[int, Optional[int]]]:
+    """Return ``(required, maximum)`` positional slots for ``member``.
+
+    ``maximum`` is ``None`` when the callable takes ``*args``, and the whole
+    helper returns ``None`` when no signature can be read at all.  This exists so
+    :func:`facade_value` picks an argument count that matches the callable instead
+    of calling it wrongly and treating the resulting ``TypeError`` as "capability
+    missing", which is how the Render menu lost every method backed option.
+    """
+    try:
+        parameters = inspect.signature(member).parameters
+    except (TypeError, ValueError):
+        return None
+    required = 0
+    maximum = 0
+    for parameter in parameters.values():
+        kind = parameter.kind
+        if kind in (kind.POSITIONAL_ONLY, kind.POSITIONAL_OR_KEYWORD):
+            maximum += 1
+            if parameter.default is parameter.empty:
+                required += 1
+        elif kind == kind.VAR_POSITIONAL:
+            return (required, None)
+    return (required, maximum)
+
+
+def _has_content(value: Any) -> bool:
+    """False for "no answer", True for anything the caller may act on."""
+    if value is None:
+        return False
+    if isinstance(value, (str, bytes, bytearray)):
+        return bool(value)
+    if isinstance(value, (list, tuple, dict, set, frozenset)):
+        return bool(value)
+    return True
+
+
+def controller_target(facade: Any) -> Any:
+    """The session controller behind a facade, wrapped or not.
+
+    CONTRACT.md section 10.2 makes ``HeadlessController`` the only facade, so
+    :func:`wrap_controller` hands it back untouched and only a controller that
+    still lacks facade names comes back as a :class:`ControllerBridge`.  Callers
+    that need the underlying session (tests, the integration layer, a CLI bridge)
+    use this accessor instead of ``facade.target``, which exists on the wrapper
+    only.
+    """
+    if isinstance(facade, ControllerBridge):
+        return facade.target
+    return facade
+
+
+def frame_ms(result: Any, default: float = -1.0) -> float:
+    """CPU wall clock milliseconds out of any documented frame reply.
+
+    ``ViewerRenderer.render()`` and the controller answer with a dict, an injected
+    test renderer returns the number itself.  Key order is ``cpu_ms`` before ``ms``
+    before ``gpu_ms``: only the first two are a CPU submission cost, and reading a
+    GPU number as a frame time would report a sub millisecond submit instead of the
+    cost the user sees.  Absent and ``None`` keys are skipped, because the merged
+    controller writes ``cpu_ms: None`` for a backend that does not measure it.
+    """
+    if result is None:
+        return default
+    if isinstance(result, dict):
+        for name in ("cpu_ms", "ms", "gpu_ms"):
+            value = result.get(name)
+            if value is None:
+                continue
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                continue
+        return default
+    return _as_float(result, default)
+
+
+def frame_pixels(result: Any) -> Dict[str, Any]:
+    """The ``pixels`` block of a frame reply, or ``{}`` when there is none."""
+    if isinstance(result, dict):
+        pixels = result.get("pixels")
+        if isinstance(pixels, dict):
+            return dict(pixels)
+    return {}
+
+
+#: The keys CONTRACT.md section 10.1 freezes for a representation crossing the
+#: controller boundary.  ``space`` belongs to that set; a reply missing any of
+#: them is a boundary defect, not something the UI may invent a value for.
+REPRESENTATION_KEYS = ("node", "cluster", "kind", "label", "lod_error",
+                       "is_voxel", "space")
+
+#: Last CONTRACT 10.1 boundary violation the UI read, "" when none did.
+_BOUNDARY_NOTE = ""
+
+
+def default_representation(facade: Any, node: int) -> Optional[Dict[str, Any]]:
+    """The controller's default representation for ``node``, as a dict or None.
+
+    CONTRACT.md section 10.1 makes ``default_representation(node)`` a dict holding
+    :data:`REPRESENTATION_KEYS`, and section 10.2 forbids a second copy of the
+    representation rule in the UI, so this never derives a representation from
+    geometry.  When the boundary hands back a tuple or a bare dataclass the reply
+    is reported through :func:`boundary_shape_note` and the controller's own
+    dict-shaped row marked ``default`` or ``selected`` is used instead: the same
+    decision, read from the table the controller already produced.
+    """
+    found = facade_value(facade, ("default_representation",), int(node))
+    if isinstance(found, dict):
+        return dict(found)
+    if found is not None:
+        boundary_shape_note(
+            "CONTRACT 10.1: default_representation(%d) returned %s, not a dict"
+            % (int(node), type(found).__name__))
+    rows = facade_value(facade, ("representations",), int(node)) or []
+    dict_rows = [row for row in rows if isinstance(row, dict)]
+    if not dict_rows:
+        return None
+    for row in dict_rows:
+        if row.get("default") or row.get("selected"):
+            return dict(row)
+    return dict(dict_rows[0])
+
+
+def representation_items(facade: Any, node: int) -> List[Dict[str, Any]]:
+    """Every representation dict the controller reports for ``node``.
+
+    ``representations(node)`` is the documented list; the single default row is
+    appended only when that list does not already carry it, so a controller that
+    reports the default in both places still shows one entry per representation.
+    """
+    rows = facade_value(facade, ("representations",), int(node)) or []
+    out: List[Dict[str, Any]] = [dict(row) for row in rows if isinstance(row, dict)]
+    if rows and not out:
+        # Every row was dropped: the list crossed as sequences, not dicts.  Saying so
+        # is the whole point of the note, otherwise the picker just looks empty.
+        boundary_shape_note(
+            "CONTRACT 10.1: representations(%d) returned %d %s rows, not dicts"
+            % (int(node), len(rows), type(rows[0]).__name__))
+    default = default_representation(facade, node)
+    if default and not any(_same_representation(row, default) for row in out):
+        out.append(default)
+    for position, row in enumerate(out):
+        row.setdefault("index", position)
+    return out
+
+
+def missing_representation_keys(item: Any) -> List[str]:
+    """Names from :data:`REPRESENTATION_KEYS` a reply does not carry."""
+    if not isinstance(item, dict):
+        return list(REPRESENTATION_KEYS)
+    return [key for key in REPRESENTATION_KEYS if key not in item]
+
+
+def representation_space(item: Any) -> str:
+    """The documented cluster space of a representation row, "" when unknown."""
+    if not isinstance(item, dict):
+        return ""
+    return str(first_of(item, ("space", "cluster_space"), "") or "")
+
+
+def boundary_shape_note(value: Any = None, facade: Any = None) -> str:
+    """Record and read the last CONTRACT 10.1 boundary violation.
+
+    Passing ``value`` records it (ASCII, single line) and returns "".  Reading
+    with no value prefers the wrapped bridge's own ``last_error`` so a single
+    status line still tells the whole story, then falls back to the module note.
+    """
+    global _BOUNDARY_NOTE
+    if value is not None:
+        _BOUNDARY_NOTE = _ascii_line(value)
+        return ""
+    if facade is not None:
+        bridge = getattr(facade, "last_error", "")
+        if callable(bridge):
+            try:
+                bridge = bridge()
+            except Exception:  # pragma: no cover - defensive
+                bridge = ""
+        bridge = str(bridge or "")
+        if bridge:
+            return bridge
+    return _BOUNDARY_NOTE
+
+
+def reset_boundary_shape_note() -> None:
+    """Forget the recorded boundary violation (a fresh load starts clean)."""
+    global _BOUNDARY_NOTE
+    _BOUNDARY_NOTE = ""
+
+
+def _same_representation(left: Dict[str, Any], right: Dict[str, Any]) -> bool:
+    """Compare two rows on their identity fields, ignoring extra metadata."""
+    if left is right:
+        return True
+    for key in ("node", "cluster", "kind"):
+        if key in left and key in right and left[key] != right[key]:
+            return False
+    return all(key in left and key in right
+               for key in ("node", "cluster"))
+
+
+def _ascii_line(value: Any) -> str:
+    text = str(value)
+    try:
+        text.encode("ascii")
+    except UnicodeEncodeError:
+        text = text.encode("ascii", "replace").decode("ascii")
+    return " ".join(text.split())
 
 
 def first_of(mapping: Dict[str, Any], names: Sequence[str], default: Any = None) -> Any:
@@ -372,6 +643,8 @@ class FakeController:
                 "node": node,
                 "cluster": cluster,
                 "kind": "voxel",
+                # CONTRACT.md section 10.1 freezes the row keys, is_voxel included.
+                "is_voxel": True,
                 "space": space,
                 "lod_error": err,
                 "label": "node {0} voxel LOD {1} ({2:.4f})".format(node, step, err),
@@ -382,6 +655,7 @@ class FakeController:
                 "node": node,
                 "cluster": cluster,
                 "kind": "mesh",
+                "is_voxel": False,
                 "space": "part",
                 "lod_error": 0.0,
                 "label": "node {0} mesh".format(node),
@@ -415,6 +689,27 @@ class FakeController:
 
     def representations(self, node: int) -> List[Dict[str, Any]]:
         return list(self.reps.get(node, []))
+
+    def default_representation(self, node: int) -> Optional[Dict[str, Any]]:
+        """Which representation the viewer shows first, per CONTRACT.md section 9.5.
+
+        Section 10.2 forbids the UI from keeping a second copy of this rule, so the
+        stand-in for dev1's ``AtreeResource`` has to answer it the way the real
+        resource does: the finest voxel level when the node has voxels, the mesh
+        otherwise.  ``representations`` is ordered coarse to fine (section 3), so the
+        finest voxel is the last voxel entry.
+        """
+        rows = self.representations(int(node))
+        if not rows:
+            return None
+        voxels = [index for index, row in enumerate(rows)
+                  if str(row.get("kind", "")) == "voxel"]
+        if voxels:
+            return dict(rows[voxels[-1]])
+        for row in rows:
+            if str(row.get("kind", "")) == "mesh":
+                return dict(row)
+        return dict(rows[0])
 
     def bounds(self) -> Optional[Tuple[Sequence[float], Sequence[float]]]:
         if not self.nodes:
@@ -1042,18 +1337,18 @@ class ControllerBridge(object):
         """Draw one frame and return its CPU wall clock milliseconds.
 
         Tried in order: the canvas aware entry point requested in section 9.6
-        (``render_to_target``), then the CLI ``render`` command.  A negative
-        return means the controller offered no frame path at all, which the
-        viewport reports instead of faking a frame.
+        (``render_to_target``, which takes no size while a canvas is attached),
+        then the CLI ``render`` command.  A negative return means the controller
+        offered no frame path at all, which the viewport reports instead of
+        faking a frame.  The reply shape is read by :func:`frame_ms`, the single
+        place this package knows the documented frame keys.
         """
-        result = self._call(("render_to_target",), int(width), int(height))
+        result = self._call_safe(("render_to_target",), int(width), int(height))
         if result is None:
-            result = self._call(("render",), int(width), int(height))
+            result = self._call_safe(("render",), int(width), int(height))
         if result is None:
             return -1.0
-        if isinstance(result, dict):
-            return _as_float(first_of(result, ("ms", "gpu_ms"), 0.0), 0.0)
-        return _as_float(result, 0.0)
+        return frame_ms(result, -1.0)
 
     def last_frame_ms(self) -> float:
         value = self._call_safe(("last_frame_ms",))

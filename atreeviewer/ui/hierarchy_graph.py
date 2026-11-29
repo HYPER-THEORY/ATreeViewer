@@ -345,6 +345,78 @@ class HierarchyGraph(QGraphicsView):
             nodes.add(node)
         self.set_selected_nodes(nodes)
 
+    def set_visible_nodes(self, nodes: Iterable[int], *, replace: bool = True,
+                          center_on_first: bool = False,
+                          emit: bool = False) -> List[int]:
+        """Restore a checked-node set without the side effects of a click.
+
+        Reload and layout changes need the selection put back the way the user had
+        it, which is not the same thing as a click: a click is one node and then a
+        framing pass, and doing that per node emits one ``selection_changed`` per
+        node and yanks the view to the last one.  Here the whole set is applied at
+        once, the signal is emitted at most once, and centre-on-first only happens
+        when it is asked for.
+        """
+        clean = [int(n) for n in nodes]
+        if replace:
+            applied = self.set_selected_nodes(clean, emit=False,
+                                              notify_controller=False)
+        else:
+            applied = self.add_nodes(clean) if clean else self.selected_nodes()
+            self.set_selected_nodes(applied, emit=False, notify_controller=False)
+        setter = getattr(self._facade, "set_selection", None)
+        if callable(setter):
+            try:
+                setter(self.selected_nodes())
+            except Exception:
+                # A controller that rejects the restored set must not lose the
+                # view its selection, so the rejection stays unraised here; the
+                # status surface reports controller errors on its own path.
+                pass
+        if center_on_first and applied:
+            self.center_on_node(applied[0])
+        if emit:
+            self.selection_changed.emit(self.selected_nodes())
+        return self.selected_nodes()
+
+    # -------------------------------------------------------------- view state
+    def view_state(self) -> Dict[str, Any]:
+        """Zoom, scroll and selection, as far as they are observable.
+
+        The bars are hidden but still authoritative for panning (see
+        :meth:`_pan_by`), so they are the values worth storing.
+        """
+        return {
+            "selected": self.selected_nodes(),
+            "zoom": float(self._zoom),
+            "scroll": [int(self.horizontalScrollBar().value()),
+                       int(self.verticalScrollBar().value())],
+            "labels_visible": bool(self._labels_enabled),
+            "left_drag_mode": self._left_drag_mode,
+        }
+
+    def set_view_state(self, state: Any, *, emit: bool = False) -> List[int]:
+        """Apply :meth:`view_state`; returns the selection that survived."""
+        if not isinstance(state, dict):
+            return self.selected_nodes()
+        self.set_left_drag_mode(str(state.get("left_drag_mode")
+                                    or self._left_drag_mode))
+        if "labels_visible" in state:
+            self.set_labels_visible(bool(state.get("labels_visible")))
+        selection = _int_list(state.get("selected"))
+        held = [node for node in selection if node in self._items]
+        self.set_visible_nodes(held, replace=True, emit=False)
+        target = _as_float(state.get("zoom"), self._zoom)
+        if target > 0 and self._zoom > 0:
+            self.zoom_by(target / self._zoom)
+        scroll = _int_list(state.get("scroll"))
+        if len(scroll) == 2:
+            self.horizontalScrollBar().setValue(scroll[0])
+            self.verticalScrollBar().setValue(scroll[1])
+        if emit:
+            self.selection_changed.emit(self.selected_nodes())
+        return self.selected_nodes()
+
     def add_nodes(self, nodes: Iterable[int], replace: bool = False) -> List[int]:
         current: Set[int] = set() if replace else set(self._selected)
         current.update(int(n) for n in nodes)
@@ -702,6 +774,42 @@ class HierarchyGraphTab(QWidget):
     def scene_stats(self) -> Dict[str, Any]:
         return self.graph.scene_stats()
 
+    # ------------------------------------------------------------- state bridge
+    def selection_state(self) -> Dict[str, Any]:
+        """Graph view state plus the representation panel, as one structure.
+
+        The two halves are owned by different widgets and both are lost on a
+        reload, so they are captured together.  Nothing here invents a rule: the
+        graph reports its own zoom, scroll and checked nodes, the picker reports
+        the per node representation and pair visibility.
+        """
+        picker = self._picker_widget
+        reader = getattr(picker, "selector_state", None)
+        return {
+            "graph": self.graph.view_state(),
+            "picker": reader() if callable(reader) else {},
+        }
+
+    def set_selection_state(self, state: Any, *, emit: bool = True) -> List[int]:
+        """Restore :meth:`selection_state` and announce it once.
+
+        The checked set is applied to the graph first because the panel follows the
+        graph, then the panel choices are restored, and only then does a single
+        ``selection_changed`` go out.  Restoring node by node would emit once per
+        node and re-frame the view each time, which is the behaviour the reload
+        path must not have.
+        """
+        if not isinstance(state, dict):
+            return self.selected_nodes()
+        picker = self._picker_widget
+        restore = getattr(picker, "set_selector_state", None)
+        self.graph.set_view_state(state.get("graph"), emit=False)
+        if callable(restore):
+            restore(state.get("picker"))
+        if emit:
+            self.selection_changed.emit(self.selected_nodes())
+        return self.selected_nodes()
+
 
 def _elbow(start: Tuple[float, float], end: Tuple[float, float]) -> QPainterPath:
     """Orthogonal connector: out of the parent, across, down, into the child."""
@@ -719,3 +827,25 @@ def _as_int(value: Any, default: int = 0) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _as_float(value: Any, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _int_list(value: Any) -> List[int]:
+    """Decoded node list: bad entries are dropped, never raised.
+
+    A restored view state comes back from JSON and may have been written by an
+    older build, so anything that is not an int is simply ignored.
+    """
+    out: List[int] = []
+    for item in (value or []):
+        try:
+            out.append(int(item))
+        except (TypeError, ValueError):
+            continue
+    return out

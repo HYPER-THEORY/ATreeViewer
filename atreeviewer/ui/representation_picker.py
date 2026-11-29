@@ -31,6 +31,9 @@ from PySide6.QtWidgets import (
     QSizePolicy, QVBoxLayout, QWidget,
 )
 
+from .facade import default_representation as facade_default_representation
+from .facade import representation_items
+
 #: A chosen pair, ready to become one RenderItem downstream.
 Pair = Tuple[int, int, str]
 
@@ -109,22 +112,49 @@ def _pair_key(rep: Dict[str, Any]) -> Tuple[int, int]:
     return (int(rep.get("node", -1)), int(rep.get("cluster", -1)))
 
 
-def _as_mapping(value: Any) -> Dict[str, Any]:
-    """Normalise a representation handed back as a mapping or an object.
+# ---------------------------------------------------------------- state decoding
+# A restored state comes back from JSON, where every key is a string and a bad
+# entry must be dropped rather than raise: the panel has to survive a state file
+# written by an older build.
 
-    ``default_representation`` may answer with a dict or with a RepresentationId,
-    and that identity is read by attribute only: tuple unpacking would silently
-    bind the wrong fields if dev1 ever reorders the dataclass.
-    """
-    if isinstance(value, dict):
-        return dict(value)
-    if value is None:
-        return {}
-    out: Dict[str, Any] = {}
-    for name in ("node", "cluster", "kind", "label", "index", "lod_error"):
-        if hasattr(value, name):
-            out[name] = getattr(value, name)
+def _int_list(value: Any) -> List[int]:
+    out: List[int] = []
+    for item in (value or []):
+        try:
+            out.append(int(item))
+        except (TypeError, ValueError):
+            continue
     return out
+
+
+def _int_map(value: Any) -> Dict[int, int]:
+    out: Dict[int, int] = {}
+    for key, raw in (value or {}).items():
+        try:
+            out[int(key)] = int(raw)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _pair_bool_map(value: Any) -> Dict[Tuple[int, int], bool]:
+    out: Dict[Tuple[int, int], bool] = {}
+    for key, raw in (value or {}).items():
+        parts = str(key).split(":")
+        if len(parts) != 2:
+            continue
+        try:
+            out[(int(parts[0]), int(parts[1]))] = bool(raw)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _single_int(value: Any, default: Optional[int]) -> Optional[int]:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 class RepresentationPicker(QWidget):
@@ -145,6 +175,8 @@ class RepresentationPicker(QWidget):
         self._visible: Dict[Tuple[int, int], bool] = {}
         self._reps_cache: Dict[int, List[Dict[str, Any]]] = {}
         self._syncing = False
+        #: True while :meth:`set_selector_state` rebuilds; suppresses intermediate emits.
+        self._restoring = False
         #: Last controller rejection from :meth:`RepresentationPicker._push_choice`.
         self.choice_error = ""
 
@@ -193,8 +225,13 @@ class RepresentationPicker(QWidget):
         cached = self._reps_cache.get(node)
         if cached is not None:
             return cached
-        fn = getattr(self._facade, "representations", None)
-        reps = [dict(r) for r in (fn(node) if callable(fn) else [])] or []
+        # CONTRACT 10.1: rows are dicts at the controller boundary and that
+        # boundary is the only source of this list.  ``representation_items``
+        # normalises them and records a loud boundary note when a row arrives as
+        # something else (a tuple, say), so an upstream shape change shows up in
+        # the status bar instead of silently emptying the picker.  The picker
+        # keeps no representation heuristic of its own.
+        reps = [dict(row) for row in representation_items(self._facade, int(node))]
         self._reps_cache[node] = reps
         return reps
 
@@ -209,13 +246,9 @@ class RepresentationPicker(QWidget):
         """
         if not reps:
             return -1
-        getter = getattr(self._facade, "default_representation", None)
-        if callable(getter):
-            try:
-                found = getter(node)
-            except Exception:
-                found = None
-            index = choice_index(reps, _as_mapping(found))
+        found = facade_default_representation(self._facade, int(node))
+        if found:
+            index = choice_index(reps, found)
             if index >= 0:
                 return index
         for index, rep in enumerate(reps):
@@ -224,7 +257,8 @@ class RepresentationPicker(QWidget):
         return default_choice(reps)
 
     # ------------------------------------------------------------- node update
-    def set_nodes(self, nodes: Sequence[int], focus: Optional[int] = None) -> List[int]:
+    def set_nodes(self, nodes: Sequence[int], focus: Optional[int] = None,
+                  emit: bool = True) -> List[int]:
         """Synchronise the panel with a new selection."""
         clean = sorted({int(n) for n in nodes})
         added = [n for n in clean if n not in self._choices]
@@ -244,7 +278,8 @@ class RepresentationPicker(QWidget):
         elif self._focused not in clean:
             self._focused = clean[-1] if clean else None
         self._refresh()
-        self._emit()
+        if emit:
+            self._emit()
         return added
 
     def add_nodes(self, nodes: Sequence[int]) -> List[int]:
@@ -416,6 +451,64 @@ class RepresentationPicker(QWidget):
         return bool(self._visible.get((int(node), int(cluster)), True))
 
     # ------------------------------------------------------------- downstream
+    # ------------------------------------------------------------ state bridge
+    def selector_state(self) -> Dict[str, Any]:
+        """Everything needed to put this panel back the way the user left it.
+
+        A node id list is not the selection.  The chosen representation per node,
+        the visibility of each ``(node, cluster)`` pair and which node is focused
+        are what was actually set, and a reload throws them away unless they are
+        captured.  Keys are flattened to strings so the whole structure survives
+        JSON, which is what ``QSettings`` stores.
+        """
+        return {
+            "nodes": list(self._nodes),
+            "focused": self._focused,
+            "choices": {str(node): int(index)
+                        for node, index in self._choices.items()},
+            "visible": {"{0}:{1}".format(int(node), int(cluster)): bool(value)
+                        for (node, cluster), value in self._visible.items()},
+        }
+
+    def set_selector_state(self, state: Any) -> bool:
+        """Restore :meth:`selector_state`, emitting :attr:`changed` exactly once.
+
+        Order matters: the node list is applied first so the stored indexes land
+        on nodes that exist, then the per node choices, then visibility, then the
+        focus.  Anything the current asset cannot honour (an index past the end of
+        a representation list, a pair the asset no longer has) is skipped rather
+        than forced, so restoring across two different assets degrades to the
+        normal default rule instead of an error.
+        """
+        if not isinstance(state, dict):
+            return False
+        nodes = _int_list(state.get("nodes"))
+        choices = _int_map(state.get("choices"))
+        visible = _pair_bool_map(state.get("visible"))
+        focused = _single_int(state.get("focused"), None)
+        self._restoring = True
+        try:
+            self._visible = visible
+            self._choices = {}
+            self.set_nodes(nodes, focus=focused, emit=False)
+            for node in self._nodes:
+                reps = self._representations(node)
+                if not reps:
+                    continue
+                index = choices.get(node, -1)
+                if not (0 <= index < len(reps)):
+                    index = max(0, self._initial_choice(node, reps))
+                self._choices[node] = index
+                self._visible.setdefault(_pair_key(reps[index]), True)
+                self._push_choice(node, reps[index])
+            if focused is not None and focused in self._nodes:
+                self._focused = focused
+            self._refresh()
+        finally:
+            self._restoring = False
+        self._emit()
+        return True
+
     def render_list(self) -> List[Tuple[int, int, str]]:
         """``(node, cluster, kind)`` triples that should be drawn right now."""
         out: List[Tuple[int, int, str]] = []
@@ -446,6 +539,8 @@ class RepresentationPicker(QWidget):
         return out
 
     def _emit(self) -> None:
+        if self._restoring:
+            return
         self.changed.emit(self.render_list())
 
     def snapshot(self) -> Dict[str, Any]:
