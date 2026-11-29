@@ -268,11 +268,98 @@ class HeadlessController(object):
     def summary(self) -> Dict[str, Any]:
         resource = self.require_resource()
         data = dict(resource.summary()) if hasattr(resource, "summary") else {}
+        derived = self._derive_summary(resource)
+        for key, value in derived.items():
+            if data.get(key) in (None, "", (), []):
+                data[key] = value
         data.setdefault("backend", self.resource_backend)
         data["backend"] = self.resource_backend if not data.get("backend") else data["backend"]
         if self.path:
             data["path"] = self.path.replace("\\", "/")
         return data
+
+    def _derive_summary(self, resource: Any) -> Dict[str, Any]:
+        """Header and hierarchy facts rebuilt from the public arrays.
+
+        dev1 AtreeResource may or may not ship a summary() method, and the CLI must
+        answer 'info' and 'load' identically either way, so everything the commands
+        report is recomputed here from contract section 3 names only.
+        """
+
+        out: Dict[str, Any] = {}
+
+        def put(key: str, getter: Any) -> None:
+            try:
+                value = getter()
+            except Exception:
+                return
+            if value is not None:
+                out[key] = value
+
+        for key in (
+            "container_version",
+            "format_version",
+            "flags",
+            "compressed",
+            "builder_version",
+            "payload_size",
+            "num_materials",
+            "num_tex_coords",
+            "has_tangents",
+            "has_vertex_colors",
+            "normal_bits",
+            "uv_bits",
+            "voxel_materials_mask",
+        ):
+            put(key, lambda key=key: getattr(resource, key))
+        put("material_names", lambda: list(resource.material_names))
+        if "compressed" not in out and "flags" in out:
+            # contract section 2: flags bit 0 is the lz4 frame marker
+            out["compressed"] = bool(int(out["flags"]) & 1)
+        put("bounds_min", lambda: [float(v) for v in resource.bounds_min])
+        put("bounds_max", lambda: [float(v) for v in resource.bounds_max])
+        put("lod_sphere", lambda: [float(v) for v in resource.lod_sphere])
+        put("nodes", lambda: int(resource.node_count()))
+        clusters = getattr(resource, "clusters", None)
+        if clusters is not None:
+            try:
+                total = int(len(clusters))
+                voxel = 0
+                for index in range(total):
+                    try:
+                        voxel += 1 if resource.is_voxel_cluster(index) else 0
+                    except Exception:
+                        voxel += 0
+                out["clusters"] = total
+                out["voxel_clusters"] = voxel
+                out["mesh_clusters"] = total - voxel
+            except Exception:  # pragma: no cover - exotic cluster table
+                pass
+        try:
+            out["leaf_nodes"] = int(sum(1 for i in range(int(resource.node_count())) if resource.is_leaf(i)))
+        except Exception:  # pragma: no cover - node_count missing
+            pass
+        instances = getattr(resource, "instances", None)
+        if instances is not None:
+            try:
+                out["instances"] = int(len(instances))
+            except Exception:  # pragma: no cover - exotic instance table
+                pass
+        counts = getattr(resource, "counts", None)
+        if isinstance(counts, dict):
+            out["counts"] = dict(counts)
+        else:
+            merged: Dict[str, int] = {}
+            for key in ("instances", "nodes", "clusters", "bricks", "voxel_clusters"):
+                if key in out:
+                    merged[key] = int(out[key])
+            try:
+                merged["bricks"] = int(len(resource.bricks))
+            except Exception:  # pragma: no cover - bricks not exposed
+                pass
+            if merged:
+                out["counts"] = merged
+        return out
 
     # -- nodes and representations ----------------------------------------------
 

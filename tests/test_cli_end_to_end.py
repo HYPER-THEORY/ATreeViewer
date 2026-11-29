@@ -617,6 +617,47 @@ class ControllerBehaviourTest(unittest.TestCase):
         with self.assertRaises(Exception):
             self.controller.set_alpha_clip(0, 3.0)
 
+    def test_info_survives_a_resource_without_a_summary(self):
+        """dev1 may ship AtreeResource without summary(); info must not change shape."""
+        from atreeviewer.cli import _fallback
+        from atreeviewer.cli.controller import HeadlessController
+        from atreeviewer.cli.protocol import Command
+
+        class CoreLike(object):
+            """Delegates everything except summary, like a plain data resource."""
+
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __getattr__(self, name):
+                if name == "summary":
+                    raise AttributeError(name)
+                return getattr(self._inner, name)
+
+        inner = _fallback.FallbackResource.load(self.path)
+        lonely = HeadlessController()
+        try:
+            lonely.resource = CoreLike(inner)
+            lonely.resource_backend = "core"
+            lonely.path = inner.path
+            lonely._materials = lonely._build_materials(lonely.resource)
+            info = lonely.execute(Command("info", [], "info"))
+            for key, value in sorted(inner.summary().items()):
+                if key in ("path", "backend"):
+                    continue
+                self.assertIn(key, info, "info lost %s without a resource summary" % key)
+                if key in ("counts", "material_names", "bounds_min", "bounds_max"):
+                    self.assertEqual(list(info[key][:4] if isinstance(info[key], (list, tuple)) else sorted(info[key].items())[:4]),
+                                     list(value[:4] if isinstance(value, (list, tuple)) else sorted(value.items())[:4]),
+                                     key)
+                elif isinstance(value, (int, float, bool, str)):
+                    self.assertEqual(info[key], value, key)
+            self.assertEqual(info["backend"], "core")
+            loaded_shape = set(info)
+            self.assertTrue({"nodes", "clusters", "leaf_nodes", "instances"} <= loaded_shape)
+        finally:
+            lonely.dispose()
+
     def test_command_surface_is_complete(self):
         from atreeviewer.cli import protocol
 
