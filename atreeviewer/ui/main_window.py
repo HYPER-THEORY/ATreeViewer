@@ -109,6 +109,9 @@ class MainWindow(QMainWindow):
         self._load_timer: Optional[QTimer] = None
         self._sync_load_reported = False
         self._disposed = False
+        #: Panels whose ``dispose()`` raised.  Teardown still finishes, but a release
+        #: that failed is a fact the report has to carry (CONTRACT.md section 9.2).
+        self._dispose_errors: List[str] = []
         self._layout_restored = False
         self._restore_layout = bool(restore_layout)
         self._tabs: Dict[str, str] = {}       # kind -> tab id (single per kind)
@@ -127,6 +130,8 @@ class MainWindow(QMainWindow):
 
         self.docks = DockManager(self, settings=settings)
         self.docks.layout_mode_changed.connect(self._on_layout_mode)
+        # The manager unmounts panels; the shell releases what a panel holds.
+        self.docks.set_close_handler(self._release_closed_tab)
 
         self._build_actions()
         self._build_menus()
@@ -1155,13 +1160,64 @@ class MainWindow(QMainWindow):
         self._stop_load_timer()
         self.docks.persist()
         for widget in (self._viewport, self._materials, self._graph, self._picker):
-            dispose = getattr(widget, "dispose", None)
-            if callable(dispose):
-                try:
-                    dispose()
-                except Exception:  # pragma: no cover - driver dependent
-                    pass
+            self._dispose_widget(widget)
             self._release_unmounted(widget)
+
+    def _dispose_widget(self, widget: Any) -> bool:
+        """Ask one panel to release what it owns, and keep any failure it reports.
+
+        The one difference that is allowed to pass quietly is a panel that has no
+        ``dispose`` at all: the tabs are duck typed, the hierarchy and material panels
+        own no GPU resource, and :meth:`DockManager.close_tab` documents that a panel
+        without a release step is a normal shape rather than a defect.  A panel that
+        *does* expose ``dispose`` and raises is the opposite case, and this is where it
+        used to be swallowed: ``except Exception: pass`` turned a half released
+        rendercanvas into a clean exit, so the phase 4 "VRAM after closing a tab" gap
+        could never show up in a report.  The line is recorded instead, teardown keeps
+        going (a widget that is never detached is worse than one that is detached late),
+        and the caller can read it back from :meth:`dispose_errors`.
+        """
+        if widget is None:
+            return False
+        dispose = getattr(widget, "dispose", None)
+        if not callable(dispose):
+            return False
+        try:
+            dispose()
+        except Exception as exc:  # pragma: no cover - driver dependent
+            note = "dispose {0} failed: {1}: {2}".format(
+                type(widget).__name__, type(exc).__name__, exc)
+            if note not in self._dispose_errors:
+                self._dispose_errors.append(note)
+            if not self._last_error:
+                self._last_error = note
+            return False
+        return True
+
+    def dispose_errors(self) -> List[str]:
+        """Release failures recorded by teardown or by closing a tab."""
+        return list(self._dispose_errors)
+
+    def _release_closed_tab(self, tab_id: str, content: Any) -> None:
+        """Release one panel the dock manager is about to unmount.
+
+        Reached from both close paths (``close_tab`` and the title bar button), which is
+        the point: the canvas release order in CONTRACT.md section 9.2 has to run
+        whether the tab was closed by the menu, by ``Ctrl+W``, or by the button Qt draws
+        itself.
+
+        The cached panel reference goes first.  ``deleteLater`` really does take the
+        C++ side away, so a shell that kept pointing at a closed viewport would hand
+        ``add_tab("viewport")`` a deleted widget on the next View menu click; clearing it
+        makes a rebuild the only possible answer, and every reader of ``self._viewport``
+        already treats ``None`` as "no viewport tab".
+        """
+        kind = str(tab_id).split(":", 1)[0]
+        cached = {"viewport": "_viewport", "hierarchy": "_graph",
+                  "material": "_materials"}.get(kind)
+        if cached is not None and getattr(self, cached, None) is content:
+            setattr(self, cached, None)
+        self._dispose_widget(content)
 
     def _release_unmounted(self, widget: Any) -> None:
         """Delete a panel that never got a tab so it cannot outlive the window.
@@ -1184,12 +1240,8 @@ class MainWindow(QMainWindow):
             pass
         # The viewport already disposes the renderer it was given; only fall back
         # to an explicit dispose when no viewport tab ever existed.
-        dispose = getattr(self._injected_renderer, "dispose", None)
-        if callable(dispose) and self._viewport is None:
-            try:
-                dispose()
-            except Exception:  # pragma: no cover
-                pass
+        if self._viewport is None:
+            self._dispose_widget(self._injected_renderer)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt naming
         was = self._disposed
@@ -1227,6 +1279,11 @@ class MainWindow(QMainWindow):
             "render_menu": self.render_menu_state(),
             "status": self.status_messages(),
             "error": self._last_error,
+            # A release that raised is reported, not hidden: section 9.2 makes the
+            # release order a correctness property, so "it threw and we moved on" has to
+            # be visible to the CLI, the tests and the capture tool.
+            "dispose_errors": self.dispose_errors(),
+            "close_errors": self.docks.close_errors(),
             # CONTRACT.md section 5: the loading state is part of what the window is,
             # so a snapshot has to carry it (mode, phase, worker, timings, refusals).
             "load": self.load_state(),

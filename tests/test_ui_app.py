@@ -2762,6 +2762,53 @@ def child_loaded_session(asset: str = "") -> int:
         print("overlay_frame_ms", snap["overlay"]["frame_ms"])
         print("overlay_idle", snap["overlay"]["idle"])
         _child_menu_evidence(window, tab, qt)
+        # dev1 severe item 3, the phase 4 "VRAM after closing a tab" gap: closing the
+        # visualization tab has to release the GPU side in the section 9.2 order, and the
+        # process still has to leave cleanly afterwards.  This is the only launch with a
+        # real controller, a real ViewerRenderer and a real canvas, so it is the only
+        # place where a close that leaves a renderer holding a destroyed texture would
+        # show up as anything other than a passing in-process test.
+        renderer = facade_value(window.controller, ("renderer",))
+        print("close_renderer", type(renderer).__name__)
+
+        def _attached() -> str:
+            # dev2 publishes this as a property; read it either way rather than
+            # assuming the shape, which is what section 10.2 warns about.
+            probe = getattr(renderer, "target_attached", None)
+            if probe is None:
+                return "unknown"
+            return str(bool(probe() if callable(probe) else probe))
+
+        print("close_attached_before", _attached())
+        print("close_disposed_before", bool(tab.is_disposed()))
+        viewport_ids = window.docks.find_by_kind("viewport")
+        print("close_target_tab", viewport_ids[0] if viewport_ids else "none")
+        if viewport_ids:
+            window.close_tab(viewport_ids[0])
+        _settle_pump(qt, 60.0)
+        print("close_disposed_after", bool(tab.is_disposed()))
+        print("close_attached_after", _attached())
+        print("close_released", ",".join(tab.released_targets()) or "none")
+        print("close_canvas", "none" if tab.canvas() is None else "held")
+        print("close_cache_cleared", window.viewport_tab() is None)
+        print("close_dispose_errors",
+              (window.dispose_errors() or ["none"])[0][:120])
+        print("close_close_errors",
+              (window.docks.close_errors() or ["none"])[0][:120])
+        # The user visible half: a closed tab has to come back as a working viewport,
+        # not as a Python wrapper whose C++ side Qt already deleted.
+        fresh = window.add_tab("viewport", "3D viewport")
+        _settle_pump(qt, 60.0)
+        print("reopen_kind", type(fresh).__name__)
+        print("reopen_is_new", fresh is not tab)
+        print("reopen_canvas", type(fresh.ensure_render_canvas()).__name__)
+        _settle_pump(qt, 60.0)
+        fresh.step(1)
+        _settle_pump(qt, 60.0)
+        reopen_snap = fresh.snapshot()
+        print("reopen_frames", int(reopen_snap["frames"]))
+        print("reopen_attached", _attached())
+        print("reopen_error", (reopen_snap["frame_error"] or "none")[:120])
     print("tops_before", len(qt.topLevelWidgets()))
     print("disposed_before", window.is_disposed())
     app_module.shutdown(window, facade)
@@ -2982,6 +3029,51 @@ class TestCanvasLifetimeProbe(unittest.TestCase):
         self.assert_real_frames(result.stdout)
         self.assert_menu_switches(result.stdout)
         _print_load_evidence(result.stdout)
+
+    @unittest.skipUnless(_has_asset(), "self test asset is not checked out")
+    def test_closing_the_viewport_tab_releases_the_renderer_and_exits_clean(self):
+        """The close-tab dispose gate, on the launch that really holds GPU memory.
+
+        dev1's severe item 3: ``close_tab`` unmounted the dock and left the release to
+        ``deleteLater``, so the viewport's section 9.2 chain (detach the canvas
+        attachment, mark the target destroyed, dispose) never ran -- and the window's own
+        teardown did know that order, which is how the gap stayed invisible for a phase.
+        The in-process gate in ``tests/test_ui_docks.py`` pins the call order against a
+        double; this one pins the only two things a double cannot show: that the live
+        ``ViewerRenderer`` still reports no attached canvas target afterwards, and that
+        the process still exits 0 instead of 139 (or the Windows fast fail code), which
+        is the same hard-abort check the canvas lifetime gate above uses.
+        """
+        result = self._loaded_probe()
+        out = result.stdout
+        self.assert_clean(result)
+        # The renderer the controller built is the object the tab had to release.
+        self.assertNotIn("close_renderer NoneType", out, out)
+        # This build presents bitmaps: the renderer never takes the canvas widget, so
+        # ``frame_source`` is ``render_to_target`` and no external texture view is held
+        # at any point.  The pair is pinned together on purpose -- if a later phase
+        # starts attaching, this fails and the 139 abort risk has to be re-verified.
+        self.assertIn("frame_source render_to_target", out, out)
+        self.assertIn("close_attached_before False", out, out)
+        self.assertIn("close_disposed_before False", out, out)
+        self.assertIn("close_disposed_after True", out, out)
+        self.assertIn("close_attached_after False", out, out)
+        self.assertIn("close_released ViewerRenderer.detach_target,"
+                      "ViewerRenderer.mark_target_destroyed", out, out)
+        self.assertIn("close_canvas none", out, out)
+        self.assertIn("close_cache_cleared True", out, out)
+        self.assertIn("close_dispose_errors none", out, out)
+        self.assertIn("close_close_errors none", out, out)
+        # Reopening is what a person does next: a fresh, alive, drawing viewport.
+        self.assertIn("reopen_is_new True", out, out)
+        self.assertIn("reopen_kind ViewportTab", out, out)
+        self.assertNotIn("reopen_canvas NoneType", out, out)
+        self.assertGreaterEqual(int(_probe_value(out, "reopen_frames")), 1, out)
+        # Same route as before the close, so the reopened tab is also unattached; the
+        # proof it works is the frame count and the empty error field, not this flag.
+        self.assertIn("reopen_attached False", out, out)
+        self.assertIn("reopen_error none", out, out)
+        self.assertNotIn("Traceback", out, out)
 
     def assert_menu_switches(self, out: str) -> None:
         """Every derived submenu entry exists as an action and really switches.

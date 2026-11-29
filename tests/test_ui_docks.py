@@ -604,6 +604,212 @@ class TestMainWindow(unittest.TestCase):
         self.fail("no menu named {0}".format(title))
 
 
+class _ReleaseSource(FakeRenderer):
+    """A frame source that records every release step the UI asks for, in order.
+
+    It is a :class:`FakeRenderer` so the viewport keeps treating it as the renderer it
+    was handed; the three release steps are the ones CONTRACT.md section 9.2 names, and
+    the log is what makes the *order* assertable instead of assumed.
+    """
+
+    def __init__(self, log: list) -> None:
+        FakeRenderer.__init__(self)
+        self.log = log
+
+    def detach_target(self) -> None:
+        self.log.append("detach_target")
+
+    def mark_target_destroyed(self) -> None:
+        self.log.append("mark_target_destroyed")
+
+    def dispose(self) -> None:
+        self.log.append("dispose")
+        FakeRenderer.dispose(self)
+
+
+class _RaisingPanel(QWidget):
+    """A panel whose release step fails, for the case that must not be swallowed."""
+
+    def __init__(self, parent=None) -> None:
+        QWidget.__init__(self, parent)
+        self.dispose_calls = 0
+
+    def dispose(self) -> None:
+        self.dispose_calls += 1
+        raise RuntimeError("release refused")
+
+
+class _ReleasePanel(QWidget):
+    """A panel that only has to say it was disposed, for the title bar close path."""
+
+    def __init__(self, log: list) -> None:
+        QWidget.__init__(self)
+        self.log = log
+        self.released = False
+
+    def dispose(self) -> None:
+        self.log.append("dispose")
+        self.released = True
+
+
+class TestTabDisposal(unittest.TestCase):
+    """Closing a tab has to release what that tab owns, not just its layout slot.
+
+    Phase 4 left this open and dev1's review named it (severe item 3): ``close_tab``
+    unmounted the dock and handed the widget to Qt's deferred delete, so the viewport's
+    own release chain -- detach the canvas attachment, mark the target destroyed, then
+    dispose -- never ran.  A rendercanvas deleted while a renderer still holds its
+    texture is the phase 2 exit code 139, and the window teardown path already knew the
+    right order; only the close-tab path skipped it.  These tests pin the order, the
+    dispose markers, the reuse of a closed kind, and the rule that a release which
+    raises is recorded instead of passed over.
+    """
+
+    def setUp(self):
+        self.app = _app()
+        self.settings = _fresh_settings()
+        self.controller = FakeController(12)
+        self.window = MainWindow(controller=self.controller,
+                                 settings=self.settings,
+                                 restore_layout=False)
+        self.log: list = []
+        self.window.resize(900, 600)
+        self.window.show()
+        _pump()
+
+    def tearDown(self):
+        self.window.dispose()
+        self.settings.clear()
+        self.settings.sync()
+        _pump()
+        _destroy(self.window)
+
+    def _viewport_id(self) -> str:
+        ids = self.window.docks.find_by_kind("viewport")
+        self.assertTrue(ids, self.window.tab_ids())
+        return ids[0]
+
+    def test_closing_the_viewport_tab_runs_the_documented_release_order(self):
+        renderer = _ReleaseSource(self.log)
+        self.window.set_renderer(renderer)
+        tab = self.window.viewport_tab()
+        canvas = tab.ensure_render_canvas()
+        self.assertIsNotNone(canvas, tab.canvas_error())
+        _pump()
+        self.log.clear()
+        tab_id = self._viewport_id()
+
+        self.assertTrue(self.window.close_tab(tab_id))
+        _pump(8)
+        _flush_deletes()
+        _pump(2)
+
+        # detach before the widget can go away, the destroyed mark after it, dispose last.
+        self.assertEqual(self.log,
+                         ["detach_target", "mark_target_destroyed", "dispose"],
+                         "the close path did not run the section 9.2 release chain")
+        self.assertTrue(renderer.disposed, "the renderer outlived the tab it drew for")
+        self.assertEqual(renderer.dispose_count, 1, self.log)
+        self.assertTrue(tab.is_disposed(), self.log)
+        self.assertIsNone(tab.canvas(), "the closed tab still points at a canvas")
+        self.assertFalse(shiboken6.isValid(tab),
+                         "the closed viewport panel survived the close")
+        self.assertIsNone(self.window.viewport_tab(),
+                          "the shell still caches a panel it has released")
+        self.assertEqual(self.window.tab_ids(), [], self.window.tab_titles())
+        self.assertEqual(self.window.dispose_errors(), [], self.window.snapshot())
+        self.assertEqual(self.window.docks.close_errors(), [])
+
+    def test_a_closed_viewport_reopens_as_a_fresh_panel(self):
+        """Re-adding a closed kind must rebuild, never re-mount the deleted widget.
+
+        ``_ensure_viewport`` hands back the cached tab, so a cache that outlives the
+        close is a wrapper whose C++ side is gone: the next View menu click would raise
+        inside Qt instead of showing a viewport again.
+        """
+        tab_id = self._viewport_id()
+        first = self.window.viewport_tab()
+        self.assertTrue(self.window.close_tab(tab_id))
+        _pump(8)
+        _flush_deletes()
+        _pump(2)
+        self.assertFalse(shiboken6.isValid(first))
+
+        content = self.window.add_tab("viewport", "3D viewport")
+        _pump(4)
+
+        self.assertIsNot(content, first)
+        self.assertIsInstance(content, ViewportTab)
+        self.assertTrue(shiboken6.isValid(content))
+        self.assertFalse(content.is_disposed())
+        self.assertIs(self.window.viewport_tab(), content)
+        self.assertEqual(len(self.window.docks.find_by_kind("viewport")), 1,
+                         self.window.docks.tab_ids())
+        canvas = content.ensure_render_canvas()
+        _pump(2)
+        self.assertIsNotNone(canvas, content.canvas_error())
+        self.assertEqual(self.window.dispose_errors(), [], self.window.snapshot())
+
+    def test_the_title_bar_close_releases_the_same_way(self):
+        """Qt's own close button has to reach the same handler as ``close_tab``.
+
+        The button emits ``QDockWidget.closed``, which the manager turns into a
+        ``close_tab`` call; a release step hung only on the shell's method would leak
+        for every user who clicks the X on the tab.
+        """
+        panel_widget = _ReleasePanel(self.log)
+        tab_id = self.window.docks.add_tab("probe", "Panel X", panel_widget,
+                                           tab_id="probe:1")
+        _pump()
+        panel = self.window.docks.panel(tab_id)
+        self.log.clear()
+
+        panel.close()
+        _pump(8)
+
+        self.assertNotIn(tab_id, self.window.docks.tab_ids())
+        self.assertEqual(self.log, ["dispose"],
+                         "the title bar close skipped the panel's release step")
+        self.assertTrue(panel_widget.released)
+
+    def test_a_release_that_raises_is_recorded_not_swallowed(self):
+        """Requirement 1.2: the blanket ``except Exception: pass`` is gone.
+
+        A panel whose ``dispose()`` raises is a real defect, and hiding it is what made
+        the leak unreportable.  Teardown still finishes -- the layout has to lose the
+        panel either way -- but the failure is named, once, in the window's own report.
+        """
+        panel = _RaisingPanel()
+        tab_id = self.window.docks.add_tab("viewport", "Bad panel", panel,
+                                           tab_id="probe:2")
+        _pump()
+
+        self.assertTrue(self.window.close_tab(tab_id))
+        _pump(4)
+
+        self.assertEqual(panel.dispose_calls, 1)
+        errors = self.window.dispose_errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("dispose _RaisingPanel failed", errors[0], errors)
+        self.assertIn("release refused", errors[0], errors)
+        self.assertTrue(errors[0].isascii(), errors)
+        self.assertNotIn(tab_id, self.window.docks.tab_ids(),
+                         "a failed release must not leave the panel mounted")
+        self.assertIn("dispose_errors", self.window.snapshot())
+        self.assertEqual(self.window.snapshot()["dispose_errors"], errors)
+
+    def test_closing_a_tab_without_a_release_step_is_not_an_error(self):
+        """Plain widgets are a documented shape, so silence here is the assertion."""
+        plain = QWidget()
+        tab_id = self.window.docks.add_tab("hierarchy", "Plain", plain,
+                                            tab_id="probe:3")
+        _pump()
+        self.assertTrue(self.window.close_tab(tab_id))
+        _pump(6)
+        self.assertEqual(self.window.dispose_errors(), [])
+        self.assertEqual(self.window.docks.close_errors(), [])
+
+
 # ---------------------------------------------------------------------------
 # hierarchy graph
 # ---------------------------------------------------------------------------
