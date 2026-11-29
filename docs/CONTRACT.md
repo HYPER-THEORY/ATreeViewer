@@ -35,7 +35,8 @@ ATreeViewer/
       offscreen.py         offscreen target used by CLI and tests
     ui/                    [owner: dev3] Qt widgets
       __init__.py
-      theme.py             palette, QSS, square (no rounded) controls
+      theme.py             palette, QSS, square (no rounded) controls,
+                           accent color #00E5A0 on black and white
       main_window.py       QMainWindow, docks, menus, layout persistence
       hierarchy_graph.py   2D node graph tab (zoom, pan, pick, multi-select)
       representation_picker.py  dropdown listing representations of a node
@@ -213,6 +214,34 @@ class Geometry:
 `unpack_brick(mask0, mask1, pm0, pm1) -> (origin(3,) int32, block_max(3,) int32,
 voxel_offsets (K,3) uint8)` and be usable on numpy batches, not only scalars.
 
+```python
+@dataclass
+class MaterialParams:
+    name: str                    # the USD material path stored in the file
+    base_color_map: str | None   # None until the user picks a file; never guessed
+    normal_map: str | None       # None until the user picks a file; never guessed
+    alpha_clip: float = 0.333
+    double_sided: bool | None = None
+    # None means "derive once at load": true when the material name contains
+    # "twosided" case insensitively, false otherwise. The UI shows the resolved
+    # value and may override it.
+
+class MaterialTable:
+    def __init__(self, names: list[str])
+    def get(self, index: int) -> MaterialParams
+    def set_map(self, index: int, kind: str, path: str | None) -> None  # "bc"|"normal"
+    def set_alpha_clip(self, index: int, value: float) -> None
+    def set_double_sided(self, index: int, value: bool) -> None
+    def to_dict(self) -> dict
+    def save(self, path: str) -> None      # JSON preset, ASCII
+    def load(self, path: str) -> None
+```
+
+Map conventions: base color map RGB is color and A is opacity; normal map RG is
+the normal XY in `-1..1`, Z is reconstructed as `sqrt(saturate(1 - x*x - y*y))`,
+BA is ignored. A missing map degrades to a constant white base color and to
+vertex normals, it is never an error.
+
 ## 4. render public API (dev2)
 
 ```python
@@ -220,6 +249,9 @@ VisChannel: str constants in channels.py
   "shade", "vertex_normal", "vertex_tangent", "vertex_color",
   "uv0", "uv1", "uv2", "uv3", "base_color", "detailed_normal"
 available_channels(res: AtreeResource) -> list[str]   # hides what the asset lacks
+voxel_backends() -> list[str]      # ["boxes", "compute"]
+debug_layers() -> list[str]        # ["bvh_box", "lod_sphere", "cluster_bounds",
+                                   #  "mip_label", "selection_hull"]
 
 device.py
   get_device() -> (adapter, device, queue)   # cached process-wide
@@ -236,6 +268,10 @@ renderer.py
       def set_items(self, items: list[RenderItem]) -> None
       def set_camera(self, view: np.ndarray, proj: np.ndarray, eye: np.ndarray) -> None
       def set_channel(self, name: str) -> None
+      def set_vertex_color_mode(self, mode: str) -> None   # "raw" | "semantic"
+      def set_voxel_backend(self, backend: str) -> None    # "boxes" | "compute"
+      def voxel_backend(self) -> str
+      def set_debug_layers(self, layers: dict) -> None     # {layer_name: bool}
       def set_materials(self, table: MaterialTable) -> None
       def render(self) -> float          # milliseconds of the last frame
       def last_frame_ms(self) -> float
@@ -250,15 +286,43 @@ renderer.py
 ```
 
 Background is a linear vertical gradient, `#bdc3c7` at the top to `#2c3e50` at
-the bottom. Alpha clip default 0.333 applies to the base color alpha of the
-material and the voxel color alpha when that channel is selected. Voxel
-rendering is box expansion per occupied voxel through the standard triangle
-pipeline, one instanced draw per cluster, geometry generation isolated behind
-`voxel_boxes(geo) -> positions, indices` in `render/voxel.py` so a Nanite-style
-software rasterizer can replace it later. Mesh path uses indexed triangles with
-`uint32` indices. Everything the renderer needs is uniform/storage-buffer
-driven; no dependency on Qt, and `offscreen.py` must render into a texture and
-return a `(H,W,4) uint8` numpy array without any window.
+the bottom.
+
+Channel semantics that are fixed by the decisions round:
+- Channels are mutually exclusive, `shade` is the default; no channel stacking.
+- Alpha clip (default 0.333) applies **only** to the channels that sample a
+  material map, `base_color` and `detailed_normal`. `vertex_normal`,
+  `vertex_tangent`, `vertex_color` and `uv0..uv3` must ignore clipping so they
+  stay fully visible.
+- UV channels: `r = uv.x`, `g = uv.y`, `b = 0`, multiplied by a checkerboard
+  derived from `fract(uv * k)` with `k` a named constant, so overlapping and
+  stretched UV regions are visible. UV1..UV3 use the same formula.
+- `vertex_color` has a sub-mode set through `set_vertex_color_mode`: `raw` shows
+  the stored RGBA as is, `semantic` treats `a` as the NDF anisotropy of the
+  voxel builder and shows it separately from the color.
+- LOD is fully manual: whatever representation the UI picked is drawn. The
+  renderer must not cull by `lod_error`; the field stays in the uniform only for
+  a future automatic pass.
+
+Voxel rendering has two switchable backends behind `set_voxel_backend`:
+- `boxes`, the default: box expansion per occupied voxel through the standard
+  triangle pipeline, one instanced draw per cluster, isolated in
+  `voxel_boxes(geo) -> positions, indices` in `render/voxel.py`.
+- `compute`: the middle tier Nanite analogue in `render/voxel_compute.py`, a
+  compute pass that writes voxels into screen cells with a color and depth cell
+  buffer, plus basic cluster level culling and an indirect draw. No four layer
+  depth buffer, no HZB occlusion, no stencil tricks. Both backends must produce
+  the same set of visible channels.
+
+The viewport also draws an optional debug overlay through `set_debug_layers`,
+layered line and point geometry for the BVH box, the LOD sphere, per cluster
+bounds, mip level labels and the currently selected nodes; it must not depend on
+the voxel backend in use.
+
+Mesh path uses indexed triangles with `uint32` indices. Everything the renderer
+needs is uniform/storage-buffer driven; no dependency on Qt, and `offscreen.py`
+must render into a texture and return a `(H,W,4) uint8` numpy array without any
+window.
 
 ## 5. ui public API (dev3)
 
@@ -273,15 +337,41 @@ class MainWindow(QMainWindow):
 ```
 
 Selection model rules:
-- Left click selects one node, Ctrl+click toggles, rubber band or Shift+drag
+- The graph is a `QGraphicsScene` / `QGraphicsView` showing the BVH node tree,
+  node 0 as root, with leaf or internal, `mip_level`, `lod_error`, instance or
+  part id and the representation count inside each rectangular node box.
+- Left click selects one node, Ctrl+click toggles, Shift+drag or rubber band
   adds. Selecting a node never clears the 3D view.
-- A selected node with more than one representation shows a dropdown anchored to
-  the node with all its representations, default entry is the finest voxel level
-  when the node has voxels, otherwise the mesh.
-- Every (node, chosen representation) pair is visible independently and is sent
-  to the renderer as one RenderItem.
-- Hierarchy graph: wheel = zoom, middle drag = pan, left drag on background =
-  pan or rubber band, left click = pick.
+- A selected node with more than one representation shows a dropdown **inline,
+  anchored next to that node** (viewport overlay or `setIndexWidget`), listing
+  all its representations; default entry is the finest voxel level when the node
+  has voxels, otherwise the mesh. The dropdown must follow the node when the
+  graph is zoomed or panned.
+- Selection state is a map `node -> RepresentationId`; every pair is visible
+  independently and is sent to the renderer as one RenderItem. Deselecting
+  removes only that node's item.
+
+Input bindings, identical between the two tabs:
+- Wheel zooms (graph zooms around the cursor, viewport dollies in and out).
+- Middle drag pans (graph pans the scene, viewport pans the camera target).
+- Left drag pans the graph background, or orbits the viewport camera.
+- Right click opens a context menu; `Alt` + left drag is a pan fallback.
+- Viewport starts fitted to the asset bounds with up `+Y`, target at the bounds
+  center and distance equal to the bounds diagonal times 1.7.
+
+Rendering control rules:
+- One `.atree` per window; loading a new file replaces the current resource and
+  keeps the dock layout.
+- Load runs on a background thread. The graph may be built as soon as nodes and
+  instances are known, cluster geometry decodes lazily on selection, and the UI
+  reports a loading state instead of blocking.
+- Frame requests stop 400 ms after the last change of camera, selection,
+  channel, material or size. A menu switch forces continuous rendering, and the
+  overlay reports the idle state so a test can assert the stop.
+- The overlay shows `last_frame_ms`, which is CPU wall clock around submit, and
+  the active channel name.
+- The overlay exposes the voxel backend switch and the debug layer toggles from
+  section 4, plus the `raw` / `semantic` vertex color sub-mode.
 
 Qt must be importable with `QT_QPA_PLATFORM=offscreen`, and all widgets must be
 constructible without a loaded asset.
@@ -296,7 +386,9 @@ Grammar (case sensitive, whitespace separated, quoted strings allowed):
 
 ```
 ping
-load <path>
+load <path>                # blocks until the header and node arrays are ready
+load_async <path>          # returns at once, ready is reported by info
+wait [timeout_s]           # block until a pending async load finishes
 info
 nodes [limit]
 representations <node>
@@ -304,11 +396,16 @@ select <node...>            # empty list clears
 unselect <node...>
 pick <representation-label-or-index>
 channel <name>
+vertex_color <raw|semantic>
+voxel_backend <boxes|compute>
+debug <layer|all|none> <on|off>
 camera fit|orbit <dx> <dy>|pan <dx> <dy>|zoom <delta>
 render <width> <height> [png_path]
 material list
 material <index> map <bc|normal> <path>
+material <index> clear_map <bc|normal>
 material <index> alpha_clip <value>
+material <index> double_sided <on|off>
 tab new <hierarchy|viewport|material> [title]
 tab list
 tab hide <index> | show <index>
@@ -337,13 +434,15 @@ message. Any output that is not part of the envelope goes to stderr.
 - No global mutable singletons except `render/device.get_device()`.
 - Dependencies: PySide6, wgpu, rendercanvas, numpy, Pillow, lz4. Test code may
   not import pytest; use `unittest` plus `tests/selftest.py`.
-- `lz4` import strategy: `atreeviewer/_deps.py` (owner dev1) exports
-  `ensure_lz4()` and `assets_dir()`. `ensure_lz4()` tries `import lz4.frame`, and
-  on failure inserts, in order, the directory in `ATREEVIEWER_PYDEPS` and every
+- `lz4` import strategy: `lz4 4.4.5` is installed in the Python 3.13 global
+  environment, approved by the user, so a plain `import lz4.frame` works.
+  `atreeviewer/_deps.py` (owner dev1) still exports `ensure_lz4()` and
+  `assets_dir()`. `ensure_lz4()` tries `import lz4.frame`, and on failure inserts,
+  in order, the directory in `ATREEVIEWER_PYDEPS` and every
   `<ancestor>/cache/pydeps` found by walking up from the package directory, then
   retries; if it still fails it raises `AtreeIoError` telling the user to run
-  `pip install lz4`. Never install packages into the system interpreter without
-  the user approving it.
+  `pip install lz4`. Keep the fallback, and do not install anything else into the
+  system interpreter without the user approving it.
 - `assets_dir()` returns, in order, `ATREEVIEWER_ASSETS` if set, else the first
   existing `assets/yoshino_cherry_01` found while walking up from the package
   directory (worktrees are nested under the repository root, so this resolves),
