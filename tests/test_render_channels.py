@@ -17,6 +17,9 @@ The pixel expectations are derived from the formulas documented in
 channel can only be checked by geometry (the uvN checkerboard period) the test
 recomputes the analytic result rather than comparing against a stored image, so
 there are no golden files and no tolerance drift.
+
+The whole ``shaders/`` directory is pinned by name here, so a new ``.wgsl`` file
+has to be added to that list on purpose; ``debug.wgsl`` joined it with the overlay.
 """
 
 from __future__ import annotations
@@ -41,7 +44,10 @@ if _ROOT not in sys.path:
 from atreeviewer.render import _fake, camera_util, channels, offscreen  # noqa: E402
 from atreeviewer.render import device as device_util  # noqa: E402
 from atreeviewer.render.geometry import VERTEX_STRIDE, RenderItem  # noqa: E402
-from atreeviewer.render.materials_gpu import DEFAULT_ALPHA_CLIP  # noqa: E402
+from atreeviewer.render.materials_gpu import (  # noqa: E402
+    DEFAULT_ALPHA_CLIP,
+    MaterialLibrary,
+)
 from atreeviewer.render import renderer as renderer_module  # noqa: E402
 from atreeviewer.render.renderer import ShaderCompileError, ViewerRenderer  # noqa: E402
 from atreeviewer.render.voxel import (  # noqa: E402
@@ -83,6 +89,7 @@ def setUpModule():
         _STATE["skip"] = "no wgpu device: %s" % reason
         return
     renderer = ViewerRenderer(device, "rgba8unorm", WIDTH, HEIGHT)
+    _STATE["device"] = device
     _STATE["renderer"] = renderer
     _STATE["skip"] = None
 
@@ -1222,6 +1229,7 @@ class RenderChannelTest(unittest.TestCase):
             [
                 "background.wgsl",
                 "common.wgsl",
+                "debug.wgsl",
                 "mesh.wgsl",
                 "voxel.wgsl",
                 "voxel_compute.wgsl",
@@ -1236,6 +1244,30 @@ class RenderChannelTest(unittest.TestCase):
             except UnicodeDecodeError as exc:
                 self.fail("%s is not pure ASCII at byte %d" % (name, exc.start))
             self.assertIn(b"@", raw, "%s declares no bindings" % name)
+        # The overlay shader is the newest member of the set, and debug_overlay.py
+        # builds its pipelines against this exact text: both vertex and both fragment
+        # entry points, the four vertex attributes and the three private bindings.
+        with open(os.path.join(shader_dir, "debug.wgsl"), "rb") as handle:
+            debug_source = handle.read().decode("ascii")
+        for want in (
+            "fn vs_lines(",
+            "fn vs_labels(",
+            "fn fs_lines(",
+            "fn fs_labels(",
+            "fn anchor_pixel(",
+            "fn pixel_to_clip(",
+            "@group(0) @binding(0)",
+            "@group(1) @binding(0)",
+            "@group(1) @binding(1)",
+            "@group(1) @binding(2)",
+            "@location(0) corner",
+            "@location(1) anchor",
+            "@location(2) color",
+            "@location(3) uv",
+        ):
+            self.assertIn(want, debug_source, "debug.wgsl is missing %s" % want)
+        self.assertEqual(debug_source.count("@vertex"), 2)
+        self.assertEqual(debug_source.count("@fragment"), 2)
 
     # -- artifacts --------------------------------------------------------
 
@@ -1427,6 +1459,196 @@ class RenderChannelTest(unittest.TestCase):
         self.assertGreater(decode_ms, 0.0)
         self.assertGreater(bind_ms, 0.0)
         _STATE["material_timing"] = (decode_ms, bind_ms, first)
+
+
+class MaterialReadingTest(unittest.TestCase):
+    """Contract 9.5 material reading: the real table shape and the two sided chain.
+
+    ``atreeviewer.core.materials.MaterialTable`` is not iterable: it offers
+    ``len(table)``, ``params(index)`` and a ``names`` list. Reading it with
+    ``list(table)`` produced an empty material list, which looks exactly like an
+    asset without textures. One reader, ``channels.material_entries``, now knows
+    every shape, and two sided resolves as resolved field, then an older spelling,
+    then the material name rule of decision 15, then the renderer wide fallback.
+    """
+
+    def setUp(self):
+        if not _runnable(None):
+            self.skipTest(_STATE.get("skip", "no device"))
+
+    def test_core_table_is_read_without_being_iterable(self):
+        from atreeviewer.core.materials import MaterialParams, MaterialTable
+
+        table = MaterialTable(
+            ["/Tree/Materials/Bark", "/Tree/Materials/Leaf_TwoSided"],
+            [
+                MaterialParams(
+                    base_color_map_path="textures/bark.png", alpha_clip=0.25
+                ),
+                MaterialParams(normal_map_path="textures/leaf_n.png"),
+            ],
+        )
+        with self.assertRaises(TypeError):
+            list(table)
+        entries = channels.material_entries(table)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(
+            [entry["name"] for entry in entries],
+            ["/Tree/Materials/Bark", "/Tree/Materials/Leaf_TwoSided"],
+        )
+        self.assertEqual(entries[0]["base_color_map_path"], "textures/bark.png")
+        self.assertIsNone(entries[0]["normal_map_path"])
+        self.assertEqual(entries[1]["normal_map_path"], "textures/leaf_n.png")
+        self.assertEqual(entries[0]["alpha_clip"], 0.25)
+        self.assertEqual(entries[1]["alpha_clip"], DEFAULT_ALPHA_CLIP)
+        # No dev1 field yet, so decision 15 answers through the name.
+        self.assertFalse(entries[0]["double_sided"])
+        self.assertTrue(entries[1]["double_sided"])
+
+    def test_resolved_field_beats_the_name_rule(self):
+        rows = channels.material_entries(
+            [
+                {"name": "/M/Tileable_TwoSided_Material", "double_sided": False},
+                {"name": "/M/Bark", "double_sided": True},
+                {"name": "/M/Bark", "two_sided": True},
+                {"name": "/M/Bark", "is_two_sided": True},
+                {"name": "/M/Bark"},
+            ]
+        )
+        self.assertEqual(
+            [row["double_sided"] for row in rows], [False, True, True, True, False]
+        )
+
+    def test_table_without_an_answer_leaves_it_undetermined(self):
+        rows = channels.material_entries([{"alpha_clip": 0.5}])
+        self.assertEqual(len(rows), 1)
+        self.assertIsNone(rows[0]["double_sided"], "a name was invented for the rule")
+        self.assertEqual(rows[0]["alpha_clip"], 0.5)
+        self.assertEqual(
+            channels.material_entries(None), [], "an absent table is not a material"
+        )
+        self.assertEqual(channels.material_entries([]), [])
+
+    def test_library_sync_reads_the_core_table(self):
+        from atreeviewer.core.materials import MaterialParams, MaterialTable
+
+        table = MaterialTable(
+            ["/Tree/Materials/Bark", "/Tree/Materials/Leaf_TwoSided"],
+            [
+                MaterialParams(alpha_clip=0.4),
+                MaterialParams(base_color_map_path="missing/leaf.png"),
+            ],
+        )
+        library = MaterialLibrary(_STATE["device"])
+        try:
+            entries = library.sync(table)
+            self.assertEqual(len(entries), 2, "the core table uploaded no materials")
+            self.assertEqual(entries[0].alpha_clip, 0.4)
+            self.assertFalse(entries[0].has_base_color_map)
+            self.assertTrue(entries[1].two_sided, "the name rule was ignored")
+            self.assertEqual(entries[1].index, 1)
+            self.assertTrue(
+                any("base_color map missing" in note for note in library.notes),
+                library.notes,
+            )
+            self.assertEqual(library.entry(1).name, "/Tree/Materials/Leaf_TwoSided")
+        finally:
+            library.dispose()
+
+    def test_global_two_sided_is_a_fallback_not_an_override(self):
+        silent = [{"alpha_clip": DEFAULT_ALPHA_CLIP}, {"name": "/M/Leaf_TwoSided"}]
+        library = MaterialLibrary(_STATE["device"])
+        try:
+            off = library.sync(silent, two_sided=False)
+            self.assertEqual(
+                [entry.two_sided for entry in off], [False, True],
+                "the fallback reached a row that declares its own answer",
+            )
+            on = library.sync(silent, two_sided=True)
+            self.assertEqual([entry.two_sided for entry in on], [True, True])
+            self.assertFalse(on[0].two_sided_declared)
+            self.assertTrue(on[1].two_sided_declared)
+            self.assertTrue(
+                any("global default on" in note for note in library.notes),
+                library.notes,
+            )
+            # Flipping the default re packs only the silent rows, no re decode.
+            counters = library.counters()
+            self.assertTrue(library.set_two_sided_default(False))
+            self.assertFalse(on[0].two_sided)
+            self.assertTrue(on[1].two_sided, "a declared material was overridden")
+            self.assertEqual(library.counters(), counters, "textures were re decoded")
+            self.assertFalse(library.set_two_sided_default(False))
+            stats = library.stats()
+            self.assertEqual(stats["two_sided_declared"], 1)
+            self.assertEqual(stats["two_sided_fallback"], 1)
+            self.assertFalse(stats["two_sided_default"])
+            for key in ("name", "index", "two_sided", "two_sided_declared"):
+                self.assertTrue(hasattr(on[1], key), "MaterialEntry lacks %s" % key)
+        finally:
+            library.dispose()
+
+    def test_two_sided_reaches_the_pixels(self):
+        """A back facing quad is culled unless the material says two sided."""
+        renderer = _STATE["renderer"]
+        aspect = float(WIDTH) / float(HEIGHT)
+        plane = _fake.uv_plane_geometry(cluster=10, half_x=aspect, half_y=1.0)
+        # A half turn about X: the normal points away from the camera and the screen
+        # winding reverses, so every triangle of the quad is a back face.
+        flip = np.diag([1.0, -1.0, -1.0, 1.0]).astype(np.float32)
+        item = RenderItem(
+            geo=renderer.geometry_cache.upload(plane, flip), node=10, cluster=10
+        )
+        front = render_plane("shade", background=False)
+        single = render_plane(
+            "shade", background=False, items=[item],
+            materials=_fake.material_table(count=1, two_sided=False),
+        )
+        double = render_plane(
+            "shade", background=False, items=[item],
+            materials=_fake.material_table(count=1, two_sided=True),
+        )
+        front_pixels = int(np.count_nonzero(front[..., 3] > 0))
+        single_pixels = int(np.count_nonzero(single[..., 3] > 0))
+        double_pixels = int(np.count_nonzero(double[..., 3] > 0))
+        print(
+            "two sided culling: front %d px, back single sided %d px, "
+            "back two sided %d px" % (front_pixels, single_pixels, double_pixels)
+        )
+        self.assertGreater(front_pixels, WIDTH * HEIGHT * 0.9)
+        self.assertEqual(single_pixels, 0, "a culled back face still painted")
+        self.assertGreater(double_pixels, WIDTH * HEIGHT * 0.9)
+
+    def test_renderer_two_sided_default_reaches_a_silent_material(self):
+        renderer = _STATE["renderer"]
+        aspect = float(WIDTH) / float(HEIGHT)
+        plane = _fake.uv_plane_geometry(cluster=10, half_x=aspect, half_y=1.0)
+        flip = np.diag([1.0, -1.0, -1.0, 1.0]).astype(np.float32)
+        item = RenderItem(
+            geo=renderer.geometry_cache.upload(plane, flip), node=10, cluster=10
+        )
+        silent = [{"alpha_clip": DEFAULT_ALPHA_CLIP}]
+        try:
+            renderer.set_two_sided(False)
+            hidden = render_plane("shade", background=False, items=[item],
+                                  materials=silent)
+            renderer.set_two_sided(True)
+            shown = render_plane("shade", background=False, items=[item],
+                                 materials=silent)
+            self.assertEqual(int(np.count_nonzero(hidden[..., 3] > 0)), 0)
+            self.assertGreater(
+                int(np.count_nonzero(shown[..., 3] > 0)), WIDTH * HEIGHT * 0.9,
+                "the global fallback never reached the pipeline",
+            )
+            # Turning the default off has to re pack without a new table, which is
+            # what set_two_sided_default is for.
+            renderer.set_two_sided(False)
+            renderer.render()
+            again = renderer.read_pixels()
+            self.assertEqual(int(np.count_nonzero(again[..., 3] > 0)), 0)
+        finally:
+            renderer.set_two_sided(False)
+            render_plane("shade", background=True, items=[])
 
 
 class RenderTargetLifecycleTest(unittest.TestCase):

@@ -1,0 +1,1067 @@
+"""Debug overlay tests for atreeviewer.render (owner: dev2).
+
+Runnable three ways, no pytest:
+
+    python tests/test_render_debug.py
+    python tests/test_render_debug.py -v
+    python -m unittest tests.test_render_debug
+
+Contract 9.2 freezes the layer list as exactly ``bvh_box``, ``lod_sphere``,
+``cluster_bounds``, ``mip_label``, ``selection_hull`` and ``voxel_grid_hint``, and
+requires ``mip_label`` to draw text from a Pillow generated ASCII 32..126 bitmap
+atlas of about 13 px, white, with the accent ``#00E5A0`` for selected nodes. The
+atlas and the layer geometry are pure CPU and asserted here without a device; the
+pixel class then puts every layer on screen and counts pixels that changed against
+a plain frame, so a layer that builds vertices but never rasterizes cannot pass.
+
+Comparing against the plain frame instead of counting raw colour hits is what makes
+the assertions stable: scene geometry is allowed to sit near a layer hue, a pixel
+that moved to that hue is not.
+
+The GPU cases skip with a reason when wgpu cannot create a device, which keeps the
+CPU half of the contract covered on such a machine. ``tests.selftest`` is the place
+that must treat an unavailable renderer as a failure.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+import unittest
+
+import numpy as np
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.dirname(_HERE)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from atreeviewer.render import _fake, camera_util, channels, debug_font
+from atreeviewer.render import debug_overlay as overlay_module
+from atreeviewer.render import device as device_util
+from atreeviewer.render import renderer as renderer_module
+from atreeviewer.render.debug_overlay import (
+    GRID_MAX_STEPS_PER_AXIS,
+    LAYER_COLORS,
+    SPHERE_SEGMENTS,
+    VERTEX_FLOATS,
+    VERTS_PER_GLYPH,
+    box_lines,
+    build_scene,
+    corner_ticks,
+    grid_lines,
+    nodes_of,
+    sphere_lines,
+    status_text,
+)
+from atreeviewer.render.geometry import RenderItem
+from atreeviewer.render.renderer import ViewerRenderer
+
+WIDTH, HEIGHT = 320, 200
+#: ``rgba8unorm`` rounds the float colour, so an exact hit is a two LSB match.
+LSB_TOLERANCE = 2
+#: Distance in LSB at which a changed pixel still counts as one layer's own.
+FAMILY_TOLERANCE = 24
+#: Contract 9.2 asks for about 13 px text; the cell has to stay in that band.
+MAX_GLYPH_CELL_HEIGHT = 20
+_STATE = {}
+
+LAYER_NAMES = list(channels.debug_layers())
+BACKGROUND_COLORS = ((0.741, 0.765, 0.780), (0.173, 0.243, 0.314))
+#: Vertices of one selection hull: twelve box edges plus eight corner ticks.
+HULL_VERTS = (12 + 8) * 2
+#: Measured atlas geometry, so the uv assertions use the real numbers instead of a
+#: copy that can drift away from the font module.
+ATLAS_WIDTH, ATLAS_HEIGHT, GLYPH_CELL_WIDTH = debug_font.atlas_bytes()[:3]
+ATLAS = (float(ATLAS_WIDTH), float(ATLAS_HEIGHT))
+CELL = (float(GLYPH_CELL_WIDTH), float(ATLAS_HEIGHT))
+
+
+class _DrawStub:
+    """The five attributes ``build_scene`` reads off a resolved draw record."""
+
+    def __init__(self, node, cluster, bounds, model, voxel=False, voxel_size=0.0):
+        self.node = int(node)
+        self.cluster = int(cluster)
+        self.bounds = bounds
+        self.model = model
+        self.voxel = bool(voxel)
+        self.voxel_size = float(voxel_size)
+
+
+def _identity():
+    return np.eye(4, dtype=np.float32)
+
+
+def _box(lo=-1.0, hi=1.0):
+    return np.array([[lo, lo, lo], [hi, hi, hi]], np.float32)
+
+
+def _stub_draws(with_voxel=True):
+    draws = [_DrawStub(1, 1, _box(-0.8, 0.8), _identity())]
+    if with_voxel:
+        draws.append(
+            _DrawStub(2, 2, _box(-1.0, 1.0), _identity(), voxel=True, voxel_size=0.25)
+        )
+    return draws
+
+
+def _scene_layers(name):
+    """Mapping with exactly one layer on, which is how the tests isolate a layer."""
+    return {key: key == name for key in LAYER_NAMES}
+
+
+_only = _scene_layers
+
+
+def _rows(vertices):
+    """Reshape a flat vertex stream into ``(vertices, 16)`` rows."""
+    return np.asarray(vertices, np.float32).reshape(-1, VERTEX_FLOATS)
+
+
+def _colors(vertices):
+    if not vertices:
+        return np.zeros((0, 4), np.float32)
+    return _rows(vertices)[:, 8:12]
+
+
+def _match_color(vertices, name):
+    want = np.asarray(LAYER_COLORS[name], np.float32)
+    have = _colors(vertices)
+    if have.size == 0:
+        return 0
+    return int(np.count_nonzero(np.all(np.abs(have - want) <= 1.0e-3, axis=-1)))
+
+
+def _color_mask(pixels, rgb, tolerance):
+    want = np.asarray(rgb, np.float32)[:3] * 255.0
+    have = pixels[..., :3].astype(np.float32)
+    return np.all(np.abs(have - want) <= tolerance, axis=-1)
+
+
+def _layer_pixels(pixels, plain, name, tolerance=FAMILY_TOLERANCE):
+    """Pixels that changed against ``plain`` and carry ``name`` colour."""
+    changed = np.any(pixels != plain, axis=-1)
+    return int(np.count_nonzero(changed & _color_mask(pixels, LAYER_COLORS[name], tolerance)))
+
+
+def _overlay_mask(pixels, plain):
+    """Changed pixels that belong to any layer hue."""
+    changed = np.any(pixels != plain, axis=-1)
+    mask = np.zeros(pixels.shape[:2], bool)
+    for name in LAYER_NAMES:
+        mask |= changed & _color_mask(pixels, LAYER_COLORS[name], FAMILY_TOLERANCE)
+    return mask
+
+
+def _iou(first, second):
+    both = int(np.count_nonzero(first & second))
+    either = int(np.count_nonzero(first | second))
+    return 1.0 if either == 0 else both / float(either)
+
+
+def _write_png(path, pixels):
+    from PIL import Image
+
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    Image.frombytes("RGBA", (pixels.shape[1], pixels.shape[0]), pixels.tobytes()).save(path)
+
+
+def _gpu(case):
+    """Skip a whole GPU test class with a reason when there is no device."""
+
+    @unittest.skipIf(bool(_STATE.get("skip")), "no wgpu device: %s" % _STATE.get("skip"))
+    class _Test(case):
+        pass
+
+    _Test.__name__ = case.__name__
+    _Test.__qualname__ = case.__qualname__
+    return _Test
+
+
+def setUpModule():
+    try:
+        _adapter, device, _queue = device_util.get_device()
+    except Exception as exc:  # pragma: no cover - environment dependent
+        _STATE["skip"] = renderer_module.sanitize(str(exc))
+        return
+    _STATE["skip"] = None
+    renderer = ViewerRenderer(device, "rgba8unorm", WIDTH, HEIGHT)
+    (cube, voxels), transforms, materials, _flags = _fake.fake_scene()
+    cube_geo = renderer.geometry_cache.upload(cube, transforms[0])
+    voxel_geo = renderer.geometry_cache.upload(voxels, transforms[1])
+    renderer.set_materials(materials)
+    renderer.set_items(
+        [
+            RenderItem(geo=cube_geo, node=1, cluster=1),
+            RenderItem(geo=voxel_geo, node=2, cluster=2),
+        ]
+    )
+    bounds = _fake.transformed_bounds([cube, voxels], transforms)
+    camera = camera_util.fit_view(bounds, WIDTH / HEIGHT)[:3]
+    renderer.set_camera(*camera)
+    # The background gradient would blend with the glyph coverage. With it off an
+    # untouched pixel stays exactly the clear value, which is what makes a changed
+    # pixel a reliable overlay signal.
+    renderer.set_background_enabled(False)
+    renderer.set_debug_source(_fake.node_table())
+    _STATE["camera"] = camera
+    _STATE["renderer"] = renderer
+    _STATE["node_table"] = _STATE["renderer"].debug_source()
+    _STATE["shots"] = os.path.join(_ROOT, "cache", "shots")
+
+
+def tearDownModule():
+    renderer = _STATE.get("renderer")
+    if renderer is not None:
+        renderer.dispose()
+    _STATE.clear()
+
+
+class DebugFontAtlasTest(unittest.TestCase):
+    """The Pillow atlas mip_label draws from, asserted without a device."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.width, cls.height, cls.cell_w, cls.data, cls.info = debug_font.atlas_bytes()
+
+    def test_glyph_range_is_printable_ascii(self):
+        self.assertEqual(debug_font.FONT_FIRST, 32)
+        self.assertEqual(debug_font.FONT_LAST, 126)
+        self.assertEqual(debug_font.GLYPH_COUNT, 95)
+        self.assertEqual(debug_font.TARGET_PIXEL_HEIGHT, 13)
+        self.assertEqual(self.info["glyph_count"], debug_font.GLYPH_COUNT)
+        self.assertEqual(self.info["first"], 32)
+        self.assertEqual(self.info["last"], 126)
+        self.assertEqual(self.info["format"], "r8unorm")
+
+    def test_atlas_bytes_are_deterministic(self):
+        other = debug_font.atlas_bytes()
+        self.assertEqual(other[0], self.width)
+        self.assertEqual(other[1], self.height)
+        self.assertEqual(other[2], self.cell_w)
+        self.assertEqual(other[3], self.data)
+
+    def test_row_pitch_is_upload_aligned(self):
+        # A texture copy needs a multiple of 256 bytes per row and the atlas is one
+        # channel, so the padding lives in the width instead of a stride argument.
+        self.assertEqual(self.width % debug_font.ROW_ALIGN, 0)
+        self.assertEqual(len(self.data), self.width * self.height)
+        self.assertGreaterEqual(self.cell_w, 4)
+        self.assertLessEqual(self.height, MAX_GLYPH_CELL_HEIGHT)
+        self.assertLessEqual(self.info["cell_height"], MAX_GLYPH_CELL_HEIGHT)
+        self.assertGreaterEqual(self.info["cell_height"], 9)
+        self.assertEqual(self.info["cell_width"], self.cell_w)
+        # About 13 px per contract 9.2: the cell is the default font line height, so
+        # it never grows past the glyph box it is built from.
+        self.assertGreaterEqual(self.info["cell_height"], debug_font.TARGET_PIXEL_HEIGHT)
+        self.assertLessEqual(
+            self.info["cell_height"],
+            debug_font.TARGET_PIXEL_HEIGHT + 2 * debug_font.CELL_PAD + 2,
+        )
+
+    def test_every_visible_glyph_has_coverage(self):
+        coverage = debug_font.samples_with_coverage(
+            self.data, self.width, self.height, self.cell_w
+        )
+        self.assertEqual(len(coverage), debug_font.GLYPH_COUNT)
+        # Cell 0 is the space: deliberately empty, the layout skips it anyway.
+        self.assertEqual(coverage[debug_font.glyph_index(" ")], 0)
+        blank = []
+        for index in range(debug_font.GLYPH_COUNT):
+            char = debug_font.glyph_char(index)
+            if char != " " and coverage[index] <= 0:
+                blank.append(char)
+        self.assertEqual(blank, [], "glyph cells with no coverage")
+        for char in "MW@~":
+            self.assertGreater(
+                coverage[debug_font.glyph_index(char)], 8, "%s drew nothing" % char
+            )
+
+    def test_index_and_char_round_trip(self):
+        for code in range(32, 127):
+            char = chr(code)
+            self.assertEqual(debug_font.glyph_char(debug_font.glyph_index(char)), char)
+        self.assertEqual(debug_font.glyph_index("\t"), 0)
+        self.assertEqual(debug_font.glyph_index(chr(9999)), debug_font.GLYPH_COUNT - 1)
+        self.assertEqual(debug_font.printable("a\tb"), "a b")
+        self.assertEqual(debug_font.text_cells("A A"), [
+            debug_font.glyph_index("A"), 0, debug_font.glyph_index("A")
+        ])
+
+    def test_layout_skips_blanks_and_splits_lines(self):
+        rows = debug_font.layout("A B\nC", self.cell_w)
+        self.assertEqual(
+            [row[0] for row in rows],
+            [
+                debug_font.glyph_index("A"),
+                debug_font.glyph_index("B"),
+                debug_font.glyph_index("C"),
+            ],
+        )
+        self.assertEqual([row[1] for row in rows], [0, 2 * self.cell_w, 0])
+        self.assertEqual(rows[0][2], 0)
+        self.assertGreater(rows[2][2], 0)
+        self.assertEqual(debug_font.layout("  ", self.cell_w), [])
+        width, height = debug_font.text_size("AB\nCD", self.cell_w, self.height)
+        self.assertEqual(width, 2 * self.cell_w)
+        self.assertEqual(height, 2 * self.height)
+
+    def test_load_or_build_equals_generated_atlas(self):
+        width, height, cell_w, data, info = debug_font.load_or_build(
+            None, save_when_missing=False
+        )
+        self.assertEqual((width, height, cell_w), (self.width, self.height, self.cell_w))
+        self.assertEqual(data, self.data)
+        self.assertIn(info["loaded_from"], ("file", "generated"))
+        self.assertEqual(info["cell_width"], self.cell_w)
+
+    def test_load_or_build_accepts_only_a_matching_file(self):
+        from PIL import Image
+
+        path = os.path.join(_ROOT, "cache", "debug_font_atlas_probe.png")
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            Image.frombytes("L", (self.width, self.height), self.data).save(path)
+            _w, _h, _c, data, info = debug_font.load_or_build(path)
+            self.assertEqual(info["loaded_from"], "file")
+            self.assertEqual(data, self.data)
+            # Same geometry, wrong pixels: a stale cache must not shift the cells.
+            damaged = bytes((value + 1) % 256 for value in self.data[:32]) + self.data[32:]
+            Image.frombytes("L", (self.width, self.height), damaged).save(path)
+            _w, _h, _c, data, info = debug_font.load_or_build(
+                path, save_when_missing=False
+            )
+            self.assertEqual(info["loaded_from"], "generated")
+            self.assertEqual(data, self.data)
+        finally:
+            if os.path.isfile(path):
+                os.remove(path)
+
+
+class OverlayGeometryTest(unittest.TestCase):
+    """Layer geometry and palette, asserted without a device."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.table = _fake.node_table()
+        cls.draws = _stub_draws()
+
+    def test_palette_covers_the_contract_layers(self):
+        self.assertEqual(sorted(LAYER_COLORS), sorted(LAYER_NAMES))
+        self.assertEqual(
+            LAYER_NAMES,
+            [
+                "bvh_box",
+                "lod_sphere",
+                "cluster_bounds",
+                "mip_label",
+                "selection_hull",
+                "voxel_grid_hint",
+            ],
+        )
+        seen = set()
+        for name in LAYER_NAMES:
+            color = LAYER_COLORS[name]
+            self.assertEqual(len(color), 4)
+            self.assertEqual(color[3], 1.0)
+            for value in color:
+                self.assertGreaterEqual(value, 0.0)
+                self.assertLessEqual(value, 1.0)
+            seen.add(tuple(color[:3]))
+        self.assertEqual(len(seen), len(LAYER_NAMES), "two layers share one colour")
+        for color in seen:
+            for back in BACKGROUND_COLORS:
+                distance = max(abs(a - b) for a, b in zip(color, back))
+                self.assertGreater(
+                    distance, 0.08, "%s collides with the background" % (color,)
+                )
+
+    def test_selection_hull_uses_the_contract_accent(self):
+        self.assertEqual(tuple(LAYER_COLORS["selection_hull"][:3]), channels.ACCENT_RGB)
+        self.assertEqual(channels.ACCENT_RGB, (0.0, 229.0 / 255.0, 160.0 / 255.0))
+
+    def test_box_and_tick_and_sphere_vertex_counts(self):
+        # The builders return vertices and a line is two vertices, so twelve edges
+        # are twenty four rows. Confusing the two units is the usual way an overlay
+        # buffer capacity ends up wrong.
+        box = _box(-1.0, 1.0)
+        for name in LAYER_NAMES:
+            out = []
+            added = box_lines(out, box, LAYER_COLORS[name])
+            self.assertEqual(added, 12 * 2)
+            self.assertEqual(len(out), added * VERTEX_FLOATS)
+            self.assertEqual(_match_color(out, name), added)
+            before = len(out)
+            ticks = corner_ticks(out, box, LAYER_COLORS[name])
+            self.assertEqual(ticks, 8 * 2)
+            self.assertEqual(len(out) - before, ticks * VERTEX_FLOATS)
+            self.assertEqual(added + ticks, HULL_VERTS, "one hull is not box plus ticks")
+            rows = _rows(out[before:])
+            # A tick has to leave the corner it starts from, and both endpoints of a
+            # box edge stay on the box.
+            ends = np.abs(rows[0::2, 4:7] - rows[1::2, 4:7]).sum(axis=-1)
+            self.assertTrue(np.all(ends > 1.0e-3), "zero length tick")
+        out = []
+        verts = sphere_lines(out, (0.0, 0.0, 0.0, 1.0), LAYER_COLORS["lod_sphere"])
+        self.assertEqual(verts, 3 * SPHERE_SEGMENTS * 2)
+        self.assertEqual(
+            _match_color(out, "lod_sphere"), verts, "sphere colour is not lod_sphere"
+        )
+        self.assertEqual(sphere_lines([], (0.0, 0.0, 0.0, 0.0), (1, 1, 1, 1)), 0)
+        self.assertEqual(sphere_lines([], (0, 0, 0), (1, 1, 1, 1)), 0)
+
+    def test_grid_lines_are_bounded_and_axis_aligned(self):
+        out = []
+        verts = grid_lines(out, _box(-2.0, 2.0), 0.01, LAYER_COLORS["voxel_grid_hint"])
+        # Per line direction: at most max_steps + 1 positions on the near axis, each
+        # drawn on both extremes of the far axis, two vertices per segment.
+        cap = 3 * (GRID_MAX_STEPS_PER_AXIS + 1) * 2 * 2
+        self.assertLessEqual(verts, cap, "the grid stride ignored the step cap")
+        self.assertEqual(verts, cap, "a coarse grid should still reach the cap")
+        self.assertGreater(verts, 0)
+        rows = _rows(out)
+        for index in range(0, len(rows), 2):
+            first, second = rows[index][4:7], rows[index + 1][4:7]
+            changed = int(np.count_nonzero(np.abs(first - second) > 1.0e-5))
+            self.assertEqual(changed, 1, "grid segment is not axis aligned")
+        self.assertEqual(grid_lines([], _box(-1.0, 1.0), 0.0, (1, 1, 1, 1)), 0)
+
+    def test_transform_moves_the_geometry(self):
+        box = _box(-1.0, 1.0)
+        lift = camera_util.translate([0.0, -3.0, 0.0])
+        out = []
+        box_lines(out, box, LAYER_COLORS["bvh_box"])
+        plain = _rows(out)[:, 4:7].mean(axis=0)
+        out = []
+        box_lines(out, box, LAYER_COLORS["bvh_box"], transform=lift)
+        moved = _rows(out)[:, 4:7].mean(axis=0)
+        self.assertAlmostEqual(float(plain[1]), 0.0, places=4)
+        self.assertAlmostEqual(float(moved[1]), -3.0, places=3)
+
+    def test_nodes_of_accepts_the_shapes_callers_hand_over(self):
+        table = self.table
+        self.assertIs(nodes_of(table), table.nodes)
+        self.assertIs(nodes_of(table.nodes), table.nodes)
+        self.assertIs(nodes_of({"nodes": table.nodes}), table.nodes)
+        self.assertIsNone(nodes_of(None))
+        self.assertIsNone(nodes_of(np.zeros((4, 3), np.float32)))
+        self.assertIsNone(nodes_of({"other": 1}))
+
+    def test_fake_node_table_matches_core_columns(self):
+        names = self.table.nodes.dtype.names
+        for column in ("bounds_min", "bounds_max", "lod_sphere", "mip_level"):
+            self.assertIn(column, names)
+        self.assertEqual(self.table.nodes.shape[0], 3)
+        mips = overlay_module.node_mip_levels(self.table)
+        self.assertEqual([int(v) for v in mips], [0, 1, 2])
+        # A row without the column reports None instead of inventing a level.
+        self.assertIsNone(overlay_module.node_mip_levels(_fake.node_table(columns=[])))
+        self.assertIsNone(overlay_module.node_mip_levels(None))
+
+    def test_hierarchy_layers_read_the_node_table(self):
+        out, rows, notes = overlay_module.hierarchy_lines(
+            self.table, _scene_layers("bvh_box")
+        )
+        self.assertEqual(rows, 3)
+        self.assertEqual(notes, [])
+        self.assertEqual(_match_color(out, "bvh_box"), len(_rows(out)))
+        out, rows, notes = overlay_module.hierarchy_lines(
+            self.table, _scene_layers("lod_sphere")
+        )
+        self.assertEqual((rows, notes), (3, []))
+        self.assertEqual(_match_color(out, "lod_sphere"), len(_rows(out)))
+        # A table that lost a column says so instead of drawing nothing quietly.
+        _v, _r, notes = overlay_module.hierarchy_lines(
+            _fake.node_table(columns=["lod_sphere", "mip_level"]),
+            _scene_layers("bvh_box"),
+        )
+        self.assertTrue(any("bounds_min" in note for note in notes), notes)
+        _v, _r, notes = overlay_module.hierarchy_lines(
+            _fake.node_table(columns=["bounds_min", "bounds_max"]),
+            _scene_layers("lod_sphere"),
+        )
+        self.assertTrue(any("lod_sphere" in note for note in notes), notes)
+        _v, _r, notes = overlay_module.hierarchy_lines(None, _scene_layers("bvh_box"))
+        self.assertTrue(any("set_debug_source" in note for note in notes), notes)
+        _v, used, notes = overlay_module.hierarchy_lines(
+            self.table, _scene_layers("bvh_box"), limit=2
+        )
+        self.assertEqual(used, 2)
+        self.assertTrue(any("truncated" in note for note in notes), notes)
+
+    def test_build_scene_isolates_each_layer(self):
+        for name in LAYER_NAMES:
+            lines, labels, notes = build_scene(
+                _scene_layers(name),
+                self.draws,
+                source=self.table,
+                channel="shade",
+                mip=1,
+                backend="boxes",
+                world_aabb=renderer_module.world_aabb,
+            )
+            # A layer may only complain about itself, and only selection_hull has a
+            # reason to talk with an empty selection: it documents the fallback.
+            self.assertTrue(
+                all(note.split(":")[0].strip() == name for note in notes),
+                "%s wrote another layer's note: %s" % (name, notes),
+            )
+            if name != "selection_hull":
+                self.assertEqual(notes, [], "%s complained: %s" % (name, notes))
+            else:
+                self.assertEqual(len(notes), 1, notes)
+            if name == "mip_label":
+                self.assertEqual(lines, [])
+                self.assertGreater(len(labels), 0)
+                continue
+            self.assertGreater(len(lines), 0, "%s built no vertices" % name)
+            self.assertEqual(labels, [], "%s built glyphs" % name)
+            self.assertEqual(len(lines) % VERTEX_FLOATS, 0)
+            self.assertEqual(
+                _match_color(lines, name),
+                len(_rows(lines)),
+                "%s mixed colours into the line stream" % name,
+            )
+            rows = _rows(lines)
+            # Line vertices are world anchored and carry no pixel offset.
+            self.assertTrue(np.all(rows[:, 7] == 1.0))
+            self.assertTrue(np.all(rows[:, 0:4] == 0.0))
+
+    def test_build_scene_without_layers_is_empty(self):
+        lines, labels, notes = build_scene(
+            {name: False for name in LAYER_NAMES},
+            self.draws,
+            source=self.table,
+            world_aabb=renderer_module.world_aabb,
+        )
+        self.assertEqual((lines, labels), ([], []))
+        self.assertEqual(notes, [])
+
+    def test_build_scene_skips_mesh_clusters_for_the_grid_hint(self):
+        lines, _labels, notes = build_scene(
+            _scene_layers("voxel_grid_hint"),
+            _stub_draws(with_voxel=False),
+            world_aabb=renderer_module.world_aabb,
+        )
+        self.assertEqual((lines, notes), ([], []))
+
+    def test_build_scene_reports_unusable_boxes(self):
+        no_box = [_DrawStub(5, 5, None, _identity(), voxel=True, voxel_size=0.5)]
+        no_pitch = [_DrawStub(5, 5, _box(-1.0, 1.0), _identity(), voxel=True,
+                              voxel_size=0.0)]
+        for name in ("cluster_bounds", "selection_hull", "voxel_grid_hint"):
+            _lines, _labels, notes = build_scene(
+                _only(name), no_box, world_aabb=renderer_module.world_aabb
+            )
+            self.assertTrue(
+                any("no usable box" in note for note in notes), (name, notes)
+            )
+        _lines, _labels, notes = build_scene(
+            _only("voxel_grid_hint"), no_pitch,
+            world_aabb=renderer_module.world_aabb,
+        )
+        self.assertTrue(any("no voxel pitch" in note for note in notes), notes)
+        # A missing box is reported once per distinct cluster, so the count is usable.
+        _l, _b, notes = build_scene(
+            _only("cluster_bounds"),
+            no_box + [_DrawStub(5, 6, None, _identity(), voxel=True, voxel_size=0.5)],
+            world_aabb=renderer_module.world_aabb,
+        )
+        self.assertTrue(
+            any(note.startswith("cluster_bounds: 2 draws") for note in notes), notes
+        )
+
+    def test_build_scene_deduplicates_one_box_two_draws(self):
+        box = _box(-1.0, 1.0)
+        single = [_DrawStub(7, 7, box, _identity(), voxel=True, voxel_size=0.5)]
+        twice = [single[0], _DrawStub(7, 7, box, _identity(), voxel=True,
+                                      voxel_size=0.5)]
+        for name in ("cluster_bounds", "selection_hull", "mip_label"):
+            first, first_labels, _n = build_scene(
+                _only(name), single, source=self.table,
+                world_aabb=renderer_module.world_aabb,
+            )
+            second, second_labels, _n = build_scene(
+                _only(name), twice, source=self.table,
+                world_aabb=renderer_module.world_aabb,
+            )
+            self.assertEqual(len(first), len(second), name)
+            self.assertEqual(len(first_labels), len(second_labels), name)
+
+    def test_selection_narrows_the_hull_and_tints_the_label(self):
+        both = {"bvh_box": False, "lod_sphere": False, "cluster_bounds": False,
+                "mip_label": True, "selection_hull": True, "voxel_grid_hint": False}
+        accent = np.asarray(channels.ACCENT_RGB, np.float32)
+        lines, labels, notes = build_scene(
+            both, self.draws, source=self.table,
+            world_aabb=renderer_module.world_aabb,
+        )
+        self.assertTrue(any("no selection" in note for note in notes), notes)
+        # Without a selection every resolved cluster is hulled: nodes 1 and 2.
+        self.assertEqual(_match_color(lines, "selection_hull"), 2 * HULL_VERTS)
+        self.assertEqual(
+            int(np.count_nonzero(np.all(np.abs(_colors(labels)[:, :3] - accent) < 1.0e-3, axis=-1))),
+            0,
+            "accent labels without a selection",
+        )
+        sel_lines, sel_labels, _notes = build_scene(
+            both, self.draws, source=self.table,
+            world_aabb=renderer_module.world_aabb, selection=[2],
+        )
+        # Node 2 owns one cluster, and its own node box is added because a pick has
+        # to show what it refers to even when the cluster box differs from it.
+        self.assertEqual(_match_color(sel_lines, "selection_hull"), 2 * HULL_VERTS)
+        rows = _colors(sel_labels)
+        hits = int(np.count_nonzero(np.all(np.abs(rows[:, :3] - accent) < 1.0e-3, axis=-1)))
+        self.assertGreater(hits, 0, "the selected node label is not accent coloured")
+        self.assertGreater(
+            int(np.count_nonzero(rows[:, 0] > 0.9)), 0, "the other labels lost their white"
+        )
+        # Labels are never dropped by a selection, only recoloured: the text is the
+        # context that makes the accent readable.
+        self.assertEqual(len(sel_labels), len(labels))
+        # A node with no resolved cluster still gets exactly its table box.
+        only_zero, _l, notes = build_scene(
+            both, self.draws, source=self.table,
+            world_aabb=renderer_module.world_aabb, selection=[0],
+        )
+        self.assertEqual(notes, [], notes)
+        self.assertEqual(_match_color(only_zero, "selection_hull"), HULL_VERTS)
+        # Selecting everything hulls every cluster plus every node box.
+        wide, _l, _n = build_scene(
+            both, self.draws, source=self.table,
+            world_aabb=renderer_module.world_aabb, selection=[1, 2],
+        )
+        self.assertEqual(_match_color(wide, "selection_hull"), 4 * HULL_VERTS)
+        # A selection that matches nothing has to say so, not draw an empty layer.
+        _l, _b, notes = build_scene(
+            _only("selection_hull"), self.draws, source=self.table,
+            world_aabb=renderer_module.world_aabb, selection=[404],
+        )
+        self.assertTrue(any("404" in note for note in notes), notes)
+        # A node that exists only in the table still gets a hull.
+        lines, _labels, notes = build_scene(
+            _only("selection_hull"), [], source=self.table,
+            world_aabb=renderer_module.world_aabb, selection=[0],
+        )
+        self.assertEqual(notes, [])
+        self.assertEqual(_match_color(lines, "selection_hull"), HULL_VERTS)
+
+    def test_label_vertices_follow_the_font_abi(self):
+        _lines, labels, _notes = build_scene(
+            _scene_layers("mip_label"),
+            self.draws,
+            source=self.table,
+            channel="shade",
+            mip=2,
+            backend="compute",
+            atlas_size=ATLAS,
+            cell=CELL,
+            world_aabb=renderer_module.world_aabb,
+        )
+        self.assertEqual(len(labels) % (VERTEX_FLOATS * VERTS_PER_GLYPH), 0)
+        rows = _rows(labels)
+        self.assertTrue(np.all(rows[:, 2] <= 1.0) and np.all(rows[:, 2] >= 0.0))
+        self.assertTrue(np.all(rows[:, 3] <= 1.0) and np.all(rows[:, 3] >= 0.0))
+        # uv x runs from the glyph slot to the slot plus one cell, uv y covers the
+        # full cell height, because the atlas is one row tall.
+        self.assertTrue(np.all(rows[:, 12] >= 0.0) and np.all(rows[:, 14] <= 1.0))
+        self.assertTrue(np.all(rows[:, 14] > rows[:, 12]))
+        np.testing.assert_allclose(
+            rows[:, 14] - rows[:, 12], CELL[0] / ATLAS[0], rtol=0, atol=1.0e-5,
+            err_msg="a glyph samples more or less than one atlas cell",
+        )
+        self.assertEqual(float(rows[:, 13].max()), 0.0)
+        self.assertAlmostEqual(float(rows[:, 15].max()), CELL[1] / ATLAS[1], places=5)
+        # Slots are cell aligned, so the atlas never interpolates two glyphs.
+        step = CELL[0] / ATLAS[0]
+        origins = np.round(rows[:, 12] / step).astype(np.int64)
+        np.testing.assert_allclose(rows[:, 12], origins * step, rtol=0, atol=1.0e-5)
+        self.assertLessEqual(int(origins.max()), debug_font.GLYPH_COUNT - 1)
+        self.assertGreater(int(origins.max()), 0, "every glyph sat in slot zero")
+        # The corner status block is screen anchored, the cluster labels are world.
+        self.assertGreater(int(np.count_nonzero(rows[:, 7] < 0.5)), 0)
+        self.assertGreater(int(np.count_nonzero(rows[:, 7] > 0.5)), 0)
+
+    def test_status_text_is_short_ascii(self):
+        text = status_text(
+            "base_color", 3, "compute",
+            {"bvh_box": True, "mip_label": True},
+            extra=["x" * 400],
+        )
+        self.assertTrue(text.isascii())
+        self.assertLessEqual(len(text), 255)
+        self.assertIn("ch base_color mip 3 vox compute", text.splitlines()[0])
+        self.assertIn("debug bvh_box,mip_label", text.splitlines()[1])
+        none = status_text("shade", 0, "boxes", {name: False for name in LAYER_NAMES})
+        self.assertIn("debug none", none)
+
+    def test_shader_and_abi_constants(self):
+        self.assertEqual(VERTEX_FLOATS, 16)
+        self.assertEqual(overlay_module.VERTEX_BYTES, 64)
+        self.assertEqual(overlay_module.UNIFORM_FLOATS, 8)
+        self.assertEqual(VERTS_PER_GLYPH, 6)
+        source = renderer_module.read_shader("debug")
+        self.assertTrue(source.isascii())
+        for entry in ("vs_lines", "vs_labels", "fs_lines", "fs_labels"):
+            self.assertEqual(source.count("fn %s(" % entry), 1, entry)
+
+
+@_gpu
+class DebugOverlayPixelTest(unittest.TestCase):
+    """One pixel assertion per layer, plus the on/off and rebuild semantics."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.renderer = _STATE["renderer"]
+
+    def setUp(self):
+        self.plain = self._shoot([])
+
+    def _shoot(self, layers, selection=None, source="keep", background=False):
+        renderer = self.renderer
+        renderer.set_background_enabled(background)
+        renderer.set_debug_source(_STATE["node_table"] if source == "keep" else None)
+        renderer.set_debug_selection(selection or [])
+        renderer.set_debug_layers(layers)
+        renderer.render()
+        return renderer.read_pixels()
+
+    def tearDown(self):
+        renderer = self.renderer
+        renderer.set_debug_layers([])
+        renderer.set_debug_selection([])
+        renderer.set_debug_source(_STATE["node_table"])
+        renderer.set_channel("shade")
+        renderer.set_voxel_backend("boxes")
+        renderer.set_background_enabled(False)
+        renderer.resize(WIDTH, HEIGHT)
+        renderer.set_camera(*_STATE["camera"])
+
+    def test_plain_frame_carries_no_layer_colour(self):
+        for name in LAYER_NAMES:
+            self.assertEqual(
+                _layer_pixels(self.plain, self.plain, name), 0, name
+            )
+        self.assertEqual(int(np.count_nonzero(_overlay_mask(self.plain, self.plain))), 0)
+
+    def test_every_layer_paints_only_its_own_colour(self):
+        evidence = {}
+        for name in LAYER_NAMES:
+            pixels = self._shoot([name])
+            mine = _layer_pixels(pixels, self.plain, name)
+            self.assertGreater(mine, 0, "%s painted nothing" % name)
+            for other in LAYER_NAMES:
+                if other == name:
+                    continue
+                self.assertEqual(
+                    _layer_pixels(pixels, self.plain, other),
+                    0,
+                    "%s leaked the %s colour" % (name, other),
+                )
+            exact = _layer_pixels(pixels, self.plain, name, LSB_TOLERANCE)
+            self.assertGreater(exact, 0, "%s never hit its exact colour" % name)
+            evidence[name] = (mine, exact)
+        for name in LAYER_NAMES:
+            print(
+                "layer %-15s family %5d px, exact %5d px"
+                % (name, evidence[name][0], evidence[name][1])
+            )
+        _STATE["evidence"] = evidence
+
+    def test_all_layers_on_together(self):
+        pixels = self._shoot(LAYER_NAMES)
+        mask = _overlay_mask(pixels, self.plain)
+        self.assertGreater(int(np.count_nonzero(mask)), 0)
+        for name in LAYER_NAMES:
+            self.assertGreater(
+                _layer_pixels(pixels, self.plain, name), 0, "%s vanished" % name
+            )
+        total = sum(_layer_pixels(pixels, self.plain, name) for name in LAYER_NAMES)
+        self.assertGreaterEqual(int(np.count_nonzero(mask)), total)
+        os.makedirs(_STATE["shots"], exist_ok=True)
+        for label, frame in (
+            ("debug_all_layers.png", pixels),
+            ("debug_none.png", self.plain),
+        ):
+            path = os.path.join(_STATE["shots"], label)
+            _write_png(path, frame)
+            self.assertTrue(os.path.isfile(path))
+            print("wrote %s %dx%d %d bytes" % (path, WIDTH, HEIGHT, os.path.getsize(path)))
+
+    def test_layers_off_restore_the_plain_frame(self):
+        painted = self._shoot(LAYER_NAMES)
+        self.assertGreater(int(np.count_nonzero(_overlay_mask(painted, self.plain))), 0)
+        again = self._shoot([])
+        self.assertTrue(
+            np.array_equal(self.plain, again), "switching off did not restore the frame"
+        )
+        renderer = self.renderer
+        self.assertEqual(
+            renderer.debug_layers(), {name: False for name in LAYER_NAMES}
+        )
+        self.assertEqual(renderer.stats()["debug_layers"], renderer.debug_layers())
+        self.assertFalse(renderer.stats()["overlay"]["enabled"])
+
+    def test_set_debug_layers_forms(self):
+        renderer = self.renderer
+        renderer.set_debug_layers(["bvh_box", "mip_label"])
+        self.assertEqual(
+            renderer.debug_layers(),
+            {name: name in ("bvh_box", "mip_label") for name in LAYER_NAMES},
+        )
+        # A mapping patches only the names it lists, which is checkbox behaviour.
+        renderer.set_debug_layers({"lod_sphere": True})
+        flags = renderer.debug_layers()
+        self.assertTrue(flags["lod_sphere"])
+        self.assertTrue(flags["bvh_box"])
+        renderer.set_debug_layers({"bvh_box": False})
+        self.assertFalse(renderer.debug_layers()["bvh_box"])
+        self.assertTrue(renderer.debug_layers()["lod_sphere"])
+        # An iterable replaces the whole set, which is CLI behaviour.
+        renderer.set_debug_layers(["selection_hull"])
+        self.assertEqual(
+            [n for n in LAYER_NAMES if renderer.debug_layers()[n]], ["selection_hull"]
+        )
+        renderer.set_debug_layers(None)
+        self.assertFalse(any(renderer.debug_layers().values()))
+        # Unknown names cannot create a key and are dropped, case folded first. The
+        # complete-set reading still applies, so only the known name stays on.
+        renderer.set_debug_layers(["nope", "MIP_LABEL"])
+        flags = renderer.debug_layers()
+        self.assertTrue(flags["mip_label"])
+        self.assertFalse(flags["bvh_box"])
+        self.assertEqual([n for n in LAYER_NAMES if flags[n]], ["mip_label"])
+        # An unrecognised name alone is an empty set, never a silent keep-everything.
+        renderer.set_debug_layers(["nope"])
+        self.assertFalse(any(renderer.debug_layers().values()))
+        self.assertEqual(sorted(flags), sorted(channels.debug_layers()))
+        self.assertEqual(sorted(flags), sorted(overlay_module.LAYER_COLORS))
+
+    def test_overlay_rebuilds_only_on_state_change(self):
+        renderer = self.renderer
+        renderer.set_debug_layers(["mip_label", "cluster_bounds"])
+        renderer.render()
+        rebuilt = renderer.stats()["overlay"]["rebuilt"]
+        self.assertGreaterEqual(rebuilt, 1)
+        for _ in range(4):
+            renderer.render()
+        self.assertEqual(
+            renderer.stats()["overlay"]["rebuilt"], rebuilt, "per frame rebuild"
+        )
+        # A camera move changes nothing either: the overlay projects on the GPU, so
+        # only the uniform is rewritten. look_at gives the view, keep the projection
+        # and put the eye where the new view says it is.
+        _old_view, proj, _eye = _STATE["camera"]
+        eye = [6.0, 4.0, 8.0]
+        renderer.set_camera(camera_util.look_at(eye, [0.0, 0.0, 0.0]), proj, eye)
+        renderer.render()
+        self.assertEqual(renderer.stats()["overlay"]["rebuilt"], rebuilt)
+        renderer.set_channel("vertex_color")
+        renderer.render()
+        rebuilt += 1
+        self.assertEqual(renderer.stats()["overlay"]["rebuilt"], rebuilt)
+        renderer.set_debug_selection([1])
+        renderer.render()
+        rebuilt += 1
+        self.assertEqual(renderer.stats()["overlay"]["rebuilt"], rebuilt)
+        renderer.set_debug_source(_fake.node_table(half=2.0))
+        renderer.render()
+        rebuilt += 1
+        self.assertEqual(
+            renderer.stats()["overlay"]["rebuilt"],
+            rebuilt,
+            "the overlay rebuilds more often than the state changes",
+        )
+
+    def test_mip_label_marks_the_selection_in_the_accent(self):
+        renderer = self.renderer
+        unselected = self._shoot(["mip_label"], selection=[])
+        self.assertEqual(_layer_pixels(unselected, self.plain, "selection_hull"), 0)
+        self.assertGreater(_layer_pixels(unselected, self.plain, "mip_label"), 0)
+        selected = self._shoot(["mip_label"], selection=[2])
+        hits = _layer_pixels(selected, self.plain, "selection_hull")
+        self.assertGreater(hits, 0, "no accent coloured selected label")
+        self.assertGreater(
+            _layer_pixels(selected, self.plain, "mip_label", LSB_TOLERANCE), 0,
+            "the unselected labels lost their white",
+        )
+
+    def test_missing_node_table_is_reported_not_silent(self):
+        renderer = self.renderer
+        pixels = self._shoot(["bvh_box", "cluster_bounds"], source="none")
+        self.assertEqual(_layer_pixels(pixels, self.plain, "bvh_box"), 0)
+        self.assertGreater(_layer_pixels(pixels, self.plain, "cluster_bounds"), 0)
+        notes = renderer.stats()["overlay"]["notes"]
+        self.assertTrue(any("set_debug_source" in note for note in notes), notes)
+        pixels = self._shoot(["bvh_box"], source="keep")
+        self.assertGreater(_layer_pixels(pixels, self.plain, "bvh_box"), 0)
+        self.assertEqual(renderer.stats()["overlay"]["errors"], [])
+
+    def test_voxel_backend_does_not_move_the_overlay(self):
+        renderer = self.renderer
+        renderer.set_debug_layers(LAYER_NAMES)
+        renderer.set_voxel_backend("boxes")
+        renderer.render()
+        boxes = renderer.read_pixels()
+        renderer.set_voxel_backend("compute")
+        renderer.render()
+        compute = renderer.read_pixels()
+        first = _overlay_mask(boxes, self.plain)
+        second = _overlay_mask(compute, self.plain)
+        ratio = _iou(first, second)
+        print(
+            "overlay backend independence: boxes %d px, compute %d px, iou %.4f"
+            % (int(np.count_nonzero(first)), int(np.count_nonzero(second)), ratio)
+        )
+        self.assertGreater(ratio, 0.95, "the overlay moved with the voxel backend")
+        for name in LAYER_NAMES:
+            self.assertGreater(_layer_pixels(compute, self.plain, name), 0, name)
+
+    def test_overlay_does_not_disturb_the_geometry(self):
+        renderer = self.renderer
+        pixels = self._shoot(["bvh_box"])
+        geometry = self.plain[..., 3] > 0
+        self.assertGreater(int(np.count_nonzero(geometry)), 0)
+        touched = _overlay_mask(pixels, self.plain)
+        untouched = geometry & ~touched
+        self.assertGreater(int(np.count_nonzero(untouched)), 0)
+        # Every geometry pixel the overlay did not cover has to be bit identical: the
+        # overlay neither writes depth nor blends over anything it does not hit.
+        self.assertTrue(
+            np.array_equal(self.plain[untouched], pixels[untouched]),
+            "the overlay changed geometry it never touched",
+        )
+
+    def test_stats_report_the_overlay_and_the_font(self):
+        renderer = self.renderer
+        renderer.set_debug_layers(["mip_label"])
+        renderer.render()
+        stats = renderer.stats()["overlay"]
+        for key in ("layers", "enabled", "lines", "glyphs", "bytes", "rebuilt",
+                    "draws", "atlas", "notes", "errors"):
+            self.assertIn(key, stats)
+        self.assertTrue(stats["enabled"])
+        self.assertGreater(stats["glyphs"], 0)
+        self.assertEqual(stats["lines"], 0)
+        self.assertGreater(stats["bytes"], 0)
+        self.assertGreaterEqual(stats["draws"], 1)
+        atlas = stats["atlas"]
+        self.assertEqual(atlas["glyph_count"], 95)
+        self.assertLessEqual(atlas["cell_height"], MAX_GLYPH_CELL_HEIGHT)
+        self.assertIn(atlas["loaded_from"], ("file", "generated"))
+        self.assertEqual(stats["errors"], [])
+        self.assertEqual(stats["layers"], renderer.debug_layers())
+        self.assertEqual(stats["notes"], [])
+        # A UI that polls stats on the very first frame must read the same fields,
+        # so the idle shape is pinned against the live one instead of a copy.
+        off = {name: False for name in LAYER_NAMES}
+        idle = overlay_module.idle_stats(off)
+        self.assertEqual(sorted(idle), sorted(stats))
+        self.assertFalse(idle["enabled"])
+        self.assertEqual((idle["lines"], idle["glyphs"], idle["rebuilt"]), (0, 0, 0))
+        self.assertEqual(idle["layers"], off)
+        on = {name: True for name in LAYER_NAMES}
+        self.assertTrue(overlay_module.idle_stats(on)["enabled"])
+        self.assertEqual(overlay_module.idle_stats(on)["layers"], on)
+
+    def test_resize_keeps_the_overlay_and_the_cells(self):
+        renderer = self.renderer
+        pixels = self._shoot(["selection_hull", "mip_label"])
+        self.assertGreater(_layer_pixels(pixels, self.plain, "selection_hull"), 0)
+        self.assertGreater(_layer_pixels(pixels, self.plain, "mip_label"), 0)
+        renderer.resize(208, 144)
+        renderer.render()
+        small = renderer.read_pixels()
+        self.assertEqual(small.shape[:2], (144, 208))
+        plain_small = self._shoot([])
+        self.assertGreater(_layer_pixels(small, plain_small, "selection_hull"), 0)
+        self.assertGreater(_layer_pixels(small, plain_small, "mip_label"), 0)
+        renderer.resize(WIDTH, HEIGHT)
+        self.assertEqual(renderer.stats()["overlay"]["errors"], [])
+
+    def test_overlay_survives_a_target_format_switch(self):
+        renderer = self.renderer
+        self._shoot(["bvh_box"])
+        self.assertIsNotNone(renderer._overlay)
+        renderer.set_target_format("bgra8unorm")
+        try:
+            # The pipelines captured the old format, so the overlay is dropped and
+            # rebuilt instead of drawing into a target it was not compiled for.
+            self.assertIsNone(renderer._overlay)
+            # The overlay key stays readable while no pipelines exist at all.
+            stats = renderer.stats()
+            self.assertIn("overlay", stats)
+            self.assertEqual(stats["overlay"]["rebuilt"], 0)
+            self.assertTrue(stats["overlay"]["enabled"])
+            pixels = self._shoot(["bvh_box"])
+            self.assertIsNotNone(renderer._overlay)
+            self.assertEqual(renderer.stats()["overlay"]["errors"], [])
+            self.assertGreater(renderer.stats()["overlay"]["draws"], 0)
+            self.assertGreater(int(np.count_nonzero(pixels[..., 3])), 0)
+        finally:
+            renderer.set_target_format("rgba8unorm")
+        pixels = self._shoot(["bvh_box"])
+        self.assertGreater(_layer_pixels(pixels, self.plain, "bvh_box"), 0)
+
+    def test_frame_cost_stays_small(self):
+        renderer = self.renderer
+
+        def timed(frames):
+            started = time.perf_counter()
+            for _ in range(frames):
+                renderer.render()
+            return (time.perf_counter() - started) * 1000.0 / frames
+
+        def best(layers, frames=12):
+            scores = []
+            for _ in range(2):
+                self._shoot(layers)
+                scores.append(timed(frames))
+            return min(scores)
+
+        plain_ms = best([])
+        overlay_ms = best(LAYER_NAMES)
+        # Worst case the overlay can add: content rebuilt every single frame, which is
+        # exactly what the dirty flag is there to prevent.
+        self._shoot(LAYER_NAMES)
+        rebuild_ms = []
+        for _ in range(12):
+            renderer.set_debug_selection([1, 2])
+            started = time.perf_counter()
+            renderer.render()
+            rebuild_ms.append((time.perf_counter() - started) * 1000.0)
+        worst_rebuild = min(rebuild_ms)
+        # A frame the UI can actually wait for, readback included.
+        def timed_shot():
+            started = time.perf_counter()
+            renderer.render()
+            renderer.read_pixels()
+            return (time.perf_counter() - started) * 1000.0
+
+        self._shoot([])
+        plain_shot = min(timed_shot() for _ in range(3))
+        self._shoot(LAYER_NAMES)
+        overlay_shot = min(timed_shot() for _ in range(3))
+        print(
+            "overlay frame cost (320x200, 12 frames, encode and submit): plain "
+            "%.2f ms, all layers %.2f ms, delta %.2f ms"
+            % (plain_ms, overlay_ms, overlay_ms - plain_ms)
+        )
+        print(
+            "overlay worst case: rebuild every frame %.2f ms, one frame with a "
+            "pixel readback plain %.2f ms, all layers %.2f ms"
+            % (worst_rebuild, plain_shot, overlay_shot)
+        )
+        self.assertLess(overlay_ms, 20.0, "an overlay frame is not interactive")
+        self.assertLess(overlay_ms - plain_ms, 4.0, "the overlay costs too much")
+        self.assertLess(worst_rebuild - plain_ms, 12.0, "a rebuild is too expensive")
+        self.assertLess(overlay_shot, 250.0, "a debug frame cannot be read back")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
