@@ -1268,6 +1268,10 @@ class RealAssetOverlayTest(unittest.TestCase):
         pitches = sorted({round(float(draw.voxel_size), 6) for draw in draws})
         self.assertTrue(all(pitch > 0.0 for pitch in pitches), pitches)
         self.assertLess(pitches[0], 1.0, "a tree is not a metre of voxels")
+        print(
+            "real asset voxel_grid_hint: %d voxel draws, pitch %.4f .. %.4f, %d kinds"
+            % (len(draws), pitches[0], pitches[-1], len(pitches))
+        )
         pixels = self._shoot(["voxel_grid_hint"])
         stats = self.renderer.stats()["overlay"]
         self.assertEqual(
