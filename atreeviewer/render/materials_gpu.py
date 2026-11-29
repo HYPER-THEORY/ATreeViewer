@@ -3,8 +3,15 @@
 Reads the material table produced by ``atreeviewer.core.materials`` without
 importing it: the renderer only needs, per material, the base color map path,
 the normal map path, the alpha clip threshold, a constant fallback color and a
-two sided flag. Attribute lookup is defensive so a field name that changes in
-core produces a visible note and a default value, not a crash mid frame.
+two sided flag. Every field spelling is resolved by
+``atreeviewer.render.channels.material_entries``, which is also what
+``available_channels`` uses, so the two entry points cannot disagree about what a
+table says. That reader is what makes the real ``MaterialTable`` work: the object
+is not iterable, it exposes ``len(table)``, ``params(index)`` and ``names``.
+
+Two sided is resolved per material first and the renderer's global
+``set_two_sided`` value is only the fallback for a table that declares nothing
+(contract 9.5), so an asset that says single sided stays single sided.
 
 Texture conventions (contract section 5):
     Base Color Map  RGBA image. RGB is the albedo, A is opacity.
@@ -34,6 +41,7 @@ import numpy as np
 
 import wgpu
 
+from . import channels as channels_module
 from .geometry import MATERIAL_SIZE, pack_material
 
 #: Alpha clip threshold required by the contract when a material omits one.
@@ -84,19 +92,12 @@ class MaterialEntry:
     has_normal_map: bool
     alpha_clip: float
     notes: List[str] = field(default_factory=list)
-
-
-def _first(obj: Any, names: Tuple[str, ...], default: Any = None) -> Any:
-    for name in names:
-        if obj is None:
-            break
-        if hasattr(obj, name):
-            return getattr(obj, name)
-    if isinstance(obj, dict):
-        for name in names:
-            if name in obj:
-                return obj[name]
-    return default
+    #: ``True`` when the table answered the question, either through a resolved
+    #: ``double_sided`` field, an older spelling of it, or the material name rule
+    #: of decision 15. ``False`` means nothing in the asset said anything, so
+    #: ``set_two_sided_default`` is in charge. See contract 9.5.
+    two_sided_declared: bool = True
+    base_color: Tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
 
 
 def _as_path(value: Any) -> Optional[str]:
@@ -106,6 +107,27 @@ def _as_path(value: Any) -> Optional[str]:
     if not text:
         return None
     return text
+
+
+def _as_color(value: Any) -> Tuple[float, float, float, float]:
+    """Normalise a base color factor into four floats.
+
+    A three component color is opaque: a material that only states an RGB albedo
+    is not asking for transparency, and the alpha channel is what the base color
+    map multiplies with the clip threshold.
+    """
+    out = [1.0, 1.0, 1.0, 1.0]
+    if value is None:
+        return tuple(out)  # type: ignore[return-value]
+    flat = [float(v) for v in np.asarray(value, np.float32).reshape(-1)]
+    if not flat:
+        return tuple(out)  # type: ignore[return-value]
+    if len(flat) == 3:
+        flat.append(1.0)
+    for slot in range(min(4, len(flat))):
+        out[slot] = flat[slot]
+    return (out[0], out[1], out[2], out[3])
+
 
 
 def load_image_rgba(
@@ -182,6 +204,11 @@ class MaterialLibrary:
         self._groups: Dict[int, MaterialEntry] = {}
         self._notes: List[str] = []
         self._stats = {"decodes": 0, "texture_bytes": 0, "cache_hits": 0}
+        #: Global two sided fallback, see ``set_two_sided_default`` and contract 9.5.
+        self._two_sided_default = False
+        #: The whole packed table, kept so a fallback flip can rewrite one record.
+        self._packed_all: Optional[np.ndarray] = None
+        self._disposed = False
 
         self._placeholder_bc = self._solid((255, 255, 255, 255), "bc-placeholder")
         self._placeholder_nm = self._solid((128, 128, 255, 255), "nm-placeholder")
@@ -289,6 +316,8 @@ class MaterialLibrary:
             has_normal_map=False,
             alpha_clip=DEFAULT_ALPHA_CLIP,
             notes=[],
+            two_sided_declared=False,
+            base_color=(1.0, 1.0, 1.0, 1.0),
         )
         self._queue.write_buffer(
             self._fallback_buffer, 0, self._fallback_entry.packed.tobytes()
@@ -417,52 +446,51 @@ class MaterialLibrary:
         return None
 
     def sync(
-        self, table: Any, roots: Optional[List[str]] = None
+        self,
+        table: Any,
+        roots: Optional[List[str]] = None,
+        two_sided: Optional[bool] = None,
     ) -> List[MaterialEntry]:
         """Rebuild the per material bind groups from a material table.
 
-        ``table`` may expose ``materials`` or ``params`` or be a plain sequence.
+        ``table`` goes through ``channels.material_entries``, the single reader for
+        every shape a table has: the real ``core.materials.MaterialTable`` is not
+        iterable at all (``len(table)`` plus ``params(index)`` and a ``names``
+        list), the CLI forwards a list of dicts with ``base_color_map`` style keys,
+        and the fixtures are dataclasses. Iterating the core table produced an empty
+        list, which read as "this asset has no textures".
+
+        ``two_sided`` is the global fallback for a material the table cannot answer.
+        A resolved ``double_sided`` wins, then an older field spelling, then the
+        material name rule (contract 9.5); only when all three are silent does this
+        value apply, so ``renderer.set_two_sided`` cannot override an asset.
         Materials whose map file is missing keep working with the placeholder
         texture and record a note.
         """
-        materials = _iter_materials(table)
+        if self._disposed:
+            raise MaterialUploadError("material library is disposed")
+        if two_sided is not None:
+            self._two_sided_default = bool(two_sided)
+        materials = channels_module.material_entries(table)
         entries: List[MaterialEntry] = []
         packed = np.zeros((max(1, len(materials)) * MATERIAL_SIZE // 4,), np.float32)
         self._notes = []
-        for index, material in enumerate(materials[:_MAX_MATERIALS_PER_TABLE]):
-            name = str(_first(material, ("name", "path", "usd_path"), "material_%d" % index))
-            bc_path = _as_path(
-                _first(material, ("base_color_map_path", "base_color_map", "diffuse_texture"))
-            )
-            nm_path = _as_path(
-                _first(material, ("normal_map_path", "normal_map", "normal_texture"))
-            )
-            alpha_clip = _first(material, ("alpha_clip",), None)
+        undetermined = 0
+        for record in materials[:_MAX_MATERIALS_PER_TABLE]:
+            index = int(record["index"])
+            name = str(record["name"])
+            bc_path = _as_path(record["base_color_map_path"])
+            nm_path = _as_path(record["normal_map_path"])
+            alpha_clip = record["alpha_clip"]
             alpha_clip = (
                 DEFAULT_ALPHA_CLIP if alpha_clip is None else float(alpha_clip)
             )
-            two_sided = bool(
-                _first(
-                    material,
-                    ("two_sided", "is_two_sided", "double_sided"),
-                    "twosided" in name.lower().replace("/", "_").split("_"),
-                )
+            declared = record["double_sided"] is not None
+            two_sided_value = (
+                bool(record["double_sided"]) if declared else self._two_sided_default
             )
-            color_value = _first(
-                material,
-                (
-                    "base_color",
-                    "base_color_factor",
-                    "diffuse_color",
-                    "color",
-                ),
-                (1.0, 1.0, 1.0, 1.0),
-            )
-            color = np.ones(4, np.float32)
-            flat = np.asarray([float(v) for v in color_value], np.float32).reshape(-1)
-            color[: min(4, flat.size)] = flat[: min(4, flat.size)]
-            if flat.size == 3:
-                color[3] = 1.0
+            undetermined += 0 if declared else 1
+            color = _as_color(record["base_color"])
 
             bc_handle = self._placeholder_bc
             nm_handle = self._placeholder_nm
@@ -486,15 +514,11 @@ class MaterialLibrary:
                 else:
                     nm_handle, has_nm = handle, 1
 
-            record = pack_material(
-                (float(color[0]), float(color[1]), float(color[2]), float(color[3])),
-                alpha_clip,
-                has_bc,
-                has_nm,
-                1 if two_sided else 0,
+            packed_record = pack_material(
+                color, alpha_clip, has_bc, has_nm, 1 if two_sided_value else 0
             )
             offset = index * (MATERIAL_SIZE // 4)
-            packed[offset:offset + record.size] = record
+            packed[offset:offset + packed_record.size] = packed_record
 
             param_buffer = self._param_buffer
             bind_group = self._device.create_bind_group(
@@ -519,16 +543,25 @@ class MaterialLibrary:
                     index=index,
                     name=name,
                     bind_group=bind_group,
-                    packed=record,
-                    two_sided=two_sided,
+                    packed=packed_record,
+                    two_sided=two_sided_value,
                     has_base_color_map=bool(has_bc),
                     has_normal_map=bool(has_nm),
                     alpha_clip=alpha_clip,
                     notes=notes,
+                    two_sided_declared=declared,
+                    base_color=color,
                 )
             )
             self._notes.extend(notes)
 
+        if undetermined:
+            # Say it out loud: the global fallback is in charge for these rows, which
+            # is the gap contract 9.5 asks dev1 to close.
+            self._notes.append(
+                "%d materials declare no two sided state, the global default %s is used"
+                % (undetermined, "on" if self._two_sided_default else "off")
+            )
         if entries:
             self._device.queue.write_buffer(
                 self._param_buffer, 0, np.ascontiguousarray(packed).tobytes()
@@ -539,7 +572,55 @@ class MaterialLibrary:
             except Exception:
                 pass
         self._groups = {entry.index: entry for entry in entries}
+        self._packed_all = packed
         return entries
+
+    def set_two_sided_default(self, enabled: bool) -> bool:
+        """Change the global fallback without reloading a single texture.
+
+        Only the entries whose table declared nothing follow the new value; a
+        material that resolves ``double_sided`` keeps its own answer, which is what
+        makes ``set_two_sided`` a fallback rather than an override. Returns ``True``
+        when at least one packed record changed, so the caller knows to rebuild its
+        draw list and reselect pipelines.
+        """
+        value = bool(enabled)
+        if self._disposed:
+            return False
+        changed = value != self._two_sided_default
+        self._two_sided_default = value
+        if not changed:
+            return False
+        touched = False
+        rows = list(self._groups.values())
+        if self._fallback_entry is not None:
+            rows.append(self._fallback_entry)
+        for entry in rows:
+            if entry is self._fallback_entry:
+                # The synthetic entry exists precisely for the no table case.
+                entry.two_sided = value
+            elif entry.two_sided_declared or entry.two_sided == value:
+                continue
+            else:
+                entry.two_sided = value
+            entry.packed = pack_material(
+                entry.base_color,
+                entry.alpha_clip,
+                1 if entry.has_base_color_map else 0,
+                1 if entry.has_normal_map else 0,
+                1 if value else 0,
+            )
+            if entry.index >= 0:
+                offset = entry.index * MATERIAL_SIZE
+                self._device.queue.write_buffer(
+                    self._param_buffer, offset, entry.packed.tobytes()
+                )
+            else:
+                self._device.queue.write_buffer(
+                    self._fallback_buffer, 0, entry.packed.tobytes()
+                )
+            touched = True
+        return touched
 
     @property
     def notes(self) -> List[str]:
@@ -568,6 +649,7 @@ class MaterialLibrary:
         return {key: int(stats[key]) for key in keys}
 
     def stats(self) -> Dict[str, Any]:
+        declared = sum(1 for entry in self._groups.values() if entry.two_sided_declared)
         return {
             "decodes": self._stats["decodes"],
             "cache_hits": self._stats["cache_hits"],
@@ -576,6 +658,11 @@ class MaterialLibrary:
             "cached_textures": len(self._cache),
             "max_size": self._max_size,
             "mips": self._mips,
+            # Contract 9.5 evidence: how many rows answered for themselves and what
+            # the fallback says for the rest.
+            "two_sided_default": bool(self._two_sided_default),
+            "two_sided_declared": declared,
+            "two_sided_fallback": len(self._groups) - declared,
         }
 
     def clear_textures(self) -> None:
@@ -586,6 +673,8 @@ class MaterialLibrary:
 
     def dispose(self) -> None:
         """Release every GPU object this library owns. Idempotent."""
+        if self._disposed:
+            return
         for entry in self._groups.values():
             try:
                 entry.bind_group._release()
@@ -609,6 +698,7 @@ class MaterialLibrary:
                 resource.release()
         self._placeholder_bc = None  # type: ignore[assignment]
         self._placeholder_nm = None  # type: ignore[assignment]
+        self._disposed = True
         try:
             self._sampler._release()
         except Exception:
@@ -621,22 +711,3 @@ class MaterialLibrary:
             self.bind_group_layout._release()
         except Exception:
             pass
-
-
-def _iter_materials(table: Any) -> List[Any]:
-    """Normalise the possible material table shapes into a list."""
-    if table is None:
-        return []
-    for name in ("materials", "params", "entries"):
-        value = getattr(table, name, None)
-        if isinstance(value, (list, tuple)):
-            return list(value)
-    if isinstance(table, dict):
-        for name in ("materials", "params"):
-            if isinstance(table.get(name), (list, tuple)):
-                return list(table[name])
-        return list(table.values())
-    try:
-        return list(table)
-    except TypeError:
-        return []
