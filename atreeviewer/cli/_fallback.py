@@ -1,0 +1,781 @@
+"""Temporary standalone .atree reader for the CLI branch.
+
+Owner: dev4. Contract section 8 requires this branch to be importable and
+testable before dev1's ``atreeviewer.core`` is merged. Everything here is a
+shim: :mod:`atreeviewer.cli.controller` prefers the real modules and only falls
+back to this file when importing them fails, and ``stats`` reports which backend
+is live so a mixed state is never silent. After integration the PM may delete
+this module entirely.
+
+Implemented subset of contract section 3: header and array table parsing, node
+walks, representation lists, cluster space rules, instance transforms and
+geometry decode (bricks, octahedral normals, tangents, RGBA8 colors, quantized
+UVs). Only the standard library and numpy are used; no Qt, no wgpu.
+"""
+
+from __future__ import annotations
+
+import os
+import struct
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+MAGIC = b"ATRE"
+HEADER_SIZE = 240
+FLAG_COMPRESSED = 1
+INVALID_INDEX = 0xFFFFFFFF
+
+ARRAY_NAMES = (
+    "material_names",
+    "instances",
+    "nodes",
+    "voxel_cluster_indices",
+    "clusters",
+    "material_ranges",
+    "decode_infos",
+    "mesh_positions",
+    "mesh_indices",
+    "mesh_attributes",
+    "bricks",
+    "voxel_attributes",
+)
+ELEMENT_SIZES = (1, 56, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1)
+
+INSTANCE_DTYPE = np.dtype(
+    [("part_index", "<u4"), ("transform", "<f4", (3, 4)), ("max_scale", "<f4")]
+)
+NODE_DTYPE = np.dtype(
+    [
+        ("bounds_min", "<f4", (3,)),
+        ("bounds_max", "<f4", (3,)),
+        ("lod_sphere", "<f4", (4,)),
+        ("lod_error", "<f4"),
+        ("parent_lod_error", "<f4"),
+        ("mip_level", "<u4"),
+        ("child0", "<u4"),
+        ("child1", "<u4"),
+        ("instance_index", "<u4"),
+        ("mesh_cluster_index", "<u4"),
+        ("voxel_index_offset", "<u4"),
+        ("voxel_index_count", "<u4"),
+    ]
+)
+CLUSTER_DTYPE = np.dtype(
+    [
+        ("flags", "<u4"),
+        ("lod_error", "<f4"),
+        ("decode_info_index", "<u4"),
+        ("first_material_range", "<u4"),
+        ("num_material_ranges", "<u4"),
+        ("num_verts", "<u4"),
+        ("position_offset", "<u4"),
+        ("num_tris", "<u4"),
+        ("index_offset", "<u4"),
+        ("attribute_offset", "<u4"),
+        ("attribute_stride", "<u4"),
+        ("num_voxels", "<u4"),
+        ("brick_offset", "<u4"),
+        ("num_bricks", "<u4"),
+        ("voxel_attribute_offset", "<u4"),
+        ("voxel_attribute_stride", "<u4"),
+    ]
+)
+MATERIAL_RANGE_DTYPE = np.dtype(
+    [("first_element", "<u4"), ("num_elements", "<u4"), ("material_index", "<u4")]
+)
+DECODE_INFO_DTYPE = np.dtype(
+    [("uv_scale", "<f4", (4, 2)), ("uv_bias", "<f4", (4, 2))]
+)
+BRICK_DTYPE = np.dtype(
+    [("voxel_mask", "<u4", (2,)), ("position_and_max", "<u4", (2,)), ("vertex_offset", "<u4")]
+)
+
+_REV8 = np.zeros(256, dtype=np.uint64)
+for _i in range(256):
+    _v = _i
+    _r = 0
+    for _ in range(8):
+        _r = (_r << 1) | (_v & 1)
+        _v >>= 1
+    _REV8[_i] = np.uint64(_r)
+_POP8 = np.array([bin(i).count("1") for i in range(256)], dtype=np.int64)
+
+
+def bitreverse32(values: np.ndarray) -> np.ndarray:
+    arr = np.asarray(values, dtype=np.uint64) & np.uint64(0xFFFFFFFF)
+    return (
+        (_REV8[(arr & np.uint64(0xFF)).astype(np.uint8)] << np.uint64(24))
+        | (_REV8[((arr >> np.uint64(8)) & np.uint64(0xFF)).astype(np.uint8)] << np.uint64(16))
+        | (_REV8[((arr >> np.uint64(16)) & np.uint64(0xFF)).astype(np.uint8)] << np.uint64(8))
+        | _REV8[((arr >> np.uint64(24)) & np.uint64(0xFF)).astype(np.uint8)]
+    )
+
+
+def popcount64(values: np.ndarray) -> np.ndarray:
+    arr = np.asarray(values, dtype=np.uint64)
+    out = np.zeros(arr.shape, dtype=np.int64)
+    for shift in range(8):
+        out += _POP8[(((arr >> np.uint64(shift * 8)) & np.uint64(0xFF)).astype(np.uint8))]
+    return out
+
+
+def sign_extend(values: np.ndarray, bits: int) -> np.ndarray:
+    arr = np.asarray(values, dtype=np.int64) & ((1 << bits) - 1)
+    limit = 1 << (bits - 1)
+    return np.where(arr >= limit, arr - (1 << bits), arr)
+
+
+class AtreeFormatError(Exception):
+    """Raised for a file that is not a readable container of the expected version."""
+
+
+class AtreeIoError(Exception):
+    """Raised for missing files and missing optional dependencies."""
+
+
+def _load_lz4():
+    import sys
+
+    try:
+        import lz4.frame  # type: ignore
+
+        return lz4.frame
+    except ImportError:
+        pass
+    candidates: List[str] = []
+    env = os.environ.get("ATREEVIEWER_PYDEPS")
+    if env:
+        candidates.append(env)
+    path = os.path.dirname(os.path.abspath(__file__))
+    for _ in range(10):
+        candidates.append(os.path.join(path, "cache", "pydeps"))
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    for candidate in candidates:
+        if os.path.isdir(candidate) and candidate not in sys.path:
+            sys.path.insert(0, candidate)
+        try:
+            import lz4.frame  # type: ignore
+
+            return lz4.frame
+        except ImportError:
+            continue
+    raise AtreeIoError("lz4 is required to read a compressed container, run pip install lz4")
+
+
+class FallbackGeometry(object):
+    """Mirror of the contract section 3 Geometry dataclass."""
+
+    def __init__(self, **kwargs) -> None:
+        self.cluster = int(kwargs.get("cluster", 0))
+        self.kind = str(kwargs.get("kind", "mesh"))
+        self.space = str(kwargs.get("space", "part"))
+        self.lod_error = float(kwargs.get("lod_error", 0.0))
+        self.positions = kwargs.get("positions", np.zeros((0, 3), dtype=np.float32))
+        self.indices = kwargs.get("indices", np.zeros(0, dtype=np.uint32))
+        self.normals = kwargs.get("normals", np.zeros((0, 3), dtype=np.float32))
+        self.tangents = kwargs.get("tangents", None)
+        self.colors = kwargs.get("colors", None)
+        self.uv_sets = list(kwargs.get("uv_sets", []))
+        self.element_material = kwargs.get("element_material", np.zeros(0, dtype=np.uint32))
+        self.voxel_size = float(kwargs.get("voxel_size", 0.0))
+        self.bounds = kwargs.get("bounds", np.zeros((2, 3), dtype=np.float32))
+
+    def vertex_count(self) -> int:
+        return int(self.positions.shape[0])
+
+    def as_dict(self) -> Dict[str, object]:
+        return {
+            "cluster": self.cluster,
+            "kind": self.kind,
+            "space": self.space,
+            "lod_error": self.lod_error,
+            "verts": self.vertex_count(),
+            "tris": int(self.indices.size // 3),
+            "voxel_size": self.voxel_size,
+            "has_tangents": self.tangents is not None,
+            "has_colors": self.colors is not None,
+            "uv_sets": len(self.uv_sets),
+            "bounds": [[float(v) for v in self.bounds[0]], [float(v) for v in self.bounds[1]]],
+        }
+
+
+class FallbackResource(object):
+    """Minimal reader exposing the subset of section 3 that the CLI needs."""
+
+    def __init__(self, path: str) -> None:
+        self.path = os.path.abspath(path)
+        if not os.path.isfile(self.path):
+            raise AtreeIoError("no such file: %s" % self.path.replace("\\", "/"))
+        with open(self.path, "rb") as handle:
+            blob = handle.read()
+        self._parse(blob)
+
+    @classmethod
+    def load(cls, path: str) -> "FallbackResource":
+        return cls(path)
+
+    # -- container ------------------------------------------------------------
+
+    def _parse(self, blob: bytes) -> None:
+        if len(blob) < HEADER_SIZE:
+            raise AtreeFormatError("file is shorter than the 240 byte header")
+        header = blob[:HEADER_SIZE]
+        if header[0:4] != MAGIC:
+            raise AtreeFormatError("not an Assembly Tree file (magic mismatch)")
+        container_version, format_version, flags = struct.unpack_from("<III", header, 4)
+        if container_version != 2:
+            raise AtreeFormatError("unsupported container version %d, only 2 is readable" % container_version)
+        if format_version != 3:
+            raise AtreeFormatError("unsupported format version %d, only 3 is readable" % format_version)
+        self.container_version = int(container_version)
+        self.format_version = int(format_version)
+        self.flags = int(flags)
+        payload_size, voxel_mask = struct.unpack_from("<QQ", header, 16)
+        self.payload_size = int(payload_size)
+        self.voxel_materials_mask = int(voxel_mask)
+        self.builder_version = header[32:96].split(b"\x00")[0].decode("ascii", "replace")
+        self.num_rays = struct.unpack_from("<I", header, 96)[0]
+        self.normal_bits = struct.unpack_from("<I", header, 124)[0]
+        self.uv_bits = struct.unpack_from("<I", header, 128)[0]
+        self.num_tex_coords = int(struct.unpack_from("<I", header, 132)[0])
+        self.has_tangents = struct.unpack_from("<I", header, 136)[0] != 0
+        self.has_vertex_colors = struct.unpack_from("<I", header, 140)[0] != 0
+        self.bounds_min = np.array(struct.unpack_from("<3f", header, 144), dtype=np.float32)
+        self.bounds_max = np.array(struct.unpack_from("<3f", header, 156), dtype=np.float32)
+        self.lod_sphere = np.array(struct.unpack_from("<4f", header, 168), dtype=np.float32)
+        self.num_materials = int(struct.unpack_from("<I", header, 184)[0])
+        counts = [int(c) for c in struct.unpack_from("<12I", header, 188)]
+        self.counts = dict(zip(ARRAY_NAMES, counts))
+        expected = sum(c * e for c, e in zip(counts, ELEMENT_SIZES))
+        if expected != self.payload_size:
+            raise AtreeFormatError("array table needs %d bytes, header says %d" % (expected, self.payload_size))
+        raw = blob[HEADER_SIZE:]
+        if flags & FLAG_COMPRESSED:
+            lz4 = _load_lz4()
+            raw = lz4.decompress(raw)
+        if len(raw) < self.payload_size:
+            raise AtreeFormatError("payload is %d bytes, header promises %d" % (len(raw), self.payload_size))
+        self._payload = raw[: self.payload_size]
+        views: Dict[str, Tuple[int, int]] = {}
+        cursor = 0
+        for name, count, size in zip(ARRAY_NAMES, counts, ELEMENT_SIZES):
+            views[name] = (cursor, count)
+            cursor += count * size
+        self._views = views
+        self.material_names = self._read_material_names(raw, views["material_names"][0], counts[0], self.num_materials)
+
+    def _slice(self, name: str) -> np.ndarray:
+        offset, count = self._views[name]
+        return self._payload[offset : offset + count * ELEMENT_SIZES[ARRAY_NAMES.index(name)]]
+
+    @staticmethod
+    def _read_material_names(payload: bytes, offset: int, size: int, count: int) -> List[str]:
+        blob = payload[offset : offset + size]
+        names: List[str] = []
+        position = 0
+        for _ in range(count):
+            end = blob.find(b"\x00", position)
+            if end < 0:
+                raise AtreeFormatError("material table is truncated")
+            names.append(blob[position:end].decode("ascii", "replace"))
+            position = end + 1
+        return names
+
+    def _array(self, name: str, dtype: np.dtype) -> np.ndarray:
+        raw = self._slice(name)
+        if not raw:
+            return np.zeros(0, dtype=dtype)
+        return np.frombuffer(raw, dtype=dtype)
+
+    @property
+    def instances(self) -> np.ndarray:
+        return self._array("instances", INSTANCE_DTYPE)
+
+    @property
+    def nodes(self) -> np.ndarray:
+        return self._array("nodes", NODE_DTYPE)
+
+    @property
+    def clusters(self) -> np.ndarray:
+        return self._array("clusters", CLUSTER_DTYPE)
+
+    @property
+    def material_ranges(self) -> np.ndarray:
+        return self._array("material_ranges", MATERIAL_RANGE_DTYPE)
+
+    @property
+    def decode_infos(self) -> np.ndarray:
+        return self._array("decode_infos", DECODE_INFO_DTYPE)
+
+    @property
+    def voxel_cluster_indices(self) -> np.ndarray:
+        return self._array("voxel_cluster_indices", np.dtype("<u4"))
+
+    @property
+    def mesh_positions(self) -> np.ndarray:
+        return self._array("mesh_positions", np.dtype("<f4")).reshape(-1, 3)
+
+    @property
+    def mesh_indices(self) -> np.ndarray:
+        return self._array("mesh_indices", np.dtype("<u4"))
+
+    @property
+    def bricks(self) -> np.ndarray:
+        return self._array("bricks", BRICK_DTYPE)
+
+    @property
+    def mesh_attributes(self) -> np.ndarray:
+        return self._array("mesh_attributes", np.dtype("u1"))
+
+    @property
+    def voxel_attributes(self) -> np.ndarray:
+        return self._array("voxel_attributes", np.dtype("u1"))
+
+    # -- hierarchy ------------------------------------------------------------
+
+    def node_count(self) -> int:
+        return int(self.nodes.shape[0])
+
+    def cluster_count(self) -> int:
+        return int(self.clusters.shape[0])
+
+    def is_leaf(self, node: int) -> bool:
+        row = self.nodes[int(node)]
+        return int(row["child0"]) == INVALID_INDEX and int(row["child1"]) == INVALID_INDEX
+
+    def node_children(self, node: int) -> List[int]:
+        row = self.nodes[int(node)]
+        out = []
+        for field in ("child0", "child1"):
+            value = int(row[field])
+            if value != INVALID_INDEX:
+                out.append(value)
+        return out
+
+    def node_instance(self, node: int) -> Optional[int]:
+        value = int(self.nodes[int(node)]["instance_index"])
+        return None if value == INVALID_INDEX else value
+
+    def node_voxel_clusters(self, node: int) -> List[int]:
+        row = self.nodes[int(node)]
+        start = int(row["voxel_index_offset"])
+        count = int(row["voxel_index_count"])
+        table = self.voxel_cluster_indices
+        return [int(v) for v in table[start : start + count]]
+
+    def node_transform(self, node: int) -> np.ndarray:
+        instance = self.node_instance(node)
+        out = np.eye(4, dtype=np.float32)
+        if instance is None:
+            return out
+        rows = self.instances[int(instance)]["transform"]
+        out[:3, :] = np.asarray(rows, dtype=np.float32)
+        out[3, :] = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+        return out
+
+    def part_of_mesh_cluster(self, cluster: int) -> Optional[int]:
+        cluster = int(cluster)
+        for row in self.nodes:
+            if int(row["mesh_cluster_index"]) == cluster and int(row["instance_index"]) != INVALID_INDEX:
+                return int(self.instances[int(row["instance_index"])]["part_index"])
+        return None
+
+    def instance_of_cluster(self, cluster: int) -> Optional[int]:
+        cluster = int(cluster)
+        for index, row in enumerate(self.nodes):
+            if int(row["mesh_cluster_index"]) == cluster and int(row["instance_index"]) != INVALID_INDEX:
+                return int(row["instance_index"])
+            if cluster in self.node_voxel_clusters(index):
+                instance = int(row["instance_index"])
+                return None if instance == INVALID_INDEX else instance
+        return None
+
+    def _cluster_owner(self) -> Dict[int, str]:
+        if getattr(self, "_cluster_owner_cache", None) is not None:
+            return self._cluster_owner_cache  # type: ignore[return-value]
+        owner: Dict[int, str] = {}
+        for index in range(self.node_count()):
+            space = "part" if self.is_leaf(index) else "assembly"
+            mesh = int(self.nodes[index]["mesh_cluster_index"])
+            if mesh != INVALID_INDEX:
+                owner[mesh] = "part"
+            for cluster in self.node_voxel_clusters(index):
+                owner[cluster] = space
+        self._cluster_owner_cache = owner
+        return owner
+
+    def cluster_space(self, cluster: int) -> str:
+        return self._cluster_owner().get(int(cluster), "part")
+
+    def is_voxel_cluster(self, cluster: int) -> bool:
+        return (int(self.clusters[int(cluster)]["flags"]) & 1) != 0
+
+    def representations(self, node: int) -> List[Dict[str, object]]:
+        node = int(node)
+        out: List[Dict[str, object]] = []
+        clusters = self.node_voxel_clusters(node)
+        table = self.clusters
+        for order, cluster in enumerate(clusters):
+            lod = float(table[cluster]["lod_error"])
+            out.append(
+                {
+                    "node": node,
+                    "cluster": int(cluster),
+                    "kind": "voxel",
+                    "lod_error": lod,
+                    "label": "node %d voxel LOD %d (%.4f)" % (node, order, lod),
+                }
+            )
+        mesh = int(self.nodes[node]["mesh_cluster_index"])
+        if mesh != INVALID_INDEX:
+            out.append(
+                {
+                    "node": node,
+                    "cluster": mesh,
+                    "kind": "mesh",
+                    "lod_error": 0.0,
+                    "label": "node %d mesh cluster %d" % (node, mesh),
+                }
+            )
+        return out
+
+    def material_ids_of_cluster(self, cluster: int) -> np.ndarray:
+        row = self.clusters[int(cluster)]
+        start = int(row["first_material_range"])
+        count = int(row["num_material_ranges"])
+        ranges = self.material_ranges
+        per_element = int(row["num_tris"]) if not self.is_voxel_cluster(cluster) else int(row["num_bricks"])
+        out = np.zeros(max(per_element, 0), dtype=np.uint32)
+        for entry in ranges[start : start + count]:
+            first = int(entry["first_element"])
+            size = int(entry["num_elements"])
+            out[first : first + size] = np.uint32(entry["material_index"])
+        return out
+
+    # -- decoding -------------------------------------------------------------
+
+    def geometry(self, cluster: int) -> FallbackGeometry:
+        cluster = int(cluster)
+        cache = getattr(self, "_geometry_cache", None)
+        if cache is None:
+            cache = {}
+            self._geometry_cache = cache
+        if cluster in cache:
+            return cache[cluster]
+        row = self.clusters[cluster]
+        if self.is_voxel_cluster(cluster):
+            geo = self._decode_voxels(cluster, row)
+        else:
+            geo = self._decode_mesh(cluster, row)
+        cache[cluster] = geo
+        return geo
+
+    def _decode_attributes(self, records: np.ndarray, decode_info: np.ndarray) -> Dict[str, object]:
+        count = int(records.shape[0])
+        stride = int(records.shape[1]) if count else 0
+        uv_start = stride - 4 * self.num_tex_coords
+        normals = np.zeros((count, 3), dtype=np.float32)
+        if count:
+            normals = octahedron_decode_arrays(
+                records[:, 0].astype(np.float32), records[:, 1].astype(np.float32), self.normal_bits or 8
+            )
+        tangents = None
+        if self.has_tangents and count:
+            tx = records[:, 4].astype(np.float32)
+            ty = records[:, 5].astype(np.float32)
+            tw = np.where(records[:, 6] == 0xFF, 1.0, -1.0).astype(np.float32)
+            base = octahedron_decode_arrays(tx, ty, self.normal_bits or 8)
+            tangents = np.concatenate([base, tw.reshape(-1, 1)], axis=1).astype(np.float32)
+        colors = None
+        color_slot = 8 if self.has_tangents else 4
+        if count and (self.has_vertex_colors or uv_start > color_slot):
+            colors = records[:, color_slot : color_slot + 4].astype(np.float32) / np.float32(255.0)
+        uv_sets: List[np.ndarray] = []
+        bias = np.asarray(decode_info["uv_bias"], dtype=np.float32)
+        scale = np.asarray(decode_info["uv_scale"], dtype=np.float32)
+        for uv_index in range(self.num_tex_coords):
+            if not count:
+                uv_sets.append(np.zeros((0, 2), dtype=np.float32))
+                continue
+            lo = uv_start + 4 * uv_index
+            q = records[:, lo : lo + 4].astype(np.float32)
+            u = q[:, 0] + q[:, 1] * np.float32(256.0)
+            v = q[:, 2] + q[:, 3] * np.float32(256.0)
+            uv_sets.append(
+                np.stack(
+                    [bias[uv_index][0] + u * scale[uv_index][0], bias[uv_index][1] + v * scale[uv_index][1]],
+                    axis=1,
+                ).astype(np.float32)
+            )
+        return {"normals": normals, "tangents": tangents, "colors": colors, "uv_sets": uv_sets}
+
+    def _decode_mesh(self, cluster: int, row: np.void) -> FallbackGeometry:
+        count = int(row["num_verts"])
+        start = int(row["position_offset"])
+        positions = self.mesh_positions[start : start + count].astype(np.float32)
+        tri_count = int(row["num_tris"])
+        index_start = int(row["index_offset"])
+        indices = self.mesh_indices[index_start : index_start + tri_count * 3].astype(np.uint32)
+        stride = int(row["attribute_stride"]) or (
+            4 + (4 if self.has_tangents else 0) + (4 if self.has_vertex_colors else 0) + 4 * self.num_tex_coords
+        )
+        attr_start = int(row["attribute_offset"])
+        if count:
+            records = self.mesh_attributes[attr_start : attr_start + stride * count].reshape(count, stride)
+        else:
+            records = np.zeros((0, stride), dtype=np.uint8)
+        attrs = self._decode_attributes(records, self.decode_infos[int(row["decode_info_index"])])
+        if count:
+            bounds = np.stack([positions.min(axis=0), positions.max(axis=0)]).astype(np.float32)
+        else:
+            bounds = np.zeros((2, 3), dtype=np.float32)
+        return FallbackGeometry(
+            cluster=cluster,
+            kind="mesh",
+            space=self.cluster_space(cluster),
+            lod_error=0.0,
+            positions=positions,
+            indices=indices,
+            element_material=self._per_triangle_material(tri_count, row),
+            voxel_size=0.0,
+            bounds=bounds,
+            **attrs,
+        )
+
+    def _per_triangle_material(self, tri_count: int, row: np.void) -> np.ndarray:
+        out = np.zeros(tri_count, dtype=np.uint32)
+        ranges = self.material_ranges[int(row["first_material_range"]) : int(row["first_material_range"]) + int(row["num_material_ranges"])]
+        for entry in ranges:
+            first = int(entry["first_element"])
+            out[first : first + int(entry["num_elements"])] = np.uint32(entry["material_index"])
+        return out
+
+    def _decode_voxels(self, cluster: int, row: np.void) -> FallbackGeometry:
+        brick_start = int(row["brick_offset"])
+        brick_count = int(row["num_bricks"])
+        bricks = self.bricks[brick_start : brick_start + brick_count]
+        lod = float(row["lod_error"])
+        if bricks.shape[0] == 0:
+            return FallbackGeometry(
+                cluster=cluster,
+                kind="voxel",
+                space=self.cluster_space(cluster),
+                lod_error=lod,
+                voxel_size=lod,
+                bounds=np.zeros((2, 3), dtype=np.float32),
+            )
+        mask = (bitreverse32(bricks["voxel_mask"][:, 0]) << np.uint64(32)) | bitreverse32(
+            bricks["voxel_mask"][:, 1]
+        )
+        counts = popcount64(mask)
+        total = int(counts.sum())
+        starts = np.concatenate([[0], np.cumsum(counts)])[:-1].astype(np.int64)
+        brick_order = np.repeat(np.arange(brick_count, dtype=np.int64), counts)
+        # Voxel records follow ascending mask bit order inside each brick, so the
+        # bit slot of record k is found by walking the bits and filling the
+        # next free slot of every brick that has that bit set.
+        bits = np.zeros(total, dtype=np.int64)
+        taken = np.zeros(brick_count, dtype=np.int64)
+        for bit in range(64):
+            selected = np.nonzero(((mask >> np.uint64(bit)) & np.uint64(1)).astype(np.int8))[0].astype(np.int64)
+            if selected.size == 0:
+                continue
+            bits[starts[selected] + taken[selected]] = bit
+            taken[selected] += 1
+        low = bricks["position_and_max"][:, 0].astype(np.int64)
+        high = bricks["position_and_max"][:, 1].astype(np.int64)
+        origin = np.stack(
+            [
+                sign_extend((low >> 6) & ((1 << 19) - 1), 19),
+                sign_extend(((low >> 25) | (high << 7)) & ((1 << 19) - 1), 19),
+                sign_extend((high >> 12) & ((1 << 19) - 1), 19),
+            ],
+            axis=1,
+        )
+        block_max = np.stack([(low & 3) + 1, ((low >> 2) & 3) + 1, ((low >> 4) & 3) + 1], axis=1)
+        offsets = np.stack([bits & 3, (bits >> 2) & 3, (bits >> 4) & 3], axis=1)
+        positions = (origin[brick_order].astype(np.float32) + offsets.astype(np.float32) + np.float32(0.5)) * np.float32(lod)
+        stride = int(row["voxel_attribute_stride"]) or (
+            4 + (4 if self.has_tangents else 0) + 4 + 4 * self.num_tex_coords
+        )
+        inner = np.arange(total, dtype=np.int64) - starts[brick_order]
+        record = bricks["vertex_offset"].astype(np.int64)[brick_order] + inner
+        # vertex_offset is a global voxel record index, as the builder writes it.
+        all_attributes = self.voxel_attributes
+        limit = int(all_attributes.shape[0])
+        if record.size:
+            highest = int(record.max()) * stride + stride
+            if highest > limit:
+                record = record - int(row["voxel_attribute_offset"]) // stride
+        gathered = all_attributes[(record * stride)[:, None] + np.arange(stride)[None, :]]
+        attrs = self._decode_attributes(gathered, self.decode_infos[int(row["decode_info_index"])])
+        per_brick = self._per_brick_material(brick_count, row)
+        bounds = np.stack([positions.min(axis=0), positions.max(axis=0)]).astype(np.float32) if total else np.zeros((2, 3), dtype=np.float32)
+        return FallbackGeometry(
+            cluster=cluster,
+            kind="voxel",
+            space=self.cluster_space(cluster),
+            lod_error=lod,
+            positions=positions.astype(np.float32),
+            indices=np.zeros(0, dtype=np.uint32),
+            element_material=per_brick[brick_order].astype(np.uint32),
+            voxel_size=lod,
+            bounds=bounds,
+            block_max=block_max,
+            **attrs,
+        )
+
+    def _per_brick_material(self, brick_count: int, row: np.void) -> np.ndarray:
+        out = np.zeros(brick_count, dtype=np.uint32)
+        ranges = self.material_ranges[
+            int(row["first_material_range"]) : int(row["first_material_range"]) + int(row["num_material_ranges"])
+        ]
+        for entry in ranges:
+            first = int(entry["first_element"])
+            out[first : first + int(entry["num_elements"])] = np.uint32(entry["material_index"])
+        return out
+
+    # -- reporting ------------------------------------------------------------
+
+    def summary(self) -> Dict[str, object]:
+        clusters = self.clusters
+        voxel_clusters = int(np.count_nonzero((clusters["flags"] & 1) != 0)) if clusters.shape[0] else 0
+        return {
+            "path": self.path.replace("\\", "/"),
+            "backend": "fallback",
+            "container_version": self.container_version,
+            "format_version": self.format_version,
+            "flags": self.flags,
+            "compressed": bool(self.flags & FLAG_COMPRESSED),
+            "builder_version": self.builder_version,
+            "payload_size": self.payload_size,
+            "num_materials": self.num_materials,
+            "material_names": list(self.material_names),
+            "num_tex_coords": self.num_tex_coords,
+            "has_tangents": self.has_tangents,
+            "has_vertex_colors": self.has_vertex_colors,
+            "normal_bits": int(self.normal_bits),
+            "uv_bits": int(self.uv_bits),
+            "voxel_materials_mask": self.voxel_materials_mask,
+            "bounds_min": [float(v) for v in self.bounds_min],
+            "bounds_max": [float(v) for v in self.bounds_max],
+            "lod_sphere": [float(v) for v in self.lod_sphere],
+            "counts": dict(self.counts),
+            "nodes": self.node_count(),
+            "clusters": int(clusters.shape[0]),
+            "voxel_clusters": voxel_clusters,
+            "mesh_clusters": int(clusters.shape[0]) - voxel_clusters,
+            "leaf_nodes": int(sum(1 for i in range(self.node_count()) if self.is_leaf(i))),
+        }
+
+
+def octahedron_decode_arrays(x: np.ndarray, y: np.ndarray, bits: int) -> np.ndarray:
+    """Vectorized form of the C++ octahedronDecode for 8 bit coordinates."""
+    qmax = np.float32((1 << int(bits)) - 1)
+    fx = x.astype(np.float32) * np.float32(2.0) / qmax - np.float32(1.0)
+    fy = y.astype(np.float32) * np.float32(2.0) / qmax - np.float32(1.0)
+    fz = np.float32(1.0) - np.abs(fx) - np.abs(fy)
+    t = np.clip(-fz, 0.0, 1.0).astype(np.float32)
+    fx = fx + np.where(fx >= 0, -t, t)
+    fy = fy + np.where(fy >= 0, -t, t)
+    out = np.stack([fx, fy, fz], axis=1)
+    length = np.sqrt(np.sum(out * out, axis=1, keepdims=True))
+    length = np.where(length > 0, length, np.float32(1.0))
+    return (out / length).astype(np.float32)
+
+
+class OrbitCamera(object):
+    """Minimal orbit camera matching the semantics contract section 3 asks for."""
+
+    def __init__(self, distance: float = 4.0, yaw: float = 0.6, pitch: float = 0.35) -> None:
+        self.target = np.zeros(3, dtype=np.float64)
+        self.distance = float(distance)
+        self.yaw = float(yaw)
+        self.pitch = float(pitch)
+        self.fov_y = float(np.radians(45.0))
+        self.near = 0.01
+        self.far = 5000.0
+        self.aspect = 1.0
+        self.revision = 0
+
+    def orbit(self, dx: float, dy: float) -> None:
+        self.yaw += float(dx) * 0.006
+        self.pitch = float(np.clip(self.pitch + float(dy) * 0.006, -1.5, 1.5))
+        self.revision += 1
+
+    def pan(self, dx: float, dy: float) -> None:
+        scale = self.distance * 0.0016
+        right, up = self.basis()
+        self.target = self.target - right * float(dx) * scale + up * float(dy) * scale
+        self.revision += 1
+
+    def zoom(self, delta: float) -> None:
+        self.distance = float(max(0.01, self.distance * (0.9 ** float(delta))))
+        self.revision += 1
+
+    def fit(self, bounds_min: Sequence[float], bounds_max: Sequence[float]) -> None:
+        lo = np.asarray(bounds_min, dtype=np.float64)
+        hi = np.asarray(bounds_max, dtype=np.float64)
+        self.target = (lo + hi) * 0.5
+        extent = float(np.max(hi - lo)) if np.any(hi > lo) else 1.0
+        self.distance = max(0.05, extent * 1.4)
+        self.revision += 1
+
+    def basis(self) -> Tuple[np.ndarray, np.ndarray]:
+        eye = self.eye()
+        forward = self.target - eye
+        forward = forward / max(1e-9, float(np.linalg.norm(forward)))
+        world_up = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        if abs(float(np.dot(forward, world_up))) > 0.999:
+            world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        right = np.cross(forward, world_up)
+        right = right / max(1e-9, float(np.linalg.norm(right)))
+        up = np.cross(right, forward)
+        return right, up
+
+    def eye(self) -> np.ndarray:
+        cp = np.cos(self.pitch)
+        direction = np.array(
+            [cp * np.cos(self.yaw), np.sin(self.pitch), cp * np.sin(self.yaw)], dtype=np.float64
+        )
+        return self.target + direction * self.distance
+
+    def view_matrix(self) -> np.ndarray:
+        eye = self.eye()
+        forward = self.target - eye
+        forward = forward / max(1e-9, float(np.linalg.norm(forward)))
+        right, up = self.basis()
+        out = np.eye(4, dtype=np.float32)
+        out[0, :3] = right
+        out[1, :3] = up
+        out[2, :3] = -forward
+        out[0, 3] = -float(np.dot(right, eye))
+        out[1, 3] = -float(np.dot(up, eye))
+        out[2, 3] = float(np.dot(forward, eye))
+        return out
+
+    def projection_matrix(self) -> np.ndarray:
+        aspect = max(0.01, self.aspect)
+        f = 1.0 / np.tan(self.fov_y * 0.5)
+        out = np.zeros((4, 4), dtype=np.float32)
+        out[0, 0] = np.float32(f / aspect)
+        out[1, 1] = np.float32(f)
+        out[2, 2] = np.float32((self.far + self.near) / (self.near - self.far))
+        out[2, 3] = np.float32(2.0 * self.far * self.near / (self.near - self.far))
+        out[3, 2] = np.float32(-1.0)
+        return out
+
+    def state(self) -> Dict[str, float]:
+        eye = self.eye()
+        return {
+            "target": [float(v) for v in self.target],
+            "distance": float(self.distance),
+            "yaw": float(self.yaw),
+            "pitch": float(self.pitch),
+            "eye": [float(v) for v in eye],
+            "revision": int(self.revision),
+        }
