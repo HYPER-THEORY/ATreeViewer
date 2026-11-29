@@ -106,7 +106,8 @@ STEPS = (
     ("08", "no new frames once the view is still", "step_idle_stop"),
     ("09", "base color map, normal map, alpha clip, uv0 sample", "step_materials"),
     ("10", "tabs, split_h, split_v, grid and a dragged arrangement", "step_layouts"),
-    ("11", "File, tab visibility and Render menus open", "step_menus"),
+    ("11", "File, tab visibility and Render menus open, and the export writes its PNG",
+     "step_menus"),
 )
 
 _RADIUS_RE = re.compile(r"border-radius:\s*([0-9.]+)")
@@ -714,6 +715,47 @@ class Capture:
                  entry["file"]))
         return entry
 
+    def file_shot(self, step_id: str, path: str, label: str = "",
+                  state: dict = None) -> dict:
+        """Adopt a PNG the program wrote as a numbered shot of this run.
+
+        ``shot`` photographs a widget, which is the wrong instrument for an exported render:
+        the deliverable is the file the program produced through its own pixel readback, and
+        ``QWidget.grab()`` cannot see the wgpu surface anyway.  The file is moved into the
+        output directory under the same numbering as every other shot -- so one folder holds
+        the whole run -- and then measured from disk, because a writer that claims success and
+        leaves an unreadable file behind is exactly what this step has to catch.
+        """
+        entry = {"id": step_id, "label": _ascii(label), "method": "file",
+                 "source": _fwd(path), "file": "", "ok": False}
+        self.manifest["shots"].append(entry)
+        if not os.path.isfile(path):
+            entry["error"] = "the program wrote no file at %s" % _fwd(path)
+            return entry
+        self._sequence += 1
+        target = os.path.join(self.out_dir, "%02d_%s.png" % (self._sequence, step_id))
+        try:
+            os.replace(path, target)
+        except OSError as exc:
+            entry["error"] = "rename: %s: %s" % (type(exc).__name__, exc)
+            return entry
+        from PySide6.QtGui import QImage
+        image = QImage(target)
+        if image.isNull():
+            entry["error"] = "the exported file is not a readable image"
+            return entry
+        entry["file"] = _fwd(target)
+        entry["bytes"] = os.path.getsize(target)
+        entry["pixels"] = "%dx%d" % (image.width(), image.height())
+        entry.update(rgb_stats(image))
+        entry["ok"] = True
+        if state:
+            entry["state"] = _plain(state)
+        print("shot  %-40s nonblack=%.3f accent=%.4f %s (exported file)"
+              % (step_id, entry["nonblack_ratio"], entry["accent_ratio"],
+                 entry["file"]))
+        return entry
+
     def shot_composite(self, step_id: str, base, overlays, label: str = "",
                        state: dict = None) -> dict:
         """Window grab with the native popup windows painted back into place.
@@ -1064,30 +1106,115 @@ class Capture:
                    graph is not None and summary["graph_nodes"] > 0,
                    "nodes %r edges %r" % (summary["graph_nodes"],
                                           summary["graph_edges"]))
-        # ``HierarchyGraphView._refresh_labels`` only draws node text from LABEL_ZOOM
-        # upward, so the honest question is what the fitted view actually shows: the
-        # bars, or the names.  Measured from the view's own state, not from the PNG.
+        # Ruling R9: node text follows the projected box width (LABEL_MIN_BOX_PX, in device
+        # pixels) instead of a bare zoom constant, and a selected or hovered node keeps its
+        # name whatever that width says.  Both halves are read from the view's own numbers --
+        # the width it measured and the items it drove -- and the exemption is then shown on
+        # pixels at a zoom where the width criterion says no.
         view_state = {}
         view = self.graph_view()
         if view is not None:
             view_state = _plain(view.view_state())
             view_state["node_box"] = str(view.node_view_rect(0))
         summary["graph_view"] = view_state
-        from atreeviewer.ui.hierarchy_graph import LABEL_ZOOM
+        from atreeviewer.ui.hierarchy_graph import LABEL_MIN_BOX_PX, LABEL_ZOOM
+        box_px = view_state.get("label_box_px")
         zoom = float(view_state.get("zoom") or 0.0)
-        self.check("02 the graph at this zoom names its nodes",
-                   bool(view_state.get("labels_visible")) and zoom >= LABEL_ZOOM,
-                   "zoom %r, node text is drawn from %r, node 0 box is %r -- below "
-                   "the threshold the graph draws %d bars and no names"
-                   % (zoom, LABEL_ZOOM, view_state.get("node_box"),
-                      summary["graph_nodes"]))
+        measured = box_px is not None
+        self.check("02 the label criterion is the projected box width",
+                   measured and bool(view_state.get("labels_shown"))
+                   == (float(box_px) >= LABEL_MIN_BOX_PX),
+                   "node box projects to %r device px, text is drawn from %r px, zoom %r "
+                   "(the fallback zoom gate is %r, node 0 box is %r)"
+                   % (box_px, LABEL_MIN_BOX_PX, zoom, LABEL_ZOOM,
+                      view_state.get("node_box")))
+        total_text = int(stats.get("labels") or 0)
+        drawn_text = int(stats.get("labels_drawn") or 0)
+        exempt = [int(n) for n in (view_state.get("label_exempt")
+                                   or stats.get("label_exempt") or [])]
+        # A fitted 2300 node tree projects its boxes at a few pixels, and at that width text
+        # is not a label -- it is a grey smear.  Refusing to draw is the correct answer here,
+        # so this check does not ask for names; it asks that what is on screen is exactly what
+        # the width criterion plus the exemptions decided, and step 02b then photographs the
+        # half that matters: a node a person selected still says what it is.
+        expected = total_text if view_state.get("labels_shown") else 2 * len(exempt)
+        self.check("02 the graph names what its width allows",
+                   bool(view_state.get("labels_visible")) and drawn_text == expected,
+                   "labels enabled %r, width criterion %r at %r px -> %d of %d text items "
+                   "drawn, exempt nodes %r of %d boxes"
+                   % (view_state.get("labels_visible"),
+                      view_state.get("labels_shown"), box_px, drawn_text,
+                      total_text, exempt, summary["graph_nodes"]))
         self.data("load", summary)
         self.shot("02_hierarchy_tab", graph, "widget", "hierarchy graph", summary)
+        self._graph_label_exempt_proof(view, graph)
         self.ensure_frame()
         self.shot("02_loaded_window", win, "widget", "loaded window",
                   {"hud": self.hud().get("overlay")})
         self.shot("02_viewport_after_load", self.host(), "widget",
                   "viewport after the load adopted the asset", self.hud())
+
+    def _graph_label_exempt_proof(self, view, graph) -> None:
+        """Zoom the graph past its label width and show that the selection keeps its name.
+
+        This is ruling R9's visible half.  Below :data:`LABEL_MIN_BOX_PX` a 2300 node tree is
+        bars, and that is the right answer -- but the node a person selected has to say what
+        it is, which is exactly what the old single zoom gate refused to do.  The grab is
+        taken at that zoom with one node selected, next to the view's own per node yes/no, and
+        the zoom, scroll and selection the run had before are put back afterwards.
+        """
+        if view is None or graph is None:
+            self.missing("02b_label_exemption", "no graph view to probe")
+            return
+        built = view.built_nodes()
+        if len(built) < 2:
+            self.missing("02b_label_exemption",
+                         "graph has %d boxes" % len(built))
+            return
+        from atreeviewer.ui.hierarchy_graph import LABEL_MIN_BOX_PX
+        before = view.view_state()
+        selected = built[0]
+        other = next((node for node in built if node != selected), -1)
+        try:
+            # Drive the projected width under the threshold from the live measurement, so the
+            # proof does not depend on how the tree happened to fit this dock.
+            width = view.label_box_width_px()
+            if width and width > LABEL_MIN_BOX_PX:
+                view.zoom_by(0.5 * LABEL_MIN_BOX_PX / width)
+            view.set_selected_nodes([selected])
+            # At this zoom the whole tree is a handful of pixels wide, so the selected box can
+            # easily sit outside the dock: centre it, or the photograph shows an empty panel
+            # and the proof is invisible even when it passed.
+            view.center_on_node(selected)
+            self.settle(80.0)
+            record = {
+                "selected": selected,
+                "other": other,
+                "label_box_px": view.label_box_width_px(),
+                "min_box_px": LABEL_MIN_BOX_PX,
+                "any_allowed": bool(view.label_allowed(None)),
+                "selected_allowed": bool(view.label_allowed(selected)),
+                "selected_visible": bool(view.label_visible(selected)),
+                "other_allowed": bool(view.label_allowed(other)),
+                "other_visible": bool(view.label_visible(other)),
+                "labels_drawn": int(view.scene_stats().get("labels_drawn") or 0),
+                "selected_box": _ascii(str(view.node_view_rect(selected))),
+                "zoom": round(float(view.zoom_level()), 6),
+            }
+            self.shot("02b_selected_node_keeps_its_name", graph, "widget",
+                      "hierarchy graph zoomed past the label width, node %d selected"
+                      % selected, record)
+            self.check("02b a selected node is named below the label width",
+                       (not record["any_allowed"]) and record["selected_allowed"]
+                       and record["selected_visible"] and not record["other_visible"],
+                       "box %r px of %r: selection drawn %r, plain node drawn %r, "
+                       "labels on screen %d"
+                       % (record["label_box_px"], record["min_box_px"],
+                          record["selected_visible"], record["other_visible"],
+                          record["labels_drawn"]))
+        finally:
+            view.set_view_state(before)
+            self.settle(60.0)
 
     # --------------------------------------------------------------- step 3
     def scan_representations(self) -> dict:
@@ -1830,6 +1957,70 @@ class Capture:
                    % moving["new_frames"])
 
     # --------------------------------------------------------------- step 9
+    def _shading_switch_proof(self, editor, index: int, rows: int) -> dict:
+        """Flipping the shading switch has to move one row and no other.
+
+        Requirement 6.1: the per-material double-sided toggle is the only shading door the
+        editor may write through.  A controller-side global switch would flip every material
+        at once, which looks like a working checkbox and silently changes the whole asset, so
+        the proof reads every row before, writes one row, and reads them all back.  The row is
+        restored afterwards; the screenshots of this step must not depend on the experiment.
+        """
+        proof = {"index": index, "rows": rows, "checked": False}
+        getter = getattr(editor, "double_sided", None)
+        setter = getattr(editor, "set_double_sided", None)
+        if not callable(getter) or not callable(setter) or rows < 1:
+            proof["error"] = "the editor offers no per-row shading switch"
+            return proof
+        try:
+            before = [_plain(editor.double_sided(row)) for row in range(rows)]
+        except Exception as exc:
+            proof["error"] = "read: %s: %s" % (type(exc).__name__, exc)
+            return proof
+        if not any(value is not None for value in before):
+            proof["unsupported"] = ("the controller reports no shading state for %d "
+                                    "row(s)" % rows)
+            return proof
+        wanted = not bool(before[index])
+        try:
+            written = bool(editor.set_double_sided(index, wanted))
+        except Exception as exc:
+            proof["error"] = "write: %s: %s" % (type(exc).__name__, exc)
+            return proof
+        try:
+            after = [_plain(editor.double_sided(row)) for row in range(rows)]
+        except Exception as exc:
+            proof["error"] = "reread: %s: %s" % (type(exc).__name__, exc)
+            return proof
+        others = [row for row in range(rows) if row != index]
+        proof.update({
+            "checked": True,
+            "wanted": wanted,
+            "written": written,
+            "before": before,
+            "after": after,
+            "row_changed": bool(before[index] != after[index]),
+            "others": [{"row": row, "before": before[row], "after": after[row]}
+                       for row in others if before[row] != after[row]],
+            "editor_error": _ascii(str(getattr(editor, "last_map_error", ""))),
+        })
+        try:
+            editor.set_double_sided(index, bool(before[index]))
+            proof["restored"] = bool(_plain(editor.double_sided(index))
+                                     == bool(before[index]))
+        except Exception as exc:
+            proof["restored"] = False
+            proof["restore_error"] = "%s: %s" % (type(exc).__name__, exc)
+        proof["ok"] = bool(proof["written"] and proof["row_changed"]
+                           and not proof["others"])
+        self.check("09 the shading switch writes one material row only",
+                   proof["ok"],
+                   "row %d -> %s changed=%s other rows changed %r written=%s"
+                   % (index, wanted, proof["row_changed"],
+                      [item["row"] for item in proof["others"]], written))
+        self.settle(120.0)
+        return proof
+
     def step_materials(self) -> None:
         from atreeviewer.ui.material_editor import DEFAULT_ALPHA_CLIP
         win = self.window
@@ -1874,6 +2065,7 @@ class Capture:
             two_sided = _plain(editor.double_sided(index))
         except Exception as exc:
             two_sided = "unavailable: %s" % type(exc).__name__
+        shading = self._shading_switch_proof(editor, index, len(rows))
         tab = self.viewport()
         offered = [str(name) for name in tab.available_channels()]
         uv0 = "uv0" in offered
@@ -1893,7 +2085,8 @@ class Capture:
                  "base_color_offered": "base_color" in offered,
                  "detailed_normal_offered": "detailed_normal" in offered,
                  "preset_state": _plain(editor.preset_state()),
-                 "double_sided": two_sided}
+                 "double_sided": two_sided,
+                 "shading_switch": shading}
         # A stored path nobody can read is not evidence the assignment worked, and a
         # QLabel clips without even an ellipsis, so every row is measured three ways: the
         # text it paints has to fit, it has to name the file that was stored, and the
@@ -2063,6 +2256,90 @@ class Capture:
         self.ensure_frame()
 
     # -------------------------------------------------------------- step 11
+    def _menu_export_proof(self, win) -> dict:
+        """Requirement 6's export item, driven the way a person drives it.
+
+        ``QFileDialog`` blocks on a mouse, so the one line that opens it is replaced with a
+        pre-answered path; the action under test stays the action the menu bar triggers, and
+        the assertions run on what that handler left behind: the PNG on disk, the size the tab
+        reported, the line in the status history.  Nothing here reaches into the renderer --
+        the export is only allowed the window's own public doors, which is what makes it a
+        test of the menu bar rather than of the pixel path.
+        """
+        from atreeviewer.ui import main_window as ui_main
+        from atreeviewer.ui import status_text
+        target = os.path.join(self.out_dir, "menu_export.png")
+        facts = {"target": _fwd(target), "triggered": False, "status_line": "",
+                 "frames_before": 0, "frames_after": 0}
+        action = getattr(win, "action_save_image", None)
+        if action is None:
+            facts["error"] = "the window exposes no action_save_image"
+            self.data("menu_export", facts)
+            return facts
+        tab = self.viewport()
+        # A file left over from an earlier attempt would make a broken export look fine.
+        try:
+            if os.path.isfile(target):
+                os.remove(target)
+        except OSError as exc:
+            self.note("stale export could not be cleared: %s" % exc)
+        original = getattr(ui_main, "_prompt_save_path")
+        facts["frames_before"] = int(tab.frame_count()) if tab is not None else 0
+        ui_main._prompt_save_path = lambda window, suggested="": target
+        try:
+            action.trigger()
+            facts["triggered"] = True
+            self.settle(400.0)
+        except Exception as exc:
+            facts["error"] = "trigger: %s: %s" % (type(exc).__name__, exc)
+        finally:
+            ui_main._prompt_save_path = original
+        lines = _plain(getattr(win, "status_messages", lambda: [])()) or []
+        facts["status_line"] = _ascii(str(lines[-1])) if lines else ""
+        facts["exists"] = os.path.isfile(target)
+        facts["bytes"] = os.path.getsize(target) if facts["exists"] else 0
+        facts["last_capture"] = _plain(
+            tab.last_capture() if tab is not None and hasattr(tab, "last_capture") else {})
+        if tab is not None:
+            facts["frames_after"] = int(tab.frame_count())
+        # The file is moved into the sequence by file_shot, so read the image facts from the
+        # tab's own report and from the moved file rather than assuming the path still exists.
+        entry = self.file_shot("11_saved_render_image", target,
+                               "the PNG the File menu exported", facts)
+        facts["pixels"] = entry.get("pixels", "")
+        facts["shot_file"] = entry.get("file", "")
+        facts["shot_ok"] = bool(entry.get("ok"))
+        facts["captured"] = bool(facts["exists"])
+        self.data("menu_export", facts)
+        file_entries = [item for item in _plain(
+            self.manifest.get("menu_structure", {}).get("File", []))
+            if isinstance(item, dict)]
+        self.check("11 the File menu offers a render image export entry",
+                   any("save render image" in str(item.get("text", "")).lower()
+                       for item in file_entries),
+                   "File entries %r" % [str(item.get("text"))
+                                        for item in file_entries][:8])
+        self.check("11 the export menu item wrote a readable PNG",
+                   bool(facts["triggered"] and facts["exists"]
+                        and int(facts["bytes"]) > 0 and facts["shot_ok"]),
+                   "bytes %s pixels %s status %r" % (facts["bytes"], facts["pixels"],
+                                                     facts["status_line"][:60]))
+        self.check("11 an export failure is never worded as a render failure",
+                   status_text.RENDER_FAILED not in facts["status_line"]
+                   and facts["status_line"].startswith(status_text.IMAGE_SAVED),
+                   "status %r" % facts["status_line"][:110])
+        # A PNG of the overlay, or of a stale buffer, is the failure mode this whole path
+        # exists to avoid, so the exported file is judged on its pixels: real coverage and
+        # enough distinct colours to be the model rather than a flat clear colour.
+        buckets = int(entry.get("color_buckets") or 0)
+        coverage = float(entry.get("nonblack_ratio") or 0.0)
+        self.check("11 the exported PNG carries the rendered model",
+                   bool(entry.get("ok")) and buckets > 8 and coverage > 0.05,
+                   "%s pixels, %d colour buckets, nonblack %.3f through the %s door"
+                   % (facts["pixels"], buckets, coverage,
+                      (facts.get("last_capture") or {}).get("door", "readback")))
+        return facts
+
     def open_menu(self, menu, position) -> None:
         """Put a real Qt menu on screen without blocking the loop.
 
@@ -2178,6 +2455,10 @@ class Capture:
                    all(bool(value.get("visible")) for key, value in opened.items()
                        if isinstance(value, dict) and "visible" in value),
                    "opened %r" % sorted(opened))
+        # Requirement 6 puts the common functions in the menu bar, and the export is the one
+        # whose whole product is a file: it is driven here through the menu action and judged
+        # on the PNG that action leaves on disk.
+        self._menu_export_proof(win)
 
     # ------------------------------------------------------------- the run
     def run(self) -> int:

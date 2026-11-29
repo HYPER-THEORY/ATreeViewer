@@ -42,8 +42,29 @@ GAP_Y = 12.0
 MIN_ZOOM = 0.02
 MAX_ZOOM = 24.0
 ZOOM_STEP = 1.18
-#: Below this zoom the per-node text is dropped (pure visual LOD).
+#: Fallback text-cutoff zoom, used only when no projected box width can be measured (a view
+#: that has not been laid out yet).  Ruling R9 demoted this from the criterion to the
+#: fallback: the criterion is :data:`LABEL_MIN_BOX_PX`.
 LABEL_ZOOM = 0.28
+
+#: Projected width, in device pixels, one node box needs before its text is drawn.
+#: This is the label criterion (ruling R9): readability follows the size the box is painted
+#: at, which folds the zoom, the scene layout and the screen's pixel density into one
+#: measurable number instead of a bare scale factor.  The value is the zoom fallback
+#: expressed in pixels, so the two criteria agree wherever both can be measured.
+#:
+#: The exemption that makes this a real rule instead of a renamed constant: a selected node,
+#: and the node under the cursor, keep their text at any zoom.  Ruling R9's complaint was
+#: that at the fitted-out zoom of a 2300 node tree the honest answer to "which node is this"
+#: was "none of them" -- including for the node the person had just clicked.
+LABEL_MIN_BOX_PX = NODE_W * LABEL_ZOOM
+
+#: Where the two label lines sit inside a node box, in scene units: the identity line first,
+#: the detail line under it.
+LABEL_BOX_OFFSET = (5.0, 3.0, 22.0)
+#: Line pitch, in device pixels, for the same two lines when they are drawn as a callout
+#: above a box too small to hold them.
+LABEL_CALL_PX = 12.0
 
 #: QGraphicsItem data role holding the node index. Kept well clear of the roles
 #: Qt uses internally.
@@ -102,6 +123,13 @@ class HierarchyGraph(QGraphicsView):
         self._user_framed = False
         self._labels_enabled = True
         self._labels_shown = True
+        #: Node currently under the cursor, -1 for none.  Hover is what makes a label
+        #: exemption mean anything in a dock nobody can read at the fitted zoom, and the
+        #: view already has mouse tracking on, so tracking it costs one hit test per move.
+        self._hover_node = -1
+        #: Last (criterion, exemptions) pair the label items were set from, so a zoom step
+        #: that changes nothing does not walk every text item.
+        self._label_state: Tuple[bool, Tuple[int, ...]] = (True, ())
 
         self._pen_normal = QPen(QColor(theme.PALETTE["node_border"]))
         self._pen_normal.setWidth(1)
@@ -198,6 +226,10 @@ class HierarchyGraph(QGraphicsView):
         self._labels.clear()
         self._edges.clear()
         self._geometry.clear()
+        # Node ids are the next rebuild's business, so both the hover pointer and the
+        # label cache have to be forgotten with the items they described.
+        self._hover_node = -1
+        self._label_state = (bool(self._labels_enabled), ())
 
     def _call(self, method: str, default: Any = None) -> Any:
         fn = getattr(self._facade, method, None)
@@ -221,14 +253,38 @@ class HierarchyGraph(QGraphicsView):
         lod = float(info.get("lod_error") or 0.0)
         line1 = QGraphicsSimpleTextItem("#{0} {1} m{2} r{3}".format(
             node, "leaf" if leaf else "node", mip, reps), rect)
-        line1.setPos(5.0, 3.0)
         line2 = QGraphicsSimpleTextItem("{0} lod {1:.4f}".format(ident, lod), rect)
-        line2.setPos(5.0, 22.0)
-        for label in (line1, line2):
+        # Anchored to the box, not to the parent's origin.  ``addRect(QRectF(x, y, ...))``
+        # gives an item whose pos is (0, 0) and whose geometry carries the layout position, so
+        # a child at (5, 3) lands at scene (5, 3) -- every node's text stacked in one heap near
+        # the origin instead of on its own box.  The box origin has to be added explicitly, and
+        # :meth:`_place_label` is the only place that knows how, because the exempt callout
+        # offsets the box origin in device units instead of scene units.
+        for index, label in enumerate((line1, line2)):
             label.setBrush(self._text_brush)
             label.setFlag(QGraphicsSimpleTextItem.ItemIsSelectable, False)
             label.setZValue(2.0)
+            self._place_label(label, rect.rect(), index, 2, exempt=False)
         self._labels[node] = [line1, line2]
+
+    def _place_label(self, item: QGraphicsSimpleTextItem, box: QRectF, index: int,
+                     lines: int, exempt: bool) -> None:
+        """Put one text line where it belongs: inside its box, or above it as a callout.
+
+        ``exempt`` is the constant-size mode ruling R9 uses for the nodes in play.  Their
+        offsets are device pixels, so they are divided by the scene scale before being added to
+        the box origin; the scaled lines are plain scene units and need no such conversion.
+        """
+        origin_x = float(box.x())
+        origin_y = float(box.y())
+        if exempt:
+            scale = self._scene_scale()
+            item.setPos(origin_x + LABEL_BOX_OFFSET[0] / scale,
+                        origin_y - LABEL_CALL_PX * float(lines - index) / scale)
+            return
+        item.setPos(origin_x + LABEL_BOX_OFFSET[0],
+                    origin_y + (LABEL_BOX_OFFSET[1] if index == 0
+                                else LABEL_BOX_OFFSET[2]))
 
     def _add_edges(self, children: Dict[int, List[int]],
                    positions: Dict[int, Tuple[float, float, int, bool]]) -> None:
@@ -329,6 +385,9 @@ class HierarchyGraph(QGraphicsView):
         if self._selected == previous:
             return self.selected_nodes()
         self._apply_selection_styles(previous)
+        # The exemption list is part of the label decision now, so a selection change
+        # repaints text even when the projected width did not change.
+        self._refresh_labels()
         if emit:
             self.selection_changed.emit(self.selected_nodes())
         if notify_controller:
@@ -392,6 +451,14 @@ class HierarchyGraph(QGraphicsView):
             "scroll": [int(self.horizontalScrollBar().value()),
                        int(self.verticalScrollBar().value())],
             "labels_visible": bool(self._labels_enabled),
+            # The numbers the label criterion actually ran on, so a report says what was
+            # measured rather than re-deriving it from a zoom constant.
+            "label_box_px": self.label_box_width_px(),
+            "labels_shown": bool(self._labels_shown),
+            # Which nodes the exemptions currently cover, so a reader can tell "nothing is
+            # wide enough" from "only the nodes in play are named" without guessing.
+            "label_exempt": list(self._label_exemptions()),
+            "hover_node": int(self._hover_node),
             "left_drag_mode": self._left_drag_mode,
         }
 
@@ -498,14 +565,185 @@ class HierarchyGraph(QGraphicsView):
         self._labels_enabled = bool(visible)
         self._refresh_labels(force=True)
 
-    def _refresh_labels(self, force: bool = False) -> None:
-        show = bool(self._labels_enabled) and self._zoom >= LABEL_ZOOM
-        if not force and show == self._labels_shown:
+    def labels_enabled(self) -> bool:
+        return bool(self._labels_enabled)
+
+    def label_box_width_px(self, node: Optional[int] = None) -> Optional[float]:
+        """Projected width of a node box in device pixels, None when it cannot be measured.
+
+        Every box is :data:`NODE_W` wide in scene units, so one mapped box says what all of
+        them look like on this surface.  Mapping a real box is preferred over multiplying the
+        transform because it is the number the painter actually used -- it survives a scene
+        item that is scaled, hidden or not laid out yet -- and the transform is the fallback.
+        The device pixel ratio is folded in so a dense screen gets its labels at the physical
+        size the glyphs need instead of the logical one, which is what "auto-adapting to
+        resolution" means for a dock that fits to the scene.
+        """
+        dpr = 1.0
+        try:
+            dpr = float(self.devicePixelRatioF())
+        except Exception:
+            dpr = 1.0
+        if dpr <= 0.0:
+            dpr = 1.0
+        sample = node
+        if sample is None or int(sample) not in self._items:
+            sample = next(iter(self._items), None)
+        if sample is not None:
+            rect = self.node_view_rect(int(sample))
+            if rect is not None and float(rect.width()) > 0.0:
+                return float(rect.width()) * dpr
+        try:
+            matrix = self.transform()
+            scale = max(abs(float(matrix.m11())), abs(float(matrix.m12())))
+        except Exception:
+            return None
+        if scale <= 0.0:
+            return None
+        width = NODE_W * scale * dpr
+        if not (width > 0.0):
+            # Also rejects a NaN, which a broken transform can absolutely produce.
+            return None
+        return float(width)
+
+    def label_allowed(self, node: Optional[int] = None) -> bool:
+        """Whether one node's text is drawn right now, by the rule the view itself uses.
+
+        The criterion is :data:`LABEL_MIN_BOX_PX` (ruling R9); :data:`LABEL_ZOOM` is only the
+        fallback for a view with no measurable box.  ``node`` may be omitted to ask the
+        general question ("would any label be drawn"), which excludes the exemptions.
+        """
+        if not self._labels_enabled:
+            return False
+        width = self.label_box_width_px(node)
+        if width is None:
+            allowed = float(self._zoom) >= LABEL_ZOOM
+        else:
+            allowed = width >= LABEL_MIN_BOX_PX
+        if allowed:
+            return True
+        if node is None:
+            return False
+        if int(node) in self._selected:
+            return True
+        return self._hover_node >= 0 and int(node) == self._hover_node
+
+    def _scene_scale(self) -> float:
+        """Current scene-to-device scale of the view, always greater than zero.
+
+        Used to turn a device-pixel callout offset into the scene units an item stores, so the
+        label sits the same distance off its box whatever the zoom.
+        """
+        scale = 0.0
+        try:
+            matrix = self.transform()
+            scale = max(abs(float(matrix.m11())), abs(float(matrix.m12())))
+        except Exception:
+            scale = 0.0
+        if not (scale > 0.0):
+            scale = float(self._zoom)
+        if not (scale > 0.0):
+            scale = 1.0
+        return float(scale)
+
+    def _set_node_labels_visible(self, node: int, visible: bool,
+                                 follow_zoom: bool = True) -> None:
+        """Drive one node's two text items.
+
+        ``follow_zoom`` says whether the label is readable at the width the box is currently
+        painted at.  When it is not -- which only ever happens to an exempt node -- the item
+        keeps its own size instead of the scene's, because text scaled to five percent of its
+        scene height is not a name, it is noise: the exemption would prove nothing on screen.
+        A constant-size label also has to be placed in constant-size units, so the two lines
+        are lifted clear of the box as a callout; left at their scene offsets they would
+        collapse onto each other and paint one label over the other.
+        """
+        items = self._labels.get(int(node)) or ()
+        if not items:
             return
-        self._labels_shown = show
-        for labels in self._labels.values():
-            for label in labels:
-                label.setVisible(show)
+        exempt = not follow_zoom
+        box = self._items.get(int(node))
+        geometry = box.rect() if box is not None else QRectF()
+        for index, item in enumerate(items):
+            if not visible:
+                item.setVisible(False)
+                continue
+            item.setFlag(QGraphicsSimpleTextItem.ItemIgnoresTransformations, exempt)
+            self._place_label(item, geometry, index, len(items), exempt)
+            item.setVisible(True)
+
+    def label_visible(self, node: int) -> bool:
+        """Whether one node's text is really on screen -- the applied form of the rule.
+
+        :meth:`label_allowed` is the decision; this reads the items it drove, so a test or a
+        report can prove the decision reached the scene instead of trusting the wiring.
+        """
+        items = self._labels.get(int(node)) or ()
+        return bool(items) and all(bool(item.isVisible()) for item in items)
+
+    def set_hover_node(self, node: Optional[int]) -> None:
+        """Track the node under the cursor so its name survives a zoomed-out view."""
+        value = -1 if node is None else int(node)
+        if value == self._hover_node:
+            return
+        previous = self._hover_node
+        self._hover_node = value
+        # A plain hover moved is not a zoom step: only the two nodes it touched can change,
+        # and walking 2300 text items for a cursor crossing would show up as frame hitching.
+        base, exempt = self._label_state
+        if base:
+            self._label_state = (base, self._label_exemptions())
+            return
+        for node_id in (previous, value):
+            if node_id >= 0:
+                self._set_node_labels_visible(node_id, self.label_allowed(node_id),
+                                              follow_zoom=base)
+        self._label_state = (base, self._label_exemptions())
+
+    def hover_node(self) -> int:
+        return int(self._hover_node)
+
+    def _label_exemptions(self) -> Tuple[int, ...]:
+        """Nodes whose text is drawn whatever the projected width says.
+
+        Empty when the user turned labels off: the switch outranks the exemptions, or
+        "hide the names" would keep painting the selected and hovered nodes.
+        """
+        if not self._labels_enabled:
+            return ()
+        exempt = set(self._selected)
+        if self._hover_node >= 0:
+            exempt.add(int(self._hover_node))
+        return tuple(sorted(exempt))
+
+    def _refresh_labels(self, force: bool = False) -> None:
+        """Apply the projected-width criterion, with the selected and hover nodes exempt.
+
+        The old body compared ``self._zoom`` against :data:`LABEL_ZOOM` and gave every node
+        the same answer, so a zoomed-out graph named nothing at all -- not even the node that
+        was selected.  The decision is per node now, so the cheap gate has to be the whole
+        (criterion, exemptions) pair, and a change that only moves the exemptions updates
+        those nodes instead of every text item in the scene.
+        """
+        base = self.label_allowed(None)
+        exempt = self._label_exemptions()
+        state = (base, exempt)
+        if not force and state == self._label_state:
+            return
+        previous = self._label_state
+        self._label_state = state
+        self._labels_shown = base
+        if not force and previous[0] == base:
+            if base:
+                # Every label is drawn whichever way the exemptions moved.
+                return
+            for node in set(previous[1]) ^ set(exempt):
+                self._set_node_labels_visible(node, node in exempt,
+                                              follow_zoom=False)
+            return
+        for node in self._labels:
+            self._set_node_labels_visible(node, base or node in exempt,
+                                          follow_zoom=base)
 
     def center_on_node(self, node: int) -> bool:
         self._user_framed = True
@@ -514,6 +752,14 @@ class HierarchyGraph(QGraphicsView):
             return False
         self.centerOn(rect)
         return True
+
+    def built_nodes(self) -> List[int]:
+        """Node ids the view currently has a box for, in id order.
+
+        Ids come from the controller and are not guaranteed to be a contiguous range, so a
+        caller that wants "a node" and "another node" has to ask the view instead of counting.
+        """
+        return sorted(int(node) for node in self._items)
 
     def node_rect(self, node: int) -> Optional[QRectF]:
         rect = self._items.get(node)
@@ -582,7 +828,16 @@ class HierarchyGraph(QGraphicsView):
             self._pan_origin = event.pos()
             event.accept()
             return
+        # Not a drag, so this is the cursor crossing the graph: one itemAt hit test, which is
+        # the same call a click already makes, and the node it names keeps its label.
+        self.set_hover_node(self._node_at(event.pos()))
         super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):  # noqa: N802 - Qt naming
+        # The cursor left the dock, so nothing is hovered any more: an exemption for a node
+        # nobody is pointing at would be a label nobody asked for.
+        self.set_hover_node(-1)
+        super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event):  # noqa: N802 - Qt naming
         if event.button() == Qt.MiddleButton and self._pan_origin is not None:
@@ -669,6 +924,14 @@ class HierarchyGraph(QGraphicsView):
             "scene_rect": [rect.x(), rect.y(), rect.width(), rect.height()],
             "offset": [origin.x(), origin.y()],
             "labels_visible": self._labels_shown,
+            # ``labels_visible`` is the width criterion's own answer; ``labels_drawn`` is what
+            # is actually on screen once the selected and hover exemptions are applied, so a
+            # report can tell "nothing is wide enough" from "only the nodes in play are".
+            "label_box_px": self.label_box_width_px(),
+            "labels_drawn": sum(1 for items in self._labels.values()
+                                for item in items if item.isVisible()),
+            "label_exempt": list(self._label_exemptions()),
+            "hover_node": int(self._hover_node),
             "left_drag_mode": self._left_drag_mode,
         }
 

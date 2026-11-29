@@ -49,6 +49,7 @@ from .facade import (
 from .hierarchy_graph import HierarchyGraphTab
 from .material_editor import MaterialEditorTab
 from .representation_picker import RepresentationPicker
+from . import status_text
 from .viewport_tab import ViewportTab
 
 #: File extensions accepted by the drop target and the load dialog.
@@ -99,9 +100,15 @@ class MainWindow(QMainWindow):
         self._controller: Any = wrap_controller(
             controller if controller is not None else FakeController(0))
         self._loaded_path: Optional[str] = None
+        #: Last image this window exported, so the save dialog reopens where the user
+        #: was working instead of at the asset directory every time.
+        self._saved_image_path: Optional[str] = None
         self._last_error = ""
         self._status_log: List[str] = []
         self._viewport_error = ""
+        #: Last neutral "nothing to draw yet" line pushed to the status bar, so the
+        #: empty session is reported once per change and never as a failure.
+        self._viewport_note = ""
         #: Background loading report: path, mode, phase, timings, worker, error.
         self._load_state: Dict[str, Any] = {}
         #: Loads refused because one was already in flight (section 5 reentry).
@@ -109,6 +116,9 @@ class MainWindow(QMainWindow):
         self._load_timer: Optional[QTimer] = None
         self._sync_load_reported = False
         self._disposed = False
+        #: Panels whose ``dispose()`` raised.  Teardown still finishes, but a release
+        #: that failed is a fact the report has to carry (CONTRACT.md section 9.2).
+        self._dispose_errors: List[str] = []
         self._layout_restored = False
         self._restore_layout = bool(restore_layout)
         self._tabs: Dict[str, str] = {}       # kind -> tab id (single per kind)
@@ -127,6 +137,8 @@ class MainWindow(QMainWindow):
 
         self.docks = DockManager(self, settings=settings)
         self.docks.layout_mode_changed.connect(self._on_layout_mode)
+        # The manager unmounts panels; the shell releases what a panel holds.
+        self.docks.set_close_handler(self._release_closed_tab)
 
         self._build_actions()
         self._build_menus()
@@ -146,6 +158,15 @@ class MainWindow(QMainWindow):
         self.action_reload = QAction("Reload current", self)
         self.action_reload.setShortcut(QKeySequence("Ctrl+R"))
         self.action_reload.triggered.connect(self._on_reload_clicked)
+
+        # Requirement 6 puts the common functions in the menu bar, and an export is a
+        # file operation, so it lives beside the load rather than in the Render menu
+        # (which holds switches that change what is drawn, not what leaves the app).
+        self.action_save_image = QAction("Save render image...", self)
+        self.action_save_image.setShortcut(QKeySequence("Ctrl+Shift+S"))
+        self.action_save_image.setToolTip(
+            "Write the viewport's current frame to a PNG file")
+        self.action_save_image.triggered.connect(self._on_save_image)
 
         self.action_close_tab = QAction("Close active tab", self)
         self.action_close_tab.setShortcut(QKeySequence("Ctrl+W"))
@@ -177,6 +198,8 @@ class MainWindow(QMainWindow):
         file_menu = bar.addMenu("File")
         file_menu.addAction(self.action_load)
         file_menu.addAction(self.action_reload)
+        file_menu.addSeparator()
+        file_menu.addAction(self.action_save_image)
         file_menu.addSeparator()
         file_menu.addAction(self.action_close_tab)
         file_menu.addSeparator()
@@ -241,7 +264,10 @@ class MainWindow(QMainWindow):
         status = self.statusBar()
         status.setObjectName("mainStatus")
         self.status_file = status
-        status.showMessage("No file loaded - use Load atree or drop an .atree file")
+        # One spelling for the empty session, owned by :mod:`atreeviewer.ui.status_text`.
+        # This is the first line a person reads, and it used to be written inline here while
+        # the viewport tab was busy describing the same state as a render failure.
+        status.showMessage(status_text.NO_ASSET_HINT)
 
     def _sync_view_actions(self, *_ignored: Any) -> None:
         """Rebuild the View menu's per-tab show/hide checkable actions."""
@@ -505,9 +531,24 @@ class MainWindow(QMainWindow):
         return tab
 
     def _on_render_failed(self, message: str) -> None:
-        """Surface one viewport frame failure, once per distinct message."""
+        """Surface one viewport frame failure, once per distinct message.
+
+        A frame source that refused because the session holds no asset is not a failure and
+        never reaches this slot as one (``ViewportTab._apply_frame`` keeps it in
+        :meth:`ViewportTab.idle_note`).  The guard stays anyway: a controller whose refusal
+        arrives through another route must not turn an empty window into a red line, because
+        the two claims have to stay distinguishable in the log a report is built from.
+        """
         text = str(message or "")
-        if not text or text == self._viewport_error:
+        if not text:
+            return
+        if status_text.is_not_loaded(text):
+            note = status_text.not_loaded_note(text)
+            if note != self._viewport_note:
+                self._viewport_note = note
+                self.report_status(note, 6000)
+            return
+        if text == self._viewport_error:
             return
         self._viewport_error = text
         self.report_status(text)
@@ -630,8 +671,8 @@ class MainWindow(QMainWindow):
             # existing state is left untouched, which is what keeps the window from
             # holding two half-initialised assets.
             busy = str(self._load_state.get("path") or path)
-            note = "load refused: {0} is still loading".format(
-                os.path.basename(busy) or busy)
+            note = status_text.load_refused(
+                "{0} is still loading".format(os.path.basename(busy) or busy))
             self._load_rejections += 1
             self._load_state["rejected"] = note
             self._load_state["rejected_path"] = str(path)
@@ -654,7 +695,7 @@ class MainWindow(QMainWindow):
                 if self._load_state:
                     self._load_state["rejected"] = note
                     self._load_state["rejected_path"] = str(path)
-                self.report_status("load refused: " + note, 8000)
+                self.report_status(status_text.load_refused(note), 8000)
                 return {"started": False, "reason": "refused"}
             if not reply.get("pending"):
                 # The command exists but nothing was queued.  Loading inline is still
@@ -783,7 +824,7 @@ class MainWindow(QMainWindow):
         state["elapsed_ms"] = self._load_elapsed_ms()
         self._last_error = line
         self._stop_load_timer()
-        self.report_status("load failed: " + line, 8000)
+        self.report_status(status_text.load_failure(line), 8000)
 
     def _finish_load(self, summary: Dict[str, Any]) -> None:
         """Adopt a reported load: the one place a dependent tab is refreshed."""
@@ -797,6 +838,9 @@ class MainWindow(QMainWindow):
         # against the previous controller must not follow it here.
         reset_boundary_shape_note()
         self._viewport_error = ""
+        # ... and the empty session note goes with it: a loaded asset has its own
+        # state to report.
+        self._viewport_note = ""
         self._ensure_default_tabs()
         self._refresh_after_load(summary)
         self.loaded.emit(self._loaded_path)
@@ -863,6 +907,22 @@ class MainWindow(QMainWindow):
             self._layout_restored = True
             self.docks.restore()
 
+    def _material_table_for_flags(self):
+        """The controller's material table, or ``None`` when there is nothing to read.
+
+        ``None`` is a real answer and has to stay distinguishable from an empty table: it is
+        what tells ``render.channels.map_presence`` the UI has no material information at all,
+        as opposed to a session where every material simply has no texture assigned.
+        """
+        getter = getattr(self._controller, "materials", None)
+        if not callable(getter):
+            return None
+        try:
+            table = getter()
+        except Exception:  # pragma: no cover - controller specific
+            return None
+        return table if table else None
+
     def _has_materials(self) -> bool:
         getter = getattr(self._controller, "materials", None)
         try:
@@ -880,6 +940,14 @@ class MainWindow(QMainWindow):
                 "has_vertex_colors": bool(summary.get("has_vertex_colors")),
                 "num_tex_coords": int(summary.get("num_tex_coords", 0) or 0),
             }
+            # The channel table decides its two map channels from the material state, so the
+            # fallback list is handed the controller's table when it has one.  Without it
+            # ``render.channels`` legitimately reports "no material information" and keeps
+            # both channels as degrading entries; with it, an asset that assigns no texture
+            # loses the channel instead of offering a flat white frame.
+            table = self._material_table_for_flags()
+            if table is not None:
+                flags["materials"] = table
             self._viewport.apply_capabilities(flags)
             self._viewport.fit_to_bounds()
         if self._materials is not None:
@@ -909,9 +977,10 @@ class MainWindow(QMainWindow):
             getter = getattr(self._controller, "node_ids", None)
             nodes = len(getter()) if callable(getter) else 0
         name = os.path.basename(self._loaded_path) if self._loaded_path else ""
-        message = "{0} | nodes {1} | tabs {2} | layout {3}".format(
-            name or "no file", nodes, len(self.docks.tab_ids()),
-            self.docks.layout_mode())
+        idle = self._viewport.idle_note() if self._viewport is not None else ""
+        message = status_text.session_line(
+            name=name, nodes=nodes, tabs=len(self.docks.tab_ids()),
+            layout=self.docks.layout_mode(), note=idle)
         self.statusBar().showMessage(message)
         self._surface_viewport_error()
 
@@ -936,6 +1005,15 @@ class MainWindow(QMainWindow):
         if error and error != self._viewport_error:
             self._viewport_error = error
             self.report_status(error)
+            return error
+        # Nothing failed, there is just nothing to draw yet: say so, in the window's own
+        # neutral words, and only when that state changed.  Requirement 4 of this phase is
+        # precisely that this line and ``render failed:`` cannot be confused for one another.
+        idle = self._viewport.idle_note() if self._viewport is not None else ""
+        if idle != self._viewport_note:
+            self._viewport_note = idle
+            if idle and not self._loaded_path:
+                self.report_status(idle, 6000)
         return error
 
     def loaded_path(self) -> Optional[str]:
@@ -1056,6 +1134,52 @@ class MainWindow(QMainWindow):
             # the readiness timer is what collects it.
             self.open_path(self._loaded_path)
 
+    def _on_save_image(self) -> None:
+        """File > Save render image...: hand a path to the viewport and report the line.
+
+        The window never touches pixels: :meth:`ViewportTab.capture_png` owns the doors
+        that reach the frame source, because the viewport is what knows whether a renderer
+        is attached and what it can read back.  A cancelled dialog reports nothing -- the
+        user asked for no file -- and a refusal is reported in the status bar, never as a
+        dialog that steals focus.
+        """
+        if self._viewport is None:
+            self.report_status(status_text.image_refused(
+                "this window has no viewport tab open"), 6000)
+            return
+        path = _prompt_save_path(self, self.suggested_image_path())
+        if not path:
+            return
+        saved, line = self._viewport.capture_png(path)
+        if not saved:
+            self.report_status(line, 8000)
+            return
+        self._saved_image_path = saved
+        info = self._viewport.last_capture()
+        self.report_status(status_text.image_saved(
+            saved, info.get("width"), info.get("height"), info.get("bytes")), 8000)
+
+    def suggested_image_path(self) -> str:
+        """The name the save dialog starts with, next to the file being viewed.
+
+        Derived from the loaded asset so an export of ``Tree_D.atree`` offers
+        ``Tree_D_render.png`` beside it; with no asset loaded the window still offers a
+        usable name rather than an empty field.
+        """
+        stem = ""
+        directory = ""
+        if self._loaded_path:
+            full = str(self._loaded_path)
+            stem = os.path.splitext(os.path.basename(full))[0]
+            directory = os.path.dirname(full)
+        elif self._saved_image_path:
+            directory = os.path.dirname(str(self._saved_image_path))
+        if not directory or not os.path.isdir(directory):
+            directory = ""
+        slug = ascii_slug(stem) if stem else ""
+        name = "{0}_render.png".format(slug) if slug else "render.png"
+        return os.path.join(directory, name) if directory else name
+
     def _on_close_active_tab(self) -> None:
         active = self.docks.active_tab()
         if active:
@@ -1155,13 +1279,64 @@ class MainWindow(QMainWindow):
         self._stop_load_timer()
         self.docks.persist()
         for widget in (self._viewport, self._materials, self._graph, self._picker):
-            dispose = getattr(widget, "dispose", None)
-            if callable(dispose):
-                try:
-                    dispose()
-                except Exception:  # pragma: no cover - driver dependent
-                    pass
+            self._dispose_widget(widget)
             self._release_unmounted(widget)
+
+    def _dispose_widget(self, widget: Any) -> bool:
+        """Ask one panel to release what it owns, and keep any failure it reports.
+
+        The one difference that is allowed to pass quietly is a panel that has no
+        ``dispose`` at all: the tabs are duck typed, the hierarchy and material panels
+        own no GPU resource, and :meth:`DockManager.close_tab` documents that a panel
+        without a release step is a normal shape rather than a defect.  A panel that
+        *does* expose ``dispose`` and raises is the opposite case, and this is where it
+        used to be swallowed: ``except Exception: pass`` turned a half released
+        rendercanvas into a clean exit, so the phase 4 "VRAM after closing a tab" gap
+        could never show up in a report.  The line is recorded instead, teardown keeps
+        going (a widget that is never detached is worse than one that is detached late),
+        and the caller can read it back from :meth:`dispose_errors`.
+        """
+        if widget is None:
+            return False
+        dispose = getattr(widget, "dispose", None)
+        if not callable(dispose):
+            return False
+        try:
+            dispose()
+        except Exception as exc:  # pragma: no cover - driver dependent
+            note = "dispose {0} failed: {1}: {2}".format(
+                type(widget).__name__, type(exc).__name__, exc)
+            if note not in self._dispose_errors:
+                self._dispose_errors.append(note)
+            if not self._last_error:
+                self._last_error = note
+            return False
+        return True
+
+    def dispose_errors(self) -> List[str]:
+        """Release failures recorded by teardown or by closing a tab."""
+        return list(self._dispose_errors)
+
+    def _release_closed_tab(self, tab_id: str, content: Any) -> None:
+        """Release one panel the dock manager is about to unmount.
+
+        Reached from both close paths (``close_tab`` and the title bar button), which is
+        the point: the canvas release order in CONTRACT.md section 9.2 has to run
+        whether the tab was closed by the menu, by ``Ctrl+W``, or by the button Qt draws
+        itself.
+
+        The cached panel reference goes first.  ``deleteLater`` really does take the
+        C++ side away, so a shell that kept pointing at a closed viewport would hand
+        ``add_tab("viewport")`` a deleted widget on the next View menu click; clearing it
+        makes a rebuild the only possible answer, and every reader of ``self._viewport``
+        already treats ``None`` as "no viewport tab".
+        """
+        kind = str(tab_id).split(":", 1)[0]
+        cached = {"viewport": "_viewport", "hierarchy": "_graph",
+                  "material": "_materials"}.get(kind)
+        if cached is not None and getattr(self, cached, None) is content:
+            setattr(self, cached, None)
+        self._dispose_widget(content)
 
     def _release_unmounted(self, widget: Any) -> None:
         """Delete a panel that never got a tab so it cannot outlive the window.
@@ -1184,12 +1359,8 @@ class MainWindow(QMainWindow):
             pass
         # The viewport already disposes the renderer it was given; only fall back
         # to an explicit dispose when no viewport tab ever existed.
-        dispose = getattr(self._injected_renderer, "dispose", None)
-        if callable(dispose) and self._viewport is None:
-            try:
-                dispose()
-            except Exception:  # pragma: no cover
-                pass
+        if self._viewport is None:
+            self._dispose_widget(self._injected_renderer)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt naming
         was = self._disposed
@@ -1227,6 +1398,11 @@ class MainWindow(QMainWindow):
             "render_menu": self.render_menu_state(),
             "status": self.status_messages(),
             "error": self._last_error,
+            # A release that raised is reported, not hidden: section 9.2 makes the
+            # release order a correctness property, so "it threw and we moved on" has to
+            # be visible to the CLI, the tests and the capture tool.
+            "dispose_errors": self.dispose_errors(),
+            "close_errors": self.docks.close_errors(),
             # CONTRACT.md section 5: the loading state is part of what the window is,
             # so a snapshot has to carry it (mode, phase, worker, timings, refusals).
             "load": self.load_state(),
@@ -1252,6 +1428,22 @@ def _prompt_open_path(window: "MainWindow",
     return QFileDialog.getOpenFileName(
         window, "Load atree", start,
         "AssemblyTree ({0});;All files (*)".format(patterns))[0]
+
+
+def _prompt_save_path(window: "MainWindow", suggested: str = "") -> str:
+    """Save dialog for the rendered image, forced onto a ``.png`` name.
+
+    A module function for the same reason :func:`_prompt_open_path` is one: the dialog is
+    the only blocking thing an export does, and replacing it is how a test drives the
+    handler without a mouse.  The suffix is appended here rather than trusted from the
+    dialog, because a user who types ``frame`` and gets ``frame`` written as a PNG is a
+    file that does not open under the name it has.
+    """
+    start = str(suggested or "").strip() or "render.png"
+    if not start.lower().endswith(".png"):
+        start = start + ".png"
+    return QFileDialog.getSaveFileName(
+        window, "Save render image", start, "PNG image (*.png)")[0]
 
 
 def _supported(path: str) -> bool:

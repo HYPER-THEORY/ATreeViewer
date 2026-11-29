@@ -25,23 +25,32 @@ surface to show a frame, so it must not spend GPU time producing one; the dirty
 flags stay set and :meth:`ViewportTab.showEvent` restarts the pump.
 :meth:`ViewportTab.step` deliberately bypasses this gate: it is the forced-draw
 door a caller uses when it wants a frame now, visible or not.
+
+Export rule: :meth:`ViewportTab.capture_png` writes the image the frame source
+produces, never a picture of the widget.  ``QWidget.grab()`` does not touch the
+wgpu surface -- the same reason :mod:`tools.visual_acceptance` composes popup
+windows instead of trusting a screen grab -- so a grab here would export the
+overlay with no model in it and look like a success.  The bytes come from the
+frame source's own doors, and a refusal is reported as a reason line instead of
+as an empty file.
 """
 
 from __future__ import annotations
 
+import os
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from PySide6.QtCore import QEvent, QObject, QPointF, Qt, QTimer, Signal
-from PySide6.QtGui import QWheelEvent
+from PySide6.QtGui import QImage, QWheelEvent
 from PySide6.QtWidgets import (
     QComboBox, QLabel, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from . import theme
+from . import status_text, theme
 from .facade import (
-    FallbackOrbitCamera, default_available_channels, facade_call, facade_value,
-    frame_ms, frame_pixels,
+    FallbackOrbitCamera, default_available_channels, facade_attempt, facade_call,
+    facade_probe, facade_value, frame_ms, frame_pixels,
 )
 from .status_overlay import StatusOverlay, MARGIN
 
@@ -119,8 +128,14 @@ class ViewportTab(QWidget):
         # pixel readback evidence the renderer handed back with it.
         self._last_frame: Dict[str, Any] = {}
         self._last_pixels: Dict[str, Any] = {}
+        # What the last capture_png call did: the file, its size and which door wrote
+        # it, so a report can say the image came from the GPU rather than from a widget.
+        self._captured: Dict[str, Any] = {}
         self._frame_source = ""
         self._frame_error = ""
+        # Neutral "nothing to draw yet" line, kept out of ``_frame_error`` so an empty
+        # session can never be reported as a renderer that failed.
+        self._idle_note = ""
         # Last frame error already pushed through render_failed.  A pump that keeps
         # failing must report one line, not one line per tick, so the comparison is
         # against what was emitted rather than against what is stored.
@@ -911,8 +926,20 @@ class ViewportTab(QWidget):
                      error: Optional[Exception]) -> float:
         """Bookkeeping shared by every way a frame can be produced."""
         if error is not None:
-            self._frame_error = "render failed: {0}: {1}".format(
-                type(error).__name__, error)
+            if status_text.is_not_loaded(error):
+                # "There is nothing to draw yet" is a state, not a failure: it belongs in the
+                # neutral note, and neither ``frame_error`` nor ``render_failed`` may carry it,
+                # because every reader of those -- the window, the overlay, the tests, the
+                # acceptance report -- means "the renderer broke" when it sees them.  The pump
+                # keeps running: an asset can arrive at any moment and the first frame after it
+                # has to be drawn without anybody re-arming the tab.
+                self._idle_note = status_text.not_loaded_note(error)
+                self._frame_error = ""
+                self._canvas_error = ""
+                self._reported_error = ""
+                return 0.0
+            self._idle_note = ""
+            self._frame_error = status_text.render_failure(error)
             self._canvas_error = self._frame_error
             self._pump.stop_pump()
             if self._frame_error != self._reported_error:
@@ -920,6 +947,7 @@ class ViewportTab(QWidget):
                 self.render_failed.emit(self._frame_error)
             return 0.0
         self._frame_error = ""
+        self._idle_note = ""
         # A frame that drew is proof the canvas path works, so whatever made an earlier
         # attempt fail is history.  ``MainWindow.last_error`` reads this field, so
         # keeping it set would report a failure the user can see is not happening.
@@ -992,17 +1020,75 @@ class ViewportTab(QWidget):
             except Exception as exc:
                 return 0.0, exc
         if self._facade is not None:
-            reply = facade_value(self._facade, ("render_to_target",),
-                                 int(width), int(height))
+            # ``facade_value`` cannot tell these two apart -- both come back ``None`` -- and
+            # only one of them is a failure: a controller with no asset loaded refuses the
+            # draw command, a controller with no draw command at all is broken.  Asking the
+            # same names through :func:`facade_attempt` keeps the refusal, which is what the
+            # neutral status line is built from.
+            reply, refusal = facade_attempt(self._facade, ("render_to_target",),
+                                            int(width), int(height))
             if reply is not None:
                 return self._record_frame(reply, "render_to_target", self._facade)
-            reply = facade_value(self._facade, ("render",), int(width), int(height))
-            if reply is None:
-                # The controller answered nothing at all: that is a missing frame
-                # path, which must be reported instead of counting a frame.
-                return 0.0, RuntimeError("controller offers no render path")
-            return self._record_frame(reply, "render", self._facade)
+            nothing_loaded = status_text.is_not_loaded(refusal)
+            if not nothing_loaded:
+                reply, second = facade_attempt(self._facade, ("render",),
+                                               int(width), int(height))
+                if reply is not None:
+                    return self._record_frame(reply, "render", self._facade)
+                refusal = refusal or second
+                nothing_loaded = status_text.is_not_loaded(refusal)
+            if nothing_loaded or self._asset_state() is False:
+                # Nothing to draw yet -- no asset in hand, or a decode still running -- which
+                # is a state, not a failure (CONTRACT.md section 5's loading state).  The
+                # structural check is what keeps the wording honest when dev4 rephrases a
+                # refusal; a refusal cannot be the only evidence, because the frame path can
+                # also fail for a session that has everything loaded.
+                return 0.0, status_text.NothingLoaded(refusal)
+            if refusal:
+                # The asset is loaded and a frame door exists, so whatever that door said is
+                # the failure.  Dropping it and reporting "no render path" instead would
+                # describe a missing feature where the driver named a real one.
+                return 0.0, status_text.FrameRefused(refusal)
+            # The controller answered neither name with an asset in hand: that is a missing
+            # frame path, which must be reported instead of counting a frame.
+            return 0.0, RuntimeError(status_text.NO_RENDER_PATH)
         return 0.0, RuntimeError("no renderer and no controller")
+
+    def _asset_state(self) -> Optional[bool]:
+        """``True`` loaded, ``False`` nothing to draw, ``None`` the facade does not say.
+
+        :attr:`ViewerFacade.loaded_path` is the documented accessor for this, and the node
+        count is the fallback for a facade that publishes content but no path.  ``None`` is
+        deliberately not folded into ``False``: an unknown state must keep reporting a real
+        frame failure rather than hiding one.  The reads go through :func:`facade_probe`
+        rather than :func:`facade_value` because this is a question about emptiness: a value
+        helper that drops ``""`` and ``[]`` as "no answer" cannot tell an empty session from
+        a facade that never reports, and the difference is the whole status line.
+        """
+        facade = self._facade
+        if facade is None:
+            return None
+        for name in ("loaded_path", "resource_path", "asset_path"):
+            answered, value = facade_probe(facade, name)
+            if not answered:
+                continue
+            if value is None:
+                return False
+            if isinstance(value, str):
+                return bool(value.strip())
+            return bool(value)
+        for name in ("node_ids", "nodes", "node_count"):
+            answered, value = facade_probe(facade, name)
+            if not answered:
+                continue
+            if value is None:
+                return False
+            if isinstance(value, (list, tuple)):
+                return bool(value)
+            if isinstance(value, int):
+                return value > 0
+            return None
+        return None
 
     def _record_frame(self, result: Any, source: str = "",
                       holder: Any = None) -> Tuple[float, Optional[Exception]]:
@@ -1106,6 +1192,15 @@ class ViewportTab(QWidget):
         """Why the last frame failed, "" while frames are being produced."""
         return self._frame_error
 
+    def idle_note(self) -> str:
+        """The neutral reason nothing is on screen yet, "" once a frame has drawn.
+
+        Kept apart from :meth:`frame_error` on purpose: an empty session has to be readable as
+        an empty session, and every consumer of ``frame_error`` treats a line there as a
+        renderer that failed.
+        """
+        return self._idle_note
+
     def frame_count(self) -> int:
         return self._frame_count
 
@@ -1193,7 +1288,147 @@ class ViewportTab(QWidget):
             logical_w, logical_h = self.host.width(), self.host.height()
         return max(1, int(logical_w * ratio)), max(1, int(logical_h * ratio))
 
-    # --------------------------------------------------------------- channels
+    # ----------------------------------------------------------------- export
+    def capture_png(self, path: str) -> Tuple[str, str]:
+        """Write the frame this tab draws to ``path`` as a PNG.
+
+        Returns ``(path, "")`` when a file was written and ``("", line)`` when nothing
+        could be exported, where ``line`` is already spelled by :mod:`status_text` and is
+        meant for the status bar as it is.  Nothing raises: the only caller is a menu
+        handler whose whole job is to show one readable line, and a half written file is
+        worse than a refusal.
+
+        The doors, most direct first:
+
+        * ``capture_png`` / ``capture_bytes`` on a frame source.  No such door exists
+          today -- ``ViewerRenderer`` publishes ``read_pixels`` and nothing else, which
+          is what :mod:`atreeviewer.render.offscreen` builds its images from -- but
+          probing means an export switches to the renderer's own writer the day dev2
+          adds one, with no change here.
+        * a frame drawn now (:meth:`_capture_array`) through the source's
+          ``render`` + ``read_pixels`` pair.  This is the correct source for a live
+          canvas: the presentation route calls ``render_to_canvas``, which writes the
+          swapchain texture and leaves the readable internal target describing an
+          older frame.
+        * the readback the tab already holds (:meth:`_readback_array`), which is
+          literally the last image the bitmap route pushed to the widget.
+
+        A frame source that has never drawn is asked once, and the refusal reason it
+        gave is what comes back, so ``capture_png`` never writes a black rectangle
+        while reporting success.
+        """
+        target = str(path or "").strip()
+        if not target:
+            return "", status_text.image_refused("no output path given")
+        if self._disposed:
+            return "", status_text.image_refused("this viewport is closed")
+        for holder in self._target_holders():
+            written = self._capture_through_writer(holder, target)
+            if written is not None:
+                return written
+        array, note = self._capture_array()
+        if array is None:
+            self._captured = {"path": "", "error": note}
+            return "", status_text.image_refused(note)
+        image = _image_from_pixels(array)
+        if image is None or image.isNull():
+            reason = "pixel readback is not an 8 bit RGB(A) image"
+            self._captured = {"path": "", "error": reason}
+            return "", status_text.image_refused(reason)
+        width, height = image.width(), image.height()
+        try:
+            directory = os.path.dirname(os.path.abspath(target))
+            if directory and not os.path.isdir(directory):
+                os.makedirs(directory, exist_ok=True)
+            saved = bool(image.save(target, "PNG"))
+        except Exception as exc:
+            saved = False
+            note = "{0}: {1}".format(type(exc).__name__, exc)
+        if not saved or not os.path.isfile(target) or not os.path.getsize(target):
+            reason = note if not saved and note else "the PNG writer produced nothing"
+            self._captured = {"path": "", "error": reason}
+            return "", status_text.image_refused(reason)
+        self._captured = {"path": os.path.abspath(target), "width": int(width),
+                          "height": int(height), "bytes": int(os.path.getsize(target)),
+                          "frames": int(self._frame_count), "error": ""}
+        return target, ""
+
+    def last_capture(self) -> Dict[str, Any]:
+        """What the last :meth:`capture_png` call produced (``{}`` before one)."""
+        return dict(self._captured)
+
+    def _capture_through_writer(self, holder: Any, target: str) -> Optional[Tuple[str, str]]:
+        """Use a frame source that exports by itself, or ``None`` if it cannot.
+
+        Two shapes exist: a writer that takes the path and a door that hands back the
+        encoded bytes.  Bytes are only accepted when they carry the PNG signature, so a
+        source that returns raw RGBA under a ``capture_bytes`` name is refused rather
+        than saved under a .png suffix that would not open.
+        """
+        writer = getattr(holder, "capture_png", None)
+        if callable(writer):
+            try:
+                writer(target)
+            except Exception as exc:
+                return None, status_text.image_refused(
+                    "{0}: {1}".format(type(exc).__name__, exc))
+            if os.path.isfile(target) and os.path.getsize(target):
+                self._captured = {"path": os.path.abspath(target),
+                                  "bytes": int(os.path.getsize(target)),
+                                  "door": "capture_png", "error": ""}
+                return target, ""
+            return None, status_text.image_refused(
+                "capture_png wrote nothing to the requested path")
+        encoder = getattr(holder, "capture_bytes", None)
+        if callable(encoder):
+            try:
+                payload = encoder()
+            except Exception:
+                return None
+            raw = bytes(payload) if payload is not None else b""
+            if not raw.startswith(b"\x89PNG"):
+                return None
+            try:
+                with open(target, "wb") as handle:
+                    handle.write(raw)
+            except Exception as exc:
+                return None, status_text.image_refused(
+                    "{0}: {1}".format(type(exc).__name__, exc))
+            self._captured = {"path": os.path.abspath(target), "bytes": len(raw),
+                              "door": "capture_bytes", "error": ""}
+            return target, ""
+        return None
+
+    def _capture_array(self) -> Tuple[Any, str]:
+        """``(pixels, refusal)``: a fresh offscreen frame, else the presented one.
+
+        Only a source that publishes a pixel door is asked to draw: calling ``render()`` on a
+        source that can hand nothing back would spend a frame to produce a refusal the user
+        cannot use.  :func:`facade_attempt` is what runs the draw so an arity mismatch (the
+        controller's ``render(width, height)``) is skipped silently while a real refusal --
+        "no asset loaded", a driver error -- comes back as the one line this method reports.
+        :meth:`_record_frame` is deliberately not called: an export is not a frame the view
+        needed, so it must not move the counters or the idle rule.
+        """
+        notes: List[str] = []
+        for holder in self._target_holders():
+            if not any(callable(getattr(holder, name, None))
+                       for name in ("read_pixels", "readback", "get_pixels")):
+                continue
+            _, refusal = facade_attempt(holder, ("render",))
+            if refusal:
+                notes.append(refusal)
+            array = facade_value(holder, ("read_pixels", "readback", "get_pixels"))
+            if array is not None and len(getattr(array, "shape", ()) or ()) >= 2:
+                return array, ""
+        held = self._readback_array()
+        if held is not None:
+            return held, ""
+        if notes:
+            return None, notes[0]
+        return None, "no frame source publishes a pixel readback"
+
+    # ------------------------------------------------------------- channels
     def set_available_channels(self, names: Sequence[str]) -> None:
         self._channels = list(names) or ["shade"]
         if self._channel not in self._channels:
@@ -1584,6 +1819,7 @@ class ViewportTab(QWidget):
             "items": len(self._items),
             "canvas": type(self._canvas).__name__ if self._canvas else "",
             "canvas_error": self._canvas_error,
+            "idle_note": self._idle_note,
             "canvas_bound": self._canvas_bound,
             "canvas_note": self._canvas_note,
             "canvas_hooked": self._canvas_hooked,
@@ -1603,6 +1839,7 @@ class ViewportTab(QWidget):
             "frame_error": self._frame_error,
             "frame": dict(self._last_frame),
             "pixels": dict(self._last_pixels),
+            "captured": dict(self._captured),
             "released": list(self._released),
             "disposed": self._disposed,
         }
@@ -1617,6 +1854,58 @@ def _error_text(result: Any) -> str:
     if result is None or isinstance(result, dict):
         return ""
     return "{0}: {1}".format(type(result).__name__, result)
+
+
+def _image_from_pixels(array: Any) -> Optional[QImage]:
+    """A ``QImage`` owning ``array``'s bytes, or ``None`` if it is not a pixel image.
+
+    Accepts the two shapes the frame sources publish, ``(H, W, 4)`` and ``(H, W, 3)``
+    uint8 -- the same pair :func:`atreeviewer.render.offscreen.save_png` writes, and
+    ``read_pixels`` row order is already top down, so no flip is applied here or there.
+    Grey rows are expanded to RGBA with slice assignments instead of a per pixel loop,
+    because a viewport is a million pixels and this runs on the GUI thread.
+
+    ``QImage`` borrows the buffer it is handed, so the copy returned by
+    :meth:`QImage.copy` is what leaves this function: the numpy array can be released
+    immediately and the saved file cannot depend on a buffer that went away.
+    """
+    shape = getattr(array, "shape", None)
+    if shape is None or len(shape) < 2:
+        return None
+    if str(getattr(array, "dtype", "")) not in ("uint8", "ubyte"):
+        return None
+    height, width = int(shape[0]), int(shape[1])
+    channels = int(shape[2]) if len(shape) > 2 else 1
+    if width < 1 or height < 1 or channels not in (3, 4):
+        return None
+    tobytes = getattr(array, "tobytes", None)
+    if not callable(tobytes):
+        return None
+    try:
+        raw = bytes(tobytes())
+    except Exception:  # pragma: no cover - defensive
+        return None
+    stride = width * 4
+    rows = stride * height
+    if channels == 4:
+        if len(raw) < rows:
+            return None
+        data = raw[:rows]
+    else:
+        row_in = width * 3
+        if len(raw) < row_in * height:
+            return None
+        buffer = bytearray(rows)
+        opaque = b"\xff" * width
+        for row in range(height):
+            start = row * stride
+            buffer[start:start + row_in] = raw[row * row_in:(row + 1) * row_in]
+            buffer[start + 3:start + stride:4] = opaque
+        data = bytes(buffer)
+    image = QImage(data, width, height, stride, QImage.Format_RGBA8888)
+    if image.isNull():
+        return None
+    return image.copy()
 
 
 def _send_command(facade: Any, names: Sequence[str],

@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 import unittest
+from typing import List, Optional, Sequence  # noqa: E402
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -31,25 +32,30 @@ if _PKG_ROOT not in sys.path:
 _TMP_DIR = os.path.join(_PKG_ROOT, "cache", "ui_selftest")
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QSettings, Qt  # noqa: E402
-from PySide6.QtGui import QWheelEvent  # noqa: E402
+from PySide6.QtGui import QColor, QImage, QWheelEvent  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
-    QApplication, QDockWidget, QMainWindow, QLabel, QWidget,
+    QApplication, QDockWidget, QGraphicsItem, QMainWindow, QLabel, QWidget,
 )
 import shiboken6  # noqa: E402
 
+from atreeviewer.ui import status_text  # noqa: E402
 from atreeviewer.ui import theme as theme_module  # noqa: E402
 from atreeviewer.ui.dock_manager import (  # noqa: E402
     DockManager, LAYOUT_MODES, ascii_slug,
 )
 from atreeviewer.ui.facade import (  # noqa: E402
     FallbackOrbitCamera, FakeController, FakeRenderer,
-    controller_target, default_available_channels,
+    channel_reason, controller_target, default_available_channels,
+    describe_available_channels, facade_attempt, facade_probe, facade_value,
+    wrap_controller,
 )
 from atreeviewer.ui.hierarchy_graph import (  # noqa: E402
-    MAX_ZOOM, MIN_ZOOM, ZOOM_STEP, HierarchyGraph, HierarchyGraphTab,
+    LABEL_MIN_BOX_PX, LABEL_ZOOM, MAX_ZOOM, MIN_ZOOM, NODE_W, ZOOM_STEP,
+    HierarchyGraph, HierarchyGraphTab,
 )
 from atreeviewer.ui.main_window import MainWindow, _first_supported_file  # noqa: E402
+import atreeviewer.ui.main_window as ui_main  # noqa: E402  (for the dialog seams)
 from atreeviewer.ui.material_editor import (  # noqa: E402
     DEFAULT_ALPHA_CLIP, MaterialEditorTab, normalize_kind, sanitize_path,
 )
@@ -188,6 +194,56 @@ class _SilentMaterialController(object):
     def set_alpha_clip(self, index, value):
         self._rows[index]["alpha_clip"] = float(value)
         return dict(self._rows[index])
+
+
+class _RowSideController(object):
+    """Materials plus the row-scoped shading door, so a write has somewhere to land.
+
+    ``FakeController`` deliberately implements no ``set_double_sided``, which is what made
+    the switch's forwarding unobservable: the bridge answered ``None`` and the editor only
+    updated its own copy.  Recording the calls makes the *scope* of a write assertable --
+    one row in, one row out, every other row untouched.
+    """
+
+    def __init__(self, count: int = 3) -> None:
+        self._rows = [{"index": i, "name": "mat%d" % i, "base_color_map": "",
+                       "normal_map": "", "alpha_clip": 0.333,
+                       "two_sided": i % 2 == 0}
+                      for i in range(count)]
+        self.side_calls: List = []
+
+    def materials(self):
+        return [dict(row) for row in self._rows]
+
+    def set_double_sided(self, index, enabled):
+        self.side_calls.append((int(index), bool(enabled)))
+        self._rows[int(index)]["two_sided"] = bool(enabled)
+        return dict(self._rows[int(index)])
+
+
+class _GlobalSideController(object):
+    """A controller whose only shading door is one switch with no row index.
+
+    This is the shape dev1's finding 14 was afraid of.  The editor cannot reach it: the
+    door it names takes ``(index, enabled)``, so a global-only controller is refused and
+    reported rather than silently flipped for every material.
+    """
+
+    def __init__(self, count: int = 3) -> None:
+        self._rows = [{"index": i, "name": "mat%d" % i, "base_color_map": "",
+                       "normal_map": "", "alpha_clip": 0.333,
+                       "two_sided": i % 2 == 0}
+                      for i in range(count)]
+        self.global_calls: List = []
+
+    def materials(self):
+        return [dict(row) for row in self._rows]
+
+    def set_two_sided(self, enabled):
+        self.global_calls.append(bool(enabled))
+        for row in self._rows:
+            row["two_sided"] = bool(enabled)
+        return {"two_sided": bool(enabled)}
 
 
 class _FakeMime:
@@ -528,6 +584,15 @@ class TestMainWindow(unittest.TestCase):
         self.assertIn("Load atree...", [a.text().replace("&", "")
                                         for a in file_menu.actions()])
         self.assertIn("Quit", [a.text() for a in file_menu.actions()])
+        # Requirement 6 puts the common file functions in the menu bar, so the whole File
+        # menu is recorded here in order -- separators included, because the export sitting
+        # between the two of them is the statement that it is a file function and not a
+        # render knob.  A reordered menu is a changed product decision, not a cosmetic diff.
+        self.assertEqual([a.text().replace("&", "") or "--"
+                          for a in file_menu.actions()],
+                         ["Load atree...", "Reload current", "--",
+                          "Save render image...", "--", "Close active tab", "--",
+                          "Quit"])
         layout_menu = self._menu("Layout")
         self.assertEqual([a.text() for a in layout_menu.actions()],
                          ["Tabs", "Split horizontal", "Split vertical", "Grid"])
@@ -602,6 +667,471 @@ class TestMainWindow(unittest.TestCase):
             if action.text() == title:
                 return action.menu()
         self.fail("no menu named {0}".format(title))
+
+
+class _ReleaseSource(FakeRenderer):
+    """A frame source that records every release step the UI asks for, in order.
+
+    It is a :class:`FakeRenderer` so the viewport keeps treating it as the renderer it
+    was handed; the three release steps are the ones CONTRACT.md section 9.2 names, and
+    the log is what makes the *order* assertable instead of assumed.
+    """
+
+    def __init__(self, log: list) -> None:
+        FakeRenderer.__init__(self)
+        self.log = log
+
+    def detach_target(self) -> None:
+        self.log.append("detach_target")
+
+    def mark_target_destroyed(self) -> None:
+        self.log.append("mark_target_destroyed")
+
+    def dispose(self) -> None:
+        self.log.append("dispose")
+        FakeRenderer.dispose(self)
+
+
+class _RaisingPanel(QWidget):
+    """A panel whose release step fails, for the case that must not be swallowed."""
+
+    def __init__(self, parent=None) -> None:
+        QWidget.__init__(self, parent)
+        self.dispose_calls = 0
+
+    def dispose(self) -> None:
+        self.dispose_calls += 1
+        raise RuntimeError("release refused")
+
+
+class _ReleasePanel(QWidget):
+    """A panel that only has to say it was disposed, for the title bar close path."""
+
+    def __init__(self, log: list) -> None:
+        QWidget.__init__(self)
+        self.log = log
+        self.released = False
+
+    def dispose(self) -> None:
+        self.log.append("dispose")
+        self.released = True
+
+
+class TestTabDisposal(unittest.TestCase):
+    """Closing a tab has to release what that tab owns, not just its layout slot.
+
+    Phase 4 left this open and dev1's review named it (severe item 3): ``close_tab``
+    unmounted the dock and handed the widget to Qt's deferred delete, so the viewport's
+    own release chain -- detach the canvas attachment, mark the target destroyed, then
+    dispose -- never ran.  A rendercanvas deleted while a renderer still holds its
+    texture is the phase 2 exit code 139, and the window teardown path already knew the
+    right order; only the close-tab path skipped it.  These tests pin the order, the
+    dispose markers, the reuse of a closed kind, and the rule that a release which
+    raises is recorded instead of passed over.
+    """
+
+    def setUp(self):
+        self.app = _app()
+        self.settings = _fresh_settings()
+        self.controller = FakeController(12)
+        self.window = MainWindow(controller=self.controller,
+                                 settings=self.settings,
+                                 restore_layout=False)
+        self.log: list = []
+        self.window.resize(900, 600)
+        self.window.show()
+        _pump()
+
+    def tearDown(self):
+        self.window.dispose()
+        self.settings.clear()
+        self.settings.sync()
+        _pump()
+        _destroy(self.window)
+
+    def _viewport_id(self) -> str:
+        ids = self.window.docks.find_by_kind("viewport")
+        self.assertTrue(ids, self.window.tab_ids())
+        return ids[0]
+
+    def test_closing_the_viewport_tab_runs_the_documented_release_order(self):
+        renderer = _ReleaseSource(self.log)
+        self.window.set_renderer(renderer)
+        tab = self.window.viewport_tab()
+        canvas = tab.ensure_render_canvas()
+        self.assertIsNotNone(canvas, tab.canvas_error())
+        _pump()
+        self.log.clear()
+        tab_id = self._viewport_id()
+
+        self.assertTrue(self.window.close_tab(tab_id))
+        _pump(8)
+        _flush_deletes()
+        _pump(2)
+
+        # detach before the widget can go away, the destroyed mark after it, dispose last.
+        self.assertEqual(self.log,
+                         ["detach_target", "mark_target_destroyed", "dispose"],
+                         "the close path did not run the section 9.2 release chain")
+        self.assertTrue(renderer.disposed, "the renderer outlived the tab it drew for")
+        self.assertEqual(renderer.dispose_count, 1, self.log)
+        self.assertTrue(tab.is_disposed(), self.log)
+        self.assertIsNone(tab.canvas(), "the closed tab still points at a canvas")
+        self.assertFalse(shiboken6.isValid(tab),
+                         "the closed viewport panel survived the close")
+        self.assertIsNone(self.window.viewport_tab(),
+                          "the shell still caches a panel it has released")
+        self.assertEqual(self.window.tab_ids(), [], self.window.tab_titles())
+        self.assertEqual(self.window.dispose_errors(), [], self.window.snapshot())
+        self.assertEqual(self.window.docks.close_errors(), [])
+
+    def test_a_closed_viewport_reopens_as_a_fresh_panel(self):
+        """Re-adding a closed kind must rebuild, never re-mount the deleted widget.
+
+        ``_ensure_viewport`` hands back the cached tab, so a cache that outlives the
+        close is a wrapper whose C++ side is gone: the next View menu click would raise
+        inside Qt instead of showing a viewport again.
+        """
+        tab_id = self._viewport_id()
+        first = self.window.viewport_tab()
+        self.assertTrue(self.window.close_tab(tab_id))
+        _pump(8)
+        _flush_deletes()
+        _pump(2)
+        self.assertFalse(shiboken6.isValid(first))
+
+        content = self.window.add_tab("viewport", "3D viewport")
+        _pump(4)
+
+        self.assertIsNot(content, first)
+        self.assertIsInstance(content, ViewportTab)
+        self.assertTrue(shiboken6.isValid(content))
+        self.assertFalse(content.is_disposed())
+        self.assertIs(self.window.viewport_tab(), content)
+        self.assertEqual(len(self.window.docks.find_by_kind("viewport")), 1,
+                         self.window.docks.tab_ids())
+        canvas = content.ensure_render_canvas()
+        _pump(2)
+        self.assertIsNotNone(canvas, content.canvas_error())
+        self.assertEqual(self.window.dispose_errors(), [], self.window.snapshot())
+
+    def test_the_title_bar_close_releases_the_same_way(self):
+        """Qt's own close button has to reach the same handler as ``close_tab``.
+
+        The button emits ``QDockWidget.closed``, which the manager turns into a
+        ``close_tab`` call; a release step hung only on the shell's method would leak
+        for every user who clicks the X on the tab.
+        """
+        panel_widget = _ReleasePanel(self.log)
+        tab_id = self.window.docks.add_tab("probe", "Panel X", panel_widget,
+                                           tab_id="probe:1")
+        _pump()
+        panel = self.window.docks.panel(tab_id)
+        self.log.clear()
+
+        panel.close()
+        _pump(8)
+
+        self.assertNotIn(tab_id, self.window.docks.tab_ids())
+        self.assertEqual(self.log, ["dispose"],
+                         "the title bar close skipped the panel's release step")
+        self.assertTrue(panel_widget.released)
+
+    def test_a_release_that_raises_is_recorded_not_swallowed(self):
+        """Requirement 1.2: the blanket ``except Exception: pass`` is gone.
+
+        A panel whose ``dispose()`` raises is a real defect, and hiding it is what made
+        the leak unreportable.  Teardown still finishes -- the layout has to lose the
+        panel either way -- but the failure is named, once, in the window's own report.
+        """
+        panel = _RaisingPanel()
+        tab_id = self.window.docks.add_tab("viewport", "Bad panel", panel,
+                                           tab_id="probe:2")
+        _pump()
+
+        self.assertTrue(self.window.close_tab(tab_id))
+        _pump(4)
+
+        self.assertEqual(panel.dispose_calls, 1)
+        errors = self.window.dispose_errors()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("dispose _RaisingPanel failed", errors[0], errors)
+        self.assertIn("release refused", errors[0], errors)
+        self.assertTrue(errors[0].isascii(), errors)
+        self.assertNotIn(tab_id, self.window.docks.tab_ids(),
+                         "a failed release must not leave the panel mounted")
+        self.assertIn("dispose_errors", self.window.snapshot())
+        self.assertEqual(self.window.snapshot()["dispose_errors"], errors)
+
+    def test_closing_a_tab_without_a_release_step_is_not_an_error(self):
+        """Plain widgets are a documented shape, so silence here is the assertion."""
+        plain = QWidget()
+        tab_id = self.window.docks.add_tab("hierarchy", "Plain", plain,
+                                            tab_id="probe:3")
+        _pump()
+        self.assertTrue(self.window.close_tab(tab_id))
+        _pump(6)
+        self.assertEqual(self.window.dispose_errors(), [])
+        self.assertEqual(self.window.docks.close_errors(), [])
+
+
+# ---------------------------------------------------------------------------
+# empty-session wording (ruling R10)
+# ---------------------------------------------------------------------------
+
+class CommandError(RuntimeError):
+    """Named like dev4's refusal class so the reported line reads as it does in production."""
+
+
+class _RefusingFacade:
+    """A frame source that answers the way the real controller does with nothing in hand.
+
+    dev4's refusal is ``CommandError: no asset loaded, run 'load <path>' first``, and while a
+    decode is still running it is ``CommandError: no asset loaded, the async load of x.atree
+    is still running, run 'wait' first``.  Both say "there is nothing to draw yet"; before
+    ruling R10 the viewport turned either one into ``render failed: ...``, which is a claim
+    about a broken renderer.  This double keeps the refusal text real and lets the tests say
+    which of the three states they are probing:
+    refused, still running, or genuinely broken (``reply`` set to an error, or no frame door
+    at all with an asset loaded).
+    """
+
+    def __init__(self, refusal: str = status_text.NO_ASSET, *,
+                 loaded_path: str = "", frame_ms: Optional[float] = None,
+                 doors: Sequence[str] = ("render_to_target", "render")) -> None:
+        self.refusal = refusal
+        self.loaded_path = loaded_path
+        self.frame_ms = frame_ms
+        self.calls: List[str] = []
+        # A door this facade does not offer is set to None rather than deleted: the class
+        # stays intact for every other test, and facade_attempt skips a None member.
+        for name in ("render_to_target", "render"):
+            if name not in doors:
+                setattr(self, name, None)
+
+    def node_ids(self) -> list:
+        self.calls.append("node_ids")
+        return []
+
+    def _answer(self, door: str, width: int, height: int):
+        self.calls.append("{0}:{1}x{2}".format(door, int(width), int(height)))
+        if self.frame_ms is not None:
+            return float(self.frame_ms)
+        raise CommandError(self.refusal)
+
+    def render_to_target(self, width: int, height: int) -> float:
+        return self._answer("render_to_target", width, height)
+
+    def render(self, width: int, height: int) -> float:
+        return self._answer("render", width, height)
+
+    def dispose(self) -> None:
+        self.calls.append("dispose")
+
+
+class TestEmptySessionWording(unittest.TestCase):
+    """Ruling R10: an empty session must read as empty, never as a failed render.
+
+    The wording, the pump state and the ``render_failed`` signal all belong to the
+    distinction, so each is pinned here: a not-loaded refusal sets ``idle_note`` and leaves
+    ``frame_error`` empty and the signal silent, a real failure keeps the old line and stops
+    the pump, and a frame clears both.  ``status_text`` owns the strings so no second copy
+    can drift, which the last test in this class asserts.
+    """
+
+    NOT_LOADED = "no asset loaded, run 'load <path>' first"
+    IN_FLIGHT = ("no asset loaded, the async load of a.atree is still running, "
+                 "run 'wait' first")
+    DRIVER_ERROR = "wgpu error: validation failed on submit"
+
+    def setUp(self):
+        self.app = _app()
+
+    def _tab(self, facade) -> ViewportTab:
+        tab = ViewportTab(controller=facade)
+        self.addCleanup(_destroy, tab)
+        tab.resize(320, 240)
+        return tab
+
+    def test_facade_attempt_keeps_the_refusal_that_facade_value_drops(self):
+        """The reason a frame door refused is the whole point of the new helper.
+
+        ``facade_value`` turns a raising accessor into ``None``, which is correct for reading
+        published state and fatal for wording: "no render entry point" and "nothing is loaded
+        yet" both arrive as ``None``.  Both helpers must still agree that there is no frame.
+        """
+        refusing = _RefusingFacade(self.NOT_LOADED)
+        self.assertIsNone(facade_value(refusing, ("render_to_target",), 8, 8))
+        value, refusal = facade_attempt(refusing, ("render_to_target",), 8, 8)
+        self.assertIsNone(value)
+        self.assertEqual(refusal, "CommandError: " + self.NOT_LOADED)
+        self.assertTrue(refusal.isascii(), refusal)
+        self.assertNotIn("\n", refusal)
+        drawing = _RefusingFacade(frame_ms=6.5)
+        value, refusal = facade_attempt(drawing, ("render_to_target",), 8, 8)
+        self.assertEqual(value, 6.5, drawing.calls)
+        self.assertEqual(refusal, "")
+        self.assertEqual(facade_attempt(None, ("render",)), (None, "no facade"))
+
+    def test_facade_probe_tells_an_empty_answer_from_no_answer(self):
+        """Whether a facade says "nothing loaded" has to be readable, not inferred.
+
+        ``facade_value`` drops ``""`` and ``[]`` as "no content, keep looking", which is the
+        pass-through rule its callers want but makes an empty session indistinguishable from
+        a facade with no such accessor.  :func:`facade_probe` is the unfiltered read the
+        idle/failure decision needs, so its four shapes are pinned directly.
+        """
+        empty = _RefusingFacade()
+        self.assertEqual(facade_probe(empty, "loaded_path"), (True, ""))
+        self.assertEqual(facade_probe(empty, "node_ids"), (True, []))
+        self.assertEqual(facade_probe(empty, "resource_path"), (False, None))
+        self.assertEqual(facade_probe(None, "loaded_path"), (False, None))
+
+        class _MethodFacade:
+            def loaded_path(self):
+                return None
+
+        self.assertEqual(facade_probe(_MethodFacade(), "loaded_path"), (True, None))
+
+        class _RaisingFacade:
+            @property
+            def loaded_path(self):
+                raise RuntimeError("internal")
+
+        self.assertEqual(facade_probe(_RaisingFacade(), "loaded_path"), (False, None))
+
+        class _NeedingArgs:
+            def nodes(self, depth):
+                return [1]
+
+        self.assertEqual(facade_probe(_NeedingArgs(), "nodes"), (False, None))
+
+    def test_a_refusal_about_a_missing_asset_is_idle_not_failure(self):
+        facade = _RefusingFacade(self.NOT_LOADED)
+        tab = self._tab(facade)
+        signals: list = []
+        tab.render_failed.connect(lambda text: signals.append(text))
+        tab.step(1)
+        self.assertEqual(tab.frame_error(), "", tab.snapshot())
+        self.assertEqual(tab.idle_note(), status_text.NO_ASSET_HINT, tab.snapshot())
+        self.assertEqual(signals, [], tab.snapshot())
+        self.assertEqual(tab.snapshot()["frames"], 0, tab.snapshot())
+        self.assertEqual(tab.snapshot()["idle_note"], status_text.NO_ASSET_HINT)
+        self.assertEqual(tab.frame_source(), "", "an idle refusal drew no frame")
+        self.assertTrue(any(call.startswith("render_to_target:")
+                            for call in facade.calls), facade.calls)
+        self.assertNotIn("render failed", tab.idle_note())
+        # An asset can arrive at any moment, and the first frame after it has to be drawn
+        # without anybody re-arming the tab: stopping the pump here is the bug.
+        tab.show()
+        _pump(2)
+        tab.step(1)
+        self.assertTrue(tab.isVisible(), tab.snapshot())
+        self.assertTrue(tab.pump_active(), tab.snapshot())
+
+    def test_an_in_flight_decode_says_wait_not_load(self):
+        """Telling a waiting user to load the file they are waiting for is its own wrong claim."""
+        facade = _RefusingFacade(self.IN_FLIGHT)
+        tab = self._tab(facade)
+        tab.step(1)
+        self.assertEqual(tab.idle_note(), status_text.ASSET_LOADING, tab.snapshot())
+        self.assertEqual(tab.frame_error(), "", tab.snapshot())
+        self.assertNotIn("load a file", tab.idle_note().lower())
+
+    def test_the_structural_check_catches_a_rephrased_refusal(self):
+        """A facade that never names the empty session still reads as empty when it has nothing.
+
+        The markers are dev4's wording, not ours; when that wording changes the loaded-path
+        probe is what keeps the status line honest, so it is pinned on its own.
+        """
+        facade = _RefusingFacade("CommandError: the viewport has no content right now",
+                                 loaded_path="", doors=())
+        tab = self._tab(facade)
+        tab.step(1)
+        self.assertIs(False, tab._asset_state(), facade.loaded_path)
+        self.assertEqual(tab.idle_note(), status_text.NO_ASSET_HINT, tab.snapshot())
+        self.assertEqual(tab.frame_error(), "", tab.snapshot())
+
+    def test_a_frame_failure_with_an_asset_loaded_still_reports(self):
+        """The other half of ruling R10: neutral wording must not swallow a real breakage."""
+        facade = _RefusingFacade(self.DRIVER_ERROR, loaded_path="a.atree")
+        tab = self._tab(facade)
+        signals: list = []
+        tab.render_failed.connect(lambda text: signals.append(text))
+        tab.show()
+        _pump(2)
+        tab.step(1)
+        self.assertIn("render failed", tab.frame_error(), tab.snapshot())
+        self.assertIn("validation failed", tab.frame_error(), tab.snapshot())
+        self.assertEqual(tab.idle_note(), "", tab.snapshot())
+        self.assertEqual(len(signals), 1, signals)
+        self.assertTrue(signals[0].startswith(status_text.RENDER_FAILED), signals)
+        self.assertFalse(tab.pump_active(), "a broken frame source must not be retried")
+
+    def test_a_loaded_session_without_any_frame_door_is_a_failure(self):
+        """No refusal text and an asset in hand means the frame path is missing, not idle."""
+        facade = _RefusingFacade(self.NOT_LOADED, loaded_path="a.atree", doors=())
+        tab = self._tab(facade)
+        tab.step(1)
+        self.assertEqual(tab.frame_error(),
+                         "render failed: RuntimeError: " + status_text.NO_RENDER_PATH,
+                         tab.snapshot())
+        self.assertEqual(tab.idle_note(), "", tab.snapshot())
+
+    def test_a_frame_clears_the_idle_note(self):
+        facade = _RefusingFacade(self.NOT_LOADED)
+        tab = self._tab(facade)
+        tab.step(1)
+        self.assertEqual(tab.idle_note(), status_text.NO_ASSET_HINT, tab.snapshot())
+        facade.loaded_path = "a.atree"
+        facade.frame_ms = 4.0
+        tab.step(1)
+        self.assertEqual(tab.idle_note(), "", tab.snapshot())
+        self.assertEqual(tab.frame_error(), "", tab.snapshot())
+        self.assertEqual(tab.snapshot()["frames"], 1, tab.snapshot())
+        self.assertEqual(tab.frame_source(), "render_to_target", tab.snapshot())
+
+    def test_fallback_strings_are_one_line_ascii_and_distinct(self):
+        strings = status_text.fallback_strings()
+        self.assertTrue(strings, strings)
+        self.assertEqual(len(set(strings.values())), len(strings), strings)
+        for key, line in sorted(strings.items()):
+            self.assertTrue(line, key)
+            self.assertTrue(line.isascii(), key)
+            self.assertNotIn("\n", line, key)
+            self.assertEqual(line, " ".join(line.split()), key)
+        for prefix in (status_text.RENDER_FAILED, status_text.LOAD_FAILED,
+                       status_text.LOAD_REFUSED):
+            self.assertTrue(prefix.isascii(), prefix)
+        self.assertNotEqual(status_text.RENDER_FAILED, status_text.LOAD_FAILED)
+        self.assertNotEqual(status_text.load_failure("x"),
+                            status_text.render_failure("x"))
+        self.assertNotEqual(status_text.load_refused("x"),
+                            status_text.load_failure("x"))
+        # A failure line keeps its reason, and the neutral lines never claim a failure.
+        self.assertEqual(status_text.render_failure("boom"), "render failed: boom")
+        self.assertEqual(status_text.load_failure(""), "")
+        self.assertEqual(status_text.not_loaded_note(), status_text.NO_ASSET_HINT)
+        for note in (status_text.NO_ASSET_HINT, status_text.ASSET_LOADING):
+            self.assertNotIn(status_text.RENDER_FAILED, note)
+
+    def test_session_line_carries_the_note_without_inventing_a_path(self):
+        empty = status_text.session_line(name="", nodes=0, tabs=0, layout="tabs",
+                                         note=status_text.NO_ASSET_HINT)
+        self.assertEqual(
+            empty,
+            "no asset loaded | nodes 0 | tabs 0 | layout tabs "
+            "| use File > Load atree, or drop an .atree file here", empty)
+        self.assertNotEqual(empty.count(status_text.NO_ASSET), 2, empty)
+        with_note = status_text.session_line(name="a.atree", nodes=7, tabs=2,
+                                             layout="grid",
+                                             note=status_text.ASSET_LOADING)
+        self.assertIn("a.atree", with_note)
+        self.assertIn(status_text.ASSET_LOADING, with_note)
+        self.assertEqual(with_note.split(" | ")[0], "a.atree")
+        self.assertTrue(with_note.isascii(), with_note)
+        self.assertEqual(status_text.session_line(name="a.atree"),
+                         "a.atree | nodes 0 | tabs 0 | layout tabs")
 
 
 # ---------------------------------------------------------------------------
@@ -850,6 +1380,404 @@ class TestHierarchyGraph(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# label visibility criterion (ruling R9)
+# ---------------------------------------------------------------------------
+
+class TestLabelWidthCriterion(unittest.TestCase):
+    """Ruling R9: node text follows the projected box width, and the nodes in play always keep it.
+
+    ``LABEL_ZOOM`` used to be the whole rule: one comparison, every node the same answer, so a
+    graph fitted to a wide tree named nothing -- including the node that had just been
+    clicked.  The criterion is now the width a box is actually painted at in device pixels,
+    which follows the zoom, the layout and the screen density, and a selected or hovered node
+    is exempt.  Both halves are asserted on the view's own numbers and then on pixels, because
+    a flag flip in a scene item is only worth anything if the glyphs land on the surface.
+    """
+
+    def setUp(self):
+        self.app = _app()
+        self.controller = FakeController(20)
+        self.tab = HierarchyGraphTab(controller=self.controller)
+        self.tab.resize(460, 320)
+        self.graph = self.tab.graph
+        self.tab.show()
+        _pump()
+        self.graph.fit_to_scene()
+        _pump()
+
+    def tearDown(self):
+        _pump()
+        _destroy(self.tab)
+
+    # -- helpers ---------------------------------------------------------
+    def _zoom_below_width(self):
+        """Drive the projected box width under the threshold and hand back (left, right)."""
+        view = self.graph
+        view.set_selected_nodes([])
+        view.set_hover_node(-1)
+        view.set_labels_visible(True)
+        width = view.label_box_width_px()
+        self.assertTrue(width, view.scene_stats())
+        if width > LABEL_MIN_BOX_PX:
+            view.zoom_by(0.5 * LABEL_MIN_BOX_PX / width)
+        _pump()
+        built = view.built_nodes()
+        self.assertGreater(len(built), 2, built)
+        left = min(built, key=lambda node: view.node_view_rect(node).x())
+        right = max(built, key=lambda node: view.node_view_rect(node).x())
+        self.assertNotEqual(left, right, built)
+        self.assertFalse(view.label_allowed(None), view.scene_stats())
+        return left, right
+
+    def _grab(self):
+        image = self.graph.viewport().grab().toImage()
+        self.assertFalse(image.isNull())
+        return image.convertToFormat(QImage.Format_RGB32)
+
+    def _scan(self, image, area):
+        """(count, bbox) of exact theme-foreground pixels in a device rect of the viewport."""
+        target = QColor(theme_module.PALETTE["fg"]).rgb() & 0xFFFFFF
+        x0 = max(0, int(area[0]))
+        y0 = max(0, int(area[1]))
+        x1 = min(image.width(), int(area[2]))
+        y1 = min(image.height(), int(area[3]))
+        self.assertLessEqual(x0, x1, area)
+        self.assertLessEqual(y0, y1, area)
+        hits = 0
+        box = None
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                if (image.pixel(x, y) & 0xFFFFFF) == target:
+                    hits += 1
+                    if box is None:
+                        box = [x, y, x, y]
+                    else:
+                        box[0] = min(box[0], x)
+                        box[1] = min(box[1], y)
+                        box[2] = max(box[2], x)
+                        box[3] = max(box[3], y)
+        return hits, box
+
+    def _viewport_ink(self):
+        image = self._grab()
+        return self._scan(image, (0, 0, image.width(), image.height()))
+
+    def _box_ink(self, node, inset=2):
+        """Ink inside one node box, in device pixels: a scaled label belongs on its own box.
+
+        The interior is inset so the box border -- painted in the same theme foreground --
+        cannot be mistaken for text.
+        """
+        rect = self.graph.node_view_rect(node)
+        self.assertIsNotNone(rect, node)
+        dpr = float(self.graph.devicePixelRatioF())
+        self.assertGreater(dpr, 0.0)
+        area = (rect.x() * dpr + inset, rect.y() * dpr + inset,
+                rect.right() * dpr - inset, rect.bottom() * dpr - inset)
+        hits, box = self._scan(self._grab(), area)
+        return hits, box, rect, dpr
+
+    def _label_flags(self, node):
+        """Whether each of a node's text lines keeps its own size instead of the scene's.
+
+        Reads the scene items directly: :meth:`label_allowed` is the decision, the item flag
+        is the consequence, and an exemption whose text stayed scaled to a fifth of its size
+        would be a name nobody can read -- which is the whole reason the callout mode exists.
+        """
+        flag = QGraphicsItem.ItemIgnoresTransformations
+        return [bool(item.flags() & flag) for item in self.graph._labels[node]]
+
+    # -- the criterion ---------------------------------------------------
+    def test_the_criterion_is_the_measured_projected_box_width(self):
+        view = self.graph
+        width = view.label_box_width_px()
+        self.assertIsNotNone(width, view.scene_stats())
+        # It is the mapped box, not a constant times a zoom number: whatever the painter used
+        # for node 0, expressed in device pixels.
+        rect = view.node_view_rect(0)
+        self.assertIsNotNone(rect)
+        self.assertAlmostEqual(width, rect.width() * view.devicePixelRatioF(), places=3)
+        self.assertEqual(view.label_allowed(None), width >= LABEL_MIN_BOX_PX,
+                         view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_visible"],
+                         width >= LABEL_MIN_BOX_PX, view.scene_stats())
+        self.assertEqual(view.scene_stats()["label_box_px"], width)
+
+    def test_the_labels_are_painted_in_the_theme_foreground(self):
+        """The pixel scan below counts theme fg; the text items have to actually use it."""
+        fg = QColor(theme_module.PALETTE["fg"])
+        for node in self.graph.built_nodes()[:3]:
+            items = self.graph._labels[node]
+            self.assertEqual(len(items), 2, node)
+            for item in items:
+                self.assertEqual(item.brush().color().rgb() & 0xFFFFFF,
+                                 fg.rgb() & 0xFFFFFF, node)
+
+    def test_the_threshold_measures_the_reference_box_the_labels_are_anchored_to(self):
+        """Guard on the threshold's derivation: it is a box width, not an arbitrary pixel count.
+
+        The number was picked as "the old zoom gate, expressed as the width a node box is
+        painted at", which is only coherent while the box the criterion measures is the box the
+        labels are anchored to.  A layout that changed the box without the threshold would move
+        the readability cutoff in silence.
+        """
+        view = self.graph
+        rect = view.node_rect(0)
+        self.assertIsNotNone(rect)
+        self.assertAlmostEqual(rect.width(), NODE_W, places=3)
+        self.assertAlmostEqual(LABEL_MIN_BOX_PX, rect.width() * LABEL_ZOOM, delta=2.0)
+
+    def test_zooming_past_the_width_drops_every_label_and_zooming_back_restores_them(self):
+        view = self.graph
+        view.set_labels_visible(True)
+        view.set_selected_nodes([])
+        view.set_hover_node(-1)
+        _pump()
+        self.assertTrue(view.label_allowed(None), view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_drawn"],
+                         view.scene_stats()["labels"], view.scene_stats())
+        for node in view.built_nodes():
+            self.assertTrue(view.label_visible(node), node)
+        width = view.label_box_width_px()
+        view.zoom_by(0.4 * LABEL_MIN_BOX_PX / width)
+        _pump()
+        self.assertLess(view.label_box_width_px(), LABEL_MIN_BOX_PX)
+        self.assertFalse(view.label_allowed(None), view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_drawn"], 0, view.scene_stats())
+        for node in view.built_nodes():
+            self.assertFalse(view.label_visible(node), node)
+        view.zoom_by(width / view.label_box_width_px())
+        _pump()
+        self.assertTrue(view.label_allowed(None), view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_drawn"],
+                         view.scene_stats()["labels"], view.scene_stats())
+
+    def test_the_fallback_zoom_gate_only_applies_when_no_width_can_be_measured(self):
+        """LABEL_ZOOM is the fallback, and it is reachable only when the box is unmeasurable."""
+
+        class _BlindGraph(HierarchyGraph):
+            def label_box_width_px(self, node=None):
+                return None
+
+        view = _BlindGraph(controller=self.controller)
+        view.resize(460, 320)
+        self.addCleanup(_destroy, view)
+        view.show()
+        _pump()
+        self.assertIsNone(view.label_box_width_px())
+        self.assertIsNone(view.scene_stats()["label_box_px"], view.scene_stats())
+        view.set_labels_visible(True)
+        view._zoom = LABEL_ZOOM * 0.5
+        self.assertFalse(view.label_allowed(None), view.zoom_level())
+        view._zoom = LABEL_ZOOM * 4.0
+        self.assertTrue(view.label_allowed(None), view.zoom_level())
+        # A measurable view never consults it: the same zoom with a real width decides.
+        self.assertTrue(self.graph.label_box_width_px() > 0.0,
+                        self.graph.scene_stats())
+
+    def test_labels_turned_off_hide_the_exempt_nodes_too(self):
+        left, right = self._zoom_below_width()
+        self.graph.set_selected_nodes([left])
+        _pump()
+        self.assertTrue(self.graph.label_allowed(left))
+        self.graph.set_labels_visible(False)
+        _pump()
+        self.assertFalse(self.graph.label_allowed(None))
+        self.assertFalse(self.graph.label_allowed(left),
+                         "the user switch outranks the exemption")
+        self.assertEqual(self.graph.scene_stats()["labels_drawn"], 0,
+                         self.graph.scene_stats())
+
+    # -- the exemptions --------------------------------------------------
+    def test_a_selected_node_keeps_its_name_below_the_width(self):
+        left, right = self._zoom_below_width()
+        view = self.graph
+        self.assertFalse(view.label_allowed(left), view.scene_stats())
+        view.set_selected_nodes([left])
+        _pump()
+        self.assertTrue(view.label_allowed(left), view.scene_stats())
+        self.assertTrue(view.label_visible(left), view.scene_stats())
+        self.assertFalse(view.label_allowed(right), view.scene_stats())
+        self.assertFalse(view.label_visible(right), view.scene_stats())
+        # Exactly one node's two lines, not the whole tree.
+        self.assertEqual(view.scene_stats()["labels_drawn"], 2, view.scene_stats())
+        self.assertFalse(view.label_allowed(None), view.scene_stats())
+        view.set_selected_nodes([])
+        _pump()
+        self.assertFalse(view.label_visible(left), view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_drawn"], 0, view.scene_stats())
+
+    def test_a_hovered_node_keeps_its_name_and_the_cursor_loses_it(self):
+        left, right = self._zoom_below_width()
+        view = self.graph
+        view.center_on_node(left)
+        _pump()
+        rect = view.node_view_rect(left)
+        self.assertIsNotNone(rect)
+        QTest.mouseMove(view.viewport(), QPoint(int(rect.center().x()),
+                                                int(rect.center().y())))
+        _pump()
+        self.assertEqual(view.hover_node(), left, view.view_state())
+        self.assertTrue(view.label_allowed(left), view.scene_stats())
+        self.assertTrue(view.label_visible(left), view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_drawn"], 2, view.scene_stats())
+        QTest.mouseMove(view.viewport(), QPoint(1, 1))
+        _pump()
+        self.assertEqual(view.hover_node(), -1, view.view_state())
+        self.assertFalse(view.label_visible(left), view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_drawn"], 0, view.scene_stats())
+
+    def test_selected_and_hovered_nodes_are_both_named(self):
+        left, right = self._zoom_below_width()
+        view = self.graph
+        view.set_selected_nodes([left])
+        view.set_hover_node(right)
+        _pump()
+        self.assertTrue(view.label_visible(left), view.scene_stats())
+        self.assertTrue(view.label_visible(right), view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_drawn"], 4, view.scene_stats())
+        third = next(node for node in view.built_nodes()
+                     if node not in (left, right))
+        self.assertFalse(view.label_visible(third), view.scene_stats())
+
+    def test_a_rebuild_rejudges_the_new_items_and_keeps_the_selection(self):
+        """The exemption cache cannot survive a scene swap, and must not try to.
+
+        ``rebuild`` throws the scene away and re-frames the tree, so every text item the cache
+        described is gone with it.  The remembered *selection* is still the user's, so it has to
+        earn its label again on the new items; the *hover* pointer is not, because the node id
+        it holds belonged to a scene that no longer exists.
+        """
+        view = self.graph
+        left, right = self._zoom_below_width()
+        view.set_selected_nodes([left])
+        view.set_hover_node(right)
+        _pump()
+        self.assertEqual(view.scene_stats()["labels_drawn"], 4, view.scene_stats())
+        view.rebuild()
+        _pump()
+        self.assertEqual(view.hover_node(), -1, view.scene_stats())
+        self.assertEqual(view.selected_nodes(), [left], view.scene_stats())
+        self.assertTrue(view.label_allowed(None), view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_drawn"],
+                         view.scene_stats()["labels"], view.scene_stats())
+        view.zoom_by(0.4 * LABEL_MIN_BOX_PX / view.label_box_width_px())
+        _pump()
+        self.assertFalse(view.label_allowed(None), view.scene_stats())
+        self.assertTrue(view.label_visible(left), view.scene_stats())
+        self.assertFalse(view.label_visible(right), view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_drawn"], 2, view.scene_stats())
+
+    def test_the_view_reports_the_numbers_the_criterion_ran_on(self):
+        view = self.graph
+        for key in ("label_box_px", "labels_shown", "hover_node", "labels_visible"):
+            self.assertIn(key, view.view_state())
+        left, right = self._zoom_below_width()
+        view.set_hover_node(right)
+        state = view.view_state()
+        self.assertEqual(state["hover_node"], right)
+        self.assertFalse(state["labels_shown"], state)
+        self.assertLess(state["label_box_px"], LABEL_MIN_BOX_PX, state)
+        # The switch round-trips through a saved state; the measurements do not, because
+        # they describe what the view was doing, not what the user asked it to do.
+        view.set_labels_visible(False)
+        saved = view.view_state()
+        self.assertFalse(saved["labels_visible"], saved)
+        view.set_labels_visible(True)
+        view.set_selected_nodes([left])
+        view.set_hover_node(right)
+        view.set_view_state(saved)
+        _pump()
+        self.assertFalse(view.labels_enabled(), view.scene_stats())
+        self.assertFalse(view.label_allowed(left), view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_drawn"], 0, view.scene_stats())
+
+    # -- pixels ----------------------------------------------------------
+    def test_the_exempt_label_is_painted_and_nothing_else_is(self):
+        """The pixel half of ruling R9: the name is on the surface, and only for the node in play.
+
+        Counted over the whole viewport, because a constant-size callout is wider than a
+        zoomed-out box and a region test around the box alone would miss it.  With nothing
+        selected and nothing hovered the grab holds no text at all -- the "non selected have
+        none" half -- and exempting one node adds one callout, anchored on that node's box and
+        clear of it.  The theme foreground is also the box border colour, so the band has to be
+        judged by where it is, not only by how much of it there is.
+        """
+        left, right = self._zoom_below_width()
+        view = self.graph
+        view.center_on_node(left)
+        _pump()
+        bare, bare_box = self._viewport_ink()
+        self.assertEqual(bare, 0, "a zoomed-out graph must paint no text at all: %r"
+                         % (bare_box,))
+        self.assertIsNone(bare_box, view.scene_stats())
+        view.set_selected_nodes([left])
+        _pump()
+        hits, box = self._viewport_ink()
+        rect = view.node_view_rect(left)
+        dpr = float(view.devicePixelRatioF())
+        self.assertGreater(hits, 200, "the selected node painted no text: %r" % (box,))
+        self.assertIsNotNone(box, rect)
+        # Anchored at the box it belongs to: the label starts at its own box's left edge, and
+        # a band as wide as two boxes would mean the heap of every node's text again.
+        self.assertLessEqual(abs(box[0] - int(rect.x() * dpr) - 5), 6, (box, rect, dpr))
+        self.assertLessEqual(box[2] - box[0], NODE_W * dpr + 8.0, (box, rect, dpr))
+        # Lifted clear of the box as a callout, and tall enough to be both lines.
+        self.assertLessEqual(box[3], int(rect.y() * dpr) + 6, (box, rect, dpr))
+        self.assertGreaterEqual(box[3] - box[1], 10, (box, rect, dpr))
+        self.assertEqual(self._label_flags(left), [True, True], left)
+        # Move the exemption to another node: the first name disappears, the second appears on
+        # its own box.  A leftover band is the old heap bug back again.
+        view.set_selected_nodes([])
+        view.set_hover_node(right)
+        _pump()
+        other_hits, other_box = self._viewport_ink()
+        other_rect = view.node_view_rect(right)
+        self.assertGreater(other_hits, 200, "the hovered node painted no text")
+        self.assertLessEqual(abs(other_box[0] - int(other_rect.x() * dpr) - 5), 6,
+                             (other_box, other_rect, dpr))
+        self.assertLessEqual(other_box[3], int(other_rect.y() * dpr) + 6,
+                             (other_box, other_rect, dpr))
+        self.assertGreater(other_box[0], box[0], (other_box, box))
+
+    def test_a_normal_zoom_paints_every_label_on_its_own_box(self):
+        """The other side of the ruling: at a readable width the tree keeps its scaled names.
+
+        The exempt callout mode must not leak into the case the old gate already allowed, and
+        the scaled label has to be painted inside its own box -- which is the part that was
+        broken before this task, because the boxes carry their layout position in item
+        coordinates, so a child at (5, 3) landed at the scene origin for every node at once.
+        """
+        view = self.graph
+        view.set_labels_visible(True)
+        view.set_selected_nodes([])
+        view.set_hover_node(-1)
+        self.assertTrue(view.label_allowed(None), view.scene_stats())
+        self.assertEqual(view.scene_stats()["labels_drawn"],
+                         view.scene_stats()["labels"], view.scene_stats())
+        node = view.built_nodes()[0]
+        other = max(view.built_nodes(), key=lambda n: view.node_view_rect(n).x())
+        self.assertNotEqual(node, other, view.built_nodes())
+        hits, box, rect, dpr = self._box_ink(node)
+        self.assertGreater(hits, 20, "no scaled text inside the box: %r %r" % (box, rect))
+        self.assertIsNotNone(box, rect)
+        other_hits, other_box, other_rect, _ = self._box_ink(other)
+        self.assertGreater(other_hits, 20, "the second box painted no text: %r" % (other_box,))
+        # Each name sits on its own box.  Before this task the boxes carried their layout
+        # position in item coordinates while the labels were offset from the parent's origin, so
+        # every node's text landed at the same scene point -- one heap instead of a labelled
+        # tree.  Two boxes holding their own ink, at different places, is the proof that ended.
+        self.assertNotEqual(box, other_box, (rect, other_rect))
+        self.assertGreater(other_box[0], box[0] + 20, (box, other_box, rect, other_rect))
+        self.assertEqual(self._label_flags(node), [False, False],
+                         "a readable box must keep the scaled label, not a callout")
+        view.set_labels_visible(False)
+        _pump()
+        off, off_box = self._box_ink(node)[:2]
+        self.assertEqual(off, 0, "switching labels off left text on the box: %r" % (off_box,))
+
+
+# ---------------------------------------------------------------------------
 # representation picker
 # ---------------------------------------------------------------------------
 
@@ -1043,20 +1971,53 @@ class TestViewportTab(unittest.TestCase):
         self.assertEqual(self.renderer.channels[-1], "uv0")
 
     def test_available_channels_from_capabilities(self):
-        names = default_available_channels({"has_tangents": False,
-                                           "has_vertex_colors": False,
-                                           "num_tex_coords": 1})
-        self.assertEqual(names, ["shade", "vertex_normal", "uv0"])
-        rich = default_available_channels({"has_tangents": True,
-                                          "has_vertex_colors": True,
-                                          "num_tex_coords": 4,
-                                          "base_color_map": "a.png",
-                                          "normal_map": "b.png"})
+        """The dropdown list is dev2's table, not a second copy of its rules.
+
+        ``facade.default_available_channels`` used to mirror
+        ``render.channels.available_channels`` by hand and had already drifted: it offered
+        ``uv0`` even for an asset with no UV set, and it ignored the material table that
+        decides the two map channels.  Both copies cannot be right, so the ui half now
+        delegates and this case pins the delegation instead of a spelling.
+        """
+        from atreeviewer.render import channels
+        bare = {"has_tangents": False, "has_vertex_colors": False, "num_tex_coords": 1}
+        names = default_available_channels(bare)
+        self.assertEqual(names, list(channels.available_channels(bare)))
+        # No material information is reachable from this dict, so the two map channels stay
+        # listed as degrading entries (CONTRACT.md section 5) while the uv sets the asset
+        # does not have are gone.
+        self.assertEqual(names, ["shade", "vertex_normal", "uv0", "base_color",
+                                "detailed_normal"])
+        self.assertNotIn("vertex_tangent", names)
+        self.assertNotIn("uv1", names)
+        rich_flags = {"has_tangents": True,
+                      "has_vertex_colors": True,
+                      "num_tex_coords": 4,
+                      "base_color_map": "a.png",
+                      "normal_map": "b.png"}
+        rich = default_available_channels(rich_flags)
         self.assertEqual(rich, ["shade", "vertex_normal", "vertex_tangent",
                                "vertex_color", "uv0", "uv1", "uv2", "uv3",
                                "base_color", "detailed_normal"])
-        self.assertNotIn("vertex_tangent", names)
-        self.assertNotIn("uv1", names)
+        self.assertEqual(rich, list(channels.available_channels(rich_flags)))
+        # A table that exists but assigns nothing is the case the local copy could not
+        # express, and it has to hide the channel instead of painting flat white.
+        no_maps = default_available_channels(dict(bare, num_tex_coords=2, materials=[]))
+        self.assertEqual(no_maps, ["shade", "vertex_normal", "uv0", "uv1"])
+        one_map = default_available_channels(dict(
+            bare, num_tex_coords=2,
+            materials=[{"name": "bark", "base_color_map": "bark.png"}]))
+        self.assertEqual(one_map, ["shade", "vertex_normal", "uv0", "uv1", "base_color"])
+        self.assertNotIn("detailed_normal", one_map)
+        # The same rows the CLI ``channel`` command answers with, so a menu entry the user
+        # cannot pick comes with the renderer's own reason rather than a ui invented one.
+        self.assertEqual([row["name"] for row in describe_available_channels(bare)],
+                         [row["name"] for row in channels.describe_channels(bare)])
+        self.assertEqual(channel_reason(dict(bare, num_tex_coords=2), "uv2"),
+                         "asset has only 2 UV set(s)")
+        self.assertEqual(channel_reason(bare, "vertex_tangent"),
+                         "asset stream carries no tangents")
+        self.assertEqual(channel_reason(bare, "shade"), "")
 
     def test_mouse_maps_to_orbit_camera(self):
         camera = FallbackOrbitCamera()
@@ -1190,6 +2151,426 @@ class TestViewportTab(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # status overlay
 # ---------------------------------------------------------------------------
+
+class _PixelBuffer(object):
+    """The ``shape``/``dtype``/``tobytes`` face of an ``(H, W, 4)`` uint8 array.
+
+    :meth:`ViewportTab.capture_png` reads exactly those three members of what
+    ``read_pixels`` hands back, which is what lets the export be tested with a plain
+    object instead of pulling numpy and a GPU into the ui suite.
+    """
+
+    def __init__(self, rows) -> None:
+        self.rows = rows
+        self.shape = (len(rows), len(rows[0]) if rows else 0, 4)
+        self.dtype = "uint8"
+
+    def tobytes(self) -> bytes:
+        return b"".join(bytes(channel for pixel in row
+                              for channel in tuple(pixel)[:4])
+                        for row in self.rows)
+
+
+class _PixelRenderer(FakeRenderer):
+    """A frame source that publishes readable pixels, the way ``ViewerRenderer`` does.
+
+    The image is synthetic and known pixel by pixel, because the point of the export is the
+    conversion: row order, stride and the alpha byte.  ``resize`` deliberately does not
+    resample the buffer (:class:`FakeRenderer` only counts the call), so the assertions can
+    name the size the file has to come back with.
+    """
+
+    def __init__(self, width: int = 23, height: int = 17) -> None:
+        FakeRenderer.__init__(self)
+        self.width = int(width)
+        self.height = int(height)
+        self.rows = [[(4, 8, 15, 255)] * self.width for _ in range(self.height)]
+        self.read_count = 0
+
+    def set_pixel(self, x: int, y: int, rgba) -> None:
+        self.rows[int(y)][int(x)] = tuple(rgba)
+
+    def read_pixels(self):
+        self.read_count += 1
+        return _PixelBuffer(self.rows)
+
+
+class _WriterRenderer(_PixelRenderer):
+    """A frame source that writes the file itself, which is the door dev2 has not added.
+
+    ``capture_png`` is probed before the tab's own conversion and ``read_pixels`` stays
+    available underneath it, so the case that uses this double can assert the source's own
+    writer wins: one owner decides how the image is encoded, and the tab does not re-read a
+    frame the renderer had already exported.
+    """
+
+    def __init__(self, payload: bytes = b"") -> None:
+        _PixelRenderer.__init__(self)
+        self.payload = payload
+        self.writer_calls: List = []
+
+    def capture_png(self, path):
+        self.writer_calls.append(str(path))
+        if not self.payload:
+            return None
+        with open(str(path), "wb") as handle:
+            handle.write(self.payload)
+        return str(path)
+
+
+class _BytesSource(object):
+    """A frame source that answers ``capture_bytes`` and nothing else.
+
+    No readback door on purpose: that way a case can tell "the byte door was rejected"
+    apart from "the tab quietly fell back to reading pixels", which is the difference
+    between an honest refusal and a file whose suffix lies.
+    """
+
+    def __init__(self, payload: bytes = b"") -> None:
+        self.payload = payload
+        self.bytes_calls = 0
+        self.render_count = 0
+
+    def capture_bytes(self):
+        self.bytes_calls += 1
+        return self.payload
+
+    def render(self):
+        self.render_count += 1
+        return 1.0
+
+    def resize(self, width, height):
+        return None
+
+
+class _UnloadedSource(object):
+    """A frame source that reads pixels back but cannot draw yet: the empty session.
+
+    Right after launch the renderer and its target exist and ``render`` refuses because
+    nothing has been loaded.  An export then has to speak the empty-session wording, not the
+    broken-exporter wording -- ruling R10 applies to this line exactly as it does to the
+    status bar.
+    """
+
+    def __init__(self) -> None:
+        self.render_count = 0
+
+    def render(self):
+        self.render_count += 1
+        raise RuntimeError("no asset loaded")
+
+    def read_pixels(self):
+        return None
+
+    def resize(self, width, height):
+        return None
+
+
+class TestRenderImageExport(unittest.TestCase):
+    """``File > Save render image``: the viewport writes what the source drew.
+
+    The suite must not need a GPU, and an export that only proved "a file appeared" would
+    not catch the ways this can be quietly wrong: a stale frame from a target the canvas
+    never wrote, a vertical flip, a 1x1 stub, raw RGBA saved under a .png suffix, or a
+    refusal that leaves an empty file on disk.  Each case below pins one of those.
+    """
+
+    def setUp(self):
+        self.app = _app()
+        os.makedirs(_TMP_DIR, exist_ok=True)
+        self.controller = FakeController(12)
+        self.renderer = _PixelRenderer(23, 17)
+        self.tab = ViewportTab(controller=self.controller, renderer=self.renderer)
+        self.tab.resize(300, 220)
+        self.tab.show()
+        _pump()
+        self.paths: List = []
+
+    def tearDown(self):
+        self.tab.dispose()
+        _pump()
+        _destroy(self.tab)
+        for path in self.paths:
+            try:
+                if os.path.isfile(path):
+                    os.remove(path)
+            except OSError:  # pragma: no cover - defensive
+                pass
+
+    def _out(self, name: str) -> str:
+        path = os.path.join(_TMP_DIR, name)
+        self.paths.append(path)
+        if os.path.isfile(path):
+            os.remove(path)
+        return path
+
+    @staticmethod
+    def _rgb(image, x: int, y: int):
+        color = image.pixelColor(int(x), int(y))
+        return (color.red(), color.green(), color.blue())
+
+    def test_the_export_writes_the_pixels_the_source_reads_back(self):
+        self.renderer.set_pixel(2, 3, (10, 200, 30, 255))
+        self.renderer.set_pixel(22, 16, (250, 5, 5, 255))
+        path = self._out("export_rgba.png")
+        saved, line = self.tab.capture_png(path)
+        self.assertEqual(line, "", line)
+        self.assertEqual(saved, path)
+        self.assertTrue(os.path.isfile(path), path)
+        self.assertGreater(os.path.getsize(path), 0)
+        image = QImage(path)
+        self.assertFalse(image.isNull(), path)
+        self.assertEqual((image.width(), image.height()), (23, 17))
+        # Row order is the readback's own: the first array row is the first image row, the
+        # same convention atreeviewer/render/offscreen.py writes PNGs with.  A flip here
+        # would put the mark in the wrong corner and every screenshot review would miss it.
+        self.assertEqual(self._rgb(image, 2, 3), (10, 200, 30))
+        self.assertEqual(self._rgb(image, 22, 16), (250, 5, 5))
+        self.assertEqual(self._rgb(image, 0, 0), (4, 8, 15))
+        report = self.tab.last_capture()
+        self.assertEqual((report["width"], report["height"]), (23, 17))
+        self.assertEqual(report["path"], os.path.abspath(path))
+        self.assertEqual(report["error"], "")
+
+    def test_an_export_draws_a_frame_but_does_not_count_as_one(self):
+        # The live canvas is fed by render_to_canvas, which never touches the readable
+        # internal target, so an export has to ask for a frame instead of reading back a
+        # frame that predates the camera move.
+        frames = self.tab.frame_count()
+        renders = self.renderer.render_count
+        target = self._out("export_frame.png")
+        saved, line = self.tab.capture_png(target)
+        self.assertEqual(saved, target, line)
+        self.assertGreater(self.renderer.render_count, renders,
+                           "an export must draw the state it is asked to save")
+        self.assertEqual(self.tab.frame_count(), frames,
+                         "an export is not a frame the view needed: the pump counters "
+                         "and the idle rule must not move")
+        self.assertEqual(self.tab.last_capture()["frames"], frames)
+
+    def test_a_second_export_follows_the_changed_frame(self):
+        first = self._out("export_first.png")
+        second = self._out("export_second.png")
+        self.tab.capture_png(first)
+        self.renderer.set_pixel(5, 8, (1, 2, 3, 255))
+        self.tab.capture_png(second)
+        with open(first, "rb") as handle:
+            before = handle.read()
+        with open(second, "rb") as handle:
+            after = handle.read()
+        self.assertNotEqual(before, after,
+                            "the second file repeated the first: the export is cached")
+
+    def test_a_source_with_no_readback_refuses_and_leaves_no_file(self):
+        plain = FakeRenderer()
+        self.tab.set_renderer(plain)
+        path = self._out("export_absent.png")
+        saved, line = self.tab.capture_png(path)
+        self.assertEqual(saved, "")
+        self.assertFalse(os.path.exists(path),
+                         "a refusal must not leave an empty file with a .png name")
+        self.assertTrue(line.isascii(), line)
+        self.assertNotIn("\n", line, line)
+        self.assertEqual(line, " ".join(line.split()), line)
+        self.assertTrue(line.startswith(status_text.IMAGE_FAILED), line)
+        self.assertIn("pixel readback", line, line)
+        self.assertIn("no frame source publishes a pixel readback", line)
+        self.assertEqual(self.tab.last_capture()["path"], "")
+
+    def test_a_refusal_from_the_draw_door_is_reported_as_no_frame(self):
+        # An empty session draws nothing and says so; that is not a broken exporter, and it
+        # must not be worded like one (ruling R10 applies to this line as much as to the
+        # status bar).
+        blind = _UnloadedSource()
+        self.tab.set_renderer(blind)
+        path = self._out("export_empty.png")
+        saved, line = self.tab.capture_png(path)
+        self.assertEqual(saved, "")
+        self.assertTrue(line.startswith(status_text.NO_IMAGE), line)
+        self.assertNotIn(status_text.RENDER_FAILED, line, line)
+        self.assertIn("no asset loaded", line, line)
+        self.assertGreater(blind.render_count, 0)
+        self.assertFalse(os.path.exists(path))
+
+    def test_raw_bytes_under_a_capture_bytes_name_are_not_saved_as_png(self):
+        raw = _BytesSource(payload=bytes(bytearray(range(256))))
+        self.tab.set_renderer(raw)
+        path = self._out("export_raw.png")
+        saved, line = self.tab.capture_png(path)
+        self.assertEqual(raw.bytes_calls, 1)
+        self.assertFalse(os.path.exists(path),
+                         "a source that hands back raw RGBA does not get a .png file "
+                         "written from it: the suffix would lie")
+        self.assertEqual(saved, "")
+        self.assertTrue(line.startswith(status_text.IMAGE_FAILED), line)
+
+    def test_encoded_bytes_from_a_source_are_written_as_they_came(self):
+        seed = self._out("export_seed.png")
+        image = QImage(7, 5, QImage.Format_RGBA8888)
+        image.fill(QColor(9, 99, 9))
+        self.assertTrue(image.save(seed, "PNG"))
+        with open(seed, "rb") as handle:
+            payload = handle.read()
+        self.assertTrue(payload.startswith(b"\x89PNG"), payload[:4])
+        writer = _WriterRenderer(payload=payload)
+        self.tab.set_renderer(writer)
+        target = self._out("export_door.png")
+        saved, line = self.tab.capture_png(target)
+        self.assertEqual(saved, target, line)
+        self.assertEqual(writer.writer_calls, [target])
+        self.assertEqual(writer.read_count, 0,
+                         "a source that exports by itself must be used, not re-read")
+        with open(target, "rb") as handle:
+            self.assertEqual(handle.read(), payload)
+        self.assertEqual(self.tab.last_capture()["door"], "capture_png")
+
+    def test_a_byte_door_is_used_for_bytes_that_are_actually_a_png(self):
+        seed = self._out("export_seed2.png")
+        image = QImage(9, 4, QImage.Format_RGBA8888)
+        image.fill(QColor(3, 4, 5))
+        self.assertTrue(image.save(seed, "PNG"))
+        with open(seed, "rb") as handle:
+            payload = handle.read()
+        source = _BytesSource(payload=payload)
+        self.tab.set_renderer(source)
+        target = self._out("export_bytes.png")
+        saved, line = self.tab.capture_png(target)
+        self.assertEqual(saved, target, line)
+        self.assertEqual(self.tab.last_capture()["door"], "capture_bytes")
+        self.assertEqual(source.bytes_calls, 1)
+        with open(target, "rb") as handle:
+            self.assertEqual(handle.read(), payload,
+                             "the source's own encoding is written as it came")
+
+
+class TestImageExportMenu(unittest.TestCase):
+    """Requirement 6: the export is a menu bar function, and it reports what it did.
+
+    ``atreeviewer.ui.main_window._prompt_save_path`` is replaced, not bypassed: the dialog
+    is the only blocking part of the action, and the handler under test has to be the one
+    the menu triggers.
+    """
+
+    def setUp(self):
+        self.app = _app()
+        os.makedirs(_TMP_DIR, exist_ok=True)
+        self.settings = _fresh_settings()
+        self.controller = FakeController(21)
+        self.window = MainWindow(controller=self.controller,
+                                 settings=self.settings,
+                                 restore_layout=False)
+        self.renderer = _PixelRenderer(19, 11)
+        self.window.set_renderer(self.renderer)
+        self.window.resize(1000, 700)
+        self.window.show()
+        _pump()
+        self.paths: List = []
+        self.original = getattr(ui_main, "_prompt_save_path")
+
+    def tearDown(self):
+        ui_main._prompt_save_path = self.original
+        self.window.dispose()
+        self.settings.clear()
+        self.settings.sync()
+        _pump()
+        _destroy(self.window)
+        for path in self.paths:
+            try:
+                if os.path.isfile(path):
+                    os.remove(path)
+            except OSError:  # pragma: no cover - defensive
+                pass
+
+    def _out(self, name: str) -> str:
+        path = os.path.join(_TMP_DIR, name)
+        self.paths.append(path)
+        if os.path.isfile(path):
+            os.remove(path)
+        return path
+
+    def _file_menu(self):
+        for action in self.window.menuBar().actions():
+            if action.text() == "File":
+                return action.menu()
+        self.fail("no File menu")
+
+    def test_the_file_menu_offers_the_export(self):
+        texts = [action.text().replace("&", "")
+                 for action in self._file_menu().actions()]
+        self.assertIn("Save render image...", texts)
+        # A common function belongs in the menu bar (requirement 6), which means it is
+        # reachable by keyboard as well as by mouse.
+        self.assertEqual(self.window.action_save_image.shortcut().toString(),
+                         "Ctrl+Shift+S")
+        self.assertTrue(self.window.action_save_image.isEnabled())
+        self.assertTrue(self.window.action_save_image.text().isascii())
+        self.assertTrue(self.window.action_save_image.toolTip().isascii())
+
+    def test_triggering_the_item_writes_the_file_and_reports_it(self):
+        target = self._out("menu_export.png")
+        ui_main._prompt_save_path = lambda window, suggested="": target
+        before = len(self.window.status_messages())
+        self.window.action_save_image.trigger()
+        _pump()
+        self.assertTrue(os.path.isfile(target), "the menu item wrote no file")
+        self.assertGreater(os.path.getsize(target), 0)
+        image = QImage(target)
+        self.assertEqual((image.width(), image.height()), (19, 11))
+        lines = self.window.status_messages()
+        self.assertGreater(len(lines), before)
+        line = lines[-1]
+        self.assertTrue(line.startswith(status_text.IMAGE_SAVED), line)
+        self.assertIn(status_text.IMAGE_SAVED, line)
+        self.assertIn("19x11 px", line, line)
+        self.assertIn(target.replace("\\", "/").split("/")[-1],
+                      line.replace("\\", "/"), line)
+        self.assertTrue(line.isascii(), line)
+        self.assertNotIn(status_text.RENDER_FAILED, line, line)
+        self.assertEqual(self.window.suggested_image_path(),
+                         os.path.join(_TMP_DIR, "render.png"),
+                         "the dialog reopens where the last export went")
+
+    def test_an_export_starts_from_a_plain_name(self):
+        # No asset, no previous export: the suggestion still has to be a name a person can
+        # press Return on, and it has to stay inside the current directory rather than
+        # pointing at a path that does not exist.
+        self.assertEqual(self.window.suggested_image_path(), "render.png")
+
+    def test_the_suggested_name_follows_the_loaded_asset(self):
+        self.assertEqual(self.window.suggested_image_path(), "render.png")
+        ui_main._prompt_save_path = lambda window, suggested="": ""
+        _load(self.window, "C:/data/Tree_D.atree")
+        # C:/data does not exist, so the name stays bare rather than pointing a dialog at a
+        # directory that cannot be written into.
+        self.assertEqual(self.window.suggested_image_path(), "Tree_D_render.png")
+        self.assertFalse(os.path.isdir("C:/data"))
+        folder = os.path.join(_TMP_DIR, "asset_dir")
+        os.makedirs(folder, exist_ok=True)
+        self.window._loaded_path = os.path.join(folder, "Tree_E.atree")
+        self.assertEqual(self.window.suggested_image_path(),
+                         os.path.join(folder, "Tree_E_render.png"))
+
+    def test_a_cancelled_dialog_neither_writes_nor_reports(self):
+        ui_main._prompt_save_path = lambda window, suggested="": ""
+        before = len(self.window.status_messages())
+        self.window.action_save_image.trigger()
+        _pump()
+        self.assertEqual(len(self.window.status_messages()), before,
+                         "a cancelled export has nothing to say")
+        self.assertEqual(self.renderer.read_count, 0)
+
+    def test_a_refused_export_is_reported_and_not_shown_as_a_render_failure(self):
+        self.window.set_renderer(FakeRenderer())
+        target = self._out("menu_refused.png")
+        ui_main._prompt_save_path = lambda window, suggested="": target
+        self.window.action_save_image.trigger()
+        _pump()
+        self.assertFalse(os.path.exists(target))
+        line = self.window.status_messages()[-1]
+        self.assertTrue(line.startswith(status_text.IMAGE_FAILED), line)
+        self.assertNotIn(status_text.RENDER_FAILED, line, line)
+        self.assertEqual(self.window._saved_image_path, None)
+
 
 class TestStatusOverlay(unittest.TestCase):
     def test_follows_host_resize_and_stays_top_right(self):
@@ -1341,6 +2722,60 @@ class TestMaterialEditor(unittest.TestCase):
         self.assertFalse(quiet.two_sided_check.isEnabled())
         self.assertIn("not reported", quiet.two_sided_label.text())
         _destroy(quiet)
+
+    def test_the_shading_switch_writes_exactly_one_row(self):
+        """Every write of the shading side carries a row index, and only that row.
+
+        dev1's finding 14 asked for the overlap between a hypothetical global
+        ``set_two_sided`` and this per-row switch to be removed.  There is no global write
+        in ``atreeviewer/ui`` to remove -- the guard below is what keeps it that way: with a
+        controller that *can* record calls, flipping one row reaches one row, the other rows
+        keep their own values, and the change log says the same.  The controller is put
+        behind :func:`wrap_controller`, the bridge :class:`MainWindow` uses for a controller
+        that is not already a facade, so the forwarding is covered and not just the panel.
+        """
+        controller = _RowSideController(3)
+        tab = MaterialEditorTab(controller=wrap_controller(controller))
+        tab.refresh()
+        _pump()
+        self.assertEqual([tab.double_sided(i) for i in range(3)],
+                         [True, False, True])
+        self.assertTrue(tab.set_double_sided(1, True))
+        self.assertEqual(controller.side_calls, [(1, True)])
+        self.assertEqual([tab.double_sided(i) for i in range(3)],
+                         [True, True, True])
+        self.assertEqual(controller.materials()[0]["two_sided"], True)
+        self.assertEqual(controller.materials()[2]["two_sided"], True)
+        self.assertEqual(controller.materials()[1]["two_sided"], True)
+        self.assertEqual(tab.change_log, [(1, "double_sided", True)])
+        # An unknown row writes nothing anywhere: the index is not dropped on the way.
+        self.assertFalse(tab.set_double_sided(7, False))
+        self.assertEqual(controller.side_calls, [(1, True)])
+        _destroy(tab)
+
+    def test_a_controller_with_only_a_global_switch_is_refused_not_used(self):
+        """The ui cannot fall back to a view-wide shading write.
+
+        A one-argument ``set_two_sided`` does not accept the index the editor sends, so the
+        call raises and the row keeps its value: the switch reports the mismatch instead of
+        quietly deciding that "this material is double sided" means "every material is".
+        """
+        controller = _GlobalSideController(3)
+        tab = MaterialEditorTab(controller=wrap_controller(controller))
+        tab.refresh()
+        _pump()
+        errors = []
+        tab.error.connect(errors.append)
+        self.assertFalse(tab.set_double_sided(0, False))
+        self.assertEqual(controller.global_calls, [])
+        self.assertEqual(tab.change_log, [])
+        self.assertEqual(tab.double_sided(0), True,
+                         "a refused write must not change the row it refused to write")
+        self.assertEqual([controller.materials()[i]["two_sided"]
+                          for i in range(3)], [True, False, True])
+        self.assertTrue(errors, "the refusal has to reach the status bar")
+        self.assertIn("TypeError", tab.last_map_error)
+        _destroy(tab)
 
     def test_sanitize_rejects_non_ascii(self):
         with self.assertRaises(ValueError):
@@ -1533,6 +2968,7 @@ class TestModuleHygiene(unittest.TestCase):
         os.path.join(UI_DIR, "representation_picker.py"),
         os.path.join(UI_DIR, "viewport_tab.py"),
         os.path.join(UI_DIR, "status_overlay.py"),
+        os.path.join(UI_DIR, "status_text.py"),
         os.path.join(UI_DIR, "material_editor.py"),
         os.path.join(_PKG_ROOT, "tests", "test_ui_docks.py"),
     )
@@ -1570,6 +3006,43 @@ class TestModuleHygiene(unittest.TestCase):
             with open(path, "r", encoding="utf-8") as handle:
                 source = handle.read()
             self.assertIn("from __future__ import annotations", source, entry)
+
+    def test_the_shading_side_is_written_only_with_a_row_index(self):
+        """No ui module but the material editor may touch the shading side at all.
+
+        dev1's finding 14 asked for a global ``set_two_sided`` write in ``main_window.py``
+        to be deleted or marked as an override.  There is no such write to delete -- the
+        merged tree has exactly one ui writer, the row switch in ``material_editor.py`` -- so
+        what the finding can actually have is this guard: a second spelling appearing anywhere
+        else in the package fails the suite instead of being reviewed by eye.  ``facade.py``
+        is allowed to name the door because it is the bridge, and the bridge has to carry an
+        index, which the second half of this case checks in the source itself.
+        """
+        speaking = ("two_sided", "double_sided")
+        for entry in sorted(os.listdir(self.UI_DIR)):
+            if not entry.endswith(".py") or entry in ("facade.py",
+                                                      "material_editor.py"):
+                continue
+            path = os.path.join(self.UI_DIR, entry)
+            with open(path, "r", encoding="utf-8") as handle:
+                source = handle.read()
+            for name in speaking:
+                self.assertNotIn(name, source,
+                                 "{0} mentions {1}: the shading side belongs to the "
+                                 "material rows only".format(entry, name))
+        with open(os.path.join(self.UI_DIR, "facade.py"), "r",
+                  encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        forwarded = [line for line in lines if "set_two_sided" in line
+                     or "def set_double_sided" in line]
+        self.assertTrue(forwarded, "the bridge no longer forwards the shading door")
+        for line in forwarded:
+            if "def " in line:
+                self.assertIn("index: int", line, line)
+                continue
+            self.assertIn("int(index)", line,
+                          "the shading door is forwarded without a row index: {0}"
+                          .format(line))
 
     def test_import_works_in_clean_subprocess(self):
         script = (

@@ -107,6 +107,11 @@ class DockManager(QObject):
         self._mode = "tabs"
         self._counter = 0
         self._persist_enabled = True
+        # Set by the shell through :meth:`set_close_handler`.  The manager knows how to
+        # unmount a panel; only the shell knows what a panel is holding.
+        self._on_closing = None
+        #: One line per close that could not be completed, never swallowed silently.
+        self._close_errors: List[str] = []
         main_window.setDockNestingEnabled(True)
         # No central widget means the dock areas own the full client rect.
         main_window.setCentralWidget(None)
@@ -196,11 +201,20 @@ class DockManager(QObject):
         panel = self._panels.pop(tab_id, None)
         if panel is None:
             return False
+        content = panel.widget()
         if tab_id in self._order:
             self._order.remove(tab_id)
         if tab_id in self._hidden:
             self._hidden.remove(tab_id)
         self._areas.pop(tab_id, None)
+        # Released *before* the unmount, while the content widget is still alive.
+        # CONTRACT.md section 9.2: a rendercanvas whose Qt widget is deleted while a
+        # renderer still holds its texture aborts the process (exit 139), and that
+        # release sequence only exists inside the panel's own ``dispose()``.  Qt's
+        # deferred delete cannot play that part: it runs from the event loop, which the
+        # bootstrap and headless teardown paths never enter, and by then the object the
+        # shell needs to hear from may already be gone.
+        self._notify_closing(tab_id, content)
         self._window.removeDockWidget(panel)
         panel.closed.disconnect(self._handle_panel_closed)
         panel.deleteLater()
@@ -209,6 +223,33 @@ class DockManager(QObject):
         self.order_changed.emit()
         self.persist()
         return True
+
+    def set_close_handler(self, handler: Optional[Any]) -> None:
+        """Install ``handler(tab_id, content_widget)``, called before a panel is unmounted.
+
+        Both ways of closing a tab come through here: the shell's ``close_tab`` and the
+        title bar's own close button, whose ``closeEvent`` is turned into a
+        :meth:`close_tab` call by :meth:`_handle_panel_closed`.  A release step that only
+        hung on one of the two would leave the other one leaking.
+        """
+        self._on_closing = handler
+
+    def close_errors(self) -> List[str]:
+        """Lines recorded when a close could not be completed, oldest first."""
+        return list(self._close_errors)
+
+    def _notify_closing(self, tab_id: str, content: Any) -> None:
+        """Hand one closing panel to the shell, and keep going if it raises."""
+        handler = self._on_closing
+        if handler is None:
+            return
+        try:
+            handler(tab_id, content)
+        except Exception as exc:  # pragma: no cover - a panel that cannot release
+            note = "close {0}: {1}: {2}".format(tab_id, type(exc).__name__, exc)
+            self._close_errors.append(note)
+            # The layout still has to lose the panel: leaving it mounted on a half
+            # released content widget is worse than a recorded failure.
 
     def _handle_panel_closed(self, tab_id: str) -> None:
         self.close_tab(tab_id)
