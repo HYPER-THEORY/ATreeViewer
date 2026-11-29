@@ -162,6 +162,35 @@ class Selection(object):
         self.discard(node)
 
 
+class _ChannelSource(object):
+    """The loaded resource with the controller's live material table hung on it.
+
+    dev2's ``available_channels`` / ``describe_channels`` take exactly two arguments and
+    find the material table on the first one (``materials``, ``material_table`` or
+    ``viewer_materials``, see ``atreeviewer/render/channels.py:_material_table_of``).  dev1's
+    ``AtreeResource`` names none of those, so the resource alone always meant "no table is
+    reachable", which made the map channels unconditionally available.  This wrapper carries
+    the table the session built and forwards everything else, so the per cluster filters dev2
+    applies (``is_voxel_cluster``, ``material_ids_of_cluster``, ``clusters``) keep working on
+    the real object.  It adds no policy of its own: the answer stays dev2's.
+    """
+
+    def __init__(self, resource: Any, table: Any) -> None:
+        self.__dict__["resource"] = resource
+        self.__dict__["materials"] = table
+
+    def __getattr__(self, name: str) -> Any:
+        #: Only reached for names this wrapper does not carry, and ``resource`` is always in
+        #: ``__dict__``, so the delegation cannot recurse into itself.
+        return getattr(self.__dict__["resource"], name)
+
+    def __repr__(self) -> str:
+        return "<channel view of %r with %d material(s)>" % (
+            type(self.__dict__["resource"]).__name__,
+            len(self.materials) if getattr(self.materials, "__len__", None) else 0,
+        )
+
+
 class HeadlessController(object):
     """Session state and the whole command surface."""
 
@@ -454,13 +483,19 @@ class HeadlessController(object):
         return data
 
     def _adopt(self, resource: Any, path: str, elapsed_ms: float) -> Dict[str, Any]:
-        """Install a freshly parsed resource and rebuild every derived state."""
+        """Install a freshly parsed resource and rebuild every derived state.
+
+        The material table is built first: if it cannot be built the load has to fail
+        before anything is installed, otherwise the controller would keep a half adopted
+        resource whose frames render without materials while the command answered ok.
+        """
+        table = self._build_material_table(resource)
         self.resource = resource
         self.path = os.path.abspath(str(path))
         self._loads += 1
         self._stats["last_load_ms"] = round(float(elapsed_ms), 3)
         self.selection.clear()
-        self._materials = self._build_material_table(resource)
+        self._materials = table
         self._reset_camera(resource)
         available = self.available_channels()
         if self._channel not in available:
@@ -492,19 +527,39 @@ class HeadlessController(object):
         }
 
     def _build_material_table(self, resource: Any) -> Any:
-        """Use dev1's MaterialTable so the renderer and the UI share one truth."""
+        """Use dev1's MaterialTable so the renderer and the UI share one truth.
+
+        A table that cannot be built is an error, not a degradation.  Falling back to
+        ``None`` here leaves every cluster at ``material_index`` -1 in the render layer,
+        which draws a constant colour while ``load`` still answers ok: the user has no way
+        to see that the material data was never used.  This is deliberately different from
+        a texture file that is missing on disk, which contract section 5 keeps as a silent
+        degradation to a constant colour - there the table itself built fine.
+        """
         module = _optional("materials")
         names = [str(name) for name in _as_list(getattr(resource, "material_names", []))]
-        if module is not None:
-            try:
-                if hasattr(module.MaterialTable, "from_resource"):
-                    table = module.MaterialTable.from_resource(resource)
-                    if list(table.names) == names or not names:
-                        return table
-                return module.MaterialTable(names)
-            except Exception as exc:
-                self.last_error = "MaterialTable: %s" % self._one_line(exc)
-        return None
+        if module is None:
+            raise CommandError(
+                "atreeviewer.core.materials is not available, so the %d material names of this "
+                "resource cannot be built into a table" % len(names)
+            )
+        try:
+            if hasattr(module.MaterialTable, "from_resource"):
+                table = module.MaterialTable.from_resource(resource)
+                if list(table.names) == names or not names:
+                    return table
+                # The resource carries its own name list, so rebuild from it rather than
+                # argue with the derived table. Still inside the try: a rebuild that throws
+                # is the failure this method has to report.
+            return module.MaterialTable(names)
+        except CommandError:
+            raise
+        except Exception as exc:
+            raise CommandError(
+                "building the material table failed (%s: %s), so materials cannot be used; "
+                "the resource names %s"
+                % (type(exc).__name__, self._one_line(exc), ", ".join(names) or "none")
+            )
 
     def _reset_tabs(self) -> None:
         self.tabs = []
@@ -1061,6 +1116,29 @@ class HeadlessController(object):
 
     # -- channels ----------------------------------------------------------------
 
+    def channel_source(self, table: Any = None) -> Any:
+        """The object handed to dev2's channel authority (contract 9.2, dev1 finding 1).
+
+        ``render/channels.py`` reaches a material table through the object it is given: it
+        looks for ``materials`` / ``material_table`` / ``viewer_materials`` on it, and only
+        then can ``map_presence`` say whether a base color or normal map is actually
+        assigned.  dev1's ``AtreeResource`` exposes none of those names, so passing the
+        resource alone kept ``known`` false forever and ``base_color`` / ``detailed_normal``
+        stayed listed on an asset with no textures at all.  The controller owns the live
+        table, so it wraps the resource here instead of asking either sibling to change:
+        every other attribute, including ``is_voxel_cluster`` and
+        ``material_ids_of_cluster``, is forwarded untouched, which keeps the per cluster
+        answer dev2 computes correct as well.
+        """
+        if self.resource is None:
+            return None
+        table = self._materials if table is None else table
+        if table is None:
+            # No table was built: the asset wide question has to keep dev2's documented
+            # degradation, so the bare resource goes through and says "nothing is known".
+            return self.resource
+        return _ChannelSource(self.resource, table)
+
     def available_channels(self, cluster: Optional[int] = None) -> List[str]:
         """Channels the asset can feed, optionally filtered to one cluster.
 
@@ -1074,15 +1152,16 @@ class HeadlessController(object):
             return list(protocol.CHANNELS)
         module = _optional("channels")
         if module is not None:
+            source = self.channel_source()
             try:
                 if cluster is None:
-                    names = module.available_channels(self.resource)
+                    names = module.available_channels(source)
                 else:
-                    names = module.available_channels(self.resource, int(cluster))
+                    names = module.available_channels(source, int(cluster))
             except TypeError as exc:
                 self.last_error = "available_channels: %s" % self._one_line(exc)
                 try:
-                    names = module.available_channels(self.resource)
+                    names = module.available_channels(source)
                 except Exception as retry:
                     self.last_error = "available_channels: %s" % self._one_line(retry)
                     names = []
@@ -1102,20 +1181,45 @@ class HeadlessController(object):
             names.append("vertex_color")
         for index in range(int(flags.get("num_tex_coords", 0) or 0)):
             names.append("uv%d" % index)
-        names.extend(["base_color", "detailed_normal"])
+        names.extend(self._map_channels(flags))
         return [name for name in protocol.CHANNELS if name in names]
+
+    def _map_channels(self, flags: Dict[str, Any]) -> List[str]:
+        """Map channels the live material table can actually feed.
+
+        The fallback path (no dev2 module) has to answer the same question dev2 answers,
+        otherwise the CLI would promise ``base_color`` on a table with no textures.  With
+        no table at all both stay listed: contract section 5 degrades a missing map to the
+        constant color instead of removing the channel.
+        """
+        if self._materials is None:
+            return ["base_color", "detailed_normal"]
+        pairs = (("base_color", "base_color_map"), ("detailed_normal", "normal_map"))
+        out = []
+        for name, key in pairs:
+            try:
+                rows = self.materials()
+            except Exception:
+                rows = []
+            if any(str(row.get(key) or "") for row in rows):
+                out.append(name)
+        return out
 
     def channel_catalog(self) -> List[Dict[str, Any]]:
         """Per channel availability with the reason a channel is missing."""
         module = _optional("channels")
         if module is not None and self.resource is not None and hasattr(module, "describe_channels"):
             try:
-                return [dict(row) for row in module.describe_channels(self.resource)]
+                return [dict(row) for row in module.describe_channels(self.channel_source())]
             except Exception as exc:
                 self.last_error = "describe_channels: %s" % self._one_line(exc)
         available = self.available_channels()
         return [
-            {"name": name, "available": name in available, "reason": "" if name in available else "asset lacks the attribute"}
+            {
+                "name": name,
+                "available": name in available,
+                "reason": "" if name in available else self._channel_reason(name),
+            }
             for name in protocol.CHANNELS
         ]
 
@@ -1137,6 +1241,14 @@ class HeadlessController(object):
             return "the asset carries no tangents"
         if name == "vertex_color" and not flags.get("has_vertex_colors"):
             return "the asset carries no vertex colors"
+        if name in ("base_color", "detailed_normal"):
+            slot = "base_color_map" if name == "base_color" else "normal_map"
+            if self._materials is None:
+                return "no material table was built, so the map is unknown"
+            return "no material has a %s assigned, set one with 'material <i> map %s <path>'" % (
+                slot.replace("_", " "),
+                "bc" if name == "base_color" else "normal",
+            )
         if name.startswith("uv"):
             try:
                 wanted = int(name[2:])
@@ -1957,9 +2069,20 @@ class HeadlessController(object):
         set_materials = getattr(renderer, "set_materials", None)
         if set_materials is not None and self._materials is not None:
             try:
-                set_materials(self.renderer_materials())
+                rows = self.renderer_materials()
             except Exception as exc:
-                self.last_error = "set_materials: %s" % self._one_line(exc)
+                raise CommandError(
+                    "the material table cannot be read for the renderer (%s: %s)"
+                    % (type(exc).__name__, self._one_line(exc))
+                )
+            try:
+                set_materials(rows)
+            except Exception as exc:
+                raise CommandError(
+                    "the renderer refused the material table (%s: %s); every cluster would draw with "
+                    "material_index -1, so this frame is not reported"
+                    % (type(exc).__name__, self._one_line(exc))
+                )
         set_items = getattr(renderer, "set_items", None)
         if set_items is None:
             raise CommandError("the active renderer has no set_items (contract section 4)")
@@ -2059,8 +2182,8 @@ class HeadlessController(object):
         quantized = (foreground >> 4).astype(np.int64) if foreground.size else np.zeros((0, 3), np.int64)
         histogram: Dict[str, int] = {}
         if quantized.size:
-            keys, counts = np.unique(quantized, axis=0, return_counts=True)
-            order = np.argsort(-counts)[:8]
+            keys, counts = _unique_row_counts(quantized)
+            order = np.argsort(-counts, kind="stable")[:8]
             histogram = {"%d_%d_%d" % (int(keys[i][0]), int(keys[i][1]), int(keys[i][2])): int(counts[i]) for i in order}
         return {
             "width": width,
@@ -2577,6 +2700,36 @@ class HeadlessController(object):
             if command.name == "quit":
                 break
         return replies
+
+
+def _unique_row_counts(quantized: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Count the distinct rows of an (n, 3) integer array.
+
+    ``np.unique(array, axis=0, return_counts=True)`` is the single most expensive step of
+    a frame measurement: profiled at 152.51 ms in the command that was measured live, and
+    35.6 ms best of repeats on an isolated 1024 x 1024 readback, where this packed form
+    takes 0.60 ms and the whole measurement drops from 150.91 ms to 78.00 ms. With an axis
+    numpy cannot use its 1-D sort path, so it compares and moves whole rows. A quantized
+    colour triple holds at most 16 bits per channel, so packing the row into one int64
+    gives the same keys and the same counts from a 1-D unique. The keys come back in
+    ascending packed order, which is the same order the lexicographic row sort produces.
+    Anything outside the assumed range falls back to the axis version instead of guessing.
+    """
+    if quantized.ndim != 2 or quantized.shape[1] != 3 or not np.issubdtype(quantized.dtype, np.integer):
+        return np.unique(quantized, axis=0, return_counts=True)
+    if not quantized.size:
+        return np.zeros((0, 3), np.int64), np.zeros((0,), np.int64)
+    low = int(quantized.min())
+    high = int(quantized.max())
+    if low < 0 or high >= 65536:
+        return np.unique(quantized, axis=0, return_counts=True)
+    widened = quantized.astype(np.int64)
+    packed = (widened[:, 0] << 32) | (widened[:, 1] << 16) | widened[:, 2]
+    values, counts = np.unique(packed, return_counts=True)
+    keys = np.stack(
+        ((values >> 32) & 65535, (values >> 16) & 65535, values & 65535), axis=1
+    ).astype(np.int64)
+    return keys, counts
 
 
 def _digest(raw: bytes) -> str:

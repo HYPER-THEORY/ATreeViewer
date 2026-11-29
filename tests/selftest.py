@@ -8,10 +8,21 @@ Run it from the worktree root::
     python tests/selftest.py --budget 90  # raise the wall clock guard
     python tests/selftest.py --list       # show what would run, run nothing
     python tests/selftest.py --quiet      # per suite summary only, no per item table
+    python tests/selftest.py --assets-check  # only the shipped asset verdict
 
 The default time budget is 45 seconds (contract section 9.4), measured from the first
-step to the last. Exceeding it is a failure, not a warning: the exit code is 3. A
-failing test gives 1, a harness or usage problem gives 2 and a clean run gives 0.
+step to the last. Exceeding it is a failure, not a warning. The exit codes are:
+
+    0  clean run, and the shipped asset evidence was actually read
+    1  at least one item failed or errored
+    2  the harness, or the command line itself, broke
+    3  the wall clock budget was exceeded
+    4  the shipped assets are missing, or an item that reads one was skipped
+
+That last one is deliberate: a run that never opened a real asset proves far less than a
+run that did, so it may not report green. Check out assets/yoshino_cherry_01 to fix it,
+or pass --quick (equivalently ATREEVIEWER_SKIP_ASSETS=1) to state that you know the
+shipped asset evidence is not part of this run.
 
 The default suite runs on the real reader, the real wgpu device and the real Qt
 widgets: an unavailable driver or adapter is a failure, never a skip, and the frames
@@ -44,6 +55,32 @@ EXIT_OK = 0
 EXIT_FAILURES = 1
 EXIT_HARNESS = 2
 EXIT_BUDGET = 3
+EXIT_ASSETS = 4
+
+#: The shipped tiers the default acceptance path is built on.
+ASSET_TIERS = ("A", "B", "C", "D")
+
+#: Skip notes that mean "a shipped asset was missing, or reading it was turned off".
+#: Deliberately narrower than any skip: the --full tier breadth note ("only asset D is
+#: loaded by default") narrows this run on purpose and must stay green.
+ASSET_BLOCKED_NOTES = (
+    "in this checkout",
+    "is not under",
+    "are not read",
+    "not checked out",
+    "no asset",
+)
+
+#: Where the shipped asset evidence actually lives, so a run that loses it can be told
+#: what it lost. Kept as prose because the gate itself is decided by the two signals in
+#: asset_verdict, not by this list.
+ASSET_ASSERTION_SITES: Tuple[Tuple[str, str], ...] = (
+    ("test_cli_end_to_end.FallbackParityTest", "fallback reader parity on a real container"),
+    ("test_cli_end_to_end.GuiLinkageTest", "offscreen window over asset D, plus its 1024 px frame"),
+    ("test_cli_end_to_end.RealAssetTest", "channel availability, tier counts, stats, materials, pixels"),
+    ("test_render_debug.RealAssetOverlayTest", "debug layers drawn on the reference tree"),
+    ("test_ui_app.TestRealAssetLaunch", "the GUI opening a shipped asset"),
+)
 
 #: The acceptance demo. {asset} and {png} are substituted at run time.
 DEMO_LINES: Tuple[str, ...] = (
@@ -57,11 +94,15 @@ DEMO_LINES: Tuple[str, ...] = (
 )
 
 #: Appended to the same child process so the demo also proves what it drew: a second
-#: channel has to recolour the geometry, not just answer ok.
+#: channel has to recolour the geometry, not just answer ok. The material channel is
+#: only offered once a base colour map is bound (a resource with no map has no albedo
+#: to show), so the demo binds one, draws, and releases it again.
 DEMO_PIXEL_LINES: Tuple[str, ...] = (
     "render 64 64 {png_normal}",
+    "material 0 map bc {map}",
     "channel base_color",
     "render 64 64 {png_base}",
+    "material 0 clear_map bc",
 )
 
 #: Members this checkout's default path actually uses. Every row probes the exact
@@ -257,6 +298,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-demo", dest="demo", action="store_false", help="skip the end to end JSON demo step")
     parser.add_argument("--quiet", action="store_true", help="do not print the per item timing table")
     parser.add_argument("--list", action="store_true", dest="list_only", help="list suites and exit")
+    parser.add_argument(
+        "--assets-check",
+        action="store_true",
+        dest="assets_check",
+        help="print only the shipped asset verdict and return its exit code (4 when it blocks a green run)",
+    )
     parser.add_argument("--json", metavar="PATH", help="also write a machine readable summary to PATH")
     parser.set_defaults(demo=True)
     return parser
@@ -267,13 +314,64 @@ def build_parser() -> argparse.ArgumentParser:
 # -----------------------------------------------------------------------------
 
 
+def asset_verdict(item_rows: Sequence[Sequence[Any]], opted_out: bool = False) -> Dict[str, Any]:
+    """Whether this run may claim green on shipped asset evidence.
+
+    Two independent signals, both read here rather than remembered: whether the four
+    shipped tiers are on disk, and whether any item of this very run was skipped because
+    an asset was absent or reading it was turned off. ``--quick`` is the only way to say
+    "knowingly", and it is reported as such instead of silently passing.
+    """
+    try:
+        directory = harness.assets_dir().replace("\\", "/")
+    except Exception as exc:  # pragma: no cover - only on a broken checkout
+        directory = "not found (%s)" % exc
+    present = [name for name in ASSET_TIERS if harness.has_asset(name)]
+    missing = [name for name in ASSET_TIERS if name not in present]
+    blocked: List[List[str]] = []
+    for row in item_rows:
+        if row[2] != "SKIP":
+            continue
+        note = str(row[4] or "")
+        if any(marker in note for marker in ASSET_BLOCKED_NOTES):
+            blocked.append([str(row[0]), str(row[1]), note[:140]])
+    return {
+        "dir": directory,
+        "present": present,
+        "missing": missing,
+        "blocked": blocked,
+        "opted_out": bool(opted_out),
+        "blocks_green": bool(not opted_out and (missing or blocked)),
+    }
+
+
+def asset_report(verdict: Dict[str, Any], stream) -> None:
+    """Print what the shipped asset evidence says about this run, and what to do about it."""
+    if verdict["blocks_green"]:
+        stream.write("\n  NOT GREEN: no shipped asset evidence in this run (exit code %d)\n" % EXIT_ASSETS)
+    elif verdict["opted_out"]:
+        stream.write("\n  shipped assets knowingly excluded (--quick), this run is not real asset evidence\n")
+    else:
+        stream.write("\n  shipped asset evidence: tiers %s read from %s\n" % (",".join(verdict["present"]), verdict["dir"]))
+    if verdict["missing"]:
+        stream.write("    missing tiers  %s (looked in %s)\n" % (",".join(verdict["missing"]), verdict["dir"]))
+    if verdict["blocked"]:
+        stream.write("    items that wanted a shipped asset (%d)\n" % len(verdict["blocked"]))
+        harness.table(verdict["blocked"], ["suite", "item", "why"], stream)
+    if verdict["blocks_green"]:
+        stream.write(
+            "    to get a green run: check out assets/yoshino_cherry_01 (or point ATREEVIEWER_ASSETS at it), "
+            "or pass --quick to state that this run knowingly has no real asset evidence\n"
+        )
+
+
 def header(stream, probe_gpu: bool = True) -> None:
     stream.write("ATreeViewer self test\n")
     stream.write("  worktree   %s\n" % ROOT.replace("\\", "/"))
     stream.write("  interpreter %s (%s)\n" % (os.path.basename(harness.python_exe()), sys.version.split()[0]))
     stream.write("  qt platform %s\n" % os.environ.get("QT_QPA_PLATFORM", "<unset>"))
     if not probe_gpu:
-        stream.write("  gpu         not probed (--list)\n")
+        stream.write("  gpu         not probed for this mode\n")
     else:
         ready, info = harness.gpu_state()
         if ready:
@@ -282,8 +380,12 @@ def header(stream, probe_gpu: bool = True) -> None:
             stream.write("  gpu         UNAVAILABLE (%s) - contract 9.4 makes this a failure\n" % info.get("error", "?"))
     try:
         assets = harness.assets_dir()
-        present = [name for name in ("A", "B", "C", "D") if harness.has_asset(name)]
-        stream.write("  assets     %s [%s]\n" % (assets.replace("\\", "/"), ",".join(present) or "none"))
+        present = [name for name in ASSET_TIERS if harness.has_asset(name)]
+        missing = [name for name in ASSET_TIERS if name not in present]
+        stream.write(
+            "  assets     %s [%s]%s\n"
+            % (assets.replace("\\", "/"), ",".join(present) or "none", " missing:" + ",".join(missing) if missing else "")
+        )
     except Exception as exc:  # pragma: no cover - only on a broken checkout
         stream.write("  assets     not found (%s)\n" % exc)
 
@@ -387,6 +489,25 @@ def step_assets(budget: harness.Budget, refresh: bool, stream) -> Tuple[List[Lis
     return rows, paths
 
 
+def _demo_map() -> str:
+    """A 4x4 two tone base colour map the demo binds to material 0.
+
+    The material channel is only offered while a map is bound, so the documented
+    session needs a real image file. PIL is already a test time dependency (the pixel
+    checks decode rendered pngs with it) and no production code imports it.
+    """
+    from PIL import Image
+
+    path = harness.unique_path("demo_base_color.png", "maps")
+    image = Image.new("RGBA", (4, 4), (0, 0, 0, 255))
+    for row in range(4):
+        for column in range(4):
+            colour = (222, 96, 58, 255) if (row + column) % 2 else (58, 176, 122, 255)
+            image.putpixel((column, row), colour)
+    image.save(path)
+    return path.replace("\\", "/")
+
+
 def step_demo(budget: harness.Budget, paths: Dict[str, str], stream, quiet: bool) -> List[List[Any]]:
     """The documented end to end session on the real reader and the real GPU.
 
@@ -403,11 +524,17 @@ def step_demo(budget: harness.Budget, paths: Dict[str, str], stream, quiet: bool
     png = harness.unique_path("demo.png", "png").replace("\\", "/")
     normal = harness.unique_path("demo_normal.png", "png").replace("\\", "/")
     base = harness.unique_path("demo_base.png", "png").replace("\\", "/")
+    try:
+        map_path = _demo_map()
+    except Exception as exc:
+        rows.append(["steps", "demo", "FAIL", 0.0, "no base colour map for the material channel: %s" % exc])
+        return rows
     fields = {
         "asset": asset.replace("\\", "/"),
         "png": png,
         "png_normal": normal,
         "png_base": base,
+        "map": map_path,
     }
     lines = [line.format(**fields) for line in DEMO_LINES + DEMO_PIXEL_LINES] + ["quit"]
     started = time.perf_counter()
@@ -442,6 +569,20 @@ def step_demo(budget: harness.Budget, paths: Dict[str, str], stream, quiet: bool
         notes.append("reader %s" % backend)
         if backend != "core":
             problems.append("the default load used the %s reader, contract 9.4 wants the real one" % backend)
+    channel_reply = next(
+        (
+            reply
+            for reply in replies
+            if reply.get("cmd") == "channel" and (reply.get("data") or {}).get("channel") == "base_color"
+        ),
+        None,
+    )
+    if channel_reply is None:
+        problems.append("the demo never asked for the material channel")
+    elif "base_color" not in ((channel_reply.get("data") or {}).get("available") or []):
+        problems.append("base_color was not listed as available while its map was bound")
+    else:
+        notes.append("base_color offered with a bound map")
     frames = [(reply, reply.get("data") or {}) for reply, line in zip(replies, lines) if line.startswith("render ")]
     for index, (_reply, frame) in enumerate(frames):
         if frame.get("backend") != "wgpu":
@@ -485,8 +626,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.full:
         os.environ["ATREEVIEWER_FULL"] = "1"
 
-    header(stream, probe_gpu=not args.list_only)
+    header(stream, probe_gpu=not args.list_only and not args.assets_check)
     budget = harness.Budget(args.budget, "selftest")
+
+    if args.assets_check:
+        opted_out = args.quick or os.environ.get("ATREEVIEWER_SKIP_ASSETS", "") == "1"
+        verdict = asset_verdict([], opted_out=opted_out)
+        stream.write("\n  what this run would have lost\n")
+        harness.table([list(row) for row in ASSET_ASSERTION_SITES], ["suite", "what it proves"], stream)
+        asset_report(verdict, stream)
+        return EXIT_ASSETS if verdict["blocks_green"] else EXIT_OK
 
     if args.list_only:
         suites = harness.discover(args.suite or None)
@@ -597,12 +746,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         stream.write("  the budget was exceeded, this run fails\n")
         exceeded = True
 
+    #: Green needs the shipped asset evidence, not just green rows. Read after the run so
+    #: the skip notes of this very run are what decides it.
+    verdict = asset_verdict(
+        item_rows,
+        opted_out=args.quick or os.environ.get("ATREEVIEWER_SKIP_ASSETS", "") == "1",
+    )
+    asset_report(verdict, stream)
+
     if args.json:
         payload = {
-            "ok": bool(ok and not exceeded),
+            "ok": bool(ok and not exceeded and not verdict["blocks_green"]),
             "total_ms": round(total_ms, 1),
             "budget_s": budget.limit,
             "counts": counts,
+            "assets": {
+                "dir": verdict["dir"],
+                "present": verdict["present"],
+                "missing": verdict["missing"],
+                "blocked": verdict["blocked"],
+                "opted_out": verdict["opted_out"],
+                "blocks_green": verdict["blocks_green"],
+            },
             "suites": [
                 {
                     "name": outcome.name,
@@ -640,6 +805,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return EXIT_BUDGET
     if not ok:
         return EXIT_FAILURES
+    if verdict["blocks_green"]:
+        stream.write("  exit %d: the run is green on rows but has no shipped asset evidence\n" % EXIT_ASSETS)
+        return EXIT_ASSETS
     return EXIT_OK
 
 

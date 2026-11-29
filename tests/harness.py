@@ -804,17 +804,33 @@ def run_cli(
         return replies, code, proc.stderr_text()
 
 
-def run_python_code(code: str, budget: Optional[Budget] = None, timeout: float = 30.0) -> subprocess.CompletedProcess:
+def run_python_code(
+    code: str,
+    budget: Optional[Budget] = None,
+    timeout: float = 30.0,
+    env: Optional[Dict[str, str]] = None,
+) -> subprocess.CompletedProcess:
     """Run ``python -c code`` in a clean child with the worktree importable."""
-    return _spawn([python_exe(), "-c", code], budget, timeout)
+    return _spawn([python_exe(), "-c", code], budget, timeout, env)
 
 
-def run_script(path: str, argv: Optional[Sequence[str]] = None, budget: Optional[Budget] = None, timeout: float = 45.0) -> subprocess.CompletedProcess:
+def run_script(
+    path: str,
+    argv: Optional[Sequence[str]] = None,
+    budget: Optional[Budget] = None,
+    timeout: float = 45.0,
+    env: Optional[Dict[str, str]] = None,
+) -> subprocess.CompletedProcess:
     """Run ``python <script> argv`` as a child process."""
-    return _spawn([python_exe(), path] + list(argv or []), budget, timeout)
+    return _spawn([python_exe(), path] + list(argv or []), budget, timeout, env)
 
 
-def _spawn(command: Sequence[str], budget: Optional[Budget], timeout: float) -> subprocess.CompletedProcess:
+def _spawn(
+    command: Sequence[str],
+    budget: Optional[Budget],
+    timeout: float,
+    env: Optional[Dict[str, str]] = None,
+) -> subprocess.CompletedProcess:
     limit = timeout if budget is None else budget.timeout(timeout)
     return subprocess.run(
         list(command),
@@ -825,7 +841,7 @@ def _spawn(command: Sequence[str], budget: Optional[Budget], timeout: float) -> 
         errors="replace",
         timeout=limit,
         cwd=REPO_ROOT,
-        env=child_env(),
+        env=child_env(env),
     )
 
 

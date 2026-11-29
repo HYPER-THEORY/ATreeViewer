@@ -1,11 +1,14 @@
-"""Temporary standalone .atree reader for the CLI branch.
+"""Test only reference oracle for the .atree format, not a shipping code path.
 
-Owner: dev4. Contract section 8 requires this branch to be importable and
-testable before dev1's ``atreeviewer.core`` is merged. Everything here is a
-shim: :mod:`atreeviewer.cli.controller` prefers the real modules and only falls
-back to this file when importing them fails, and ``stats`` reports which backend
-is live so a mixed state is never silent. After integration the PM may delete
-this module entirely.
+Owner: dev4. This module was written to contract section 8, which asked the CLI
+branch to be importable and testable before dev1's :mod:`atreeviewer.core` existed.
+That condition is gone: the real reader is the production path and a default self
+test run that falls back to this file is a failure (contract section 9.4), so the
+module stays here only as an independent second implementation that
+``tests/test_format_synthetic.py`` and ``FallbackParityTest`` in
+``tests/test_cli_end_to_end.py`` cross check the real reader against. The CLI only
+reaches it when ``atreeviewer.core`` cannot be imported at all,
+and ``stats`` reports which backend is live so a mixed state is never silent.
 
 Implemented subset of contract section 3: header and array table parsing, node
 walks, representation lists, cluster space rules, instance transforms and
@@ -26,6 +29,10 @@ HEADER_SIZE = 240
 FLAG_COMPRESSED = 1
 INVALID_INDEX = 0xFFFFFFFF
 
+#: Deliberately spelled out again instead of imported from atreeviewer.core.container
+#: (ARRAY_NAMES and ARRAY_ELEMENT_SIZES live there too): an oracle that reuses the
+#: production table cannot disagree with it, and the point of this file is to read the
+#: header twice. FallbackParityTest asserts the two tables still say the same thing.
 ARRAY_NAMES = (
     "material_names",
     "instances",
@@ -667,7 +674,11 @@ class FallbackResource(object):
             lod_error=lod,
             positions=positions.astype(np.float32),
             indices=np.zeros(0, dtype=np.uint32),
-            element_material=per_brick[brick_order].astype(np.uint32),
+            # Contract section 3 keeps element_material per element: per triangle for a
+            # mesh cluster, per brick for a voxel one. Spreading it over vertices here
+            # would be a second, different shape from what atreeviewer.core returns and
+            # from what render/geometry.py validates.
+            element_material=per_brick.astype(np.uint32),
             voxel_size=lod,
             bounds=bounds,
             block_max=block_max,
