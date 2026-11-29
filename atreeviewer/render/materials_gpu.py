@@ -42,9 +42,14 @@ import numpy as np
 import wgpu
 
 from . import channels as channels_module
-from .geometry import MATERIAL_SIZE, pack_material
+from .geometry import ALPHA_CLIP_UNSET, MATERIAL_SIZE, pack_material
 
-#: Alpha clip threshold required by the contract when a material omits one.
+#: Alpha clip threshold the renderer starts a frame with when nothing says
+#: otherwise. Mirrors ``core.materials.DEFAULT_ALPHA_CLIP`` (the render layer keeps
+#: no runtime import of core) and is asserted equal to it in
+#: ``tests/test_render_channels.py``. A material row that declares nothing does not
+#: get this value baked into its record: it gets ``ALPHA_CLIP_UNSET`` so the shader
+#: falls back to the frame threshold, which is what the user can still change.
 DEFAULT_ALPHA_CLIP = 0.333
 
 #: Downscale longest edge to this before upload. A 4096x4096 RGBA8 TGA is 64 MB
@@ -90,6 +95,10 @@ class MaterialEntry:
     two_sided: bool
     has_base_color_map: bool
     has_normal_map: bool
+    #: The threshold this material row declares. ``ALPHA_CLIP_UNSET`` (negative)
+    #: means the row says nothing and the frame level ``set_alpha_clip`` decides.
+    #: ``0.0`` is a real user value ("discard no fragments") and must not be
+    #: confused with that silence.
     alpha_clip: float
     notes: List[str] = field(default_factory=list)
     #: ``True`` when the table answered the question, either through a resolved
@@ -308,13 +317,16 @@ class MaterialLibrary:
             index=-1,
             name="fallback",
             bind_group=self._fallback_group,
+            # The synthetic row is the case "the material says nothing": it has to
+            # inherit the frame level threshold, otherwise a baked in constant here
+            # outranks whatever the user set with ``set_alpha_clip``.
             packed=pack_material(
-                (1.0, 1.0, 1.0, 1.0), DEFAULT_ALPHA_CLIP, 0, 0, 0
+                (1.0, 1.0, 1.0, 1.0), ALPHA_CLIP_UNSET, 0, 0, 0
             ),
             two_sided=False,
             has_base_color_map=False,
             has_normal_map=False,
-            alpha_clip=DEFAULT_ALPHA_CLIP,
+            alpha_clip=ALPHA_CLIP_UNSET,
             notes=[],
             two_sided_declared=False,
             base_color=(1.0, 1.0, 1.0, 1.0),
@@ -481,9 +493,14 @@ class MaterialLibrary:
             name = str(record["name"])
             bc_path = _as_path(record["base_color_map_path"])
             nm_path = _as_path(record["normal_map_path"])
+            # A row that declares nothing gets the negative sentinel, not a baked in
+            # threshold: substituting ``DEFAULT_ALPHA_CLIP`` here made the default and
+            # a deliberate user ``0.0`` (discard nothing) indistinguishable inside the
+            # buffer, so the frame level value always won. Silence is now the sentinel
+            # and ``0.0`` stays the legal threshold the user asked for.
             alpha_clip = record["alpha_clip"]
             alpha_clip = (
-                DEFAULT_ALPHA_CLIP if alpha_clip is None else float(alpha_clip)
+                ALPHA_CLIP_UNSET if alpha_clip is None else float(alpha_clip)
             )
             declared = record["double_sided"] is not None
             two_sided_value = (

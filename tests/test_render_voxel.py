@@ -39,11 +39,22 @@ from atreeviewer.render import renderer as renderer_module  # noqa: E402
 from atreeviewer.render.geometry import (  # noqa: E402
     VOXEL_RECORD_FLOATS,
     VOXEL_RECORD_SIZE,
+    GeometryUploadError,
     RenderItem,
+    element_ranges,
+    pack_draw_params,
     pack_voxel_records,
+    transform_for,
 )
 from atreeviewer.render.renderer import ViewerRenderer  # noqa: E402
-from atreeviewer.render.voxel import INDICES_PER_VOXEL, voxel_boxes  # noqa: E402
+from atreeviewer.render.voxel import (  # noqa: E402
+    INDICES_PER_VOXEL,
+    TRIS_PER_VOXEL,
+    VERTS_PER_VOXEL,
+    voxel_boxes,
+)
+from atreeviewer.render import voxel as voxel_module  # noqa: E402
+from atreeviewer.render import voxel_compute as voxel_compute_module  # noqa: E402
 from atreeviewer.render.voxel_compute import (  # noqa: E402
     VoxelComputeRaster,
     aabb_in_frustum,
@@ -122,13 +133,15 @@ def gpu(case):
     return wrapper
 
 
-def shoot(channel, backend, items=None, camera=None, background=False):
+def shoot(channel, backend, items=None, camera=None, background=False, materials=None):
     """Render one frame with the shared renderer and read it back."""
     renderer = _STATE["renderer"]
     renderer.set_background_enabled(background)
     renderer.set_channel(channel)
     renderer.set_camera(*(camera if camera is not None else _STATE["camera"]))
-    renderer.set_materials(_STATE["materials"])
+    renderer.set_materials(
+        materials if materials is not None else _STATE["materials"]
+    )
     renderer.set_voxel_backend(backend)
     started = time.perf_counter()
     renderer.set_items(list(items if items is not None else [_STATE["voxel_item"]]))
@@ -447,6 +460,434 @@ class VoxelComputePixelTest(unittest.TestCase):
         renderer.set_voxel_backend("boxes")
         self.assertEqual(renderer.voxel_backend(), "boxes")
         self.assertEqual(renderer.stats()["voxel_backend"], "boxes")
+
+
+#: Reference asset for the material split evidence, and the voxel cluster in it the
+#: numbers were measured against. Asset D is the smallest shipped tree and loads in
+#: about ten milliseconds, so this costs the suite far less than one extra frame.
+REAL_ASSET = "D"
+REAL_VOXEL_CLUSTER = 1
+#: Two base colors far enough apart that a pixel can be assigned to one of them by
+#: distance alone. ``base_color`` reads the material constant with no lighting term.
+SPLIT_COLORS = ((0.90, 0.15, 0.15, 1.0), (0.12, 0.85, 0.25, 1.0))
+
+
+def _real_resource():
+    """Open the reference asset once per module run, or skip when it is absent."""
+    if _STATE.get("resource") is not None:
+        return _STATE["resource"]
+    from tests import harness
+
+    if not harness.has_asset(REAL_ASSET):
+        raise unittest.SkipTest(
+            "asset %s is not under %s"
+            % (REAL_ASSET, harness.assets_dir().replace("\\", "/"))
+        )
+    from atreeviewer.core.resource import AtreeResource
+
+    _STATE["resource"] = AtreeResource.load(harness.asset_file(REAL_ASSET))
+    return _STATE["resource"]
+
+
+def _nearest_color_masks(pixels, colors):
+    """Assign every covered pixel to the closest of ``colors`` (float rgb tuples).
+
+    Returns ``(mask_a, mask_b, worst_error)`` where ``worst_error`` is the largest
+    summed channel distance a pixel in either group had to its own color, which is how
+    the caller tells "two materials painted" apart from "one blurred gradient".
+    """
+    want = np.round(np.asarray(colors, np.float32)[:, :3] * 255.0).astype(np.int16)
+    rgb = pixels[..., :3].astype(np.int16)
+    distance = np.stack(
+        [np.abs(rgb - row).sum(axis=2) for row in want], axis=0
+    )
+    best = np.argmin(distance, axis=0)
+    mask = coverage(pixels)
+    # The error is measured on painted pixels only: the background is a third colour
+    # by definition and comparing it to the materials says nothing.
+    worst = int(distance.min(axis=0)[mask].max()) if mask.any() else 0
+    groups = [int(np.count_nonzero(mask & (best == index))) for index in range(len(want))]
+    return groups, worst
+
+
+class VoxelMaterialSplitTest(unittest.TestCase):
+    """Contract 5.1/5.2: each voxel run keeps the material its brick declared.
+
+    ``core.model.Geometry`` documents ``element_material`` as one id per **brick** for a
+    voxel cluster, while the renderer draws one box per voxel. Before phase 6 the two
+    sizes were compared and, when they disagreed, the whole cluster was drawn as
+    material 0. On asset D that silently flattened 17804 of 198670 voxels (9.0 percent)
+    and on asset A 221460 of 1574331 (14.1 percent) into one colour.
+    """
+
+    def test_fake_voxel_fixture_declares_the_brick_layout(self):
+        """The fixture must be shaped like a decoded cluster, not like a convenient one."""
+        import dataclasses
+
+        from atreeviewer.core.model import Geometry
+
+        geo = _fake.brick_voxel_geometry(cluster=7, lod_error=0.1)
+        fake_fields = [f.name for f in dataclasses.fields(geo)]
+        core_fields = [f.name for f in dataclasses.fields(Geometry)]
+        self.assertEqual(
+            fake_fields, core_fields,
+            "_fake.FakeGeometry is no longer a field-for-field copy of core Geometry",
+        )
+        positions = np.asarray(geo.positions).reshape(-1, 3)
+        # Two bricks, five voxels: the material column is per brick, so it is the short
+        # one. A fixture that repeated it per voxel would hide the bug it is supposed
+        # to catch.
+        self.assertEqual(positions.shape[0], 5)
+        self.assertEqual(geo.brick_count, 2)
+        self.assertEqual(list(np.asarray(geo.brick_counts, np.int64)), [2, 3])
+        self.assertEqual(list(np.asarray(geo.voxel_brick_index, np.int64)), [0, 0, 1, 1, 1])
+        self.assertEqual(int(np.asarray(geo.element_material).size), geo.brick_count)
+        self.assertNotEqual(int(np.asarray(geo.element_material).size), positions.shape[0])
+        self.assertEqual(int(np.asarray(geo.brick_counts).sum()), positions.shape[0])
+        # The two columns agree, which is the fact the renderer is allowed to rely on.
+        expanded = np.asarray(geo.element_material, np.uint32)[
+            np.asarray(geo.voxel_brick_index, np.int64)
+        ]
+        np.testing.assert_array_equal(
+            expanded,
+            np.repeat(np.asarray(geo.element_material, np.uint32),
+                      np.asarray(geo.brick_counts, np.int64)),
+        )
+        view = _fake.as_dict(geo)
+        for key in ("brick_counts", "voxel_brick_index"):
+            self.assertIn(key, view, "as_dict hides the field the split needs")
+
+    def test_per_brick_column_expands_into_one_range_per_run(self):
+        """Two bricks with two materials must become two ElementRanges."""
+        geo = _fake.brick_voxel_geometry(cluster=7, lod_error=0.1)
+        positions, indices = voxel_boxes(geo)
+        self.assertEqual(indices.size, 5 * INDICES_PER_VOXEL)
+        ranges = element_ranges(geo, indices.size)
+        self.assertEqual(len(ranges), 2, str(ranges))
+        self.assertEqual(
+            [(r.first_element, r.count, r.material_index) for r in ranges],
+            [(0, 2 * INDICES_PER_VOXEL, 0),
+             (2 * INDICES_PER_VOXEL, 3 * INDICES_PER_VOXEL, 1)],
+        )
+        self.assertEqual(sum(r.count for r in ranges), indices.size)
+
+    def test_both_brick_columns_expand_the_same_way(self):
+        """Either description of the layout is enough; only their absence is fatal."""
+        geo = _fake.brick_voxel_geometry(cluster=7, lod_error=0.1)
+        positions, indices = voxel_boxes(geo)
+        want = [(r.first_element, r.count, r.material_index)
+                for r in element_ranges(geo, indices.size)]
+        import copy
+
+        only_counts = copy.deepcopy(geo)
+        only_counts.voxel_brick_index = np.zeros(0, np.int64)
+        only_index = copy.deepcopy(geo)
+        only_index.brick_counts = np.zeros(0, np.int32)
+        for label, variant in (("brick_counts", only_counts),
+                               ("voxel_brick_index", only_index)):
+            got = [(r.first_element, r.count, r.material_index)
+                   for r in element_ranges(variant, indices.size)]
+            self.assertEqual(got, want, "%s alone did not reproduce the split" % label)
+
+    def test_a_column_that_maps_to_nothing_raises(self):
+        """No silent material 0: an undecidable split has to be reported.
+
+        Deleting the fallback is the point of the change, so the failure path is
+        asserted as a real exception with the cluster and both row counts in it.
+        """
+        import copy
+
+        positions, indices = voxel_boxes(
+            _fake.brick_voxel_geometry(cluster=7, lod_error=0.1)
+        )
+        broken = copy.deepcopy(_fake.brick_voxel_geometry(cluster=9, lod_error=0.1))
+        broken.element_material = np.asarray([0, 1, 2], np.uint32)
+        broken.brick_counts = np.zeros(0, np.int32)
+        broken.voxel_brick_index = np.zeros(0, np.int64)
+        with self.assertRaises(GeometryUploadError) as caught:
+            element_ranges(broken, indices.size)
+        text = str(caught.exception)
+        self.assertIn("cluster 9", text, text)
+        self.assertIn("voxel_brick_index", text, text)
+        self.assertIn("brick_counts", text, text)
+        # A mesh cluster keeps the same rule with the triangle as its element.
+        mesh = copy.deepcopy(_fake.cube_geometry(cluster=8))
+        mesh.element_material = np.zeros((5,), np.uint32)
+        with self.assertRaises(GeometryUploadError) as caught:
+            element_ranges(mesh, int(np.asarray(mesh.indices).size))
+        self.assertIn("cluster 8", str(caught.exception))
+        # The one honest single range case: the asset declared no materials at all.
+        silent = copy.deepcopy(broken)
+        silent.element_material = np.zeros((0,), np.uint32)
+        single = element_ranges(silent, indices.size)
+        self.assertEqual(len(single), 1)
+        self.assertEqual(single[0].material_index, 0)
+        self.assertEqual(single[0].count, indices.size)
+
+    @gpu
+    def test_upload_refuses_an_undecidable_column(self):
+        """The refusal reaches the cache, not just the helper."""
+        import copy
+
+        renderer = _STATE["renderer"]
+        broken = copy.deepcopy(_fake.brick_voxel_geometry(cluster=11, lod_error=0.1))
+        broken.element_material = np.asarray([0, 1, 2], np.uint32)
+        broken.brick_counts = np.zeros(0, np.int32)
+        broken.voxel_brick_index = np.zeros(0, np.int64)
+        ident = np.eye(4, dtype=np.float32)
+        with self.assertRaises(GeometryUploadError):
+            renderer.geometry_cache.upload(broken, ident)
+        # The same cluster with the layout restored uploads, so the guard rejects the
+        # shape and not the voxel path.
+        good = _fake.brick_voxel_geometry(cluster=12, lod_error=0.1)
+        uploaded = renderer.geometry_cache.upload(good, ident)
+        self.assertEqual(len(uploaded.ranges), 2, str(uploaded.ranges))
+
+    def test_real_voxel_cluster_splits_into_material_runs(self):
+        """Measured on asset D cluster 1: 579 voxels, two materials, 510 and 69."""
+        resource = _real_resource()
+        geo = resource.geometry(REAL_VOXEL_CLUSTER)
+        self.assertEqual(geo.kind, "voxel", "cluster %d is not a voxel cluster"
+                         % REAL_VOXEL_CLUSTER)
+        positions, indices = voxel_boxes(geo)
+        voxels = positions.shape[0] // VERTS_PER_VOXEL
+        self.assertEqual(voxels, int(np.asarray(geo.brick_counts).sum()))
+        self.assertEqual(
+            int(np.asarray(geo.element_material).size), geo.brick_count,
+            "a real cluster now carries per voxel ids, so the fixture rule changed",
+        )
+        ranges = element_ranges(geo, indices.size)
+        self.assertGreaterEqual(
+            len(ranges), 2,
+            "cluster %d collapsed to %d range: %s" % (REAL_VOXEL_CLUSTER, len(ranges), ranges),
+        )
+        counts = [(r.count // INDICES_PER_VOXEL, r.material_index) for r in ranges]
+        print(
+            "  real %s cluster %d: %d bricks, %d voxels, %d ranges %s"
+            % (REAL_ASSET, REAL_VOXEL_CLUSTER, geo.brick_count, voxels, len(ranges), counts)
+        )
+        self.assertEqual(ranges[1].material_index, 1, str(counts))
+        self.assertEqual(
+            ranges[1].count // INDICES_PER_VOXEL, 69,
+            "the second run is %s voxels, expected 69: %s"
+            % (ranges[1].count // INDICES_PER_VOXEL, counts),
+        )
+        self.assertEqual(ranges[0].count // INDICES_PER_VOXEL, 510, str(counts))
+        self.assertEqual(sum(r.count for r in ranges), indices.size)
+        self.assertEqual(ranges[0].first_element, 0)
+        self.assertEqual(ranges[1].first_element, ranges[0].count)
+        # Both expansion routes agree on the real data, element for element.
+        material = np.asarray(geo.element_material, np.uint32)
+        by_index = material[np.asarray(geo.voxel_brick_index, np.int64)]
+        by_counts = np.repeat(material, np.asarray(geo.brick_counts, np.int64))
+        np.testing.assert_array_equal(by_index, by_counts)
+        self.assertEqual(int(np.count_nonzero(by_index)), 69)
+
+    @gpu
+    def test_real_voxel_cluster_paints_two_material_colors(self):
+        """The pixel proof: the two runs of a real cluster really differ in colour."""
+        resource = _real_resource()
+        renderer = _STATE["renderer"]
+        geo = resource.geometry(REAL_VOXEL_CLUSTER)
+        ident = np.eye(4, dtype=np.float32)
+        uploaded = renderer.geometry_cache.upload(geo, ident)
+        self.assertGreaterEqual(len(uploaded.ranges), 2, str(uploaded.ranges))
+        item = RenderItem(geo=uploaded, node=0, cluster=REAL_VOXEL_CLUSTER)
+        camera = camera_util.fit_view(uploaded.bounds, float(WIDTH) / float(HEIGHT))[:3]
+        materials = _fake.material_table(colors=SPLIT_COLORS, alpha_clip=0.0)
+        wanted = [tuple(int(round(c * 255.0)) for c in color[:3]) for color in SPLIT_COLORS]
+        rows = []
+        for backend in ("boxes", "compute"):
+            pixels, _ms = shoot(
+                "base_color", backend, items=[item], camera=camera,
+                materials=materials,
+            )
+            groups, worst = _nearest_color_masks(pixels, SPLIT_COLORS)
+            covered = int(coverage(pixels).sum())
+            self.assertGreater(covered, 2000, "%s painted nothing" % backend)
+            self.assertLessEqual(
+                worst, 8,
+                "%s pixels are not the material colors but something near them: %s"
+                % (backend, worst),
+            )
+            self.assertGreater(
+                groups[1], 0,
+                "%s painted no second material pixel: coverage=%d groups=%s wanted=%s"
+                % (backend, covered, groups, wanted),
+            )
+            self.assertGreater(
+                groups[0], groups[1],
+                "%s runs are the wrong way round: %s" % (backend, groups),
+            )
+            self.assertGreater(
+                groups[0] + groups[1], int(0.9 * covered),
+                "%s pixels belonged to neither material: %s of %d"
+                % (backend, groups, covered),
+            )
+            # 69 of 579 voxels carry material 1, so its pixel share sits near 12
+            # percent. A split that landed on the wrong run would move this a long way.
+            share = groups[1] / float(max(1, covered))
+            self.assertGreater(share, 0.05, "%s material 1 share %.3f" % (backend, share))
+            self.assertLess(share, 0.25, "%s material 1 share %.3f" % (backend, share))
+            rows.append((backend, covered, groups, worst, share))
+        for backend, covered, groups, worst, share in rows:
+            print(
+                "  real material split %s: coverage=%d mat0=%d mat1=%d worst=%d LSB "
+                "share=%.1f%%"
+                % (backend, covered, groups[0], groups[1], worst, share * 100.0)
+            )
+
+
+class VoxelSpaceRuleTest(unittest.TestCase):
+    """Contract section 4 and docs/FORMAT.md: part places, assembly never does.
+
+    ``core.hierarchy.space_name`` raises for a cluster no node references, and the
+    comment there says why: guessing draws the geometry in the wrong space. Measured on
+    asset D, 147 of its 167 clusters (88 percent) are assembly space and 20 are part
+    space, so almost all of the geometry on screen depends on this rule being read
+    rather than assumed.
+    """
+
+    class _Stub:
+        """Smallest resource shape ``transform_for`` reads."""
+
+        def __init__(self, space, matrix, error=None):
+            self._space = space
+            self._matrix = matrix
+            self._error = error
+
+        def cluster_space(self, cluster):
+            if self._error is not None:
+                raise RuntimeError(self._error)
+            return self._space
+
+        def node_transform(self, node):
+            return self._matrix
+
+    def test_part_cluster_takes_the_node_transform(self):
+        shift = np.eye(4, dtype=np.float32)
+        shift[0, 3] = 1.5
+        out = transform_for(self._Stub("part", shift), 3, 0)
+        self.assertTrue(np.allclose(out, shift), str(out))
+
+    def test_assembly_cluster_keeps_the_identity(self):
+        """A BVH proxy is already in world coordinates; the node matrix would double it."""
+        shift = np.eye(4, dtype=np.float32)
+        shift[0, 3] = 1.5
+        out = transform_for(self._Stub("assembly", shift), 3, 0)
+        np.testing.assert_array_equal(out, np.eye(4, dtype=np.float32))
+        # The same rule has to survive into the packed record the shader reads.
+        view = pack_draw_params(out, space="assembly").view(np.uint32)
+        self.assertEqual(int(view[21]), 1, "assembly is not flagged in DrawParams")
+        self.assertTrue(np.allclose(
+            pack_draw_params(out, space="assembly").view(np.float32)[:16],
+            np.eye(4, dtype=np.float32).T.reshape(-1),
+        ))
+        part_view = pack_draw_params(out, space="part").view(np.uint32)
+        self.assertEqual(int(part_view[21]), 0)
+
+    def test_assembly_voxel_fixture_uploads_untransformed(self):
+        """The fixture dev2 never had: an assembly space voxel cluster."""
+        geo = _fake.brick_voxel_geometry(
+            cluster=21, lod_error=0.12, space="assembly"
+        )
+        self.assertEqual(geo.space, "assembly")
+        shift = np.eye(4, dtype=np.float32)
+        shift[1, 3] = 7.0
+        resource = self._Stub("assembly", shift)
+        matrix = transform_for(resource, 5, 21)
+        renderer = _STATE.get("renderer")
+        if renderer is None:
+            self.skipTest(_STATE.get("skip") or "no renderer")
+        uploaded = renderer.geometry_cache.upload(geo, matrix)
+        self.assertEqual(uploaded.space, "assembly")
+        np.testing.assert_array_equal(
+            np.asarray(uploaded.transform, np.float32).reshape(4, 4),
+            np.eye(4, dtype=np.float32),
+            "an assembly cluster got the instance matrix",
+        )
+        params = pack_draw_params(
+            uploaded.transform, space=uploaded.space,
+            material_index=uploaded.ranges[0].material_index,
+        ).view(np.uint32)
+        self.assertEqual(int(params[21]), 1, str(params[:24]))
+
+    def test_unknown_space_is_an_error_not_a_guess(self):
+        """A cluster whose space cannot be read must not default to part space."""
+        shift = np.eye(4, dtype=np.float32)
+        shift[2, 3] = 3.0
+        stub = self._Stub(None, shift, error="cluster 77 is not referenced by any node")
+        with self.assertRaises(GeometryUploadError) as caught:
+            transform_for(stub, 1, 77)
+        text = str(caught.exception)
+        self.assertIn("cluster 77", text, text)
+        self.assertIn("no transform rule applies", text, text)
+        self.assertNotIn("\n", text)
+
+    def test_real_asset_spaces_follow_the_same_rule(self):
+        """Measured on asset D: assembly proxies get identity, part meshes do not.
+
+        The stub above proves the branch; this one proves the branch against the tree
+        the renderer actually sees, because that is where a wrong answer puts geometry
+        in the wrong space.
+        """
+        resource = _real_resource()
+        spread = {}
+        for cluster in range(resource.cluster_count()):
+            try:
+                space = str(resource.cluster_space(cluster))
+            except Exception:
+                space = "unreferenced"
+            spread[space] = spread.get(space, 0) + 1
+        print("  real %s clusters by space: %s" % (REAL_ASSET, spread))
+        self.assertGreater(spread.get("assembly", 0), spread.get("part", 0),
+                           "the asset has no assembly majority to test: %s" % spread)
+        self.assertEqual(spread.get("unreferenced", 0), 0,
+                         "a cluster answered no space: %s" % spread)
+        counts = {"part": 0, "assembly": 0}
+        picks = {}
+        for node in range(resource.node_count()):
+            rep = resource.default_representation(node)
+            if rep is None:
+                continue
+            cluster = int(rep.cluster)
+            try:
+                space = str(resource.cluster_space(cluster))
+            except Exception:
+                continue
+            counts[space] = counts.get(space, 0) + 1
+            picks.setdefault(space, (node, cluster))
+        print("  real %s representations by space: %s" % (REAL_ASSET, counts))
+        self.assertGreater(
+            sum(counts.values()), 0, "the asset answered no space at all")
+        for space, (node, cluster) in sorted(picks.items()):
+            matrix = transform_for(resource, node, cluster)
+            want = resource.node_transform(node)
+            if space == "assembly":
+                np.testing.assert_allclose(
+                    matrix, np.eye(4, dtype=np.float32), atol=1.0e-6,
+                    err_msg="assembly cluster %d got the node transform" % cluster,
+                )
+            else:
+                np.testing.assert_allclose(
+                    matrix, np.asarray(want, np.float32), atol=1.0e-6,
+                    err_msg="part cluster %d ignored the node transform" % cluster,
+                )
+
+    def test_indices_per_voxel_is_defined_once(self):
+        """One constant, so the box and compute paths cannot drift apart."""
+        self.assertEqual(INDICES_PER_VOXEL, TRIS_PER_VOXEL * 3)
+        self.assertIs(voxel_compute_module.INDICES_PER_VOXEL,
+                      voxel_module.INDICES_PER_VOXEL)
+        path = os.path.join(
+            os.path.dirname(os.path.abspath(voxel_module.__file__)),
+            "voxel_compute.py",
+        )
+        with open(path, "r") as handle:
+            source = handle.read()
+        self.assertNotIn("INDICES_PER_VOXEL = ", source,
+                         "voxel_compute restates the constant instead of importing it")
+        self.assertIn("from .voxel import INDICES_PER_VOXEL", source)
 
 
 if __name__ == "__main__":

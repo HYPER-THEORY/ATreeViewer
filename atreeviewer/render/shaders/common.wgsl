@@ -63,7 +63,7 @@ struct DrawParams {
 
 struct Material {
     base_color: vec4<f32>,   // display space, a = opacity
-    alpha_clip: f32,         // 0 means "inherit FrameUniform.alpha_clip"
+    alpha_clip: f32,         // negative: inherit FrameUniform.alpha_clip
     has_base_color_map: u32,
     has_normal_map: u32,
     flags: u32,              // bit0 two sided
@@ -265,7 +265,10 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     let alpha = select(vertex_alpha * material_alpha,
                        vertex_alpha * map_alpha * material_alpha, maps);
 
-    let clip = select(frame.alpha_clip, mat.alpha_clip, mat.alpha_clip > 0.0);
+    // A material threshold of 0.0 is a legal user value meaning "discard nothing",
+    // so only a negative record inherits the frame threshold. Reading 0.0 as unset
+    // here silently turned that request back into the frame default.
+    let clip = select(frame.alpha_clip, mat.alpha_clip, mat.alpha_clip >= 0.0);
     if (maps && alpha < clip) {
         return Shaded(vec4<f32>(0.0, 0.0, 0.0, alpha), true);
     }

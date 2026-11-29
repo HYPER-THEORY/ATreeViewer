@@ -58,6 +58,22 @@ class FakeGeometry:
     bounds: np.ndarray = field(
         default_factory=lambda: np.zeros((2, 3), np.float32)
     )
+    brick_counts: np.ndarray = field(
+        default_factory=lambda: np.zeros(0, dtype=np.int32)
+    )
+    voxel_brick_index: np.ndarray = field(
+        default_factory=lambda: np.zeros(0, dtype=np.int64)
+    )
+
+    @property
+    def vertex_count(self):
+        # type: () -> int
+        return int(np.asarray(self.positions).reshape(-1, 3).shape[0])
+
+    @property
+    def brick_count(self):
+        # type: () -> int
+        return int(np.asarray(self.brick_counts).shape[0])
 
 
 @dataclass
@@ -329,6 +345,7 @@ def brick_voxel_geometry(
     cluster: int = 0,
     lod_error: float = 0.1,
     bricks: Optional[List[Any]] = None,
+    space: str = "part",
 ) -> FakeGeometry:
     """A voxel cluster built from explicit bricks.
 
@@ -336,13 +353,31 @@ def brick_voxel_geometry(
     Centers follow the contract formula
     ``(origin + xyz + 0.5) * lod_error`` so the expected values in the test are
     derived the same way ``core.decode`` does.
+
+    ``element_material`` follows ``core.model.Geometry`` and carries **one id per
+    brick**, not per voxel: ``DEFAULT_BRICKS`` has two bricks and five voxels, so the
+    column is length two while ``positions`` has five rows. ``brick_counts`` and
+    ``voxel_brick_index`` describe that layout the way the decoder does, which is what
+    lets a renderer expand the column. A fixture that wrote one id per voxel here would
+    have kept the material split looking correct while no real asset was shaped that way.
+
+    ``space`` selects the transform rule: ``"assembly"`` stands in for a BVH voxel proxy
+    that is already in world coordinates, ``"part"`` for geometry the node transform
+    places.
     """
     bricks = bricks if bricks is not None else DEFAULT_BRICKS
     error = float(lod_error)
     centers = []
     per_brick_material = []
+    brick_counts = []
+    voxel_brick_index = []
     for material_index, (origin, offsets) in enumerate(bricks):
+        brick_counts.append(len(offsets))
+        # One id per brick row, exactly as core decodes it: the column length is the
+        # brick count, never the voxel count.
+        per_brick_material.append(material_index)
         for (x, y, z) in offsets:
+            voxel_brick_index.append(material_index)
             centers.append(
                 [
                     (int(origin[0]) + x + 0.5) * error,
@@ -350,7 +385,6 @@ def brick_voxel_geometry(
                     (int(origin[2]) + z + 0.5) * error,
                 ]
             )
-            per_brick_material.append(material_index)
     positions = np.asarray(centers, np.float32).reshape(-1, 3)
     normals = np.zeros((positions.shape[0], 3), np.float32)
     normals[:, 2] = 1.0
@@ -359,7 +393,7 @@ def brick_voxel_geometry(
     return FakeGeometry(
         cluster=cluster,
         kind="voxel",
-        space="part",
+        space=str(space),
         lod_error=error,
         positions=positions,
         indices=np.zeros((0,), np.uint32),
@@ -370,6 +404,8 @@ def brick_voxel_geometry(
         element_material=np.asarray(per_brick_material, np.uint32),
         voxel_size=error,
         bounds=_bounds_of(positions),
+        brick_counts=np.asarray(brick_counts, np.int32),
+        voxel_brick_index=np.asarray(voxel_brick_index, np.int64),
     )
 
 
@@ -388,8 +424,16 @@ def material_table(
     count: int = 1,
     two_sided: bool = False,
     color: tuple = (1.0, 1.0, 1.0, 1.0),
+    colors: Optional[List[tuple]] = None,
 ) -> FakeMaterialTable:
-    """Build a material table of ``count`` identical entries."""
+    """Build a material table.
+
+    ``count`` rows all share ``color`` and ``alpha_clip``. Pass ``colors`` (or an
+    ``alpha_clip`` of ``None``, meaning "this row declares nothing") to get rows that
+    differ, which is what a per material pixel comparison needs: identical rows make a
+    wrong material split invisible.
+    """
+    rows = list(colors) if colors else [color] * int(count)
     return FakeMaterialTable(
         materials=[
             FakeMaterialParams(
@@ -397,10 +441,10 @@ def material_table(
                 base_color_map_path=base_color_map_path,
                 normal_map_path=normal_map_path,
                 alpha_clip=alpha_clip,
-                base_color=color,
+                base_color=rows[i % len(rows)],
                 two_sided=two_sided,
             )
-            for i in range(int(count))
+            for i in range(max(int(count), len(rows)))
         ]
     )
 
@@ -422,6 +466,8 @@ def as_dict(geometry: Any) -> Dict[str, Any]:
         "element_material",
         "voxel_size",
         "bounds",
+        "brick_counts",
+        "voxel_brick_index",
     ):
         value = getattr(geometry, name, None)
         if isinstance(value, np.ndarray):

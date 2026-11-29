@@ -55,6 +55,13 @@ DRAW_PARAMS_SIZE = 128
 FRAME_UNIFORM_SIZE = 224
 #: bytes of one Material record.
 MATERIAL_SIZE = 32
+#: Value packed into ``Material.alpha_clip`` when the material row declares no
+#: threshold. ``0.0`` is a legal user value ("discard no fragments"), so it cannot
+#: double as "unset": ``shaders/common.wgsl`` reads a negative threshold as the
+#: inherit-frame case. A negative sentinel costs no extra struct field, and the
+#: legal range ``[0, 1]`` from ``core.materials.ALPHA_CLIP_MIN/MAX`` never collides
+#: with it.
+ALPHA_CLIP_UNSET = -1.0
 
 _UV_SLOT = 16  # first float of uv0, one vec4 slot per uv set
 
@@ -342,15 +349,88 @@ def build_vertex_block(geo: Any) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]
 # ---------------------------------------------------------------------------
 
 
+def _voxel_element_material(
+    geo: Any, per_brick: np.ndarray, elements: int
+) -> np.ndarray:
+    """Expand a per brick material column to one id per expanded box.
+
+    ``core.model.Geometry`` documents ``element_material`` as "per triangle for
+    mesh and per brick for voxels", while the voxel path draws one box per
+    occupied voxel, so the column has to be expanded before ranges can be cut.
+    Two descriptions of the brick layout are accepted, most specific first:
+
+    * ``voxel_brick_index``: one row of ``brick_counts`` per voxel, in the order
+      of ``positions``. This is the mapping the asset itself declares.
+    * ``brick_counts``: one occupancy count per brick in stored order, expanded
+      with ``np.repeat``.
+
+    Both were measured element for element against every voxel cluster of the two
+    reference assets (1230 clusters, 1574331 voxels in A; 164 clusters, 198670
+    voxels in D) and they agree everywhere.
+
+    A cluster that carries neither is a shape this layer may not guess through:
+    falling back to material 0 would paint the whole cluster in one colour and
+    take away the per material control contract 5.1 and 5.2 promise, so it raises
+    and the caller reports the reason instead.
+    """
+    cluster = getattr(geo, "cluster", -1)
+    index = getattr(geo, "voxel_brick_index", None)
+    if index is not None:
+        rows = np.asarray(index, np.int64).reshape(-1)
+        if rows.size == elements and rows.size:
+            if int(rows.min()) >= 0 and int(rows.max()) < int(per_brick.size):
+                return per_brick[rows]
+    counts = getattr(geo, "brick_counts", None)
+    if counts is not None:
+        occupancy = np.asarray(counts, np.int64).reshape(-1)
+        if (
+            occupancy.size == int(per_brick.size)
+            and int(occupancy.sum()) == elements
+            and int(occupancy.min(initial=0)) >= 0
+        ):
+            return np.repeat(per_brick, occupancy)
+    raise GeometryUploadError(
+        "cluster %s: voxel element_material has %d ids for %d expanded boxes and "
+        "neither voxel_brick_index (%s rows) nor brick_counts (%s rows, sum %s) "
+        "maps them to voxels"
+        % (
+            cluster,
+            int(per_brick.size),
+            int(elements),
+            _rows_of(getattr(geo, "voxel_brick_index", None)),
+            _rows_of(getattr(geo, "brick_counts", None)),
+            _sum_of(getattr(geo, "brick_counts", None)),
+        )
+    )
+
+
+def _rows_of(value: Any) -> str:
+    """Row count of an optional array attribute, for error text."""
+    if value is None:
+        return "absent"
+    return str(int(np.asarray(value).size))
+
+
+def _sum_of(value: Any) -> str:
+    """Total of an optional integer array, for error text."""
+    if value is None:
+        return "absent"
+    array = np.asarray(value)
+    if not array.size:
+        return "0"
+    return str(int(array.sum()))
+
+
 def element_ranges(geo: Any, index_count: int) -> List[ElementRange]:
     """Derive contiguous ``(first_element, count, material)`` runs.
 
     Mesh clusters carry one material id per triangle, so an element is three
-    indices. Voxel clusters carry one id per box after expansion, so an element
-    is ``voxel.INDICES_PER_VOXEL`` indices. When a voxel geometry instead carries
-    one id per brick there is no way to map bricks to voxels from ``Geometry``
-    alone, so the cluster is drawn with material 0 and a note is recorded; this
-    is the interface question raised for the contract owner.
+    indices. Voxel clusters carry one id per box after expansion, so an element is
+    ``voxel.INDICES_PER_VOXEL`` indices; a per brick column is expanded by
+    ``_voxel_element_material`` first. An empty ``element_material`` is the one
+    honest "no material split" case: the asset declared nothing, so the cluster is
+    one run of material 0. Any other size disagreement raises rather than drawing
+    the cluster in a single colour.
     """
     material_ids = np.asarray(
         getattr(geo, "element_material", np.zeros((0,), np.uint32)), dtype=np.uint32
@@ -358,18 +438,19 @@ def element_ranges(geo: Any, index_count: int) -> List[ElementRange]:
     is_voxel = getattr(geo, "kind", "mesh") == "voxel"
     if is_voxel:
         from . import voxel as voxel_module
-        elements = max(1, index_count // voxel_module.INDICES_PER_VOXEL)
         per_element = voxel_module.INDICES_PER_VOXEL
     else:
-        elements = index_count // 3
         per_element = 3
+    elements = int(index_count) // per_element if index_count > 0 else 0
 
     if material_ids.size == 0 or elements == 0:
-        return [ElementRange(0, max(0, index_count), 0)]
-    if material_ids.size != elements:
-        note = (
-            "cluster %s: element_material has %d entries for %d %s elements, "
-            "drawing with material 0"
+        return [ElementRange(0, max(0, int(index_count)), 0)]
+    if is_voxel and int(material_ids.size) != elements:
+        material_ids = _voxel_element_material(geo, material_ids, elements)
+    if int(material_ids.size) != elements:
+        raise GeometryUploadError(
+            "cluster %s: element_material has %d ids for %d %s elements, so the "
+            "material split cannot be derived"
             % (
                 getattr(geo, "cluster", -1),
                 int(material_ids.size),
@@ -377,10 +458,6 @@ def element_ranges(geo: Any, index_count: int) -> List[ElementRange]:
                 "voxel" if is_voxel else "triangle",
             )
         )
-        notes = getattr(geo, "_render_notes", None)
-        if notes is not None:
-            notes.append(note)
-        return [ElementRange(0, index_count, 0)]
 
     ranges: List[ElementRange] = []
     current = int(material_ids[0])
@@ -497,15 +574,27 @@ def pack_frame_uniform(
 
 def pack_material(
     base_color: Tuple[float, float, float, float],
-    alpha_clip: float,
+    alpha_clip: Optional[float],
     has_base_color_map: int,
     has_normal_map: int,
     two_sided: int = 0,
 ) -> np.ndarray:
-    """Pack one ``(8,)`` float32 ``Material`` record."""
+    """Pack one ``(8,)`` float32 ``Material`` record.
+
+    ``alpha_clip`` is the material's own discard threshold and ``0.0`` is a legal
+    value for it: it means "discard nothing", which is what the material editor and
+    the CLI let a user pick. "This material declares no threshold" is therefore not
+    expressible as ``0.0`` and is packed as :data:`ALPHA_CLIP_UNSET` instead, so the
+    shader can fall back to the frame level threshold only for a row that really is
+    silent. ``None`` from a table row maps to that sentinel.
+    """
     block = np.zeros(MATERIAL_SIZE // 4, np.float32)
     block[0:4] = np.asarray(base_color, np.float32).reshape(-1)[:4]
-    block[4] = np.float32(alpha_clip)
+    block[4] = (
+        np.float32(ALPHA_CLIP_UNSET)
+        if alpha_clip is None
+        else np.float32(alpha_clip)
+    )
     ints = block.view(np.uint32)
     ints[5] = int(has_base_color_map) & 1
     ints[6] = int(has_normal_map) & 1
@@ -727,17 +816,10 @@ class GeometryCache:
                 self._stats["voxel_bytes"] = (
                     self._stats.get("voxel_bytes", 0) + int(records.nbytes)
                 )
-        # element_ranges may append a note through this side channel.
-        geo_notes: List[str] = []
-        try:
-            setattr(geo, "_render_notes", geo_notes)
-            ranges = element_ranges(geo, int(indices.size))
-        finally:
-            try:
-                delattr(geo, "_render_notes")
-            except AttributeError:
-                pass
-        notes.extend(geo_notes)
+        # A geometry whose material split cannot be derived raises here. It is not
+        # degraded to material 0: that would paint a whole cluster in one colour and
+        # the caller would never hear about it.
+        ranges = element_ranges(geo, int(indices.size))
 
         bounds = np.asarray(getattr(geo, "bounds", np.zeros((2, 3), np.float32)), np.float32)
         # Exact allocation sizes, the same expressions used at create_buffer time,
@@ -830,6 +912,17 @@ def wgpu_buffer_usage(*names: str) -> int:
     return value
 
 
+def _one_line(value: Any) -> str:
+    """Single printable ASCII line of an exception message.
+
+    Error text from this layer reaches the CLI as one json field, so it may not
+    carry newlines or non ASCII bytes.
+    """
+    text = "".join(char if 32 <= ord(char) < 127 else " " for char in str(value))
+    text = " ".join(text.split())
+    return text.encode("ascii", "backslashreplace").decode("ascii")
+
+
 def transform_for(resource: Any, node: int, cluster: int) -> np.ndarray:
     """Resolve the 4x4 model matrix a draw needs for one representation.
 
@@ -837,12 +930,23 @@ def transform_for(resource: Any, node: int, cluster: int) -> np.ndarray:
     space clusters (BVH voxel proxies) are already in world coordinates and
     taking their node transform would apply the instance matrix twice, so they
     always get the identity. The rule lives here so callers cannot get it wrong.
+
+    A cluster whose space cannot be read is an error, not a ``part`` guess:
+    ``core.hierarchy.space_name`` raises precisely because no transform rule
+    applies to a cluster no node references, and the guess that used to live here
+    drew the geometry under the instance matrix it was never meant to inherit.
+    The call site reports ``last_error`` and keeps the identity, so the failure is
+    loud where it can be seen and never silently misplaced on screen.
     """
-    space = "part"
     try:
         space = str(resource.cluster_space(cluster))
-    except Exception:
-        space = "part"
+    except GeometryUploadError:
+        raise
+    except Exception as exc:
+        raise GeometryUploadError(
+            "cluster %d has no readable space (%s), so no transform rule applies"
+            % (int(cluster), _one_line(exc))
+        ) from exc
     if space == "assembly":
         return np.eye(4, dtype=np.float32)
     matrix = np.eye(4, dtype=np.float32)
