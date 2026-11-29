@@ -182,6 +182,27 @@ def _runnable(case):
     return _STATE.get("skip") is None
 
 
+def _retire_key(cache, key):
+    """Drop whatever entry already owns ``key``, so a collision test starts clean.
+
+    ``id(geo)`` is recycled by CPython, so a freshly built geometry can be handed an
+    address an earlier case, or an earlier module in the same process, still has
+    parked in the cache under the same transform. That leftover is not the collision
+    this file installs on purpose: the injection overwrites it, and the matching
+    ``release`` afterwards then removes one entry more than the case measured, which
+    makes the entry count depend on what ran before it. Retiring it uses the same
+    bookkeeping ``upload`` applies to a stale hit, so the counters keep telling the
+    truth.
+    """
+    entry = cache._entries.pop(key, None)
+    if entry is None:
+        return False
+    cache._live_bytes -= entry.byte_size
+    cache._stats["stale"] += 1
+    entry.release()
+    return True
+
+
 class RenderChannelTest(unittest.TestCase):
     """Contract section 4 acceptance cases."""
 
@@ -1126,8 +1147,13 @@ class RenderChannelTest(unittest.TestCase):
         self.assertIn(key, cache._entries, "the upload did not register a key")
 
         heir = _fake.cube_geometry(cluster=42, half=0.25)
+        heir_key = (id(heir), ident.tobytes())
+        # Running another render module first in the same process really does put a
+        # dead geometry under this address, so clear it before reading the counters.
+        _retire_key(cache, heir_key)
+        self.assertNotIn(heir_key, cache._entries, "the injected key must start free")
         before = cache.stats()
-        cache._entries[(id(heir), ident.tobytes())] = entry
+        cache._entries[heir_key] = entry
         try:
             again = cache.upload(heir, ident)
         finally:
