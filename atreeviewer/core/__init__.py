@@ -14,7 +14,7 @@ from .materials import (
     MaterialTable,
 )
 from .model import Geometry, RepresentationId
-from .resource import AtreeResource, find_assets
+from .resource import AtreeResource, find_assets, representation_dict
 
 __all__ = [
     "AtreeError",
@@ -28,4 +28,5 @@ __all__ = [
     "OrbitCamera",
     "RepresentationId",
     "find_assets",
+    "representation_dict",
 ]

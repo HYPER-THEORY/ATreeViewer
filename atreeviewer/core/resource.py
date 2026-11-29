@@ -35,11 +35,40 @@ from .model import (
     RepresentationId,
     identity_matrix,
     instance_matrix,
+    is_invalid,
     positions_bounds,
     transform_positions,
 )
 
 ASSET_GLOB = "*.atree"
+
+# The decode info array stores four UV pairs even when the asset uses fewer.
+DECODE_UV_SETS = 4
+
+
+def _optional_index(value):
+    # type: (object) -> Optional[int]
+    """The container's absent sentinel as ``None``, anything else as an int."""
+    return None if is_invalid(value) else int(value)
+
+
+def representation_dict(rep):
+    # type: (Optional[RepresentationId]) -> Optional[Dict[str, object]]
+    """Plain dict view of a :class:`RepresentationId`, ``None`` passed through.
+
+    The UI inspector and the CLI both serialize representations; one helper keeps
+    their key names identical, which is what makes a picked label round trip.
+    """
+    if rep is None:
+        return None
+    return {
+        "node": int(rep.node),
+        "cluster": int(rep.cluster),
+        "kind": rep.kind,
+        "label": rep.label,
+        "lod_error": float(rep.lod_error),
+        "is_voxel": bool(rep.is_voxel),
+    }
 
 
 class AtreeResource(object):
@@ -207,10 +236,7 @@ class AtreeResource(object):
     def is_leaf(self, node):
         # type: (int) -> bool
         """True when the node names an instance instead of two children."""
-        node = int(node)
-        if node < 0 or node >= self.node_count():
-            raise AtreeFormatError("node index %d out of range" % node)
-        return bool(self.hierarchy.leaf_mask[node])
+        return bool(self.hierarchy.leaf_mask[self._check_node(node)])
 
     def node_children(self, node):
         # type: (int) -> List[int]
@@ -248,6 +274,34 @@ class AtreeResource(object):
     def representations(self, node):
         # type: (int) -> List[RepresentationId]
         return self.hierarchy.representations(node)
+
+    def _check_node(self, node):
+        # type: (int) -> int
+        index = int(node)
+        if index < 0 or index >= self.node_count():
+            raise AtreeFormatError("node index %d out of range" % index)
+        return index
+
+    def default_representation(self, node):
+        # type: (int) -> Optional[RepresentationId]
+        """The representation a viewer should show first for one node.
+
+        The rule is fixed by the contract, so neither the UI nor the CLI may
+        re-implement it: an internal node gets its coarsest voxel level, because
+        a branch is only ever approximated by proxies; a leaf that owns a mesh
+        gets the mesh, because the mesh is exact; any other node gets its finest
+        voxel level. ``None`` only when the node carries no geometry at all.
+        """
+        index = self._check_node(node)
+        reps = self.hierarchy.representations(index)
+        if not reps:
+            return None
+        if not bool(self.hierarchy.leaf_mask[index]):
+            return reps[0]
+        for rep in reps:
+            if rep.kind == KIND_MESH:
+                return rep
+        return reps[-1]
 
     def cluster_space(self, cluster):
         # type: (int) -> str
@@ -464,6 +518,8 @@ class AtreeResource(object):
             ),
             voxel_size=lod_error,
             bounds=positions_bounds(positions),
+            brick_counts=np.ascontiguousarray(counts, dtype=np.int32),
+            voxel_brick_index=np.ascontiguousarray(brick_index, dtype=np.int64),
         )
 
     def clear_geometry_cache(self):
@@ -534,6 +590,110 @@ class AtreeResource(object):
             "voxels": voxels,
             "bricks": int(self.bricks.shape[0]),
             "parts": self._part_ids(),
+        }
+
+    def node_summary(self, node):
+        # type: (int) -> Dict[str, object]
+        """JSON safe description of one node, shared by the UI inspector and CLI.
+
+        The key names are viewer contract and never change. ``representations``
+        is the number of drawable representations of the node (their pickable
+        labels, coarse to fine with the mesh last, under
+        ``representation_labels``), and ``default_representation`` is the plain
+        dict form of :meth:`default_representation`, ``None`` for a node without
+        geometry. ``child0``, ``child1``, ``instance``, ``part`` and
+        ``mesh_cluster`` are ``None`` when the container marks them absent.
+        """
+        index = self._check_node(node)
+        rec = self.nodes[index]
+        voxels = self.hierarchy.node_voxel_clusters(index)
+        reps = self.hierarchy.representations(index)
+        default = self.default_representation(index)
+        instance = self.node_instance(index)
+        part = None
+        if instance is not None:
+            part = int(self.instances["part_index"][instance])
+        return {
+            "node": index,
+            "leaf": bool(self.hierarchy.leaf_mask[index]),
+            "child0": _optional_index(rec["child0"]),
+            "child1": _optional_index(rec["child1"]),
+            "instance": instance,
+            "part": part,
+            "mesh_cluster": self.node_mesh_cluster(index),
+            "voxel_clusters": voxels,
+            "voxel_levels": len(voxels),
+            "mip_level": int(rec["mip_level"]),
+            "lod_error": float(rec["lod_error"]),
+            "parent_lod_error": float(rec["parent_lod_error"]),
+            "bounds": [
+                [float(v) for v in rec["bounds_min"]],
+                [float(v) for v in rec["bounds_max"]],
+            ],
+            "lod_sphere": [float(v) for v in rec["lod_sphere"]],
+            "representations": len(reps),
+            "representation_labels": [rep.label for rep in reps],
+            "default_representation": representation_dict(default),
+            "space": None if default is None else self.cluster_space(default.cluster),
+        }
+
+    def cluster_summary(self, rep):
+        # type: (Union[RepresentationId, int]) -> Dict[str, object]
+        """JSON safe description of one cluster, without decoding any geometry.
+
+        Accepts a :class:`RepresentationId` or a bare cluster index, so the
+        inspector can describe the picked representation and the CLI can describe
+        a cluster it only knows by number. Everything comes from the cluster
+        record, its material ranges and the header flags, which keeps the call
+        cheap enough to run on hover. ``has_colors`` is the flag the decoded
+        :class:`Geometry` obeys: voxel clusters always carry a color slot, mesh
+        clusters only when the header says so.
+        """
+        if isinstance(rep, RepresentationId):
+            cluster = int(rep.cluster)
+            node = int(rep.node)
+            label = rep.label
+        else:
+            cluster = int(rep)
+            node = -1
+            label = None
+        if cluster < 0 or cluster >= self.cluster_count():
+            raise AtreeFormatError("cluster index %d out of range" % cluster)
+        rec = self.clusters[cluster]
+        voxel = bool(self.hierarchy.cluster_is_voxel[cluster])
+        ranges = self._material_ranges_of(cluster)
+        materials = sorted(set(int(row["material_index"]) for row in ranges))
+        owner = int(self.hierarchy.cluster_owner_nodes[cluster])
+        instance = int(self.hierarchy.mesh_owner_instance[cluster])
+        info = self.decode_info(cluster)
+        uv_sets = max(0, min(int(DECODE_UV_SETS), self.num_tex_coords))
+        return {
+            "cluster": cluster,
+            "node": node if node >= 0 else None,
+            "label": label,
+            "kind": KIND_VOXEL if voxel else KIND_MESH,
+            "space": self.cluster_space(cluster),
+            "lod_error": float(rec["lod_error"]),
+            "vertices": int(rec["num_verts"]),
+            "triangles": int(rec["num_tris"]),
+            "indices": int(rec["num_tris"]) * 3,
+            "voxels": int(rec["num_voxels"]),
+            "bricks": int(rec["num_bricks"]),
+            "attribute_stride": int(
+                rec["voxel_attribute_stride"] if voxel else rec["attribute_stride"]
+            ),
+            "owner_node": owner if owner >= 0 else None,
+            "owner_instance": instance if instance >= 0 else None,
+            "materials": materials,
+            "material_names": [
+                self.material_names[i] for i in materials if 0 <= i < len(self.material_names)
+            ],
+            "has_tangents": self.has_tangents,
+            "has_vertex_colors": self.has_vertex_colors,
+            "has_colors": bool(self.has_vertex_colors) or voxel,
+            "num_tex_coords": self.num_tex_coords,
+            "uv_scale": [[float(v) for v in info["uv_scale"][i]] for i in range(uv_sets)],
+            "uv_bias": [[float(v) for v in info["uv_bias"][i]] for i in range(uv_sets)],
         }
 
     def _part_ids(self):
