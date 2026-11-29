@@ -49,7 +49,7 @@ from atreeviewer.core.materials import (  # noqa: E402
     MaterialParams,
     MaterialTable,
 )
-from atreeviewer.core.model import Geometry, RepresentationId  # noqa: E402
+from atreeviewer.core.model import Geometry, RepresentationId, transform_positions  # noqa: E402
 from atreeviewer.core.resource import (  # noqa: E402
     AtreeResource,
     find_assets,
@@ -737,22 +737,30 @@ class StructureTest(unittest.TestCase):
 class NumericTest(unittest.TestCase):
     def test_mesh_instances_land_inside_resource_bounds(self):
         # type: () -> None
+        # Every leaf of every asset is checked, with the instance matrix applied to a
+        # slice of the cluster's own vertices. Slicing happens before the transform,
+        # which is what keeps this affordable: transforming a whole cluster once per
+        # leaf measured 5.0 s on the 1.9 million triangle asset, more than half the
+        # wall clock budget of the whole core suite, for no extra guarantee.
         for key in FILES:
             res = loaded(key)
             lo = res.bounds_min.astype(np.float64)
             hi = res.bounds_max.astype(np.float64)
-            extent = np.maximum(hi - lo, 1e-6)
-            slack = 0.02 * extent
+            slack = 0.02 * np.maximum(hi - lo, 1e-6)
             checked = 0
             for node in range(res.node_count()):
                 if not res.is_leaf(node):
                     continue
                 mesh = res.node_mesh_cluster(node)
-                points = res.transformed_positions(node, mesh).astype(np.float64)
-                step = max(1, points.shape[0] // 2000)
-                sampled = points[::step]
-                self.assertTrue(bool(np.all(sampled >= lo - slack)), "%s node %d low" % (key, node))
-                self.assertTrue(bool(np.all(sampled <= hi + slack)), "%s node %d high" % (key, node))
+                if mesh is None:
+                    continue
+                geo = res.geometry(mesh)
+                step = max(1, geo.vertex_count // 2000)
+                placed = transform_positions(
+                    geo.positions[::step], res.node_transform(node)
+                ).astype(np.float64)
+                self.assertTrue(bool(np.all(placed >= lo - slack)), "%s node %d low" % (key, node))
+                self.assertTrue(bool(np.all(placed <= hi + slack)), "%s node %d high" % (key, node))
                 checked += 1
             self.assertGreater(checked, 100)
 
