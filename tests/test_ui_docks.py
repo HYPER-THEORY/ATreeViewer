@@ -35,8 +35,9 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, QSettings, Qt  # noqa: E402
 from PySide6.QtGui import QColor, QImage, QWheelEvent  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
-    QApplication, QCheckBox, QComboBox, QDockWidget, QGraphicsItem, QMainWindow,
-    QLabel, QPushButton, QRadioButton, QToolButton, QWidget,
+    QApplication, QCheckBox, QComboBox, QDockWidget, QGraphicsItem, QGroupBox,
+    QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMainWindow, QPushButton,
+    QRadioButton, QToolButton, QWidget,
 )
 import shiboken6  # noqa: E402
 
@@ -1093,6 +1094,231 @@ class TestFirstFrameAfterClose(unittest.TestCase):
         self.assertEqual(rebuilt.base_frame_state()["settled"], "presented",
                          rebuilt.base_frame_state())
 
+
+class _GradientFrameRenderer(FakeRenderer):
+    """A frame source that answers with requirement 4.3's gradient at its own size.
+
+    ``atreeviewer/render/renderer.py`` is the only thing that is supposed to paint this
+    gradient, and ``tests/test_render_channels.py::EmptyViewportFrameTest`` pins the real
+    ``ViewerRenderer`` to these two endpoints.  This double paints the same image from the
+    same numbers so the ui half of CONTRACT.md 10.20 can be proved at pixel level without
+    charging a second GPU device to a suite whose whole UI tier is a few seconds: the point
+    under test is whether the viewport asks for a frame and hands the frame it got to the
+    canvas after the surface changed size, not whether dev2's shader is correct.
+
+    ``read_pixels`` is the documented readback name (``atreeviewer/render/offscreen.py``
+    builds its images with it), and the reply is the uint8 ``(height, width, 4)`` image
+    ``BitmapContext.set_bitmap`` takes.
+    """
+
+    #: #bdc3c7 and #2c3e50: the endpoints CONTRACT.md 4.3 fixes for an empty viewport.
+    TOP = (189, 195, 199)
+    BOTTOM = (44, 62, 80)
+
+    def __init__(self, width: int = 120, height: int = 90) -> None:
+        FakeRenderer.__init__(self)
+        import numpy as np
+
+        self._np = np
+        self.width = int(width)
+        self.height = int(height)
+        self.sizes: List = []
+
+    def resize(self, width: int, height: int) -> None:
+        FakeRenderer.resize(self, width, height)
+        if int(width) > 0 and int(height) > 0:
+            self.width = int(width)
+            self.height = int(height)
+        self.sizes.append((self.width, self.height))
+
+    def read_pixels(self):
+        np = self._np
+        height = max(2, int(self.height))
+        steps = np.linspace(0.0, 1.0, height)[:, None, None]
+        top = np.array(self.TOP, dtype=float)
+        bottom = np.array(self.BOTTOM, dtype=float)
+        image = np.zeros((height, max(1, int(self.width)), 4), dtype="uint8")
+        image[..., :3] = np.rint(top + (bottom - top) * steps).astype("uint8")
+        image[..., 3] = 255
+        return image
+
+
+class TestEmptyViewportResize(unittest.TestCase):
+    """CONTRACT.md 10.20 through the shell: a size change repaints an empty viewport.
+
+    Qt throws away a widget's surface contents when it is resized, so a viewport with no
+    asset (and no timer running, because the idle rule stopped the pump) stays black until
+    something presents a frame.  The requirement is the same one that covers startup and the
+    last closed tab: the moment the surface changes, the viewport owes exactly one frame and
+    has to hand the gradient to the canvas.  These cases mount a real canvas in a real
+    window, halt the pump, resize, and then read the pixels the canvas was given.
+    """
+
+    def setUp(self):
+        self.app = _app()
+        self.settings = _fresh_settings()
+        self.controller = FakeController(12)
+        self.window = MainWindow(controller=self.controller,
+                                 settings=self.settings,
+                                 restore_layout=False)
+        self.window.resize(900, 600)
+        self.window.show()
+        _pump()
+        self.tab = self.window.viewport_tab()
+        self.assertIsNotNone(self.tab, self.window.tab_ids())
+        canvas = self.tab.ensure_render_canvas()
+        self.assertIsNotNone(canvas, self.tab.canvas_error())
+        _pump(2)
+        self.renderer = _GradientFrameRenderer()
+        self.window.set_renderer(self.renderer)
+        _pump(2)
+
+    def tearDown(self):
+        self.tab.set_renderer(None)
+        self.window.dispose()
+        self.settings.clear()
+        self.settings.sync()
+        _pump()
+        _destroy(self.window)
+
+    def _halted_pump(self):
+        """Drive the tab to the state the bug needs: settled, and no timer left."""
+        self.tab.step(2)
+        self.assertEqual(self.tab.base_frame_state()["settled"], "presented",
+                         self.tab.base_frame_state())
+        self.tab.set_idle_ms(0.0)
+        self.assertTrue(self.tab.wait_idle(2000.0), self.tab.snapshot())
+        self.assertFalse(self.tab.pump_active(), self.tab.snapshot())
+        return self.tab.presented_frames(), self.tab.frame_requests()
+
+    def _endpoints(self, array):
+        """Top and bottom row colours of a readback image, as plain ints."""
+        height = array.shape[0]
+        middle = array.shape[1] // 2
+        return ([int(v) for v in array[0, middle][:3]],
+                [int(v) for v in array[height - 1, middle][:3]])
+
+    def test_an_idle_empty_viewport_repaints_the_gradient_once_after_a_resize(self):
+        """The whole ruling in one shell: one ask, one presented frame, then quiet.
+
+        One fixture because a mounted canvas plus a real window is what this costs the UI
+        tier, and every step below is the same story: the size changes, the viewport owes a
+        frame, it hands the gradient to the canvas at the new size, and the pump goes back to
+        sleep.  The window is resized rather than the tab because the tab lives in a dock:
+        only the shell's geometry decides the size of the surface, which is the situation the
+        defect was reported in.
+        """
+        presented_before, _asked_before = self._halted_pump()
+        shape_before = self.tab.presented_shape()
+        first = self._assert_gradient_presented("at mount")
+
+        self.window.resize(760, 520)
+        _pump(4)
+        armed = self.tab.base_frame_state()
+        # The size change is what armed it: not a tick, not a close, not a mount.
+        self.assertEqual(armed["reason"], "viewport resized", armed)
+        self.assertEqual(armed["owed"], 1, armed)
+        self.assertEqual(armed["settled"], "", armed)
+
+        self.tab.step(2)
+        _pump(2)
+        settled = self.tab.base_frame_state()
+        self.assertEqual(settled["settled"], "presented", settled)
+        self.assertEqual(settled["owed"], 0, settled)
+        self.assertGreater(self.tab.presented_frames(), presented_before, settled)
+        self.assertNotEqual(self.tab.presented_shape(), shape_before,
+                            "the canvas was handed the frame of the old size")
+        self.assertGreaterEqual(self.renderer.resize_count, 1, self.renderer.sizes)
+        second = self._assert_gradient_presented("after the shell resize", export=True)
+        self.assertNotEqual(first[0], second[0],
+                            "both frames were the same surface, so nothing was proved")
+
+        # The other half of the same ruling: only a *measured* size change owes a frame, and
+        # a burst of them is still one obligation.  An open ask keeps its reason and its
+        # budget (see :meth:`ViewportTab.request_base_frame`), so dragging a window edge --
+        # which is tens of Resize events -- cannot hold the pump open or turn one debt into
+        # fifty.
+        debts = self.tab.base_frame_state()["settled_count"]
+        size = self.tab.physical_size()
+        for _ in range(4):
+            self.tab.resize(*size)
+            _pump(1)
+        same = self.tab.base_frame_state()
+        self.assertEqual(same["owed"], 0, same)
+        self.assertEqual(same["settled_count"], debts,
+                         "a size that never changed kept re-arming the ask: %r" % (same,))
+        for width in (880, 830):
+            self.window.resize(width, 560)
+            _pump(1)
+        burst = self.tab.base_frame_state()
+        self.assertEqual(burst["owed"], 1, burst)
+        self.assertEqual(burst["reason"], "viewport resized", burst)
+        self.tab.step(2)
+        _pump(2)
+        after = self.tab.base_frame_state()
+        self.assertLessEqual(after["settled_count"], debts + 1,
+                             "a resize drag armed one debt per event: %r" % (after,))
+        self.assertEqual(after["owed"], 0, after)
+
+        # And the pump is allowed to stop again: one frame, not a new steady state.
+        self.tab.set_idle_ms(0.0)
+        self.assertTrue(self.tab.wait_idle(2000.0), self.tab.snapshot())
+        self.assertFalse(self.tab.pump_active(), self.tab.snapshot())
+        quiet = self.tab.frame_requests()
+        for _ in range(4):
+            _pump(1)
+            self.tab.step(1)
+        self.assertLessEqual(self.tab.frame_requests(), quiet + 1,
+                             "a settled viewport keeps asking: %r" % (self.tab.snapshot(),))
+        self.assertEqual(self.tab.base_frame_state()["owed"], 0, self.tab.base_frame_state())
+
+    def _assert_gradient_presented(self, label, export=False):
+        """Check the frame the canvas holds right now: 4.3 endpoints, opaque, current size.
+
+        ``presented_shape()`` is the image the tab actually pushed (it is recorded from the
+        array handed to ``set_bitmap``), so this reads the pixels the widget was given rather
+        than a counter.  ``export`` additionally walks the product's own PNG route, which is
+        what :mod:`tools.visual_acceptance` screenshots through; it runs once because a PNG
+        round trip is the expensive part of this case.
+        """
+        width, height = self.tab.physical_size()
+        self.assertGreater(width, 0, self.tab.snapshot())
+        self.assertGreater(height, 0, self.tab.snapshot())
+        array = self.renderer.read_pixels()
+        with self.subTest(frame=label):
+            self.assertEqual((array.shape[1], array.shape[0]), (width, height),
+                             "the frame source was never told the size")
+            self.assertEqual(self.tab.presented_shape(),
+                             [array.shape[0], array.shape[1], 4],
+                             "the canvas holds a frame of another size")
+            top, bottom = self._endpoints(array)
+            self.assertEqual(top, list(self.renderer.TOP),
+                             "top row is not the 4.3 endpoint: %r" % (top,))
+            self.assertEqual(bottom, list(self.renderer.BOTTOM),
+                             "bottom row is not the 4.3 endpoint: %r" % (bottom,))
+            self.assertGreater(int(array[..., :3].min()), 0,
+                               "an empty viewport produced a black frame")
+            self.assertEqual(int(array[..., 3].min()), 255,
+                             "the presented frame is not fully opaque")
+            if export:
+                path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                    os.pardir, "cache",
+                                    "resize_gradient_%dx%d.png" % (width, height))
+                written, refusal = self.tab.capture_png(path)
+                self.assertEqual(refusal, "", refusal)
+                image = QImage(written)
+                self.assertFalse(image.isNull(), written)
+                self.assertEqual((image.width(), image.height()), (width, height), written)
+                mid = image.width() // 2
+                self.assertEqual([image.pixelColor(mid, 0).red(),
+                                  image.pixelColor(mid, 0).green(),
+                                  image.pixelColor(mid, 0).blue()],
+                                 list(self.renderer.TOP), written)
+                self.assertEqual([image.pixelColor(mid, image.height() - 1).red(),
+                                  image.pixelColor(mid, image.height() - 1).green(),
+                                  image.pixelColor(mid, image.height() - 1).blue()],
+                                 list(self.renderer.BOTTOM), written)
+        return (width, height), self._endpoints(array)
 
 class CommandError(RuntimeError):
     """Named like dev4's refusal class so the reported line reads as it does in production."""
@@ -3125,6 +3351,80 @@ def _echoed_control_text(root) -> List[str]:
     return findings
 
 
+#: Widgets that put a word on screen by themselves.  A spin box shows a number, so it is
+#: not here; the defect class is two visible strings that read as one line.
+_TEXT_PRINTERS = (QLabel, QCheckBox, QRadioButton, QPushButton, QToolButton, QComboBox,
+                  QGroupBox)
+
+
+def _duplicated_row_texts(root) -> List[str]:
+    """Every container that prints the same visible string twice inside itself.
+
+    A "row" is the parent container: a form row, a box layout's host widget and a panel
+    line all group their widgets under one ``QWidget``, which is the line the eye reads.
+    The rule is the strict one the shading row failed -- ``Two sided`` on the check box and
+    ``two sided`` on the note beside it put one string on one line twice, which reads as two
+    controls -- so it is exact case-folded text equality, not a word overlap, and it needs no
+    stop list: a genuine value readout ("(on)") is never the label's own words.
+    """
+    groups: dict = {}
+    for widget in [root] + list(root.findChildren(QWidget)):
+        if not isinstance(widget, _TEXT_PRINTERS) or not widget.isVisibleTo(root):
+            continue
+        text = _shown_text(widget).strip().casefold()
+        if len(text) < 3:
+            continue
+        container = widget.parentWidget()
+        groups.setdefault(id(container), (type(container).__name__, []))[1].append(
+            (container, text, _shown_text(widget)))
+    findings: List[str] = []
+    for _name, entries in groups.values():
+        seen: dict = {}
+        for container, folded, original in entries:
+            seen.setdefault(folded, []).append(original)
+        for folded, printed in seen.items():
+            if len(printed) > 1:
+                findings.append("{0} prints '{1}' {2} times: {3}".format(
+                    type(container).__name__, printed[0], len(printed),
+                    " | ".join(repr(item) for item in printed)))
+    return findings
+
+
+def _repeated_item_words(list_widget) -> List[str]:
+    """Item rows whose own text says the same word twice, or spells out a check state.
+
+    ``RepresentationPicker`` draws the bool column as the item's check indicator, so the row
+    text carries the name only.  A word repeated inside one item ("alpha  alpha") is the same
+    defect one level down -- the row prints its label twice -- and a state word in the text of
+    a checkable item ("visible", "hidden") restates what the indicator already says.
+    """
+    findings: List[str] = []
+    for row in range(list_widget.count()):
+        item = list_widget.item(row)
+        if item is None:
+            continue
+        text = str(item.text() or "")
+        words: List[str] = []
+        for chunk in text.replace("(", " ").replace(")", " ").split():
+            word = "".join(ch for ch in chunk.lower() if ch.isalnum())
+            if len(word) >= 3:
+                words.append(word)
+        doubled = sorted({word for word in words if words.count(word) > 1})
+        if doubled:
+            findings.append("row {0} '{1}' repeats {2}".format(row, text, doubled))
+        if item.flags() & Qt.ItemIsUserCheckable:
+            spelled = [word for word in words if word in _CHECK_STATE_WORDS]
+            if spelled:
+                findings.append("row {0} '{1}' writes the checked state {2} in text"
+                                .format(row, text, spelled))
+    return findings
+
+
+#: Words a check indicator already conveys, so a checkable row must not print them.
+_CHECK_STATE_WORDS = ("visible", "hidden", "checked", "unchecked", "enabled",
+                      "disabled", "shown")
+
+
 class TestControlTextHygiene(unittest.TestCase):
     """No control in the ui is shown twice: the sweep the shading row failed.
 
@@ -3174,6 +3474,18 @@ class TestControlTextHygiene(unittest.TestCase):
         tab.overlay.set_item_count(4)
         _pump()
         return tab
+
+    def _picker_panel(self):
+        """A representation picker with rows built, so the row sweep has something to read."""
+        picker = RepresentationPicker(controller=FakeController(21))
+        self.widgets.append(picker)
+        picker.resize(320, 400)
+        picker.show()
+        _pump(2)
+        nodes = picker._facade.node_ids()[:6]
+        picker.set_nodes(nodes, focus=nodes[0] if nodes else None)
+        _pump(2)
+        return picker
 
     def _hierarchy_panel(self):
         tab = HierarchyGraphTab(controller=FakeController(24))
@@ -3247,6 +3559,83 @@ class TestControlTextHygiene(unittest.TestCase):
         self.assertFalse(tab.two_sided_check.isEnabled())
         self.assertIn("not reported", tab.two_sided_label.text().lower())
         self.assertEqual(_echoed_control_text(tab), [])
+
+    def test_no_row_prints_the_same_words_twice(self):
+        """Row scoped: every label a panel creates appears exactly once in its row.
+
+        :func:`_echoed_control_text` compares a label against the control beside it, which
+        is the wording a state annotation may share.  This sweep is the mechanical half the
+        acceptance shot failed: the same string may not be printed by two widgets on one
+        line, wherever that line is built -- the form rows, the button rows and the header
+        row of the material editor, and every row of the representation picker.
+        """
+        controller = FakeController(12, materials=2)
+        # The two panels the ruling names.  The HUD and the hierarchy sweep are already
+        # covered by :meth:`test_no_label_repeats_the_words_of_the_control_beside_it`, and
+        # building them again here would spend UI tier seconds on a second fixture set.
+        panels = (("material editor", self._material_panel(controller=controller)),
+                  ("representation picker", self._picker_panel()))
+        for name, panel in panels:
+            with self.subTest(panel=name):
+                self.assertEqual(_duplicated_row_texts(panel), [])
+
+    def test_the_picker_rows_print_their_words_once(self):
+        """The bool column belongs to the check indicator, never to the row text."""
+        picker = self._picker_panel()
+        self.assertGreater(picker.list.count(), 0, "the picker built no rows")
+        checkable = [row for row in range(picker.list.count())
+                     if picker.list.item(row).flags() & Qt.ItemIsUserCheckable]
+        self.assertGreater(len(checkable), 0, "no row has a check indicator")
+        self.assertEqual(_repeated_item_words(picker.list), [])
+        # The row text is the representation name, so the state has to be readable from the
+        # indicator alone -- flipping it must not change one character of the text.
+        row = checkable[0]
+        item = picker.list.item(row)
+        before = item.text()
+        item.setCheckState(Qt.Unchecked if item.checkState() == Qt.Checked
+                           else Qt.Checked)
+        _pump(2)
+        self.assertEqual(item.text(), before,
+                         "toggling the check changed the row wording")
+        self.assertEqual(_repeated_item_words(picker.list), [])
+
+    def test_the_row_sweep_fires_on_the_shape_it_is_written_for(self):
+        """A positive control: a duplicated row label has to be reported.
+
+        Without this the sweep could pass because nothing on screen is ever compared, which
+        is how ``31_09_material_editor.png`` reached a review.  The first host is the shipped
+        wording, the second is the replacement, and the third says a distinct field name is
+        not a duplicate.
+        """
+        host = QWidget()
+        self.widgets.append(host)
+        row = QWidget(host)
+        layout = QHBoxLayout(row)
+        QCheckBox("Two sided", row)
+        note = QLabel("two sided", row)
+        row.show()
+        host.show()
+        _pump()
+        self.assertEqual(len(_duplicated_row_texts(host)), 1,
+                         _duplicated_row_texts(host))
+        note.setText("(on)")
+        self.assertEqual(_duplicated_row_texts(host), [])
+        QLabel("Shading", row)
+        self.assertEqual(_duplicated_row_texts(host), [])
+        # And the item sweep needs the same proof: a repeated word and a spelled out state
+        # both fire, a plain name does not.
+        list_widget = QListWidget()
+        self.widgets.append(list_widget)
+        plain = QListWidgetItem("node 12 dense mesh", list_widget)
+        plain.setFlags(plain.flags() | Qt.ItemIsUserCheckable)
+        self.assertEqual(_repeated_item_words(list_widget), [])
+        plain.setText("node 12 dense dense")
+        self.assertTrue(_repeated_item_words(list_widget))
+        plain.setText("node 12 dense mesh")
+        state = QListWidgetItem("node 13 voxel visible", list_widget)
+        state.setFlags(state.flags() | Qt.ItemIsUserCheckable)
+        self.assertTrue(_repeated_item_words(list_widget),
+                        _repeated_item_words(list_widget))
 
     def test_the_sweep_fires_on_the_shape_it_is_written_for(self):
         """A positive control, so the sweep cannot pass by being blind.

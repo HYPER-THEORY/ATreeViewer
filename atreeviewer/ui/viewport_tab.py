@@ -145,6 +145,10 @@ class ViewportTab(QWidget):
         self._debt_note = ""
         self._debts_presented = 0
         self._debts_unmet = 0
+        #: Physical size seen by the last resize event, so "the surface changed" is a
+        #: measurement and not a guess.  (0, 0) means "not laid out yet", which the first
+        #: real size correctly reports as a change.
+        self._last_physical_size = (0, 0)
         # One frame is never pushed to the widget twice, so the pump and a canvas
         # draw handler cannot double the readback cost.
         self._blit_frame = -1
@@ -1847,10 +1851,22 @@ class ViewportTab(QWidget):
         super().resizeEvent(event)
         self._layout_corner()
         width, height = self.physical_size()
+        resized = (int(width), int(height))
+        changed = resized != self._last_physical_size
+        self._last_physical_size = resized
         resize = getattr(self._renderer, "resize", None)
         if callable(resize) and width > 0 and height > 0:
             resize(int(width), int(height))
         self.mark_dirty()
+        if changed and width > 0 and height > 0:
+            # A size change invalidates the surface the same way attaching a target does:
+            # the pixels the widget held are gone, and with the pump already halted -- the
+            # empty or idle viewport the user is resizing -- nothing would put any back.
+            # CONTRACT.md 10.20's rule is "the surface changed, show it", so this opens the
+            # same one-frame obligation a mount or a close opens.  An ask that is still open
+            # keeps its reason and its budget, so a resize drag cannot hold the pump open or
+            # turn one obligation into fifty.
+            self.request_base_frame("viewport resized")
 
     def showEvent(self, event):  # noqa: N802 - Qt naming
         """Becoming visible is the second half of the pump gate.

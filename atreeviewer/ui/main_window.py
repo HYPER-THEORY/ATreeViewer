@@ -1346,7 +1346,12 @@ class MainWindow(QMainWindow):
         if (viewport is not None and viewport is not content
                 and not viewport.is_disposed()):
             reason = ("last tab closed" if self.docks.count() <= 1 else "tab closed")
-            viewport.request_base_frame(reason)
+            # ``rearm`` because destroying a panel already redistributed the dock geometry,
+            # which is itself a surface change: the viewport may be sitting on an open
+            # "viewport resized" ask when this line runs.  The close is the event the user
+            # performed and the one CONTRACT.md 10.20 names, so it owns the reason, and it
+            # gets its own attempt budget rather than spending the one a relayout tick took.
+            viewport.request_base_frame(reason, rearm=True)
 
     def _release_unmounted(self, widget: Any) -> None:
         """Delete a panel that never got a tab so it cannot outlive the window.
