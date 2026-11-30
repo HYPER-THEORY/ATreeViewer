@@ -511,29 +511,33 @@ distinguishable without re-running anything; the subsection
 
 | invocation | items | wall clock | condition the seconds were measured under |
 |------------|-------|------------|-------------------------------------------|
-| `python -m tests.selftest` (delivered) | 775 pass, 7 skip (0 blocked), 0 fail, 0 error | 42.80 s recorded, exit 0, of the 45 s budget; four runs were taken on this tree for this page, two finished at 41.73 and 42.80 s (775 pass / 0 fail / 0 error / 7 skip, exit 0 each), one stopped at the guard at 45.86 s (exit 3, tier not recorded, no case failed) and one wide `--budget 180` probe finished at 156.40 s (exit 1, 3 fail and 1 error, all four of them child-process cost cases in `test_cli_end_to_end`). The phase 13 record this row replaces was 763 pass / 0 fail / 0 error / 7 skip with 41.05 s recorded, ten runs of it (six finished at 40.72, 41.05, 42.17, 43.55, 44.06 and 44.91 s, four stopped at 46.33, 46.41, 48.11 and 49.58 s); that record was taken on the same core tree before the twelve witness cases existed and before any run stated its condition, so it stays history and is not this row's number. Contract 10.29 records four quiet runs of the pre-witness tree at 37.07 to 39.02 s and contract 10.30 records the leader's loaded run of it at 45.77 s | 41.73 s at 1.05x stall and 42.80 s at 1.06x, both inside the 1.60 quiet band: a desktop with the team's own tool calls running and nothing else heavy. The 45.86 s stop read 1.75x, above the band, with six short-lived CPU competitors dev4 started for the probe; the 156.40 s run read 6.22x with sixteen of them |
+| `python -m tests.selftest` (delivered) | 775 pass, 7 skip (0 blocked), 0 fail, 0 error | 42.80 s and exit 0, of the 45 s budget, which is the 14:33:59Z record this page quotes; six runs were taken on this tree for this page, two finished at 41.73 and 42.80 s (775 pass / 0 fail / 0 error / 7 skip, exit 0 each), three stopped at the guard at 45.26, 45.86 and 46.46 s (exit 3, tier not recorded, no case failed) and one wide `--budget 180` probe finished at 156.40 s (exit 1, 3 fail and 1 error, all four of them child-process cost cases in `test_cli_end_to_end`). Because the last two runs of this page were stops, the `default` entry in dev4's local ledger is currently `unmeasured` -- the mechanic the block below documents -- and the next finishing run restores it. The phase 13 record this row replaces was 763 pass / 0 fail / 0 error / 7 skip with 41.05 s recorded, ten runs of it (six finished at 40.72, 41.05, 42.17, 43.55, 44.06 and 44.91 s, four stopped at 46.33, 46.41, 48.11 and 49.58 s); that record was taken on the same core tree before the twelve witness cases existed and before any run stated its condition, so it stays history and is not this row's number. Contract 10.29 records four quiet runs of the pre-witness tree at 37.07 to 39.02 s and contract 10.30 records the leader's loaded run of it at 45.77 s | 41.73 s at 1.05x stall and 42.80 s at 1.06x, both inside the 1.60 quiet band: a desktop with the team's own tool calls running and nothing else heavy. The 45.86 s stop read 1.75x, above the band, with six short-lived CPU competitors dev4 started for the probe; the 156.40 s run read 6.22x with sixteen of them. The two later stops read 1.07x and 1.04x, **inside** the band, and this page reports that rather than hiding it: a spot sample taken before the first child exists cannot describe a machine that becomes busy halfway through a run, which is limit two of [The load witness](#the-load-witness) |
 | `python -m tests.selftest --quick` | 757 pass, 13 skip (0 blocked), 0 fail, 0 error | 35.29 s recorded, exit 0, of the 45 s budget. The shipped assets are absent by construction here and the run says so, which is what exit 4 would be for on a run that did not opt out | 1.01x stall, inside the 1.60 quiet band, same desktop as the runs above |
 | `python -m tests.selftest --full` | 782 pass, 0 skip (0 blocked), 0 fail, 0 error | 66.22 s recorded, exit 0, of the 120 s budget | 1.04x stall, inside the 1.60 quiet band, same desktop |
 
-Four delivered-tier runs were taken on this tree for this page and they are reported as measured,
+Six delivered-tier runs were taken on this tree for this page and they are reported as measured,
 not averaged: 41.73 and 42.80 s each printed 775 pass / 0 fail / 0 error / 7 skip (0 blocked) and
-exited 0, one run stopped at the 45 s guard at 45.86 s, printed `the budget was exceeded, this run
-fails` with `tiers: default not recorded`, and exited 3, and one `--budget 180` probe finished at
-156.40 s and exited 1 with 771 pass / 3 fail / 1 error. No case failed in the three runs that used
-the guard the tier ships with. The recorded run the table below quotes is the 42.80 s one, which is
-what the tier ledger holds now, and the ledger order across those four runs is itself worth stating:
-the 156.40 s probe recorded itself as `default` (exit 1, `under a raised --budget 180.00 rather than
-the tier guard 45` in its own tier line), the 41.73 s run recorded over it, the 45.86 s stop then
-**dropped** the tier and printed `default  unmeasured (no recorded run of this tier in .../tier_ledger.json)`
-until the 42.80 s run put a finishing record back. The case count moved from the 763 this page last
+exited 0, three runs stopped at the 45 s guard at 45.26, 45.86 and 46.46 s, each printing `the budget
+was exceeded, this run fails` with `tiers: default not recorded`, and each exiting 3, and one
+`--budget 180` probe finished at 156.40 s and exited 1 with 771 pass / 3 fail / 1 error. No case failed
+in the three runs that used the guard the tier ships with. The recorded run the table above quotes is
+the 42.80 s one, named by its `2026-11-30T14:33:59Z` ledger timestamp, because the ledger order across
+the six runs is itself worth stating: the 156.40 s probe recorded itself as `default` (exit 1, `under a
+raised --budget 180.00 rather than the tier guard 45` in its own tier line), the 41.73 s run recorded
+over it, the 45.86 s stop then **dropped** the tier and printed `default  unmeasured (no recorded run of
+this tier in .../tier_ledger.json)` until the 42.80 s run put a finishing record back, and the two stops
+taken after it -- 45.26 s inside `test_ui_docks`, 46.46 s inside `test_ui_app` -- dropped it again, so
+dev4's local `default` row read `unmeasured` when this page was written and the next finishing run
+restores it. The case count moved from the 763 this page last
 recorded because of twelve cases dev4 added for contract 10.30: seven `LoadWitnessTest` cases in
 `tests/test_cli_end_to_end.py` and five `LoadWitnessWiringTest` rules in `tests/test_static_rules.py`,
 504 ms of measured case time between them (485.7 ms and 18.3 ms in the recorded run).
 
 The clock did not reproduce the quiet figure of contract 10.29, and this page now states the
 condition rather than arguing about it: the two finished runs read 1.05x and 1.06x stall, inside the
-1.60 quiet band, on a desktop with the team's own tool calls running. The 45.86 s stop is the case the
-leader's brief asks to be distinguishable from a tree regression, and the run says it out loud on the
+1.60 quiet band, on a desktop with the team's own tool calls running. Three runs stopped at the guard
+and only one of the three calls itself loaded. The 45.86 s stop is the case the
+leader's brief asks to be distinguishable from a tree regression, and the run says it out loud first on the
 line above its own case table --
 
 ```
@@ -550,7 +554,30 @@ to an 18 s `subprocess.TimeoutExpired`, `GuiLinkageTest.test_exit_after_bounds_t
 cost). Those four are what contention does to the tier, named as contention rather than absorbed as a
 threshold: 10.28 is the contract that calls the timing gates a contention property. The static pair
 reads 2.67 s in the recorded run and 3.88 s in the six-competitor one against its 3 s allocation, so
-the band's own threshold moves with the machine too. What phase 8 dispatched to dev3 is paid: the two cases that asserted the status line an empty
+the band's own threshold moves with the machine too. The two stops taken after the recorded run printed
+the opposite of that sentence, and they are the honest negative result of this phase rather than runs
+this page drops:
+
+```
+  load witness 1.07x stall (cpu ratio 1.04x, 40 bursts of 20000 iters, median 1.626 ms worst 1.738 ms, wall 65.2 ms against cpu 62.5 ms) -- inside the 1.60 quiet band
+  BUDGET EXCEEDED: selftest budget 45.0s exceeded while running suite test_ui_docks
+  TOTAL 4 pass, 0 fail, 0 error, 0 skip (0 blocked) in 45.26s of the 45s budget
+  tiers: default not recorded, this run stopped at the 45s budget, so its case list is a prefix of the tier rather than the tier
+
+  load witness 1.04x stall (cpu ratio 0.88x, 40 bursts of 20000 iters, median 1.717 ms worst 1.787 ms, wall 68.8 ms against cpu 78.1 ms) -- inside the 1.60 quiet band
+  BUDGET EXCEEDED: selftest budget 45.0s exceeded while running suite test_ui_app
+  TOTAL 4 pass, 0 fail, 0 error, 0 skip (0 blocked) in 46.46s of the 45s budget
+```
+
+Both stopped runs call their own condition quiet and then exceed the guard, which is the witness's
+boundary stated plainly rather than tidied away: it samples before the first child process of the tier
+exists, so it describes the machine at the start of a run, not the run. It separates the leader's loaded
+condition from a tree regression -- 1.75x and 6.22x are printed by the runs they measure -- and it does
+not promise a finish; the guard is what stops a run and exit 3 is what says so. Their `TOTAL 4 pass`
+line is not a case tally: a guard stop loses `run_suites`' per-suite results and only the four `steps`
+rows survive into the item table, which is the same `4 pass` the phase 13 block further below explains
+and pre-existing behaviour this phase left untouched -- and one more reason the tier refuses to record a
+stopped run instead of recording a prefix of one. What phase 8 dispatched to dev3 is paid: the two cases that asserted the status line an empty
 session used to print instead of the frame it now draws --
 `TestRealAssetLaunch.test_an_untouched_window_reads_as_an_empty_session` and
 `TestCanvasLifetimeProbe.test_offscreen_launch_with_canvas_exits_clean` -- assert the presented
@@ -615,17 +642,27 @@ is contended for preempts one burst in the middle of that burst, which lengthens
 moving the median, and heavy oversubscription moves both -- which is why the printed line carries
 the raw numbers next to the ratio, `median 4.636 ms worst 28.814 ms`, and a second, weaker signal,
 `cpu ratio`, the wall clock over `time.process_time()`. The reading costs about 70 ms and is
-finished before the run discovers a single test, so it describes the machine the tier then runs on
-rather than the tier's own children; a run whose sampling was cut short by its own 0.30 s deadline
-prints `N of 40 bursts cut at the 0.30s deadline` instead of pretending it measured the full
-sample, and a run that measured nothing records nothing: `record_tier` refuses the tier with
+finished before the run discovers a single test, so it describes the machine at the moment the tier
+starts and not the tier's own children -- which is limit two below, stated from the logs rather than
+from a model. A sampling run cut short by its own 0.30 s deadline says so: `tests/harness.py:359` builds
+the shape `N of 40 bursts cut at the 0.30s deadline` for a `truncated` reading, and
+`LoadWitnessTest.test_the_witness_measures_a_bounded_deterministic_workload` asserts that sentence
+appears whenever a train does come back truncated. No run logged under `cache/tmp` was cut short -- every
+witness line this page quotes measured its full 40 bursts, the slowest wall cost among them 237.5 ms
+against the 300 ms ceiling -- so this page has no printed example of the truncation line and claims
+none. A run that measured nothing records nothing: `record_tier` refuses the tier rather than
+defaulting the missing reading to a clean 1.0, which would be a claim that the machine was quiet, and
+what it prints is
 
 ```
-  tiers: default not recorded, this run measured no load witness, so its 42.80s has no stated condition
+  tiers: default not recorded, this run measured no load witness, so its 41.05s has no stated condition
+    harness.load_witness() returned nothing; the guard and the exit code are unchanged
 ```
 
-rather than defaulting the missing reading to a clean 1.0, which would be a claim that the machine
-was quiet. The witness reads no process list, no environment variable, no CPU count and no directory
+That pair is what `cache/tmp/p14_negprobe_missing.txt` printed when `harness.load_witness` was patched to
+return nothing in memory, and the `41.05s` is the seconds figure that probe handed to `record_tier`
+rather than a run this page claims finished. The witness reads no process list, no environment
+variable, no CPU count and no directory
 listing; `test_the_witness_itself_is_bounded_and_reads_no_environment` asserts that
 `load_witness` touches none of `os.environ`, `subprocess`, `cpu_count`, `getloadavg`, `os.listdir`
 or `platform.uname` and holds its 0.30 s cost ceiling,
@@ -633,23 +670,34 @@ and `test_the_guard_and_the_exit_codes_are_untouched` asserts the same for the 4
 `FULL_BUDGET_S` figure and all five exit codes, so a
 later phase cannot quietly turn the explanation into an excuse.
 
-The band is measured, not chosen. Eight quiet readings are logged under `cache/tmp`: four idle
+The band is measured, not chosen. Ten quiet-band readings are logged under `cache/tmp`: four
+no-competitor
 ladder shots at 1.04, 1.09, 1.37 and 1.09x (`p14_ladder.txt`) and four tier runs on a desktop with
 the team's tool calls running at 1.01, 1.04, 1.05 and 1.06x (`p14_quick.txt`, `p14_full.txt`,
-`p14_q1.txt`, `p14_q2.txt`). None exceeded 1.37x. `WITNESS_QUIET_STALL` is set at 1.60x, which is
+`p14_q1.txt`, `p14_q2.txt`), plus two tier runs that stopped at the guard at 1.07 and 1.04x
+(`p14_final_quiet.txt`, `p14_final_quiet2.txt`). None exceeded 1.37x. `WITNESS_QUIET_STALL` is set at 1.60x, which is
 above every quiet reading dev4 measured and below the 1.75x of the six-competitor stop and the
 6.22x of the sixteen-competitor
 probe. Two honest limits come with that. First, the ladder is not monotone in this statistic: two,
 four and eight short-lived competitors read 1.75/1.21, 1.51/1.60 and 1.27/1.30x, while their median
-burst time rose from 1.72 to 2.6 ms -- `stall` catches sporadic preemption and heavy
+burst time rose from 1.72 to 2.6 ms -- the second four-competitor shot lands on 1.60x exactly and the
+band calls it inside, so a machine carrying an even load is under-reported by the shape of the
+statistic rather than by luck -- `stall` catches sporadic preemption and heavy
 oversubscription, and it **under**reports a load that is spread evenly enough that no burst is
 interrupted, which is why the median is printed beside it and why the band is a label rather than a
 gate. That is also why the six-competitor tier run separated at all: the load that stopped it was
 sporadic child-process preemption, the shape this statistic does see. Second, one sample describes
-the start of a run: a machine that goes busy halfway through
-shows up in the tier seconds and not in the witness. Both limits are stated instead of tuned, and
-neither of them can make a loaded run look quiet, which is the direction the dishonesty would need
-to go.
+the start of a run, and dev4 measured the consequence instead of asserting it: the two stopped runs
+named above read 1.07x and 1.04x, inside the band, and still cost 45.26 s and 46.46 s, with the twelve
+suites they had completed inflated from 31.27 s in the finished 1.06x run to 33.70 s and 38.90 s. A
+machine that goes busy halfway through a run shows up in the tier seconds and not in the witness. A
+second sample near the end of the run would close that gap; this phase did not build one, because a
+second number is new gate output and the ruling charges the witness with explaining a measured second,
+not producing one, so dev4 reports the hole rather than shipping an unproven measure to fill it. Both
+limits are stated instead of tuned. Neither can turn a machine that was already contended when the
+sample was taken into a quiet reading, and no figure in this page is divided by a band label; what limit
+two does mean is that a machine which becomes busy later prints a quiet band above its own stop, and
+that sentence is in the run's output next to the number.
 
 Breaking the link is measured, not asserted. `cache/tmp/p14_negprobe_tier.py` runs the real
 `--quick` tier with `harness.load_witness` replaced by a function that returns nothing, and the run
@@ -680,7 +728,11 @@ measure together with the seconds the other tier spends on them. A case no recor
 measured prints as `unmeasured`, never as zero (contract 9.5), and a record that finished without a
 witness prints `load witness not recorded with this run (it predates contract 10.30)` rather than a
 ratio it did not measure. On the tree above, from the ledger
-blocks the recorded runs printed:
+blocks the recorded runs printed -- and note the state of that ledger when this page was written:
+`quick 35.29 s at 1.01x` and `full 66.22 s at 1.04x` records survive, and `default` reads `unmeasured
+(no recorded run of this tier ...)` because the last two runs of this tree stopped at the guard, so every
+`default` figure below is quoted from the `2026-11-30T14:33:59Z` block those stopped runs themselves
+printed rather than from a row the file still holds:
 
 * `--full` over the delivered run: **7 extra cases, 17.95 s of case time, 23.42 s of wall clock**
   against the 42.80 s default record, and the `--full` run's own per-case lines give the seven as
@@ -739,9 +791,11 @@ across `test_static_checks` and `test_static_rules`, 60 rows with the five step 
 and exits **4**, naming the missing tiers and both ways forward, which is the
 negative case `AssetGateTest` proves from the outside.
 
-Per suite, from the recorded 42.80 s delivered run (the tier ledger's default entry for this tree,
-witness 1.06x), beside the same suite timers from the 156.40 s sixteen-competitor probe (witness
-6.22x), against the contract 10.8 slices the section re-cut at merged `d1c86f9` sets and 10.26
+Per suite, from the recorded 42.80 s delivered run (the ledger's `default` entry timestamped
+`2026-11-30T14:33:59Z`, witness 1.06x -- dev4's local `default` row read `unmeasured` again by the time
+this page was finished, which is the block above rather than a claim that the ledger holds a number for
+you), beside the same suite timers from the 156.40 s sixteen-competitor probe (witness 6.22x), against
+the contract 10.8 slices the section re-cut at merged `d1c86f9` sets and 10.26
 ratifies (core 4 s, render 4 s, ui 11 s, cli 20 s, static 3 s, steps 3 s):
 
 | suite | items | ms, quiet | ms, loaded | slice |
@@ -769,6 +823,20 @@ count on this tree, and the seconds every sibling row reports moved by 0 to 5% b
 columns above while `test_cli_end_to_end` moved by 7.4x, because the loaded column is the column
 where the Qt and CLI child processes stop getting a core.
 
+Three of the six runs stopped at the guard, so their suite timers are a prefix of the tier and not the
+tier, and the prefix is where this phase's negative finding lives. Grouped the same way, the 45.86 s stop
+at a 1.75x reading had spent core 4.63 of 4 s, render 3.72 of 4 s, static 3.88 of 3 s and the dev4 cli
+trio 26.20 of 20 s before `test_ui_app` was cut off; the 45.26 s stop at a 1.07x reading had core 4.74 of
+4 s, render 3.74 of 4 s, static 3.57 of 3 s, the trio 21.65 of 20 s and `test_ui_app` complete at 6.66 s,
+with `test_ui_docks` cut off; the 46.46 s stop at a 1.04x reading had core 5.02 of 4 s, render 3.96 of
+4 s, static 4.51 of 3 s and the trio 25.41 of 20 s, cut off inside `test_ui_app`. The last two are the
+finding: the twelve suites all three of those runs and the finished 42.80 s run above measured -- every
+row of that table except `test_ui_app`, `test_ui_docks` and the steps row -- cost 31.27 s in the finished
+run, 33.70 s in the 1.07x stop and 38.90 s in the 1.04x stop, and the individual rows moved the same way
+(`test_cli_end_to_end` 17426 ms to 20826 ms, `test_static_checks` 2221 to 3663, `test_core_format` 2252
+to 3068). A quiet-band reading therefore does not promise a finish, which limit two of [The load
+witness](#the-load-witness) states from these logs instead of from a model of the machine.
+
 Against those slices, using that
 section's own grouping, quiet first and the 6.22x probe in brackets: core 3.57 of 4 s (3.92), render
 3.19 of 4 s (3.24), ui 9.58 of 11 s (9.93), the dev4 cli trio 21.84 of 20 s (133.30), static 2.67 of
@@ -776,8 +844,9 @@ section's own grouping, quiet first and the 6.22x probe in brackets: core 3.57 o
 as it was before it: five of six groups fit the recorded run and the trio
 does not, so dev4 reports it instead of arguing about it: the trio is over its 20 s in both finished
 runs of this tree (21.07 and 21.84 s, against 20.25 to 22.53 s across the six finished phase 13 runs)
-and reads 133.30 s of its 20 s in the 6.22x probe, and the static pair spent 3.88 s against its 3 s
-allocation in the 1.75x stop. The same trio measured 17.16 to 18.37 s across the six phase 10 runs this page recorded,
+and reads 133.30 s of its 20 s in the 6.22x probe. Core and static were past their cuts in all three
+stopped runs named in the paragraph above (core 4.63, 4.74 and 5.02 of 4 s; static 3.88, 3.57 and 4.51 of
+3 s), which is what a prefix of a run on a contended machine looks like. The same trio measured 17.16 to 18.37 s across the six phase 10 runs this page recorded,
 `test_cli_end_to_end` is 17426 ms in the recorded run and 16683 to 17426 ms across
 the two finished runs of this tree where the ruling records 11252 ms, and the two suites phase 8 added read 2761
 and 1650 ms here against 2555 to 2712 and 1452 to 1729 ms there. 504 ms of that is dev4's own new
@@ -792,7 +861,8 @@ The cli figure the ruling charges is the sum of the suite timers, not the wall c
 because the wall clock also carries interpreter start and synthetic asset preparation.
 
 Requirement 8.2 asks for the default self test under 60 s. The worst default run dev4 measured on this tree
-at the shipped guard is the 45.86 s one that stopped, so **14.14 s of margin** even there, and the two
+at the shipped guard is the 46.46 s one that stopped -- the three stopped runs cost 45.26, 45.86 and 46.46 s
+and each exited 3 with no case failed -- so **13.54 s of margin** even there, and the two
 finished runs land at 41.73 s and 42.80 s, i.e. 17.20 to 18.27 s of margin under the
 requirement and 2.20 to 3.27 s inside the contract 10.8 guard. The 156.40 s probe is not a counterexample to
 that requirement: it is only reachable by raising the guard, which is why its own tier line prints
@@ -1080,8 +1150,9 @@ blocked assertions. What is left is outside files dev4 owns.
   each, 682.0 and 722.9 ms), the 35.29 s
   `--quick` run (757 pass, 0 fail, 13 skip, 720.8 ms) and the 66.22 s `--full` run (782 pass,
   0 fail, 0 skip, 957.7 ms), and it passed under the 6.22x witness at 773.0 ms, so this is now a
-  named risk rather than an observed failure. The 45.86 s stop never reached a `test_ui_app`
-  summary, because the guard fired while that suite was in flight. The dropped ticks are GIL scheduling while the controller's decode thread runs,
+  named risk rather than an observed failure. The 45.86 s and 46.46 s stops never reached a
+  `test_ui_app` summary, because the guard fired while that suite was in flight, and the 45.26 s stop did
+  finish it, at 6663 ms with 75 pass and 0 fail. The dropped ticks are GIL scheduling while the controller's decode thread runs,
   and the number of chances to drop one grows with the window, so a fixed tolerance of two
   cannot hold at every decode time. dev4 does not edit this file; the numbers are for dev3.
 * `tests/test_ui_docks.py` (owner dev3) does not carry an intermittent case any more, and this
@@ -1096,8 +1167,9 @@ blocked assertions. What is left is outside files dev4 owns.
   the pixels being counted, and `TestHudReadoutMask` reports the suite green. On this tree the
   case printed PASS in both finished default runs of this tree, in `--quick` and in `--full` (14.3 to
   21.0 ms each) and under the 6.22x witness (15.0 ms), and `test_ui_docks` reports 167 pass / 0 fail
-  / 0 error in each of those five; in the 45.86 s run it never ran, because the
-  guard fired inside `test_ui_app`, the suite ahead of it. What 10.28 records in its place is a property, not
+  / 0 error in each of those five; in the 45.86 s and 46.46 s stops it never ran, because the
+  guard fired inside `test_ui_app`, the suite ahead of it, and in the 45.26 s stop it was the suite the
+  guard fired in, so none of the three printed a ui_docks summary. What 10.28 records in its place is a property, not
   a defect: the module's own `TIME_BUDGET_S` self gate is now 3.8 s and is contention-sensitive, so
   a delivered-tier timing read off a busy machine describes the machine, which is the reading the
   run block above carries -- and the contract 10.30 witness is what states, in that run's own
@@ -1127,17 +1199,23 @@ blocked assertions. What is left is outside files dev4 owns.
   with empty `waiting_on` and `reason` across the three readbacks at 1280x800, 760x520 and 1040x700
   (presented over requests 1/1, 2/2, 3/3), which is requirement 4.3 and contract 10.22 on the same
   pixels the shipped window produced.
-* The delivered tier is reported with its four runs rather than with the comfortable ones: the two
+* The delivered tier is reported with its six runs rather than with the comfortable ones: the two
   that finished measured 41.73 and 42.80 s against the 45 s contract
   10.8 guard, 775 pass / 0 fail / 0 error / 7 skip (0 blocked) each and exit 0 each, at load witness
-  1.05x and 1.06x, and the 45.86 s run stopped at the guard at 1.75x, exiting 3 with no failed
-  case and its tier refused. The phase 13 record this page carried -- six finished runs at 40.72,
+  1.05x and 1.06x; three runs stopped at the guard, at 45.26, 45.86 and 46.46 s, each exiting 3 with
+  no failed case and its tier refused, at witnesses 1.75x, 1.07x and 1.04x; and one `--budget 180`
+  probe finished at 156.40 s at 6.22x and exited 1 with four child-process cases lost. That mix is the
+  finding of the phase rather than a nuisance to average away: the stop the witness called loaded is
+  exactly the case the brief asked to be distinguishable from a tree regression, and the two stops it
+  called quiet are the limit the section above states from those logs rather than from a model.
+  The phase 13 record this page carried -- six finished runs at 40.72,
   41.05, 42.17, 43.55, 44.06 and 44.91 s (763 pass / 0 fail / 0 error / 7 skip each) and four stops
   at 46.33, 46.41, 48.11 and 49.58 s, each exiting 3 with its tier refused -- was taken before any
   run stated its condition, and stays that tree's history. Contract 10.29 records the pre-witness tree at
   37.07 to 39.02 s with nothing
-  else on the machine and contract 10.30 records one loaded run of it at 45.77 s; the 42.80 s this
-  tier ledger holds is 3.78 to 5.73 s above the leader's
+  else on the machine and contract 10.30 records one loaded run of it at 45.77 s; the 42.80 s record this
+  page quotes -- the `2026-11-30T14:33:59Z` ledger entry, since dropped again by the two final stops -- is
+  3.78 to 5.73 s above the leader's
   quiet range -- 2.71 to 5.73 s across both finished runs -- and 2.97 s below his unraised loaded one, this page calls the difference the load it
   measured rather than a regression in the tree, and the 1.06x beside the number is what makes that
   claim checkable instead of merely asserted. It is also why the static pair alone reads 3.88 s
