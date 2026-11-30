@@ -166,6 +166,11 @@ class MaterialEditorTab(QWidget):
         # The shading side is a switch, not a read-only note: section 5 asks for a
         # double sided toggle whose initial value comes from the material table.
         self.two_sided_check = QCheckBox("Two sided", self)
+        # Pinned separately from the visible text: the state annotation next to this box
+        # used to print the same words again (the ``31_09_material_editor`` acceptance shot
+        # showed "Two sided" twice on one row), and an accessible name that merely happens to
+        # equal the visible label is what makes that wording safe to change.
+        self.two_sided_check.setAccessibleName("Two sided")
         self.two_sided_check.setToolTip(
             "Double sided shading, from the controller's material table")
         self.two_sided_check.toggled.connect(self._on_two_sided)
@@ -356,8 +361,11 @@ class MaterialEditorTab(QWidget):
             else:
                 self.two_sided_check.setChecked(sided)
                 self.two_sided_check.setEnabled(True)
-                self.two_sided_label.setText(
-                    "two sided" if sided else "one sided")
+                # One visible string names the flag -- the checkbox.  The annotation beside
+                # it reports the value the table holds, in words that do not repeat it: the
+                # acceptance shot used to print "Two sided" and "two sided" on the same row,
+                # which reads as two controls and says nothing a tick box does not.
+                self.two_sided_label.setText("(on)" if sided else "(off)")
         finally:
             self.two_sided_check.blockSignals(False)
 

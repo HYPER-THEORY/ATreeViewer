@@ -45,12 +45,52 @@ Usage
     python tools/visual_acceptance.py
     python tools/visual_acceptance.py --budget 40 --only 01,05,08
     python tools/visual_acceptance.py --asset path/to/x.atree --out elsewhere
+    python tools/visual_acceptance.py --update-baseline   # re-archive the subset
 
 Exit codes: ``0`` captured with every check passing, ``2`` bad usage, ``3`` no
 visible desktop, ``4`` asset unusable, ``5`` budget exhausted, ``6`` a capture
 step raised.  ``--allow-offscreen`` exists for debugging this file on a machine
 with no desktop; it records ``visible_desktop: false`` and is never the mode the
 acceptance list is signed off from.
+
+The empty viewport pair
+----------------------
+``01_empty_viewport_gradient_<width>x<height>`` are two grabs of the viewport while nothing is
+loaded, taken from the tab's own pixel readback (not ``QWidget.grab()``, which cannot see a wgpu
+surface) after the window is resized to each entry of
+:data:`Capture.EMPTY_RESIZE_SIZES`.  They are the frame-level record of CONTRACT.md 10.20: an
+empty or idle window still owes one presented frame after every surface change.  They are not in
+:data:`BASELINE_SUBSET`, because a run with no frame source writes no file to compare.
+
+The pixel baseline
+------------------
+Four shots named in :data:`BASELINE_SUBSET` are also compared, channel by channel,
+with the archived copies under :data:`BASELINE_DIR`
+(``tools/pixel_baseline/``, committed, and outside ``cache/`` precisely because the
+self test owns that tree and rewrites it).  A comparison passes when the two images
+are the same size, fewer than :data:`BASELINE_MAX_SHIFT_RATIO` of the sampled pixels
+move by more than :data:`BASELINE_CHANNEL_SPAN` in any channel, and the mean absolute
+channel difference stays under :data:`BASELINE_MAX_MEAN_ABS`.  That is deliberately
+loose: font hinting, subpixel antialiasing and a driver rounding a gradient
+differently are not regressions, and a viewport that stopped drawing, a panel that
+lost its text or a theme that changed colour is.  The archive only changes when the
+operator asks for it with ``--update-baseline``, so a run can never make its own
+reference wrong and then match it.  A run that took a subset shot with no archive
+for it says so in check ``90`` instead of passing quietly.  A red check fails the run:
+every ``self.check`` in this tool is an assertion, so any one of them leaving the manifest
+unhappy turns the exit code into ``EXIT_CAPTURE_FAILED`` rather than a printed warning.
+The self test does not
+run this tool (section 10.13) and this section does not change that.
+
+The window this tool builds is not allowed to be the product's memory
+---------------------------------------------------------------------
+``MainWindow`` persists the dock arrangement as soon as it registers its tabs, and the
+store it persists to is the product's own unless the caller hands it another one.  This
+tool therefore builds its window on a scratch :class:`QSettings` scope
+(:data:`SCRATCH_SETTINGS_ORG`), removes that scope on the way out, and compares the key
+list of the *product* scope before and after: check ``91`` fails, and the run exits non
+zero, if a single key appeared there.  Without that wiring every acceptance run quietly
+replaced the dock layout of whoever is developing the product.
 """
 
 from __future__ import annotations
@@ -92,6 +132,183 @@ REP_SCAN_LIMIT = 400
 
 DEFAULT_OUT = os.path.join(REPO_ROOT, "cache", "visual_acceptance")
 DEFAULT_ASSET_NAME = "Tree_Yoshino_Cherry_01_D.atree"
+
+# ---------------------------------------------------------------------------
+# pixel baseline
+# ---------------------------------------------------------------------------
+
+#: Where the archived reference shots live.  Deliberately *not* under ``cache/``: that
+#: tree is the self test's scratch space, other people's runs rewrite it, and an archive
+#: that a test can regenerate is not an archive.  This directory is committed next to the
+#: tool that owns it, and the only thing that writes into it is ``--update-baseline``.
+BASELINE_DIR = os.path.join(REPO_ROOT, "tools", "pixel_baseline")
+
+#: The subset that is compared, by shot id rather than by file name: the file names carry
+#: a run sequence prefix (``31_09_material_editor.png``) which moves as soon as a step is
+#: added, and the id does not.  Four shots, chosen for the four things a pixel can prove
+#: about this product and nothing else: an empty viewport that has to be a real frame
+#: rather than black (section 10.20), the same viewport holding the model after a load, a
+#: text panel that has to keep its wording to one string per control (section 10.21), and
+#: the hierarchy dock at its default framing -- the panel whose label rule is the product's
+#: most argued-about number, and the only one of the four that shows a dock rather than a
+#: canvas.  Every one of them is a panel level grab, for the reason recorded under
+#: :data:`BASELINE_MAX_MEAN_ABS`: a window level grab is not reproducible.
+BASELINE_SUBSET = ("01_empty_viewport", "02_viewport_after_load",
+                   "02_hierarchy_tab", "09_material_editor")
+#: A channel difference at or below this is not a visible change: it is font hinting,
+#: subpixel antialiasing, and the handful of pixels that carry live text (a frame counter,
+#: a clock) between two runs of the *same* build.
+BASELINE_CHANNEL_SPAN = 32
+#: How much of the picture is allowed to sit above that span.  Calibrated, not invented:
+#: two desktop runs of one build on this machine differ by at most 0.015 per cent of
+#: pixels (02_viewport_after_load, 385 of 2 555 840), 0.005 per cent for the whole-window
+#: shot and 0.000 for the two static ones.  This ceiling is thirteen times the worst of
+#: them, and a rectangle the size of one material row (200x120 of 2.7 M pixels, 0.89 per
+#: cent) is still four times above it, so a panel that changed shape cannot hide.
+BASELINE_MAX_SHIFT_RATIO = 0.002
+#: The mean absolute difference over every sampled channel, which catches what the ratio
+#: cannot: a change too small per pixel to "fail" but spread over the whole picture -- a
+#: recoloured theme, a dimmed overlay, a different gamma.  The same two runs measured at
+#: most 0.012; this is forty times that, and a uniform eleven level shift of a viewport
+#: (the all black case against the empty gradient) measures 11.2 and is refused.
+BASELINE_MAX_MEAN_ABS = 0.5
+#: Why the whole-window shot (``10_layout_tabs``) is deliberately not in the subset, even
+#: though it is the only picture that shows every panel at once: it is not reproducible on
+#: a real desktop, for two reasons that are both honest and both measured.  The grab
+#: carries the viewport HUD, whose ``RENDER x.xx ms`` digits follow the machine -- two runs
+#: of one build in one configuration differ by 0.291 per cent of its pixels (9 120 of
+#: 3 136 000), all of them inside the 44 device pixel band the card sits in, while the
+#: panel level shots stay between 0.000 and 0.010 per cent.  And it carries the accent rule
+#: under the tool bar, which is drawn only while the window is the active one, so a run
+#: started with another window holding focus differs from one that did not.  A reference
+#: that fails on a clean re-run of the build it was recorded from is worse than no
+#: reference: it teaches everyone to ignore the tool.  ``03_hierarchy_tab`` replaces it as
+#: the fourth shot, because it is the panel level picture of the dock whose label rule is
+#: the product's most argued-about number, and it holds still.
+#: Sample stride for the pure Python fallback.  numpy compares a whole window in
+#: milliseconds; without it this walks every fourth pixel of every fourth row, which is
+#: 169 thousand samples of a 2240x1206 grab and agrees with the full pass to three decimal
+#: places (0.7835 against 0.7848 mean, 0.008869 against 0.008884 shifted).
+BASELINE_FALLBACK_STRIDE = 4
+
+#: Org/app pair of the dock store this tool hands the window.  ``DockManager.persist()``
+#: runs while the window registers its tabs, and with no settings argument it writes the
+#: product's own scope (atreeviewer/ui/dock_manager.py:31-32, :462-473): an acceptance run
+#: would then replace a person's saved dock arrangement with this tool's throwaway layout,
+#: on every platform, every time.  A named scratch scope keeps the run read-only with
+#: respect to user state, and it is cleared on the way out rather than left behind.
+SCRATCH_SETTINGS_ORG = "ATreeViewerAcceptanceScratch"
+SCRATCH_SETTINGS_APP = "ATreeViewerAcceptanceScratch"
+
+
+def _product_dock_keys() -> list:
+    """Keys sitting in the product's own dock scope, read only, sorted.
+
+    The org/app pair is taken from ``dock_manager`` itself rather than repeated here, so
+    the isolation claim below follows the product if it ever renames its store; the
+    literals are only the fallback for a run where the import is not available.
+    """
+    try:
+        from PySide6.QtCore import QSettings
+    except Exception:
+        return []
+    try:
+        from atreeviewer.ui import dock_manager
+        org, app = str(dock_manager._ORG), str(dock_manager._APP)
+    except Exception:
+        org, app = "ATreeViewer", "ATreeViewer"
+    try:
+        return sorted(str(key) for key in QSettings(org, app).allKeys())
+    except Exception:
+        return []
+
+
+def read_rgb(path: str):
+    """``(width, height, row_stride, packed RGB bytes)`` of a PNG, or None.
+
+    ``Format_RGB888`` is the one QImage format whose bytes are the picture this tool
+    compares: alpha is not evidence (a window grab is opaque) and it is the format whose
+    ``bytesPerLine`` padding the callers have to skip.
+    """
+    from PySide6.QtGui import QImage
+    image = QImage(path)
+    if image.isNull():
+        return None
+    image = image.convertToFormat(QImage.Format_RGB888)
+    return (int(image.width()), int(image.height()), int(image.bytesPerLine()),
+            bytes(image.constBits()))
+
+
+def compare_images(path_a: str, path_b: str) -> dict:
+    """Difference statistics between two PNGs, as ``{mean_abs, shift_ratio, ...}``.
+
+    ``size`` mismatch is reported instead of measured -- a different window size is a
+    different picture, and averaging it would hide the fact.  numpy does the arithmetic
+    when it is importable (it is, on any install that can render a canvas); the fallback
+    samples a grid so a baseline check degrades in resolution rather than crashing on the
+    machine that most needs to run it.
+    """
+    left = read_rgb(path_a)
+    right = read_rgb(path_b)
+    if left is None or right is None:
+        which = path_a if left is None else path_b
+        return {"error": "unreadable image (%s: %s)" % (
+            "a" if left is None else "b", _fwd(which))}
+    width, height, stride_a, raw_a = left
+    width_b, height_b, stride_b, raw_b = right
+    if (width, height) != (width_b, height_b):
+        return {"error": "size %dx%d vs %dx%d" % (width, height, width_b, height_b)}
+    out = {"size": [width, height]}
+    try:
+        import numpy as np
+    except Exception:
+        np = None
+    if np is not None:
+        first = np.frombuffer(raw_a, dtype=np.uint8).reshape(height, stride_a)
+        second = np.frombuffer(raw_b, dtype=np.uint8).reshape(height, stride_b)
+        first = first[:, :width * 3].astype(np.int16).reshape(height, width, 3)
+        second = second[:, :width * 3].astype(np.int16).reshape(height, width, 3)
+        delta = np.abs(first - second)
+        out["method"] = "numpy full"
+        out["sampled"] = int(width * height)
+        out["mean_abs"] = round(float(delta.mean()), 4)
+        out["shift_ratio"] = round(float(
+            (delta.max(axis=2) > BASELINE_CHANNEL_SPAN).mean()), 6)
+        out["max_abs"] = int(delta.max())
+        return out
+    total = 0
+    summed = 0
+    moved = 0
+    worst = 0
+    step = max(1, int(BASELINE_FALLBACK_STRIDE))
+    y = 0
+    while y < height:
+        row_a = y * stride_a
+        row_b = y * stride_b
+        x = 0
+        while x < width:
+            offset_a = row_a + x * 3
+            offset_b = row_b + x * 3
+            channel_max = 0
+            for channel in range(3):
+                delta = abs(raw_a[offset_a + channel] - raw_b[offset_b + channel])
+                summed += delta
+                if delta > channel_max:
+                    channel_max = delta
+            if channel_max > BASELINE_CHANNEL_SPAN:
+                moved += 1
+            if channel_max > worst:
+                worst = channel_max
+            total += 1
+            x += step
+        y += step
+    out["method"] = "sampled grid, stride %d" % step
+    out["sampled"] = total
+    out["mean_abs"] = round(summed / float(max(1, total * 3)), 4)
+    out["shift_ratio"] = round(moved / float(max(1, total)), 6)
+    out["max_abs"] = int(worst)
+    return out
+
 
 #: The states the acceptance list names, in capture order.  Each entry is
 #: ``(id, title, method name)``; a missing method is a bug in this file.
@@ -154,6 +371,15 @@ def build_parser() -> argparse.ArgumentParser:
                         help="debug this tool without a desktop (never signs off)")
     parser.add_argument("--keep", action="store_true",
                         help="keep existing PNGs instead of clearing the directory")
+    parser.add_argument("--baseline-dir", default=BASELINE_DIR,
+                        help="archived reference shots (default %s)"
+                             % _fwd(BASELINE_DIR))
+    parser.add_argument("--baseline-subset", default=",".join(BASELINE_SUBSET),
+                        help="comma separated shot ids compared with the archive "
+                             "(default %s)" % ",".join(BASELINE_SUBSET))
+    parser.add_argument("--update-baseline", action="store_true",
+                        help="write the subset shots into the archive instead of "
+                             "comparing them; the only mode that touches the archive")
     return parser
 
 
@@ -547,6 +773,29 @@ class Capture:
         self._sequence = 0
         self._rep_scan = {}
         self._canvas = None
+        # The pixel baseline.  getattr, because a Session built by hand (or by an older
+        # argument set) has to keep working with the shipped defaults instead of raising
+        # on a namespace the caller owns.
+        self.baseline_dir = os.path.abspath(getattr(args, "baseline_dir", BASELINE_DIR))
+        #: The window's dock store.  Built where it is used (``open_window``), because it
+        #: needs a live QApplication, and cleared in ``finish``.
+        self.scratch_settings = None
+        #: Product dock keys seen before the window was built, for the isolation check.
+        self.dock_keys_before = []
+        subset = getattr(args, "baseline_subset", ",".join(BASELINE_SUBSET))
+        self.baseline_subset = tuple(part.strip() for part in str(subset).split(",")
+                                     if part.strip())
+        self.manifest["pixel_baseline"] = {
+            "dir": _fwd(self.baseline_dir),
+            "subset": list(self.baseline_subset),
+            "tolerance": {"channel_span": BASELINE_CHANNEL_SPAN,
+                          "max_shift_ratio": BASELINE_MAX_SHIFT_RATIO,
+                          "max_mean_abs": BASELINE_MAX_MEAN_ABS,
+                          "fallback_stride": BASELINE_FALLBACK_STRIDE},
+            "update": bool(getattr(args, "update_baseline", False)),
+            "seen": [], "archived": 0, "compared": 0, "failed": 0, "missing": 0,
+            "results": {}, "shots": [],
+        }
 
     # ---------------------------------------------------------- recording
     def check(self, name: str, ok: bool, detail: str = "") -> bool:
@@ -569,6 +818,121 @@ class Capture:
     def missing(self, step_id: str, reason: str) -> None:
         self.manifest["missing"].append({"id": step_id, "reason": _ascii(reason)})
         print("skip  %-24s %s" % (step_id, _ascii(reason)[:120]))
+
+    # ------------------------------------------------------- pixel baseline
+    def record_baseline(self, entry: dict) -> None:
+        """Compare one finished shot with the archive, or write the archive.
+
+        ``--update-baseline`` is the only mode that writes, and it writes only the ids in
+        the subset.  A tool that refreshed its own reference on every run could never fail
+        again, which is precisely the failure a pixel baseline exists to prevent: the
+        operator has to look at the diff, decide the new picture is the right one, and say
+        so with a flag.
+        """
+        step_id = str(entry.get("id") or "")
+        source = str(entry.get("file") or "")
+        state = self.manifest["pixel_baseline"]
+        if step_id not in self.baseline_subset or not source:
+            return
+        state["seen"].append(step_id)
+        record = {"id": step_id, "action": "", "shot": source}
+        state["shots"].append(record)
+        target = os.path.join(self.baseline_dir, "%s.png" % step_id)
+        if self.args.update_baseline:
+            try:
+                os.makedirs(self.baseline_dir, exist_ok=True)
+                with open(source, "rb") as handle:
+                    blob = handle.read()
+                with open(target, "wb") as handle:
+                    handle.write(blob)
+            except OSError as exc:
+                record["action"] = "error"
+                record["error"] = "archive: %s: %s" % (type(exc).__name__, exc)
+                state["failed"] += 1
+                state["results"][step_id] = "error"
+                self.check("90 pixel baseline %s archived" % step_id, False,
+                           record["error"])
+                return
+            record["action"] = "archived"
+            record["reference"] = _fwd(target)
+            record["bytes"] = len(blob)
+            state["archived"] += 1
+            state["results"][step_id] = "archived"
+            print("baseline %-30s archived %s (%d bytes)"
+                  % (step_id, _fwd(target), len(blob)))
+            return
+        if not os.path.isfile(target):
+            record["action"] = "no archive"
+            record["reference"] = _fwd(target)
+            state["missing"] += 1
+            state["results"][step_id] = "no archive"
+            print("baseline %-30s no archive: %s" % (step_id, _fwd(target)))
+            return
+        delta = compare_images(source, target)
+        record["action"] = "compared"
+        record["reference"] = _fwd(target)
+        if delta.get("error"):
+            record["error"] = delta["error"]
+            state["results"][step_id] = "error"
+            state["failed"] += 1
+            self.check("90 pixel baseline %s" % step_id, False, delta["error"])
+            return
+        record.update(delta)
+        ok = (float(delta["mean_abs"]) <= BASELINE_MAX_MEAN_ABS
+              and float(delta["shift_ratio"]) <= BASELINE_MAX_SHIFT_RATIO)
+        record["ok"] = ok
+        state["compared"] += 1
+        state["results"][step_id] = "ok" if ok else "drift"
+        if not ok:
+            state["failed"] += 1
+        detail = ("mean_abs %.3f of %.1f, shifted %.3f%% of %.3f%%, worst channel %d, "
+                  "%d px, %s" % (delta["mean_abs"], BASELINE_MAX_MEAN_ABS,
+                                 100.0 * float(delta["shift_ratio"]),
+                                 100.0 * BASELINE_MAX_SHIFT_RATIO,
+                                 int(delta["max_abs"]), int(delta["sampled"]),
+                                 delta["method"]))
+        self.check("90 pixel baseline %s" % step_id, ok, detail)
+        print("baseline %-30s %s  %s"
+              % (step_id, "PASS" if ok else "FAIL", detail))
+
+    def baseline_verdict(self) -> None:
+        """Say what the baseline proved, so an empty archive cannot pass quietly.
+
+        The per shot checks above only fire for shots this run actually took, so a run
+        with ``--only`` that skipped the whole subset would report zero failures out of
+        simple absence.  This is the gate that turns "nothing was compared" into a
+        visible result instead of a green run.
+        """
+        state = self.manifest["pixel_baseline"]
+        seen = list(state["seen"])
+        if not seen:
+            self.note("pixel baseline: no subset shot was taken in this run, so nothing "
+                      "was compared (subset %r)" % (list(self.baseline_subset),))
+            return
+        counts = {"ok": 0, "drift": 0, "error": 0, "no archive": 0, "archived": 0}
+        for step_id, outcome in state["results"].items():
+            counts[outcome] = counts.get(outcome, 0) + 1
+        suffix = ""
+        environment = self.manifest.get("environment") or {}
+        if not environment.get("visible_desktop"):
+            suffix = ", captured without a visible desktop"
+        if self.args.update_baseline:
+            self.check("90 pixel baseline archive written",
+                       counts.get("archived", 0) == len(seen),
+                       "%d of %d subset shots written under %s%s"
+                       % (counts.get("archived", 0), len(seen),
+                          _fwd(self.baseline_dir), suffix))
+            return
+        self.check("90 pixel baseline compared",
+                   counts["no archive"] == 0 and counts["error"] == 0
+                   and counts["drift"] == 0,
+                   "%d compared, %d drifted, %d errors, %d with no archive of %d subset "
+                   "shots%s (tolerance mean_abs<=%.1f, shifted<=%.3f%% at span %d; "
+                   "--update-baseline re-archives)"
+                   % (counts["ok"], counts["drift"], counts["error"],
+                      counts["no archive"], len(seen), suffix,
+                      BASELINE_MAX_MEAN_ABS, 100.0 * BASELINE_MAX_SHIFT_RATIO,
+                      BASELINE_CHANNEL_SPAN))
 
     # ------------------------------------------------------------ accessors
     def viewport(self):
@@ -710,6 +1074,7 @@ class Capture:
                                 "windows were captured" % entry["color_buckets"])
         if state:
             entry["state"] = _plain(state)
+        self.record_baseline(entry)
         print("shot  %-40s nonblack=%.3f accent=%.4f %s"
               % (step_id, entry["nonblack_ratio"], entry["accent_ratio"],
                  entry["file"]))
@@ -751,6 +1116,7 @@ class Capture:
         entry["ok"] = True
         if state:
             entry["state"] = _plain(state)
+        self.record_baseline(entry)
         print("shot  %-40s nonblack=%.3f accent=%.4f %s (exported file)"
               % (step_id, entry["nonblack_ratio"], entry["accent_ratio"],
                  entry["file"]))
@@ -812,6 +1178,7 @@ class Capture:
         entry["ok"] = True
         if state:
             entry["state"] = _plain(state)
+        self.record_baseline(entry)
         print("shot  %-40s nonblack=%.3f accent=%.4f %s (composite)"
               % (step_id, entry["nonblack_ratio"], entry["accent_ratio"],
                  entry["file"]))
@@ -888,7 +1255,16 @@ class Capture:
         if not env["visible_desktop"]:
             env["reason"] = "no screen is attached to a %s session" % env[
                 "platform_name"]
-            return EXIT_NO_ENVIRONMENT
+            if not self.args.allow_offscreen:
+                return EXIT_NO_ENVIRONMENT
+            # The flag exists for exactly this: debugging the tool where no desktop is
+            # reachable.  It is still not a sign off, and it says so in the record --
+            # under a stub platform a grab is what Qt composited, not what a monitor
+            # showed, and a wgpu surface never appears in it.
+            env["debug_only"] = True
+            self.note("--allow-offscreen on a %s session: %s, and the baseline checks "
+                      "below describe Qt's own compositing" % (
+                          env["platform_name"], env["reason"]))
 
         app_module.install_theme(self.app)
         self.asset = resolve_asset(self.args.asset)
@@ -904,8 +1280,16 @@ class Capture:
             env["reason"] = "no controller could be built"
             return EXIT_NO_ENVIRONMENT
         self.controller = controller
+        from PySide6.QtCore import QSettings
+        # Read before the window exists: whatever the run itself writes to the product
+        # scope has to be measurable as a difference, not guessed at afterwards.
+        self.dock_keys_before = _product_dock_keys()
+        self.scratch_settings = QSettings(SCRATCH_SETTINGS_ORG,
+                                          SCRATCH_SETTINGS_APP)
+        self.scratch_settings.clear()
         self.window = app_module.make_window(controller, int(self.args.width),
                                              int(self.args.height),
+                                             settings=self.scratch_settings,
                                              restore_layout=False)
         self.manifest["theme"] = self.theme_audit()
         theme = self.manifest["theme"]
@@ -1061,6 +1445,70 @@ class Capture:
                 getattr(getattr(tab, "placeholder", None), "text", lambda: "")()))}
             self.shot("01_empty_viewport", tab.host, "widget",
                       "empty viewport host (no canvas yet)", host_state)
+            self.empty_resize_pair(tab)
+
+    #: Window sizes for the empty-state resize frames, in logical pixels.  Two, because one
+    #: size cannot show whether a *size change* re-arms the frame ask.
+    EMPTY_RESIZE_SIZES = ((760, 520), (1040, 700))
+
+    def empty_resize_pair(self, tab) -> None:
+        """Add the two empty-viewport frames CONTRACT.md 10.20 asks for, and name them.
+
+        ``01_empty_viewport`` above is ``QWidget.grab()`` of the host, and a widget grab cannot
+        see a wgpu surface, so it says nothing about the frame the renderer drew.  These two
+        frames come from the tab's own readback door (``capture_png``), the same route step 11
+        uses for the exported image, and each is taken after a programmatic ``resize()`` of the
+        window -- the event that has to re-arm the ask.  The ids carry the size, so a manifest
+        reader can tell the pair apart from any other empty-state grab.
+
+        This step only lists and names the frames.  If the shipped window has no frame source
+        while it is empty, no PNG is written and ``file_shot`` records that on the entry; the
+        ask state, the physical size and the refusal line are kept under the manifest key
+        ``empty_resize_pair``, because ``file_shot`` returns before its ``state`` when there is
+        no file.  The window is put back at the size step 01 measured either way.
+        """
+        original = [int(self.window.width()), int(self.window.height())]
+        facts = {"sizes": [], "restored_to": original,
+                 "window_size_before": [int(self.window.width()),
+                                        int(self.window.height())]}
+        try:
+            for width, height in self.EMPTY_RESIZE_SIZES:
+                tag = "%dx%d" % (width, height)
+                path = os.path.join(self.out_dir, "empty_viewport_%s.png" % tag)
+                one = {"window_size": [width, height], "size_before": original,
+                       "path": _fwd(path)}
+                try:
+                    if os.path.isfile(path):
+                        os.remove(path)
+                except OSError as exc:
+                    one["stale"] = _ascii(str(exc))
+                try:
+                    self.window.resize(width, height)
+                    self.settle(320.0)
+                    physical = _plain(tab.physical_size())
+                    one["physical_size"] = (physical if isinstance(physical, list)
+                                            else [physical])
+                    one["base_frame"] = _plain(tab.base_frame_state())
+                    if hasattr(tab, "last_capture"):
+                        one["last_capture"] = _plain(tab.last_capture())
+                    written, line = tab.capture_png(path)
+                    one["capture_path"] = _ascii(str(written or ""))
+                    one["capture_note"] = _ascii(str(line or ""))
+                except Exception as exc:
+                    one["capture_error"] = "%s: %s" % (type(exc).__name__, exc)
+                one["exists"] = os.path.isfile(path)
+                facts["sizes"].append(one)
+                self.file_shot("01_empty_viewport_gradient_%s" % tag, path,
+                               "empty viewport readback after resize to %r"
+                               % ([width, height],), one)
+        finally:
+            try:
+                self.window.resize(original[0], original[1])
+            except Exception as exc:
+                facts["restore_error"] = _ascii(str(exc))
+            self.settle(220.0)
+            facts["size_after"] = [int(self.window.width()), int(self.window.height())]
+        self.data("empty_resize_pair", facts)
 
     # --------------------------------------------------------------- step 2
     def step_hierarchy(self) -> None:
@@ -2495,7 +2943,22 @@ class Capture:
                                                title))
         if self.deadline.expired():
             return EXIT_BUDGET if not failed else EXIT_CAPTURE_FAILED
-        return EXIT_CAPTURE_FAILED if failed else EXIT_OK
+        if failed:
+            return EXIT_CAPTURE_FAILED
+        self.baseline_verdict()
+        # A check is an assertion, not a note, so it has to be able to fail the run: a
+        # baseline that prints FAIL and exits 0 is a baseline nobody can use as a gate.
+        # Observations that are not assertions go through ``note``/``missing`` and never
+        # reach this list.
+        failed_checks = [item for item in self.manifest["checks"]
+                         if not item["ok"]]
+        if failed_checks:
+            print("visual_acceptance: %d check(s) failed: %s"
+                  % (len(failed_checks),
+                     ", ".join(str(item["name"])
+                               for item in failed_checks[:8])))
+            return EXIT_CAPTURE_FAILED
+        return EXIT_OK
 
     def _wanted_steps(self) -> set:
         only = self.args.only
@@ -2545,6 +3008,39 @@ class Capture:
             "visible_tops_after": int(after_visible),
             "alive_tops_after": int(after_alive),
         }
+        # The tool must leave no trace in the store a person's real dock arrangement
+        # lives in.  This is a measured claim, not a comment: the scratch scope has to come
+        # back empty and the product scope has to hold no key that was absent before the
+        # window was built.  A run that fails that is a run that overwrote someone's
+        # layout, so it is reported as a failure even when every shot came out right.
+        scratch_left, new_keys = [], []
+        try:
+            if self.scratch_settings is not None:
+                self.scratch_settings.remove()
+                self.scratch_settings.sync()
+                scratch_left = sorted(str(key)
+                                      for key in self.scratch_settings.allKeys())
+        except Exception as exc:
+            self.manifest["errors"].append({"teardown":
+                                            "scratch settings: %s" % exc})
+        try:
+            before = set(self.dock_keys_before)
+            new_keys = sorted(set(_product_dock_keys()) - before)
+        except Exception as exc:  # pragma: no cover - defensive
+            self.manifest["errors"].append({"teardown":
+                                            "dock key read: %s" % exc})
+        self.manifest["teardown"]["scratch_dock_keys_left"] = scratch_left
+        self.manifest["teardown"]["product_dock_keys_new"] = new_keys
+        self.manifest["teardown"]["product_dock_keys_before"] = len(
+            self.dock_keys_before)
+        isolated = not scratch_left and not new_keys
+        self.check("91 the run wrote nothing to the product dock store",
+                   isolated,
+                   "scratch keys left %r, new product keys %r (scope had %d keys "
+                   "before the window)" % (scratch_left, new_keys,
+                                           len(self.dock_keys_before)))
+        if not isolated and code == EXIT_OK:
+            code = EXIT_CAPTURE_FAILED
         self.manifest["budget"]["used_s"] = round(self.deadline.used_s(), 2)
         self.manifest["budget"]["exceeded"] = bool(self.deadline.expired())
         ok_shots = [shot for shot in self.manifest["shots"] if shot.get("ok")]
@@ -2571,7 +3067,17 @@ class Capture:
         except Exception as exc:
             print("manifest write failed: %s: %s" % (type(exc).__name__, exc))
             return EXIT_CAPTURE_FAILED
+        self.manifest["summary"]["pixel_baseline"] = {
+            key: self.manifest["pixel_baseline"][key]
+            for key in ("dir", "subset", "seen", "archived", "compared", "failed",
+                        "missing", "update")}
         print("manifest %s" % _fwd(self.json_path))
+        baseline = self.manifest["summary"]["pixel_baseline"]
+        print("baseline %s: %d compared, %d drifted or errored, %d with no archive, "
+              "%d archived (subset %d, dir %s)"
+              % ("update" if baseline["update"] else "compare",
+                 baseline["compared"], baseline["failed"], baseline["missing"],
+                 baseline["archived"], len(baseline["subset"]), baseline["dir"]))
         print("shots %d ok / %d failed, steps missing %d, checks failed %d, "
               "%.1f s of %.1f s, exit %d"
               % (self.manifest["summary"]["shots_ok"],

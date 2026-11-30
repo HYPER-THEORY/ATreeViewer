@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import logging
 import os
 import subprocess
 import sys
@@ -65,7 +66,9 @@ from atreeviewer.ui.facade import (  # noqa: E402
 from atreeviewer.ui.main_window import (  # noqa: E402
     DEFAULT_HEIGHT, DEFAULT_WIDTH, LOAD_AWAIT_MS, MainWindow,
 )
-from atreeviewer.ui.viewport_tab import DEFAULT_IDLE_MS, ViewportTab  # noqa: E402
+from atreeviewer.ui.viewport_tab import (  # noqa: E402
+    DEFAULT_IDLE_MS, FIRST_FRAME_ATTEMPTS, ViewportTab,
+)
 
 # dev4's harness owns the BLOCKED convention of CONTRACT.md section 9.4: a gate whose
 # subject has not landed yet keeps its assertions and stops with a greppable line, so
@@ -172,6 +175,25 @@ def _spawn(argv, env: dict, timeout: float) -> subprocess.CompletedProcess:
 #: CONTRACT.md section 10.7 gives a GUI child 15 seconds.  Nothing registered below
 #: is meant to live anywhere near that, so the limit is a kill and a loud failure.
 CHILD_LIFETIME_S = 25.0
+#: The one foreign line a GUI child is allowed to print, and the whole reason it is
+#: allowed.  rendercanvas 3.0.0 wakes its process wide ``CallLaterThread`` to hop a
+#: delayed callback onto the Qt thread by emitting a signal on a parentless
+#: ``CallerHelper`` QObject (``rendercanvas/qt.py:293`` creates it, ``qt.py:331-333``
+#: emits, ``core/loop.py:569`` queues it); when that QObject has already lost its C++
+#: side -- which is what interpreter teardown does -- the emit raises and rendercanvas
+#: logs exactly this.  The reproduction needs no ATreeViewer object at all: a bare
+#: ``QApplication``, ``from rendercanvas.qt import loop``, ``loop._ensure_initialized()``,
+#: ``loop.call_later(0.35, cb)``, then ``shiboken6.delete(loop._caller)`` and spin the Qt
+#: loop for a second, which prints this line and drops the callback.  The child sees it at
+#: interpreter teardown, when no in-test wait can catch it, but the same demolition is
+#: reproducible while the test process is alive:
+#: :meth:`TestCanvasTeardownOrder.test_the_exit_race_reproduces_inside_rendercanvas_alone`
+#: does exactly that and asserts the record, the dropped callback and the recovery.  What our
+#: own close path owes is pinned by
+#: :meth:`TestCanvasTeardownOrder.test_the_close_path_makes_rendercanvas_log_nothing`.
+#: The assertion below excuses this exact text, and only after the child's own
+#: ``probe_ok`` marker, so a real error cannot hide behind it.
+RC_EXIT_RACE = "Error in CallLaterThread callback: Signal source has been deleted"
 
 #: Registered launches, by key.  Filled by :func:`_register_children`.
 _CHILD_LAUNCHES = {}
@@ -2341,6 +2363,177 @@ class TestCanvasTeardownOrder(unittest.TestCase):
             ["_OrderRenderer.detach_target", "_OrderRenderer.mark_target_destroyed"],
             tab.released_targets())
 
+    def test_the_close_path_makes_rendercanvas_log_nothing(self):
+        """Our teardown may not add to the third party exit race (CONTRACT 9.2, 10.7).
+
+        rendercanvas 3.0.0 moves a delayed callback onto the Qt thread by emitting a
+        signal on a parentless ``CallerHelper`` QObject: :class:`rendercanvas.qt.QtLoop`
+        creates it in ``_rc_init`` (``qt.py:293``), ``_rc_call_later`` routes it through
+        the process wide ``CallLaterThread`` (``core/loop.py:569`` -> ``qt.py:331-333``),
+        and if that QObject's C++ side is gone when the thread wakes, the emit raises and
+        rendercanvas itself logs ``Error in CallLaterThread callback: Signal source has
+        been deleted`` (``core/coreutils.py:222``).  That record is produced while the
+        interpreter is already leaving, after ``sys.exit``; it is reproduced in a process
+        holding nothing but ``QApplication`` and ``rendercanvas.qt.loop``, with no
+        ATreeViewer object in it, so it is not our lifetime and a test cannot honestly
+        wait for it.
+
+        What a test can pin is the part that is ours: a tab that owns a live canvas has
+        to release it without making rendercanvas warn at all.  A warning captured here
+        would mean our own close path queued work the loop could not run, which is a
+        different bug from the exit race and has to be distinguishable from it.
+        """
+        tab = ViewportTab()
+        self.tab = tab
+        canvas = tab.ensure_render_canvas()
+        if canvas is None:
+            self.skipTest("rendercanvas unavailable: %s" % tab.canvas_error())
+        import shiboken6
+        self.assertTrue(shiboken6.isValid(canvas))
+        _pump(3)
+        captured = []
+
+        class _Grab(logging.Handler):
+            def emit(self, record):
+                if record.levelno >= logging.WARNING:
+                    captured.append("%s %s" % (record.levelname,
+                                               record.getMessage()))
+
+        handler = _Grab()
+        logger = logging.getLogger("rendercanvas")
+        logger.addHandler(handler)
+        try:
+            tab.dispose()
+            _flush_deletes()
+            _pump(3)
+        finally:
+            logger.removeHandler(handler)
+        self.assertEqual(captured, [],
+                         "the close path made rendercanvas log: %r" % captured)
+        self.assertFalse(shiboken6.isValid(canvas))
+        self.assertTrue(tab.is_disposed())
+
+    def test_the_exit_race_reproduces_inside_rendercanvas_alone(self):
+        """In-process reproduction: the owner is the library's, and nothing of ours is near it.
+
+        Four facts, each one asserted rather than narrated:
+
+        * the owner is ``rendercanvas.qt.QtLoop._caller`` -- a ``CallerHelper`` QObject that
+          ``qt.py:293`` creates with no parent, so nothing in this repository owns its
+          lifetime and Qt cannot delete it with a widget;
+        * the callback is the runnable that ``QtLoop._rc_call_later`` handed to the process
+          wide ``CallLaterThread`` (``core/loop.py:569``), which hops it back onto the Qt
+          thread by emitting ``_caller.call`` (``qt.py:333``) -- a queued wake-up, not a
+          frame and not a widget;
+        * the record comes from the library's own logger, so the module that must change is
+          ``rendercanvas`` (guard the emit, or keep the helper alive while a callback is
+          queued).  It is a site-packages dependency: no file of this repository, and no
+          branch of any team member, is where that fix lives;
+        * deleting the receiver while a wake-up is in flight loses the callback silently --
+          ``ran`` stays empty -- and prints the line, which is the whole complaint.
+
+        The demolition is done on a throwaway twin installed for the duration of the case, so
+        the shared loop's own receiver is never harmed and is restored unconditionally; the
+        last two assertions show the loop still delivers afterwards.  Nothing here touches
+        ``sys.stderr`` or filters a logger: the record is caught by a handler registered for
+        this case only, so the message keeps reaching the console everywhere else.
+        """
+        import shiboken6
+        from rendercanvas import qt as rc_qt
+        from rendercanvas.qt import loop as rc_loop
+
+        if not getattr(rc_loop, "_use_call_later_via_thread", False):
+            self.skipTest("this rendercanvas does not wake a CallLaterThread, so the "
+                          "documented race cannot occur here")
+        # Idempotent, and the same call the first canvas makes, so the case stands on its own
+        # whatever ran before it.
+        rc_loop._ensure_initialized()
+        real = getattr(rc_loop, "_caller", None)
+        self.assertIsNotNone(real, "the Qt loop has no CallerHelper to attribute the race "
+                                   "to: rendercanvas changed its call_later route")
+        self.assertIsInstance(real, rc_qt.CallerHelper)
+        self.assertIsNone(real.parent(), "a parented receiver would be owned by Qt, and the "
+                                         "defect would be ours to fix in ui/**")
+        self.addCleanup(setattr, rc_loop, "_caller", real)
+
+        line = "WARNING " + RC_EXIT_RACE
+        captured = []
+
+        class _Grab(logging.Handler):
+            def emit(self, record):
+                captured.append("%s %s" % (record.levelname, record.getMessage()))
+
+        logger = logging.getLogger("rendercanvas")
+        handler = _Grab()
+        logger.addHandler(handler)
+        probe = rc_qt.CallerHelper()
+        ran = []
+        try:
+            rc_loop._caller = probe
+            rc_loop.call_later(0.02, lambda: ran.append(1))
+            shiboken6.delete(probe)
+            _settle_pump(QApplication, 110.0)
+        finally:
+            logger.removeHandler(handler)
+            rc_loop._caller = real
+        self.assertEqual(ran, [], "the callback ran, so nothing was dropped and this "
+                                  "reproduction would prove nothing")
+        # The shared loop can still be carrying wake-ups queued by the cases before this one,
+        # and they fail the same way, so the count is not pinned -- the text is.  Anything the
+        # library logs here besides the documented line has to be a new problem.
+        self.assertIn(line, captured, "deleting the caller did not produce the recorded "
+                                      "line: %r" % (captured,))
+        self.assertEqual(set(captured), {line}, "unexpected rendercanvas records: %r"
+                                                % (captured,))
+        # And the loop is usable again afterwards, which is the point of running this here
+        # rather than in a child process.
+        after = []
+        rc_loop.call_later(0.02, lambda: after.append(1))
+        _settle_pump(QApplication, 90.0)
+        self.assertEqual(after, [1], "the shared loop stopped delivering callbacks")
+        self.assertTrue(shiboken6.isValid(real),
+                        "the loop's own receiver did not survive the case")
+
+    def test_the_race_is_reported_not_hushed(self):
+        """CONTRACT.md 10.19: naming the line is not the same as hiding it.
+
+        The suite now reproduces the exit race, which makes it tempting to make the line stop
+        appearing.  Two things keep that honest: no module under ``atreeviewer/`` may install
+        a stderr shim, a logging filter or a warnings filter, and the record must still be on
+        its way to the process' real standard error.  If a later change raises the level above
+        WARNING or reroutes the stream, this case fails -- so the fix has to land in
+        ``rendercanvas``, not in our test output.
+        """
+        package = os.path.join(_PKG_ROOT, "atreeviewer")
+        installed = []
+        for root, dirs, files in os.walk(package):
+            dirs[:] = [d for d in dirs if d != "__pycache__"]
+            for name in files:
+                if not name.endswith(".py"):
+                    continue
+                path = os.path.join(root, name)
+                with open(path, "r", encoding="utf-8") as handle:
+                    source = handle.read()
+                for banned in ("sys.stderr =", "addFilter(", "logging.Filter",
+                               "filterwarnings", "setLogRecordFactory"):
+                    if banned in source:
+                        installed.append("%s installs %s" % (
+                            os.path.relpath(path, _PKG_ROOT), banned))
+        self.assertEqual(installed, [], installed)
+        logger = logging.getLogger("rendercanvas")
+        self.assertTrue(logger.isEnabledFor(logging.WARNING),
+                        "a WARNING from rendercanvas no longer escapes, so the exit race is "
+                        "being silenced here instead of reported upstream")
+        self.assertTrue(logger.propagate,
+                        "the rendercanvas logger stopped propagating")
+        self.assertIs(sys.stderr, sys.__stderr__,
+                      "stderr has been replaced while the suite runs, which is exactly how a "
+                      "filter would hide the race")
+        routes = [handler for handler in logging.getLogger().handlers
+                  if getattr(handler, "stream", None) is sys.stderr]
+        self.assertTrue(routes or getattr(logging.lastResort, "stream", None) is sys.stderr,
+                        "nothing routes logging to the real stderr any more")
+
     def test_a_controller_owned_renderer_is_released_but_not_disposed(self):
         """Section 10.2 keeps the renderer controller owned: the tab must not kill it.
 
@@ -2822,6 +3015,274 @@ class TestCanvasPresentation(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# CONTRACT.md section 10.20: the frame a target is owed
+# ---------------------------------------------------------------------------
+
+class _LateRenderer(object):
+    """A frame source that says no a fixed number of times, then draws.
+
+    The obligation 10.20 puts on the ui is about *asking*, so the double has to be able to
+    refuse: an empty session whose controller only builds its renderer later is exactly the
+    shape that used to leave a black viewport with a quiet pump.  ``pixels`` is the readback
+    the bitmap route feeds the widget with, and ``None`` means the source can draw but never
+    show, which is the other half of the contract: report it, do not count it.
+    """
+
+    def __init__(self, refusals: int = 0, pixels=None) -> None:
+        self.refusals = int(refusals)
+        self.render_count = 0
+        self._pixels = pixels
+        self.sizes: list = []
+
+    def render(self):
+        self.render_count += 1
+        if self.render_count <= self.refusals:
+            raise RuntimeError("no asset loaded, run 'load <path>' first")
+        return 3.5
+
+    def read_pixels(self):
+        return self._pixels
+
+    def resize(self, width, height):
+        self.sizes.append((int(width), int(height)))
+
+    def dispose(self):
+        return None
+
+
+class TestFirstFrameObligation(unittest.TestCase):
+    """A mounted canvas is shown a frame; the idle halt is allowed back afterwards.
+
+    The phase 6 acceptance shot of the empty 1280x800 window was black with
+    ``RENDER 0.00 ms``: the tab asked for nothing after the canvas appeared, so a pump that
+    had never produced a frame simply stopped.  10.20 splits the fix -- the renderer has to
+    answer an empty draw list with the gradient, and this layer has to *request and present*
+    at least one frame after a target is attached and after the last tab closes.  What is
+    pinned here is the ui half, and it is pinned on presented state and frame counts rather
+    than on pixels, because a screenshot cannot tell "the ui never asked" from "the renderer
+    had nothing to draw".
+    """
+
+    def setUp(self):
+        self.app = _app()
+        self.tab = None
+
+    def tearDown(self):
+        tab = self.tab
+        self.tab = None
+        if tab is not None:
+            if not tab.is_disposed():
+                tab.dispose()
+            # Same rule as the presentation suite: dispose releases the canvas and the
+            # renderer, but only Qt's own deletion takes the widget out of the top level
+            # tally the suite counts at the end.
+            tab.hide()
+            tab.setParent(None)
+            tab.deleteLater()
+        _flush_deletes()
+        _pump(2)
+
+    def _tab(self, renderer, canvas_parent=True, show=False):
+        """A tab with a bitmap-capable canvas and ``renderer`` as its frame source."""
+        canvas = _FakeCanvas(bitmap_context=_FakeBitmapContext(),
+                             parent=self.tab if (canvas_parent and self.tab) else None)
+        tab = self.tab
+        tab.set_renderer(renderer)
+        tab.attach_canvas(canvas)
+        return tab, canvas
+
+    def test_a_mounted_canvas_is_owed_one_presented_frame(self):
+        import numpy as np
+        self.tab = ViewportTab()
+        tab = self.tab
+        renderer = _LateRenderer(pixels=np.zeros((6, 8, 4), dtype="uint8"))
+        tab, canvas = self._tab(renderer)
+        # The ask exists before anything is drawn: attaching a target opens a debt of
+        # exactly one frame, and no frame has reached the widget yet.
+        state = tab.base_frame_state()
+        self.assertEqual(state["owed"], 1, state)
+        self.assertEqual(state["reason"], "canvas attached", state)
+        self.assertEqual(state["route"], "bitmap", state)
+        self.assertEqual(tab.presented_frames(), 0, tab.snapshot())
+        self.assertEqual(tab.frame_requests(), 0, tab.snapshot())
+        self.assertEqual(tab.canvas_route(), "bitmap", tab.canvas_note())
+        # One tick: the frame is drawn and pushed to the widget, which discharges it.
+        self.assertEqual(tab.step(1), 1, tab.snapshot())
+        state = tab.base_frame_state()
+        self.assertEqual(state["owed"], 0, state)
+        self.assertEqual(state["settled"], "presented", state)
+        self.assertEqual(state["note"], "", state)
+        self.assertEqual(state["presented"], 1, state)
+        self.assertEqual(state["settled_count"], 1, state)
+        self.assertEqual(state["unmet_count"], 0, state)
+        self.assertEqual(tab.presented_frames(), tab.frame_count(), tab.snapshot())
+        self.assertEqual(tab.presented_shape(), [6, 8, 4], tab.snapshot())
+        self.assertGreaterEqual(tab.frame_requests(), 1, tab.snapshot())
+        # The snapshot carries the same numbers the accessors do, so the acceptance
+        # report and this test cannot be reading two different claims.
+        snap = tab.snapshot()
+        self.assertEqual(snap["base_frame"], state, snap)
+        self.assertEqual(snap["presented"], tab.presented_frames(), snap)
+        self.assertEqual(snap["frame_requests"], tab.frame_requests(), snap)
+        self.assertEqual(snap["presented_blits"], 1, snap)
+        # A second canvas is a new target and is owed its own frame: the counter that
+        # says "this widget has been shown something" has to reset with the widget.
+        second = _FakeCanvas(bitmap_context=_FakeBitmapContext(), parent=tab)
+        tab.attach_canvas(second)
+        state = tab.base_frame_state()
+        self.assertEqual(state["owed"], 1, state)
+        self.assertEqual(tab.presented_frames(), 0, tab.snapshot())
+        self.assertEqual(tab.presented_shape(), [], tab.snapshot())
+        self.assertEqual(tab.step(1), 2, tab.snapshot())
+        self.assertEqual(tab.base_frame_state()["settled"], "presented", tab.snapshot())
+        self.assertEqual(tab.presented_frames(), 1, tab.snapshot())
+        self.assertEqual(tab.base_frame_state()["settled_count"], 2, tab.snapshot())
+        second.setParent(None)
+        second.deleteLater()
+
+    def test_a_refused_first_frame_is_reported_and_bounded(self):
+        import numpy as np
+        self.tab = ViewportTab()
+        tab = self.tab
+        renderer = _LateRenderer(refusals=99, pixels=np.zeros((6, 8, 4), dtype="uint8"))
+        tab.show()
+        _pump(1)
+        tab, canvas = self._tab(renderer)
+        self.assertTrue(tab.isVisible(), tab.snapshot())
+        self.assertTrue(tab.pump_active(), "the ask has to arm the pump")
+        self.assertEqual(tab.step(FIRST_FRAME_ATTEMPTS), 0, tab.snapshot())
+        self.assertEqual(tab.frame_requests(), FIRST_FRAME_ATTEMPTS, tab.snapshot())
+        self.assertEqual(tab.presented_frames(), 0, tab.snapshot())
+        self.assertEqual(tab.presented_shape(), [], tab.snapshot())
+        state = tab.base_frame_state()
+        self.assertEqual(state["owed"], 0, state)
+        self.assertEqual(state["settled"], "refused", state)
+        self.assertEqual(state["attempts"], FIRST_FRAME_ATTEMPTS, state)
+        self.assertIn("no asset loaded", state["note"], state)
+        self.assertEqual(state["unmet_count"], 1, state)
+        # An empty session is a state, not a broken renderer: 10.20 must not turn the
+        # reported debt into the failure line every reader treats as "rendering broke".
+        self.assertEqual(tab.frame_error(), "", tab.snapshot())
+        self.assertTrue(status_text.is_not_loaded(tab.idle_note()), tab.idle_note())
+        # And the idle detector gets the pump back: the debt is closed, so a tick after
+        # the idle window halts instead of spinning on an unfeedable canvas.
+        tab.set_idle_ms(0.0)
+        tab.step(1)
+        self.assertFalse(tab.pump_active(), tab.snapshot())
+        self.assertTrue(tab.is_idle(), tab.snapshot())
+
+    def test_the_idle_halt_waits_for_the_frame_a_target_is_owed(self):
+        """The ordering 10.20 asks for: first the frame, then the idle stop."""
+        import numpy as np
+        self.tab = ViewportTab()
+        tab = self.tab
+        renderer = _LateRenderer(refusals=2, pixels=np.zeros((6, 8, 4), dtype="uint8"))
+        tab.show()
+        _pump(1)
+        tab, canvas = self._tab(renderer)
+        tab.set_idle_ms(0.0)
+        # Ask one is refused.  The idle window has already elapsed, and the pump still
+        # runs, because the frame the canvas is owed outranks the halt.
+        tab.step(1)
+        self.assertEqual(tab.presented_frames(), 0, tab.snapshot())
+        self.assertTrue(tab.base_frame_state()["owed"], tab.snapshot())
+        self.assertTrue(tab.pump_active(), "the halt must wait for the owed frame")
+        # Asks two and three: the third one draws, and that is what settles the debt.
+        self.assertEqual(tab.step(2), 1, tab.snapshot())
+        self.assertEqual(tab.presented_frames(), 1, tab.snapshot())
+        self.assertEqual(tab.base_frame_state()["settled"], "presented", tab.snapshot())
+        # Nothing is owed now, so the very next tick is allowed to stop the pump.
+        tab.step(1)
+        self.assertFalse(tab.pump_active(), tab.snapshot())
+        self.assertTrue(tab.is_idle(), tab.snapshot())
+
+    def test_a_canvas_nothing_can_show_says_so_instead_of_going_quiet(self):
+        """A source that draws into its own target has not fed the widget.
+
+        This is the phase 2 black viewport with the frame counter climbing -- the route is
+        "none", so no number of frames counts as a presentation, and the debt has to end as
+        a reported refusal rather than as a silently satisfied obligation.
+        """
+        self.tab = ViewportTab()
+        tab = self.tab
+        renderer = _LateRenderer(pixels=None)
+        plain = QWidget(parent=tab)
+        try:
+            tab.set_renderer(renderer)
+            tab.attach_canvas(plain)
+            self.assertEqual(tab.canvas_route(), "none", tab.canvas_note())
+            tab.step(FIRST_FRAME_ATTEMPTS + 2)
+            self.assertGreaterEqual(tab.frame_count(), 1, tab.snapshot())
+            self.assertEqual(tab.presented_frames(), 0, tab.snapshot())
+            state = tab.base_frame_state()
+            self.assertEqual(state["owed"], 0, state)
+            self.assertEqual(state["settled"], "refused", state)
+            self.assertLessEqual(state["attempts"], FIRST_FRAME_ATTEMPTS, state)
+            self.assertIn("no frame source can present", state["note"], state)
+            self.assertEqual(tab.snapshot()["presented"], 0, tab.snapshot())
+        finally:
+            plain.setParent(None)
+            plain.deleteLater()
+
+    def test_a_closed_tab_stops_owing_a_frame(self):
+        """Teardown must not leave a live debt that a late tick could try to pay."""
+        self.tab = ViewportTab()
+        tab = self.tab
+        renderer = _LateRenderer(refusals=99)
+        tab.set_renderer(renderer)
+        canvas = _FakeCanvas(bitmap_context=_FakeBitmapContext())
+        tab.attach_canvas(canvas)
+        self.assertEqual(tab.base_frame_state()["owed"], 1, tab.snapshot())
+        asked = tab.frame_requests()
+        tab.dispose()
+        state = tab.base_frame_state()
+        self.assertEqual(state["owed"], 0, state)
+        self.assertEqual(state["settled"], "disposed", state)
+        self.assertIn("closed", state["note"], state)
+        self.assertFalse(tab.pump_active(), tab.snapshot())
+        self.assertEqual(tab.step(3), 0, tab.snapshot())
+        self.assertEqual(tab.frame_requests(), asked, "a disposed tab asked again")
+        canvas.setParent(None)
+        canvas.deleteLater()
+
+    def test_a_hidden_tab_owes_a_frame_it_is_not_allowed_to_ask_for(self):
+        """10.8 and 10.20 together: the debt opens, the GPU time does not.
+
+        A tab nobody can see must not be handed frames, so the obligation records the gate
+        as the reason nothing was asked and waits for ``showEvent`` -- which is the same
+        reason a real startup window shows the tree only after it is on screen.
+        """
+        import numpy as np
+        self.tab = ViewportTab()
+        tab = self.tab
+        renderer = _LateRenderer(pixels=np.zeros((6, 8, 4), dtype="uint8"))
+        tab.set_renderer(renderer)
+        canvas = _FakeCanvas(bitmap_context=_FakeBitmapContext())
+        tab.attach_canvas(canvas)
+        self.assertFalse(tab.isVisible(), tab.snapshot())
+        state = tab.base_frame_state()
+        self.assertEqual(state["owed"], 1, state)
+        self.assertIn("not on screen", state["gate"], state)
+        self.assertEqual(tab.frame_requests(), 0, tab.snapshot())
+        self.assertFalse(tab.pump_active(), tab.snapshot())
+        tab.show()
+        _pump(1)
+        state = tab.base_frame_state()
+        self.assertEqual(state["gate"], "", state)
+        # The reason still names the event that created the obligation, not the one that
+        # unblocked it: the canvas mount owed the frame, showing the tab only made the debt
+        # payable.  What the show has to change is the gate and the window, both above.
+        self.assertEqual(state["reason"], "canvas attached", state)
+        self.assertTrue(tab.pump_active(), "showing the tab has to arm the ask")
+        self.assertEqual(tab.step(1), 1, tab.snapshot())
+        self.assertGreaterEqual(tab.frame_requests(), 1, tab.snapshot())
+        self.assertEqual(tab.base_frame_state()["settled"], "presented", tab.snapshot())
+        self.assertGreaterEqual(tab.presented_frames(), 1, tab.snapshot())
+        canvas.setParent(None)
+        canvas.deleteLater()
+
+
+# ---------------------------------------------------------------------------
 # canvas lifetime (CONTRACT.md section 9.2), probe turned into a real test
 # ---------------------------------------------------------------------------
 
@@ -3197,6 +3658,7 @@ class TestCanvasLifetimeProbe(unittest.TestCase):
         self.assertIn("pump_", out)
         self.assertNotIn("Traceback", out)
         self.assertNotIn("Segmentation", out)
+        self._assert_only_known_exit_noise(out)
         if expect_canvas:
             self.assertIn("canvas_widget True", out, out)
             self.assertIn("parented True", out, out)
@@ -3205,6 +3667,38 @@ class TestCanvasLifetimeProbe(unittest.TestCase):
         after = _probe_value(out, "tops_after")
         self.assertTrue(before and after, out)
         self.assertLess(int(after), int(before))
+
+    def _assert_only_known_exit_noise(self, out: str) -> None:
+        """Let the rendercanvas exit race through, and nothing that wears its coat.
+
+        Three separate gates, because a filter that only counts is a filter that hides:
+        the thread name has to be the one rendercanvas owns, the whole line has to be the
+        recorded text, and it has to arrive after the child said it was done.  The count
+        is capped because the race is one wake-up per queued callback, and a child that
+        leaves a stream of them has a scheduler that was never stopped -- which is ours.
+        """
+        hits = [line.strip() for line in out.splitlines()
+                if "Error in CallLaterThread callback" in line]
+        if not hits:
+            return
+        for line in hits:
+            self.assertEqual(line, RC_EXIT_RACE,
+                             "an unknown CallLaterThread failure came out of the child, "
+                             "so it is not the rendercanvas exit race: %r" % line)
+        # ``probe_ok`` is the *attribute*; what the child printed is that value with the
+        # harness' PHASE prefix, so the marker has to be rebuilt from it rather than
+        # guessed at.  Comparing the attribute keeps this honest if a subclass renames it.
+        marker = str(self.probe_ok)
+        if not marker.startswith("PHASE"):
+            marker = "PHASE " + marker
+        finished = out.find(marker)
+        self.assertGreaterEqual(finished, 0, out)
+        self.assertEqual(out[:finished].count(RC_EXIT_RACE), 0,
+                         "the exit race appeared before the child finished, so it is "
+                         "not teardown noise")
+        self.assertLessEqual(len(hits), 2,
+                             "%d rendercanvas exit races in one child: a live scheduler "
+                             "is still queueing work at exit: %r" % (len(hits), hits))
 
     @classmethod
     def _loaded_probe(cls):

@@ -1337,6 +1337,21 @@ class MainWindow(QMainWindow):
         if cached is not None and getattr(self, cached, None) is content:
             setattr(self, cached, None)
         self._dispose_widget(content)
+        # CONTRACT.md section 10.20: a close changes what the surviving viewport shows --
+        # the dock geometry is redistributed, and closing the last side panel leaves it
+        # alone in the window -- so the panel still on screen is owed a fresh frame.  A
+        # closed viewport needs nothing here: ``_ensure_viewport`` and ``attach_canvas``
+        # reopen that obligation when a replacement is built and mounted.
+        viewport = self._viewport
+        if (viewport is not None and viewport is not content
+                and not viewport.is_disposed()):
+            reason = ("last tab closed" if self.docks.count() <= 1 else "tab closed")
+            # ``rearm`` because destroying a panel already redistributed the dock geometry,
+            # which is itself a surface change: the viewport may be sitting on an open
+            # "viewport resized" ask when this line runs.  The close is the event the user
+            # performed and the one CONTRACT.md 10.20 names, so it owns the reason, and it
+            # gets its own attempt budget rather than spending the one a relayout tick took.
+            viewport.request_base_frame(reason, rearm=True)
 
     def _release_unmounted(self, widget: Any) -> None:
         """Delete a panel that never got a tab so it cannot outlive the window.
