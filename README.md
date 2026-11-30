@@ -511,22 +511,31 @@ screenshot contract, so the saving here is the statistics pass, not the blit.
 
 ### What the HUD reports now
 
-`stats.metrics.last_render_ms` and `HeadlessController.last_frame_ms()`
-(`atreeviewer/cli/controller.py:2414`) used to be the milliseconds `renderer.render()` returned --
-0.14 to 0.25 ms on a warm device, the GPU submit alone -- which is why a HUD reading "0.2 ms" sat
-over a window that moved at a walk. Both now carry the same number as the reply's own `ms`: the
-end to end wall clock of one frame through this controller, measured from the moment the frame is
-asked for (`controller.py:2026`, `controller.py:2027`). `tests/test_cli_end_to_end.py` still pins
-`last_frame_ms() == payload["ms"]`, so the HUD and the wire cannot drift apart.
+`stats.metrics.last_render_ms`, `HeadlessController.last_frame_ms()`
+(`atreeviewer/cli/controller.py:2414`) and the reply's own `ms` used to be one short clock: the
+baseline started its timer immediately before `renderer.render()` and stopped it immediately after
+(`7471529`, `controller.py:1980`, `1985` and `1988`), so the number was the CPU wall clock of the submit
+alone
+-- 0.14 to 0.25 ms on a warm device, agreeing with the renderer's own `gpu_ms` to a hundredth -- and
+`render_items()`, the pixel download and the whole statistics pass fell outside it. `last_render_ms`
+then took `max()` of that and the renderer's figure. That is why a HUD reading "0.2 ms" sat over a
+window that moved at a walk: the reading was true of the draw call and false of the frame.
+
+All three now carry one number: the end to end wall clock of the frame this controller produced, timed
+from the moment the frame is asked for (`controller.py:2026`, `controller.py:2027`).
+`tests/test_cli_end_to_end.py:2544` still pins `last_frame_ms() == payload["ms"]`, so the HUD and the
+wire cannot drift apart, and `test_cli_empty_session.py:393` still pins it above zero for a presented
+frame.
 
 Included in that number:
 
-- `render_items()`: the visible-set build, the culling pass and the upload decision;
+- `render_items()`: the visible set for the current selection, its cluster and geometry lookups and the
+  transform each item carries;
 - the renderer resize and target attach/detach bookkeeping, and `set_camera`;
-- `renderer.render()` itself, also broken out on its own as `submit_ms` (this controller's wall clock
-  around that call) and as `gpu_ms` (the renderer's own figure for it, the number the HUD used to
-  show); on the frames measured above the two agree to within 0.02 ms, which is the point -- the draw
-  is not where the frame goes;
+- `renderer.render()` itself, still broken out on its own as `submit_ms` (this controller's wall clock
+  around that call, which is what `ms` used to be in full) and as `gpu_ms` (the renderer's own figure for
+  it, the number the HUD used to show); on the frames measured above the two agree to within 0.02 ms,
+  which is the point -- the draw is not where the frame goes;
 - on a measured frame only, the pixel download (`readback_ms`) and the statistics pass
   (`stats_ms`), each timed separately so a reader can see which stage the frame spent.
 
@@ -544,11 +553,20 @@ showed per frame". A frame Qt repaints without asking the controller never enter
 this controller draws without a window is still measured in full. Note that
 `stats.metrics.last_frame_ms` is a different key from the facade method of the same name: the metrics
 field is the renderer's own reading, carried through `ViewerRenderer.stats()` from dev2's side, which
-is why it tracks `gpu_ms` in the examples above; the facade's `last_frame_ms()` and
+is why it tracks `gpu_ms` rather than `ms`; the facade's `last_frame_ms()` and
 `metrics.last_render_ms` are the controller's end to end number. The line format of the HUD
 readout is unchanged; only its value moved, and the `05` acceptance state still asserts it is
 non-zero rather than a particular size. As with every other figure here, a frame time is stated
 with the load witness of the run that measured it.
+
+Two consequences a reader of this page has to hold at once. The reply transcripts quoted further up
+are transcripts of the runs they cite, recorded before the clock moved, so their `ms` still shows the
+old submit-only width and sits equal to `gpu_ms`; a frame drawn on this tree answers with the wider
+number instead [cache/tmp/p16_probe2.txt]. And `docs/CONTRACT.md:371`, the bullet in dev3's section 5
+that says the overlay shows `last_frame_ms`, "which is CPU wall clock around submit", was true of the
+controller when it was written and is not true of it now -- ruling 10.32 is what moved the clock, the
+contract is not dev4's to edit in this wave, and the sentence is flagged here rather than quietly
+re-based.
 
 ## Self test
 
