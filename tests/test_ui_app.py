@@ -194,6 +194,44 @@ CHILD_LIFETIME_S = 25.0
 #: the recorded launch_switches figure went 2.52 -> 4.11 -> 4.26 s.  ``canvas_loaded`` stays at
 #: its written 4.49 even though it now costs 4.94 in contention, because a canvas teardown that
 #: genuinely needs 4.94 s is exactly the regression that bound is there to notice.
+#:
+#: Phase 15 re-measured the five on this box, and the record says so rather than leaving the
+#: phase 8 figures to be read as current.  Started together by :func:`_start_shared_children`
+#: they now take 3.04-4.48 s for the three window launches, 3.19-4.59 s for ``launch_switches``
+#: and 3.97-5.44 s for the canvas child; started one at a time, 2.77-3.98 s.  The three exit
+#: figures below (0.52/0.74/0.52) do not describe any of those shapes: they match a launch that
+#: closes before the driver warm up is reached (``ATREEVIEWER_GUI_EXIT_AFTER_MS=1`` measures
+#: 0.37-0.54 s here, two quiet rounds apart), which is what a bare launch cost before CONTRACT.md
+#: 10.22 made it build a device and present a frame.  Two consequences, both measured:
+#:
+#: * ``measured * CHILD_SLOWDOWN_NAMED`` is 3.12/4.44/3.12 s for the exit children, i.e. below
+#:   their written 8.0/12.0/9.0 bounds, so the adaptive branch is inert for all three and the
+#:   written number is the only one that can trip.  Against a real 4.48 s child that leaves the
+#:   ``app_flag`` gate with 2.0x and ``exit_environment`` with 1.8x of room on a quiet box, and
+#:   none at all on a saturated one (30.67 s measured for ``exit_environment`` while a
+#:   teammate's run held the cores: a correct build, red).
+#: * the branch is *live* for ``launch_switches``, which is how its ceiling reached 24.0 s.  The
+#:   figures are therefore not raised below -- the point of this dict is to describe a bound, not
+#:   to move one -- and the widening path is closed at the helper instead, by
+#:   :data:`CHILD_HANG_ALLOWANCE_S`.
+#: ``canvas_loaded`` is the one entry no gate reads: :func:`_child_ceiling_s` is called for
+#: ``exit_environment``, ``exit_bare``, ``app_flag`` and ``launch_switches`` only.  Its figure
+#: is kept because :func:`_child_gpu_tail` spends the same child's lifetime on the module budget
+#: and a reader of the failure line needs to know what the child cost.
+#: Two things about ``exit_environment`` changed in phase 15, and the figure is deliberately not
+#: moved for either.  The launch is now :func:`child_exit_session`, a ``-c`` form that imports
+#: this module so the child can time its own window; measured on a quiet schedule (witness 1.5x)
+#: that costs 2.80/2.96/4.45 s at the registered 150ms, against 0.53-0.66 s for the same child
+#: asked to close after 1ms and 0.50-0.54 s for the old literal ``python -m atreeviewer`` at 1ms
+#: -- the module import costs a tenth of a second, and the window lifetime costs the rest.  The
+#: figure stays at 0.52 anyway, because 2.80 x 6.0 would push the adaptive term to 16.8s and the
+#: ceiling from the written 8.0s to :data:`CHILD_HANG_ALLOWANCE_S`: re-cutting a calibration
+#: upward can only ever widen a gate, and widening this one is the failure direction this file
+#: exists to prevent.  The child costs the suite no wall clock either: :func:`_start_shared_children`
+#: fires all five together, so a 4.45s child hides inside the 4.94-5.44s canvas child, and the
+#: gate that reads it is no longer a stopwatch -- it is the four report assertions in
+#: :meth:`TestProcessExitCodes.test_environment_switch_closes_an_empty_window`, which hold at
+#: whatever wall clock the box hands them.
 CHILD_SECONDS_MEASURED = {
     "exit_environment": 0.52,
     "app_flag": 0.52,
@@ -207,11 +245,51 @@ CHILD_SECONDS_MEASURED = {
 #: fast machine never gets to tighten one.
 CHILD_SLOWDOWN_NAMED = 6.0
 
+#: The highest ceiling the adaptive raise is allowed to reach, and it is a contract number
+#: rather than a multiple: CONTRACT.md section 10.7 gives a GUI child 15 seconds, which is the
+#: same figure the comment above :data:`CHILD_LIFETIME_S` quotes when it says nothing registered
+#: here should live anywhere near the limit.  ``2.0 * written_s`` is not a cap in practice,
+#: because it is relative to the written bound: ``launch_switches`` is written 12.0, so its
+#: measured 4.26 x 6.0 = 25.6 s saturated at 24.0 s, one second under the reaper kill.  A
+#: ceiling with a one second margin cannot be observed -- :func:`_reap_child` ends the child
+#: first, so a 20 second regression is reported as a killed process with a non-zero exit code
+#: instead of the named slow child this file exists to print, and a bound nobody can reach is
+#: not a bound.  The same arithmetic applies to any exit child whose figure is ever re-cut at
+#: its measured cost (4.26 x 6.0 saturates the written 12.0 exactly the same way), so the
+#: allowance is written into the helper instead of being left to the calibration dict.
+#: It only ever *lowers* a raised ceiling: ``max(written_s, ...)`` below keeps every written
+#: bound, and a written bound above the allowance stays in force.
+CHILD_HANG_ALLOWANCE_S = 15.0
+
 
 def _child_ceiling_s(key: str, written_s: float) -> float:
     """The seconds this run allows child ``key``, given what the child actually took."""
     measured = float(CHILD_SECONDS_MEASURED.get(key, 0.0))
-    return max(written_s, min(2.0 * written_s, measured * CHILD_SLOWDOWN_NAMED))
+    raise_to = min(2.0 * written_s, measured * CHILD_SLOWDOWN_NAMED,
+                   max(written_s, CHILD_HANG_ALLOWANCE_S))
+    return max(written_s, raise_to)
+
+
+def _load_condition() -> str:
+    """What the machine was doing while this child ran, for a timing failure line.
+
+    CONTRACT.md 10.31 makes every recorded tier second name the condition it was measured
+    under, and a child timing failure is the same claim: ``exit_environment`` breaching 8 s on
+    a box whose scheduler is stalling 60x is a different finding from a 30 ms launch switch
+    regression, and the line has to say which one the reader is looking at.
+
+    The witness belongs to dev4's :mod:`tests.harness` and its shape is still moving, so this
+    calls into it rather than copying it, and degrades to a sentence that says there is no
+    reading instead of turning a timing failure into an attribute error.
+    """
+    describe = getattr(_harness, "describe_witness", None)
+    measure = getattr(_harness, "load_witness", None)
+    if not callable(describe) or not callable(measure):
+        return "load witness: tests.harness exposes no load_witness/describe_witness"
+    try:
+        return describe(measure())
+    except Exception as exc:  # pragma: no cover - a failure line must not raise
+        return "load witness unreadable: %s: %s" % (type(exc).__name__, exc)
 
 
 def _child_slow_message(key: str, elapsed: float, written_s: float, tail: str = "") -> str:
@@ -220,8 +298,8 @@ def _child_slow_message(key: str, elapsed: float, written_s: float, tail: str = 
     measured = CHILD_SECONDS_MEASURED.get(key)
     margin = "ceiling %.1fs is %.1fx the %.2fs this box measured" % (
         ceiling, ceiling / measured, measured) if measured else "no measurement recorded"
-    return ("%s child took %.2fs (limit %.2fs; %s); tail %r"
-            % (key, elapsed, ceiling, margin, tail[-400:]))
+    return ("%s child took %.2fs (limit %.2fs; %s); %s; tail %r"
+            % (key, elapsed, ceiling, margin, _load_condition(), tail[-400:]))
 
 #: The one foreign line a GUI child is allowed to print, and the whole reason it is
 #: allowed.  rendercanvas 3.0.0 wakes its process wide ``CallLaterThread`` to hop a
@@ -303,7 +381,13 @@ def _reap_child(slot: dict) -> None:
     except subprocess.TimeoutExpired:  # pragma: no cover - a hung child is a failure
         slot["proc"].kill()
         text, _extra = slot["proc"].communicate()
-        text = (text or "") + chr(10) + "CHILD TIMEOUT: the child did not close itself"
+        # The kill is the only bound a child that ignores its close timer can reach, so the
+        # line has to carry the bound and the machine condition: an unattended launch that
+        # hangs because the box is oversubscribed is a different finding from one that hangs
+        # because the switch was never applied, and the exit code alone cannot tell them apart.
+        text = (text or "") + chr(10) + (
+            "CHILD TIMEOUT: the child did not close itself within %.1fs (kill bound is "
+            "CHILD_LIFETIME_S); %s" % (CHILD_LIFETIME_S, _load_condition()))
     slot["code"] = slot["proc"].returncode
     slot["elapsed"] = time.perf_counter() - slot["start"]
     slot["text"] = text or ""
@@ -362,7 +446,14 @@ def _register_children() -> None:
     """Declare the launches this suite needs, once, against the real entry points."""
     if _CHILD_LAUNCHES:
         return
-    _register_child("exit_environment", [sys.executable, "-m", "atreeviewer"],
+    # The environment switch is proved from inside the process it starts
+    # (:func:`child_exit_session`): a parent holding a stopwatch cannot separate a window that
+    # was up for the 150ms it asked for from one closed after 1ms, because both outlive the
+    # interpreter start they are compared against.  ``exit_bare`` below stays the literal
+    # ``python -m atreeviewer`` form, which is what CONTRACT.md 10.7's 120 second hang was, and
+    # what dev4's own suite launches verbatim.
+    _register_child("exit_environment",
+                    [sys.executable, "-c", _CHILD_BOOT + _EXIT_CHILD],
                     {app_module.EXIT_AFTER_ENV: "150"})
     _register_child("exit_bare", [sys.executable, "-m", "atreeviewer"],
                     {app_module.EXIT_AFTER_ENV: ""})
@@ -4724,6 +4815,196 @@ _SIZE_SWITCH_CHILD = (
     "sys.exit(_child.child_launch_switches(sys.argv[1] if len(sys.argv) > 1 else ''))\n"
 )
 
+#: How often the instrumented exit child nudges its own event loop, so the report can say the
+#: loop turned while the window was up rather than only that a wall clock advanced.
+_EXIT_CHILD_TICK_MS = 25
+
+
+def child_exit_session() -> int:
+    """Child body of the environment-switch launch: the same start, timed from inside.
+
+    The launch is still the one the contract describes: ``atreeviewer.__main__.main([])`` with
+    no argument of its own and ``ATREEVIEWER_GUI_EXIT_AFTER_MS`` in the environment, so the
+    precedence, the clamp and the close timer are the product's.  What the parent adds is a
+    clock inside that process.  ``make_window`` is observed rather than replaced (the same seam
+    :func:`child_launch_switches` uses) and ``_exit_after_ms`` is watched on its way through
+    ``run_gui``, so the child reports the delay it was given, the delay the product decided on,
+    and how long the window actually stayed on screen between being shown and being closed.
+
+    It exists because the parent's stopwatch cannot answer the question the gate asks.  On a
+    quiet schedule this box spends 0.50-0.54s on a literal launch that closes its window after
+    1ms, and 2.80-4.45s on this child asked to keep it up for the 150ms that was requested -- the
+    driver warm up blocks the event loop, so a close due at 150ms lands 2.0-3.6s later (measured
+    ``open_ms`` 2043.9, 2301.9, 3613.1) -- and both of those sit above the 0.15s floor and far
+    below the 8s ceiling.  A switch that was read and then thrown away therefore measures green
+    on a wall clock, on any machine.  The child's own ``open_ms`` separates them, and it separates
+    them without reference to machine speed: a Qt timer cannot fire before it is due, so a fast
+    machine cannot satisfy the bound by being fast, and a busy one only pushes the close later.
+    Measured on this same box saturated at a 55-75x witness stall, a 1ms request reported
+    ``open_ms 21.6`` behind a 34.14s parent clock, and the real 150ms request reported
+    ``open_ms 50376.2`` behind a 98.51s one -- the wall clock called both of them comfortably past
+    the floor, including the launch that had almost no window at all, while the child's clock
+    named the difference in both directions.
+    """
+    import atreeviewer.__main__ as entry_module
+    from PySide6.QtCore import QTimer
+
+    real_make = app_module.make_window
+    real_after = app_module._exit_after_ms
+    marks = {"requested": int(float(os.environ.get(app_module.EXIT_AFTER_ENV, "0") or 0))}
+    ticks = [0]
+    state = {"reported": False}
+
+    def tick():
+        ticks[0] += 1
+        QTimer.singleShot(_EXIT_CHILD_TICK_MS, tick)
+
+    def note_delay(args):
+        value = int(real_after(args))
+        marks["scheduled"] = value
+        return value
+
+    def report():
+        if state["reported"]:
+            return
+        state["reported"] = True
+        open_ms = ((time.perf_counter() - marks["shown"]) * 1000.0
+                   if "shown" in marks else -1.0)
+        print("requested_ms", marks.get("requested", 0))
+        print("scheduled_ms", marks.get("scheduled", -1))
+        print("shown", "shown" in marks)
+        print("visible", bool(marks.get("visible")))
+        print("open_ms", round(open_ms, 1))
+        print("ticks", ticks[0])
+        sys.stdout.flush()
+
+    def spy(controller, width=app_module.DEFAULT_WIDTH,
+            height=app_module.DEFAULT_HEIGHT, title=app_module.APP_NAME,
+            settings=None, restore_layout=True):
+        window = real_make(controller, width, height, title, settings)
+        real_show = window.show
+        real_close = window.close
+
+        def timed_show(*args):
+            marks.setdefault("shown", time.perf_counter())
+            result = real_show(*args)
+            marks["visible"] = bool(window.isVisible())
+            QTimer.singleShot(_EXIT_CHILD_TICK_MS, tick)
+            return result
+
+        def timed_close(*args):
+            report()
+            return real_close(*args)
+
+        window.show = timed_show
+        window.close = timed_close
+        return window
+
+    app_module.make_window = spy
+    app_module._exit_after_ms = note_delay
+    try:
+        code = int(entry_module.main([]) or 0)
+    finally:
+        app_module.make_window = real_make
+        app_module._exit_after_ms = real_after
+    print("entry_code", code)
+    print(PROBE_MARKER)
+    sys.stdout.flush()
+    return code
+
+
+_EXIT_CHILD = (
+    "import sys\n"
+    "import tests.test_ui_app as _child\n"
+    "sys.exit(_child.child_exit_session())\n"
+)
+
+
+class TestChildCeilingBounds(unittest.TestCase):
+    """The ceiling helper fed numbers on purpose, instead of met by coincidence.
+
+    Every gate in :class:`TestProcessExitCodes` waits on a real child, so on a green run the
+    arithmetic that decides *where* those gates sit never executes at all -- the branch only
+    runs on the run that is already failing.  These cases cost microseconds and start no
+    process, and they hold the property the child gates depend on: the exposure in this file is
+    not a child that hangs (the reaper handles that), it is a written bound that quietly widens
+    until nothing is left below the kill to notice.
+    """
+
+    def _measured_as(self, values, check):
+        """Run ``check`` with :data:`CHILD_SECONDS_MEASURED` reading ``values``, then restore."""
+        original = dict(CHILD_SECONDS_MEASURED)
+        CHILD_SECONDS_MEASURED.update(values)
+        try:
+            return check()
+        finally:
+            CHILD_SECONDS_MEASURED.clear()
+            CHILD_SECONDS_MEASURED.update(original)
+
+    def test_a_re_cut_calibration_cannot_lift_a_ceiling_to_the_kill(self):
+        """The phase 15 contended figures, put where an honest re-cut would put them.
+
+        Raising the exit children from their stale 0.52/0.74/0.52 to the 4.17-4.26s they cost
+        today takes every adaptive term past ``2.0 * written``, so the ceiling used to be the
+        doubled written number -- 16s, 24s, 18s, and 24s for ``launch_switches``.  Only the
+        kill is above that, and a bound with a one second margin under the kill is a bound
+        nobody observes.
+        """
+        contended = {"exit_environment": 4.17, "app_flag": 4.17, "exit_bare": 4.26,
+                     "launch_switches": 4.26, "canvas_loaded": 4.94}
+
+        def check():
+            for key, written in (("exit_environment", 8.0), ("exit_bare", 12.0),
+                                 ("app_flag", 9.0), ("launch_switches", 12.0)):
+                ceiling = _child_ceiling_s(key, written)
+                self.assertGreaterEqual(ceiling, written,
+                                        "%s lost its written bound: %.1fs < %.1fs"
+                                        % (key, ceiling, written))
+                self.assertLessEqual(ceiling, CHILD_HANG_ALLOWANCE_S,
+                                     "%s may be lifted to %.1fs, past the 15 seconds section "
+                                     "10.7 gives a GUI child" % (key, ceiling))
+                self.assertLessEqual(ceiling + 5.0, CHILD_LIFETIME_S,
+                                     "%s ceiling %.1fs leaves the kill at %.1fs less than 5s "
+                                     "to be beaten by: a breach would be reported as a killed "
+                                     "process" % (key, ceiling, CHILD_LIFETIME_S))
+        self._measured_as(contended, check)
+
+    def test_a_fast_machine_never_gets_to_tighten_a_written_bound(self):
+        """The other half: the helper may only raise, and never below what is written.
+
+        A ceiling is an upper bound, so a fast box is not a reason to squeeze one -- and the
+        allowance added for the slow box must not become a cap that pulls a written 15s or 20s
+        bound down.
+        """
+        tiny = dict((key, 0.01) for key in CHILD_SECONDS_MEASURED)
+
+        def check():
+            for key, written in (("exit_environment", 8.0), ("exit_bare", 12.0),
+                                 ("app_flag", 9.0), ("launch_switches", 12.0)):
+                self.assertEqual(_child_ceiling_s(key, written), written,
+                                 "%s: a %.2fs measurement must not move the written %.1fs"
+                                 % (key, 0.01, written))
+            self.assertEqual(_child_ceiling_s("launch_switches", 20.0), 20.0,
+                             "a written bound above the allowance stays in force")
+        self._measured_as(tiny, check)
+
+    def test_the_shipped_figures_leave_the_exit_gates_on_their_written_bounds(self):
+        """Recorded, so nobody reads the adaptive term as protection that is not there.
+
+        With the calibration as shipped, ``measured * CHILD_SLOWDOWN_NAMED`` is 3.12/4.44/3.12s
+        for the three exit children -- under their written 8.0/12.0/9.0 -- so those gates are
+        pure wall clock and the raise only fires for ``launch_switches``.
+        """
+        for key, written in (("exit_environment", 8.0), ("exit_bare", 12.0),
+                             ("app_flag", 9.0)):
+            self.assertEqual(_child_ceiling_s(key, written), written,
+                             "%s: the shipped figure was expected to leave the written bound "
+                             "in force" % key)
+        self.assertGreater(_child_ceiling_s("launch_switches", 12.0), 12.0,
+                           "launch_switches is the adaptive branch's only live subject; if "
+                           "that stops being true, this class and the calibration comment "
+                           "both need re-reading")
+
 
 class TestProcessExitCodes(unittest.TestCase):
     """Every way an unattended launch is asked to end, proven in its own process.
@@ -4740,17 +5021,43 @@ class TestProcessExitCodes(unittest.TestCase):
         delay = "150"
         result = _child('exit_environment')
         elapsed = result.elapsed
+        out = result.stdout
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertNotIn("Traceback", result.stdout)
-        # The window really was up for roughly the requested delay: an ignored
-        # switch shows up as a 15s timeout, a switch read as microseconds as a child
-        # that leaves before the window is built.
+        self.assertNotIn("Traceback", out)
+        # Three claims read off the child's own clock, because none of them survives the
+        # parent's stopwatch (see :func:`child_exit_session`): the delay that reached the code
+        # arming the timer, the window being on screen, and the window staying there for as
+        # long as was asked.  ``ticks`` is printed by the same report and deliberately not
+        # gated: a close that arrives on a loop turn already proves the loop turned, and the
+        # probe's own 25ms timer has no ordering promise against the close timer.
+        self.assertEqual(_probe_value(out, "scheduled_ms"), delay,
+                         "the environment asked for %sms and the shell scheduled %r: %s"
+                         % (delay, _probe_value(out, "scheduled_ms"), out[-400:]))
+        self.assertEqual(_probe_value(out, "shown"), "True",
+                         "the launch ended without ever showing a window: %s" % out[-400:])
+        self.assertEqual(_probe_value(out, "visible"), "True",
+                         "the window was shown but never on screen: %s" % out[-400:])
+        open_ms = _probe_value(out, "open_ms")
+        self.assertTrue(open_ms.replace(".", "", 1).isdigit(),
+                        "the child closed without reading its own clock: %r in %s"
+                        % (open_ms, out[-400:]))
+        self.assertGreaterEqual(float(open_ms), float(delay),
+                                "the window was up %sms of the %sms the switch asked for: %s"
+                                % (open_ms, delay, out[-400:]))
+        # The stopwatch bounds stay, for the two things a stopwatch can carry: a switch that is
+        # never applied leaves a child that has to be killed (CHILD_LIFETIME_S, and the ceiling
+        # below is what names it), and a launch that dies on its way in -- a bad interpreter path,
+        # an import that aborts -- comes back without the GUI work the floor asks for.  What a
+        # stopwatch cannot do on this box is separate a 1ms window from a 150ms one: this same
+        # child measured 0.50-0.54s asked to close after 1ms and 2.80-4.45s with the switch at
+        # 150ms, both above the 0.15s floor and both inside the 8s ceiling, and a saturated run
+        # moved the two up together (34.14s and 98.51s) without changing which is which.  The four
+        # gates above are what the claim about the window rests on.
         self.assertLess(elapsed, _child_ceiling_s("exit_environment", 8.0),
-                        _child_slow_message("exit_environment", elapsed, 8.0,
-                                            result.stdout))
+                        _child_slow_message("exit_environment", elapsed, 8.0, out))
         self.assertGreaterEqual(elapsed, int(delay) / 1000.0,
-                                "the child left before its %sms window could exist"
-                                % int(delay))
+                                "the process ended before the GUI could start: %.2fs, %s"
+                                % (elapsed, out[-400:]))
 
     def test_bare_offscreen_launch_closes_itself(self):
         """Section 10.7: an unattended launch must terminate without being told.
@@ -4768,10 +5075,16 @@ class TestProcessExitCodes(unittest.TestCase):
         self.assertNotIn("Traceback", result.stdout)
         self.assertLess(elapsed, _child_ceiling_s("exit_bare", 12.0),
                         _child_slow_message("exit_bare", elapsed, 12.0, result.stdout))
-        # The default is the documented one, not an accident of timing.
+        # What this bound carries, and what it does not.  A bare launch measures 2.9-4.2s on
+        # this box and an interpreter that never reaches the GUI still takes 0.37-0.54s, so
+        # 0.35s cannot show that UNATTENDED_EXIT_MS was the value used -- it shows that the
+        # process ran the GUI path rather than aborting out of it.  The default itself is
+        # pinned where its inputs are controllable, in
+        # :meth:`TestAppSurface.test_exit_after_prefers_the_flag_then_the_environment`, and the
+        # 10.7 hang this case exists for is bounded by the ceiling above.
         self.assertGreaterEqual(elapsed,
                                 app_module.UNATTENDED_EXIT_MS / 1000.0,
-                                "the unattended default did not apply: %.2fs, %s"
+                                "the process ended before the GUI could start: %.2fs, %s"
                                 % (elapsed, result.stdout[-400:]))
 
     def test_the_app_module_flag_closes_the_process_itself(self):
@@ -4794,8 +5107,16 @@ class TestProcessExitCodes(unittest.TestCase):
         self.assertLess(elapsed, _child_ceiling_s("app_flag", flag_ceiling),
                         _child_slow_message("app_flag", elapsed, flag_ceiling,
                                             result.stdout))
+        # 0.15s is a floor on the process, not on the window: an interpreter that starts and
+        # gives up takes 0.37-0.54s here, so this cannot separate --exit-after 150 from the
+        # 350ms unattended default -- which is why the flag's own precedence, clamp and junk
+        # handling are proved in :meth:`TestAppSurface.test_exit_after_prefers_the_flag_then_the_environment`,
+        # where the inputs are controlled, and the window lifetime is proved with the child's
+        # own clock in :meth:`test_environment_switch_closes_an_empty_window`.  What only this
+        # child can say is that ``python -m atreeviewer.app --exit-after`` is a real start that
+        # ends by itself, with the unknown argument reported and ignored.
         self.assertGreaterEqual(elapsed, 0.15,
-                                "the child ended before its 150ms window existed")
+                                "the process ended before the GUI could start")
 
     def test_module_entry_forwards_the_launch_switches_it_accepts(self):
         """What ``python -m atreeviewer`` hands to the shell, and what it still owes.
@@ -4925,6 +5246,13 @@ class TestProcessExitCodes(unittest.TestCase):
         self.assertLess(result.elapsed, _child_ceiling_s("launch_switches", 12.0),
                         _child_slow_message("launch_switches", result.elapsed, 12.0,
                                             result.stdout))
+        # Read that bound as 15.0s rather than the 24.0s the formula produced before
+        # CHILD_HANG_ALLOWANCE_S: this is the one gate whose ceiling the adaptive branch
+        # actually moves (the measured 4.26 x 6.0 saturates against 2 x 12.0), and 24.0s sits
+        # one second under the reaper kill.  A launch of this child that took 20 seconds --
+        # 4.5x the 4.59s it measures here -- passed, and only a child that never closed at all
+        # reached the bound, as a killed process rather than as the named breach this helper is
+        # written to print.
 
     def test_run_gui_reports_a_missing_controller_with_its_own_code(self):
         code = (
@@ -4981,14 +5309,20 @@ def main() -> int:
 #: Set to 2 for a normal run, 1 when only the timing summary matters.
 VERBOSITY = 2
 #: The deterministic half of this suite's ceiling, in seconds: the in process tests plus the
-#: children that never touch a GPU.  CONTRACT.md section 10.8 pays the two UI suites 16 s
-#: of the 45 s default run together (phase 8 re-cut: core 4 s, render 4 s, ui 16 s, cli
-#: 16 s, static 3 s, steps 2 s; requirement 8.2's ceiling for the whole default run is 60
-#: s).  ``test_ui_docks`` holds itself to 3.4 s of that, which leaves 12.6 s here -- more
-#: than the 9.00 s this file's own ceiling can reach, because the two module wall clocks
-#: also carry interpreter start and the PySide6 import, which the numbers below do not
-#: count.  The phase 7 delivery measured 11.54 s + 3.48 s = 15.01 s on merged main, which
-#: is what the 16 s slice was cut against.
+#: children that never touch a GPU.  CONTRACT.md section 10.8 pays the two UI suites 11 s of the
+#: 45 s default run (the d1c86f9 re-cut, restated in 10.26 and binding since: core 4 s,
+#: render 4 s, ui 11 s, cli 20 s, static 3 s, steps 3 s; requirement 8.2's ceiling for the whole
+#: default run is 60 s).  ``test_ui_docks`` holds itself to 3.8 s of that -- the figure phase 12
+#: re-cut from its own 40 run distribution -- which leaves 7.2 s here, and the honest reading of
+#: the number below is that it can exceed that share: ``TIME_BUDGET_S`` plus a fully spent
+#: :data:`GPU_CHILD_ALLOWANCE_S` is 9.00 s.  The gap is not a licence.  It is paid for by the two
+#: module wall clocks also carrying interpreter start and the PySide6 import, which the child
+#: figures below do not count, and it is only reachable on a box whose canvas child ran 2.5 s
+#: over a bare launch; the runs on the record page put the whole ui group at 9.41 s of its 11 s
+#: slice with this suite at 6.5-7.2 s.  A run that needs the allowance *and* the base is a run
+#: that has to say so, the way :func:`_print_timing` already prints both halves.
+#: The phase 7 delivery measured 11.54 s + 3.48 s = 15.01 s on merged main, which is what the
+#: retired 16 s slice was cut against.
 TIME_BUDGET_S = 6.5
 #: The one component of this suite's cost that is not stable: the loaded child waits for the
 #: driver's first presenting frame, measured at 1.9 to 3.0 s on this machine.  Instead of
