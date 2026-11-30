@@ -937,6 +937,13 @@ def transform_for(resource: Any, node: int, cluster: int) -> np.ndarray:
     drew the geometry under the instance matrix it was never meant to inherit.
     The call site reports ``last_error`` and keeps the identity, so the failure is
     loud where it can be seen and never silently misplaced on screen.
+
+    The node transform follows the same rule. A ``None`` is the documented "this
+    node has no instance" answer and means the origin, and ``(4,4)`` plus ``(3,4)``
+    are the shapes core produces; an exception, a non numeric value or any other
+    shape raises instead of falling back to the identity, because an identity here
+    draws a part at the world origin, which looks exactly like a part that belongs
+    there.
     """
     try:
         space = str(resource.cluster_space(cluster))
@@ -952,11 +959,25 @@ def transform_for(resource: Any, node: int, cluster: int) -> np.ndarray:
     matrix = np.eye(4, dtype=np.float32)
     try:
         value = resource.node_transform(node)
-    except Exception:
-        return matrix
+    except GeometryUploadError:
+        raise
+    except Exception as exc:
+        raise GeometryUploadError(
+            "node %d has no readable transform (%s), so a part space cluster cannot be "
+            "placed" % (int(node), _one_line(exc))
+        ) from exc
     if value is None:
+        # The one documented "no transform" answer: core returns identity for a node
+        # without an instance, and a table that has no transform column hands back None.
+        # Absent placement is the origin, so this is a rule rather than a guess.
         return matrix
-    array = np.asarray(value, np.float32)
+    try:
+        array = np.asarray(value, np.float32)
+    except (TypeError, ValueError) as exc:
+        raise GeometryUploadError(
+            "node %d returned a transform that is not numeric (%s)"
+            % (int(node), _one_line(exc))
+        ) from exc
     if array.shape == (4, 4):
         return np.ascontiguousarray(array)
     if array.shape == (3, 4):
@@ -964,5 +985,6 @@ def transform_for(resource: Any, node: int, cluster: int) -> np.ndarray:
         matrix[3, 3] = 1.0
         return matrix
     raise GeometryUploadError(
-        "node_transform returned %s, expected (4,4) or (3,4)" % (array.shape,)
+        "node %d returned a %s transform, expected (4,4) or (3,4)"
+        % (int(node), array.shape)
     )
