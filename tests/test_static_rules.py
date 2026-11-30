@@ -61,6 +61,14 @@ FROZEN_FRAME_GAPS = ("4.5", "6", "7.1", "8.1")
 #: The rows 10.21 allows the CLI to answer only partly, for the same reason.
 FROZEN_CLI_GAPS = ("1", "4.4", "7.1")
 
+#: The tier column 10.21 ratifies. ``delivered`` means every case the row cites runs
+#: inside ``python -m tests.selftest`` as delivered; ``delivered + full`` means the row
+#: says out loud which of its cited cases only run under ``--full``. The claim is not
+#: trusted: the row below is compared with the skip decorators read off the cited cases
+#: themselves, because 10.23 rules that a gate nobody feeds is not evidence.
+FROZEN_TIER_UNIVERSE = ("delivered", "delivered + full")
+FROZEN_FULL_TIER_ROWS = ("4.2",)
+
 #: How many distinct member names of each owner universe each CLI module may mention
 #: today. protocol.py is the grammar authority and is exempt. A larger number, or a new
 #: (file, universe) pair, fails: that is the "cannot grow" half of ruling 10.21. Lower
@@ -322,13 +330,57 @@ def _test_file(test_id: str) -> str:
     raise AssertionError("test id %r is not Class.method or module.Class.method" % test_id)
 
 
+_CLASS_METHOD_CACHE: dict = {}
+
+
 def _class_methods(path: str) -> dict:
-    tree = _tree(path)
-    return {
-        node.name: {child.name for child in node.body if isinstance(child, ast.FunctionDef)}
-        for node in tree.body
-        if isinstance(node, ast.ClassDef)
-    }
+    """Class name to method name set for one module, memoised per path.
+
+    The rules below call this once per cited test id, and the tree itself is already
+    cached in ``_tree``, so the only cost left is walking it.  Memoising the walk keeps
+    the tier column free: 10.8 pays the static group 3 s and this suite is most of it.
+    """
+    if path not in _CLASS_METHOD_CACHE:
+        tree = _tree(path)
+        _CLASS_METHOD_CACHE[path] = {
+            node.name: {child.name for child in node.body if isinstance(child, ast.FunctionDef)}
+            for node in tree.body
+            if isinstance(node, ast.ClassDef)
+        }
+    return _CLASS_METHOD_CACHE[path]
+
+
+_GATE_CACHE: dict = {}
+
+
+def _gate_labels(path: str, class_name: str, method: str) -> tuple:
+    """Which tiers a cited case is gated out of, read off its own decorators.
+
+    ``full`` means the case only runs under ``--full``, ``quick`` means ``--quick``
+    drops it, ``skip`` means some other conditional skip the tier column does not
+    claim.  Class level decorators count, because they gate every method in the class.
+    """
+    key = (path, class_name, method)
+    if key in _GATE_CACHE:
+        return _GATE_CACHE[key]
+    decorators = []
+    for node in _class_nodes(path, class_name):
+        decorators.extend(node.decorator_list)
+        for child in node.body:
+            if isinstance(child, ast.FunctionDef) and child.name == method:
+                decorators.extend(child.decorator_list)
+    labels = []
+    for decorator in decorators:
+        dump = ast.dump(decorator)
+        if "skipUnless" in dump and "FULL" in dump:
+            labels.append("full")
+        elif "skipIf" in dump and "SKIP_ASSETS" in dump:
+            labels.append("quick")
+        elif "skipIf" in dump or "skipUnless" in dump:
+            labels.append("skip")
+    found = tuple(sorted(set(labels)))
+    _GATE_CACHE[key] = found
+    return found
 
 
 def _frame_universe():
@@ -405,12 +457,26 @@ def _citation_is_live(citation: str) -> bool:
     return False
 
 
+def _tier_cell(requirement: str) -> str:
+    """The tier column 10.21 ratifies: which run this row's proof needs."""
+    entry = REQUIREMENT_TIERS.get(requirement)
+    if not entry:
+        return "delivered"
+    label, full_cases = str(entry[0]), tuple(entry[1])
+    return "%s (%d cited %s)" % (
+        label,
+        len(full_cases),
+        "case runs in --full only" if len(full_cases) == 1 else "cases run in --full only",
+    )
+
+
 def _matrix_row(requirement: str, statement: str, commands, tests, frames, status: str) -> str:
-    return "| %s | %s | %s | %s | %s | %s |" % (
+    return "| %s | %s | %s | %s | %s | %s | %s |" % (
         requirement,
         statement,
         _verbs_cell(commands),
         _tests_cell(tests),
+        _tier_cell(requirement),
         _frames_cell(frames),
         status,
     )
@@ -431,6 +497,7 @@ REQUIRED_REQUIREMENTS = _MAP["REQUIRED_REQUIREMENTS"]
 UNMAPPED_COMMANDS = _MAP["UNMAPPED_COMMANDS"]
 REQUIREMENT_GAPS = _MAP["REQUIREMENT_GAPS"]
 REQUIREMENT_FRAMES = _MAP["REQUIREMENT_FRAMES"]
+REQUIREMENT_TIERS = _MAP["REQUIREMENT_TIERS"]
 ACCEPTANCE_IN_FLIGHT = _MAP["ACCEPTANCE_IN_FLIGHT"]
 
 
@@ -450,6 +517,7 @@ class RequirementMatrixTest(unittest.TestCase):
             "UNMAPPED_COMMANDS",
             "REQUIREMENT_GAPS",
             "REQUIREMENT_FRAMES",
+            "REQUIREMENT_TIERS",
             "ACCEPTANCE_IN_FLIGHT",
         ):
             self.assertIn(name, _MAP, "test_cli_end_to_end.py no longer defines %s as a literal" % name)
@@ -492,9 +560,33 @@ class RequirementMatrixTest(unittest.TestCase):
 
     def test_every_row_names_a_live_test(self):
         live = 0
+        delivered_rows = 0
+        full_rows = 0
         for row in REQUIREMENT_MAP:
             tests = tuple(row["tests"])
             self.assertTrue(tests, "row %s has no test, which is the gap 10.21 is about" % row["req"])
+            entry = REQUIREMENT_TIERS.get(str(row["req"]))
+            tier = str(entry[0]) if entry else "delivered"
+            tier_full = tuple(entry[1]) if entry else ()
+            self.assertIn(
+                tier,
+                FROZEN_TIER_UNIVERSE,
+                "row %s claims tier %s, which is not one of %s"
+                % (row["req"], tier, ", ".join(FROZEN_TIER_UNIVERSE)),
+            )
+            for test_id in tier_full:
+                self.assertIn(
+                    test_id,
+                    tests,
+                    "row %s names %s as --full evidence it does not cite" % (row["req"], test_id),
+                )
+            self.assertEqual(
+                tier,
+                "delivered + full" if tier_full else "delivered",
+                "row %s lists %d --full only cases and still claims %s"
+                % (row["req"], len(tier_full), tier),
+            )
+            in_delivered = 0
             for test_id in tests:
                 path = _test_file(test_id)
                 self.assertTrue(os.path.isfile(path), "row %s cites %s, whose file is not here" % (row["req"], test_id))
@@ -506,8 +598,44 @@ class RequirementMatrixTest(unittest.TestCase):
                 )
                 self.assertIn(method, methods, "row %s cites %s, which has no such method" % (row["req"], test_id))
                 self.assertTrue(method.startswith("test"), "%s is not a test method" % test_id)
+                gates = _gate_labels(path, klass, method)
+                self.assertEqual(
+                    test_id in tier_full,
+                    "full" in gates,
+                    "row %s and the gate on %s disagree: the decorator says %s, the tier column says %s. "
+                    "10.23: a claim about what runs is only evidence when the gate that decides it is read "
+                    "from the code that carries it" % (row["req"], test_id, "/".join(gates) or "no gate", tier),
+                )
+                if "full" not in gates:
+                    in_delivered += 1
                 live += 1
-        print("requirement map: %d cited tests resolve to live methods" % live)
+            self.assertGreater(
+                in_delivered,
+                0,
+                "row %s cites no case that runs in the delivered default tier, which is the row 10.21 "
+                "refuses to call complete" % row["req"],
+            )
+            if tier_full:
+                full_rows += 1
+            else:
+                delivered_rows += 1
+        self.assertEqual(
+            sorted(REQUIREMENT_TIERS),
+            sorted(FROZEN_FULL_TIER_ROWS),
+            "the rows that need --full changed: they are %s, this file pins %s"
+            % (sorted(REQUIREMENT_TIERS), sorted(FROZEN_FULL_TIER_ROWS)),
+        )
+        print(
+            "requirement map: %d cited tests resolve to live methods, %d rows are proven in the "
+            "delivered default tier alone, %d row%s names its --full only cases (%s)"
+            % (
+                live,
+                delivered_rows,
+                full_rows,
+                "" if full_rows == 1 else "s",
+                ", ".join(sorted(FROZEN_FULL_TIER_ROWS)),
+            )
+        )
 
     def test_a_mapped_verb_is_actually_sent_where_the_row_points(self):
         """A row is only real if its own test sends the verb, not merely names it."""
@@ -704,9 +832,9 @@ class RequirementMatrixTest(unittest.TestCase):
             if not line.strip().startswith("|"):
                 continue
             cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-            if len(cells) < 6 or cells[0] not in ACCEPTANCE_IN_FLIGHT:
+            if len(cells) < 7 or cells[0] not in ACCEPTANCE_IN_FLIGHT:
                 continue
-            self.assertEqual(cells[5], "in flight", "README row %s is labelled %s while it is in flight" % (cells[0], cells[5]))
+            self.assertEqual(cells[6], "in flight", "README row %s is labelled %s while it is in flight" % (cells[0], cells[6]))
 
 
 class OwnershipBoundaryTest(unittest.TestCase):
@@ -1085,12 +1213,19 @@ class EmptySessionFrameRuleTest(unittest.TestCase):
             self.assertIn(key, keys, "the frame payload lost %r, which requirement 1's evidence reads" % key)
 
 
+_CLASS_NODE_CACHE: dict = {}
+
+
 def _class_nodes(path: str, class_name: str) -> list:
-    return [
-        node
-        for node in ast.walk(_tree(path))
-        if isinstance(node, ast.ClassDef) and node.name == class_name
-    ]
+    """Every class node of that name in the file, memoised; callers only read."""
+    key = (path, class_name)
+    if key not in _CLASS_NODE_CACHE:
+        _CLASS_NODE_CACHE[key] = [
+            node
+            for node in ast.walk(_tree(path))
+            if isinstance(node, ast.ClassDef) and node.name == class_name
+        ]
+    return _CLASS_NODE_CACHE[key]
 
 
 def _class_attribute(path: str, class_name: str, name: str):

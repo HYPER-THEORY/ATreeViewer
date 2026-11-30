@@ -423,12 +423,33 @@ REQUIREMENT_FRAMES: dict = {
     "8.2": ("11_saved_render_image",),
 }
 
+#: Which run a row's proof needs. Ruling 10.21, phase 8 ratification: "a row is not
+#: complete unless it names a case that runs in the delivered default tier, so the map
+#: carries a frame column and a tier column". A row absent here is fully proven inside
+#: ``python -m tests.selftest`` as delivered. A row listed here names the cited cases
+#: that only run under ``--full``, so the row says what it needs instead of reading as
+#: covered. Ruling 10.23 is why this is data and not prose:
+#: ``tests/test_static_rules.py`` re-reads the skip decorators on every cited case and
+#: fails if the claim and the gate disagree in either direction.
+REQUIREMENT_TIERS: dict = {
+    "4.2": (
+        "delivered + full",
+        (
+            "test_cli_vram_pressure.FullSelectionPressureTest.test_selecting_every_node_states_its_limit_and_the_session_recovers",
+            "test_cli_vram_pressure.FullSelectionEvictionTest.test_every_node_of_the_asset_evicts_and_the_scene_still_clears_to_the_gradient",
+            "test_cli_vram_pressure.EvictionChurnSurvivalTest.test_rotating_selections_under_a_256_kib_ceiling_keep_the_child_alive",
+        ),
+    ),
+}
+
 #: Rows whose acceptance evidence is not complete on this branch. Ruling 10.20 splits
-#: ownership: dev2 proved the render half, dev3 owes the ui half. A row listed here is
-#: reported as in flight in README and can never be counted as proven by a frame alone.
+#: ownership: dev2 proved the render half, dev3 owes the ui half. 10.22 then ruled the
+#: empty session a renderable state and named the refusal as the bug, which is what the
+#: cli half of these two rows delivers. A row listed here is reported as in flight in
+#: README and can never be counted as proven by a frame alone.
 ACCEPTANCE_IN_FLIGHT: dict = {
-    "1": "dev3, contract 10.20: the CLI half landed in phase 8, where test_cli_empty_session.EmptySessionWireTest.test_the_wire_refuses_data_verbs_and_answers_frame_verbs draws 1280x800 from a session with no asset across the real --json-stdio boundary and EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row measures that png row by row, and tools/visual_acceptance.py now writes 01_empty_viewport from a presented frame (measured on this tree: the widget grab is 1280x701, top row (189, 195, 199), bottom row (44, 62, 80), within one lsb of the contract ramp); what is still owed is the ui half -- no ui test names the gradient the live window presents, and two cases in tests/test_ui_app.py still assert the frameless posture phase 8 replaced",
-    "4.3": "dev3, contract 10.20: the gradient behind an empty draw list is proven render-side by EmptyViewportFrameTest.test_the_frame_after_the_last_geometry_is_pure_gradient in tests/test_render_channels.py and, since phase 8, CLI-side by EmptySessionFrameTest.test_the_ui_door_returns_the_same_frame_as_the_verb, which shows the facade method the viewport tab calls answers the same frame the render verb does, plus PixelEvidenceTest.test_background_gradient_and_geometry; the live window shows it when the acceptance tool grabs it, and the ui side that asserts it in a test is being fixed on dev/3",
+    "1": "dev3, contracts 10.20 and 10.22: the CLI half landed in phase 8, where test_cli_empty_session.EmptySessionWireTest.test_the_wire_refuses_data_verbs_and_answers_frame_verbs draws 1280x800 from a session with no asset across the real --json-stdio boundary and EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row measures that png row by row, and tools/visual_acceptance.py now writes 01_empty_viewport from a presented frame (measured on this tree: the widget grab is 1280x701, top row (189, 195, 199), bottom row (44, 62, 80), within one lsb of the contract ramp); what is still owed is the ui half -- no ui test names the gradient the live window presents, and two cases in tests/test_ui_app.py still assert the frameless posture phase 8 replaced, which 10.22 says has to become the empty session producing the gradient frame and then standing down on the 400 ms idle budget",
+    "4.3": "dev3, contracts 10.20 and 10.22: the gradient behind an empty draw list is proven render-side by EmptyViewportFrameTest.test_the_frame_after_the_last_geometry_is_pure_gradient in tests/test_render_channels.py and, since phase 8, CLI-side by EmptySessionFrameTest.test_the_ui_door_returns_the_same_frame_as_the_verb, which shows the facade method the viewport tab calls answers the same frame the render verb does, plus PixelEvidenceTest.test_background_gradient_and_geometry; the live window shows it when the acceptance tool grabs it, and the ui side that asserts it in a test is being fixed on dev/3",
 }
 
 
