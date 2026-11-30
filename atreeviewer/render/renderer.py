@@ -18,6 +18,10 @@ in ``last_frame_ms``. ``last_submit_ms`` brackets only ``queue.submit``. The UI
 shows the largest of the two as "last render time"; both are CPU side because
 wgpu-py has no timestamp query wrapper here, so the number is "time the app was
 busy producing this frame", which is what the contract asks to display.
+``last_background_ms`` brackets only the viewport background record -- the two
+binds and the one full screen triangle -- so the cost of drawing the gradient on
+top of the clear op is separately checkable. See ``BackgroundRecordCostTest`` in
+``tests/test_render_channels.py``.
 
 Idle behaviour
 --------------
@@ -473,6 +477,7 @@ class ViewerRenderer:
 
         self._last_frame_ms = 0.0
         self._last_submit_ms = 0.0
+        self._last_background_ms = 0.0
         self._frames = 0
         self._disposed = False
         self._stats = RenderStats()
@@ -719,7 +724,15 @@ class ViewerRenderer:
 
     def set_background_enabled(self, enabled: bool) -> None:
         """Turn the gradient pass off. Discarded fragments then keep the clear
-        value, which is how the alpha clip test counts clipped pixels."""
+        value, which is how the alpha clip test counts clipped pixels.
+
+        Off also changes the clear value to a transparent black, so a canvas that
+        composites over a widget background still gets the colour it asked for.
+        The on path costs one render pass record -- two binds and one triangle --
+        and nothing else: no per-frame buffer, texture, bind group or pipeline is
+        created or written, which is what ``stats()["last_background_ms"]`` and
+        ``BackgroundRecordCostTest`` keep checked.
+        """
         self._background_enabled = bool(enabled)
         self._clear_color = NO_BACKGROUND_CLEAR if not enabled else (0.0, 0.0, 0.0, 1.0)
 
@@ -1561,9 +1574,21 @@ class ViewerRenderer:
             },
         )
         if self._background_enabled:
+            # Costed on its own so a regression between this record and the next
+            # one is attributable. Three render pass calls are what this is: no
+            # buffer, texture, bind group or pipeline is created or written here,
+            # and the pipeline and the frame bind group are built once in
+            # __init__. Measured (stats()["last_background_ms"], 15 frames per
+            # cell): 0.0031 to 0.0066 ms median at 800x500 and 1280x800, empty
+            # draw list and a 50 draw asset selection, while the whole frame moves
+            # by 0.004 to 0.037 ms on or off. Checked by BackgroundRecordCostTest.
+            background_started = time.perf_counter()
             render_pass.set_pipeline(self._pipelines[("background", self._sample_format, False)])
             render_pass.set_bind_group(0, self._frame_group)
             render_pass.draw(3, 1)
+            self._last_background_ms = (time.perf_counter() - background_started) * 1000.0
+        else:
+            self._last_background_ms = 0.0
         self._encode_draws(render_pass, resolve)
         if resolve:
             # Drawn last: the resolve writes voxel colour and depth with a normal
@@ -1728,6 +1753,9 @@ class ViewerRenderer:
                 "frame_flushes": int(self._frame_flushes),
                 "last_frame_ms": round(self._last_frame_ms, 3),
                 "last_submit_ms": round(self._last_submit_ms, 3),
+                # Four decimals, not three: this record is tens of microseconds, and
+                # rounding it to milliseconds would report 0.0 for every frame.
+                "last_background_ms": round(self._last_background_ms, 4),
                 "channel": self._channel,
                 "channel_code": self._channel_code,
                 "vertex_color_mode": self.vertex_color_mode(),

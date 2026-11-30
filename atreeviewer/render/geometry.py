@@ -134,6 +134,18 @@ class GpuGeometry:
         for buffer in (self.vertex_buffer, self.index_buffer, self.voxel_buffer):
             if buffer is None:
                 continue
+            # Deliberate: the guard stays per buffer, and it is not decoration.
+            # Measured on wgpu-py 0.33.0 (native): ``destroy()`` twice is a silent
+            # no-op and ``destroy()`` while mapped is fine, but the calls a teardown
+            # sits next to are not -- ``unmap()`` on a buffer that is not currently
+            # mapped raises ``RuntimeError("Can only unmap a buffer if its currently
+            # mapped.")``, ``unmap()`` or ``map_sync()`` after ``destroy()`` raises
+            # ``GPUValidationError``, and there is no ``destroyed`` attribute to test
+            # first. So a teardown that raises part way through this loop leaves
+            # ``vertex_buffer`` pointing at a destroyed buffer while the entry still
+            # reads as uploaded, and the next frame that names it in a submit aborts
+            # the process inside ``wgpuQueueSubmit`` -- the uncatchable panic above.
+            # Dropping this ``except`` trades a swallowed cleanup error for a crash.
             try:
                 buffer.destroy()
             except Exception:
