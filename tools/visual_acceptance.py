@@ -67,8 +67,21 @@ differently are not regressions, and a viewport that stopped drawing, a panel th
 lost its text or a theme that changed colour is.  The archive only changes when the
 operator asks for it with ``--update-baseline``, so a run can never make its own
 reference wrong and then match it.  A run that took a subset shot with no archive
-for it says so in check ``90`` instead of passing quietly.  The self test does not
+for it says so in check ``90`` instead of passing quietly.  A red check fails the run:
+every ``self.check`` in this tool is an assertion, so any one of them leaving the manifest
+unhappy turns the exit code into ``EXIT_CAPTURE_FAILED`` rather than a printed warning.
+The self test does not
 run this tool (section 10.13) and this section does not change that.
+
+The window this tool builds is not allowed to be the product's memory
+---------------------------------------------------------------------
+``MainWindow`` persists the dock arrangement as soon as it registers its tabs, and the
+store it persists to is the product's own unless the caller hands it another one.  This
+tool therefore builds its window on a scratch :class:`QSettings` scope
+(:data:`SCRATCH_SETTINGS_ORG`), removes that scope on the way out, and compares the key
+list of the *product* scope before and after: check ``91`` fails, and the run exits non
+zero, if a single key appeared there.  Without that wiring every acceptance run quietly
+replaced the dock layout of whoever is developing the product.
 """
 
 from __future__ import annotations
@@ -120,15 +133,19 @@ DEFAULT_ASSET_NAME = "Tree_Yoshino_Cherry_01_D.atree"
 #: that a test can regenerate is not an archive.  This directory is committed next to the
 #: tool that owns it, and the only thing that writes into it is ``--update-baseline``.
 BASELINE_DIR = os.path.join(REPO_ROOT, "tools", "pixel_baseline")
+
 #: The subset that is compared, by shot id rather than by file name: the file names carry
 #: a run sequence prefix (``31_09_material_editor.png``) which moves as soon as a step is
 #: added, and the id does not.  Four shots, chosen for the four things a pixel can prove
 #: about this product and nothing else: an empty viewport that has to be a real frame
 #: rather than black (section 10.20), the same viewport holding the model after a load, a
 #: text panel that has to keep its wording to one string per control (section 10.21), and
-#: the whole docked window, which is the only shot that shows every panel at once.
+#: the hierarchy dock at its default framing -- the panel whose label rule is the product's
+#: most argued-about number, and the only one of the four that shows a dock rather than a
+#: canvas.  Every one of them is a panel level grab, for the reason recorded under
+#: :data:`BASELINE_MAX_MEAN_ABS`: a window level grab is not reproducible.
 BASELINE_SUBSET = ("01_empty_viewport", "02_viewport_after_load",
-                   "09_material_editor", "10_layout_tabs")
+                   "02_hierarchy_tab", "09_material_editor")
 #: A channel difference at or below this is not a visible change: it is font hinting,
 #: subpixel antialiasing, and the handful of pixels that carry live text (a frame counter,
 #: a clock) between two runs of the *same* build.
@@ -146,11 +163,55 @@ BASELINE_MAX_SHIFT_RATIO = 0.002
 #: most 0.012; this is forty times that, and a uniform eleven level shift of a viewport
 #: (the all black case against the empty gradient) measures 11.2 and is refused.
 BASELINE_MAX_MEAN_ABS = 0.5
+#: Why the whole-window shot (``10_layout_tabs``) is deliberately not in the subset, even
+#: though it is the only picture that shows every panel at once: it is not reproducible on
+#: a real desktop, for two reasons that are both honest and both measured.  The grab
+#: carries the viewport HUD, whose ``RENDER x.xx ms`` digits follow the machine -- two runs
+#: of one build in one configuration differ by 0.291 per cent of its pixels (9 120 of
+#: 3 136 000), all of them inside the 44 device pixel band the card sits in, while the
+#: panel level shots stay between 0.000 and 0.010 per cent.  And it carries the accent rule
+#: under the tool bar, which is drawn only while the window is the active one, so a run
+#: started with another window holding focus differs from one that did not.  A reference
+#: that fails on a clean re-run of the build it was recorded from is worse than no
+#: reference: it teaches everyone to ignore the tool.  ``03_hierarchy_tab`` replaces it as
+#: the fourth shot, because it is the panel level picture of the dock whose label rule is
+#: the product's most argued-about number, and it holds still.
 #: Sample stride for the pure Python fallback.  numpy compares a whole window in
 #: milliseconds; without it this walks every fourth pixel of every fourth row, which is
 #: 169 thousand samples of a 2240x1206 grab and agrees with the full pass to three decimal
 #: places (0.7835 against 0.7848 mean, 0.008869 against 0.008884 shifted).
 BASELINE_FALLBACK_STRIDE = 4
+
+#: Org/app pair of the dock store this tool hands the window.  ``DockManager.persist()``
+#: runs while the window registers its tabs, and with no settings argument it writes the
+#: product's own scope (atreeviewer/ui/dock_manager.py:31-32, :462-473): an acceptance run
+#: would then replace a person's saved dock arrangement with this tool's throwaway layout,
+#: on every platform, every time.  A named scratch scope keeps the run read-only with
+#: respect to user state, and it is cleared on the way out rather than left behind.
+SCRATCH_SETTINGS_ORG = "ATreeViewerAcceptanceScratch"
+SCRATCH_SETTINGS_APP = "ATreeViewerAcceptanceScratch"
+
+
+def _product_dock_keys() -> list:
+    """Keys sitting in the product's own dock scope, read only, sorted.
+
+    The org/app pair is taken from ``dock_manager`` itself rather than repeated here, so
+    the isolation claim below follows the product if it ever renames its store; the
+    literals are only the fallback for a run where the import is not available.
+    """
+    try:
+        from PySide6.QtCore import QSettings
+    except Exception:
+        return []
+    try:
+        from atreeviewer.ui import dock_manager
+        org, app = str(dock_manager._ORG), str(dock_manager._APP)
+    except Exception:
+        org, app = "ATreeViewer", "ATreeViewer"
+    try:
+        return sorted(str(key) for key in QSettings(org, app).allKeys())
+    except Exception:
+        return []
 
 
 def read_rgb(path: str):
@@ -707,6 +768,11 @@ class Capture:
         # argument set) has to keep working with the shipped defaults instead of raising
         # on a namespace the caller owns.
         self.baseline_dir = os.path.abspath(getattr(args, "baseline_dir", BASELINE_DIR))
+        #: The window's dock store.  Built where it is used (``open_window``), because it
+        #: needs a live QApplication, and cleared in ``finish``.
+        self.scratch_settings = None
+        #: Product dock keys seen before the window was built, for the isolation check.
+        self.dock_keys_before = []
         subset = getattr(args, "baseline_subset", ",".join(BASELINE_SUBSET))
         self.baseline_subset = tuple(part.strip() for part in str(subset).split(",")
                                      if part.strip())
@@ -1205,8 +1271,16 @@ class Capture:
             env["reason"] = "no controller could be built"
             return EXIT_NO_ENVIRONMENT
         self.controller = controller
+        from PySide6.QtCore import QSettings
+        # Read before the window exists: whatever the run itself writes to the product
+        # scope has to be measurable as a difference, not guessed at afterwards.
+        self.dock_keys_before = _product_dock_keys()
+        self.scratch_settings = QSettings(SCRATCH_SETTINGS_ORG,
+                                          SCRATCH_SETTINGS_APP)
+        self.scratch_settings.clear()
         self.window = app_module.make_window(controller, int(self.args.width),
                                              int(self.args.height),
+                                             settings=self.scratch_settings,
                                              restore_layout=False)
         self.manifest["theme"] = self.theme_audit()
         theme = self.manifest["theme"]
@@ -2799,6 +2873,18 @@ class Capture:
         if failed:
             return EXIT_CAPTURE_FAILED
         self.baseline_verdict()
+        # A check is an assertion, not a note, so it has to be able to fail the run: a
+        # baseline that prints FAIL and exits 0 is a baseline nobody can use as a gate.
+        # Observations that are not assertions go through ``note``/``missing`` and never
+        # reach this list.
+        failed_checks = [item for item in self.manifest["checks"]
+                         if not item["ok"]]
+        if failed_checks:
+            print("visual_acceptance: %d check(s) failed: %s"
+                  % (len(failed_checks),
+                     ", ".join(str(item["name"])
+                               for item in failed_checks[:8])))
+            return EXIT_CAPTURE_FAILED
         return EXIT_OK
 
     def _wanted_steps(self) -> set:
@@ -2849,6 +2935,39 @@ class Capture:
             "visible_tops_after": int(after_visible),
             "alive_tops_after": int(after_alive),
         }
+        # The tool must leave no trace in the store a person's real dock arrangement
+        # lives in.  This is a measured claim, not a comment: the scratch scope has to come
+        # back empty and the product scope has to hold no key that was absent before the
+        # window was built.  A run that fails that is a run that overwrote someone's
+        # layout, so it is reported as a failure even when every shot came out right.
+        scratch_left, new_keys = [], []
+        try:
+            if self.scratch_settings is not None:
+                self.scratch_settings.remove()
+                self.scratch_settings.sync()
+                scratch_left = sorted(str(key)
+                                      for key in self.scratch_settings.allKeys())
+        except Exception as exc:
+            self.manifest["errors"].append({"teardown":
+                                            "scratch settings: %s" % exc})
+        try:
+            before = set(self.dock_keys_before)
+            new_keys = sorted(set(_product_dock_keys()) - before)
+        except Exception as exc:  # pragma: no cover - defensive
+            self.manifest["errors"].append({"teardown":
+                                            "dock key read: %s" % exc})
+        self.manifest["teardown"]["scratch_dock_keys_left"] = scratch_left
+        self.manifest["teardown"]["product_dock_keys_new"] = new_keys
+        self.manifest["teardown"]["product_dock_keys_before"] = len(
+            self.dock_keys_before)
+        isolated = not scratch_left and not new_keys
+        self.check("91 the run wrote nothing to the product dock store",
+                   isolated,
+                   "scratch keys left %r, new product keys %r (scope had %d keys "
+                   "before the window)" % (scratch_left, new_keys,
+                                           len(self.dock_keys_before)))
+        if not isolated and code == EXIT_OK:
+            code = EXIT_CAPTURE_FAILED
         self.manifest["budget"]["used_s"] = round(self.deadline.used_s(), 2)
         self.manifest["budget"]["exceeded"] = bool(self.deadline.expired())
         ok_shots = [shot for shot in self.manifest["shots"] if shot.get("ok")]
