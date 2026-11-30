@@ -343,6 +343,21 @@ def _start_shared_children() -> None:
             _start_child(key)
 
 
+def setUpModule() -> None:
+    """Give every runner the pre start that :func:`main` gives itself.
+
+    ``main`` is not the only way this suite runs: ``tests/selftest.py`` loads the module
+    through :mod:`unittest` and never calls it, so the registered children started one at a
+    time inside whichever test asked for them.  On the run this phase opened with that cost
+    7.1 s of serial waiting in :class:`TestProcessExitCodes` and 2.6 s more in the canvas
+    probe, while five interpreters that were going to run anyway sat idle behind every other
+    class.  The fixture is the setup half of CONTRACT.md section 10.8's "trim setup cost
+    rather than assertions" -- no assertion moved, no child was dropped, and every number the
+    gates read is still the child's own measured lifetime rather than a test's wait.
+    """
+    _start_shared_children()
+
+
 def _register_children() -> None:
     """Declare the launches this suite needs, once, against the real entry points."""
     if _CHILD_LAUNCHES:
