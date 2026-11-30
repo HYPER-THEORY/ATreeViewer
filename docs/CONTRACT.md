@@ -1406,7 +1406,10 @@ measured 40.08 s. The new cases are not what moved the wall clock: `test_core_fo
 2069 to 2246 ms for eight added cases while `test_material_columns` went 1326 to 1116 ms for
 one removed case, a net -33 ms, and the rest of the difference sits in `test_cli_end_to_end`
 (+1.0 s) and ordinary variance in suites this commit does not touch. Ratified envelopes hold
-without a new ruling: core 3 s (2.246 s), docks self cap 3.8 s (3.444 s). Visual acceptance
+without a new ruling: core 4 s (2.246 s), docks self cap 3.8 s (3.444 s). The core figure in
+this sentence read 3 s until the 10.30 correction; the binding cut is the 10.8 re-cut line
+that 10.26 restates (core 4, render 4, ui 11, cli 20, static 3, steps 3), and 2.246 s is
+inside either figure, so no verdict in this section moves. Visual acceptance
 on the merged tree: 48 shots ok / 0 failed / 0 blocked, every step check PASS, pixel baseline
 4 compared / 0 drifted / 0 no archive, 29.9 s of 55 s, exit 0, so the parse layer tightening
 moves no rendered pixel.
@@ -1426,3 +1429,83 @@ Two consequences are recorded rather than fixed:
 
 dev1's own figures (637 pass, 39.75 s, `test_material_columns` at 1.42 s) were measured against
 a main 65 commits older and are void as delivery evidence; the numbers above are the record.
+
+## 10.30 The dev/4 delivery record re-base, merged, and what the clock says on a loaded desktop
+
+dev/4 carried two commits main had not seen, both touching one file: `67b1647` and
+`8dc5b9f`, "phase 13: re-base the delivery record on the merged tree (contract 10.29)".
+The diff against `7ab3437` is README.md only, 257 insertions and 159 deletions, and
+`git merge-tree --write-tree main dev/4` came back conflict-free, so the merge could not
+move a test, a product module or a shader. It is merged as `98cd3d5`. The page needed the
+re-base for the reason 10.29 records: two merges landed under it (`94e3e9c`, `97ea8d9`) and
+every number on it belonged to the phase 10 tree.
+
+The page was read against the artifacts rather than taken on trust. dev4's own worktree
+`cache/selftest/tier_ledger.json` holds default 41.05 s over 763 cases, quick 35.25 s over
+745 and full 59.96 s over 770, all three on python 3.13.11, which is the table the README
+prints. `cache/va_dev4_main/visual_acceptance.json` reads ok true, exit_code 0, 48 shots ok
+/ 0 failed / 0 blocked, steps missing 0, 68 checks / 0 failed, 30.11 s of the 55 s budget,
+`warnings`, `errors` and `missing` all empty, teardown leaving 0 visible and 0 alive tops,
+and 48 PNG files beside it. The count moves 754 to 763 for the two merges and not for
+anything dev4 wrote: dev1's `331dbf7` adds eight `test_core_format` cases and nets one out of
+`test_material_columns`, dev3's `97ea8d9` adds two `test_ui_docks` wiring gates.
+
+Verification on the merged tree, not on the branch: `tools/check_ascii.py` 81 files clean with
+README.md confirmed inside the enumerated scan set, `tools/check_py310.py` 66 files clean, the
+static pair run filtered (`--suite test_static_rules --suite test_static_checks`) 55 pass /
+0 fail / 0 error in 4.93 s, and the whole delivered tier 763 pass / 0 fail / 0 error / 7 skip
+(0 blocked) with tiers A,B,C,D read. That last run is the finding of this section and it is
+not the number the page headlines: it needed `--budget 105` to finish, and it measured
+**45.77 s**. An unraised run of the same command on the same tree stopped at the 45 s guard,
+printed `the budget was exceeded, this run fails` with `tiers: default not recorded` and
+exited **3** with no case failed. Two such stops, mine and dev4's four, are now on record for
+this tree.
+
+The load is named, because otherwise the number is meaningless: this machine has had a live
+product window open through this pass (`python -m atreeviewer`, PID 37664, started 21:17)
+alongside the IDE's language server, and the inflation sits exactly where external load
+reaches -- the groups that start a Qt child or contend for the one cached GPU device. Per
+suite from the 45.77 s run against the 10.8 slices: core 5.06 of 4 s, render 4.02 of 4 s,
+ui 11.65 of 11 s, static 3.84 of 3 s, the cli trio 19.36 of 20 s, steps 1.65 of 3 s. Four of
+six are over and the cli trio is 0.64 s from its ceiling, where dev4's six finished runs on
+the same tree measured the trio over in all six (20.25 to 22.53 s). The same `test_core_format`
+case file that read 2.246 s on 10.29's quieter machine reads 3.042 s here, and the docks suite
+that read 3.444 s against its 3.8 s self cap reads 4.797 s. Requirement 8.2 is the one that
+binds the delivery and it holds: the worst run of this tree measured anywhere is 49.58 s, so
+**10.42 s inside the 60 s the user asked for**, and every run that finished was green.
+
+Two rulings come out of this.
+
+*10.29's core figure.* That section wrote the core envelope as 3 s. The binding cut is core
+4 s, from the 10.8 re-cut line that 10.26 restates. The sentence is corrected in place rather
+than left to be rediscovered, and nothing it justified changes: 2.246 s is inside 3 s and
+inside 4 s.
+
+*The pooling question dev4 escalated rather than assumed.* dev4 named a real 1.9 s trim --
+`GuiLinkageTest.test_present_application_shell_starts_and_closes` and
+`GuiLinkageTest.test_exit_after_bounds_the_live_shell` each launch their own live Qt child,
+and one child could answer both -- and declined to take it because 10.8 lets the owner trim
+setup and child-process cost, not assertions, and it was not dev4's call whether merging the
+two is the first or the second. Ruling: **not merged, and the 1.9 s stays bought.** The two
+cases measure different things about the process lifecycle: one asks that a shell that paints
+and closes leaves nothing behind, the other asks that `--exit-after` bounds a shell that the
+test never closes by hand. One child can only answer the second question after it has been
+used to answer the first, so a failure stops naming which promise broke, and the exit code
+path would be measured on a process whose shutdown was already driven by the other case. That
+is the same reasoning that keeps 10.29 from pooling `FullSelectionPressureTest` into
+`TightBudgetPressureTest`. What 10.8 does require is that the overrun is reported and paid for
+somewhere else, so the follow-up dispatched to dev4 is the machine condition, not the
+assertions: the delivered run has to state the load it measured -- what the tier seconds mean
+on a desktop with the product already open versus one without -- and the README headline that
+reads `41.05 s against a 45 s guard` has to carry the same condition the body of the page
+already carries. Raising the guard, defaulting `--budget`, conditional skips, retry loops and
+touching dev2 or dev3 files are all out: the first three buy a quieter log by making the gate
+blind, and the last is the ownership boundary dev4's own suite enforces.
+
+What is verified: the README describes the tree that is now main, its counts and its artifacts
+reconcile with the files that produced them, the merged tree is green at 763 cases with every
+shipped tier read, and the ASCII, py310, requirement-map mirroring and citation gates pass on
+it. What is not: the wall clock of the delivered tier on a machine that is running the product
+is above the internal 45 s guard, so any timing figure quoted from this tree from now on has to
+name its load, and the load-stated run output dev4 is asked for in phase 14 is not delivered
+yet.
