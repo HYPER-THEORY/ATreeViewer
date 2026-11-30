@@ -167,12 +167,94 @@ def unpack_brick(word0: int, word1: int, low: int, high: int) -> Dict[str, objec
     }
 
 
-class AtreeFormatError(Exception):
+class FallbackError(Exception):
+    """Base for this module's errors, mirroring ``atreeviewer.core.errors.AtreeError``.
+
+    Production normalizes every message through ``single_line_ascii`` in
+    ``AtreeError.__init__`` (core/errors.py:34-38), so an error string can never break
+    the one line ASCII CLI envelope. That guarantee was missing here: a path with a
+    non ASCII directory name reached ``err: AtreeIoError: no such file: ...`` intact.
+    The subclass names stay ``AtreeFormatError`` and ``AtreeIoError`` because the CLI
+    prints ``type(exc).__name__`` (controller.py:421), and the equivalence tests compare
+    the reported refusal between the two readers.
+    """
+
+    def __init__(self, message):
+        clean = _single_line_ascii(message)
+        super().__init__(clean)
+        self.message = clean
+
+
+class AtreeFormatError(FallbackError):
     """Raised for a file that is not a readable container of the expected version."""
 
 
-class AtreeIoError(Exception):
+class AtreeIoError(FallbackError):
     """Raised for missing files and missing optional dependencies."""
+
+
+# -- text decoding ------------------------------------------------------------
+#
+# These three functions are spelled out again on purpose, like ARRAY_NAMES above.
+# Importing them is not available by design: atreeviewer/core/__init__.py:9-16 runs
+# "from .resource import AtreeResource" while the package is being imported, so in the
+# only run this module serves -- the one where atreeviewer.core cannot be imported --
+# atreeviewer.core.errors.single_line_ascii and core.container._material_name are
+# unimportable too, even though errors.py itself needs nothing but the standard
+# library. cache/probe_dev1_core_errors.log records that, and FallbackTextDecodingTest
+# in tests/test_core_format.py pins both readers to the same verdict for the same bytes.
+
+
+def _single_line_ascii(message) -> str:
+    """Mirror of atreeviewer.core.errors.single_line_ascii (one line, ASCII only)."""
+    out = []
+    for ch in str(message):
+        code = ord(ch)
+        if ch in "\r\n\t":
+            out.append(" ")
+        elif 0x20 <= code <= 0x7E:
+            out.append(ch)
+    return " ".join("".join(out).split())
+
+
+def _material_name(raw: bytes, index: int) -> str:
+    """One material blob entry, refused rather than laundered.
+
+    Same rule as ``atreeviewer/core/container.py::_material_name``: strict UTF-8, then
+    no control characters, and a printable non ASCII letter stays legal because it is
+    asset data the UI displays. The ``decode("ascii", "replace")`` this used to call was
+    wrong in both directions at once: it turned a corrupt continuation byte into U+FFFD
+    instead of refusing it, and it turned a legal accent into U+FFFD instead of keeping
+    it, so the oracle reported a name the file never held.
+    """
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise AtreeFormatError(
+            "material %d name is not valid UTF-8: %s" % (index, _single_line_ascii(exc))
+        ) from None
+    control = [ch for ch in text if ord(ch) < 0x20 or ord(ch) == 0x7F]
+    if control:
+        raise AtreeFormatError(
+            "material %d name contains control characters: %s"
+            % (index, _single_line_ascii(repr(text)))
+        )
+    return text
+
+
+def _decode_cstring(blob: bytes) -> str:
+    """Mirror of ``atreeviewer/core/container.py::_decode_cstring`` for header fields.
+
+    Production cuts a fixed width header field at the first NUL and passes the rest
+    through :func:`_single_line_ascii`, which drops every byte outside printable ASCII,
+    so ``builder_version`` can never put a newline or a U+FFFD into the one line CLI
+    envelope. The field is normalized rather than refused: an unusable value reads back
+    as the empty string, which is what the summary says for an unset field either way.
+    """
+    end = blob.find(b"\x00")
+    if end >= 0:
+        blob = blob[:end]
+    return _single_line_ascii(blob.decode("utf-8", "replace")) or ""
 
 
 def _pydeps_candidates() -> List[str]:
@@ -289,7 +371,7 @@ class FallbackResource(object):
         payload_size, voxel_mask = struct.unpack_from("<QQ", header, 16)
         self.payload_size = int(payload_size)
         self.voxel_materials_mask = int(voxel_mask)
-        self.builder_version = header[32:96].split(b"\x00")[0].decode("ascii", "replace")
+        self.builder_version = _decode_cstring(header[32:96])
         self.num_rays = struct.unpack_from("<I", header, 96)[0]
         self.normal_bits = struct.unpack_from("<I", header, 124)[0]
         self.uv_bits = struct.unpack_from("<I", header, 128)[0]
@@ -329,11 +411,11 @@ class FallbackResource(object):
         blob = payload[offset : offset + size]
         names: List[str] = []
         position = 0
-        for _ in range(count):
+        for index in range(count):
             end = blob.find(b"\x00", position)
             if end < 0:
                 raise AtreeFormatError("material table is truncated")
-            names.append(blob[position:end].decode("ascii", "replace"))
+            names.append(_material_name(blob[position:end], index))
             position = end + 1
         return names
 
