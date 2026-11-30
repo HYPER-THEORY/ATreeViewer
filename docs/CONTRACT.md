@@ -769,6 +769,29 @@ number that matters. dev4 owns syncing the printed budget figure in
 `tests/selftest.py` to 50 s; nobody may spend the freed 5 s on new child
 processes.
 
+Superseded by the merged run at d1c86f9 (dev/3 phase 9), my own runs: 754 pass /
+0 fail / 0 error / 7 skip (0 blocked) in 34.30 s and again in 34.16 s, exit 0 both
+times. Measured per group (run A, run B): core 3.39 / 3.33 s (`test_core_format`
+2028, `test_format_synthetic` 75, `test_channels_synthetic` 122, `test_material_columns`
+1162), render 2.85 / 2.82 s (`test_render_channels` 1294, `test_render_debug` 1254,
+`test_render_voxel` 306), ui 8.79 / 8.77 s (`test_ui_app` 5558, `test_ui_docks` 3231),
+cli 15.30 / 15.30 s (`test_cli_end_to_end` 11252, `test_cli_empty_session` 2560,
+`test_cli_vram_pressure` 1484), static 2.22 / 2.25 s (`test_static_checks` 1874,
+`test_static_rules` 343), asset and demo steps 1.50 / 1.51 s. The 50 s figure is
+retired: dev3's `3b2033a` pre-starts the shared child processes for the unittest
+runner rather than only for `main()`, which took ui from 17.67 s to 8.79 s and the
+total from 44.65 s to 34.2 s while the case count went up (742 + 2 failing to 754
+passing). Restoring the internal target to 45 s therefore needs no code change -
+`tests/selftest.py` has printed 45 s throughout and dev4's sync task is cancelled -
+and the delivered run now sits 10.8 s inside that guard and 25.8 s inside the user's
+60 s ceiling. Slices: core 4 s, render 4 s, ui 11 s, cli 20 s, static 3 s, steps 3 s
+- 45 s total, every slice at or above its highest observed value, with the deliberate
+slack parked on cli because that is the group that spawns child processes and has the
+widest cross-run variance (dev4 separately observed 14.20-15.60 s for it). The rule
+for a member is unchanged: the group that grows past its figure trims setup and child
+process cost, not assertions, and says so in the report. Nobody may spend the freed
+seconds on more child processes.
+
 ### 10.9 Blocked reasons must be re-derived, and three of them are now stale
 
 The 3 remaining blocked items carry hardcoded reasons that contradict the live
@@ -1069,6 +1092,16 @@ status string that was produced by that refusal and give each one a state-based
 source, or delete the claim it makes. A sentence that only existed because
 something failed is a defect waiting for the failure to be fixed. Owner dev3.
 
+Satisfied at d1c86f9. `viewport_tab._empty_session_note()` (:1290, written at :1171)
+asks the frame reply's `asset` field first and falls back to `_asset_state()`; it
+reads no error text and leaves the failure fields as `_apply_frame` set them. Both
+gates are green on my own runs, and the desktop manifest proves the sentence reaches
+the user, not just the snapshot: `empty_window.status_bar` is
+`no asset loaded - use File > Load atree, or drop an .atree file here` while
+`empty_viewport_gradient.state` is `gradient` with `presented 1 / requests 1` at the
+startup size. The general rule now binds every member: search for the messages a
+refusal used to print before you delete the refusal.
+
 ### 10.25 A baseline may not gate a number that is allowed to change
 
 `tools/visual_acceptance.py` reported at b829218: `02_viewport_after_load` FAIL,
@@ -1091,3 +1124,16 @@ that reports a measurement (milliseconds, byte counts, timestamps) is asserted b
 its own gate, not by pixel equality. Owner dev3, with the re-archived
 `01_empty_viewport` back in `BASELINE_SUBSET` once the mask is in place, keeping
 the row-by-row gradient assertion of 10.23.
+
+Satisfied at d1c86f9, and the mask is derived rather than remembered:
+`StatusOverlay.readout_geometry()` maps the `time_label` box into the photographed
+widget, widens it to the card plus `READOUT_SLACK`, and `readout_device_rect()`
+converts by `image_width / logical_width` (1.75 here) with outward rounding, so the
+band lands at `[2014, 15, 2240, 48]` for a 2240x1206 capture - 7458 px of 2701440,
+0.2761%. `BASELINE_SUBSET` grew from 3 ids to 4 (`BASELINE_WITHDRAWN` is empty), the
+tolerances are untouched, and on my desktop run all four compare at mean_abs 0.000 /
+shifted 0.000% / worst channel 0 while the masked readout itself still differs by
+three orders of magnitude (`RENDER 71.96 ms` archived against `RENDER 0.27 ms`
+live). The band is narrow by test, not by assertion of intent: `TestHudReadoutMask`
+shows the other HUD fields outside it and forces a failure when pixels outside the
+band change.
