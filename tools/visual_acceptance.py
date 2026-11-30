@@ -53,6 +53,15 @@ step raised.  ``--allow-offscreen`` exists for debugging this file on a machine
 with no desktop; it records ``visible_desktop: false`` and is never the mode the
 acceptance list is signed off from.
 
+The empty viewport pair
+----------------------
+``01_empty_viewport_gradient_<width>x<height>`` are two grabs of the viewport while nothing is
+loaded, taken from the tab's own pixel readback (not ``QWidget.grab()``, which cannot see a wgpu
+surface) after the window is resized to each entry of
+:data:`Capture.EMPTY_RESIZE_SIZES`.  They are the frame-level record of CONTRACT.md 10.20: an
+empty or idle window still owes one presented frame after every surface change.  They are not in
+:data:`BASELINE_SUBSET`, because a run with no frame source writes no file to compare.
+
 The pixel baseline
 ------------------
 Four shots named in :data:`BASELINE_SUBSET` are also compared, channel by channel,
@@ -1436,6 +1445,70 @@ class Capture:
                 getattr(getattr(tab, "placeholder", None), "text", lambda: "")()))}
             self.shot("01_empty_viewport", tab.host, "widget",
                       "empty viewport host (no canvas yet)", host_state)
+            self.empty_resize_pair(tab)
+
+    #: Window sizes for the empty-state resize frames, in logical pixels.  Two, because one
+    #: size cannot show whether a *size change* re-arms the frame ask.
+    EMPTY_RESIZE_SIZES = ((760, 520), (1040, 700))
+
+    def empty_resize_pair(self, tab) -> None:
+        """Add the two empty-viewport frames CONTRACT.md 10.20 asks for, and name them.
+
+        ``01_empty_viewport`` above is ``QWidget.grab()`` of the host, and a widget grab cannot
+        see a wgpu surface, so it says nothing about the frame the renderer drew.  These two
+        frames come from the tab's own readback door (``capture_png``), the same route step 11
+        uses for the exported image, and each is taken after a programmatic ``resize()`` of the
+        window -- the event that has to re-arm the ask.  The ids carry the size, so a manifest
+        reader can tell the pair apart from any other empty-state grab.
+
+        This step only lists and names the frames.  If the shipped window has no frame source
+        while it is empty, no PNG is written and ``file_shot`` records that on the entry; the
+        ask state, the physical size and the refusal line are kept under the manifest key
+        ``empty_resize_pair``, because ``file_shot`` returns before its ``state`` when there is
+        no file.  The window is put back at the size step 01 measured either way.
+        """
+        original = [int(self.window.width()), int(self.window.height())]
+        facts = {"sizes": [], "restored_to": original,
+                 "window_size_before": [int(self.window.width()),
+                                        int(self.window.height())]}
+        try:
+            for width, height in self.EMPTY_RESIZE_SIZES:
+                tag = "%dx%d" % (width, height)
+                path = os.path.join(self.out_dir, "empty_viewport_%s.png" % tag)
+                one = {"window_size": [width, height], "size_before": original,
+                       "path": _fwd(path)}
+                try:
+                    if os.path.isfile(path):
+                        os.remove(path)
+                except OSError as exc:
+                    one["stale"] = _ascii(str(exc))
+                try:
+                    self.window.resize(width, height)
+                    self.settle(320.0)
+                    physical = _plain(tab.physical_size())
+                    one["physical_size"] = (physical if isinstance(physical, list)
+                                            else [physical])
+                    one["base_frame"] = _plain(tab.base_frame_state())
+                    if hasattr(tab, "last_capture"):
+                        one["last_capture"] = _plain(tab.last_capture())
+                    written, line = tab.capture_png(path)
+                    one["capture_path"] = _ascii(str(written or ""))
+                    one["capture_note"] = _ascii(str(line or ""))
+                except Exception as exc:
+                    one["capture_error"] = "%s: %s" % (type(exc).__name__, exc)
+                one["exists"] = os.path.isfile(path)
+                facts["sizes"].append(one)
+                self.file_shot("01_empty_viewport_gradient_%s" % tag, path,
+                               "empty viewport readback after resize to %r"
+                               % ([width, height],), one)
+        finally:
+            try:
+                self.window.resize(original[0], original[1])
+            except Exception as exc:
+                facts["restore_error"] = _ascii(str(exc))
+            self.settle(220.0)
+            facts["size_after"] = [int(self.window.width()), int(self.window.height())]
+        self.data("empty_resize_pair", facts)
 
     # --------------------------------------------------------------- step 2
     def step_hierarchy(self) -> None:
