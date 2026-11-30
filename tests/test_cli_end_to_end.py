@@ -390,7 +390,7 @@ UNMAPPED_COMMANDS: dict = {}
 #: is named here so the map reports a real gap instead of a passing row that quietly
 #: asserts less than the requirement asks for.
 REQUIREMENT_GAPS: dict = {
-    "1": "the window itself is a ui object; the CLI carries the session and tab state and the offscreen window suite covers the shell",
+    "1": "the window itself is a ui object; the CLI carries the session and tab state, and the shell itself is covered by GuiLinkageTest.test_offscreen_window_starts_loads_and_closes and by the windowed cases in tests/test_ui_app.py",
     "4.4": "stopping the render loop on an idle view is a ui and render behaviour; the CLI reports measured frame cost and never asserts a frame rate",
     "7.1": "Qt binding selection is decided by the ui process; the CLI reports which bindings and backend it resolved",
 }
@@ -409,7 +409,7 @@ REQUIREMENT_FRAMES: dict = {
     "3.2": ("04_representation_list", "04_representation_switched"),
     "4.1": ("02_hierarchy_tab", "02b_selected_node_keeps_its_name"),
     "4.2": ("03_selection_single", "03_selection_multi"),
-    "4.3": ("01_empty_viewport",),
+    "4.3": ("01_empty_viewport", "01_empty_viewport_gradient_*"),
     "4.4": ("05_default_channel_hud", "08_idle_stopped"),
     "4.5": ("gap", "the debug overlay has no acceptance step of its own on main: step_channels and step_materials never toggle a layer, so the overlay is proven by tests/test_render_debug.RealAssetOverlayTest pixel diffs and by the CLI debug verb instead"),
     "5.1": ("09_material_editor", "09_materials_window"),
@@ -442,15 +442,43 @@ REQUIREMENT_TIERS: dict = {
     ),
 }
 
-#: Rows whose acceptance evidence is not complete on this branch. Ruling 10.20 splits
-#: ownership: dev2 proved the render half, dev3 owes the ui half. 10.22 then ruled the
-#: empty session a renderable state and named the refusal as the bug, which is what the
-#: cli half of these two rows delivers. A row listed here is reported as in flight in
-#: README and can never be counted as proven by a frame alone.
-ACCEPTANCE_IN_FLIGHT: dict = {
-    "1": "dev3, contracts 10.20 and 10.22: the CLI half landed in phase 8, where test_cli_empty_session.EmptySessionWireTest.test_the_wire_refuses_data_verbs_and_answers_frame_verbs draws 1280x800 from a session with no asset across the real --json-stdio boundary and EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row measures that png row by row, and tools/visual_acceptance.py now writes 01_empty_viewport from a presented frame (measured on this tree: the widget grab is 1280x701, top row (189, 195, 199), bottom row (44, 62, 80), within one lsb of the contract ramp); what is still owed is the ui half -- no ui test names the gradient the live window presents, and two cases in tests/test_ui_app.py still assert the frameless posture phase 8 replaced, which 10.22 says has to become the empty session producing the gradient frame and then standing down on the 400 ms idle budget",
-    "4.3": "dev3, contracts 10.20 and 10.22: the gradient behind an empty draw list is proven render-side by EmptyViewportFrameTest.test_the_frame_after_the_last_geometry_is_pure_gradient in tests/test_render_channels.py and, since phase 8, CLI-side by EmptySessionFrameTest.test_the_ui_door_returns_the_same_frame_as_the_verb, which shows the facade method the viewport tab calls answers the same frame the render verb does, plus PixelEvidenceTest.test_background_gradient_and_geometry; the live window shows it when the acceptance tool grabs it, and the ui side that asserts it in a test is being fixed on dev/3",
-}
+#: Rows whose acceptance evidence is not complete on this branch, and what closed the two
+#: rows that ever lived here. Ruling 10.20 split ownership (dev2 the render half, dev3 the
+#: ui half); 10.22 ruled the empty session a renderable state and named the refusal as the
+#: bug; 10.24 then required that empty state to state itself in the shell (the status bar
+#: sentence and the overlay word, not only the pixels) and 10.25 stopped the archived pixel
+#: baseline from gating the frame-time readout. Phase 8 landed the CLI half of rows 1 and
+#: 4.3, phase 9 landed the ui half on 418f9dc, so this dict is empty by history rather than
+#: by omission. What each of those two rows now rests on, so the flip is auditable:
+#:
+#: * row `1`, CLI side (phase 8): EmptySessionWireTest.test_the_wire_refuses_data_verbs_and_answers_frame_verbs
+#:   draws 1280x800 out of a session holding no asset across the real ``--json-stdio`` boundary, and
+#:   EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row measures that png row by row.
+#:   UI side (phase 9, tests/test_ui_app.py): TestRealAssetLaunch.test_an_untouched_window_reads_as_an_empty_session
+#:   asserts an untouched window reports an empty ``frame_error``, ``frames >= 1``, ``presented >= 1``,
+#:   ``tab.frame_source() == "render_to_target"`` and ``frame["asset"] is None``, then reads the
+#:   gradient row by row; TestCanvasLifetimeProbe.test_offscreen_launch_with_canvas_exits_clean now
+#:   pins single values (``empty_word == "presented"``, ``empty_debt == "0"``,
+#:   ``target_settled == "presented"``, ``target_unmet == "0"``, ``target_idle_note == NO_ASSET_HINT``,
+#:   ``loaded_asset ==`` the asset name) instead of the frameless posture phase 8 replaced.
+#:   Frames: ``01_empty_window``, whose manifest records the status bar sentence
+#:   "no asset loaded - use File > Load atree, or drop an .atree file here" at 1280x800 and dpr 1.75,
+#:   and ``01_empty_viewport``.
+#: * row `4.3`, render side: EmptyViewportFrameTest.test_the_frame_after_the_last_geometry_is_pure_gradient
+#:   in tests/test_render_channels.py. CLI side, since phase 8:
+#:   EmptySessionFrameTest.test_the_ui_door_returns_the_same_frame_as_the_verb, which shows the facade
+#:   method the viewport tab calls answers the same frame the render verb does, plus
+#:   PixelEvidenceTest.test_background_gradient_and_geometry. Live window side, since phase 9: the
+#:   ``01_empty_viewport_gradient_*`` family, one readback per size in ``Capture.EMPTY_RESIZE_SIZES``
+#:   (1280x800 as asked, then 760x520 and 1040x700 after a programmatic resize), measured on 418f9dc
+#:   at top (189, 195, 199), middle (116, 128, 139), bottom (44, 62, 80), with the run manifest
+#:   reporting ``empty_viewport_gradient.state == "gradient"`` and presented/requests of 1/1, 2/2 and
+#:   3/3 and empty ``waiting_on`` and ``reason``.
+#:
+#: A row belongs here only while its frame depends on a change another developer still owes.
+#: A row listed here is reported as in flight in README and can never be counted as proven by
+#: a frame alone.
+ACCEPTANCE_IN_FLIGHT: dict = {}
 
 
 def reply_value(reply: dict, *keys):
