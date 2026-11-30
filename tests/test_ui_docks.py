@@ -32,7 +32,9 @@ if _PKG_ROOT not in sys.path:
 #: the worktree (``cache/`` is gitignored) so the suite never writes elsewhere.
 _TMP_DIR = os.path.join(_PKG_ROOT, "cache", "ui_selftest")
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QSettings, Qt  # noqa: E402
+from PySide6.QtCore import (  # noqa: E402
+    QEvent, QMimeData, QPoint, QPointF, QSettings, Qt, QUrl,
+)
 from PySide6.QtGui import QColor, QImage, QWheelEvent  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
@@ -279,11 +281,70 @@ class _FakeUrl:
 
 
 class _FakeDropEvent:
+    """A drop a window can answer to.
+
+    ``mimeData`` is the half the production filter reads and the accept/ignore pair is the
+    half :meth:`MainWindow.dropEvent` writes, so one object carries both sides of the
+    answer and a gate can ask what the window decided instead of only what it loaded.
+    """
+
     def __init__(self, paths):
         self._mime = _FakeMime(paths)
+        self._accepted = False
 
     def mimeData(self):
         return self._mime
+
+    def acceptProposedAction(self):  # noqa: N802 - Qt naming
+        self._accepted = True
+
+    def ignore(self):  # noqa: N802 - Qt naming
+        self._accepted = False
+
+    def isAccepted(self):  # noqa: N802 - Qt naming
+        return self._accepted
+
+
+class _QtUrlDropEvent(_FakeDropEvent):
+    """``_FakeDropEvent`` whose payload is a real ``QMimeData`` of real local ``QUrl``s.
+
+    Only the event is a stand in, so ``hasUrls``, ``isLocalFile`` and ``toLocalFile`` are
+    Qt's own URL round trip -- the part a file name has to survive before the window is
+    allowed to treat a drop as an asset.  A real ``QDropEvent`` is deliberately not built:
+    its C++ destructor deletes the mime data it is handed, so a test that also keeps one
+    alive (which it must, to read the answer back) is setting up a double free at
+    interpreter unwind.  ``QApplication.sendEvent`` was measured not to deliver a
+    synthetic drop to the override at all, so the window is handed the event the way the
+    file's other drag gates hand it.
+    """
+
+    def __init__(self, paths):
+        _FakeDropEvent.__init__(self, [])
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(path)) for path in paths])
+        self._mime = mime
+
+
+class _StubOpenDialog:
+    """The file dialog :func:`_prompt_open_path` asks, with the answer written down.
+
+    Replacing the name the module looks up, instead of the global ``QFileDialog``, is what
+    lets a gate run ``_prompt_open_path``'s own body: the title and the suffix filter it
+    hands over are part of what requirement 1 promises the user, and a stub that recorded
+    nothing would hide a dialog asking for the wrong thing.  ``getSaveFileName`` answers the
+    way a cancelled export dialog does, so nothing else in a test can accidentally write.
+    """
+
+    def __init__(self, answer: str = "") -> None:
+        self.answer = str(answer)
+        self.args = ()
+
+    def getOpenFileName(self, *args):  # noqa: N802 - Qt naming
+        self.args = args
+        return (self.answer, "")
+
+    def getSaveFileName(self, *args):  # noqa: N802 - Qt naming
+        return ("", "")
 
 
 # ---------------------------------------------------------------------------
@@ -660,6 +721,153 @@ class TestMainWindow(unittest.TestCase):
         finally:
             if os.path.isfile(real):
                 os.remove(real)
+
+    def test_a_dropped_asset_is_a_load(self):
+        """Requirement 1, entry point 2: the drop itself starts the load.
+
+        ``open_path`` owns a gate for every half of the load contract and
+        :meth:`test_drag_and_drop_filter` owns the filter, but nothing drove ``dropEvent``
+        before this test, so the wiring between them -- the filter's answer, the accept,
+        the call -- could have been severed by a rename or an early return and the suite
+        would have stayed green.  It therefore asserts only what that wiring owns: a real
+        ``.atree`` url reaching the window produces a running background load for *that*
+        path, and a refusal changes nothing.  The finished session surface belongs to
+        :meth:`test_status_bar_reports_file_and_nodes` and is not re-derived here.
+        """
+        os.makedirs(_TMP_DIR, exist_ok=True)
+        target = os.path.join(_TMP_DIR, "dropped_ginkgo.atree")
+        wrong_suffix = os.path.join(_TMP_DIR, "dropped_ginkgo.txt")
+        for path in (target, wrong_suffix):
+            with open(path, "wb") as handle:
+                handle.write(b"ATRE")
+        try:
+            enter = _QtUrlDropEvent([target])
+            self.window.dragEnterEvent(enter)
+            self.assertTrue(enter.isAccepted(),
+                            "a real .atree file was refused as an offer to drop")
+
+            drop = _QtUrlDropEvent([target])
+            self.window.dropEvent(drop)
+            self.assertTrue(drop.isAccepted(),
+                            "the window accepted a file it then did not load")
+            running = self.window.load_state()
+            self.assertEqual(running.get("phase"), "running", running)
+            self.assertEqual(running.get("mode"), "async", running)
+            self.assertEqual(os.path.normcase(str(running.get("path", ""))),
+                             os.path.normcase(target), running)
+            ready = self.window.wait_for_load(2000)
+            _pump(2)
+            self.assertEqual(ready.get("phase"), "ready", ready)
+            self.assertEqual(os.path.normcase(str(ready.get("loaded_path", ""))),
+                             os.path.normcase(target), ready)
+
+            # Phase 12 ruling 10.27 asks for one unsupported-suffix negative and no more: a
+            # filtered file is refused before ``open_path`` is reached and a real drag never
+            # even gets to a drop because ``dragEnterEvent`` ignores it, so the observable
+            # answer is the silence itself -- no accept, no load report move, no status line,
+            # no error.  The two refusals stop for different single reasons: the sidecar next
+            # to the asset exists, so only its suffix can stop it, and the fabricated path
+            # has the right suffix, so only its absence can stop it.  The freeze is measured
+            # against a finished report rather than a pristine one, which is why the whole
+            # dict is a safe equality here: every key the window writes already exists.
+            settled = self.window.load_state()
+            logged = len(self.window.status_messages())
+            line = self.window.statusBar().currentMessage()
+            for name, refused_path in (("dropped_ginkgo.txt", wrong_suffix),
+                                       ("never_written.atree",
+                                        "C:/data/never_written.atree")):
+                move = _QtUrlDropEvent([refused_path])
+                self.window.dragEnterEvent(move)
+                self.assertFalse(move.isAccepted(),
+                                 "{0} was offered as a drop the window takes".format(name))
+                refused = _QtUrlDropEvent([refused_path])
+                self.window.dropEvent(refused)
+                self.assertFalse(refused.isAccepted(),
+                                 "{0} was claimed as a loaded drop".format(name))
+            self.assertEqual(self.window.load_state(), settled,
+                             "a refused drop moved the load report")
+            self.assertEqual(len(self.window.status_messages()), logged,
+                             "a refused drop had something to say")
+            self.assertEqual(self.window.statusBar().currentMessage(), line,
+                             "a refused drop overwrote the status line")
+        finally:
+            for path in (target, wrong_suffix):
+                if os.path.isfile(path):
+                    os.remove(path)
+
+    def test_the_load_action_prompts_then_loads(self):
+        """Requirement 1, entry point 1: the Load item is a real load.
+
+        The menu gate only asks whether ``action_load`` is enabled and ``open_path`` is
+        called directly everywhere else, so the two links in between -- the ``triggered``
+        connection and the dialog whose answer is handed to it -- had no coverage.  The
+        dialog is replaced at the seam :func:`_prompt_open_path` looks up, which keeps that
+        function's own body in the path, and the spy records the exact argument
+        ``open_path`` was given: a path that arrives in the load report but not in ``seen``
+        did not come from this action.  The cancel is checked first, while the window is
+        still pristine, because nothing a cancelled dialog changes can be told apart from
+        a load that had already started.
+        """
+        os.makedirs(_TMP_DIR, exist_ok=True)
+        target = os.path.join(_TMP_DIR, "chosen_ginkgo.atree")
+        with open(target, "wb") as handle:
+            handle.write(b"ATRE")
+        original_dialog = ui_main.QFileDialog
+        real_open = self.window.open_path
+        seen = []
+        try:
+            self.window.open_path = lambda path, wait_ms=0: (
+                seen.append(path), real_open(path, wait_ms=wait_ms))[1]
+            dialog = _StubOpenDialog("")
+            ui_main.QFileDialog = dialog
+            logged = len(self.window.status_messages())
+            line = self.window.statusBar().currentMessage()
+            self.window.action_load.trigger()
+            _pump()
+            self.assertEqual(seen, [], "a cancelled dialog still opened a path")
+            # Field by field instead of the whole report: ``self._load_state`` starts out as
+            # an empty dict (main_window.py), so a baseline taken before any load has written
+            # anything is a shape this gate has no business depending on.  What a cancel owes
+            # is that no load exists, and these four fields say exactly that.
+            cancelled = self.window.load_state()
+            self.assertEqual(cancelled.get("phase", ""), "",
+                             "a cancelled dialog started a load: {0}".format(cancelled))
+            self.assertFalse(cancelled.get("pending", False), cancelled)
+            self.assertEqual(cancelled.get("loaded_path", ""), "", cancelled)
+            self.assertEqual(int(cancelled.get("rejections") or 0), 0, cancelled)
+            self.assertEqual(len(self.window.status_messages()), logged,
+                             "a cancelled dialog had something to say")
+            self.assertEqual(self.window.statusBar().currentMessage(), line,
+                             "a cancelled dialog overwrote the status line")
+
+            dialog.answer = target
+            self.window.action_load.trigger()
+            # Asked first, handed second: a trigger that never reached the prompt and a slot
+            # that asked the user and then dropped the answer fail on different lines, which
+            # is what makes each link of the chain separately attributable.  The stub records
+            # its own call arguments, so an empty tuple here means Qt was never asked at all.
+            self.assertEqual(len(dialog.args), 4,
+                             "the load action never asked QFileDialog for a path")
+            self.assertEqual(dialog.args[1], "Load atree", dialog.args)
+            self.assertIn("*.atree", str(dialog.args[3]), dialog.args)
+            self.assertEqual([os.path.normcase(str(p)) for p in seen],
+                             [os.path.normcase(target)],
+                             "the dialog's answer never reached open_path")
+            running = self.window.load_state()
+            self.assertEqual(running.get("phase"), "running", running)
+            self.assertEqual(running.get("mode"), "async", running)
+            self.assertEqual(os.path.normcase(str(running.get("path", ""))),
+                             os.path.normcase(target), running)
+            ready = self.window.wait_for_load(2000)
+            _pump(2)
+            self.assertEqual(ready.get("phase"), "ready", ready)
+            self.assertEqual(os.path.normcase(str(ready.get("loaded_path", ""))),
+                             os.path.normcase(target), ready)
+        finally:
+            ui_main.QFileDialog = original_dialog
+            self.window.open_path = real_open
+            if os.path.isfile(target):
+                os.remove(target)
 
     def test_close_disposes_renderer_once(self):
         renderer = FakeRenderer()
@@ -2629,15 +2837,22 @@ class TestViewportTab(unittest.TestCase):
         while time.monotonic() < deadline and self.tab.frame_count() == 0:
             _pump(1)
         self.assertGreater(self.tab.frame_count(), 0)
+        # The frame has landed, so from here the threshold is no longer a window a render
+        # has to be produced inside -- it only has to be wide enough that a stopped pump is
+        # not mistaken for a live one.  60 ms is six ticks at the 10 ms interval this case
+        # asked for and it is the figure the two resume cases below already run at; dropping
+        # to it here is what keeps this case inside the module's own budget now that the drop
+        # and menu entry points live in the same file.
+        self.tab.set_idle_ms(60.0)
         self.assertTrue(self.tab.wait_idle(2000.0), "pump never stopped")
         self.assertTrue(self.tab.is_idle())
         self.assertTrue(self.tab.overlay.is_idle())
         baseline = self.tab.frame_count()
         renderer_calls = self.renderer.render_count
-        # 160 ms is 16 pump intervals at the 10 ms tick this test asked for and it is
-        # longer than the 150 ms idle threshold above, so a pump that never stopped -- or
-        # restarted after stopping -- is still caught inside the window.
-        deadline = time.monotonic() + 0.16
+        # 90 ms is nine pump intervals at the 10 ms tick this test asked for and it is
+        # longer than the idle threshold above, so a pump that never stopped -- or restarted
+        # after stopping -- is still caught inside the window.
+        deadline = time.monotonic() + 0.09
         while time.monotonic() < deadline:
             _pump(1)
         self.assertEqual(self.tab.frame_count(), baseline)
@@ -4693,7 +4908,23 @@ VERBOSITY = 2
 #: and still longer than the 150 ms idle threshold it is checking) and the two resume cases
 #: idle at 60 ms instead of 120 ms, which measures 3.10-3.17 s.  The pair still sits inside
 #: the 10.8 allocation, and a change here has to be checked against the other file.
-TIME_BUDGET_S = 3.4
+#: Requirement 1's two entry point gates (phase 12) cost 110 ms for the pair, paid for by
+#: retuning the idle stop case rather than moving an assertion: it now drops to the 60 ms
+#: threshold the two resume cases already use *after* a frame has landed, so no window a
+#: render has to be produced inside got shorter, and its confirmation stays at nine 10 ms
+#: ticks.  That was not enough to keep the ceiling honest.  Forty standalone runs of the
+#: finished file: sixteen while the team was loading the box measured 3.26-3.56 s with a
+#: 3.32 s median and six of them crossed 3.4 s, twenty four on a quiet box measured
+#: 3.25-3.42 s with a 3.30 s median.  Every one of the forty reported 167 tests, 0 failures
+#: and 0 errors, so the ceiling was complaining about the box, not about a test.  The
+#: delivered tier says the same thing from the other side - it times this suite at 3.195 s
+#: in one process and the merged phase 11 run recorded 3.621 s of process wall for it - so
+#: the ceiling moves to 3.8 s instead of an assertion being cut.
+#: The pair still sits inside the 10.8 allocation: 3.8 s here plus the 5.49 s the same run
+#: measured for ``test_ui_app`` is 9.3 s of the 16 s the two UI suites share.  What this
+#: number does not bound is contention - a deliberately saturated box (24 spinners plus two
+#: concurrent delivered runs) took 18.70 s and reported only this ceiling.
+TIME_BUDGET_S = 3.8
 #: Live top level widgets after the suite.  Every fixture owns the windows it builds
 #: and destroys them through ``_destroy``, and the count is taken after a DeferredDelete
 #: flush, so nothing at all is allowed to survive.
