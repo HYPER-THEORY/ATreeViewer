@@ -35,6 +35,7 @@ from __future__ import annotations
 import atexit
 import ast
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -3216,6 +3217,169 @@ class AssetGateTest(unittest.TestCase):
         self.assertTrue(blocked["blocks_green"], "an item that wanted an asset is a gap: %s" % blocked)
         self.assertEqual(len(blocked["blocked"]), 1, blocked)
         self.assertFalse(selftest.asset_verdict(suppressed, opted_out=True)["blocks_green"])
+
+
+class LoadWitnessTest(unittest.TestCase):
+    """Contract 10.30: a tier second arrives with the machine condition that produced it.
+
+    Four links, one case each: the witness measures something, it lands in the ledger beside
+    ``total_s``, it is printed next to the tier seconds, and a run with no witness is refused
+    instead of defaulted to a clean 1.0.  The guard stays 45 s, the exit codes stay as they are
+    and no assertion here scales, replaces or vetoes a measured second -- the witness is only
+    ever printed beside one.
+    """
+
+    rows = [["test_cli_end_to_end", "LoadWitnessTest.test_the_witness_is_wired", "PASS", 12.5, ""]]
+
+    def _private_ledger(self):
+        """Point the ledger at a scratch file so these cases never touch a delivered tier number."""
+        selftest = importlib.import_module("tests.selftest")
+        path = os.path.join(harness.cache_dir("load_witness"), "probe_ledger.json")
+        if os.path.isfile(path):
+            os.remove(path)
+        original = selftest.TIER_LEDGER
+        selftest.TIER_LEDGER = path
+        self.addCleanup(setattr, selftest, "TIER_LEDGER", original)
+        return selftest, path
+
+    def test_the_witness_measures_a_bounded_deterministic_workload(self):
+        started = time.perf_counter()
+        first = harness.load_witness()
+        cost_s = time.perf_counter() - started
+        second = harness.load_witness()
+        self.assertIsInstance(first, dict, "the witness has to be readable or the tier is refused")
+        for key in ("bursts", "planned_bursts", "truncated", "iters", "alloc_bytes", "digest",
+                    "median_ms", "worst_ms", "stall", "wall_ms", "cpu_ms", "cpu_ratio",
+                    "quiet_stall", "quiet", "when"):
+            self.assertIn(key, first, "the ledger line is built from these fields: %s" % sorted(first))
+        for key in ("median_ms", "worst_ms", "stall", "wall_ms", "cpu_ms", "cpu_ratio"):
+            value = first[key]
+            self.assertIsInstance(value, float, "%s is a measured number, not a claim: %r" % (key, value))
+            self.assertGreater(value, 0.0, "%s measured %r" % (key, value))
+        self.assertGreaterEqual(first["bursts"], harness.WITNESS_MIN_BURSTS, first)
+        self.assertLessEqual(first["bursts"], harness.WITNESS_BURSTS, first)
+        self.assertLess(cost_s, harness.WITNESS_COST_LIMIT_S + 0.25,
+                        "the witness bounds its own cost, it does not become the thing it measures: %.3f s" % cost_s)
+        self.assertEqual(first["digest"], second["digest"],
+                         "the workload is deterministic, so a ratio means the same work every run")
+        self.assertGreaterEqual(first["worst_ms"], first["median_ms"], first)
+        self.assertAlmostEqual(first["stall"], round(first["worst_ms"] / first["median_ms"], 2), delta=0.02)
+
+    def test_the_description_names_the_band_and_never_invents_a_quiet_reading(self):
+        measured = harness.load_witness()
+        self.assertIsNotNone(measured)
+        line = harness.describe_witness(measured)
+        self.assertIn("load witness", line)
+        self.assertIn("%.2fx stall" % measured["stall"], line, line)
+        self.assertIn("quiet band", line, line)
+        self.assertIn("bursts", line, line)
+        if measured["truncated"]:
+            self.assertIn("cut at the", line, "a cut train has to say it was cut: %s" % line)
+        else:
+            self.assertIn(
+                "%d bursts of %d iters" % (measured["bursts"], measured["iters"]), line, line
+            )
+        missing = harness.describe_witness(None)
+        self.assertIn("load witness missing", missing, missing)
+        self.assertNotIn("1.00x", missing, "an absent witness may not be described as a clean reading")
+
+    def test_the_ledger_entry_stores_the_witness_beside_the_seconds(self):
+        selftest, path = self._private_ledger()
+        witness = harness.load_witness()
+        stream = io.StringIO()
+        stored = selftest.record_tier(
+            {}, "default", 41.05, self.rows, stream, witness=witness, budget_s=45.0
+        )
+        self.assertTrue(stored, stream.getvalue())
+        with open(path, "r", encoding="utf-8") as handle:
+            ledger = json.load(handle)
+        entry = ledger["default"]
+        self.assertEqual(entry["total_s"], 41.05, entry)
+        self.assertEqual(entry["budget_s"], 45.0, entry)
+        self.assertIsInstance(entry.get("witness"), dict, "the seconds and their condition are one record")
+        self.assertEqual(entry["witness"]["stall"], witness["stall"], entry["witness"])
+        self.assertGreater(float(entry["witness"]["median_ms"]), 0.0, entry["witness"])
+
+    def test_a_run_without_a_witness_is_refused_and_not_defaulted(self):
+        selftest, path = self._private_ledger()
+        ledger = {}
+        stream = io.StringIO()
+        stored = selftest.record_tier(ledger, "default", 44.0, self.rows, stream, witness=None, budget_s=45.0)
+        text = stream.getvalue()
+        self.assertFalse(stored, "a witnessless run may not report that it stored a tier")
+        self.assertNotIn("default", ledger, ledger)
+        self.assertNotIn("witness", json.dumps(ledger), "no witness key, and no invented 1.0 either")
+        self.assertIn("not recorded", text, text)
+        self.assertIn("no load witness", text, text)
+        self.assertIn("guard and the exit code are unchanged", text, text)
+        self.assertFalse(os.path.isfile(path), "the refusal must not rewrite the delivered tier record")
+
+    def test_the_tier_line_prints_the_witness_with_the_seconds(self):
+        selftest = importlib.import_module("tests.selftest")
+        witness = harness.load_witness()
+        ledger = {
+            "default": {"total_s": 41.05, "when": "x", "python": "3.13.11", "budget_s": 45.0,
+                        "witness": witness, "cases": {}},
+            "quick": {"total_s": 35.25, "when": "y", "python": "3.13.11", "cases": {}},
+        }
+        stream = io.StringIO()
+        selftest.tier_report("default", ledger, self.rows, stream)
+        text = stream.getvalue()
+        delivered = [line for line in text.splitlines() if line.strip().startswith("default")]
+        self.assertEqual(len(delivered), 1, text)
+        self.assertIn("41.05 s wall", delivered[0], delivered[0])
+        self.assertIn("load witness %.2fx stall" % witness["stall"], delivered[0], delivered[0])
+        self.assertIn("<- this run", delivered[0], delivered[0])
+        quiet = [line for line in text.splitlines() if line.strip().startswith("quick")]
+        self.assertEqual(len(quiet), 1, text)
+        self.assertIn("load witness not recorded with this run", quiet[0], quiet[0])
+        self.assertNotIn("1.00x stall", quiet[0], "an entry from before the witness stays stated as absent")
+
+    def test_a_record_that_finished_under_a_raised_guard_says_so(self):
+        selftest = importlib.import_module("tests.selftest")
+        witness = harness.load_witness()
+        raised = {"total_s": 45.77, "when": "z", "python": "3.13.11", "budget_s": 105.0,
+                  "witness": witness, "cases": {}}
+        natural = {"total_s": 41.05, "when": "z", "python": "3.13.11", "budget_s": 45.0,
+                   "witness": witness, "cases": {}}
+        self.assertIn("raised --budget 105.00", selftest.guard_note(raised, "default"), raised)
+        self.assertEqual(selftest.guard_note(natural, "default"), "")
+        ledger = {"default": raised, "full": {"total_s": 59.96, "when": "w", "python": "3.13.11",
+                                             "budget_s": 120.0, "witness": witness, "cases": {}}}
+        stream = io.StringIO()
+        selftest.tier_report("default", ledger, self.rows, stream)
+        text = stream.getvalue()
+        self.assertIn("raised --budget", text, text)
+        full_line = [line for line in text.splitlines() if line.strip().startswith("full")]
+        self.assertNotIn("raised --budget", full_line[0], "120 s is the full tier's own guard: %s" % full_line[0])
+
+    def test_the_witness_is_wired_to_the_record_it_prints(self):
+        """The five pieces the delivered line is built from, without spending a tier on them.
+
+        A child run of ``tests/selftest.py`` would prove the same thing 3.29 s more expensively
+        (measured: rc 2, witness printed before the asset step), and dev4's cli trio is already
+        over its contract 10.8 figure on this tree, so the entry-point ordering lives in the AST
+        rule in ``tests/test_static_rules.py`` instead and the real tier logs carry the printed
+        line.  What is checked here is that the pieces are one path and not three ideas.
+        """
+        selftest = importlib.import_module("tests.selftest")
+        for name in ("record_tier", "tier_report", "witness_note", "guard_note"):
+            self.assertTrue(callable(getattr(selftest, name, None)), "%s is part of the tier record" % name)
+        self.assertTrue(callable(harness.load_witness), "the harness owns the measurement")
+        self.assertTrue(callable(harness.describe_witness), "the harness owns the wording")
+        self.assertGreater(harness.WITNESS_MIN_BURSTS, 1, "one burst would be a single stall, not a band")
+        self.assertLess(harness.WITNESS_COST_LIMIT_S, 0.31, "the witness bounds itself under 0.3 s of work")
+        witness = harness.load_witness()
+        reported = io.StringIO()
+        selftest.tier_report(
+            "default",
+            {"default": {"total_s": 41.05, "when": "z", "python": "3.13.11", "witness": witness, "cases": {}}},
+            self.rows,
+            reported,
+        )
+        self.assertIn("load witness %.2fx stall" % witness["stall"], reported.getvalue())
+        self.assertIn("%.2fx stall" % witness["stall"], harness.describe_witness(witness))
+        self.assertIn("41.05 s wall", reported.getvalue(), reported.getvalue())
 
 
 class GuiLinkageTest(unittest.TestCase):

@@ -37,6 +37,15 @@ what --full adds over it. Those seconds come from cache/selftest/tier_ledger.jso
 every unfiltered run rewrites; a case with no recorded measurement prints as unmeasured
 rather than as a friendly zero (contract 9.5).
 
+Every one of those seconds arrives with the machine condition that produced it (contract
+10.30). Before the suites start, the run times a fixed train of identical bounded workloads
+and reports the slowest burst against the median: a CPU speed scales both the same way and
+cancels out of the ratio, so the number describes scheduling irregularity rather than which
+machine ran. It is stored in the ledger beside ``total_s`` and printed on every tier line.
+The witness explains a measurement and never changes one -- the 45 s guard, the exit codes
+and the case bodies are untouched -- and a run that could not measure one records no tier,
+because a missing witness silently read as 1.0 would be a claim that the machine was quiet.
+
 Nothing here imports pytest (contract section 7 forbids it), nothing writes outside
 this worktree and every line of this file is ASCII.
 """
@@ -440,12 +449,35 @@ def load_ledger() -> Dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def record_tier(ledger: Dict[str, Any], tier: str, total_s: float, rows: Sequence[Sequence[Any]], stream) -> None:
-    """Store the measured cases of this run; a failed write is said, never hidden."""
+def record_tier(
+    ledger: Dict[str, Any],
+    tier: str,
+    total_s: float,
+    rows: Sequence[Sequence[Any]],
+    stream,
+    witness: Optional[Dict[str, Any]] = None,
+    budget_s: Optional[float] = None,
+) -> bool:
+    """Store the measured cases of this run; a failed write is said, never hidden.
+
+    Contract 10.30: a tier second without the condition it was measured under is not a number
+    anybody can compare, so a run that carries no load witness is **refused** -- the tier entry
+    is not written and the refusal is printed.  The witness is never defaulted to a clean 1.0,
+    because that would turn a missing measurement into a claim that the machine was quiet.
+    """
+    if not isinstance(witness, dict):
+        stream.write(
+            "\n  tiers: %s not recorded, this run measured no load witness, so its %.2fs has no stated condition\n"
+            % (tier, float(total_s))
+        )
+        stream.write("    harness.load_witness() returned nothing; the guard and the exit code are unchanged\n")
+        return False
     ledger[tier] = {
         "total_s": round(float(total_s), 2),
         "when": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "python": ".".join(str(part) for part in sys.version_info[:3]),
+        "budget_s": round(float(budget_s), 2) if budget_s else None,
+        "witness": witness,
         "cases": {
             "%s.%s" % (row[0], row[1]): {"ms": round(float(row[3]), 1), "status": str(row[2])}
             for row in rows
@@ -460,6 +492,7 @@ def record_tier(ledger: Dict[str, Any], tier: str, total_s: float, rows: Sequenc
             json.dump(ledger, handle, indent=1, sort_keys=True, ensure_ascii=True)
     except (IOError, OSError) as exc:
         stream.write("  tier ledger not written (%s: %s)\n" % (type(exc).__name__, exc))
+    return True
 
 
 def _tier_gap(ledger: Dict[str, Any], base: str, wider: str):
@@ -477,6 +510,33 @@ def _tier_gap(ledger: Dict[str, Any], base: str, wider: str):
     return added, lost, seconds, wall
 
 
+def witness_note(entry: Dict[str, Any]) -> str:
+    """The clause every tier line ends with: the machine condition its seconds came from."""
+    witness = entry.get("witness")
+    if not isinstance(witness, dict):
+        return ", load witness not recorded with this run (it predates contract 10.30)"
+    band = float(witness.get("quiet_stall", 0.0))
+    side = "inside the quiet band" if witness.get("quiet") else "above the quiet band, a loaded machine"
+    return ", load witness %.2fx stall %s of %.2f, %d bursts, median %.3f ms" % (
+        float(witness.get("stall", 0.0)),
+        side,
+        band,
+        int(witness.get("bursts", 0)),
+        float(witness.get("median_ms", 0.0)),
+    )
+
+
+def guard_note(entry: Dict[str, Any], tier: str) -> str:
+    """Name it when a recorded run finished under a raised guard rather than its tier default."""
+    recorded = entry.get("budget_s")
+    if recorded is None:
+        return ""
+    natural = FULL_BUDGET_S if tier == "full" else harness.DEFAULT_BUDGET_S
+    if abs(float(recorded) - natural) < 0.01:
+        return ""
+    return ", under a raised --budget %.2f rather than the tier guard %.0f" % (float(recorded), natural)
+
+
 def tier_report(tier: str, ledger: Dict[str, Any], rows: Sequence[Sequence[Any]], stream, recorded: bool = True) -> None:
     """Print the delivered number and the honest measured distance between the tiers."""
     ledger_path = TIER_LEDGER.replace("\\", "/")
@@ -491,9 +551,9 @@ def tier_report(tier: str, ledger: Dict[str, Any], rows: Sequence[Sequence[Any]]
         elif recorded:
             marker = " <- this run"
         else:
-            marker = " <- an earlier complete %s run, this one stopped at its budget" % name
+            marker = " <- an earlier complete %s run, not this one" % name
         stream.write(
-            "    %-8s %6.2f s wall, %d case%s measured, recorded %s on python %s%s\n"
+            "    %-8s %6.2f s wall, %d case%s measured, recorded %s on python %s%s%s%s\n"
             % (
                 name,
                 float(entry.get("total_s", 0.0)),
@@ -501,6 +561,8 @@ def tier_report(tier: str, ledger: Dict[str, Any], rows: Sequence[Sequence[Any]]
                 "" if len(entry.get("cases", {})) == 1 else "s",
                 entry.get("when", "?"),
                 entry.get("python", "?"),
+                witness_note(entry),
+                guard_note(entry, name),
                 marker,
             )
         )
@@ -859,6 +921,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print_table(pending_rows(), ["capability", "probe", "state", "owner"], stream)
         return EXIT_OK
 
+    #: Contract 10.30: sample the machine before any child of this run exists, so the witness
+    #: and the tier seconds see the same desktop the suites are about to contend with.
+    witness = harness.load_witness()
+    stream.write("\n  %s\n" % harness.describe_witness(witness))
+
     step_rows: List[List[Any]] = []
     #: The steps row has to be comparable with the contract 10.8 allocation, so it
     #: times only the asset generation and the demo.  Measuring across run_suites
@@ -975,8 +1042,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         stream.write("    raise the guard with --budget %.0f or run the narrower tier\n" % (budget.limit + 60.0))
         tier_report(tier, ledger, item_rows, stream, recorded=False)
     else:
-        record_tier(ledger, tier, total_ms / 1000.0, item_rows, stream)
-        tier_report(tier, ledger, item_rows, stream)
+        #: A refused record still leaves the honest distance report to print, marked as the
+        #: earlier run it is: contract 10.30 forbids letting a witnessless run pose as a tier.
+        stored = record_tier(
+            ledger,
+            tier,
+            total_ms / 1000.0,
+            item_rows,
+            stream,
+            witness=witness,
+            budget_s=budget.limit,
+        )
+        tier_report(tier, ledger, item_rows, stream, recorded=stored)
 
     #: Green needs the shipped asset evidence, not just green rows. Read after the run so
     #: the skip notes of this very run are what decides it.
@@ -991,6 +1068,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "ok": bool(ok and not exceeded and not verdict["blocks_green"]),
             "total_ms": round(total_ms, 1),
             "budget_s": budget.limit,
+            "witness": witness,
             "counts": counts,
             "assets": {
                 "dir": verdict["dir"],

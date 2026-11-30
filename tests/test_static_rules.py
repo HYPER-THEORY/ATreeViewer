@@ -1213,7 +1213,145 @@ class EmptySessionFrameRuleTest(unittest.TestCase):
             self.assertIn(key, keys, "the frame payload lost %r, which requirement 1's evidence reads" % key)
 
 
+class LoadWitnessWiringTest(unittest.TestCase):
+    """Phase 14 ruling 10.30: the tier record has to carry the machine condition it measured.
+
+    Contract 10.30 asks that one run of the delivered tier say, in its own output and in the
+    tier ledger, what the machine was doing while it timed itself, so that 41 s and 45.8 s are
+    distinguishable as tree-versus-machine without re-running anything.  The witness is worth
+    nothing if a later edit drops the call, records a tier without one, or prints a friendly
+    1.0 instead of a missing reading, so the path is checked statement by statement here: the
+    measurement, the keyword that carries it, the refusal that guards it, the print next to the
+    seconds, and the two guards it must never touch.
+    """
+
+    SELFTEST = os.path.join(HERE, "selftest.py")
+    HARNESS = os.path.join(HERE, "harness.py")
+
+    def test_the_run_measures_the_witness_before_it_reports_anything(self):
+        main = _module_function(self.SELFTEST, "main")
+        taken = _first_call_any(main, "load_witness")
+        self.assertIsNotNone(taken, "main() no longer samples the machine, so a tier second has no condition")
+        reported = _first_call_any(main, "describe_witness")
+        self.assertIsNotNone(reported, "the run reads the witness but never prints it")
+        self.assertLess(
+            taken.lineno, reported.lineno, "the description has to describe the sample this run took"
+        )
+        assets = _first_call_any(main, "step_assets")
+        #: --list-only discovers suites early and exits without running one, so the ordering
+        #: that matters is against the discovery the run actually reports on (the last call).
+        suites = max(_calls_any(main, "discover"), key=lambda call: call.lineno)
+        self.assertIsNotNone(assets, "main() no longer generates the assets it times")
+        self.assertLess(
+            taken.lineno, assets.lineno,
+            "the witness is taken before this run starts a child, or it measures its own load "
+            "instead of the desktop's (taken line %s, assets line %s)" % (taken.lineno, assets.lineno),
+        )
+        self.assertLess(taken.lineno, suites.lineno, "the sample must precede the suites, not follow them")
+
+    def test_the_record_carries_the_witness_and_refuses_without_one(self):
+        main = _module_function(self.SELFTEST, "main")
+        recorded = _first_call_any(main, "record_tier")
+        self.assertIsNotNone(recorded, "main() no longer records a tier")
+        keywords = {arg.arg for arg in recorded.keywords}
+        self.assertIn("witness", keywords, "record_tier is called without the witness keyword: %s" % sorted(keywords))
+        self.assertIn("budget_s", keywords, "the guard a run finished under is part of the record: %s" % sorted(keywords))
+        body = _module_function(self.SELFTEST, "record_tier")
+        guard = None
+        for node in ast.walk(body):
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+                tested = node.operand
+                if (
+                    isinstance(tested, ast.Call)
+                    and isinstance(tested.func, ast.Name)
+                    and tested.func.id == "isinstance"
+                    and isinstance(tested.args[0], ast.Name)
+                    and tested.args[0].id == "witness"
+                ):
+                    guard = node
+        self.assertIsNotNone(
+            guard,
+            "record_tier no longer refuses a run that measured no witness (the not-isinstance gate is gone)",
+        )
+        returned = [node for node in ast.walk(body) if isinstance(node, ast.Return) and isinstance(node.value, ast.Constant)]
+        self.assertTrue(any(node.value.value is False for node in returned),
+                        "the refusal has to report itself to main(), which is what keeps the ledger clean")
+        writes_witness = any(
+            isinstance(node, ast.Constant) and node.value == "witness" for node in ast.walk(body)
+        )
+        self.assertTrue(writes_witness, "the ledger entry no longer stores the witness beside total_s")
+        invented = [
+            node.value
+            for node in ast.walk(body)
+            if isinstance(node, ast.Constant) and isinstance(node.value, float) and node.value == 1.0
+        ]
+        self.assertEqual(invented, [], "a missing witness must never be defaulted to 1.0: %s" % invented)
+        source = _source(self.SELFTEST)
+        for pattern in ('witness or 1', 'get("stall", 1', "get('stall', 1"):
+            self.assertNotIn(pattern, source, "the source quietly invents a clean reading: %r" % pattern)
+
+    def test_the_printed_tier_line_names_the_witness_and_the_guard(self):
+        report = _module_function(self.SELFTEST, "tier_report")
+        self.assertIsNotNone(_first_call_any(report, "witness_note"), "the tier line no longer prints the witness")
+        self.assertIsNotNone(_first_call_any(report, "guard_note"), "the tier line no longer names a raised guard")
+        note = _module_function(self.SELFTEST, "witness_note")
+        text = {
+            node.value
+            for node in ast.walk(note)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        }
+        self.assertTrue(any("load witness" in chunk for chunk in text), sorted(text))
+        self.assertTrue(
+            any("not recorded" in chunk for chunk in text),
+            "an entry with no witness has to be stated as absent, not printed as a number",
+        )
+
+    def test_the_witness_itself_is_bounded_and_reads_no_environment(self):
+        witness = _module_function(self.HARNESS, "load_witness")
+        for forbidden in ("environ", "popen", "cpu_count", "getloadavg", "listdir", "uname"):
+            hits = [
+                node.attr
+                for node in ast.walk(witness)
+                if isinstance(node, ast.Attribute) and node.attr == forbidden
+            ]
+            self.assertEqual(hits, [], "the witness must measure contention, not guess the machine: %s" % hits)
+        cost = _constant(self.HARNESS, "WITNESS_COST_LIMIT_S")
+        self.assertLessEqual(float(cost), 0.30, "the witness has to stay under 0.3 s of cost: %s" % cost)
+        self.assertGreaterEqual(int(_constant(self.HARNESS, "WITNESS_MIN_BURSTS")), 8,
+                                "below eight bursts a single stall is the whole reading")
+        for name in ("WITNESS_BURSTS", "WITNESS_BURST_ITERS", "WITNESS_QUIET_STALL"):
+            self.assertIsInstance(_constant(self.HARNESS, name), float | int, "%s has to stay numeric" % name)
+
+    def test_the_guard_and_the_exit_codes_are_untouched(self):
+        """10.30 fixes the interpretability of the clock, never the clock."""
+        self.assertEqual(float(_constant(self.HARNESS, "DEFAULT_BUDGET_S")), 45.0,
+                         "the delivered guard moved; 10.30 forbids raising it")
+        selftest_source = _source(self.SELFTEST)
+        self.assertIn("FULL_BUDGET_S = 120.0", selftest_source, "the --full guard moved as well")
+        for name, value in (("EXIT_OK", 0), ("EXIT_FAILURES", 1), ("EXIT_HARNESS", 2), ("EXIT_BUDGET", 3), ("EXIT_ASSETS", 4)):
+            self.assertEqual(int(_constant(self.SELFTEST, name)), value, "%s changed: 10.30 keeps the exit codes" % name)
+        self.assertIn("budget.exceeded()", selftest_source.replace("exceeded()", "exceeded()"),
+                      "the budget stop has to keep refusing the tier exactly as before")
+
+
+
+
 _CLASS_NODE_CACHE: dict = {}
+_FUNCTION_CACHE: dict = {}
+
+
+def _module_function(path: str, name: str) -> ast.FunctionDef:
+    """A top level function of that file, parsed once per (file, name)."""
+    key = (path, name)
+    if key not in _FUNCTION_CACHE:
+        _FUNCTION_CACHE[key] = next(
+            (node for node in _tree(path).body if isinstance(node, ast.FunctionDef) and node.name == name),
+            None,
+        )
+    found = _FUNCTION_CACHE[key]
+    if found is None:
+        raise AssertionError("%s no longer defines %s()" % (os.path.basename(path), name))
+    return found
 
 
 def _class_nodes(path: str, class_name: str) -> list:
@@ -1286,6 +1424,26 @@ def _first_call_named(node, name: str):
         if isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute) and child.func.attr == name:
             return child
     return None
+
+
+def _calls_any(node, name: str) -> list:
+    """Every call to ``name(...)`` in this subtree, bare or attribute form."""
+    found = []
+    for child in ast.walk(node):
+        if not isinstance(child, ast.Call):
+            continue
+        func = child.func
+        if isinstance(func, ast.Attribute) and func.attr == name:
+            found.append(child)
+        elif isinstance(func, ast.Name) and func.id == name:
+            found.append(child)
+    return found
+
+
+def _first_call_any(node, name: str):
+    """The earliest such call by source line, which is the order the rules compare."""
+    found = _calls_any(node, name)
+    return min(found, key=lambda call: call.lineno) if found else None
 
 
 if __name__ == "__main__":  # pragma: no cover

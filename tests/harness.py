@@ -21,7 +21,9 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import json
+import math
 import os
+import statistics
 import subprocess
 import sys
 import threading
@@ -233,6 +235,147 @@ class Timer(object):
 
     def ms(self) -> float:
         return (time.perf_counter() - self._started) * 1000.0
+
+
+# -----------------------------------------------------------------------------
+# Load witness (contract 10.30)
+# -----------------------------------------------------------------------------
+#: A tier's seconds describe the machine as much as they describe the tree: the leader's
+#: unraised run of this tree stopped at the 45 s guard while ``--budget 105`` finished it at
+#: 45.77 s, and dev4's six finished phase 13 runs of it measured 40.72 to 44.91 s (README, tier
+#: table).  Nothing
+#: about the tree changed between those numbers, so every delivered second has to arrive with
+#: the condition that produced it.  The witness below is that condition, measured in-process
+#: with the standard library only.
+#:
+#: It is a dispersion statistic, not a fingerprint.  ``WITNESS_BURSTS`` identical bounded
+#: workloads are timed one after another; the number reported is the slowest burst over the
+#: median burst.  A faster or slower CPU scales every burst by the same factor and therefore
+#: cancels out of the ratio, which is why two machines of different speed can share one quiet
+#: band; only irregular scheduling -- a competitor taking the core back mid burst --
+#: leaves a ratio above that band.  It reads no process table, no load average, no environment
+#: variable and no device name, so it cannot be guessing at machine identity, and it never
+#: scales, replaces or vetoes a measured second: the witness is printed beside the seconds, and
+#: a run that measured none is refused rather than defaulted to a clean 1.0.
+WITNESS_BURSTS = 40
+WITNESS_BURST_ITERS = 20000
+WITNESS_BURST_ALLOC_BYTES = 128 * 1024
+WITNESS_ALLOC_STRIDE = 512
+
+#: The witness bounds its own cost: a fixed workload takes longer when the scheduler is
+#: stealing it, so the train stops at this wall clock deadline instead of turning a 0.07 s probe
+#: into a second of overhead on an oversubscribed machine.  It keeps at least WITNESS_MIN_BURSTS
+#: bursts, and a reading cut short says so (``truncated``) rather than pretending to be a full
+#: sample.  With nothing of the suite's own competing the full 40 bursts measured 67.4 to 75.0 ms
+#: in the four tier runs named below; the same 40 bursts measured 237.5 ms at 16 competitors.
+WITNESS_COST_LIMIT_S = 0.30
+WITNESS_MIN_BURSTS = 8
+
+#: The stall a burst train showed on this machine with nothing of the suite's own competing: 1.01,
+#: 1.04, 1.05 and 1.06x in the four tier runs README's "The load witness" quotes
+#: (cache/tmp/p14_quick.txt, p14_full.txt, p14_q1.txt, p14_q2.txt) and 1.04 to 1.37x in the
+#: competitors=0 shots of the ladder (cache/tmp/p14_ladder.txt).  Against 1.75x with six short-lived
+#: CPU competitors and 6.22x with sixteen (cache/tmp/p14_mild.txt, p14_loaded_run1.txt).  The ladder
+#: is not monotone below eight competitors, which is the limit README states there.  The band labels
+#: a reading; it changes no measured second.
+WITNESS_QUIET_STALL = 1.60
+
+
+def witness_burst(iters: int = WITNESS_BURST_ITERS, alloc: int = WITNESS_BURST_ALLOC_BYTES) -> int:
+    """One deterministic bounded workload: fixed integer chain, fixed float root, fixed stride.
+
+    Returns the digest it mixed, which is the same integer on every machine and every run, so a
+    caller can prove the workload actually ran rather than being optimised or skipped away.
+    """
+    acc = 2053
+    for index in range(iters):
+        acc = (acc * 1103515245 + 12345) & 0x7FFFFFFF
+        if not (index & 127):
+            acc = int(math.sqrt(acc)) + 1
+    blob = bytearray(alloc)
+    for offset in range(0, alloc, WITNESS_ALLOC_STRIDE):
+        blob[offset] = (acc + offset) & 0xFF
+    digest = 0
+    for offset in range(0, alloc, WITNESS_ALLOC_STRIDE):
+        digest = (digest * 31 + blob[offset]) & 0xFFFFFFFF
+    return digest
+
+
+def load_witness(bursts: int = WITNESS_BURSTS) -> Optional[Dict[str, Any]]:
+    """Measure how irregular the scheduler was for a fixed workload; None when unreadable.
+
+    ``None`` is the only failure mode and it is deliberate: a witness that could not time its
+    own work carries no information, and inventing 1.0 for it would turn a missing measurement
+    into a clean bill of health.
+    """
+    samples: List[float] = []
+    digest = 0
+    wall0 = time.perf_counter()
+    cpu0 = time.process_time()
+    for _ in range(int(bursts)):
+        if samples and (time.perf_counter() - wall0) >= WITNESS_COST_LIMIT_S:
+            break
+        started = time.perf_counter()
+        digest = witness_burst()
+        samples.append((time.perf_counter() - started) * 1000.0)
+    wall = (time.perf_counter() - wall0) * 1000.0
+    cpu = (time.process_time() - cpu0) * 1000.0
+    if len(samples) < WITNESS_MIN_BURSTS or wall <= 0.0 or cpu <= 0.0:
+        return None
+    ordered = sorted(samples)
+    median = float(statistics.median(ordered))
+    if median <= 0.0:
+        return None
+    stall = ordered[-1] / median
+    return {
+        "bursts": len(ordered),
+        "planned_bursts": int(bursts),
+        "truncated": bool(len(ordered) < int(bursts)),
+        "iters": WITNESS_BURST_ITERS,
+        "alloc_bytes": WITNESS_BURST_ALLOC_BYTES,
+        "digest": digest,
+        "median_ms": round(median, 3),
+        "worst_ms": round(ordered[-1], 3),
+        "stall": round(stall, 2),
+        "wall_ms": round(wall, 1),
+        "cpu_ms": round(cpu, 1),
+        "cpu_ratio": round(wall / cpu, 2),
+        "quiet_stall": WITNESS_QUIET_STALL,
+        "quiet": bool(stall <= WITNESS_QUIET_STALL),
+        "when": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+
+
+def describe_witness(witness: Optional[Dict[str, Any]]) -> str:
+    """The one line a run prints about its own machine condition, or why it has none."""
+    if not isinstance(witness, dict):
+        return "load witness missing (a tier run records nothing without one: its seconds have no condition)"
+    verdict = (
+        "inside the %.2f quiet band" % witness["quiet_stall"]
+        if witness["quiet"]
+        else "above the %.2f quiet band, this run's seconds describe a loaded machine"
+        % witness["quiet_stall"]
+    )
+    shape = "%d of %d bursts cut at the %.2fs deadline" % (
+        witness["bursts"],
+        witness["planned_bursts"],
+        WITNESS_COST_LIMIT_S,
+    ) if witness.get("truncated") else "%d bursts" % witness["bursts"]
+    return (
+        "load witness %.2fx stall (%s, %s of %d iters, median %.3f ms worst %.3f ms, "
+        "wall %.1f ms against cpu %.1f ms) -- %s"
+        % (
+            witness["stall"],
+            "cpu ratio %.2fx" % witness["cpu_ratio"],
+            shape,
+            witness["iters"],
+            witness["median_ms"],
+            witness["worst_ms"],
+            witness["wall_ms"],
+            witness["cpu_ms"],
+            verdict,
+        )
+    )
 
 
 # -----------------------------------------------------------------------------
