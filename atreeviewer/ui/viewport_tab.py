@@ -19,6 +19,15 @@ stopped pump never clears the framebuffer, so the last presented image stays
 visible, which is what the brief asks for ("stop rendering while the view is
 still").
 
+First frame rule: CONTRACT.md section 10.20 makes the background gradient a
+startup requirement, so a target has to be shown a frame the moment it exists.
+:meth:`ViewportTab.request_base_frame` opens that obligation whenever a canvas is
+mounted, a frame source arrives, the tab becomes visible or a tab closes, and the
+idle halt waits for it -- bounded by :data:`FIRST_FRAME_ATTEMPTS` and
+:data:`FIRST_FRAME_BUDGET_MS` so a canvas nothing can feed ends up reported and
+idle instead of pumping forever.  The tab never invents pixels: an unanswered
+request is reported by :meth:`ViewportTab.base_frame_state`, not counted.
+
 Visibility rule: the pump only runs while this widget can actually be seen.  A
 hidden tab (another tab is current, the window is closed or iconified) has no
 surface to show a frame, so it must not spend GPU time producing one; the dirty
@@ -58,6 +67,14 @@ from .status_overlay import StatusOverlay, MARGIN
 DEFAULT_IDLE_MS = 400.0
 #: Pump interval in milliseconds (~60 fps ceiling).
 DEFAULT_PUMP_MS = 16.0
+#: Frame requests the ui makes for the frame it owes a target (CONTRACT.md 10.20).
+#: Eight asks is one pump burst at 16 ms: enough for a source that needs a tick to
+#: build its renderer, small enough that an unfeedable canvas costs nothing.
+FIRST_FRAME_ATTEMPTS = 8
+#: Wall clock milliseconds that obligation may hold the pump open.  It stays under
+#: :data:`DEFAULT_IDLE_MS` on purpose, so an empty viewport is reported and idle
+#: rather than rendering forever.
+FIRST_FRAME_BUDGET_MS = 250.0
 #: Wheel delta for one notch, in the units ``OrbitCamera.zoom`` expects.
 WHEEL_UNIT = 120.0
 
@@ -105,9 +122,29 @@ class ViewportTab(QWidget):
         self._canvas_bitmap_dead = False
         # Frames pushed to the widget through the bitmap route.
         self._presented = 0
+        # Frames that reached the widget over a route which presents as it draws
+        # ("attach" or "wgpu"): there is no bitmap push to count, and a canvas that
+        # accepted the frame is the evidence rendercanvas documents.
+        self._presented_canvas = 0
         # Shape of the last image pushed to the widget, so a test can tell a real
         # frame apart from a 1x1 stub.
         self._presented_shape: List[int] = []
+        # Draw attempts this tab made of its frame source, accepted or refused, so
+        # "the viewport requested a frame" (CONTRACT.md 10.20) is a number and not an
+        # inference.
+        self._request_count = 0
+        # The frame this tab owes the target it holds: 1 from the moment a canvas is
+        # mounted, a frame source arrives, the tab is shown or a tab closes, until a
+        # frame lands or :func:`FIRST_FRAME_ATTEMPTS` asks went unanswered.
+        self._frame_debt = 0
+        self._debt_attempts = 0
+        self._debt_started = 0.0
+        self._debt_reason = ""
+        self._debt_gate = ""
+        self._debt_settled = ""
+        self._debt_note = ""
+        self._debts_presented = 0
+        self._debts_unmet = 0
         # One frame is never pushed to the widget twice, so the pump and a canvas
         # draw handler cannot double the readback cost.
         self._blit_frame = -1
@@ -244,6 +281,7 @@ class ViewportTab(QWidget):
         if self._canvas is not None:
             self._reset_present_route()
             self._presented = 0
+            self._presented_canvas = 0
             self._presented_shape = []
             self._bind_canvas()
         # A new session owns the channel truth again: the flag derived fallback is
@@ -254,6 +292,10 @@ class ViewportTab(QWidget):
             self._camera = camera
         self.refresh_from_controller()
         self.fit_to_bounds()
+        if self._canvas is not None:
+            # A new session is a new frame source for a canvas that is already on
+            # screen, so that canvas is owed the frame CONTRACT.md 10.20 asks for.
+            self.request_base_frame("session attached")
 
     def refresh_from_controller(self) -> List[str]:
         """Re-read channels and render switches from the controller."""
@@ -415,7 +457,9 @@ class ViewportTab(QWidget):
             resize(int(width), int(height))
         if self._canvas is not None:
             self._bind_canvas()
-        self.mark_dirty()
+        # A frame source arriving is the other half of a target being attached: the
+        # canvas it draws into is owed the frame CONTRACT.md 10.20 asks for.
+        self.request_base_frame("frame source set")
 
     def renderer(self) -> Any:
         return self._renderer
@@ -441,17 +485,158 @@ class ViewportTab(QWidget):
         return self._canvas_note
 
     def presented_frames(self) -> int:
-        """How many frames actually reached the widget over the chosen route."""
-        return self._presented
+        """Frames that reached the widget, over whichever route was chosen.
+
+        The bitmap route counts its own ``set_bitmap`` pushes (:data:`_presented`).
+        The "attach" and "wgpu" routes present as they draw -- ``render_to_canvas``
+        hands rendercanvas a texture it presents once the draw handler returns -- so a
+        frame the canvas accepted counts there (:data:`_presented_canvas`).  A tab whose
+        route is "" or "none" has never shown a frame, whatever its frame counter says,
+        which is exactly the black viewport defect this number exists to catch.
+        """
+        return self._presented + self._presented_canvas
 
     def presented_shape(self) -> List[int]:
         """Rows and columns of the last image pushed to the widget, [] before one."""
         return list(self._presented_shape)
 
+    def frame_requests(self) -> int:
+        """How many draws this tab asked of its frame source, accepted or refused."""
+        return self._request_count
+
+    def request_base_frame(self, reason: str = "",
+                           rearm: bool = False) -> Dict[str, Any]:
+        """Owe the current target one presented frame, and start going to get it.
+
+        CONTRACT.md section 10.20 names two moments a viewport may not stay black: a
+        target being attached and the last tab being closed.  Both are "the surface
+        changed, show it" events, so each opens an obligation of exactly one presented
+        frame.  :meth:`_idle_elapsed` honours that obligation, which is what the ruling
+        asks for ("the idle detector may still stop *after* that one frame").
+
+        An ask that is already open keeps its reason: the string reports the event that
+        created the obligation, and Show/Resize/close events all land here, so restarting on
+        every one of them would let a busy shell hold the pump open indefinitely.  Two cases
+        do change it.  ``rearm`` is set when a *new* target is mounted, because the frame is
+        owed to that widget rather than the surface it replaced.  And an ask that is sitting
+        on a gate -- no frame source yet, or nothing on screen -- keeps its reason but gets a
+        fresh window, since the budget it never spent belongs to the event that unblocked it.
+
+        Nothing is invented here.  The frame can only come from the doors
+        :meth:`_draw_once` already uses, so a session with an asset gets the gradient
+        and the tree, and a session whose frame source refuses an empty scene ends up
+        with :meth:`base_frame_state` naming the refusal -- a reported empty viewport,
+        not a counted frame.
+        """
+        if self._disposed:
+            return self.base_frame_state()
+        if self._frame_debt and not self._debt_settled and not rearm:
+            if not self._debt_gate:
+                # Same obligation, same budget: the ask is already running.
+                self.mark_dirty()
+                return self.base_frame_state()
+            # The gate that made this ask unspendable is gone (a renderer arrived, or the
+            # tab is on screen now).  Keep the reason that created it, drop the stale gate
+            # and start the window again: budgeting attempts the tab was never allowed to
+            # make would retire an obligation the moment it became payable.
+            self._debt_gate = ""
+            self._debt_started = time.monotonic()
+            self._debt_attempts = 0
+            self.mark_dirty()
+            return self.base_frame_state()
+        self._frame_debt = 1
+        self._debt_attempts = 0
+        self._debt_started = time.monotonic()
+        self._debt_reason = str(reason or "target attached")
+        self._debt_settled = ""
+        self._debt_note = ""
+        if not self._has_frame_source():
+            self._debt_gate = "no frame source is set yet"
+        elif not self.isVisible():
+            # CONTRACT.md 10.8: an off screen tab gets no GPU time.  The debt stays
+            # open, and showEvent asks again once the surface exists.
+            self._debt_gate = "the tab is not on screen"
+        else:
+            self._debt_gate = ""
+        self.mark_dirty()
+        return self.base_frame_state()
+
+    def base_frame_state(self) -> Dict[str, Any]:
+        """The CONTRACT.md 10.20 obligation this tab owes its target, as data.
+
+        ``owed`` is 1 while a frame is still missing; ``settled`` says how the last one
+        ended ("" while open, then "presented", "refused" or "unasked"); ``note`` carries
+        the frame source's own reason when it never answered.  The counts on the right
+        are lifetime totals, so a report can tell a viewport that always presented from
+        one that quietly gave up at zero frames.
+        """
+        return {
+            "owed": int(self._frame_debt),
+            "reason": self._debt_reason,
+            "attempts": int(self._debt_attempts),
+            "gate": self._debt_gate,
+            "settled": self._debt_settled,
+            "note": self._debt_note,
+            "requests": int(self._request_count),
+            "presented": self.presented_frames(),
+            "route": self._canvas_present,
+            "settled_count": int(self._debts_presented),
+            "unmet_count": int(self._debts_unmet),
+        }
+
+    def _settle_debt(self, outcome: str, note: str = "") -> None:
+        """Close the one-frame obligation for the target this tab holds."""
+        if not self._frame_debt:
+            return
+        self._frame_debt = 0
+        self._debt_settled = str(outcome)
+        self._debt_note = str(note or "")
+        if outcome == "presented":
+            self._debts_presented += 1
+        else:
+            self._debts_unmet += 1
+
+    def _debt_open(self) -> bool:
+        """True while the owed frame is still worth asking for.
+
+        Bounded twice: :data:`FIRST_FRAME_ATTEMPTS` unanswered asks, or
+        :data:`FIRST_FRAME_BUDGET_MS` of wall clock.  A tab nobody can feed must stop
+        owing a frame instead of pumping forever, and the reason it stopped is recorded
+        where a test and the acceptance report can read it.
+        """
+        if not self._frame_debt:
+            return False
+        if self._debt_attempts >= FIRST_FRAME_ATTEMPTS:
+            self._settle_debt("refused", "%d frame requests went unanswered: %s" % (
+                self._debt_attempts, self._debt_refusal()))
+            return False
+        elapsed = (time.monotonic() - self._debt_started) * 1000.0
+        if elapsed >= FIRST_FRAME_BUDGET_MS:
+            self._settle_debt("refused", "the first frame was not produced within "
+                                          "%.0f ms: %s" % (elapsed, self._debt_refusal()))
+            return False
+        return True
+
+    def _debt_refusal(self) -> str:
+        """The frame source's own reason the surface is still empty, "" if it gave none."""
+        return (self._canvas_note or self._frame_error or self._idle_note
+                or self._canvas_error or "the frame source produced no reply")
+
+    def _note_presented(self, shape: Sequence[int]) -> None:
+        """Record that a frame reached the widget, and settle the target's debt."""
+        self._presented_canvas += 1
+        self._presented_shape = [int(dim) for dim in tuple(shape or ())]
+        self._settle_debt("presented", "")
+
     # ----------------------------------------------------------------- canvas
     def attach_canvas(self, widget: QWidget) -> QWidget:
         """Insert ``widget`` (a rendercanvas QRenderWidget or any QWidget)."""
         if widget is self._canvas:
+            # Re-mounting the widget that is already there is still a "target is
+            # attached" event for a canvas that has never been shown a frame, so the
+            # CONTRACT.md 10.20 obligation is (re)opened instead of being swallowed.
+            if not self.presented_frames():
+                self.request_base_frame("canvas attached")
             return widget
         if self._canvas is not None:
             outgoing = self._canvas
@@ -477,6 +662,7 @@ class ViewportTab(QWidget):
         # route has to be decided again (and the old bitmap context dropped).
         self._reset_present_route()
         self._presented = 0
+        self._presented_canvas = 0
         self._presented_shape = []
         # An injected canvas stays the caller's responsibility; only
         # ensure_render_canvas() marks a canvas as owned.
@@ -491,7 +677,10 @@ class ViewportTab(QWidget):
         resize = getattr(self._renderer, "resize", None)
         if callable(resize) and width > 0 and height > 0:
             resize(int(width), int(height))
-        self.mark_dirty()
+        # The canvas is mounted and routed, so it is now owed its one frame.  This is the
+        # one event that restarts an outstanding ask: the obligation belongs to the widget
+        # that is on screen now, not to the surface that was replaced.
+        self.request_base_frame("canvas attached", rearm=True)
         return widget
 
     def _reset_present_route(self) -> None:
@@ -727,6 +916,12 @@ class ViewportTab(QWidget):
             return
         if self._canvas_present != "bitmap":
             return
+        if self._frame_count == 0:
+            # Nothing has been drawn, so whatever the source can read back is not a
+            # frame this tab produced.  Pushing it would show an image the frame counter
+            # denies and -- worse -- discharge the CONTRACT.md 10.20 obligation with a
+            # frame that was never made.
+            return
         context = self._bitmap_context
         if self._blit_frame == self._frame_count:
             return
@@ -752,6 +947,9 @@ class ViewportTab(QWidget):
         self._blit_frame = self._frame_count
         self._presented += 1
         self._presented_shape = [int(dim) for dim in tuple(getattr(array, "shape", ()))]
+        # A bitmap push is a frame that reached the widget, so it discharges the
+        # CONTRACT.md 10.20 obligation just as a canvas presented frame does.
+        self._settle_debt("presented", "")
         repaint = getattr(canvas, "update", None)
         if callable(repaint):
             try:
@@ -849,7 +1047,11 @@ class ViewportTab(QWidget):
         return self._renderer is not None or self._facade is not None
 
     def _on_tick(self) -> None:
-        if not self._has_frame_source() or self._disposed:
+        if self._disposed:
+            # A queued tick that lands during teardown has no pump to stop: dispose has
+            # already released it and its QTimer may be a deleted C++ object by now.
+            return
+        if not self._has_frame_source():
             self._pump.stop_pump()
             return
         if not self.isVisible():
@@ -862,11 +1064,21 @@ class ViewportTab(QWidget):
     def _tick_body(self) -> None:
         """One pump tick, with the visibility gate already passed or bypassed."""
         if (self._needs_render or self._items_dirty or self._camera_dirty()
-                or not self._idle_stop):
+                or not self._idle_stop or self._frame_debt):
             # Requirement 4.4: turning the idle stop off means keep rendering, not
             # "render the one frame that is pending and then sit on a live pump".
+            # An unmet CONTRACT.md 10.20 obligation is a reason to draw by itself: a
+            # target that has never been shown a frame is asked again even when nothing
+            # else is dirty.
             self._draw()
-        if self._idle_elapsed():
+        # The ask is reaped on the tick that runs out of budget, not lazily the next time
+        # the idle window closes: the outcome of the request is what a test and the
+        # acceptance report read, so it has to be recorded by the pump that made the ask.
+        waiting = self._debt_open()
+        if self._idle_elapsed() and not waiting:
+            # The idle detector is allowed to stop -- just not while the frame the target
+            # is owed is still inside its bounded budget of asks.  _debt_open settles an
+            # expired ask with a recorded reason, so this halts either way.
             self._pump.stop_pump()
 
     def _draw(self) -> None:
@@ -970,6 +1182,12 @@ class ViewportTab(QWidget):
             self._refresh_switches()
             if self.controls.values() != before:
                 self.capabilities_changed.emit(self.switch_state())
+        if self._canvas is not None and self._canvas_present in ("attach", "wgpu"):
+            # The canvas accepted the frame, and rendercanvas presents the texture a
+            # draw handler filled, so this draw is the presentation evidence: counting
+            # it is what lets a test tell "frames were drawn" from "the widget was fed".
+            width, height = self.physical_size()
+            self._note_presented((int(height), int(width)))
         self._blit_bitmap()
         return ms
 
@@ -993,6 +1211,12 @@ class ViewportTab(QWidget):
         frame, so it is reported instead of being counted.
         """
         canvas = self._canvas
+        # One entry, one ask: the CONTRACT.md 10.20 obligation is discharged by a
+        # presented frame, so a refusal has to be counted as an attempt and not as a
+        # frame.
+        self._request_count += 1
+        if self._frame_debt:
+            self._debt_attempts += 1
         if canvas is not None and self._canvas_present in ("wgpu", "attach"):
             holder = self._draw_target()
             if holder is not None:
@@ -1637,6 +1861,14 @@ class ViewportTab(QWidget):
         change or a selection made in another tab landed while nothing was drawing.
         """
         super().showEvent(event)
+        if self._frame_debt and self._debt_gate.startswith("the tab is not"):
+            # The reason the ask was gated is gone now that there is a surface.
+            self._debt_gate = ""
+        if self._canvas is not None and not self.presented_frames():
+            # Coming on screen with a canvas that has never shown a frame is a
+            # CONTRACT.md 10.20 moment in its own right, not just a dirty redraw.
+            self.request_base_frame("tab shown")
+            return
         self.mark_dirty()
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
@@ -1704,6 +1936,10 @@ class ViewportTab(QWidget):
             return
         self._disposed = True
         self._pump.stop_pump()
+        if self._frame_debt:
+            # A tab that is going away is no longer owed a frame: settling the debt here
+            # keeps a late tick from asking a released canvas for one (CONTRACT.md 10.20).
+            self._settle_debt("disposed", "the viewport closed before its first frame")
         if self.host is not None:
             self.host.removeEventFilter(self)
         if self._canvas is not None:
@@ -1827,8 +2063,15 @@ class ViewportTab(QWidget):
             # frames actually went that way.  "" means never decided, "none" means a
             # canvas nobody could feed, both of which a test must fail on.
             "canvas_present": self._canvas_present,
-            "presented": self._presented,
+            # Route-aware presentation total: bitmap pushes plus frames the canvas
+            # accepted on a route that presents as it draws.
+            "presented": self.presented_frames(),
+            "presented_blits": self._presented,
             "presented_shape": list(self._presented_shape),
+            # CONTRACT.md 10.20 evidence: how many draws were asked for, and whether the
+            # frame this target was owed ever landed.
+            "frame_requests": self._request_count,
+            "base_frame": self.base_frame_state(),
             "size": list(self.physical_size()),
             "overlay": self.overlay.values(),
             "switches": self.switch_state(),

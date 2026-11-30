@@ -45,12 +45,30 @@ Usage
     python tools/visual_acceptance.py
     python tools/visual_acceptance.py --budget 40 --only 01,05,08
     python tools/visual_acceptance.py --asset path/to/x.atree --out elsewhere
+    python tools/visual_acceptance.py --update-baseline   # re-archive the subset
 
 Exit codes: ``0`` captured with every check passing, ``2`` bad usage, ``3`` no
 visible desktop, ``4`` asset unusable, ``5`` budget exhausted, ``6`` a capture
 step raised.  ``--allow-offscreen`` exists for debugging this file on a machine
 with no desktop; it records ``visible_desktop: false`` and is never the mode the
 acceptance list is signed off from.
+
+The pixel baseline
+------------------
+Four shots named in :data:`BASELINE_SUBSET` are also compared, channel by channel,
+with the archived copies under :data:`BASELINE_DIR`
+(``tools/pixel_baseline/``, committed, and outside ``cache/`` precisely because the
+self test owns that tree and rewrites it).  A comparison passes when the two images
+are the same size, fewer than :data:`BASELINE_MAX_SHIFT_RATIO` of the sampled pixels
+move by more than :data:`BASELINE_CHANNEL_SPAN` in any channel, and the mean absolute
+channel difference stays under :data:`BASELINE_MAX_MEAN_ABS`.  That is deliberately
+loose: font hinting, subpixel antialiasing and a driver rounding a gradient
+differently are not regressions, and a viewport that stopped drawing, a panel that
+lost its text or a theme that changed colour is.  The archive only changes when the
+operator asks for it with ``--update-baseline``, so a run can never make its own
+reference wrong and then match it.  A run that took a subset shot with no archive
+for it says so in check ``90`` instead of passing quietly.  The self test does not
+run this tool (section 10.13) and this section does not change that.
 """
 
 from __future__ import annotations
@@ -92,6 +110,135 @@ REP_SCAN_LIMIT = 400
 
 DEFAULT_OUT = os.path.join(REPO_ROOT, "cache", "visual_acceptance")
 DEFAULT_ASSET_NAME = "Tree_Yoshino_Cherry_01_D.atree"
+
+# ---------------------------------------------------------------------------
+# pixel baseline
+# ---------------------------------------------------------------------------
+
+#: Where the archived reference shots live.  Deliberately *not* under ``cache/``: that
+#: tree is the self test's scratch space, other people's runs rewrite it, and an archive
+#: that a test can regenerate is not an archive.  This directory is committed next to the
+#: tool that owns it, and the only thing that writes into it is ``--update-baseline``.
+BASELINE_DIR = os.path.join(REPO_ROOT, "tools", "pixel_baseline")
+#: The subset that is compared, by shot id rather than by file name: the file names carry
+#: a run sequence prefix (``31_09_material_editor.png``) which moves as soon as a step is
+#: added, and the id does not.  Four shots, chosen for the four things a pixel can prove
+#: about this product and nothing else: an empty viewport that has to be a real frame
+#: rather than black (section 10.20), the same viewport holding the model after a load, a
+#: text panel that has to keep its wording to one string per control (section 10.21), and
+#: the whole docked window, which is the only shot that shows every panel at once.
+BASELINE_SUBSET = ("01_empty_viewport", "02_viewport_after_load",
+                   "09_material_editor", "10_layout_tabs")
+#: A channel difference at or below this is not a visible change: it is font hinting,
+#: subpixel antialiasing, and the handful of pixels that carry live text (a frame counter,
+#: a clock) between two runs of the *same* build.
+BASELINE_CHANNEL_SPAN = 32
+#: How much of the picture is allowed to sit above that span.  Calibrated, not invented:
+#: two desktop runs of one build on this machine differ by at most 0.015 per cent of
+#: pixels (02_viewport_after_load, 385 of 2 555 840), 0.005 per cent for the whole-window
+#: shot and 0.000 for the two static ones.  This ceiling is thirteen times the worst of
+#: them, and a rectangle the size of one material row (200x120 of 2.7 M pixels, 0.89 per
+#: cent) is still four times above it, so a panel that changed shape cannot hide.
+BASELINE_MAX_SHIFT_RATIO = 0.002
+#: The mean absolute difference over every sampled channel, which catches what the ratio
+#: cannot: a change too small per pixel to "fail" but spread over the whole picture -- a
+#: recoloured theme, a dimmed overlay, a different gamma.  The same two runs measured at
+#: most 0.012; this is forty times that, and a uniform eleven level shift of a viewport
+#: (the all black case against the empty gradient) measures 11.2 and is refused.
+BASELINE_MAX_MEAN_ABS = 0.5
+#: Sample stride for the pure Python fallback.  numpy compares a whole window in
+#: milliseconds; without it this walks every fourth pixel of every fourth row, which is
+#: 169 thousand samples of a 2240x1206 grab and agrees with the full pass to three decimal
+#: places (0.7835 against 0.7848 mean, 0.008869 against 0.008884 shifted).
+BASELINE_FALLBACK_STRIDE = 4
+
+
+def read_rgb(path: str):
+    """``(width, height, row_stride, packed RGB bytes)`` of a PNG, or None.
+
+    ``Format_RGB888`` is the one QImage format whose bytes are the picture this tool
+    compares: alpha is not evidence (a window grab is opaque) and it is the format whose
+    ``bytesPerLine`` padding the callers have to skip.
+    """
+    from PySide6.QtGui import QImage
+    image = QImage(path)
+    if image.isNull():
+        return None
+    image = image.convertToFormat(QImage.Format_RGB888)
+    return (int(image.width()), int(image.height()), int(image.bytesPerLine()),
+            bytes(image.constBits()))
+
+
+def compare_images(path_a: str, path_b: str) -> dict:
+    """Difference statistics between two PNGs, as ``{mean_abs, shift_ratio, ...}``.
+
+    ``size`` mismatch is reported instead of measured -- a different window size is a
+    different picture, and averaging it would hide the fact.  numpy does the arithmetic
+    when it is importable (it is, on any install that can render a canvas); the fallback
+    samples a grid so a baseline check degrades in resolution rather than crashing on the
+    machine that most needs to run it.
+    """
+    left = read_rgb(path_a)
+    right = read_rgb(path_b)
+    if left is None or right is None:
+        which = path_a if left is None else path_b
+        return {"error": "unreadable image (%s: %s)" % (
+            "a" if left is None else "b", _fwd(which))}
+    width, height, stride_a, raw_a = left
+    width_b, height_b, stride_b, raw_b = right
+    if (width, height) != (width_b, height_b):
+        return {"error": "size %dx%d vs %dx%d" % (width, height, width_b, height_b)}
+    out = {"size": [width, height]}
+    try:
+        import numpy as np
+    except Exception:
+        np = None
+    if np is not None:
+        first = np.frombuffer(raw_a, dtype=np.uint8).reshape(height, stride_a)
+        second = np.frombuffer(raw_b, dtype=np.uint8).reshape(height, stride_b)
+        first = first[:, :width * 3].astype(np.int16).reshape(height, width, 3)
+        second = second[:, :width * 3].astype(np.int16).reshape(height, width, 3)
+        delta = np.abs(first - second)
+        out["method"] = "numpy full"
+        out["sampled"] = int(width * height)
+        out["mean_abs"] = round(float(delta.mean()), 4)
+        out["shift_ratio"] = round(float(
+            (delta.max(axis=2) > BASELINE_CHANNEL_SPAN).mean()), 6)
+        out["max_abs"] = int(delta.max())
+        return out
+    total = 0
+    summed = 0
+    moved = 0
+    worst = 0
+    step = max(1, int(BASELINE_FALLBACK_STRIDE))
+    y = 0
+    while y < height:
+        row_a = y * stride_a
+        row_b = y * stride_b
+        x = 0
+        while x < width:
+            offset_a = row_a + x * 3
+            offset_b = row_b + x * 3
+            channel_max = 0
+            for channel in range(3):
+                delta = abs(raw_a[offset_a + channel] - raw_b[offset_b + channel])
+                summed += delta
+                if delta > channel_max:
+                    channel_max = delta
+            if channel_max > BASELINE_CHANNEL_SPAN:
+                moved += 1
+            if channel_max > worst:
+                worst = channel_max
+            total += 1
+            x += step
+        y += step
+    out["method"] = "sampled grid, stride %d" % step
+    out["sampled"] = total
+    out["mean_abs"] = round(summed / float(max(1, total * 3)), 4)
+    out["shift_ratio"] = round(moved / float(max(1, total)), 6)
+    out["max_abs"] = int(worst)
+    return out
+
 
 #: The states the acceptance list names, in capture order.  Each entry is
 #: ``(id, title, method name)``; a missing method is a bug in this file.
@@ -154,6 +301,15 @@ def build_parser() -> argparse.ArgumentParser:
                         help="debug this tool without a desktop (never signs off)")
     parser.add_argument("--keep", action="store_true",
                         help="keep existing PNGs instead of clearing the directory")
+    parser.add_argument("--baseline-dir", default=BASELINE_DIR,
+                        help="archived reference shots (default %s)"
+                             % _fwd(BASELINE_DIR))
+    parser.add_argument("--baseline-subset", default=",".join(BASELINE_SUBSET),
+                        help="comma separated shot ids compared with the archive "
+                             "(default %s)" % ",".join(BASELINE_SUBSET))
+    parser.add_argument("--update-baseline", action="store_true",
+                        help="write the subset shots into the archive instead of "
+                             "comparing them; the only mode that touches the archive")
     return parser
 
 
@@ -547,6 +703,24 @@ class Capture:
         self._sequence = 0
         self._rep_scan = {}
         self._canvas = None
+        # The pixel baseline.  getattr, because a Session built by hand (or by an older
+        # argument set) has to keep working with the shipped defaults instead of raising
+        # on a namespace the caller owns.
+        self.baseline_dir = os.path.abspath(getattr(args, "baseline_dir", BASELINE_DIR))
+        subset = getattr(args, "baseline_subset", ",".join(BASELINE_SUBSET))
+        self.baseline_subset = tuple(part.strip() for part in str(subset).split(",")
+                                     if part.strip())
+        self.manifest["pixel_baseline"] = {
+            "dir": _fwd(self.baseline_dir),
+            "subset": list(self.baseline_subset),
+            "tolerance": {"channel_span": BASELINE_CHANNEL_SPAN,
+                          "max_shift_ratio": BASELINE_MAX_SHIFT_RATIO,
+                          "max_mean_abs": BASELINE_MAX_MEAN_ABS,
+                          "fallback_stride": BASELINE_FALLBACK_STRIDE},
+            "update": bool(getattr(args, "update_baseline", False)),
+            "seen": [], "archived": 0, "compared": 0, "failed": 0, "missing": 0,
+            "results": {}, "shots": [],
+        }
 
     # ---------------------------------------------------------- recording
     def check(self, name: str, ok: bool, detail: str = "") -> bool:
@@ -569,6 +743,121 @@ class Capture:
     def missing(self, step_id: str, reason: str) -> None:
         self.manifest["missing"].append({"id": step_id, "reason": _ascii(reason)})
         print("skip  %-24s %s" % (step_id, _ascii(reason)[:120]))
+
+    # ------------------------------------------------------- pixel baseline
+    def record_baseline(self, entry: dict) -> None:
+        """Compare one finished shot with the archive, or write the archive.
+
+        ``--update-baseline`` is the only mode that writes, and it writes only the ids in
+        the subset.  A tool that refreshed its own reference on every run could never fail
+        again, which is precisely the failure a pixel baseline exists to prevent: the
+        operator has to look at the diff, decide the new picture is the right one, and say
+        so with a flag.
+        """
+        step_id = str(entry.get("id") or "")
+        source = str(entry.get("file") or "")
+        state = self.manifest["pixel_baseline"]
+        if step_id not in self.baseline_subset or not source:
+            return
+        state["seen"].append(step_id)
+        record = {"id": step_id, "action": "", "shot": source}
+        state["shots"].append(record)
+        target = os.path.join(self.baseline_dir, "%s.png" % step_id)
+        if self.args.update_baseline:
+            try:
+                os.makedirs(self.baseline_dir, exist_ok=True)
+                with open(source, "rb") as handle:
+                    blob = handle.read()
+                with open(target, "wb") as handle:
+                    handle.write(blob)
+            except OSError as exc:
+                record["action"] = "error"
+                record["error"] = "archive: %s: %s" % (type(exc).__name__, exc)
+                state["failed"] += 1
+                state["results"][step_id] = "error"
+                self.check("90 pixel baseline %s archived" % step_id, False,
+                           record["error"])
+                return
+            record["action"] = "archived"
+            record["reference"] = _fwd(target)
+            record["bytes"] = len(blob)
+            state["archived"] += 1
+            state["results"][step_id] = "archived"
+            print("baseline %-30s archived %s (%d bytes)"
+                  % (step_id, _fwd(target), len(blob)))
+            return
+        if not os.path.isfile(target):
+            record["action"] = "no archive"
+            record["reference"] = _fwd(target)
+            state["missing"] += 1
+            state["results"][step_id] = "no archive"
+            print("baseline %-30s no archive: %s" % (step_id, _fwd(target)))
+            return
+        delta = compare_images(source, target)
+        record["action"] = "compared"
+        record["reference"] = _fwd(target)
+        if delta.get("error"):
+            record["error"] = delta["error"]
+            state["results"][step_id] = "error"
+            state["failed"] += 1
+            self.check("90 pixel baseline %s" % step_id, False, delta["error"])
+            return
+        record.update(delta)
+        ok = (float(delta["mean_abs"]) <= BASELINE_MAX_MEAN_ABS
+              and float(delta["shift_ratio"]) <= BASELINE_MAX_SHIFT_RATIO)
+        record["ok"] = ok
+        state["compared"] += 1
+        state["results"][step_id] = "ok" if ok else "drift"
+        if not ok:
+            state["failed"] += 1
+        detail = ("mean_abs %.3f of %.1f, shifted %.3f%% of %.3f%%, worst channel %d, "
+                  "%d px, %s" % (delta["mean_abs"], BASELINE_MAX_MEAN_ABS,
+                                 100.0 * float(delta["shift_ratio"]),
+                                 100.0 * BASELINE_MAX_SHIFT_RATIO,
+                                 int(delta["max_abs"]), int(delta["sampled"]),
+                                 delta["method"]))
+        self.check("90 pixel baseline %s" % step_id, ok, detail)
+        print("baseline %-30s %s  %s"
+              % (step_id, "PASS" if ok else "FAIL", detail))
+
+    def baseline_verdict(self) -> None:
+        """Say what the baseline proved, so an empty archive cannot pass quietly.
+
+        The per shot checks above only fire for shots this run actually took, so a run
+        with ``--only`` that skipped the whole subset would report zero failures out of
+        simple absence.  This is the gate that turns "nothing was compared" into a
+        visible result instead of a green run.
+        """
+        state = self.manifest["pixel_baseline"]
+        seen = list(state["seen"])
+        if not seen:
+            self.note("pixel baseline: no subset shot was taken in this run, so nothing "
+                      "was compared (subset %r)" % (list(self.baseline_subset),))
+            return
+        counts = {"ok": 0, "drift": 0, "error": 0, "no archive": 0, "archived": 0}
+        for step_id, outcome in state["results"].items():
+            counts[outcome] = counts.get(outcome, 0) + 1
+        suffix = ""
+        environment = self.manifest.get("environment") or {}
+        if not environment.get("visible_desktop"):
+            suffix = ", captured without a visible desktop"
+        if self.args.update_baseline:
+            self.check("90 pixel baseline archive written",
+                       counts.get("archived", 0) == len(seen),
+                       "%d of %d subset shots written under %s%s"
+                       % (counts.get("archived", 0), len(seen),
+                          _fwd(self.baseline_dir), suffix))
+            return
+        self.check("90 pixel baseline compared",
+                   counts["no archive"] == 0 and counts["error"] == 0
+                   and counts["drift"] == 0,
+                   "%d compared, %d drifted, %d errors, %d with no archive of %d subset "
+                   "shots%s (tolerance mean_abs<=%.1f, shifted<=%.3f%% at span %d; "
+                   "--update-baseline re-archives)"
+                   % (counts["ok"], counts["drift"], counts["error"],
+                      counts["no archive"], len(seen), suffix,
+                      BASELINE_MAX_MEAN_ABS, 100.0 * BASELINE_MAX_SHIFT_RATIO,
+                      BASELINE_CHANNEL_SPAN))
 
     # ------------------------------------------------------------ accessors
     def viewport(self):
@@ -710,6 +999,7 @@ class Capture:
                                 "windows were captured" % entry["color_buckets"])
         if state:
             entry["state"] = _plain(state)
+        self.record_baseline(entry)
         print("shot  %-40s nonblack=%.3f accent=%.4f %s"
               % (step_id, entry["nonblack_ratio"], entry["accent_ratio"],
                  entry["file"]))
@@ -751,6 +1041,7 @@ class Capture:
         entry["ok"] = True
         if state:
             entry["state"] = _plain(state)
+        self.record_baseline(entry)
         print("shot  %-40s nonblack=%.3f accent=%.4f %s (exported file)"
               % (step_id, entry["nonblack_ratio"], entry["accent_ratio"],
                  entry["file"]))
@@ -812,6 +1103,7 @@ class Capture:
         entry["ok"] = True
         if state:
             entry["state"] = _plain(state)
+        self.record_baseline(entry)
         print("shot  %-40s nonblack=%.3f accent=%.4f %s (composite)"
               % (step_id, entry["nonblack_ratio"], entry["accent_ratio"],
                  entry["file"]))
@@ -888,7 +1180,16 @@ class Capture:
         if not env["visible_desktop"]:
             env["reason"] = "no screen is attached to a %s session" % env[
                 "platform_name"]
-            return EXIT_NO_ENVIRONMENT
+            if not self.args.allow_offscreen:
+                return EXIT_NO_ENVIRONMENT
+            # The flag exists for exactly this: debugging the tool where no desktop is
+            # reachable.  It is still not a sign off, and it says so in the record --
+            # under a stub platform a grab is what Qt composited, not what a monitor
+            # showed, and a wgpu surface never appears in it.
+            env["debug_only"] = True
+            self.note("--allow-offscreen on a %s session: %s, and the baseline checks "
+                      "below describe Qt's own compositing" % (
+                          env["platform_name"], env["reason"]))
 
         app_module.install_theme(self.app)
         self.asset = resolve_asset(self.args.asset)
@@ -2495,7 +2796,10 @@ class Capture:
                                                title))
         if self.deadline.expired():
             return EXIT_BUDGET if not failed else EXIT_CAPTURE_FAILED
-        return EXIT_CAPTURE_FAILED if failed else EXIT_OK
+        if failed:
+            return EXIT_CAPTURE_FAILED
+        self.baseline_verdict()
+        return EXIT_OK
 
     def _wanted_steps(self) -> set:
         only = self.args.only
@@ -2571,7 +2875,17 @@ class Capture:
         except Exception as exc:
             print("manifest write failed: %s: %s" % (type(exc).__name__, exc))
             return EXIT_CAPTURE_FAILED
+        self.manifest["summary"]["pixel_baseline"] = {
+            key: self.manifest["pixel_baseline"][key]
+            for key in ("dir", "subset", "seen", "archived", "compared", "failed",
+                        "missing", "update")}
         print("manifest %s" % _fwd(self.json_path))
+        baseline = self.manifest["summary"]["pixel_baseline"]
+        print("baseline %s: %d compared, %d drifted or errored, %d with no archive, "
+              "%d archived (subset %d, dir %s)"
+              % ("update" if baseline["update"] else "compare",
+                 baseline["compared"], baseline["failed"], baseline["missing"],
+                 baseline["archived"], len(baseline["subset"]), baseline["dir"]))
         print("shots %d ok / %d failed, steps missing %d, checks failed %d, "
               "%.1f s of %.1f s, exit %d"
               % (self.manifest["summary"]["shots_ok"],
