@@ -3233,10 +3233,10 @@ class TestHudReadoutMask(unittest.TestCase):
         repainted anything, so the frame is produced here rather than requested from a window.
         The order is fixed so that the paint and the measurement cannot disagree:
 
-        * :meth:`QWidget.ensurePolished` on the card -- the accent colour of these labels comes
-          from the overlay's own style sheet, and a style sheet is resolved when the widget is
-          polished, which ``setStyleSheet`` may only *post*.  Asking for the polish is what makes
-          the colour present without waiting for the loop to get around to it.
+        * :meth:`QWidget.ensurePolished` on the card and the host -- the accent colour of these
+          labels comes from the overlay's own style sheet, and a style sheet is resolved when the
+          widget is polished, which ``setStyleSheet`` may only *post*.  Asking for the polish is
+          what makes the colour present without waiting for the loop to get around to it.
         * :meth:`StatusOverlay.reposition` -- the production layout call.  It activates the layout,
           resizes the card to the text it now holds and places it, so the rectangles the case
           measures and the pixels it counts come from one settled snapshot of one widget tree.
