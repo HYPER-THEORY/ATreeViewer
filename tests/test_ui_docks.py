@@ -5236,6 +5236,42 @@ class TestThemedIcons(unittest.TestCase):
                              "%s is not the drawn glyph" % name)
             self.assertTrue(icons.is_armed(button), "%s holds another icon" % name)
 
+    def test_a_panel_carries_the_glyph_from_the_moment_it_is_built(self):
+        """The corner is themed before the panel has been shown once, which is what a restore reads.
+
+        ``TabPanel`` can be built and queried without ever being shown -- a saved layout restore,
+        a grab, a state dump -- and the reported glyph must be the theme's in that state, not
+        Qt's.  Nothing is dispatched by this fixture: the panel is parented to a widget that stays
+        hidden, so the icon and the guard that is installed with it can only have come from the
+        arming at construction.  That is a weaker claim than it looks, and it is measured: Qt
+        delivers a ``Polish`` to a hidden dock during its own construction (``cache/p16_arm11.log``
+        records events QChildEvent, Polish, FontChange, PaletteChange on a never-shown panel), so
+        the dock-level hook in :mod:`atreeviewer.ui.dock_manager` reaches the same state and either
+        site alone turns the paired source revert green.  The revert that discriminates the corner
+        is the mechanism itself (``cache/p16_revert3.log``: the arming mechanism off leaves five RED
+        cases), and the resting state asserted here is what the product guarantees.
+        """
+        host = QWidget()
+        host.resize(420, 260)
+        self.addCleanup(_destroy, host)
+        panel = TabPanel("viewport", "Viewport", QLabel("content"), host)
+        panel.resize(420, 260)
+        panel.adjustSize()
+        self.assertFalse(panel.isVisible(), "the fixture showed the panel: no event is excluded")
+        buttons = icons.titlebar_buttons(panel)
+        self.assertEqual(len(buttons), 2, "Qt has not built the two title buttons yet")
+        for name, factory in ((icons.CLOSE_BUTTON_NAME, icons.close_pixmap),
+                              (icons.FLOAT_BUTTON_NAME, icons.float_pixmap)):
+            button = _dock_button(panel, name)
+            self.assertIsNotNone(button, "%s has no title button" % name)
+            self.assertIs(button.property(icons.ARMED_ATTRIBUTE), True,
+                          "%s has no guard installed: the guard travels with the arming" % name)
+            self.assertTrue(icons.is_armed(button),
+                            "%s does not rest on the theme glyph before it is shown" % name)
+            self.assertEqual(_pixmap_ink(button.icon().pixmap(14, 14)),
+                             _pixmap_ink(factory(14)),
+                             "%s rests on another icon before it is shown" % name)
+
     def test_the_platform_answer_is_not_a_theme_glyph(self):
         """Arming is load bearing: a dock nobody arms draws Qt's own pixmaps, in no theme color.
 

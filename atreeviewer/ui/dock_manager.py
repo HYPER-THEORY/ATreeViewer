@@ -69,9 +69,11 @@ class TabPanel(QDockWidget):
         )
         # QDockWidget reparents the content widget into its layout.
         self.setWidget(content)
-        # Arm the title glyphs at construction as well as on the polish events below: a panel
-        # that is built and read without ever being shown (a layout restore, a grab) would
-        # otherwise carry whatever the platform style answers until the first show.
+        # Arm the title glyphs at construction as well as on the polish events below.  Qt does
+        # deliver a Polish to a hidden dock during its own construction (``cache/p16_arm11.log``),
+        # so the hook would reach this state a few calls later; asking here is the site that does
+        # not depend on that, and the panel is then themed before anything can read it -- a saved
+        # layout restore, a grab, a state dump all ask about a panel that was never shown.
         icons.arm_titlebar(self)
         self.closed.connect(self._on_closed)
         # Closing through the title bar button must run the same bookkeeping as
