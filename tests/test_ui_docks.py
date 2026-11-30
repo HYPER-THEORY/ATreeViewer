@@ -1301,8 +1301,10 @@ class TestEmptyViewportResize(unittest.TestCase):
             self.assertEqual(int(array[..., 3].min()), 255,
                              "the presented frame is not fully opaque")
             if export:
-                path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                    os.pardir, "cache",
+                folder = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                      os.pardir, "cache")
+                os.makedirs(folder, exist_ok=True)
+                path = os.path.join(folder,
                                     "resize_gradient_%dx%d.png" % (width, height))
                 written, refusal = self.tab.capture_png(path)
                 self.assertEqual(refusal, "", refusal)
