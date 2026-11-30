@@ -77,7 +77,7 @@ python -m atreeviewer --cli --info         # same facade, one command from argv
 python -m atreeviewer.cli --load assets/yoshino_cherry_01/Tree_Yoshino_Cherry_01_D.atree \
     --json-stdio
 python -m atreeviewer.cli --command "load path/to/tree.atree" --command info
-python -m tests.selftest                   # the whole self test, 37.76 s against a 45 s guard
+python -m tests.selftest                   # the whole self test, 37.43 s against a 45 s guard
 ```
 
 Paths may be quoted (`load "C:/some path/tree.atree"`) and several commands may
@@ -498,18 +498,19 @@ the same suite with cases removed or added, never the same cases run weaker.
 
 | invocation | items | wall clock |
 |------------|-------|------------|
-| `python -m tests.selftest` (delivered) | 754 pass, 7 skip (0 blocked), 0 fail, 0 error | 38.71 s recorded, exit 0, of the 45 s budget; four runs taken for this page measured 38.71, 37.76, 37.39 and 36.12 s, three of them 754 pass / 0 fail and one 753 pass / 1 fail (the intermittent dev3 HUD grab in Known limitations). The phase 8 record was 44.99 s with 732 pass and 2 fail, and nine runs of that tree measured 43.05 to 45.66 s, four of them over the guard |
+| `python -m tests.selftest` (delivered) | 754 pass, 7 skip (0 blocked), 0 fail, 0 error | 37.43 s recorded, exit 0, of the 45 s budget; six runs taken for this page measured 38.71, 37.76, 37.43, 37.39, 37.23 and 36.12 s, five of them 754 pass / 0 fail and one 753 pass / 1 fail (the intermittent dev3 HUD grab in Known limitations). The phase 8 record was 44.99 s with 732 pass and 2 fail, and nine runs of that tree measured 43.05 to 45.66 s, four of them over the guard |
 | `python -m tests.selftest --quick` | 736 pass, 13 skip (0 blocked), 0 fail, 0 error | 32.01 s recorded, exit 0, of the 45 s budget. The shipped assets are absent by construction here and the run says so, which is what exit 4 would be for on a run that did not opt out |
 | `python -m tests.selftest --full` | 761 pass, 0 skip (0 blocked), 0 fail, 0 error | 53.22 s recorded, exit 0, of the 120 s budget |
 
-Four default runs were taken on this tree and they are reported as measured: 754 pass / 0 fail /
-0 error / 7 skip (0 blocked) in 38.71 s, the same counts in 37.76 s, the same counts again in
-36.12 s on the committed tree, and one run of 753 pass / 1 fail in 37.39 s. The single failure is
+Six default runs were taken on this tree and they are reported as measured: 754 pass / 0 fail /
+0 error / 7 skip (0 blocked) in 38.71 s, the same counts in 37.76 s and in 36.12 s, one run of
+753 pass / 1 fail in 37.39 s, and the two runs taken on the final committed tree at 37.23 s and
+37.43 s, both 754 pass / 0 fail / 0 error / 7 skip and both exit 0. The single failure is
 intermittent, belongs to dev3's file, and is named in Known limitations:
 `TestHudReadoutMask.test_the_band_covers_the_ink_the_readout_actually_paints`, added in `165e7c5`,
 printed `AssertionError: 0 not greater than 40 : nothing was printed where the readout should be`
 because the offscreen `host.grab()` handed it no accent pixels to count. It passed in the other
-three default runs and in both the `--quick` (32.01 s, 736 pass / 0 fail / 13 skip) and `--full`
+five default runs and in both the `--quick` (32.01 s, 736 pass / 0 fail / 13 skip) and `--full`
 (53.22 s, 761 pass / 0 fail / 0 skip) runs quoted below, which were taken the same way on the same
 tree. What phase 8 dispatched to dev3 is paid: the two cases that asserted the status line an empty
 session used to print instead of the frame it now draws --
@@ -592,7 +593,8 @@ across `test_static_checks` and `test_static_rules`, 55 rows with the five step 
 and exits **4**, naming the missing tiers and both ways forward, which is the
 negative case `AssetGateTest` proves from the outside.
 
-Per suite, from the 38.71 s delivered run the tier block above prints as `this run`, against the
+Per suite, from the 38.71 s delivered run (the ledger's default is now the 37.43 s run taken on the
+committed tree), against the
 contract 10.8 slices the section re-cut at merged `d1c86f9` sets (core 4 s, render 4 s, ui 11 s,
 cli 20 s, static 3 s, steps 3 s):
 
@@ -626,9 +628,9 @@ records 11252 ms, and the two suites phase 8 added (`test_cli_empty_session` 271
 1484 ms. The cli figure the ruling charges is the sum of the suite timers, not the wall clock,
 because the wall clock also carries interpreter start and synthetic asset preparation.
 
-Requirement 8.2 asks for the default self test under 60 s. The recorded delivered run is 38.71 s, so
-**21.29 s of margin** (22.24 s in the second run), and the contract 10.8 guard sits inside that
-margin with 6.29 s to spare (7.24 s). `--full` runs against its own 120 s budget and is quoted in the
+Requirement 8.2 asks for the default self test under 60 s. The recorded delivered run is 37.43 s, so
+**22.57 s of margin**, and the six runs taken for this page land between 36.12 s and 38.71 s, i.e.
+21.29 to 23.88 s of margin under the requirement and 6.29 to 8.88 s inside the contract 10.8 guard. `--full` runs against its own 120 s budget and is quoted in the
 tier table above. Contract 10.8's rule for a member is unchanged: the group that grows past its
 figure trims setup and child process cost, not assertions, and says so in the report, and nobody
 spends the freed seconds on more child processes.
