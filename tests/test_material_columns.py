@@ -1,0 +1,408 @@
+"""Cross-check of the core material columns against the renderer's element ranges.
+
+Owner: dev1 (core layer). Run directly::
+
+    python tests/test_material_columns.py
+
+Contract 10.12 says ``core.model.Geometry.element_material`` is one id per triangle
+for a mesh cluster and one id per 4x4x4 brick for a voxel cluster, while the voxel
+path draws one box per occupied voxel, so a consumer must expand the column --
+``np.repeat(element_material, brick_counts)`` or an index through
+``voxel_brick_index`` -- and must raise when neither mapping is usable. dev2 landed
+that expansion in ``render.geometry.element_ranges``. This file is the reader side
+of the same rule, for both shipped assets and every cluster in them:
+
+* the runs ``element_ranges`` returns tile the index stream the renderer uploads,
+  with no gap and no empty run;
+* the column rebuilt from those runs equals the core column for a mesh cluster
+  (per triangle, ``per_element == 3``) and equals the per voxel expansion of the
+  core column for a voxel cluster (``per_element == INDICES_PER_VOXEL``);
+* the two expansions of the voxel column, ``brick_counts`` and
+  ``voxel_brick_index``, agree element for element with each other;
+* ``cluster_summary["elements"]`` names the granularity of the stored column, so a
+  voxel cluster reports bricks there and the box count in ``voxels``.
+
+A disagreement is reported with the cluster index, both sizes and the first
+element that differs, because the failure mode this pins -- a per brick id drawn as
+if it were per voxel -- is otherwise invisible in a rendered frame.
+
+Design notes:
+
+* This file is separate from ``tests/test_channels_synthetic.py`` on purpose. That
+  suite imports nothing but ``atreeviewer.core`` and ``atreeviewer.render.channels``
+  so it stays an independent oracle of the decode layer; the comparison below needs
+  ``render.geometry``, which is a different dependency, so it lives here.
+* ``render.geometry`` is imported read only and never modified. It needs no device:
+  the module level imports numpy only (``wgpu`` appears inside a function) and
+  ``element_ranges`` is pure numpy, so this file runs headless and opens no buffer,
+  no Qt object and no subprocess.
+* The shipped assets are resolved through ``atreeviewer._deps`` and are only read.
+  Nothing is written to disk.
+"""
+
+from __future__ import annotations
+
+import sys
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import numpy as np  # noqa: E402
+
+from atreeviewer import _deps  # noqa: E402
+from atreeviewer.core.model import Geometry  # noqa: E402
+from atreeviewer.core.resource import AtreeResource  # noqa: E402
+from atreeviewer.render import geometry as render_geometry  # noqa: E402
+from atreeviewer.render import voxel as render_voxel  # noqa: E402
+
+#: The two assets the project ships; B and C carry no new material layout.
+FILES = {
+    "A": "Tree_Yoshino_Cherry_01_A.atree",
+    "D": "Tree_Yoshino_Cherry_01_D.atree",
+}
+
+#: Module wall clock ceiling, asserted by ``main``. Decoding both assets is the
+#: dominant term; the comparison itself is a tenth of it.
+SUITE_BUDGET_SECONDS = 2.5
+
+_STAGE = {}  # type: dict
+_TIMINGS = []  # type: list
+
+
+def _stage(key, label, seconds):
+    # type: (str, str, float) -> None
+    """Accumulate one stage so a cost increase names the layer that caused it."""
+    _STAGE[(key, label)] = _STAGE.get((key, label), 0.0) + float(seconds)
+
+
+def resources_ready():
+    # type: () -> bool
+    """True when both shipped assets exist, so the file can skip instead of fail."""
+    try:
+        directory = _deps.assets_dir()
+    except Exception:
+        return False
+    return all((Path(directory) / name).is_file() for name in FILES.values())
+
+
+_RESOURCES = {}  # type: dict
+
+
+def resource(key):
+    # type: (str) -> AtreeResource
+    """One shared resource per asset: the two test methods pay one load each."""
+    if key not in _RESOURCES:
+        start = time.perf_counter()
+        _RESOURCES[key] = AtreeResource.load(str(_deps.assets_dir() / FILES[key]))
+        _stage(key, "load", time.perf_counter() - start)
+    return _RESOURCES[key]
+
+
+def draw_shape(geo):
+    # type: (Geometry) -> tuple
+    """``(index_count, per_element)`` for the geometry the renderer would upload.
+
+    A voxel cluster carries no index buffer: ``render.voxel.voxel_boxes`` emits
+    ``INDICES_PER_VOXEL`` indices per occupied voxel, so the expanded count is
+    ``vertex_count * INDICES_PER_VOXEL`` and one element is one box. A mesh cluster
+    draws its own index stream, three indices per triangle.
+    """
+    if geo.kind == "voxel":
+        per_element = int(render_voxel.INDICES_PER_VOXEL)
+        return int(geo.vertex_count) * per_element, per_element
+    per_element = 3
+    return int(geo.indices.size), per_element
+
+
+def column_from_ranges(ranges, elements, per_element):
+    # type: (list, int, int) -> np.ndarray
+    """Material id per drawn element, rebuilt from ``element_ranges`` output.
+
+    ``element_ranges`` reports its runs in index units, so both offsets divide back
+    to elements. A gap, an overlap or an empty run on a non-empty cluster is itself
+    the silent form of the 10.12 defect, so this raises instead of tolerating it.
+    """
+    column = np.zeros(int(elements), dtype=np.uint32)
+    cursor = 0
+    for row in ranges:
+        first = int(row.first_element)
+        count = int(row.count)
+        if first != cursor:
+            raise AssertionError(
+                "runs do not tile the stream: expected offset %d, got %d" % (cursor, first)
+            )
+        if count <= 0 and elements:
+            raise AssertionError("empty run at offset %d of a cluster with elements" % first)
+        column[first // per_element : (first + count) // per_element] = int(
+            row.material_index
+        )
+        cursor = first + count
+    if elements and cursor != int(elements) * int(per_element):
+        raise AssertionError(
+            "runs cover %d of %d indices" % (cursor, int(elements) * int(per_element))
+        )
+    return column
+
+
+def report_mismatch(key, cluster, kind, drawn, want):
+    # type: (str, int, str, np.ndarray, np.ndarray) -> str
+    """The loud message: sizes from every source plus the first disagreeing element."""
+    if drawn.size == want.size:
+        bad = int(np.flatnonzero(drawn != want)[0])
+        detail = (
+            "first difference at element %d: renderer draws %d, core column says %d"
+            % (bad, int(drawn[bad]), int(want[bad]))
+        )
+    else:
+        detail = "length mismatch: renderer %d, core column %d" % (drawn.size, want.size)
+    return (
+        "asset %s cluster %d (%s): element_ranges disagrees with the core material "
+        "column, the contract 10.12 collapse is back. %s" % (key, cluster, kind, detail)
+    )
+
+
+@unittest.skipUnless(resources_ready(), "the shipped assets are not present")
+class ElementRangesColumnTest(unittest.TestCase):
+    """Every cluster of both shipped assets, three columns compared."""
+
+    def cross_check(self, key):
+        # type: (str) -> dict
+        res = resource(key)
+        stats = {
+            "clusters": 0,
+            "mesh": 0,
+            "voxel": 0,
+            "boxes": 0,
+            "bricks": 0,
+            "runs": 0,
+            "multi_material": 0,
+        }
+        for cluster in range(res.cluster_count()):
+            started = time.perf_counter()
+            geo = res.geometry(cluster)
+            summary = res.cluster_summary(cluster)
+            _stage(key, "core decode and summary", time.perf_counter() - started)
+            index_count, per_element = draw_shape(geo)
+            elements = index_count // per_element
+            stored = np.asarray(geo.element_material, dtype=np.uint32).reshape(-1)
+            started = time.perf_counter()
+            ranges = render_geometry.element_ranges(geo, index_count)
+            _stage(key, "element_ranges", time.perf_counter() - started)
+            stats["clusters"] += 1
+            stats["runs"] += len(ranges)
+            self.assertEqual(stored.size, summary["elements"], cluster)
+            if geo.kind == "voxel":
+                stats["voxel"] += 1
+                stats["boxes"] += elements
+                stats["bricks"] += int(stored.size)
+                # Stored granularity is a brick, drawn granularity is a box, and the
+                # two must stay distinguishable or the check below proves nothing.
+                self.assertEqual(stored.size, summary["bricks"], cluster)
+                self.assertEqual(stored.size, geo.brick_count, cluster)
+                self.assertEqual(elements, summary["voxels"], cluster)
+                self.assertGreaterEqual(elements, int(stored.size), cluster)
+                counts = np.asarray(geo.brick_counts, dtype=np.int64).reshape(-1)
+                rows = np.asarray(geo.voxel_brick_index, dtype=np.int64).reshape(-1)
+                self.assertEqual(counts.size, int(stored.size), cluster)
+                self.assertEqual(int(counts.sum()), elements, cluster)
+                self.assertEqual(rows.size, elements, cluster)
+                started = time.perf_counter()
+                by_counts = np.repeat(stored, counts)
+                by_index = stored[rows]
+                self.assertTrue(
+                    np.array_equal(by_counts, by_index),
+                    "asset %s cluster %d: np.repeat(brick_counts) and "
+                    "voxel_brick_index disagree, the container describes its bricks "
+                    "in two incompatible ways" % (key, cluster),
+                )
+                _stage(key, "core expand and compare", time.perf_counter() - started)
+                want = by_counts
+            else:
+                stats["mesh"] += 1
+                self.assertEqual(stored.size, summary["triangles"], cluster)
+                self.assertEqual(elements, summary["triangles"], cluster)
+                self.assertEqual(index_count, int(stored.size) * 3, cluster)
+                self.assertEqual(int(geo.brick_count), 0, cluster)
+                started = time.perf_counter()
+                want = stored
+            started = time.perf_counter()
+            drawn = column_from_ranges(ranges, elements, per_element)
+            _stage(key, "core expand and compare", time.perf_counter() - started)
+            self.assertEqual(int(drawn.size), elements, cluster)
+            if not np.array_equal(drawn, want):
+                # Built only on failure: the message walks the column, and the
+                # happy path must not pay for it 1237 times.
+                self.fail(report_mismatch(key, cluster, geo.kind, drawn, want))
+            if elements:
+                self.assertEqual(
+                    [int(m) for m in np.unique(drawn)],
+                    summary["materials"],
+                    "asset %s cluster %d: the drawn ids are not the ids the summary "
+                    "lists" % (key, cluster),
+                )
+                stats["multi_material"] += 1 if len(ranges) > 1 else 0
+        self.assertGreater(stats["clusters"], 1, key)
+        self.assertGreater(stats["mesh"], 0, "%s has no mesh cluster to compare" % key)
+        self.assertGreater(stats["voxel"], 0, "%s has no voxel cluster to compare" % key)
+        self.assertGreater(
+            stats["multi_material"], 0, "%s never splits a cluster by material" % key
+        )
+        return stats
+
+    def test_asset_A_columns_agree(self):
+        # type: () -> None
+        stats = self.cross_check("A")
+        self.assertGreater(stats["boxes"], stats["bricks"], "A never exercises the expansion")
+
+    def test_asset_D_columns_agree(self):
+        # type: () -> None
+        stats = self.cross_check("D")
+        self.assertGreater(stats["boxes"], stats["bricks"], "D never exercises the expansion")
+
+
+@unittest.skipUnless(resources_ready(), "the shipped assets are not present")
+class GranularityEvidenceTest(unittest.TestCase):
+    """The evidence that the comparison above is not vacuous."""
+
+    def test_the_two_granularities_differ_in_the_shipped_data(self):
+        # type: () -> None
+        res = resource("A")
+        boxes = bricks = 0
+        for cluster in range(res.cluster_count()):
+            if not res.is_voxel_cluster(cluster):
+                continue
+            geo = res.geometry(cluster)
+            boxes += int(geo.vertex_count)
+            bricks += int(geo.brick_count)
+        self.assertGreater(boxes, bricks * 2, "A holds almost one voxel per brick")
+        # And the summary is explicit about which of the two it counted.
+        voxel_cluster = next(
+            c for c in range(res.cluster_count()) if res.is_voxel_cluster(c)
+        )
+        summary = res.cluster_summary(voxel_cluster)
+        self.assertEqual(summary["kind"], "voxel")
+        self.assertEqual(summary["elements"], summary["bricks"])
+        self.assertGreaterEqual(summary["voxels"], summary["elements"])
+
+    def test_mesh_columns_are_per_triangle(self):
+        # type: () -> None
+        res = resource("A")
+        checked = 0
+        for cluster in range(res.cluster_count()):
+            geo = res.geometry(cluster)
+            if geo.kind == "voxel":
+                continue
+            self.assertEqual(
+                int(geo.element_material.size) * 3, int(geo.indices.size), cluster
+            )
+            ranges = render_geometry.element_ranges(geo, int(geo.indices.size))
+            drawn = column_from_ranges(ranges, int(geo.indices.size) // 3, 3)
+            self.assertTrue(
+                np.array_equal(drawn, np.asarray(geo.element_material, np.uint32)),
+                "mesh cluster %d lost its per triangle split" % cluster,
+            )
+            checked += 1
+        self.assertGreater(checked, 0)
+
+
+class CollapseGuardTest(unittest.TestCase):
+    """10.12's other half: an unusable column must raise, never degrade to one colour.
+
+    These cases are built from ``core.model.Geometry`` directly, so they need no
+    asset and no device and they stay executable on any machine.
+    """
+
+    def voxel(self, material, counts=None, rows=None, voxels=None):
+        # type: (list, object, object, int) -> Geometry
+        geo = Geometry(
+            cluster=7,
+            kind="voxel",
+            space="part",
+            lod_error=0.1,
+            positions=np.zeros((int(voxels or 0), 3), dtype=np.float32),
+            element_material=np.asarray(material, dtype=np.uint32),
+            brick_counts=np.zeros(0, dtype=np.int32)
+            if counts is None
+            else np.asarray(counts, dtype=np.int32),
+            voxel_brick_index=np.zeros(0, dtype=np.int64)
+            if rows is None
+            else np.asarray(rows, dtype=np.int64),
+        )
+        return geo
+
+    def test_a_per_brick_column_without_a_brick_map_raises(self):
+        # type: () -> None
+        geo = self.voxel([3, 1], voxels=8)
+        with self.assertRaises(render_geometry.GeometryUploadError):
+            render_geometry.element_ranges(geo, 8 * render_voxel.INDICES_PER_VOXEL)
+
+    def test_a_size_disagreement_raises_instead_of_flattening(self):
+        # type: () -> None
+        geo = self.voxel([3, 1], counts=[4, 9], voxels=8)
+        with self.assertRaises(render_geometry.GeometryUploadError):
+            render_geometry.element_ranges(geo, 8 * render_voxel.INDICES_PER_VOXEL)
+
+    def test_the_two_expansions_of_a_brick_column_agree_here_too(self):
+        # type: () -> None
+        geo = self.voxel([3, 1], counts=[3, 2], rows=[0, 0, 0, 1, 1], voxels=5)
+        ranges = render_geometry.element_ranges(geo, 5 * render_voxel.INDICES_PER_VOXEL)
+        drawn = column_from_ranges(ranges, 5, render_voxel.INDICES_PER_VOXEL)
+        np.testing.assert_array_equal(drawn, np.asarray([3, 3, 3, 1, 1], np.uint32))
+
+    def test_an_empty_column_is_the_one_honest_single_run(self):
+        # type: () -> None
+        geo = self.voxel([], voxels=4)
+        ranges = render_geometry.element_ranges(geo, 4 * render_voxel.INDICES_PER_VOXEL)
+        self.assertEqual(len(ranges), 1)
+        self.assertEqual(int(ranges[0].first_element), 0)
+        self.assertEqual(int(ranges[0].count), 4 * render_voxel.INDICES_PER_VOXEL)
+        self.assertEqual(int(ranges[0].material_index), 0)
+
+    def test_a_mesh_column_of_the_wrong_length_raises(self):
+        # type: () -> None
+        geo = Geometry(
+            cluster=8,
+            kind="mesh",
+            space="part",
+            lod_error=0.0,
+            positions=np.zeros((9, 3), dtype=np.float32),
+            indices=np.arange(9, dtype=np.uint32),
+            element_material=np.asarray([0, 1], dtype=np.uint32),
+        )
+        with self.assertRaises(render_geometry.GeometryUploadError):
+            render_geometry.element_ranges(geo, 9)
+
+
+def main():
+    # type: () -> int
+    start = time.perf_counter()
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    elapsed = time.perf_counter() - start
+    print("")
+    for (key, label), seconds in sorted(_STAGE.items()):
+        print("  %-6s %-28s %8.1f ms" % (key, label, seconds * 1000.0))
+    print("  %-35s %8.1f ms" % ("module total", elapsed * 1000.0))
+    print(
+        "SUMMARY ran=%d failures=%d errors=%d skipped=%d wall_ms=%d budget_ms=%d"
+        % (
+            result.testsRun,
+            len(result.failures),
+            len(result.errors),
+            len(getattr(result, "skipped", [])),
+            round(elapsed * 1000.0),
+            round(SUITE_BUDGET_SECONDS * 1000.0),
+        )
+    )
+    if elapsed > SUITE_BUDGET_SECONDS:
+        print("FAIL: the module must stay under %g s" % SUITE_BUDGET_SECONDS)
+        return 1
+    return 0 if result.wasSuccessful() else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -207,10 +207,17 @@ def world_aabb(bounds: Any, transform: Any) -> Optional[np.ndarray]:
     corners have to be transformed before the frustum test means anything. A
     missing or degenerate box yields ``None``, which the caller treats as
     "cannot cull" rather than "cull".
+
+    Only the two documented failures are absorbed: ``TypeError`` and ``ValueError``
+    from a bounds column that is absent, ragged or non numeric. Culling is an
+    optimization, so an unusable box costs frames and never pixels. A malformed
+    ``transform`` is deliberately not caught here: that matrix comes from
+    :func:`atreeviewer.render.geometry.transform_for`, so a wrong shape means the
+    caller built a draw record out of nothing, and raising is the honest answer.
     """
     try:
         local = np.asarray(bounds, np.float32).reshape(2, 3)
-    except Exception:
+    except (TypeError, ValueError):
         return None
     if not np.all(np.isfinite(local)) or np.any(local[1] < local[0]):
         return None
@@ -232,10 +239,15 @@ def frustum_planes_for(camera: Dict[str, Any]) -> Optional[np.ndarray]:
 
     ``None`` means "do not cull", which is the safe answer before the first
     ``set_camera`` call has produced a projection matrix.
+
+    Each absorbed error is named rather than caught broadly: ``ImportError`` for a
+    partial install without the compute module, ``TypeError``/``ValueError`` for a
+    camera dict that does not hold two 4x4 matrices. Both mean "the frustum is
+    unknown", which keeps every cluster in the draw list.
     """
     try:
         from .voxel_compute import frustum_planes
-    except Exception:
+    except ImportError:
         return None
     view = camera.get("view")
     proj = camera.get("proj")
@@ -243,7 +255,7 @@ def frustum_planes_for(camera: Dict[str, Any]) -> Optional[np.ndarray]:
         return None
     try:
         planes = frustum_planes(view, proj)
-    except Exception:
+    except (TypeError, ValueError):
         return None
     if not np.all(np.isfinite(planes)):
         return None
@@ -1429,9 +1441,14 @@ class ViewerRenderer:
             shader = "voxel" if draw.voxel else "mesh"
             try:
                 pipeline = self._pipeline(shader, self._sample_format, draw.two_sided)
-            except ShaderCompileError:
+            except ShaderCompileError as exc:
                 if not draw.voxel:
                     raise
+                # Dropping a voxel draw is the documented degradation (a device that
+                # cannot compile the voxel pipeline still shows the mesh tree), but it
+                # has to leave a trace: without the note the frame just looks empty.
+                self._note("voxel pipeline unavailable (%s), skipping voxel draws"
+                           % sanitize(str(exc)))
                 continue
             render_pass.set_pipeline(pipeline)
             render_pass.set_bind_group(0, self._frame_group)
