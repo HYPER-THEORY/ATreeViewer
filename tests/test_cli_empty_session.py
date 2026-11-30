@@ -13,8 +13,10 @@ This suite is the regression gate for that refusal.  Three layers, cheapest firs
 
 * :class:`EmptySessionPostureTest` -- no GPU at all.  Every data verb keeps the exact
   refusal line, a frame requested while a decode is still in flight keeps the
-  ``still running`` refusal, a bad size keeps its grammar error, and constructing a
-  controller plus refusing fourteen commands creates no renderer and no device.
+  ``still running`` refusal, a bad size keeps its grammar error, a machine that cannot
+  enumerate an adapter is refused in one line by both frame doors with nothing written,
+  and constructing a controller plus refusing fourteen commands creates no renderer and
+  no device.
 * :class:`EmptySessionFrameTest` -- one asset-free ``HeadlessController`` in this
   process, so the wgpu device is initialised once.  The frame record, the PNG pixel
   column, the UI's ``render_to_target`` door and the repeatability of the frame.
@@ -245,6 +247,50 @@ class EmptySessionPostureTest(unittest.TestCase):
         ok, _name, _data, _ms, err = run_line(self.controller, "render 1280")
         self.assertFalse(ok, "an incomplete frame command must not draw")
         self.assertIn("render", err.lower(), err)
+
+    def test_a_machine_without_an_adapter_refuses_the_frame_in_one_line(self):
+        """Constraint 2 with contract 10.17: the device appears at the frame request.
+
+        ``get_device`` is the single availability entry point, so replacing it with a
+        refuser is the only honest way to ask what a machine with no adapter answers.
+        The reply must be one line naming the cause, the session must still hold no
+        renderer and no device, and nothing may be written: a refusal is a reply, and
+        the process keeps serving, which is what the wire class proves for the refusals
+        that need no patch at all.
+        """
+
+        def refuse():
+            raise RuntimeError("no adapter enumerated on this machine")
+
+        target = os.path.join(harness.cache_dir("cli_empty_session"), "no_adapter.png").replace("\\", "/")
+        original = render_device.get_device
+        render_device.get_device = refuse
+        controller = controller_module.HeadlessController()
+        devices_before = len(render_device._CACHE)
+        try:
+            ok, _name, _data, _ms, err = run_line(controller, "render 1280 800")
+            self.assertFalse(ok, "render claimed a frame on a machine with no device")
+            self.assertIn("no wgpu device", err, err)
+            self.assertIn("RuntimeError", err, "the refusal must name the cause: %s" % err)
+            self.assertNotIn("Traceback", err, err)
+            self.assertNotIn("\n", err.strip(), "the refusal is not one line: %r" % err)
+            self.assertEqual(
+                len(render_device._CACHE),
+                devices_before,
+                "the refusal reached the device helper and kept the device",
+            )
+            # The facade method the viewport tab calls is not a REPL verb, so it is
+            # asked directly: it must raise the same one line refusal, and the REPL
+            # turns that into ok false with no traceback on stderr.
+            with self.assertRaises(protocol.CommandError) as caught:
+                controller.render_to_target(1280, 800, target)
+            message = str(caught.exception)
+            self.assertIn("no wgpu device", message, message)
+            self.assertNotIn("\n", message.strip(), "the facade refusal is not one line: %r" % message)
+            self.assertFalse(os.path.exists(target), "a refused frame wrote its png anyway")
+            self.assertIsNone(controller.renderer, "a refusal built a renderer")
+        finally:
+            render_device.get_device = original
 
     def test_a_frame_asked_while_a_decode_runs_still_refuses(self):
         """The one frame refusal that survives: nothing to show *and* a decode in flight.

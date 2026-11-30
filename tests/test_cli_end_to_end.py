@@ -324,6 +324,7 @@ REQUIREMENT_MAP: tuple = (
             "test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope",
             "NewVerbTest.test_grammar_lists_the_new_verbs",
             "GrammarErrorTest.test_each_error_path",
+            "test_cli_empty_session.EmptySessionPostureTest.test_a_machine_without_an_adapter_refuses_the_frame_in_one_line",
             "ControllerBehaviourTest.test_command_surface_is_complete",
         ),
         "basis": "contract section 6 is the CLI protocol the map is written against",
@@ -426,8 +427,8 @@ REQUIREMENT_FRAMES: dict = {
 #: ownership: dev2 proved the render half, dev3 owes the ui half. A row listed here is
 #: reported as in flight in README and can never be counted as proven by a frame alone.
 ACCEPTANCE_IN_FLIGHT: dict = {
-    "1": "dev3, contract 10.20: the CLI half landed in phase 8, where test_cli_empty_session.EmptySessionWireTest.test_the_wire_refuses_data_verbs_and_answers_frame_verbs draws 1280x800 from a session with no asset across the real --json-stdio boundary and EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row measures that png row by row; what is still owed is the ui half -- no ui test names the gradient the live window presents, and tools/visual_acceptance.py has to write 01_empty_viewport from a presented frame",
-    "4.3": "dev3, contract 10.20: the gradient behind an empty draw list is proven render-side by EmptyViewportFrameTest.test_the_frame_after_the_last_geometry_is_pure_gradient in tests/test_render_channels.py and, since phase 8, CLI-side by EmptySessionFrameTest.test_the_ui_door_returns_the_same_frame_as_the_verb, which shows the facade method the viewport tab calls answers the same frame the render verb does, plus PixelEvidenceTest.test_background_gradient_and_geometry; the ui side that shows it in the live window is being fixed on dev/3",
+    "1": "dev3, contract 10.20: the CLI half landed in phase 8, where test_cli_empty_session.EmptySessionWireTest.test_the_wire_refuses_data_verbs_and_answers_frame_verbs draws 1280x800 from a session with no asset across the real --json-stdio boundary and EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row measures that png row by row, and tools/visual_acceptance.py now writes 01_empty_viewport from a presented frame (measured on this tree: the widget grab is 1280x701, top row (189, 195, 199), bottom row (44, 62, 80), within one lsb of the contract ramp); what is still owed is the ui half -- no ui test names the gradient the live window presents, and two cases in tests/test_ui_app.py still assert the frameless posture phase 8 replaced",
+    "4.3": "dev3, contract 10.20: the gradient behind an empty draw list is proven render-side by EmptyViewportFrameTest.test_the_frame_after_the_last_geometry_is_pure_gradient in tests/test_render_channels.py and, since phase 8, CLI-side by EmptySessionFrameTest.test_the_ui_door_returns_the_same_frame_as_the_verb, which shows the facade method the viewport tab calls answers the same frame the render verb does, plus PixelEvidenceTest.test_background_gradient_and_geometry; the live window shows it when the acceptance tool grabs it, and the ui side that asserts it in a test is being fixed on dev/3",
 }
 
 
