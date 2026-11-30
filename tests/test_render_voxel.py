@@ -213,6 +213,7 @@ class VoxelComputeLogicTest(unittest.TestCase):
             aabb_in_frustum(behind, ident, planes),
             "a box behind the camera survived the cull",
         )
+
         # Just past the near plane and on axis: this one has to survive.
         infront = np.array([[-0.5, -0.5, 3.6], [0.5, 0.5, 3.8]], np.float32)
         self.assertTrue(
@@ -229,6 +230,31 @@ class VoxelComputeLogicTest(unittest.TestCase):
             aabb_in_frustum(wide, pull, planes),
             "the transform was ignored",
         )
+
+    def test_unusable_bounds_and_camera_disable_culling_instead_of_guessing(self):
+        """The two ``None`` doors in the culling helpers, and the one that must raise.
+
+        Culling is an optimization, so a bounds column or a camera that cannot be read
+        returns ``None`` and keeps every cluster in the draw list. What it may not do is
+        invent a box. A malformed transform is the opposite case: that matrix comes from
+        ``transform_for``, so it is a caller bug and it propagates.
+        """
+        ident = np.eye(4, dtype=np.float32)
+        self.assertIsNone(renderer_module.world_aabb(None, ident))
+        self.assertIsNone(renderer_module.world_aabb([[0, 0, 0], [1, 1]], ident))
+        self.assertIsNone(renderer_module.world_aabb(["a", "b"], ident))
+        self.assertIsNone(
+            renderer_module.world_aabb([[1, 1, 1], [0, 0, 0]], ident),
+            "an inverted box was treated as usable",
+        )
+        box = renderer_module.world_aabb([[-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]], ident)
+        np.testing.assert_allclose(box, [[-1, -1, -1], [1, 1, 1]], atol=1.0e-6)
+        self.assertIsNone(renderer_module.frustum_planes_for({}))
+        self.assertIsNone(
+            renderer_module.frustum_planes_for({"view": "x", "proj": "y"}))
+        with self.assertRaises(ValueError):
+            renderer_module.world_aabb([[-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]],
+                                       np.zeros((2, 2), np.float32))
 
     def test_records_match_the_box_expansion(self):
         """One record per voxel, holding what the eight box corners repeat."""
@@ -751,10 +777,11 @@ class VoxelSpaceRuleTest(unittest.TestCase):
     class _Stub:
         """Smallest resource shape ``transform_for`` reads."""
 
-        def __init__(self, space, matrix, error=None):
+        def __init__(self, space, matrix, error=None, transform_error=None):
             self._space = space
             self._matrix = matrix
             self._error = error
+            self._transform_error = transform_error
 
         def cluster_space(self, cluster):
             if self._error is not None:
@@ -762,6 +789,8 @@ class VoxelSpaceRuleTest(unittest.TestCase):
             return self._space
 
         def node_transform(self, node):
+            if self._transform_error is not None:
+                raise RuntimeError(self._transform_error)
             return self._matrix
 
     def test_part_cluster_takes_the_node_transform(self):
@@ -823,6 +852,88 @@ class VoxelSpaceRuleTest(unittest.TestCase):
         self.assertIn("cluster 77", text, text)
         self.assertIn("no transform rule applies", text, text)
         self.assertNotIn("\n", text)
+
+    def test_a_node_that_cannot_answer_is_an_error_not_an_identity(self):
+        """Contract 10.12's rule, now applied to the node transform.
+
+        The shape that used to be swallowed here is the interesting one: a resource
+        that raises for this node (core does for an index outside the tree) is a caller
+        bug, and returning the identity painted the part at the world origin, where it
+        looks like a part that belongs there.
+        """
+        shift = np.eye(4, dtype=np.float32)
+        shift[0, 3] = 2.0
+        stub = self._Stub(
+            "part", shift, transform_error="node index 999999 out of range")
+        with self.assertRaises(GeometryUploadError) as caught:
+            transform_for(stub, 999999, 3)
+        text = str(caught.exception)
+        self.assertIn("node 999999", text, text)
+        self.assertIn("out of range", text, text)
+        self.assertNotIn("\n", text)
+
+    def test_the_documented_transform_shapes_still_place_the_part(self):
+        """(4,4), (3,4) and ``None`` are the answers core is allowed to give."""
+        full = np.eye(4, dtype=np.float32)
+        full[1, 3] = 4.0
+        np.testing.assert_array_equal(transform_for(self._Stub("part", full), 1, 3), full)
+        affine = np.zeros((3, 4), np.float32)
+        affine[0, 0] = affine[1, 1] = affine[2, 2] = 1.0
+        affine[2, 3] = -2.0
+        out = transform_for(self._Stub("part", affine), 1, 3)
+        np.testing.assert_array_equal(out[:3, :], affine)
+        self.assertEqual(out[3].tolist(), [0.0, 0.0, 0.0, 1.0])
+        # ``None`` is the documented "this node has no instance" answer: the origin.
+        np.testing.assert_array_equal(
+            transform_for(self._Stub("part", None), 1, 3), np.eye(4, dtype=np.float32))
+        # A list of lists is the same matrix, and core hands over views, not arrays.
+        nested = np.eye(4, dtype=np.float32)
+        nested[0, 3] = 2.0
+        np.testing.assert_array_equal(
+            transform_for(self._Stub("part", nested.tolist()), 1, 3), nested)
+
+    def test_an_unusable_transform_is_reported_with_the_node_that_caused_it(self):
+        """A wrong shape or non numeric text cannot be mistaken for a placement."""
+        shift = np.eye(4, dtype=np.float32)
+        wrong_shape = np.arange(6, dtype=np.float32).reshape(2, 3)
+        with self.assertRaises(GeometryUploadError) as caught:
+            transform_for(self._Stub("part", wrong_shape), 42, 3)
+        self.assertIn("node 42", str(caught.exception), str(caught.exception))
+        self.assertIn("(4,4) or (3,4)", str(caught.exception))
+        with self.assertRaises(GeometryUploadError) as caught:
+            transform_for(self._Stub("part", "not a matrix"), 43, 3)
+        self.assertIn("node 43", str(caught.exception), str(caught.exception))
+        self.assertIn("not numeric", str(caught.exception))
+        self.assertNotIn("\n", str(caught.exception))
+
+    def test_real_asset_refuses_a_node_outside_the_tree(self):
+        """The failure the old ``except Exception`` hid, measured on the shipped asset."""
+        resource = _real_resource()
+        count = int(resource.node_count())
+        with self.assertRaises(GeometryUploadError) as caught:
+            transform_for(resource, count + 1000, 0)
+        self.assertIn("no readable transform", str(caught.exception),
+                      str(caught.exception))
+        self.assertIn("node %d" % (count + 1000), str(caught.exception))
+        # The same call for a node the asset really has still places the part.
+        picked = None
+        for node in range(count):
+            rep = resource.default_representation(node)
+            if rep is None:
+                continue
+            cluster = int(rep.cluster)
+            if str(resource.cluster_space(cluster)) == "part":
+                picked = (node, cluster)
+                break
+        self.assertIsNotNone(
+            picked, "asset %s has no part space representation to place" % REAL_ASSET)
+        node, cluster = picked
+        matrix = transform_for(resource, node, cluster)
+        self.assertEqual(tuple(np.asarray(matrix).shape), (4, 4))
+        self.assertTrue(bool(np.all(np.isfinite(matrix))))
+        np.testing.assert_allclose(
+            matrix, np.asarray(resource.node_transform(node), np.float32),
+            atol=1.0e-6, err_msg="part cluster %d ignored the node transform" % cluster)
 
     def test_real_asset_spaces_follow_the_same_rule(self):
         """Measured on asset D: assembly proxies get identity, part meshes do not.
