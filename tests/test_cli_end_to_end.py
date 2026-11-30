@@ -516,7 +516,13 @@ def require_table_support(reply, table, members, consequence, owner="dev1", sect
 
 
 class EnvelopeTest(unittest.TestCase):
-    """Wire format rules that hold before any asset exists."""
+    """Wire format rules that hold before any asset exists.
+
+    The pre-load refusal list lived here until phase 8.  It now belongs to
+    ``tests/test_cli_empty_session.py::EmptySessionWireTest``, which runs the same fourteen
+    data-verb refusals (and the same exit code 1) in the one child that also proves the two
+    frame verbs answer an empty session, so the claim is measured without a second child.
+    """
 
     def test_ping_and_preload(self):
         replies, code, stderr = harness.run_cli(["ping", "quit"], args=DEFAULT_ARGS)
@@ -529,29 +535,6 @@ class EnvelopeTest(unittest.TestCase):
         self.assertEqual(replies[0]["data"]["reader_backend"], "core", "the default path resolves to dev1's reader")
         self.assertEqual(replies[0]["data"]["resource_backend"], "none", "nothing is loaded yet")
         self.assertEqual(replies[0]["data"]["renderer"], "wgpu", "the default renderer is dev2's ViewerRenderer")
-
-    def test_commands_before_load_are_rejected(self):
-        lines = [
-            "info",
-            "describe",
-            "describe 0",
-            "nodes",
-            "representations 0",
-            "select 0",
-            "pick 0",
-            "channel shade",
-            "camera fit",
-            "render 8 8",
-            "material list",
-            "vertex_color raw",
-            "voxel_backend boxes",
-            "debug all on",
-        ]
-        replies, code, _stderr = harness.run_cli(lines + ["quit"], args=DEFAULT_ARGS)
-        for line, reply in zip(lines, replies):
-            self.assertFalse(reply["ok"], "%s should fail before load" % line)
-            self.assertIn("load", reply["err"].lower(), "%s must point at the missing load" % line)
-        self.assertEqual(code, 1, "a failing command must show in the exit code")
 
     def test_state_only_commands_work_without_an_asset(self):
         replies, code, stderr = harness.run_cli(
