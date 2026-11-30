@@ -87,6 +87,13 @@ NODE_SUMMARY_KEYS = {
     "space",
 }
 
+# The cluster summary follows the sibling key set rule of contract 10.6. Two of
+# the counts are easy to confuse, so they are pinned by name here: ``elements`` is
+# the length of ``Geometry.element_material``, one entry per triangle for a mesh
+# cluster and one entry per 4x4x4 brick for a voxel cluster (contract 3 and
+# 10.12), so it is NOT the voxel count. ``material_runs`` is the number of
+# ``material_ranges`` records of the cluster; ``materials`` is the deduplicated id
+# list those runs reference.
 CLUSTER_SUMMARY_KEYS = {
     "cluster",
     "node",
@@ -99,10 +106,12 @@ CLUSTER_SUMMARY_KEYS = {
     "indices",
     "voxels",
     "bricks",
+    "elements",
     "attribute_stride",
     "owner_node",
     "owner_instance",
     "materials",
+    "material_runs",
     "material_names",
     "has_tangents",
     "has_vertex_colors",
@@ -350,6 +359,23 @@ def cluster_has_brick(res, cluster, brick_row):
     rec = res.clusters[cluster]
     start = int(rec["brick_offset"])
     return start <= int(brick_row) < start + int(rec["num_bricks"])
+
+
+def cluster_material_ranges(res, cluster):
+    # type: (AtreeResource, int) -> np.ndarray
+    """The material_ranges rows one cluster owns, read from the public views.
+
+    ``cluster_summary`` reports the deduplicated ids and, since this round, the run
+    count. The run records are only reachable through the array views, and they are
+    the independent witness for the element count: contract 3 requires the ranges
+    of a cluster to tile its element column exactly, so summing ``num_elements``
+    must reproduce ``elements`` in the units of the representation (triangles for a
+    mesh, bricks for a voxel).
+    """
+    rec = res.clusters[cluster]
+    first = int(rec["first_material_range"])
+    count = int(rec["num_material_ranges"])
+    return res.material_ranges[first : first + count]
 
 
 class HeaderLayoutTest(unittest.TestCase):
@@ -1436,6 +1462,16 @@ class SummaryContractTest(unittest.TestCase):
                 self.assertEqual(by_rep["voxels"], int(rec["num_voxels"]))
                 self.assertEqual(by_rep["bricks"], int(rec["num_bricks"]))
                 self.assertEqual(
+                    by_rep["elements"],
+                    by_rep["bricks"] if voxel else by_rep["triangles"],
+                    rep.label,
+                )
+                self.assertEqual(
+                    by_rep["material_runs"],
+                    len(cluster_material_ranges(res, rep.cluster)),
+                    rep.label,
+                )
+                self.assertEqual(
                     by_rep["attribute_stride"],
                     int(rec["voxel_attribute_stride"] if voxel else rec["attribute_stride"]),
                 )
@@ -1469,6 +1505,26 @@ class SummaryContractTest(unittest.TestCase):
             self.assertLess(max(data["materials"]), res.num_materials)
             self.assertEqual(data["has_tangents"], res.has_tangents)
             self.assertEqual(data["has_vertex_colors"], res.has_vertex_colors)
+            # The element count is the granularity 10.12 turns on: one entry per
+            # triangle for a mesh, one entry per brick for a voxel, so for a voxel
+            # cluster it matches ``bricks`` and never the box count.
+            voxel = data["kind"] == "voxel"
+            self.assertEqual(
+                data["elements"],
+                data["bricks"] if voxel else data["triangles"],
+                "cluster %d element count picked the wrong unit" % cluster,
+            )
+            self.assertEqual(data["elements"], info["elements"], cluster)
+            self.assertEqual(data["elements"], int(geo.element_material.size), cluster)
+            runs = cluster_material_ranges(res, cluster)
+            self.assertEqual(data["material_runs"], len(runs), cluster)
+            self.assertGreaterEqual(data["material_runs"], len(data["materials"]), cluster)
+            if len(runs):
+                self.assertEqual(
+                    int(np.sum(runs["num_elements"])), data["elements"], cluster
+                )
+            else:
+                self.assertEqual(data["materials"], [], cluster)
 
     def test_cluster_summary_refuses_out_of_range(self):
         # type: () -> None
@@ -1969,6 +2025,18 @@ class SyntheticHierarchyTest(unittest.TestCase):
             self.assertEqual(cluster["has_colors"], geometry.colors is not None)
             self.assertEqual(cluster["num_tex_coords"], len(geometry.uv_sets))
             self.assertEqual(cluster["has_tangents"], geometry.tangents is not None)
+            self.assertEqual(cluster["elements"], len(geometry.element_material))
+            self.assertEqual(cluster["elements"], geometry.to_info()["elements"])
+            self.assertEqual(
+                cluster["elements"],
+                cluster["bricks"] if rep.is_voxel else cluster["triangles"],
+            )
+            rows = cluster_material_ranges(res, rep.cluster)
+            self.assertEqual(cluster["material_runs"], len(rows))
+            self.assertGreaterEqual(cluster["material_runs"], len(cluster["materials"]))
+            if len(rows):
+                self.assertEqual(int(np.sum(rows["num_elements"])), cluster["elements"])
+                self.assertLessEqual(cluster["material_runs"], cluster["elements"])
 
     def test_material_table_of_a_synthetic_resource(self):
         # type: () -> None

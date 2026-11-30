@@ -73,8 +73,19 @@ class Geometry:
 
     ``positions`` are in the space named by ``space``; no transform is applied
     here. ``indices`` is populated for mesh clusters only and is local to this
-    cluster. ``element_material`` is per triangle for mesh and per brick for
-    voxels.
+    cluster.
+
+    ``element_material`` holds one material id per *element*, and the element is
+    the draw unit of the representation: a triangle for a mesh cluster, so the
+    column length equals ``indices.size // 3`` and the value is per triangle; a
+    4x4x4 brick for a voxel cluster, so the column length equals ``brick_count``
+    and the value is per brick. It is never per voxel. A voxel cluster draws one
+    box per occupied cell, so a renderer that needs a material per vertex must
+    expand the column first -- ``np.repeat(element_material, brick_counts)``
+    gives the per voxel ids, and indexing the same column with
+    ``voxel_brick_index`` gives the identical result (contract 10.12). Reusing
+    the per brick column as if it were per voxel is the collapse these two
+    arrays exist to prevent.
 
     ``brick_counts`` and ``voxel_brick_index`` describe the voxel brick layout
     for voxel clusters and stay empty for meshes. ``brick_counts`` is one
