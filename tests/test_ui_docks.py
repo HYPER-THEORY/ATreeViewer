@@ -3200,8 +3200,16 @@ class TestHudReadoutMask(unittest.TestCase):
         # rather than a failure, so the app is taken before the first rectangle is asked for.
         self.app = _app()
 
-    def _hud(self, width: int = 1280, height: int = 652, ms: float = 73.59):
-        """A laid out host with the full overlay: three lines and the control rows."""
+    def _hud(self, width: int = 1280, height: int = 652, ms: float = 73.59,
+             pumps: int = 8):
+        """A laid out host with the full overlay: three lines and the control rows.
+
+        ``pumps`` is how many event loop turns the fixture is allowed to take before the caller
+        looks at it.  The rectangle cases below are content with the default because they only
+        read the layout, and the layout is settled by :meth:`StatusOverlay.reposition` on the
+        show event.  The pixel case passes zero: CONTRACT.md section 10.26 forbids a gate that
+        needs a repaint to have happened, and that case paints the frame itself.
+        """
         host = QWidget()
         host.resize(width, height)
         overlay = StatusOverlay(host=host)
@@ -3215,8 +3223,48 @@ class TestHudReadoutMask(unittest.TestCase):
         controls.set_layers(["lod", "cluster"], {"lod": True})
         controls.idle_check.setChecked(True)
         host.show()
-        _pump(8)
+        _pump(pumps)
         return host, overlay, controls
+
+    def _painted(self, host, overlay) -> QImage:
+        """One synchronous paint of the laid out host, as the device pixels it was made on.
+
+        CONTRACT.md section 10.26: the pixel evidence may not depend on the event loop having
+        repainted anything, so the frame is produced here rather than requested from a window.
+        The order is fixed so that the paint and the measurement cannot disagree:
+
+        * :meth:`QWidget.ensurePolished` on the card -- the accent colour of these labels comes
+          from the overlay's own style sheet, and a style sheet is resolved when the widget is
+          polished, which ``setStyleSheet`` may only *post*.  Asking for the polish is what makes
+          the colour present without waiting for the loop to get around to it.
+        * :meth:`StatusOverlay.reposition` -- the production layout call.  It activates the layout,
+          resizes the card to the text it now holds and places it, so the rectangles the case
+          measures and the pixels it counts come from one settled snapshot of one widget tree.
+        * ``QWidget.render`` -- the documented synchronous paint: it draws the widget tree into the
+          caller's paint device whether or not the widget is visible, and it neither posts an
+          update, writes a backing store, nor asks a platform window to flush.  There is therefore
+          no interval between painting and counting for a busy loop to reorder, which is exactly
+          the interval the old ``host.grab()`` route depended on a window having filled in.
+
+        The image is built at logical size times the device pixel ratio and carries that ratio,
+        which is the shape ``QWidget.grab`` returns, so ``readout_device_rect`` converts the band
+        just as it did before.  The two paths were measured against this tree on both platforms
+        this suite can run on -- offscreen at ratio 1.0 and a real window at ratio 1.75 -- and put
+        the same number of accent pixels in the same device band, so this only removes a
+        dependency, it does not soften what is being compared.  ``render`` is spelled on the base
+        class because a ``QGraphicsView`` host shadows it with a viewport renderer whose signature
+        means something else entirely.
+        """
+        overlay.ensurePolished()
+        host.ensurePolished()
+        overlay.reposition()
+        ratio = host.devicePixelRatioF()
+        image = QImage(int(round(host.width() * ratio)),
+                       int(round(host.height() * ratio)),
+                       QImage.Format_ARGB32_Premultiplied)
+        image.setDevicePixelRatio(ratio)
+        QWidget.render(host, image)
+        return image.convertToFormat(QImage.Format_RGB888)
 
     def _cleanup(self, host, overlay):
         _destroy(overlay)
@@ -3301,12 +3349,18 @@ class TestHudReadoutMask(unittest.TestCase):
         inside the readout label's own box has to fall inside the excluded band, and whatever is
         accent coloured inside the channel label's box has to fall outside it -- so the proof is
         about the pixels a comparison sees, and a band that drifted off the text would fail it.
+
+        The frame is painted by :meth:`_painted`, which is the point of CONTRACT.md section 10.26:
+        the counting happens on a picture this call produced, so the assertions below cannot be
+        reached by a frame that has not been drawn yet.  The fixture is built with ``pumps=0`` for
+        the same reason -- the readout text is set by this case's own fixture call, then painted,
+        and no event loop turn sits between the two.
         """
-        from PySide6.QtGui import QColor, QImage
-        host, overlay, controls = self._hud(ms=179.21)
+        from PySide6.QtGui import QColor
+        host, overlay, controls = self._hud(ms=179.21, pumps=0)
         try:
+            image = self._painted(host, overlay)
             geometry = overlay.readout_geometry(host)
-            image = host.grab().toImage().convertToFormat(QImage.Format_RGB888)
             ratio = image.width() / float(max(1, host.width()))
             self.assertGreaterEqual(ratio, 1.0, (image.width(), host.width()))
             band = readout_device_rect(geometry, image.width(), image.height())
