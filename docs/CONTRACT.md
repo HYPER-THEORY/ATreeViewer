@@ -1222,3 +1222,71 @@ show the gate still discriminates by breaking the band on purpose, and report th
 own cost before and after. Owner dev3, `tests/test_ui_docks.py`; do not widen this into
 `status_overlay.py` unless the defect turns out to be in the production paint path, in
 which case say so in the report instead of changing it silently.
+
+### 10.27 Phase 11 is merged; the audit verdict and the last requirement 1 gap are dispatched
+
+dev3 delivered phase 11 in two commits on `dev/3` (`c95dff5`, `f971039`), touching only
+`tests/test_ui_docks.py` (+60/-6), and I verified the diff against the 10.26 dispatch
+before merging: the pixel case now builds its own frame (`ensurePolished` on card and
+host, the production `StatusOverlay.reposition()`, one `QWidget.render(host, image)` into
+a test-owned QImage at the host's device ratio, converted to RGB888) and the fixture
+takes `pumps=0` for that case only. There is no retry, no re-grab-until-non-empty, no
+conditional skip, and the four assertions (`ratio >= 1.0`, both `> 40` ink counts, the
+inside/outside band containment) are untouched - no diff hunk exists below the band
+computation. `status_overlay.py` and everything else is byte-identical, so the 10.25
+mask band and the four archived baselines are unaffected and no re-archive is due.
+dev3's discriminating proofs were accepted: three in-memory source mutations each flip
+exactly one assertion, and M3 (shift the counted box 24 px up) reproduces dev4's original
+failure text verbatim with hits=0, which is what separates real pixel evidence from
+renamed rectangle arithmetic. dev3 could not reproduce the original red in 104 attempts
+across quiet and deliberately overloaded machines, so the honest ruling stands: the
+structural evidence (instrumented `QApplication.processEvents` shows 8 loop turns on the
+old route and 0 on the new one during the case) eliminates the dependency; the root cause
+of the single observed red stays a recorded hypothesis (deferred deletes and re-polish
+from the preceding suite's teardown being digested inside `_pump(8)`), not a located
+defect. Merged as `b8101e0` (`git merge --no-ff dev/3`). Delivered-tier re-verification
+on the merged tree: run A 754 pass / 0 fail / 0 error / 7 skip in 34.95 s, run B the
+same verdict in 35.53 s, both exit 0, `test_ui_docks` at 3.279 s and 3.621 s process
+wall in the suite table with the module's own 3.4 s gate green. dev3's cost report
+stands: the new route is about 30 ms cheaper and removes the class-time jitter.
+
+dev1's read-only final audit of `c6651f1` returned the same day and is integrated here.
+Its confirmations section maps all eight user requirements to live tests and frames, and
+nothing in it contradicts the delivered evidence. Its findings are dispositioned as
+follows. First, the two load entry points of user requirement 1 (the button and the
+dragged file) are only endpoint-tested: `MainWindow.open_path` is tested directly, the
+drag-accept helper `_first_supported_file` is tested, `action_load` is only checked with
+`isEnabled()`, and grep finds zero references to `dropEvent(` in tests - I reproduced
+that grep myself before dispatching, so this is a real wiring-evidence gap against
+explicit requirement wording, not an audit nit. It is dispatched (below). Second, the
+requirement map's row numbers diverge from the user's own numbering of the eight
+requirements (the map's 2, 6 and 7 mean container reading, JSON protocol and dependency
+resolution), and README already states honestly that the brief was never committed and
+ten of eighteen rows are INFERRED; no rework is ordered - the final acceptance verdict
+is delivered by the PM mapping the user's numbering directly onto evidence, not through
+the matrix. Third, the wall-clock refusal branch (`FIRST_FRAME_BUDGET_MS = 250.0` and
+the `time.monotonic` refused path in `viewport_tab.py:616-621`) is never exercised by
+any test, so first-frame evidence rides on the attempts gate; recorded as an accepted
+risk, not dispatched at final-delivery stage. Fourth, one absolute-duration gate
+(`tests/test_ui_app.py:1844` `assertLess(window_ms, 400.0)`) coexists with the repo's
+own doctrine that hard-bound durations only pass on fast machines
+(`tests/test_cli_end_to_end.py:3517`); it has passed every delivered run on this machine,
+recorded as an inconsistency to fix on next touch of that file, not dispatched. Fifth,
+`test_command_surface_is_complete` counts any exception as "dispatched", so the 8.1 map
+row is weaker than its name; the CLI surface itself is proven by the grammar tests, so
+this is recorded, not reworked. Sixth, the audit's gap list (menu bar, draggable layout,
+middle-button pan, multi-select, Ctrl+O, ASCII and directory rules carry UI tests but no
+matrix rows) is noted; those behaviors carry visual_acceptance frames and UI gates, so
+the gap is bookkeeping rather than proof. The single-platform evidence risk stands and
+is repeated in the final verdict.
+
+Dispatch (phase 12, owner dev3, ref 36a3d8bd): add two wiring gates for user
+requirement 1 - drive the real `dropEvent` with a synthetic drop carrying an .atree file
+URL and assert the load starts through the documented state, plus one unsupported-suffix
+negative; trigger `action_load` with the file dialog stubbed to a real asset path and
+assert `open_path` receives it, plus one cancel case that starts no load and reports no
+bogus error. Tests only unless the wiring is genuinely broken, in which case the minimal
+fix in `atreeviewer/ui/main_window.py` is allowed with a discriminating negative proof;
+no weakening, no skips; the ui budgets and the 45 s tier still bind; ASCII and 3.10
+gates still bind. On return I verify, merge `--no-ff`, and only then issue the final
+per-requirement verdict.
