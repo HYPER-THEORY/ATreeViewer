@@ -33,6 +33,7 @@ change the frame, and ``render_to_target`` has to report measured coverage.
 from __future__ import annotations
 
 import atexit
+import ast
 import importlib.util
 import json
 import os
@@ -55,6 +56,7 @@ from atreeviewer.cli import protocol  # noqa: E402
 from tests.fixtures.synth_atree import ELEMENT_SIZES  # noqa: E402
 
 SKIP_ASSETS = os.environ.get("ATREEVIEWER_SKIP_ASSETS", "") == "1"
+FULL = os.environ.get("ATREEVIEWER_FULL", "") == "1"
 
 #: Qt bindings, spelled out here because the entry point test may not import them.
 QT_MODULES = ("PySide6", "PyQt6", "PyQt5", "shiboken6")
@@ -149,6 +151,241 @@ ASSET_D = {
 
 def synthetic(name: str = "default_lz4") -> str:
     return harness.synthetic_assets()[name].replace("\\", "/")
+
+
+#: ---------------------------------------------------------------------------
+#: Requirement to CLI coverage map (ruling 10.21).
+#:
+#: One row per numbered requirement of the original brief. Each row names the CLI
+#: commands that carry the requirement and the test that runs them, so a requirement
+#: cannot lose its only assertion without a check failing. RequirementMapTest proves
+#: three things about this table: every command in it still exists in cli/protocol.py,
+#: every test id still resolves to a live test method, and every numbered requirement
+#: of the brief still has a row.
+#:
+#: The brief itself is not checked into this repository, so a row that only reflects
+#: what docs/CONTRACT.md records about that number says so in basis. A number whose
+#: content no document in this checkout states is marked INFERRED and carries the
+#: narrowest claim the tests can actually support, rather than invented coverage.
+#: ---------------------------------------------------------------------------
+REQUIREMENT_MAP: tuple = (
+    {
+        "req": "1",
+        "statement": "the tool is an application window with docks that opens with no asset loaded",
+        "commands": ("tab", "layout", "stats"),
+        "tests": (
+            "EnvelopeTest.test_state_only_commands_work_without_an_asset",
+            "GuiLinkageTest.test_offscreen_window_starts_loads_and_closes",
+        ),
+        "basis": "docs/CONTRACT.md 10.15 and 10.20 state requirement 1 as the empty starting window",
+    },
+    {
+        "req": "2",
+        "statement": "the .atree container is read from disk: header, array table, lz4 framing, and a rejected file states why",
+        "commands": ("load", "info", "nodes"),
+        "tests": (
+            "RealAssetTest.test_header_counts_and_arrays",
+            "EnvelopeTest.test_replies_are_single_line_json",
+            "MalformedContainerTest.test_bad_magic",
+            "FallbackParityTest.test_the_fallback_never_replaces_the_default_reader",
+        ),
+        "basis": "INFERRED: container facts are contract section 2 and 9.3; the number is dev4's reading",
+    },
+    {
+        "req": "3.1",
+        "statement": "geometry is a node tree whose leaves carry representations, mesh clusters and voxel clusters, in the stored order",
+        "commands": ("nodes", "representations", "describe"),
+        "tests": (
+            "RealAssetTest.test_hierarchy_semantics",
+            "RealAssetTest.test_representations_follow_the_stored_order",
+            "RealAssetTest.test_selection_of_real_nodes_renders",
+            "SyntheticSessionTest.test_full_chain",
+        ),
+        "basis": "INFERRED: representation model is contract section 3 and 10.1",
+    },
+    {
+        "req": "3.2",
+        "statement": "exactly one representation per node is chosen for drawing, and the choice can be changed and cleared",
+        "commands": ("pick", "select", "unselect"),
+        "tests": (
+            "SyntheticSessionTest.test_selection_and_representation_rules",
+            "SyntheticSessionTest.test_pick_defaults_to_the_selected_node",
+        ),
+        "basis": "INFERRED: contract section 10.1 decides where the picked representation lives",
+    },
+    {
+        "req": "4.1",
+        "statement": "the hierarchy is browsable outside the GUI: counts, bounds, instances and per node detail",
+        "commands": ("nodes", "describe", "info"),
+        "tests": (
+            "RealAssetTest.test_hierarchy_semantics",
+            "SyntheticSessionTest.test_full_chain",
+            "PristineSessionTest.test_describe_reports_null_for_an_unmeasured_metric",
+        ),
+        "basis": "INFERRED: node surface is contract section 6 plus ruling 10.15",
+    },
+    {
+        "req": "4.2",
+        "statement": "selecting nodes draws them, and a selection that overflows device memory is stated and survived, not crashed",
+        "commands": ("select", "render", "stats"),
+        "tests": (
+            "RealAssetTest.test_selection_of_real_nodes_renders",
+            "test_cli_vram_pressure.TightBudgetPressureTest.test_crossing_the_budget_evicts_and_reports_it",
+            "test_cli_vram_pressure.FullSelectionPressureTest.test_selecting_every_node_states_its_limit_and_the_session_recovers",
+        ),
+        "basis": "phase 7 task 2, the 25.9 GB worst case of asset A",
+    },
+    {
+        "req": "4.3",
+        "statement": "the viewport background is the gradient from #bdc3c7 to #2c3e50 and geometry is what leaves it",
+        "commands": ("render",),
+        "tests": ("PixelEvidenceTest.test_background_gradient_and_geometry",),
+        "basis": "docs/CONTRACT.md 10.20 quotes requirement 4.3 for the gradient",
+    },
+    {
+        "req": "4.4",
+        "statement": "frame cost is visible to the user and rendering stops when the view is static; no minimum frame rate is set",
+        "commands": ("stats", "render", "camera"),
+        "tests": (
+            "SyntheticSessionTest.test_documented_acceptance_chain",
+            "ControllerBehaviourTest.test_frame_surface_reports_measured_numbers",
+            "ControllerBehaviourTest.test_camera_state_is_composed_from_public_attributes",
+        ),
+        "basis": "docs/CONTRACT.md 10.17 states requirement 4.4 and forbids asserting a frame rate",
+    },
+    {
+        "req": "4.5",
+        "statement": "the full debug overlay set exists and every layer changes the drawn frame",
+        "commands": ("debug", "render", "select"),
+        "tests": (
+            "NewVerbTest.test_debug_layer_grammar",
+            "PixelEvidenceTest.test_debug_layers_change_pixels",
+        ),
+        "basis": "docs/CONTRACT.md 10.9 ties requirement 4.5 to the full debug layer set",
+    },
+    {
+        "req": "5.1",
+        "statement": "material map sampling reaches the drawn channels, so a bound base colour or normal map changes pixels",
+        "commands": ("material", "channel", "render"),
+        "tests": (
+            "NewVerbTest.test_material_maps_round_trip",
+            "PixelEvidenceTest.test_material_maps_sample_into_the_colour_channels",
+        ),
+        "basis": "docs/CONTRACT.md 9.2 and 10.12 put map sampling in the extra channels for 5.1",
+    },
+    {
+        "req": "5.2",
+        "statement": "the visualization channel is switchable, availability follows the asset, and both voxel backends show the same set",
+        "commands": ("channel", "voxel_backend", "render"),
+        "tests": (
+            "SyntheticSessionTest.test_channel_availability_follows_the_asset",
+            "PixelEvidenceTest.test_channels_are_mutually_exclusive",
+            "PixelEvidenceTest.test_boxes_and_compute_silhouettes_agree",
+        ),
+        "basis": "docs/CONTRACT.md 10.9 carries 5.1 to 5.4 across both voxel backends",
+    },
+    {
+        "req": "5.3",
+        "statement": "the vertex colour channel can be read raw or as a semantic id",
+        "commands": ("vertex_color", "channel", "render"),
+        "tests": (
+            "NewVerbTest.test_vertex_color_modes",
+            "PixelEvidenceTest.test_vertex_color_modes_are_visible_on_screen",
+        ),
+        "basis": "INFERRED inside the 5.1 to 5.4 family of docs/CONTRACT.md 10.9",
+    },
+    {
+        "req": "5.4",
+        "statement": "alpha clip and double sided are user state, 0.333 by default, and 0.0 is a value rather than a sentinel",
+        "commands": ("material", "render", "select"),
+        "tests": (
+            "NewVerbTest.test_material_double_sided_switch",
+            "PixelEvidenceTest.test_alpha_clip_discards_fragments",
+        ),
+        "basis": "docs/CONTRACT.md 10.14 quotes requirement 5.4 for the 0.333 default",
+    },
+    {
+        "req": "6",
+        "statement": "one JSON object per line over stdin and stdout, a documented grammar, and an error reply instead of a traceback",
+        "commands": ("ping", "help", "quit", "load", "render"),
+        "tests": (
+            "EnvelopeTest.test_ping_and_preload",
+            "EnvelopeTest.test_replies_are_single_line_json",
+            "NewVerbTest.test_grammar_lists_the_new_verbs",
+            "GrammarErrorTest.test_each_error_path",
+            "ControllerBehaviourTest.test_command_surface_is_complete",
+        ),
+        "basis": "contract section 6 is the CLI protocol the map is written against",
+    },
+    {
+        "req": "7.1",
+        "statement": "dependencies, bindings and the asset directory are resolved at run time and reported, never hardcoded",
+        "commands": ("info", "stats"),
+        "tests": (
+            "PackageEntryTest.test_info_flag_reports_the_real_backends",
+            "EnvelopeTest.test_replies_are_single_line_json",
+            "PristineSessionTest.test_stats_reports_the_active_backends",
+        ),
+        "basis": "INFERRED: contract section 7 conventions plus the _deps lookup in tests/harness.py",
+    },
+    {
+        "req": "7.2",
+        "statement": "large loads stay responsive: an asset can be parsed in the background and awaited without losing the session",
+        "commands": ("load_async", "wait", "info", "nodes"),
+        "tests": ("NewVerbTest.test_async_load_and_wait",),
+        "basis": "INFERRED: load_async and wait exist for this; contract section 6 grammar",
+    },
+    {
+        "req": "8.1",
+        "statement": "the self test drives the CLI interface for all functionality",
+        "commands": ("load", "select", "render", "stats", "help"),
+        "tests": (
+            "PackageEntryTest.test_selftest_flag_forwards_arguments",
+            "NewVerbTest.test_grammar_lists_the_new_verbs",
+            "SyntheticSessionTest.test_documented_acceptance_chain",
+            "ControllerBehaviourTest.test_command_surface_is_complete",
+        ),
+        "basis": "docs/CONTRACT.md 10.21 quotes requirement 8.1; the map above is its deliverable",
+    },
+    {
+        "req": "8.2",
+        "statement": "nothing is reported green that was not measured on the real asset, and an absent asset is loud",
+        "commands": ("info", "render", "stats"),
+        "tests": (
+            "AssetGateTest.test_missing_shipped_assets_are_not_green",
+            "RealAssetTest.test_container_truth_table",
+            "RealAssetTest.test_selection_of_real_nodes_renders",
+            "EnvelopeTest.test_replies_are_single_line_json",
+            "PixelEvidenceTest.test_the_gpu_report_reaches_the_cli",
+        ),
+        "basis": "INFERRED: rulings 10.16 and 10.19 make this the acceptance rule",
+    },
+)
+
+#: The numbered requirements the map has to carry, in the brief's own order.
+REQUIRED_REQUIREMENTS: tuple = (
+    "1", "2", "3.1", "3.2",
+    "4.1", "4.2", "4.3", "4.4", "4.5",
+    "5.1", "5.2", "5.3", "5.4",
+    "6", "7.1", "7.2", "8.1", "8.2",
+)
+
+#: Verbs the map does not claim for any requirement, with the reason they are still
+#: in the grammar. An empty dict is the expected state; anything here is a debt.
+UNMAPPED_COMMANDS: dict = {}
+
+#: Where the CLI answers only part of a requirement. The part that has no CLI surface
+#: is named here so the map reports a real gap instead of a passing row that quietly
+#: asserts less than the requirement asks for.
+REQUIREMENT_GAPS: dict = {
+    "1": "the window itself is a ui object; the CLI carries the session and tab state and the offscreen window suite covers the shell",
+    "4.4": "stopping the render loop on an idle view is a ui and render behaviour; the CLI reports measured frame cost and never asserts a frame rate",
+    "7.1": "Qt binding selection is decided by the ui process; the CLI reports which bindings and backend it resolved",
+}
+
+
+#: Parsed command scopes for the map guard, keyed by source file.
+_MAP_SOURCE_CACHE: dict = {}
 
 
 def reply_value(reply: dict, *keys):
@@ -1661,6 +1898,48 @@ class RealAssetTest(unittest.TestCase):
             self.assertEqual(len(resource.instances), instances, tier)
             self.assertEqual(resource.node_count(), nodes, tier)
             self.assertEqual(resource.cluster_count(), clusters, tier)
+
+
+class TierSweepTest(CliSessionCase):
+    """The --full tier of the CLI itself: every shipped tier through one live session.
+
+    The default run answers the questions on asset D. This is the part of ``--full``
+    that is not simply a slower version of something already asserted: it proves the
+    grammar, the counts and a drawn frame on the three larger containers too, so a
+    regression that only shows up on the 75 MB asset cannot hide behind tier D.
+    """
+
+    POOL = True
+    CLI_TIMEOUT = 300.0
+
+    def test_every_shipped_tier_loads_and_frames_through_the_cli(self):
+        if SKIP_ASSETS:
+            raise unittest.SkipTest("shipped assets are not read in this run (--quick)")
+        if not FULL:
+            raise unittest.SkipTest("the tier sweep is the --full tier, the default run answers on tier D")
+        tiers = ("A", "B", "C", "D")
+        seen = []
+        for tier in tiers:
+            if not harness.has_asset(tier):
+                raise unittest.SkipTest("tier %s is not present in this checkout" % tier)
+            path = harness.asset_file(tier).replace("\\", "/")
+            started = time.perf_counter()
+            info = self.fresh(path)
+            load_ms = (time.perf_counter() - started) * 1000.0
+            reported = harness.assert_ok(self.send("info"), "info %s" % tier)
+            nodes = harness.assert_ok(self.send("nodes 1"), "nodes %s" % tier)
+            self.assertEqual(int(reported["nodes"]), int(nodes["count"]), "tier %s: info and nodes disagree about the tree size" % tier)
+            for key in ("instances", "clusters", "triangles", "voxels"):
+                self.assertGreaterEqual(int(reported[key]), 0, "tier %s reported a negative %s" % (tier, key))
+            leaf = [int(row["node"]) for row in (nodes.get("items") or []) if row.get("leaf")]
+            pick_node = leaf[0] if leaf else 0
+            self.ok("select %d" % pick_node, "select a leaf of tier %s" % tier)
+            pixels = harness.pixels_of(self.send("render 128 128"), "tier %s frame" % tier)
+            coverage = harness.assert_geometry_drawn(pixels, what="tier %s frame" % tier)
+            seen.append((tier, int(reported["nodes"]), int(reported["clusters"]), round(load_ms, 1), round(coverage, 5)))
+        self.assertEqual(len(seen), len(tiers), "not every tier was driven: %s" % (seen,))
+        for row in seen:
+            print("tier %s: %d nodes, %d clusters, load %.1f ms, coverage %.5f" % row)
 
 
 # -----------------------------------------------------------------------------
@@ -3263,6 +3542,183 @@ class GuiLinkageTest(unittest.TestCase):
         )
         self.assertEqual(state["rejections"], 1, "exactly one load was refused during this session: %r" % (state,))
         self.assertGreater(steps["nodes"], 100, "the refused path must not have replaced the loaded asset")
+
+
+class RequirementMapTest(unittest.TestCase):
+    """The guard ruling 10.21 asks for: the map has to stay true, not stay written.
+
+    Nothing here keys off a line number or a sentence inside a sibling module. The
+    checks are structural: the grammar still contains the verbs, the test ids still
+    resolve to methods, every numbered requirement still has a row, and the verbs a
+    row claims still appear as real command strings in the file that holds its test.
+    """
+
+    @staticmethod
+    def _command_heads(text: str) -> set:
+        """Verbs that appear as the head of a command string in the given source text."""
+        heads = set()
+        for node in ast.walk(ast.parse(text)):
+            if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+                continue
+            for chunk in node.value.split(";"):
+                words = chunk.split()
+                if words and words[0] in protocol.COMMAND_NAMES:
+                    heads.add(words[0])
+        return heads
+
+    def _sources(self, path: str) -> dict:
+        """{Class.method: verbs sent by that method or its own class or module helpers}.
+
+        Scoped per test rather than per file so a row cannot borrow another test's
+        command string. Module level helpers are included because that is where the
+        command builders of this suite live.
+        """
+        cached = _MAP_SOURCE_CACHE.get(path)
+        if cached is not None:
+            return cached
+        with open(path, "r", encoding="utf-8") as handle:
+            source = handle.read()
+        tree = ast.parse(source, filename=path)
+        module_heads = set()
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef):
+                module_heads |= self._command_heads(ast.get_source_segment(source, node) or "")
+        scoped = {}
+        helpers = {}
+        parents = {}
+        own = {}
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef):
+                continue
+            helpers[node.name] = set()
+            own[node.name] = {}
+            parents[node.name] = [base.id for base in node.bases if isinstance(base, ast.Name)]
+            for method in node.body:
+                if not isinstance(method, ast.FunctionDef):
+                    continue
+                heads = self._command_heads(ast.get_source_segment(source, method) or "")
+                own[node.name][method.name] = heads
+                if not method.name.startswith("test"):
+                    helpers[node.name] |= heads
+
+        def scope(name, seen=None):
+            """Module helpers, the class helpers, and the helpers it inherits."""
+            seen = seen or set()
+            if name in seen or name not in helpers:
+                return set(module_heads)
+            seen.add(name)
+            out = set(module_heads) | helpers[name]
+            for parent in parents[name]:
+                out |= scope(parent, seen)
+            return out
+
+        for class_name, methods in own.items():
+            base_scope = scope(class_name)
+            for method_name, heads in methods.items():
+                scoped["%s.%s" % (class_name, method_name)] = base_scope | heads
+        _MAP_SOURCE_CACHE[path] = scoped
+        return scoped
+
+    def _module_path(self, test_id: str) -> str:
+        parts = test_id.split(".")
+        if len(parts) == 2:
+            return os.path.join(HERE, "test_cli_end_to_end.py")
+        return os.path.join(HERE, parts[0] + ".py")
+
+    def _resolve(self, test_id: str):
+        parts = test_id.split(".")
+        if len(parts) == 2:
+            module, klass, method = sys.modules[__name__], parts[0], parts[1]
+        elif len(parts) == 3:
+            module = harness.load_test_module(os.path.join(HERE, parts[0] + ".py"))
+            klass, method = parts[1], parts[2]
+        else:
+            raise AssertionError("test id %r is not Class.method or module.Class.method" % test_id)
+        target = getattr(module, klass, None)
+        self.assertIsNotNone(target, "the map cites %s, which no longer exists" % test_id)
+        self.assertTrue(callable(getattr(target, method, None)), "%s has no method %s" % (klass, method))
+        self.assertTrue(method.startswith("test"), "%s is not a test method" % test_id)
+        return target
+
+    def test_the_map_carries_every_numbered_requirement(self):
+        rows = [str(row["req"]) for row in REQUIREMENT_MAP]
+        self.assertEqual(len(rows), len(set(rows)), "a requirement is listed twice: %s" % rows)
+        self.assertEqual(tuple(rows), REQUIRED_REQUIREMENTS, "the map no longer matches the brief numbering")
+        print("requirement map: %d rows for %s" % (len(rows), ", ".join(rows)))
+
+    def test_every_mapped_command_is_still_in_the_grammar(self):
+        for row in REQUIREMENT_MAP:
+            commands = tuple(row["commands"])
+            self.assertTrue(commands, "row %s claims no command and states no reason" % row["req"])
+            for command in commands:
+                self.assertIn(command, protocol.COMMAND_NAMES, "row %s maps %s, which the grammar does not have" % (row["req"], command))
+
+    def test_a_stated_gap_names_a_requirement_and_a_reason(self):
+        """Ruling 10.21 prefers an honest gap to a fake row, so the gaps are checked too."""
+        rows = {str(row["req"]) for row in REQUIREMENT_MAP}
+        stale = sorted(set(REQUIREMENT_GAPS) - rows)
+        self.assertEqual(stale, [], "REQUIREMENT_GAPS describes requirements the map no longer carries: %s" % stale)
+        for requirement, note in sorted(REQUIREMENT_GAPS.items()):
+            self.assertGreater(len(str(note)), 30, "the gap for %s is not an explanation" % requirement)
+        print("stated partial coverage: %s" % (", ".join(sorted(REQUIREMENT_GAPS)) or "none"))
+
+    def test_every_row_names_a_live_test(self):
+        live = 0
+        for row in REQUIREMENT_MAP:
+            tests = tuple(row["tests"])
+            self.assertTrue(tests, "row %s has no test, which is the gap 10.21 is about" % row["req"])
+            for test_id in tests:
+                self._resolve(test_id)
+                live += 1
+        print("requirement map: %d cited tests resolve to live methods" % live)
+
+    def test_a_mapped_command_is_actually_sent_where_the_row_points(self):
+        """A row is only real if its own test sends the verb, not merely names it.
+
+        The scope is the cited method plus the helpers of its class and the module, so a
+        command built by a shared helper still counts and a verb that only some unrelated
+        test sends does not.
+        """
+        for row in REQUIREMENT_MAP:
+            heads = set()
+            for test_id in row["tests"]:
+                path = self._module_path(test_id)
+                parts = test_id.split(".")
+                key = ".".join(parts[-2:]) if len(parts) == 3 else test_id
+                scoped = self._sources(path)
+                self.assertIn(key, scoped, "the map cites %s, which this parse does not see as a test method" % test_id)
+                heads |= scoped[key]
+            silent = [command for command in row["commands"] if command not in heads]
+            self.assertEqual(
+                silent,
+                [],
+                "row %s maps %s but the cited tests never send them" % (row["req"], silent),
+            )
+
+    def test_no_verb_is_left_outside_the_map(self):
+        mapped = set()
+        for row in REQUIREMENT_MAP:
+            mapped |= set(row["commands"])
+        unclaimed = sorted(set(protocol.COMMAND_NAMES) - mapped)
+        stale = sorted(set(UNMAPPED_COMMANDS) - set(protocol.COMMAND_NAMES))
+        self.assertEqual(stale, [], "UNMAPPED_COMMANDS explains verbs that no longer exist: %s" % stale)
+        self.assertEqual(
+            unclaimed,
+            sorted(UNMAPPED_COMMANDS),
+            "these verbs need a requirement row or an entry in UNMAPPED_COMMANDS: %s" % unclaimed,
+        )
+
+    def test_every_row_says_how_the_requirement_is_known(self):
+        inferred = []
+        for row in REQUIREMENT_MAP:
+            basis = str(row.get("basis") or "")
+            self.assertTrue(len(basis) > 12, "row %s has no basis for its reading of the brief" % row["req"])
+            if basis.startswith("INFERRED"):
+                inferred.append(row["req"])
+        print(
+            "requirement map: %d rows tied to a contract ruling, %d inferred from the API they exercise (%s)"
+            % (len(REQUIREMENT_MAP) - len(inferred), len(inferred), ", ".join(inferred))
+        )
 
 
 def _make_map(name: str, colours) -> str:

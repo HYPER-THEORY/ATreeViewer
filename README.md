@@ -219,6 +219,57 @@ quit
 {"ok": true, "cmd": "quit", "data": {"bye": true}, "ms": 0.0, "err": ""}
 ```
 
+### Requirement coverage map
+
+Contract 10.21 requires the map, not the claim. `tests/test_cli_end_to_end.py`
+holds `REQUIREMENT_MAP`, one row per numbered requirement of the original brief, and
+`RequirementMapTest` fails the build when a mapped verb disappears from
+`cli/protocol.py`, when a row's cited test stops existing, when a row claims a verb
+its own cited tests never send, or when the grammar grows a verb nobody maps. The
+brief itself is not checked into this repository, so a row whose wording is only
+backed by a contract ruling says `INFERRED` in the table below rather than pretending
+to quote the brief: 10 of the 18 rows are tied to a ruling, 8 are dev4's narrowest
+reading of the number against the API that answers it.
+
+| req | what dev4 reads it to mean | CLI verbs | test that runs it |
+|-----|-----------------------------|-----------|--------------------|
+| 1 | window with docks that opens with no asset loaded | `tab` `layout` `stats` | `EnvelopeTest.test_state_only_commands_work_without_an_asset`, `GuiLinkageTest.test_offscreen_window_starts_loads_and_closes` |
+| 2 | the container is read from disk and a rejected file states why | `load` `info` `nodes` | `RealAssetTest.test_header_counts_and_arrays`, `MalformedContainerTest.test_bad_magic`, `FallbackParityTest.test_the_fallback_never_replaces_the_default_reader` |
+| 3.1 | nodes carry representations, mesh and voxel, in stored order | `nodes` `representations` `describe` | `RealAssetTest.test_representations_follow_the_stored_order`, `SyntheticSessionTest.test_full_chain` |
+| 3.2 | one representation per node is picked, and the pick can change | `pick` `select` `unselect` | `SyntheticSessionTest.test_selection_and_representation_rules`, `SyntheticSessionTest.test_pick_defaults_to_the_selected_node` |
+| 4.1 | the hierarchy is browsable outside the GUI | `nodes` `describe` `info` | `RealAssetTest.test_hierarchy_semantics`, `PristineSessionTest.test_describe_reports_null_for_an_unmeasured_metric` |
+| 4.2 | selection draws, and an over large selection is stated and survived | `select` `render` `stats` | `RealAssetTest.test_selection_of_real_nodes_renders`, `test_cli_vram_pressure.TightBudgetPressureTest`, `test_cli_vram_pressure.FullSelectionPressureTest` |
+| 4.3 | the background is the gradient, geometry is what leaves it | `render` | `PixelEvidenceTest.test_background_gradient_and_geometry` |
+| 4.4 | frame cost is visible, rendering stops when static, no rate target | `stats` `render` `camera` | `SyntheticSessionTest.test_documented_acceptance_chain`, `ControllerBehaviourTest.test_frame_surface_reports_measured_numbers` |
+| 4.5 | the full debug overlay set exists and each layer changes pixels | `debug` `render` `select` | `NewVerbTest.test_debug_layer_grammar`, `PixelEvidenceTest.test_debug_layers_change_pixels` |
+| 5.1 | material maps are sampled into the drawn channels | `material` `channel` `render` | `NewVerbTest.test_material_maps_round_trip`, `PixelEvidenceTest.test_material_maps_sample_into_the_colour_channels` |
+| 5.2 | the channel is switchable and both voxel backends show the same | `channel` `voxel_backend` `render` | `PixelEvidenceTest.test_channels_are_mutually_exclusive`, `PixelEvidenceTest.test_boxes_and_compute_silhouettes_agree` |
+| 5.3 | vertex colour reads raw or semantic | `vertex_color` `channel` `render` | `NewVerbTest.test_vertex_color_modes`, `PixelEvidenceTest.test_vertex_color_modes_are_visible_on_screen` |
+| 5.4 | alpha clip and double sided are user state, 0.333 by default | `material` `render` `select` | `NewVerbTest.test_material_double_sided_switch`, `PixelEvidenceTest.test_alpha_clip_discards_fragments` |
+| 6 | one JSON object per line, documented grammar, error not traceback | `ping` `help` `quit` `load` `render` | `EnvelopeTest.test_ping_and_preload`, `GrammarErrorTest.test_each_error_path`, `ControllerBehaviourTest.test_command_surface_is_complete` |
+| 7.1 | dependencies and asset paths are resolved and reported, not hardcoded | `info` `stats` | `PackageEntryTest.test_info_flag_reports_the_real_backends`, `PristineSessionTest.test_stats_reports_the_active_backends` |
+| 7.2 | a large load stays responsive: parse in background, await it | `load_async` `wait` `info` `nodes` | `NewVerbTest.test_async_load_and_wait` |
+| 8.1 | the self test drives the CLI for all functionality | `load` `select` `render` `stats` `help` | `PackageEntryTest.test_selftest_flag_forwards_arguments`, `SyntheticSessionTest.test_documented_acceptance_chain` |
+| 8.2 | nothing is green that was not measured on a real asset | `info` `render` `stats` | `AssetGateTest.test_missing_shipped_assets_are_not_green`, `RealAssetTest.test_selection_of_real_nodes_renders`, `PixelEvidenceTest.test_the_gpu_report_reaches_the_cli` |
+
+Three requirements are only partly answerable through the CLI and `REQUIREMENT_GAPS`
+states how: `1` (the window object belongs to `ui`, the CLI carries the session and
+tab state, the offscreen window suite covers the shell), `4.4` (stopping the loop on
+an idle view is `ui` and `render` behaviour; the CLI reports measured frame cost and
+never asserts a rate) and `7.1` (which Qt binding is chosen is decided by the GUI
+process; the CLI reports what it resolved). No requirement in the map is gap free by
+invention: a row that had no CLI surface at all would carry no command and a reason,
+and today none needs that escape.
+
+`stats` also carries the geometry cache block that requirement 4.2 is asserted on:
+`geometry_uploads`, `geometry_cache_hits`, `geometry_cache_stale`,
+`geometry_evictions`, `geometry_evicted_bytes`, `geometry_cache_entries`,
+`geometry_live_bytes` and `geometry_max_bytes`. `geometry_max_bytes` is the byte
+ceiling in force (1 GiB by default, `ATREEVIEWER_GPU_CACHE_BYTES` to change it, `-1`
+meaning unbounded), and it is `null` before the first frame because the cache object
+is created by the renderer on the first upload and contract 9.5 forbids a friendly
+zero where nothing was measured.
+
 ### Waiting for a background load
 
 `load` blocks until the container is parsed. A driver that has to keep a window
@@ -306,20 +357,31 @@ green, and the run says so out loud. `--assets-check` prints just that verdict a
 returns its code, which is what the negative test in
 `tests/test_cli_end_to_end.AssetGateTest` drives with an empty `ATREEVIEWER_ASSETS`.
 
+Exit code 4 is a belt-and-braces gate rather than the ordinary symptom of a missing
+asset: `AssetGateTest.test_missing_shipped_assets_are_not_green` reaches it by running
+`python tests/selftest.py --assets-check` against an empty `ATREEVIEWER_ASSETS`,
+because in a normal full run the asset assertions fail or error first and the run
+exits 1, so nobody sees 4 unless the suites are green and the evidence is what is
+missing.
+
 Measured on CPython 3.13.11, an NVIDIA RTX 4060 Laptop GPU through Vulkan and
 offscreen Qt, with the four shipped assets present:
 
 | invocation | items | wall clock |
 |------------|-------|------------|
-| `python -m tests.selftest` | 531 pass, 1 skip (0 blocked), 0 fail, 0 error | 32.29 s of the 45 s budget |
-| `python -m tests.selftest --quick` | 517 pass, 3 skip (0 blocked), 0 fail, 0 error | 31.35 s of the 45 s budget |
-| `python -m tests.selftest --full --budget 120` | 532 pass, 0 skip (0 blocked), 0 fail, 0 error | 34.32 s of the 120 s budget |
+| `python -m tests.selftest` | 635 pass, 5 skip (0 blocked), 0 fail, 0 error | 37.91 s of the 45 s budget (36.61 s on a repeat of the same tree; 35.30 to 44.36 s across the runs recorded while writing this) |
+| `python -m tests.selftest --quick` | 617 pass, 11 skip (0 blocked), 0 fail, 0 error | 32.03 s of the 45 s budget |
+| `python -m tests.selftest --full --budget 120` | 640 pass, 0 skip (0 blocked), 0 fail, 0 error | 47.56 s of the 120 s budget |
 
 Every dev4 suite is green and no self test row is blocked: no contract member this
-run depends on is still owed. The default skip is
-`RealAssetTest.test_other_tiers_load`, which `--full` executes. Repeat runs of the
-default invocation land between 32 and 35 s, the sibling suites being the variable
-part, and one dev3 timing assertion fails in roughly one run of four (Known
+run depends on is still owed. The five default skips are all tier gates, none is an
+asset gap: `RealAssetTest.test_other_tiers_load` and
+`TierSweepTest.test_every_shipped_tier_loads_and_frames_through_the_cli` (both
+`--full`), and the three `--full` items in `test_cli_vram_pressure`,
+`FullSelectionPressureTest` and both `UnboundedCacheControlTest` cases. Repeat runs of
+the default invocation land
+between 35 and 45 s, the sibling suites and the Qt children being the variable part,
+and one dev3 timing assertion fails in roughly one run of four (Known
 limitations). A run whose `ATREEVIEWER_ASSETS` points at an empty directory still
 passes every row it can (`--suite static`: 23 pass, 0 fail, 3.12 s) and exits
 **4**, naming the missing tiers and both ways forward, which is the negative case
@@ -330,33 +392,60 @@ carries:
 
 | suite | items | ms | slice |
 |-------|-------|----|-------|
-| `test_cli_end_to_end` (dev4) | 92 pass, 1 skip | 12028 | cli 12 s |
-| `test_format_synthetic` (dev4) | 31 pass | 91 | cli 12 s |
-| `test_static_checks` (dev4) | 18 pass | 1496 | static 2 s |
-| `test_core_format` (dev1) | 121 pass | 2092 | core 3 s |
-| `test_render_channels` (dev2) | 62 pass | 1221 | render 4 s |
-| `test_render_debug` (dev2) | 43 pass | 1263 | render 4 s |
-| `test_render_voxel` (dev2) | 11 pass | 235 | render 4 s |
-| `test_ui_app` (dev3) | 54 pass | 9962 | ui 13 s |
-| `test_ui_docks` (dev3) | 94 pass | 2296 | ui 13 s |
-| steps, the four assets and the JSON demo | 5 pass | 1464 | steps 3 s |
+| `test_cli_end_to_end` (dev4) | 99 pass, 2 skip | 13459 | cli 13 s |
+| `test_cli_vram_pressure` (dev4) | 7 pass, 3 skip | 1645 | cli 13 s |
+| `test_format_synthetic` (dev4) | 31 pass | 100 | core 3 s |
+| `test_static_checks` (dev4) | 18 pass | 2382 | static 2-3 s |
+| `test_core_format` (dev1) | 121 pass | 2321 | core 3 s |
+| `test_channels_synthetic` (dev1) | 27 pass | 127 | render 5 s |
+| `test_render_channels` (dev2) | 64 pass | 1193 | render 5 s |
+| `test_render_debug` (dev2) | 43 pass | 1074 | render 5 s |
+| `test_render_voxel` (dev2) | 24 pass | 260 | render 5 s |
+| `test_ui_app` (dev3) | 57 pass | 10676 | ui 15 s |
+| `test_ui_docks` (dev3) | 139 pass | 3050 | ui 15 s |
+| steps, the four assets and the JSON demo | 5 pass | 1468 | steps 3 s |
 
-That is 32.2 s of item time inside a 32.3 s wall clock, so the nine discovered suites
-and the steps are all accounted for: the `steps` row times only the asset generation
-and the demo, never the suites around it. Against the figures above, static 1.5 of 2 s,
-core 2.1 of 3 s, render 2.7 of 4 s, ui 12.3 of 13 s and steps 1.5 of 3 s sit inside
-their slices; only the dev4 cli pair is over, 12.1 s against 12, by one tenth of a
-second. The contract was re-cut on main after this branch merged its base, and the cli
-figure there is 14 s, which leaves the pair 1.9 s under; dev4 reports the measured
+Against the 10.8 slices on this tree: render 2.65 of 5 s, ui 13.73 of 15 s, static 2.38
+of 3 s, steps 1.47 of 3 s, core 2.42 of 3 s (dev1's `test_core_format` came back to
+2.32 s here, under the figure the slice was cut against), and dev4's cli pair is 15.10 s
+against 13,
+which is the only slice over budget and is reported rather than absorbed by weakening a
+test. Of that overage 1.65 s is the new pressure suite and about 0.7 s is the map guard
+parsing the CLI sources; the rest is the same child process cost that was already the
+largest single item when the slice was cut. Contract 10.8 says the owner trims setup and
+child process cost, so the named candidates remain the four `test_cli_end_to_end`
+child-process cases (1301 to 1758 ms each here: the two live GUI launches 3.47 s
+together, one real asset selection 1.53 s, one debug layer grammar case 1.30 s) and the
+eight frames of the pressure
+suite, none of which can be dropped without losing a pixel or a process proof the
+rulings ask for; merging the two GUI launches into one child that shows both `--present`
+and a bounded `--exit-after` is the one ~1.7 s win available and it needs dev3 to agree
+that one child may answer both questions. dev4 reports the measured
 numbers rather than moving an assertion to chase a table, and the surplus is the pooled
 child warming its first frames plus the live Qt and shipped asset children contract 5
-and contract 9.4 now need. dev4 trims session setup
-cost (one warm child per pool user, a shared wgpu device), never assertions. The suite
+and contract 9.4 now need. The suite
 is pooled anyway: a fresh CLI child costs 0.25 s and its first frame 1.4 to 2.1 s.
 Every GUI child sets `ATREEVIEWER_GUI_EXIT_AFTER_MS` and waits at most 15 s, which is
 contract 10.7's rule against a hung subprocess. The exit codes, including the new `4`
-for a run with no shipped asset evidence, are in the table above; `--full`
-additionally decodes assets A, B and C, and `--quick` never reads the shipped assets.
+for a run with no shipped asset evidence, are in the table above.
+
+What `--full` actually adds, measured: five items and 9.65 s of suite time (37.91 s to
+47.56 s), all of them real work rather than a repeat of a default assertion.
+`test_other_tiers_load` decodes A, B and C in process and compares instance, node and
+cluster counts;
+`TierSweepTest` loads all four tiers through the live CLI session, cross checks `info`
+against `nodes` and draws a 128 px frame on each (measured loads 56.9, 62.8, 17.2 and
+9.1 ms for A, B, C and D over 1237, 843, 639 and 167 clusters, coverage 0.04327, 0.03687,
+0.05994 and 0.05652);
+`FullSelectionPressureTest` selects all 2361 nodes of tier A on the shipped 1 GiB cache
+budget, which today ends in a stated refusal after 8.50 s at 1009.5 MiB live and 354
+evictions, then proves the session still draws; `UnboundedCacheControlTest` is the
+negative control in two parts, a cache with `ATREEVIEWER_GPU_CACHE_BYTES=-1` that grows to
+5.2 MiB over 8 entries and retires nothing, and a repeat of the same unchanged selection
+that is served from those entries (`geometry_cache_hits` 16 against 8 uploads). The name
+therefore means "the expensive tiers", not "deeper assertions",
+and the default run keeps every claim it makes provable in 45 s. `--quick` never reads
+the shipped assets.
 Suites are plain `unittest`, pytest is not used anywhere
 (`tests/test_static_checks.py` fails the build if it comes back).
 
@@ -487,4 +576,25 @@ blocked assertions. What is left is outside files dev4 owns.
   inversion. The boxes and compute silhouettes agree, each of the six overlay layers
   changes the frame, and `render_to_target` reports measured coverage, so none of
   those verbs is grammar-only coverage any more.
+* Selecting every node of tier A (2361 nodes over 1237 clusters) is still refused by the
+  device, now as a stated error instead of a dead process: `select` of all 2361 nodes
+  answers in 0.03 s, `render 256 256` answers
+  `geometry upload failed for cluster 42: GPUValidationError: ... Not enough
+  memory left.` after 8.5 s, `stats` shows the shipped 1 GiB budget engaged (421 uploads,
+  354 evictions, 3.09 GB retired, 1009.5 MiB live over 67 entries), and the next frame
+  after a clear draws 0.05232 coverage with the session alive. The bound limits the
+  *cache*, not the allocations still in flight: the driver runs out at the moment the
+  cache is legally sitting on its ceiling, having already retired three times that much,
+  so eviction alone does not return the memory. For
+  dev2, with numbers: `tests/test_cli_vram_pressure.FullSelectionPressureTest`.
+* Byte budget and cross frame reuse interact in a way only dev2 can settle, so the probe
+  states both halves as measured facts. With `ATREEVIEWER_GPU_CACHE_BYTES=-1` a repeated
+  8 node selection of tier D is served from the cache: `geometry_cache_hits` goes 0, 8,
+  16 over three frames while `geometry_uploads` stays at 8 and `geometry_live_bytes`
+  holds at 5.2 MiB. Under a 4 MiB ceiling the same selection reports `geometry_cache_hits`
+  0 and creates all 8 entries again every frame, although roughly six entries are resident
+  at the end of each frame. Reuse appears to stop entirely once eviction starts instead of
+  degrading to the resident subset. The pressure suite therefore asserts growth, bounds and
+  survival under pressure and reuse only where the budget cannot interfere, so a future fix
+  is not pinned to today's behaviour.
 
