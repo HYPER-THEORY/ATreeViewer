@@ -3366,32 +3366,43 @@ class Capture:
         # back empty and the product scope has to hold no key that was absent before the
         # window was built.  A run that fails that is a run that overwrote someone's
         # layout, so it is reported as a failure even when every shot came out right.
-        scratch_left, new_keys = [], []
+        scratch_left, new_keys, teardown_failed = [], [], []
         try:
             if self.scratch_settings is not None:
-                self.scratch_settings.remove()
+                # ``QSettings.remove()`` takes a key; emptying a scope is ``clear()``, which is
+                # also what opened this scope before the window was built.  Calling the wrong one
+                # here raised, left ``scratch_left`` empty and let the gate below pass without
+                # ever reading the scope it claims to measure.
+                self.scratch_settings.clear()
                 self.scratch_settings.sync()
                 scratch_left = sorted(str(key)
                                       for key in self.scratch_settings.allKeys())
         except Exception as exc:
+            teardown_failed.append("scratch settings: %s" % exc)
             self.manifest["errors"].append({"teardown":
                                             "scratch settings: %s" % exc})
         try:
             before = set(self.dock_keys_before)
             new_keys = sorted(set(_product_dock_keys()) - before)
         except Exception as exc:  # pragma: no cover - defensive
+            teardown_failed.append("dock key read: %s" % exc)
             self.manifest["errors"].append({"teardown":
                                             "dock key read: %s" % exc})
         self.manifest["teardown"]["scratch_dock_keys_left"] = scratch_left
         self.manifest["teardown"]["product_dock_keys_new"] = new_keys
         self.manifest["teardown"]["product_dock_keys_before"] = len(
             self.dock_keys_before)
-        isolated = not scratch_left and not new_keys
+        # An unreadable scope is not an empty one: the isolation claim has to be measured,
+        # so a teardown that failed here fails the run instead of reporting a clean store.
+        isolated = not scratch_left and not new_keys and not teardown_failed
         self.check("91 the run wrote nothing to the product dock store",
                    isolated,
                    "scratch keys left %r, new product keys %r (scope had %d keys "
-                   "before the window)" % (scratch_left, new_keys,
-                                           len(self.dock_keys_before)))
+                   "before the window)%s" % (scratch_left, new_keys,
+                                             len(self.dock_keys_before),
+                                             ", teardown could not verify: %r"
+                                             % (teardown_failed,)
+                                             if teardown_failed else ""))
         if not isolated and code == EXIT_OK:
             code = EXIT_CAPTURE_FAILED
         self.manifest["budget"]["used_s"] = round(self.deadline.used_s(), 2)
