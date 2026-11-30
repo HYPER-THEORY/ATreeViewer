@@ -238,7 +238,7 @@ class Timer(object):
 
 
 # -----------------------------------------------------------------------------
-# Load witness (contract 10.30)
+# Load witness (contract 10.30, pair since contract 10.31)
 # -----------------------------------------------------------------------------
 #: A tier's seconds describe the machine as much as they describe the tree: the leader's
 #: unraised run of this tree stopped at the 45 s guard while ``--budget 105`` finished it at
@@ -346,10 +346,19 @@ def load_witness(bursts: int = WITNESS_BURSTS) -> Optional[Dict[str, Any]]:
     }
 
 
-def describe_witness(witness: Optional[Dict[str, Any]]) -> str:
-    """The one line a run prints about its own machine condition, or why it has none."""
+def describe_witness(witness: Optional[Dict[str, Any]], label: Optional[str] = None) -> str:
+    """The one line a run prints about its own machine condition, or why it has none.
+
+    ``label`` names which of the run's samples the line describes ("at the start of the run",
+    "when the run ended"); contract 10.31 put a second sample in every tier record, so a bare
+    reading in a log has to say when it was taken.  With no label the line is exactly what
+    contract 10.30 printed, which is what the delivered logs quote.
+    """
     if not isinstance(witness, dict):
-        return "load witness missing (a tier run records nothing without one: its seconds have no condition)"
+        missing = "load witness missing"
+        if label:
+            missing += " (%s)" % label
+        return "%s (a tier run records nothing without one: its seconds have no condition)" % missing
     verdict = (
         "inside the %.2f quiet band" % witness["quiet_stall"]
         if witness["quiet"]
@@ -361,10 +370,14 @@ def describe_witness(witness: Optional[Dict[str, Any]]) -> str:
         witness["planned_bursts"],
         WITNESS_COST_LIMIT_S,
     ) if witness.get("truncated") else "%d bursts" % witness["bursts"]
+    head = "load witness"
+    if label:
+        head = "load witness (%s)" % label
     return (
-        "load witness %.2fx stall (%s, %s of %d iters, median %.3f ms worst %.3f ms, "
+        "%s %.2fx stall (%s, %s of %d iters, median %.3f ms worst %.3f ms, "
         "wall %.1f ms against cpu %.1f ms) -- %s"
         % (
+            head,
             witness["stall"],
             "cpu ratio %.2fx" % witness["cpu_ratio"],
             shape,
@@ -376,6 +389,47 @@ def describe_witness(witness: Optional[Dict[str, Any]]) -> str:
             verdict,
         )
     )
+
+
+def witness_pair_note(start: Optional[Dict[str, Any]], end: Optional[Dict[str, Any]]) -> str:
+    """One line naming both machine readings a run carries (contract 10.31).
+
+    The start sample is taken before the first case exists, the end sample when the run has
+    finished its work or the guard stopped it.  Printed together they say whether the seconds
+    of this run describe one machine condition or a machine that changed while it ran.  A side
+    that measured nothing reads ``unmeasured``; it is never filled in with a quiet 1.0.
+    """
+    def side(witness: Optional[Dict[str, Any]]) -> str:
+        if not isinstance(witness, dict):
+            return "unmeasured"
+        shape = "%d of %d bursts cut" % (witness["bursts"], witness["planned_bursts"])
+        if not witness.get("truncated"):
+            shape = "%d bursts" % witness["bursts"]
+        return "%.2fx stall, %s, median %.3f ms, cpu ratio %.2fx" % (
+            witness["stall"],
+            shape,
+            witness["median_ms"],
+            witness["cpu_ratio"],
+        )
+
+    band = WITNESS_QUIET_STALL
+    if not (isinstance(start, dict) and isinstance(end, dict)):
+        verdict = "the pair is incomplete, so this run's seconds do not have two stated conditions"
+    elif start["quiet"] and end["quiet"]:
+        verdict = "both inside the %.2f quiet band" % band
+    elif start["quiet"]:
+        verdict = (
+            "the start sample was inside the %.2f band and the end sample was above it, so this "
+            "machine got busier while the run was going" % band
+        )
+    elif end["quiet"]:
+        verdict = (
+            "the start sample was above the %.2f band and the end sample was inside it, so this "
+            "machine got quieter while the run was going" % band
+        )
+    else:
+        verdict = "both above the %.2f quiet band, this run's seconds describe a loaded machine" % band
+    return "load witness pair: start (%s), end (%s) -- %s" % (side(start), side(end), verdict)
 
 
 # -----------------------------------------------------------------------------
@@ -684,7 +738,10 @@ def assert_frame_gradient(array, what: str = "frame", tolerance: int = GRADIENT_
     return {"worst_lsb": worst, "top": [int(v) for v in column[0]], "bottom": [int(v) for v in column[-1]], "spans": spans, "rows": height, "column": width // 2}
 
 
-def gpu_adapter_present() -> Tuple[bool, Dict[str, Any]]:
+_ADAPTER_STATE: List[Optional[Any]] = [None, None]
+
+
+def gpu_adapter_present(force: bool = False) -> Tuple[bool, Dict[str, Any]]:
     """Is there a wgpu adapter on this machine? Enumerates one, creates no device.
 
     Contract section 9.4 keeps its force for the suites that *owe* pixel evidence:
@@ -694,7 +751,19 @@ def gpu_adapter_present() -> Tuple[bool, Dict[str, Any]]:
     that has no adapter at all. It deliberately does not call ``get_device()``: asking
     for a device here would create the very resource the test is only trying to find out
     about.
+
+    Contract 10.31 timing rule (trim cost, not promises): whether an adapter exists is a
+    property of the machine, not of the case asking, so a *positive* answer is remembered for
+    the rest of the run exactly as ``gpu_state`` remembers the device.  Measured on this tree the
+    two calls the delivered trio made cost 383.6 ms and 391.1 ms (774.7 ms of the cli slice), and
+    timings taken on an idle interpreter came out 389.8, 401.3, 551.9, 557.2 and 735.5 ms
+    (``cache/tmp/p15_cost_probe.txt``).  A negative answer is not remembered: this probe exists to
+    be honest about an absent adapter, and a driver that did not answer once may answer the next
+    time. ``force=True`` re-enumerates either way, and the cached dict is handed out as a copy so a
+    caller cannot rewrite the answer.
     """
+    if _ADAPTER_STATE[0] is True and not force:
+        return True, dict(_ADAPTER_STATE[1])
     try:
         module = importlib.import_module("atreeviewer.render.device")
     except Exception as exc:
@@ -705,7 +774,10 @@ def gpu_adapter_present() -> Tuple[bool, Dict[str, Any]]:
         return False, {"error": "%s: %s" % (type(exc).__name__, exc)}
     if adapter is None:
         return False, {"error": "the device module reported no adapter"}
-    return True, {"summary": str(getattr(adapter, "summary", ""))}
+    info = {"summary": str(getattr(adapter, "summary", ""))}
+    _ADAPTER_STATE[0] = True
+    _ADAPTER_STATE[1] = dict(info)
+    return True, info
 
 
 def assert_geometry_drawn(pixels: Dict[str, Any], minimum: float = 0.001, what: str = "frame") -> float:

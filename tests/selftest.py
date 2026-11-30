@@ -456,21 +456,38 @@ def record_tier(
     rows: Sequence[Sequence[Any]],
     stream,
     witness: Optional[Dict[str, Any]] = None,
+    witness_end: Optional[Dict[str, Any]] = None,
     budget_s: Optional[float] = None,
 ) -> bool:
     """Store the measured cases of this run; a failed write is said, never hidden.
 
     Contract 10.30: a tier second without the condition it was measured under is not a number
     anybody can compare, so a run that carries no load witness is **refused** -- the tier entry
-    is not written and the refusal is printed.  The witness is never defaulted to a clean 1.0,
-    because that would turn a missing measurement into a claim that the machine was quiet.
+    is not written and the refusal is printed.  Contract 10.31 made that a pair: the record needs
+    the sample taken before the first case and the sample taken when the run ended (on the guard
+    trip path, when the guard stopped it).  Neither side is ever defaulted to a clean 1.0, because
+    that would turn a missing measurement into a claim that the machine was quiet.
     """
+    absent = []
     if not isinstance(witness, dict):
+        absent.append("start")
+    if not isinstance(witness_end, dict):
+        absent.append("end")
+    if absent:
+        if len(absent) == 2:
+            clause = "no load witness at the start of the run and none when the run ended"
+        elif absent[0] == "start":
+            clause = "no load witness at the start of the run"
+        else:
+            clause = "no load witness when the run ended"
         stream.write(
-            "\n  tiers: %s not recorded, this run measured no load witness, so its %.2fs has no stated condition\n"
-            % (tier, float(total_s))
+            "\n  tiers: %s not recorded, this run measured %s, so its %.2fs has no stated condition\n"
+            % (tier, clause, float(total_s))
         )
-        stream.write("    harness.load_witness() returned nothing; the guard and the exit code are unchanged\n")
+        stream.write(
+            "    harness.load_witness() returned nothing for the %s sample; the guard and the exit code are unchanged\n"
+            % " and ".join(absent)
+        )
         return False
     ledger[tier] = {
         "total_s": round(float(total_s), 2),
@@ -478,6 +495,7 @@ def record_tier(
         "python": ".".join(str(part) for part in sys.version_info[:3]),
         "budget_s": round(float(budget_s), 2) if budget_s else None,
         "witness": witness,
+        "witness_end": witness_end,
         "cases": {
             "%s.%s" % (row[0], row[1]): {"ms": round(float(row[3]), 1), "status": str(row[2])}
             for row in rows
@@ -511,18 +529,52 @@ def _tier_gap(ledger: Dict[str, Any], base: str, wider: str):
 
 
 def witness_note(entry: Dict[str, Any]) -> str:
-    """The clause every tier line ends with: the machine condition its seconds came from."""
+    """The clause every tier line ends with: the machine conditions its seconds came from.
+
+    Contract 10.31 put an end sample beside the start sample, so a tier line states both and
+    says which way the machine moved while the run was going.  An entry from before that ruling
+    has only the start reading and says the end one is unmeasured; neither side is ever filled
+    in with a quiet 1.0.
+    """
     witness = entry.get("witness")
     if not isinstance(witness, dict):
         return ", load witness not recorded with this run (it predates contract 10.30)"
     band = float(witness.get("quiet_stall", 0.0))
-    side = "inside the quiet band" if witness.get("quiet") else "above the quiet band, a loaded machine"
-    return ", load witness %.2fx stall %s of %.2f, %d bursts, median %.3f ms" % (
-        float(witness.get("stall", 0.0)),
-        side,
-        band,
-        int(witness.get("bursts", 0)),
-        float(witness.get("median_ms", 0.0)),
+    start = float(witness.get("stall", 0.0))
+    end = entry.get("witness_end")
+    if not isinstance(end, dict):
+        return (
+            ", load witness %.2fx stall at the start (%s of %.2f, %d bursts, median %.3f ms), "
+            "end sample unmeasured (it predates contract 10.31)"
+            % (
+                start,
+                "inside the quiet band" if witness.get("quiet") else "above the quiet band, a loaded machine",
+                band,
+                int(witness.get("bursts", 0)),
+                float(witness.get("median_ms", 0.0)),
+            )
+        )
+    if witness.get("quiet") and end.get("quiet"):
+        side = "the machine stayed inside the band"
+    elif witness.get("quiet"):
+        side = "the machine got busier while it ran"
+    elif end.get("quiet"):
+        side = "the machine got quieter while it ran"
+    else:
+        side = "both readings describe a loaded machine"
+    return (
+        ", load witness %.2fx stall at the start and %.2fx when the run ended (band %.2f: %s), "
+        "%d/%d bursts, median %.3f/%.3f ms"
+        % (
+            start,
+            float(end.get("stall", 0.0)),
+            band,
+            side,
+            int(witness.get("bursts", 0)),
+            int(end.get("bursts", 0)),
+            float(witness.get("median_ms", 0.0)),
+            float(end.get("median_ms", 0.0)),
+        )
     )
 
 
@@ -923,8 +975,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     #: Contract 10.30: sample the machine before any child of this run exists, so the witness
     #: and the tier seconds see the same desktop the suites are about to contend with.
+    #: Contract 10.31 pairs it with an end sample; label it, because a bare reading in a log no
+    #: longer says when it was taken.
     witness = harness.load_witness()
-    stream.write("\n  %s\n" % harness.describe_witness(witness))
+    witness_end: Optional[Dict[str, Any]] = None
+    end_label = "when the run ended"
+    stream.write("\n  %s\n" % harness.describe_witness(witness, label="at the start of the run, before the first case"))
 
     step_rows: List[List[Any]] = []
     #: The steps row has to be comparable with the contract 10.8 allocation, so it
@@ -950,6 +1006,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except harness.BudgetExceeded as exc:
         exceeded = True
         stream.write("\n  BUDGET EXCEEDED: %s\n" % exc)
+        #: Contract 10.31: the trip is the moment a second reading matters most, because it says
+        #: what the desktop was doing when the guard stopped the work.  It is sampled here, at
+        #: the trip, and printed with the run total below; it decides nothing.
+        witness_end = harness.load_witness()
+        end_label = "when the guard stopped the run"
     except Exception as exc:  # pragma: no cover - harness itself broke
         stream.write("\n  HARNESS ERROR: %s: %s\n" % (type(exc).__name__, exc))
         traceback.print_exc(file=stream)
@@ -1005,6 +1066,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print_table(blocked, ["suite", "item", "owner", "contract", "waiting for"], stream)
 
     total_ms = budget.elapsed() * 1000.0
+    #: The guard verdict is taken from the same snapshot as the seconds that print above, so the
+    #: end sample below (about 0.07 s of its own work) can neither add a second to this run's
+    #: total nor turn a run that finished inside the guard into one that missed it.
+    over_guard = budget.exceeded()
+    if witness_end is None:
+        #: Contract 10.31: the pair is two readings of one workload, taken before the first case
+        #: and after the last one.  A run stopped by the guard already sampled at the trip.
+        witness_end = harness.load_witness()
     stream.write(
         "\n  TOTAL %d pass, %d fail, %d error, %d skip (%d blocked) in %.2fs of the %.0fs budget\n"
         % (
@@ -1017,7 +1086,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             budget.limit,
         )
     )
-    if budget.exceeded():
+    stream.write("  %s\n" % harness.describe_witness(witness_end, label=end_label))
+    stream.write("  %s\n" % harness.witness_pair_note(witness, witness_end))
+    if over_guard:
         stream.write("  the budget was exceeded, this run fails\n")
         exceeded = True
 
@@ -1040,6 +1111,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "prefix of the tier rather than the tier\n" % (tier, budget.limit)
         )
         stream.write("    raise the guard with --budget %.0f or run the narrower tier\n" % (budget.limit + 60.0))
+        #: Contract 10.31: a stopped run states the machine twice as well -- what it was at the
+        #: start, and what it was when the guard fired -- because that pair is the whole
+        #: explanation of why this run did not finish.
+        stream.write("    %s\n" % harness.witness_pair_note(witness, witness_end))
         tier_report(tier, ledger, item_rows, stream, recorded=False)
     else:
         #: A refused record still leaves the honest distance report to print, marked as the
@@ -1051,6 +1126,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             item_rows,
             stream,
             witness=witness,
+            witness_end=witness_end,
             budget_s=budget.limit,
         )
         tier_report(tier, ledger, item_rows, stream, recorded=stored)
@@ -1069,6 +1145,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "total_ms": round(total_ms, 1),
             "budget_s": budget.limit,
             "witness": witness,
+            "witness_end": witness_end,
             "counts": counts,
             "assets": {
                 "dir": verdict["dir"],
