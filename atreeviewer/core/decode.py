@@ -298,16 +298,22 @@ def voxel_centers(origin, brick_index, offsets, lod_error):
     return base * np.float32(lod_error)
 
 
-def element_material_from_ranges(ranges, element_count):
-    # type: (np.ndarray, int) -> np.ndarray
+def element_material_from_ranges(ranges, element_count, num_materials=None):
+    # type: (np.ndarray, int, Optional[int]) -> np.ndarray
     """Expand per cluster material ranges into one uint32 id per element.
 
     ``ranges`` is the slice of the material_range array that belongs to one
     cluster; ``first_element`` and ``num_elements`` are relative to that
     cluster's first triangle or brick. A cluster with no ranges yields all
     zeros, otherwise the ranges must tile the element count exactly.
+
+    ``num_materials`` is the size of the material table. When it is given, an id
+    outside it is refused: such a run has no name and no parameters, and letting it
+    through loses the entry in ``cluster_summary`` and misaligns the material editor
+    instead of reporting the contradiction.
     """
     total = int(element_count)
+    limit = None if num_materials is None else int(num_materials)
     out = np.zeros(total, dtype=np.uint32)
     if total == 0 or len(ranges) == 0:
         return out
@@ -315,6 +321,12 @@ def element_material_from_ranges(ranges, element_count):
     for start, length, material in ranges:
         first = int(start)
         count = int(length)
+        material = int(material)
+        if limit is not None and (material < 0 or material >= limit):
+            raise AtreeFormatError(
+                "material range at element %d names material %d, the material table "
+                "has %d entries" % (first, material, limit)
+            )
         if count < 0 or first < 0 or first + count > total:
             raise AtreeFormatError(
                 "material range [%d, %d) does not fit %d elements"
@@ -325,7 +337,7 @@ def element_material_from_ranges(ranges, element_count):
                 "material ranges are not contiguous: expected offset %d, got %d"
                 % (cursor, first)
             )
-        out[first : first + count] = np.uint32(int(material))
+        out[first : first + count] = np.uint32(material)
         cursor = first + count
     if cursor != total:
         raise AtreeFormatError(

@@ -36,6 +36,7 @@ import numpy as np  # noqa: E402
 
 from atreeviewer import _deps  # noqa: E402
 from atreeviewer.core import container as C  # noqa: E402
+from atreeviewer.core.container import K_INVALID_INDEX  # noqa: E402
 from atreeviewer.core import decode as D  # noqa: E402
 from atreeviewer.core import materials as M  # noqa: E402
 from atreeviewer.core.camera import OrbitCamera  # noqa: E402
@@ -49,7 +50,12 @@ from atreeviewer.core.materials import (  # noqa: E402
     MaterialParams,
     MaterialTable,
 )
-from atreeviewer.core.model import Geometry, RepresentationId, transform_positions  # noqa: E402
+from atreeviewer.core.model import (  # noqa: E402
+    Geometry,
+    HierarchyIndex,
+    RepresentationId,
+    transform_positions,
+)
 from atreeviewer.core.resource import (  # noqa: E402
     AtreeResource,
     find_assets,
@@ -2287,6 +2293,176 @@ class FailurePathTest(unittest.TestCase):
         self.assertTrue(issubclass(AtreeError, Exception))
         self.assertEqual(str(AtreeError("line\nbreak")), "line break")
         self.assertEqual(str(AtreeError("unicode " + chr(0xE9) + " stays")), "unicode stays")
+
+
+class ReaderStrictnessTest(unittest.TestCase):
+    """The silent-guess sweep: a wrong file must not be readable as a right one.
+
+    Every case feeds the reader a shape that used to degrade into a default value
+    and asserts it is refused with a one line ASCII message instead. These need no
+    asset, so they run even when the shipped files are absent.
+    """
+
+    def assert_one_line(self, error):
+        # type: (Exception) -> None
+        text = str(error)
+        self.assertNotIn("\n", text)
+        self.assertNotIn("\r", text)
+        self.assertTrue(text)
+        self.assertTrue(all(ord(ch) <= 0x7E for ch in text), repr(text))
+
+    def test_material_name_bytes_are_not_laundered(self):
+        # type: () -> None
+        clean = np.frombuffer(b"alpha\x00beta gamma\x00", dtype=np.uint8)
+        self.assertEqual(C.split_material_names(clean, 2), ["alpha", "beta gamma"])
+        # A printable non ASCII letter is asset data, kept as it is.
+        accented = np.frombuffer("cafe\u0301\x00".encode("utf-8") + b"\x00", dtype=np.uint8)
+        self.assertEqual(len(C.split_material_names(accented, 1)[0]), 5)
+        broken = np.frombuffer(b"caf\xffe\x00", dtype=np.uint8)
+        with self.assertRaises(AtreeFormatError) as caught:
+            C.split_material_names(broken, 1)
+        self.assertIn("not valid UTF-8", str(caught.exception))
+        self.assert_one_line(caught.exception)
+        control = np.frombuffer(b"line1\nline2\x00", dtype=np.uint8)
+        with self.assertRaises(AtreeFormatError) as caught:
+            C.split_material_names(control, 1)
+        self.assertIn("control characters", str(caught.exception))
+        self.assert_one_line(caught.exception)
+
+    def test_material_id_outside_the_table_is_refused(self):
+        # type: () -> None
+        dtype = C.MATERIAL_RANGE_DTYPE
+        ranges = np.array([(0, 2, 7), (2, 3, 0)], dtype=dtype)
+        # Without a table size the expansion stays a pure reshape of the ranges.
+        np.testing.assert_array_equal(D.element_material_from_ranges(ranges, 5), [7, 7, 0, 0, 0])
+        with self.assertRaises(AtreeFormatError) as caught:
+            D.element_material_from_ranges(ranges, 5, 2)
+        self.assertIn("the material table has 2 entries", str(caught.exception))
+        self.assert_one_line(caught.exception)
+        # The id is checked before the tiling, so a bad id is reported even when
+        # the ranges would not have fitted anyway.
+        with self.assertRaises(AtreeFormatError):
+            D.element_material_from_ranges(np.array([(0, 9, 3)], dtype=dtype), 5, 3)
+        D.element_material_from_ranges(np.array([(0, 5, 1)], dtype=dtype), 5, 2)
+
+    def test_preset_without_a_materials_list_is_refused(self):
+        # type: () -> None
+        with tempfile.TemporaryDirectory(prefix="atree_preset_") as tmp:
+            path = Path(tmp) / "no_materials.json"
+            path.write_text(
+                json.dumps({"atreeviewer_material_preset": M.PRESET_FORMAT_VERSION}),
+                encoding="ascii",
+            )
+            with self.assertRaises(AtreeFormatError) as caught:
+                MaterialTable.load_preset(path)
+            self.assertIn("no materials list", str(caught.exception))
+            # An explicitly empty list is still an honest empty table.
+            path.write_text(
+                json.dumps({"atreeviewer_material_preset": M.PRESET_FORMAT_VERSION,
+                            "materials": []}),
+                encoding="ascii",
+            )
+            self.assertEqual(len(MaterialTable.load_preset(path)), 0)
+
+
+@unittest.skipUnless(assets_ready(), "test assets are not present")
+class HierarchyReferenceTest(unittest.TestCase):
+    """Node references are either the absent marker or a real row, never a guess."""
+
+    @staticmethod
+    def build(res, poison=None):
+        # type: (AtreeResource, object) -> object
+        nodes = res.nodes.copy()
+        clusters = res.clusters.copy()
+        if poison is not None:
+            poison(nodes, clusters)
+        return HierarchyIndex(
+            nodes, clusters, res.instances.copy(), res.voxel_cluster_indices.copy()
+        )
+
+    def test_dangling_mesh_reference_is_refused(self):
+        # type: () -> None
+        res = loaded("D")
+        leaf = int(np.flatnonzero(res.hierarchy.leaf_mask)[0])
+        past = res.cluster_count() + 7
+
+        def poison(nodes, clusters):
+            # type: (np.ndarray, np.ndarray) -> None
+            nodes["mesh_cluster_index"][leaf] = past
+
+        with self.assertRaises(AtreeFormatError) as caught:
+            self.build(res, poison)
+        text = str(caught.exception)
+        self.assertIn("references mesh cluster %d, past the cluster count" % past, text)
+        self.assertNotIn("\n", text)
+
+    def test_absent_mesh_reference_stays_legal(self):
+        # type: () -> None
+        """The absent marker means "this node owns no mesh", it is not an error.
+
+        Only one leaf is poisoned in the other cases because a mesh cluster can be
+        shared by several instances, so its owner survives. Here every leaf drops its
+        mesh, which is the state where the marker must be accepted.
+        """
+        res = loaded("D")
+        leaves = np.flatnonzero(res.hierarchy.leaf_mask)
+        mesh = [c for c in range(res.cluster_count()) if not res.is_voxel_cluster(c)]
+
+        def poison(nodes, clusters):
+            # type: (np.ndarray, np.ndarray) -> None
+            nodes["mesh_cluster_index"][leaves] = K_INVALID_INDEX
+
+        index = self.build(res, poison)
+        for cluster in mesh:
+            self.assertEqual(int(index.cluster_space[cluster]), -1, cluster)
+            self.assertEqual(int(index.cluster_owner_nodes[cluster]), -1, cluster)
+        for cluster in range(res.cluster_count()):
+            if res.is_voxel_cluster(cluster):
+                self.assertEqual(
+                    int(index.cluster_space[cluster]),
+                    int(res.hierarchy.cluster_space[cluster]),
+                    cluster,
+                )
+
+    def test_dangling_instance_reference_is_refused(self):
+        # type: () -> None
+        res = loaded("D")
+        leaf = int(np.flatnonzero(res.hierarchy.leaf_mask)[0])
+        past = res.instance_count() + 3
+
+        def poison(nodes, clusters):
+            # type: (np.ndarray, np.ndarray) -> None
+            nodes["instance_index"][leaf] = past
+
+        with self.assertRaises(AtreeFormatError) as caught:
+            self.build(res, poison)
+        self.assertIn("past the instance count", str(caught.exception))
+
+    def test_absent_instance_reference_becomes_minus_one(self):
+        # type: () -> None
+        # The marker must not survive as a huge positive index: every owner lookup
+        # tests for a negative value, so a leaked marker reads as a valid instance.
+        res = loaded("D")
+        leaf = int(np.flatnonzero(res.hierarchy.leaf_mask)[0])
+        cluster = int(res.nodes["mesh_cluster_index"][leaf])
+
+        def poison(nodes, clusters):
+            # type: (np.ndarray, np.ndarray) -> None
+            nodes["instance_index"][leaf] = K_INVALID_INDEX
+
+        index = self.build(res, poison)
+        self.assertEqual(int(index.mesh_owner_instance[cluster]), -1)
+        self.assertEqual(int(index.mesh_owner_part[cluster]), -1)
+        self.assertEqual(int(index.cluster_space[cluster]), 0)
+
+    def test_a_clean_copy_still_builds_the_same_space_table(self):
+        # type: () -> None
+        res = loaded("D")
+        index = self.build(res)
+        np.testing.assert_array_equal(index.cluster_space, res.hierarchy.cluster_space)
+        np.testing.assert_array_equal(
+            index.mesh_owner_instance, res.hierarchy.mesh_owner_instance
+        )
 
 
 class DepsTest(unittest.TestCase):

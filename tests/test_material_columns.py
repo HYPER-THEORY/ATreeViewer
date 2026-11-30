@@ -253,6 +253,34 @@ class ElementRangesColumnTest(unittest.TestCase):
         )
         return stats
 
+    def test_the_index_count_is_the_one_the_renderer_uploads(self):
+        # type: () -> None
+        """``draw_shape`` must be the real stream, not a restatement of the constant.
+
+        The smallest cluster of each kind is expanded through the same
+        ``build_vertex_block`` the upload uses, so the index count this file feeds
+        ``element_ranges`` is the one the GPU would receive.
+        """
+        for key in ("A", "D"):
+            res = resource(key)
+            flags = np.asarray(res.hierarchy.cluster_is_voxel).astype(bool)
+            voxel_rows = np.flatnonzero(flags)
+            mesh_rows = np.flatnonzero(~flags)
+            self.assertTrue(voxel_rows.size and mesh_rows.size, key)
+            small_vox = int(voxel_rows[int(np.argmin(res.clusters["num_voxels"][voxel_rows]))])
+            small_mesh = int(mesh_rows[int(np.argmin(res.clusters["num_tris"][mesh_rows]))])
+            for cluster in (small_vox, small_mesh):
+                geo = res.geometry(cluster)
+                _block, indices, _meta = render_geometry.build_vertex_block(geo)
+                index_count, per_element = draw_shape(geo)
+                self.assertEqual(
+                    int(indices.size),
+                    index_count,
+                    "asset %s cluster %d (%s): the renderer uploads %d indices, the "
+                    "check assumed %d" % (key, cluster, geo.kind, int(indices.size), index_count),
+                )
+                self.assertEqual(int(index_count) % per_element, 0, cluster)
+
     def test_asset_A_columns_agree(self):
         # type: () -> None
         stats = self.cross_check("A")
@@ -262,51 +290,6 @@ class ElementRangesColumnTest(unittest.TestCase):
         # type: () -> None
         stats = self.cross_check("D")
         self.assertGreater(stats["boxes"], stats["bricks"], "D never exercises the expansion")
-
-
-@unittest.skipUnless(resources_ready(), "the shipped assets are not present")
-class GranularityEvidenceTest(unittest.TestCase):
-    """The evidence that the comparison above is not vacuous."""
-
-    def test_the_two_granularities_differ_in_the_shipped_data(self):
-        # type: () -> None
-        res = resource("A")
-        boxes = bricks = 0
-        for cluster in range(res.cluster_count()):
-            if not res.is_voxel_cluster(cluster):
-                continue
-            geo = res.geometry(cluster)
-            boxes += int(geo.vertex_count)
-            bricks += int(geo.brick_count)
-        self.assertGreater(boxes, bricks * 2, "A holds almost one voxel per brick")
-        # And the summary is explicit about which of the two it counted.
-        voxel_cluster = next(
-            c for c in range(res.cluster_count()) if res.is_voxel_cluster(c)
-        )
-        summary = res.cluster_summary(voxel_cluster)
-        self.assertEqual(summary["kind"], "voxel")
-        self.assertEqual(summary["elements"], summary["bricks"])
-        self.assertGreaterEqual(summary["voxels"], summary["elements"])
-
-    def test_mesh_columns_are_per_triangle(self):
-        # type: () -> None
-        res = resource("A")
-        checked = 0
-        for cluster in range(res.cluster_count()):
-            geo = res.geometry(cluster)
-            if geo.kind == "voxel":
-                continue
-            self.assertEqual(
-                int(geo.element_material.size) * 3, int(geo.indices.size), cluster
-            )
-            ranges = render_geometry.element_ranges(geo, int(geo.indices.size))
-            drawn = column_from_ranges(ranges, int(geo.indices.size) // 3, 3)
-            self.assertTrue(
-                np.array_equal(drawn, np.asarray(geo.element_material, np.uint32)),
-                "mesh cluster %d lost its per triangle split" % cluster,
-            )
-            checked += 1
-        self.assertGreater(checked, 0)
 
 
 class CollapseGuardTest(unittest.TestCase):

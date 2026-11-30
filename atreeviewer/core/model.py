@@ -268,14 +268,34 @@ class HierarchyIndex(object):
             mesh = mesh[valid]
             inst = inst[valid]
             nodes_in = nodes_in[valid]
-            inside = (mesh >= 0) & (mesh < self.cluster_count)
-            mesh = mesh[inside]
-            inst = inst[inside]
-            nodes_in = nodes_in[inside]
+            # Anything that is not the absent marker has to name a real cluster.
+            # Filtering an out of range reference instead would leave the file
+            # loadable with a node that quietly owns no mesh, which is a wrong file
+            # reading as a right one; the voxel path below already refuses the same
+            # contradiction, so both halves of the tree answer the same way.
+            outside = (mesh < 0) | (mesh >= self.cluster_count)
+            if outside.any():
+                bad = int(np.flatnonzero(outside)[0])
+                raise AtreeFormatError(
+                    "node %d references mesh cluster %d, past the cluster count %d"
+                    % (int(nodes_in[bad]), int(mesh[bad]), self.cluster_count)
+                )
+            # The instance slot uses the same absent marker. It is normalised to
+            # -1 here so an owner lookup reports "no instance" instead of the
+            # marker as a very large index, and a number that is neither the
+            # marker nor a real row is refused rather than kept.
+            inst = np.where(inst == int(K_INVALID_INDEX), -1, inst)
+            bad_inst = (inst < -1) | (inst >= len(instances))
+            if bad_inst.any():
+                bad = int(np.flatnonzero(bad_inst)[0])
+                raise AtreeFormatError(
+                    "node %d references instance %d, past the instance count %d"
+                    % (int(nodes_in[bad]), int(inst[bad]), len(instances))
+                )
             owner_instance[mesh] = inst
             owner_node[mesh] = nodes_in
             space[mesh] = 0
-            good_inst = (inst >= 0) & (inst < len(instances))
+            good_inst = inst >= 0
             part = np.full(inst.shape, -1, dtype=np.int64)
             if good_inst.any():
                 part[good_inst] = instances["part_index"][inst[good_inst]].astype(np.int64)

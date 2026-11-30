@@ -518,6 +518,32 @@ def attribute_dtype(stride, has_tangents, has_colors, num_tex_coords, uv_bits=16
     )
 
 
+def _material_name(raw, index):
+    # type: (bytes, int) -> str
+    """One blob entry, refused rather than laundered.
+
+    ``decode(..., "replace")`` turns a corrupt byte into U+FFFD, so the viewer ends
+    up showing a name the file never held and a control character slips into the
+    one line CLI envelope. The bytes are therefore decoded strictly and checked for
+    control characters. A printable non ASCII letter stays legal: it is asset data
+    the UI displays, and the JSON layer escapes it.
+    """
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise AtreeFormatError(
+            "material %d name is not valid UTF-8: %s"
+            % (index, single_line_ascii(exc))
+        ) from None
+    control = [ch for ch in text if ord(ch) < 0x20 or ord(ch) == 0x7F]
+    if control:
+        raise AtreeFormatError(
+            "material %d name contains control characters: %s"
+            % (index, single_line_ascii(repr(text)))
+        )
+    return text
+
+
 def split_material_names(blob, num_materials):
     # type: (np.ndarray, int) -> List[str]
     """NUL terminated names from the material blob, padded to a multiple of 4."""
@@ -530,7 +556,7 @@ def split_material_names(blob, num_materials):
             raise AtreeFormatError(
                 "material table is truncated: name %d has no NUL terminator" % index
             )
-        names.append(data[position:end].decode("utf-8", "replace"))
+        names.append(_material_name(data[position:end], index))
         position = end + 1
     return names
 
