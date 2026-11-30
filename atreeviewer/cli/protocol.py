@@ -33,7 +33,7 @@ COMMANDS: Tuple[Tuple[str, str, str], ...] = (
     ("voxel_backend", "<boxes|compute>", "how voxel clusters are drawn"),
     ("debug", "<layer|all|none> [on|off]", "toggle a debug overlay layer"),
     ("camera", "fit|orbit <dx> <dy>|pan <dx> <dy>|zoom <delta>", "drive the orbit camera"),
-    ("render", "<width> <height> [png_path]", "draw one frame offscreen and measure the pixels"),
+    ("render", "<width> <height> [png_path]", "draw one frame offscreen and measure the pixels; answers with nothing loaded, and the frame is the background gradient"),
     ("material", "list | show <i> | <i> map <bc|normal> <path> | <i> clear_map <bc|normal> | <i> alpha_clip <value> | <i> double_sided <on|off>", "material editing"),
     ("tab", "new <hierarchy|viewport|material> [title] | list | hide <index> | show <index>", "tab model"),
     ("layout", "<tabs|split_h|split_v|grid>", "dock layout mode"),

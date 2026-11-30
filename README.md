@@ -75,7 +75,7 @@ python -m atreeviewer --cli --info         # same facade, one command from argv
 python -m atreeviewer.cli --load assets/yoshino_cherry_01/Tree_Yoshino_Cherry_01_D.atree \
     --json-stdio
 python -m atreeviewer.cli --command "load path/to/tree.atree" --command info
-python -m tests.selftest                   # the whole self test, about 35 seconds
+python -m tests.selftest                   # the whole self test, 44.67 s against a 45 s guard
 ```
 
 Paths may be quoted (`load "C:/some path/tree.atree"`) and several commands may
@@ -128,7 +128,7 @@ always carries a non empty `err`, diagnostics go to stderr and never into stdout
 | `voxel_backend` | `<boxes\|compute>` | how voxel clusters are drawn |
 | `debug` | `<layer\|all\|none> [on\|off]` | toggle a debug overlay layer |
 | `camera` | `fit\|orbit <dx> <dy>\|pan <dx> <dy>\|zoom <delta>` | drive the orbit camera |
-| `render` | `<width> <height> [png_path]` | draw one frame offscreen and measure the pixels |
+| `render` | `<width> <height> [png_path]` | draw one frame offscreen and measure the pixels; answers with nothing loaded, and the frame is the background gradient |
 | `material` | `list \| show <i> \| <i> map <bc\|normal> <path> \| <i> clear_map <bc\|normal> \| <i> alpha_clip <value> \| <i> double_sided <on\|off>` | material editing |
 | `tab` | `new <hierarchy\|viewport\|material> [title] \| list \| hide <index> \| show <index>` | tab model |
 | `layout` | `<tabs\|split_h\|split_v\|grid>` | dock layout mode |
@@ -185,9 +185,12 @@ set instead of a remembered list.
 `render` measures the frame it drew: the reply carries the RGBA block statistics
 (coverage, per row endpoints of the `#bdc3c7` to `#2c3e50` background gradient,
 foreground histogram) so a black or empty draw fails rather than passing. The
-first frame in a process also pays the adapter and shader set-up, about 1.15 s, measured
-again for phase 8 at 1.13 to 1.15 s for a 96x64 frame and a 1280x800 frame in a fresh process
-alike, with 0.06 to 0.08 s for each frame after it.
+first frame in a process also pays the adapter and shader set-up. Re-probed on the final tree with
+`--json-stdio` children, that first `render` command measures 1.95 s at 96x64 and 2.14 to 3.08 s at
+1280x800 with a cold driver cache, and the same command measured 1.13 to 1.15 s in the earlier
+probes of this round taken back to back, when the driver had already built the pipeline: the size
+barely matters, the device state does. Each frame after it costs 0.06 to 0.08 s at 1280x800 (the
+draw itself 0.25 to 0.29 ms) and about 0.002 s at 96x64.
 The histogram step packs each quantized RGB triple into one `int64`
 (`(r << 32) | (g << 16) | b`) and takes the unique rows in one dimension, because
 `numpy.unique(axis=0, return_counts=True)` on that buffer was the only step over
@@ -220,6 +223,31 @@ empty REPL session opens in 0.17 s and stays at zero devices however many verbs 
 an adapter both frame doors answer one line naming the cause (`no wgpu device (a missing driver or
 adapter is a failure, not a skip): RuntimeError: ...`) with no traceback, no png and no renderer,
 which the same class proves by replacing `atreeviewer.render.device.get_device` with a refuser.
+
+The empty session, from this checkout over the same transport, with nothing loaded. Verbatim except
+that the `debug_layers` map, a few trailing keys and the png directory are elided the way the block
+below elides them:
+
+```
+$ python -m atreeviewer.cli --json-stdio
+stats
+{"ok": true, "cmd": "stats", "data": {"backends": {"resource": "none", "camera": "none", "renderer": "wgpu", "channels": "atreeviewer.render.channels", "materials": "core", "python": "3.13.11"}, "loaded": "", "tabs": 0, "selected": [], "loads": 0, "renders": 0, "errors": 0, "metrics": {"frames": null, "last_frame_ms": null, "adapter": null, "geometry_uploads": null, ...}, "session_s": 0.006, ...}, "ms": 5.5088, "err": ""}
+render 1280 800 empty.png
+{"ok": true, "cmd": "render", "data": {"width": 1280, "height": 800, "renderer": "ViewerRenderer", "backend": "wgpu", "asset": null, "items": 0, "gpu_ms": 71.11, "ms": 71.155, "channel": "shade", "vertices": 0, "indices": 0, "geometry_notes": [], "pixels": {"width": 1280, "height": 800, "coverage": 0.0, "covered_pixels": 0, "signature": "47358a2c5d48486d", "foreground_signature": "da39a3ee5e6b4b0d", "foreground_histogram": {}, "top_row_rgb": [189, 195, 199], "bottom_row_rgb": [44, 62, 80], "background_top": [189, 195, 199], "background_bottom": [44, 62, 80], "max_background_deviation": 0, "background_rows": 800, "mean_rgb": [116, 128, 139], "format": "1280x800x4", "source": "renderer"}, "png": ".../empty.png"}, "ms": 3090.5592, "err": ""}
+describe 0
+{"ok": false, "cmd": "describe", "data": {}, "ms": 0.0099, "err": "no asset loaded, run 'load <path>' first"}
+nodes 2
+{"ok": false, "cmd": "nodes", "data": {}, "ms": 0.0042, "err": "no asset loaded, run 'load <path>' first"}
+quit
+{"ok": true, "cmd": "quit", "data": {"bye": true}, "ms": 0.0064, "err": ""}
+```
+
+`stats` proves the posture from the other side: the session answers with `resource: none`, zero
+loads and `frames: null`, and no device has been touched. The `render` line is the first frame the
+process ever draws, so its 3090 ms envelope is the cold device and renderer while the draw itself is
+the 71 ms inside `data`. `47358a2c5d48486d` is the frame signature the suite pins row by row,
+`da39a3ee5e6b4b0d` is `sha1(b"")[:16]`, the hash of no foreground pixel at all, and
+`max_background_deviation: 0` says every one of the 800 rows sits exactly on the contract ramp.
 
 A complete session, with the real replies from this checkout (data truncated):
 
@@ -442,9 +470,9 @@ the same suite with cases removed or added, never the same cases run weaker.
 
 | invocation | items | wall clock |
 |------------|-------|------------|
-| `python -m tests.selftest` (delivered) | 731 pass, 7 skip (0 blocked), 2 fail, 0 error | 43.05 s recorded, of the 45 s budget. Five runs measured 43.05, 44.31, 45.08, 45.20 and 45.66 s, so three of the five are over the guard: the 45.08 s one hit the guard entering `test_ui_docks` and never ran that suite, the 45.20 s one printed all 731 cases and then `the budget was exceeded, this run fails` and exited 3. Known limitations |
-| `python -m tests.selftest --quick` | 713 pass, 13 skip (0 blocked), 2 fail, 0 error | 40.33 s recorded, of the 45 s budget. Exit is not 0 only because of the two failures below; the missing asset evidence itself is stated, which is what exit 4 would be for |
-| `python -m tests.selftest --full` | 736 pass, 0 skip (0 blocked), 1 fail, 3 error | 59.45 s recorded, of the 120 s budget |
+| `python -m tests.selftest` (delivered) | 732 pass, 7 skip (0 blocked), 2 fail, 0 error | 44.67 s recorded (exit 1, for the two cases below), of the 45 s budget. Seven runs taken while this work landed measured 43.05, 44.31, 44.67, 44.95, 45.08, 45.20 and 45.66 s, so three of the seven are over the guard: the 45.08 s one hit the guard entering `test_ui_docks` and never ran that suite, and the 45.20 s and 45.66 s ones printed every case and then `the budget was exceeded, this run fails` without recording the tier. Known limitations |
+| `python -m tests.selftest --quick` | 714 pass, 13 skip (0 blocked), 2 fail, 0 error | 40.97 s recorded, of the 45 s budget. Exit is not 0 only because of the two failures below; the missing asset evidence itself is stated, which is what exit 4 would be for |
+| `python -m tests.selftest --full` | 739 pass, 0 skip (0 blocked), 2 fail, 0 error | 61.81 s recorded, of the 120 s budget |
 
 Every non-green case belongs to `tests/test_ui_app.py` (owner dev3) and is named in Known
 limitations. Two fail in every tier, deterministically, because phase 8 gave the viewport a
@@ -452,11 +480,21 @@ frame to show and they still assert the status line that used to be printed inst
 `TestCanvasLifetimeProbe.test_offscreen_launch_with_canvas_exits_clean` reports
 `AssertionError: 'none' != 'no asset loaded - use File > Load atree, or drop an .atree file here'`,
 and `TestRealAssetLaunch.test_an_untouched_window_reads_as_an_empty_session` reports the same
-assertion with `''` where the hint used to be. Three more error, in `--full` only, with
-`AttributeError: 'TestCanvasLifetimeProbe' object has no attribute 'probe_ok'`, which the phase 8
-dispatch already recorded as dev3's. The timing assertion that used to fail in roughly one
-default run of four passed in all five runs quoted above. No cli, static, core, render, material
-or steps case fails in any tier, and the numbers below are quoted from the recorded 43.05 s run.
+assertion with `''` where the hint used to be. A third dev3 failure mode is latent rather than
+steady: when a probe child prints an `Error in CallLaterThread callback` line,
+`TestCanvasLifetimeProbe` reads `self.probe_ok`, an attribute the class does not define, and the
+case errors with `AttributeError: 'TestCanvasLifetimeProbe' object has no attribute 'probe_ok'`.
+One `--full` run on this tree hit it three times, including in
+`test_canvas_with_real_asset_exits_clean`, and the recorded `--full` run hit it not at all, because
+that branch is only reached when the child already misbehaved. The dispatch recorded both as
+dev3's, and dev4 does not edit that file.
+`TestProcessExitCodes.test_the_forwarded_switches_build_the_window_they_describe` is a fourth case
+in the same file that has nothing to do with the gradient: it waits for the window to report
+`ready`, it passed in all seven default runs above, and it failed with `'running' != 'ready'` in
+one `--quick` re-record and in one `--full` run that was sharing the machine with a second suite.
+The recorded quick and full runs quoted in the table have it passing. No cli,
+static, core, render, material
+or steps case fails in any tier, and the numbers below are quoted from the recorded 44.67 s run.
 
 `--full` now carries its own 120 s guard by default (`FULL_BUDGET_S` in
 `tests/selftest.py`, `--budget` still overrides): the delivered run is what contract 10.8
@@ -473,27 +511,28 @@ The summary itself prints the three tier numbers and the distance between them, 
 case, from `cache/selftest/tier_ledger.json`: every unfiltered run that finishes records
 its own measured seconds per case, and the `tiers` block lists which cases this run did not
 measure together with the seconds the other tier spends on them. A case no recorded run has
-measured prints as `unmeasured`, never as zero (contract 9.5). On the tree above, from one
-ledger written by the runs in that order:
+measured prints as `unmeasured`, never as zero (contract 9.5). On the tree above, from the ledger
+blocks the recorded runs printed:
 
-* `--full` over the delivered run: **7 extra cases, 15.12 s of case time, 16.40 s of wall
+* `--full` over the delivered run: **7 extra cases, 14.85 s of case time, 17.14 s of wall
   clock**, which is the line the delivered run itself prints. The seven, with the seconds the
   recorded full run measured, are
-  `RealAssetTest.test_other_tiers_load` 0.13 s, `TierSweepTest` 0.16 s (all four tiers loaded
+  `RealAssetTest.test_other_tiers_load` 0.13 s, `TierSweepTest` 0.17 s (all four tiers loaded
   and framed through one live CLI session), and five `test_cli_vram_pressure` cases:
-  `FullSelectionPressureTest` 8.78 s, `EvictionChurnSurvivalTest` 2.47 s,
-  `FullSelectionEvictionTest` 2.45 s, and both `UnboundedCacheControlTest` cases (1.11 s and a
+  `FullSelectionPressureTest` 8.64 s, `EvictionChurnSurvivalTest` 2.38 s,
+  `FullSelectionEvictionTest` 2.43 s, and both `UnboundedCacheControlTest` cases (1.10 s and a
   0.00 s assertion). The gap is the sum of those seven, so a run that spends longer on the
-  8.78 s case prints a longer gap. `--full` adds coverage, it
+  8.64 s case prints a longer gap. `--full` adds coverage, it
   does not deepen an assertion: no default case gets a weaker body when `--full` is off.
-* the delivered run over `--quick`: **18 extra cases and 3.65 s of case time** for the current
-  ledger pair (40.33 s quick against 43.05 s delivered, so 2.72 s of wall clock; the wall clock
+* the delivered run over `--quick`: **18 extra cases and 5.04 s of case time** for the current
+  ledger pair (40.97 s quick against the 44.95 s default record that was on disk when that run
+  wrote its block, so 3.98 s of wall clock; the wall clock
   is the noisier of the two numbers, because it also carries the Qt children, and the case-time
   figure is the one that adds up). The 18 are all the shipped asset tier: `RealAssetTest`,
   `FallbackParityTest`, the
   `GuiLinkageTest` window and `TightBudgetPressureTest`. That is what exit code 4 is for. The
   `--quick` run's own block lists the 13 cases it skipped and what each costs in the default
-  tier: 5 of them are real default-tier cases worth 1.64 s, and the other 8 are `--full` cases the
+  tier: 5 of them are real default-tier cases worth 2.96 s, and the other 8 are `--full` cases the
   default tier skips too, so they print as `no recorded default run measures it either` instead
   of being handed seconds.
 
@@ -505,90 +544,114 @@ default cases are inside the cli figure.
 Every dev4 suite is green and no self test row is blocked: no contract member this run
 depends on is still owed. The seven default skips are all tier gates, none is an asset gap
 or a sibling's debt. The recorded default run measured
-43.05 s against the 45 s guard, and five runs taken for this page measured 43.05, 44.31,
-45.08, 45.20 and 45.66 s. Three of the five are over the guard, which is the honest risk on
-this tree, and the 43.05 s run is the one the ledger recorded (Known limitations). The dev3
+44.67 s against the 45 s guard, and seven runs taken while this work landed measured 43.05,
+44.31, 44.67, 44.95, 45.08, 45.20 and 45.66 s. Three of the seven are over the guard, which is the
+honest risk on this tree, and the 44.67 s run is the one the ledger recorded (Known limitations).
+One of those seven, the 44.31 s run, carried a `test_static_rules` matrix failure of dev4's own:
+the README rows had not yet been regenerated from the map after a case moved. That is why the
+requirement matrix above was regenerated from the guard's own helpers (`REQUIREMENT_MAP`,
+`_matrix_row` and `_status_cell`) rather than retyped by hand,
+and no recorded run of the final tree has a non-`test_ui_app` failure. The dev3
 timing assertion that failed in two of the eight runs the previous page recorded passed in all
-five of these. A run whose `ATREEVIEWER_ASSETS`
+seven of these. A run whose `ATREEVIEWER_ASSETS`
 points at an empty directory still passes every row it can (`--suite static`: 50 rules
 across `test_static_checks` and `test_static_rules`, 55 rows with the five step rows, 0 fail)
 and exits **4**, naming the missing tiers and both ways forward, which is the
 negative case `AssetGateTest` proves from the outside.
 
-Per suite, from the 43.05 s delivered run the tier block above prints as `this run`, against
+Per suite, from the 44.67 s delivered run the tier block above prints as `this run`, against
 the contract 10.8 slices this ruling sets:
 
 | suite | items | ms | slice |
 |-------|-------|----|-------|
-| `test_cli_end_to_end` (dev4) | 89 pass, 2 skip | 11964 | cli 16 s |
-| `test_cli_empty_session` (dev4) | 19 pass | 2497 | cli 16 s |
-| `test_cli_vram_pressure` (dev4) | 7 pass, 5 skip | 1459 | cli 16 s |
-| `test_static_rules` (dev4) | 32 pass | 265 | static 3 s |
-| `test_static_checks` (dev4) | 18 pass | 1830 | static 3 s |
-| `test_format_synthetic` (dev4) | 31 pass | 71 | core 4 s |
-| `test_core_format` (dev1) | 121 pass | 2010 | core 4 s |
-| `test_material_columns` (dev1) | 9 pass | 1156 | core 4 s |
-| `test_channels_synthetic` (dev1) | 27 pass | 122 | render 4 s |
-| `test_render_channels` (dev2) | 81 pass | 1223 | render 4 s |
-| `test_render_debug` (dev2) | 45 pass | 1230 | render 4 s |
-| `test_render_voxel` (dev2) | 29 pass | 308 | render 4 s |
-| `test_ui_app` (dev3) | 64 pass, 2 fail | 14164 | ui 16 s |
-| `test_ui_docks` (dev3) | 154 pass | 3096 | ui 16 s |
-| steps, the four assets and the JSON demo | 5 pass | 1494 | steps 2 s |
+| `test_cli_end_to_end` (dev4) | 89 pass, 2 skip | 12915 | cli 16 s |
+| `test_cli_empty_session` (dev4) | 20 pass | 2656 | cli 16 s |
+| `test_cli_vram_pressure` (dev4) | 7 pass, 5 skip | 1484 | cli 16 s |
+| `test_static_rules` (dev4) | 32 pass | 279 | static 3 s |
+| `test_static_checks` (dev4) | 18 pass | 1850 | static 3 s |
+| `test_format_synthetic` (dev4) | 31 pass | 77 | core 4 s |
+| `test_core_format` (dev1) | 121 pass | 2020 | core 4 s |
+| `test_material_columns` (dev1) | 9 pass | 1151 | core 4 s |
+| `test_channels_synthetic` (dev1) | 27 pass | 107 | render 4 s |
+| `test_render_channels` (dev2) | 81 pass | 1276 | render 4 s |
+| `test_render_debug` (dev2) | 45 pass | 1225 | render 4 s |
+| `test_render_voxel` (dev2) | 29 pass | 275 | render 4 s |
+| `test_ui_app` (dev3) | 64 pass, 2 fail | 14492 | ui 16 s |
+| `test_ui_docks` (dev3) | 154 pass | 3203 | ui 16 s |
+| steps, the four assets and the JSON demo | 5 pass | 1479 | steps 2 s |
 
-Against the 10.8 slices on this tree, using that section's own grouping: core 3.24 of 4 s
-(`test_core_format` 2010, `test_material_columns` 1156 and `test_format_synthetic` 71),
-render 2.88 of 4 s, static 2.10 of 3 s, steps 1.49 of 2 s, dev4's cli trio 15.92 s of 16 s,
-and dev3's ui pair 17.26 s against 16 s. `test_material_columns` is now charged to core,
-which is what the ruling means by "core 4", and the cli trio no longer needs a ruling of its
-own: it fits 16 s in the recorded run. Three standalone `--suite cli` runs and two default tier
-runs put the trio at 15.91, 15.92, 15.94, 17.37 and 17.63 s of case time, so the slice holds
-by six hundredths of a second at best and is 1.6 s over it at worst. (The standalone runs print
-17.30 to 18.77 s of wall clock in their `TOTAL` line, about 1.4 s above the sum of the three
-suite timers; the cli figure the ruling charges is the sum of the timers.)
+Against the 10.8 slices on this tree, using that section's own grouping: core 3.25 of 4 s
+(`test_core_format` 2020, `test_material_columns` 1151 and `test_format_synthetic` 77),
+render 2.88 of 4 s, static 2.13 of 3 s, steps 1.48 of 2 s, dev4's cli trio 17.06 s against 16 s,
+and dev3's ui pair 17.70 s against 16 s. `test_material_columns` is now charged to core,
+which is what the ruling means by "core 4", and four of the six groups fit with room to spare.
+The cli trio is the group dev4 owns and it is over the figure in the recorded run. Across the
+seven default-tier runs it summed 15.92, 17.06, 17.23, 17.46, 17.63, 17.69 and 17.82 s, so only the
+fastest run fits 16 s, and the spread is almost entirely `test_cli_end_to_end`: the same 89 cases
+measured 11964 ms in the fastest run and 13861 ms in the slowest default-tier run, while
+`test_cli_empty_session` (2481 to 2656 ms) and `test_cli_vram_pressure` (1459 to 1503 ms) are
+steady. (Three standalone `--suite cli` runs on the final tree, where the 20-case empty-session
+suite is present, summed 16.89, 18.02 and 18.10 s and printed 18.34, 19.46 and 19.54 s of wall clock
+in their `TOTAL` lines; three older standalone runs of the narrower suite summed 15.91, 15.94 and
+17.37 s for 17.30 to 18.77 s of wall clock. The cli figure
+the ruling charges is the sum of the suite timers, not the wall clock, because the wall clock also
+carries interpreter start and synthetic asset preparation.)
 Two facts say where the cli seconds and the whole-tier risk come from. The ruling raised the cli
-figure from 13 s to 16 s and charged the vram-pressure cases there, and phase 8 added the
-19-case empty-session suite on top of that, so the trio is 15.92 s against the 16 s figure.
-Within it `test_cli_end_to_end` fell from 12724 ms to 11964 ms in the same round, because the
+figure from 13 s to 16 s and charged the vram-pressure cases there, and this round added the
+20-case empty-session suite on top of that: its 2656 ms is one cold wgpu device (about 2.5 s in
+process on this machine) plus the frames it draws, in process and on the one shared wire child.
+Within the trio `test_cli_end_to_end` fell from 12724 ms to 11964 ms in one run, because the
 requirement map guard now lives in `test_static_rules` and the two `EnvelopeTest` children it
-used to launch are answered by the empty-session wire child; the new suite's 2497 ms is the 12
-live frames the feature needs. And every process that paints a first frame pays about 1.15 s of
-wgpu device initialisation for it, which the measured cost paragraph below breaks down. That is
-the same reason the ui pair is over its slice: the viewport paints at startup in three dev3
-cases that used to assert it did not.
+used to launch are answered by the empty-session wire child, and it measures 12.9 to 13.9 s in the
+other six default-tier runs and 12.8 to 14.0 s in the three standalone ones. And every process that
+paints a
+first frame pays 2 to 3 s of device and renderer construction inside that one command, which the
+measured cost paragraph below breaks down. That is
+the same reason the ui pair is over its slice: the live window presents a frame when it opens, and
+two of dev3's cases still assert the posture this round replaced (Known limitations).
 
 Requirement 8.2 asks for the default self test under 60 s. The recorded delivered run is
-43.05 s, so **16.95 s of margin**; the five runs taken for this page land at 14.34 to 16.95 s
-of margin under the 60 s requirement, and the 45 s contract 10.8 guard sits inside that margin.
-`--full` measures 59.45 s of its own 120 s budget. The margin is under 21 s, and the reason is arithmetic, not noise: the
-10.8 slices sum to exactly 45 s, so a tier that spends its budget as the ruling allows measures
-at the guard, not 21 s below it. The two slices at risk are named above: the cli trio is 15.92 s
-in the recorded run and 17.63 s in the run that stopped at the guard, and the ui pair is 1.26 to
-1.44 s over its figure in files this branch does not own.
+44.67 s, so **15.33 s of margin**; the seven runs taken while this work landed land at 14.34 to
+16.95 s of margin under the 60 s requirement, and the 45 s contract 10.8 guard sits inside that
+margin. `--full` runs against its own 120 s budget and is quoted in the tier table above. The
+margin is under the 21 s the slice ruling anticipated, and the reason is arithmetic, not noise: the
+10.8 slices sum to exactly the 45 s guard, so the guard is what a run bumps into long before 60 s
+does. A run that leaves 1.95 s of slice room, as the fastest did, prints 16.95 s of margin; a run
+that spends the whole budget prints 14.34 s and does not record its tier. The two slices at risk
+are named above: the cli trio is 17.06 s in the recorded run and 17.82 s in the slowest, and the
+ui pair is 1.22 to 1.70 s over its figure in files this branch does not own.
 
-The measured cost of a first frame is this machine's, not the tier's: an idle CLI child costs
-0.17 s to start, its **first frame in a fresh process costs 1.15 s whatever its size or whether
-an asset is loaded** (a 96x64 frame and a 1280x800 frame both measure 1.15 s), each later
-1280x800 frame costs 0.06 to 0.08 s, and a `load` costs 0.15 s. In process, a cold
-`get_device()` measures about 2.5 s and a renderer built on a warm device 0.35 s. So the cost
+The measured cost of a frame is this machine's, not the tier's, and it was re-probed on the final
+tree: an idle CLI child costs 0.17 s to start, and the **first `render` command in a fresh child
+costs 1.95 to 3.08 s**, because that command is where the device and the renderer are built (2144 ms
+for a 1280x800 png and 1952 ms for a 96x64 png in one pair of probes, 3078 ms for a 1280x800 png in
+another). The draw inside that command is 69 to 72 ms at either size; a *later* 1280x800 `render`
+costs 65 to 75 ms of command time and 0.25 to 0.29 ms of draw, and a later 96x64 one 2.1 to 2.4 ms.
+In process, a cold `get_device()` measures 2.60 s, a warm one 0.0000 s, and a
+`HeadlessController()` built before any frame 0.068 s with no device at all, while the first
+`render_to_target(1280, 800)` on that warm device costs 0.482 s and the second 0.056 s. A synthetic
+`load` costs 10 ms. So the cost
 driver is the device, not the pixels, and the seconds phase 8 added are the frames the product
-started painting. The measured deltas, case by case: dev4's own
-`GuiLinkageTest.test_offscreen_window_starts_loads_and_closes` went from 0.44 s to 1793 ms
-because the offscreen window now paints at startup instead of reporting an empty canvas, the
-three empty window cases in dev3's `tests/test_ui_app.py` together gained 3.36 s for the same
-reason, and `test_cli_empty_session` is 2497 ms of new evidence, 12 live frames drawn in child
-processes that each pay the 1.15 s once.
+started painting. The measured deltas, case by case, from the recorded run: dev4's own
+`GuiLinkageTest.test_offscreen_window_starts_loads_and_closes` is bimodal, 433 and 478 ms in two
+runs and 1760 to 1770 ms in three, because the offscreen window now paints at startup and the case
+only pays the frame when it lands inside its own wait; the four
+live window cases in dev3's `TestProcessExitCodes` are 6.75 s of the ui pair, each one a real Qt
+child whose viewport presents a frame before the window closes (the two dev3 assertions in Known
+limitations are that presentation being seen), and `test_cli_empty_session` is 2656 ms of new
+evidence: three in-process controllers and one live CLI child, all drawing the empty frame through
+the single device the process caches.
 
 Contract 10.8 says the owner trims setup and child process cost rather than assertions, so
 the candidates are named and measured. Two are in dev4's own files and one belongs to dev2:
 
-* `GuiLinkageTest.test_present_application_shell_starts_and_closes` (1.69 s) and
-  `GuiLinkageTest.test_exit_after_bounds_the_live_shell` (1.64 s) each launch a real Qt
-  child. Merging them into one child that answers both questions saves about 1.6 s, and the
+* `GuiLinkageTest.test_present_application_shell_starts_and_closes` (1716 ms) and
+  `GuiLinkageTest.test_exit_after_bounds_the_live_shell` (1779 ms) each launch a real Qt
+  child. Merging them into one child that answers both questions saves about 1.7 s, and the
   file is dev4's; dev4 did not take it, because those two cases are two independent live
   launches of the shell and of its exit code, and collapsing them is a pooling ruling the owner
   of 10.8 should make rather than one dev4 assumes at delivery;
-* `RealAssetTest.test_selection_of_real_nodes_renders` (1.44 s) is the first case to select
+* `RealAssetTest.test_selection_of_real_nodes_renders` (1474 ms) is the first case to select
   shipped asset nodes in a live child, and it is the whole of the row 4.2 evidence, in a dev4
   file. Cutting it would be cutting an assertion, which 10.8 does not allow;
 * the 1.15 s per-process device initialisation is dev2's `get_device` path. A device pool shared
@@ -598,12 +661,14 @@ the candidates are named and measured. Two are in dev4's own files and one belon
 What dev4 already did for the clock is move the requirement map guard out of the cli tier
 into `test_static_rules`, and fold the two `EnvelopeTest` children that used to answer the
 state verbs and the reply envelope into the empty-session wire conversation, which is why
-`test_cli_end_to_end` measures 11964 ms in the recorded run where the previous round measured
-12724 ms for a narrower suite, while the evidence went from six replies to twenty nine. The
-static tier pays 0.27 s (265 ms in `test_static_rules`, 32 rules) instead of the 0.7 s of cli
+`test_cli_end_to_end` measured 11964 ms in the fastest run of this round where the previous round
+measured 12724 ms for a narrower suite, while the evidence went from six replies to twenty nine. The
+static tier pays 0.28 s (279 ms in `test_static_rules`, 32 rules, 267 to 303 ms across the runs of
+this round) instead of the 0.7 s of cli
 time the guard used to cost, because the guard parses each source once and walks each function
 body instead of reparsing it per assertion. The suites are pooled anyway: a fresh CLI child costs
-0.17 s and its first frame 1.15 s, and 12 of the new suite's frames live in three children.
+0.17 s and its first frame 1.15 s, and the new suite keeps its whole live conversation in one
+child.
 Every GUI child sets `ATREEVIEWER_GUI_EXIT_AFTER_MS` and waits
 at most 15 s, which is contract 10.7's rule against a hung subprocess. The exit codes,
 including the `4` for a run with no shipped asset evidence and the `3` for a run that stops
@@ -615,28 +680,29 @@ seconds the delivered run's `tiers` block prints as the cases it does not measur
 `test_other_tiers_load` decodes A, B and C in process and compares instance, node and
 cluster counts (0.13 s);
 `TierSweepTest` loads all four tiers through the live CLI session, cross checks `info`
-against `nodes` and draws a 128 px frame on each (0.16 s; measured loads 59.8, 58.0, 15.6
-and 11.8 ms for A, B, C and D over 1237, 843, 639 and 167 clusters, coverage 0.04327,
+against `nodes` and draws a 128 px frame on each (0.17 s; measured loads 57.6, 60.3, 16.6
+and 8.8 ms for A, B, C and D over 1237, 843, 639 and 167 clusters, coverage 0.04327,
 0.03687, 0.05994 and 0.05652);
 `FullSelectionPressureTest` selects all 2361 nodes of tier A on the shipped 1 GiB cache
 budget, which today ends in a stated refusal at 1009.5 MiB live and 354
-evictions, then proves the session still draws (8.78 s); `FullSelectionEvictionTest` selects
+evictions, then proves the session still draws (8.64 s, of which the pressuring frame itself is
+8.11 s); `FullSelectionEvictionTest` selects
 all 291 nodes of tier D under a 2 MiB ceiling and asserts the eviction counters and the
-gradient after the clear (2.45 s, 291 uploads, 290 evictions, 900.5 MiB retired, the pressuring
+gradient after the clear (2.43 s, 291 uploads, 290 evictions, 900.5 MiB retired, the pressuring
 frame covering 0.07092);
 `EvictionChurnSurvivalTest` rotates 24 node windows over
-12 frames under a 256 KiB ceiling (2.47 s, 287 evictions and 911.5 MiB retired in that run,
-no refusal, the child exiting 0); `UnboundedCacheControlTest` is the negative control in two parts, a
+12 frames under a 256 KiB ceiling (2.38 s, 288 uploads, 287 evictions and 911.5 MiB retired in
+that run, no refusal, the child exiting 0); `UnboundedCacheControlTest` is the negative control in two parts, a
 cache with `ATREEVIEWER_GPU_CACHE_BYTES=-1` that grows to 5.2 MiB over 8 entries and retires
 nothing, and a repeat of the same unchanged selection that is served from those entries
-(`geometry_cache_hits` 16 against 8 uploads), together 1.11 s. The name therefore means "the
+(`geometry_cache_hits` 16 against 8 uploads), together 1.10 s. The name therefore means "the
 expensive tiers", not "deeper assertions", and the delivered default run keeps every claim it
 makes provable inside its guard: the select-all eviction case stays in `--full` because its
-2.45 s would take dev4's cli trio from 15.92 s to 18.37 s against a 16 s allocation, and the
+2.43 s would take dev4's cli trio from 17.06 s to 19.49 s against a 16 s allocation, and the
 default tier keeps `TightBudgetPressureTest`, which asserts the same three things (nonzero
 `geometry_evictions` and `geometry_evicted_bytes`, a correct frame, and the gradient after the
 selection is cleared) over 8 nodes at a 4 MiB ceiling and accounts for 1.17 s of the
-pressure suite's 1.46 s in the recorded default run. `--quick` never reads the
+pressure suite's 1.48 s in the recorded default run. `--quick` never reads the
 shipped assets.
 Suites are plain `unittest`, pytest is not used anywhere
 (`tests/test_static_checks.py` fails the build if it comes back).
@@ -787,14 +853,15 @@ blocked assertions. What is left is outside files dev4 owns.
   `render` and `render_to_target` now answer with nothing loaded (contract 10.20). It replaced
   that with three stale dev3 expectations, which dev4 does not edit:
   `TestCanvasLifetimeProbe.test_offscreen_launch_with_canvas_exits_clean` fails in every tier
-  (`FAIL 1.1` to `FAIL 1.2`) asserting `AssertionError: 'none' != 'no asset loaded - use File >
+  (`FAIL 1.1` to `FAIL 1.4`) asserting `AssertionError: 'none' != 'no asset loaded - use File >
   Load atree, or drop an .atree file here'`, and
   `TestRealAssetLaunch.test_an_untouched_window_reads_as_an_empty_session` fails in every tier
-  (`FAIL 77.9` to `FAIL 78.4`) with the same assertion against `''`. Both read the status hint
+  (`FAIL 77.9` to `FAIL 81.3`) with the same assertion against `''`. Both read the status hint
   `atreeviewer/ui/status_text.py:28` publishes for a session that has no frame, and the session
-  now has one: the same run's own probe prints `{'frames': 1, 'last_ms': 0.332, 'idle': False,
-  'pump': True, 'channel': 'shade', 'items': 0, 'canvas': 'QRenderWidget', 'canvas_error': ''}`,
-  which is an untouched window presenting one frame of nothing drawn. The third is
+  now has one: that case's own probe line prints `'frames': 1, 'idle': False, 'pump': True,
+  'channel': 'shade', 'items': 0, 'canvas': 'QRenderWidget', 'canvas_error': ''` in every run
+  measured for this page (`last_ms` 0.253 to 0.429), which is an untouched window presenting one
+  frame of nothing drawn. The third is
   `AttributeError: 'TestCanvasLifetimeProbe' object has no attribute 'probe_ok'` in three
   `--full` cases (`test_canvas_with_real_asset_exits_clean` 2320.2 ms,
   `test_closing_the_viewport_tab_releases_the_renderer_and_exits_clean` 0.8 ms,
@@ -811,23 +878,27 @@ blocked assertions. What is left is outside files dev4 owns.
   made it, or the comparison needs a size gate. dev4 ran the tool to read its output and does not
   edit it.
 * The delivered tier is now the tight one, and dev4 says so rather than quoting only the run
-  that fits: five default runs measured 43.05, 44.31, 45.08, 45.20 and 45.66 s against the 45 s
-  contract 10.8 guard. Two finished under it, and the three that did not are all honest: the
-  45.08 s run printed `BUDGET EXCEEDED: selftest budget 45.0s exceeded while running suite
-  test_ui_docks`, never ran that suite, exited 3 and refused to record its tier; the 45.20 s run
-  printed all 731 cases, `the budget was exceeded, this run fails`, and exited 3; the 45.66 s run
-  is the pre-fix shape of the same problem, where `steps demo` failed with
+  that fits: seven default runs measured 43.05, 44.31, 44.67, 44.95, 45.08, 45.20 and 45.66 s against
+  the 45 s contract 10.8 guard. Four fit and three did not, and the three that did not are all
+  honest: the 45.08 s run printed `BUDGET EXCEEDED: selftest budget 45.0s exceeded while running
+  suite test_ui_docks`, never ran that suite, exited 3 and refused to record its tier; the 45.20 s
+  run printed all 731 cases, `the budget was exceeded, this run fails`, and exited 3; the 45.66 s
+  run is the pre-fix shape of the same problem, where `steps demo` failed with
   `ReplyError: no reply to 'render 64 64 ...' within 0.6s` because the per line wait was clamped
   by the tier's remaining seconds, which this round fixed by giving the demo child its own
-  `DEMO_CHILD_BUDGET_S` (the two later runs pass the demo at 1456 and 1483 ms). The case outcomes
-  are otherwise deterministic: 731 pass with the same two dev3 failures every time. The async
-  timing case named in the bullet above failed in two of the eight pre-phase-8 runs and passed in
-  all five of these. What has no headroom is the guard, because the phase 8 slice figures sum to
-  exactly 45 s while the two groups at the top of the range (cli 15.92 to 17.63 s of 16, ui 17.26
-  to 17.44 s of 16) measure at or over their own figures on this machine. Either the guard gains
-  a few seconds of slack, still inside the 60 s of requirement 8.2, or the painting processes in
-  those two groups are pooled; dev4 does not own the ui suites and does not cut an assertion to
-  make a clock.
+  `DEMO_CHILD_BUDGET_S` (the four later runs that reached the steps group pass the demo at 1439,
+  1454, 1468 and 1483 ms, and the 45.08 s run never reached it). The case
+  outcomes are otherwise deterministic: 732 pass, 7 skip and the same two dev3 failures in every
+  run of the final tree, and `--suite cli` reports 121 pass, 0 fail, 0 error, 7 skip in each of its
+  three runs. The async timing case named in the bullet
+  above failed in two of the eight pre-phase-8 runs, passed in all seven default runs of this
+  round, and failed once in the two `--quick` re-records. What has no
+  headroom is the guard, because the phase 8 slice figures sum to exactly 45 s while the two
+  groups at the top of the range (cli 15.92 to 17.82 s of 16, ui 17.22 to 17.70 s of 16) measure
+  over their own figures in the runs recorded for this page. Either the guard gains a few seconds
+  of slack, still inside the 60 s of requirement 8.2, or the painting processes in those two
+  groups are pooled; dev4 does not own the ui suites and does not cut an assertion to make a
+  clock.
 * Everything contract 10 froze on the render side has landed and is measured rather
   than skipped: `set_voxel_backend`, `set_debug_layers` with its source and
   selection, `attach_target` and `detach_target`, and the iterable `MaterialTable`
