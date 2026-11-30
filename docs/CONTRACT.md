@@ -1509,3 +1509,105 @@ it. What is not: the wall clock of the delivered tier on a machine that is runni
 is above the internal 45 s guard, so any timing figure quoted from this tree from now on has to
 name its load, and the load-stated run output dev4 is asked for in phase 14 is not delivered
 yet.
+
+## 10.31 Phase 14 is merged; every delivered second names its condition, and the guard is still the defect worth fixing
+
+`dev/4` merged into `main` as a fast-forward: the merge base of the two was `e5ac3f7`, which was
+already main's head, so no rebase and no merge commit was needed and main is now `cb53207`. The
+merge surface is five files, 943 insertions and 167 deletions (`README.md`, `tests/harness.py`
++143, `tests/selftest.py` +90/-6, `tests/test_cli_end_to_end.py` +164, `tests/test_static_rules.py`
++158). `git diff --name-status main..dev/4` before the merge listed all five as modifications and
+nothing else: `atreeviewer/**`, `tools/visual_acceptance.py`, `docs/CONTRACT.md` and every dev1,
+dev2 and dev3 file are untouched, which is the ownership boundary 10.30 dispatched phase 14 inside.
+
+The 167 deletions are README prose re-based onto the new record, and the six deleted lines in the
+implementation commit `4a5ee27` are all of the deletions in code. I read every one of them: the old
+`record_tier` signature line, its docstring first line, the `marker = " <- an earlier complete ..."`
+format string, the tier-line format string, and the two call sites `record_tier(...)` and
+`tier_report(...)`. Every one is a signature, docstring or format line replaced by a wider version
+of itself. No assertion body, no case and no gate was removed, which is what 10.30 required of the
+phase and what a 549/-6 diff cannot show by itself.
+
+Reconciled against the artifacts rather than the report, in dev4's worktree:
+
+- The witness is real and is stored. `cache/selftest/tier_ledger.json` carries a `witness` object on
+  all three tiers (`default` 42.80 s at 1.06x recorded 14:33:59Z, `quick` 35.29 s at 1.01x, `full`
+  66.22 s at 1.04x), all four fields the design claims are present (`median_ms`, `worst_ms`,
+  `cpu_ratio`, `truncated: false`) and the same `digest` 1319235584 in all three, so the workload
+  actually ran and is deterministic.
+- The quoted lines exist in the quoted logs. `p14_q2.txt` prints `load witness 1.06x stall (cpu ratio
+  1.10x, 40 bursts of 20000 iters, median 1.708 ms worst 1.816 ms, wall 68.5 ms ...)` above
+  `TOTAL 775 pass, 0 fail, 0 error, 7 skip (0 blocked) in 42.80s of the 45s budget`; `p14_q1.txt`
+  the 41.73 s sibling; `p14_quick.txt` 757/35.29 s; `p14_full.txt` and `p14_full_rc.txt` 782/66.22 s
+  at exit 0; `p14_loaded_run1.txt` 6.22x and `p14_mild.txt` 1.75x with `TOTAL 4 pass ... in 45.86s
+  of the 45s budget`. Case counts moved 763 -> 775, 745 -> 757, 770 -> 782, i.e. the twelve new
+  cases (7 `LoadWitnessTest` + 5 wiring rules) and nothing else.
+- The negative probes were run, not described. `p14_negprobe_constant.txt` breaks the workload and
+  turns 2 cases red; `p14_negprobe_missing.txt` removes the reading and turns 5 red including
+  `test_the_witness_is_wired_to_the_record_it_prints`; `p14_negprobe_static.txt` removes the
+  keyword from the record call and fails the static rule with `'witness' not found in {'budget_s'}`;
+  `p14_restored_green.txt` is 44 pass OK afterwards and `p14_gate_witness.txt` is the 7-case class
+  green. The gate is discriminating, which is the 10.23 rule.
+- The ladder is not monotone, and dev4 said so instead of smoothing it: `p14_ladder.txt` reads 1.75x
+  at two competitors but 1.27x and 1.30x at eight. A band that cannot rank load linearly cannot
+  certify it, so the band labels a reading and changes no measured second. That is the shape 10.30
+  asked for, and it is why the witness is admissible as condition-reporting and not as a gate.
+
+Verified by me on the merged tree, with the 3.13 interpreter (10.30 records why `python` and
+`py -3` are both unusable on this box): ASCII check 81 files clean, 3.10 parse check 66 files
+clean, the static pair `--suite static_rules --suite static_checks` 60 pass, 0 fail, 0 error, 0 skip
+in 4.57 s at a 1.07x witness, and the delivered tier `python -m tests.selftest` **775 pass, 0 fail,
+0 error, 7 skip (0 blocked) in 40.32 s of the 45 s budget, exit 0** at a 1.45x witness (median
+1.651 ms, worst 2.392 ms, 40 bursts, cpu ratio 1.10x). The witness line printed above the first case
+and the tier row carried it into the ledger (`default` re-recorded 15:14:24Z with the witness
+attached), which is the acceptance behavior phase 14 promised and the first time the mechanism has
+been observed on main rather than in a worktree. Grouped by the 10.8 slices, this run is core 2.49
+of 4 s, render 3.24 of 4 s, ui 9.41 of 11 s, the dev4 cli trio 19.44 of 20 s, static 2.70 of 3 s and
+steps 1.10 of 3 s, with the fourteen suite timers summing to 38.39 s of the 40.32 s wall. One harness
+detail worth recording so nobody misreads it: `--suite a,b` as a single argument matches nothing and
+exits 2 with `no suite matched`, because `--suite` appends and discovery treats each value as a
+substring; the flags are repeated, not comma-joined. Exit 2 is usage, not failure.
+
+Two rulings follow from the record.
+
+First, the cli trio is not re-cut. dev4's two finished runs put it at 21.07 s and 21.84 s of a 20 s
+slice, the six finished phase 13 runs at 20.25 to 22.53 s, and the merged tree measured it at 19.44 s
+*above* dev4's quiet readings, at a 1.45x witness rather than a 1.06x one. So the group is not over
+its slice because the machine is loaded; it is over its slice because it sits on the slice, and the
+same cost moves 2.4 s with nothing but child-process scheduling. 10.8's rule for an owner is to trim
+setup and child-process cost and not to spend the freed seconds on a re-cut, and dev4 followed it:
+the phase reported the number and asked for nothing. Phase 15 therefore dispatches the trim, with a
+measured before and after, and the slice stays 20 s.
+
+Second, the spot sample is not enough and that is a delivered finding, not a defect in the delivery.
+`p14_final_quiet.txt` and `p14_final_quiet2.txt` read 1.07x and 1.04x, both inside the 1.60 band, and
+still stopped at the guard at 45.26 s and 46.46 s with no case failed; their own prefix timers show
+why (core 4.74 s and 5.02 s of 4 s, static 3.57 s and 4.51 s of 3 s, the trio 21.65 s and 25.41 s of
+20 s). A sample taken before the first child process exists cannot describe a machine that becomes
+busy halfway through a run, so it cannot separate "the tree got slower" from "something started",
+which is the only question the guard trips on. Reading the inflation per suite is a workaround that
+costs a table, not a signal. Phase 15 dispatches the missing half: a second witness sample taken when
+the run ends and, specifically, when the guard trips, so a stopped run prints the condition it was
+actually cut off under. The band stays descriptive. It must not become a veto, an automatic retry or
+a reason to skip, because 10.30's other ruling still stands: the guard is our own number, requirement
+8.2's is 60 s, and this tree's worst observed default run is 46.46 s.
+
+Dispatched for phase 15, three owners, disjoint file sets, no member edits `README.md` except dev4:
+dev4 owns `tests/harness.py`, `tests/selftest.py`, its own three cli suites and `test_static_rules.py`
+plus the record page, and carries both items above; dev1 owns the `_fallback.py` name decoding bookkeeping
+10.24 accepted, which still launders bytes through `decode("ascii", "replace")` at `_fallback.py:292`
+and `_fallback.py:336` that the production reader refuses, and must show a discriminating test for
+each refusal; dev3 owns the `TestProcessExitCodes` timing risk at `tests/test_ui_app.py:4728`, which is
+to be made bounded on a real signal rather than a wall-clock assumption, with no weakened assertion and
+no skip. dev1 and dev3 do not touch `README.md` or the harness; the sentences their work needs on the
+record page come back in their reports and I write them after merge, so the three trees cannot collide.
+Each worktree starts from `main` by fast-forward: all four branches are fully contained in main
+(branch-ahead counts are 0, 0, 0, 0) and all four trees are clean, so `git merge --ff-only main` inside
+each worktree is the whole setup step.
+
+What is verified: phase 14 is merged, the merged tree is green at 775 cases with the delivered tier
+finishing in 40.32 s under its own guard, and every tier second on the record page now names the
+condition it was measured under, with that condition reproducible from the logs. What is not: the
+trio still has no headroom against its slice, a run whose machine becomes busy mid-run still prints
+a quiet band above its own stop, and the whole record is one platform, one GPU and one developer
+desktop with the product window open in the background of some of it.
