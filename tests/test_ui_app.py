@@ -184,9 +184,12 @@ CHILD_LIFETIME_S = 25.0
 #: logs exactly this.  The reproduction needs no ATreeViewer object at all: a bare
 #: ``QApplication``, ``from rendercanvas.qt import loop``, ``loop._ensure_initialized()``,
 #: ``loop.call_later(0.35, cb)``, then ``shiboken6.delete(loop._caller)`` and spin the Qt
-#: loop for a second, which prints this line and drops the callback.  It lands while the
-#: process is already leaving, so no in-test wait can see it either -- what our own close
-#: path owes is pinned by
+#: loop for a second, which prints this line and drops the callback.  The child sees it at
+#: interpreter teardown, when no in-test wait can catch it, but the same demolition is
+#: reproducible while the test process is alive:
+#: :meth:`TestCanvasTeardownOrder.test_the_exit_race_reproduces_inside_rendercanvas_alone`
+#: does exactly that and asserts the record, the dropped callback and the recovery.  What our
+#: own close path owes is pinned by
 #: :meth:`TestCanvasTeardownOrder.test_the_close_path_makes_rendercanvas_log_nothing`.
 #: The assertion below excuses this exact text, and only after the child's own
 #: ``probe_ok`` marker, so a real error cannot hide behind it.
@@ -2409,6 +2412,127 @@ class TestCanvasTeardownOrder(unittest.TestCase):
                          "the close path made rendercanvas log: %r" % captured)
         self.assertFalse(shiboken6.isValid(canvas))
         self.assertTrue(tab.is_disposed())
+
+    def test_the_exit_race_reproduces_inside_rendercanvas_alone(self):
+        """In-process reproduction: the owner is the library's, and nothing of ours is near it.
+
+        Four facts, each one asserted rather than narrated:
+
+        * the owner is ``rendercanvas.qt.QtLoop._caller`` -- a ``CallerHelper`` QObject that
+          ``qt.py:293`` creates with no parent, so nothing in this repository owns its
+          lifetime and Qt cannot delete it with a widget;
+        * the callback is the runnable that ``QtLoop._rc_call_later`` handed to the process
+          wide ``CallLaterThread`` (``core/loop.py:569``), which hops it back onto the Qt
+          thread by emitting ``_caller.call`` (``qt.py:333``) -- a queued wake-up, not a
+          frame and not a widget;
+        * the record comes from the library's own logger, so the module that must change is
+          ``rendercanvas`` (guard the emit, or keep the helper alive while a callback is
+          queued).  It is a site-packages dependency: no file of this repository, and no
+          branch of any team member, is where that fix lives;
+        * deleting the receiver while a wake-up is in flight loses the callback silently --
+          ``ran`` stays empty -- and prints the line, which is the whole complaint.
+
+        The demolition is done on a throwaway twin installed for the duration of the case, so
+        the shared loop's own receiver is never harmed and is restored unconditionally; the
+        last two assertions show the loop still delivers afterwards.  Nothing here touches
+        ``sys.stderr`` or filters a logger: the record is caught by a handler registered for
+        this case only, so the message keeps reaching the console everywhere else.
+        """
+        import shiboken6
+        from rendercanvas import qt as rc_qt
+        from rendercanvas.qt import loop as rc_loop
+
+        if not getattr(rc_loop, "_use_call_later_via_thread", False):
+            self.skipTest("this rendercanvas does not wake a CallLaterThread, so the "
+                          "documented race cannot occur here")
+        # Idempotent, and the same call the first canvas makes, so the case stands on its own
+        # whatever ran before it.
+        rc_loop._ensure_initialized()
+        real = getattr(rc_loop, "_caller", None)
+        self.assertIsNotNone(real, "the Qt loop has no CallerHelper to attribute the race "
+                                   "to: rendercanvas changed its call_later route")
+        self.assertIsInstance(real, rc_qt.CallerHelper)
+        self.assertIsNone(real.parent(), "a parented receiver would be owned by Qt, and the "
+                                         "defect would be ours to fix in ui/**")
+        self.addCleanup(setattr, rc_loop, "_caller", real)
+
+        line = "WARNING " + RC_EXIT_RACE
+        captured = []
+
+        class _Grab(logging.Handler):
+            def emit(self, record):
+                captured.append("%s %s" % (record.levelname, record.getMessage()))
+
+        logger = logging.getLogger("rendercanvas")
+        handler = _Grab()
+        logger.addHandler(handler)
+        probe = rc_qt.CallerHelper()
+        ran = []
+        try:
+            rc_loop._caller = probe
+            rc_loop.call_later(0.02, lambda: ran.append(1))
+            shiboken6.delete(probe)
+            _settle_pump(QApplication, 110.0)
+        finally:
+            logger.removeHandler(handler)
+            rc_loop._caller = real
+        self.assertEqual(ran, [], "the callback ran, so nothing was dropped and this "
+                                  "reproduction would prove nothing")
+        # The shared loop can still be carrying wake-ups queued by the cases before this one,
+        # and they fail the same way, so the count is not pinned -- the text is.  Anything the
+        # library logs here besides the documented line has to be a new problem.
+        self.assertIn(line, captured, "deleting the caller did not produce the recorded "
+                                      "line: %r" % (captured,))
+        self.assertEqual(set(captured), {line}, "unexpected rendercanvas records: %r"
+                                                % (captured,))
+        # And the loop is usable again afterwards, which is the point of running this here
+        # rather than in a child process.
+        after = []
+        rc_loop.call_later(0.02, lambda: after.append(1))
+        _settle_pump(QApplication, 90.0)
+        self.assertEqual(after, [1], "the shared loop stopped delivering callbacks")
+        self.assertTrue(shiboken6.isValid(real),
+                        "the loop's own receiver did not survive the case")
+
+    def test_the_race_is_reported_not_hushed(self):
+        """CONTRACT.md 10.19: naming the line is not the same as hiding it.
+
+        The suite now reproduces the exit race, which makes it tempting to make the line stop
+        appearing.  Two things keep that honest: no module under ``atreeviewer/`` may install
+        a stderr shim, a logging filter or a warnings filter, and the record must still be on
+        its way to the process' real standard error.  If a later change raises the level above
+        WARNING or reroutes the stream, this case fails -- so the fix has to land in
+        ``rendercanvas``, not in our test output.
+        """
+        package = os.path.join(_PKG_ROOT, "atreeviewer")
+        installed = []
+        for root, dirs, files in os.walk(package):
+            dirs[:] = [d for d in dirs if d != "__pycache__"]
+            for name in files:
+                if not name.endswith(".py"):
+                    continue
+                path = os.path.join(root, name)
+                with open(path, "r", encoding="utf-8") as handle:
+                    source = handle.read()
+                for banned in ("sys.stderr =", "addFilter(", "logging.Filter",
+                               "filterwarnings", "setLogRecordFactory"):
+                    if banned in source:
+                        installed.append("%s installs %s" % (
+                            os.path.relpath(path, _PKG_ROOT), banned))
+        self.assertEqual(installed, [], installed)
+        logger = logging.getLogger("rendercanvas")
+        self.assertTrue(logger.isEnabledFor(logging.WARNING),
+                        "a WARNING from rendercanvas no longer escapes, so the exit race is "
+                        "being silenced here instead of reported upstream")
+        self.assertTrue(logger.propagate,
+                        "the rendercanvas logger stopped propagating")
+        self.assertIs(sys.stderr, sys.__stderr__,
+                      "stderr has been replaced while the suite runs, which is exactly how a "
+                      "filter would hide the race")
+        routes = [handler for handler in logging.getLogger().handlers
+                  if getattr(handler, "stream", None) is sys.stderr]
+        self.assertTrue(routes or getattr(logging.lastResort, "stream", None) is sys.stderr,
+                        "nothing routes logging to the real stderr any more")
 
     def test_a_controller_owned_renderer_is_released_but_not_disposed(self):
         """Section 10.2 keeps the renderer controller owned: the tab must not kill it.
