@@ -4608,14 +4608,23 @@ class TestCanvasLifetimeProbe(unittest.TestCase):
 _LOAD_SENTINEL = "forwarded_switch_probe.atree"
 
 
-#: Unattended auto-close for the forwarded switch child.  ``app.UNATTENDED_EXIT_MS`` is 350 ms,
-#: which is sized for a launch that draws nothing -- and since CONTRACT.md 10.22 that is no
-#: longer what a bare launch does: an empty session now builds the device and presents a frame
-#: before any asset arrives, and this suite starts its children together, so a 350 ms window can
-#: end while the ``--load`` worker is still running.  The gate below wants the adopted asset, so
-#: the window is widened to what a cold launch plus a decode needs, inside ``AUTO_EXIT_MAX_MS``
-#: (5000) and far inside the 15 s a GUI child is allowed (section 10.7).
-_SWITCH_CHILD_EXIT_MS = "1200"
+#: How the forwarded switch child decides it is done: it watches the ``--load`` it forwarded
+#: reach a terminal phase and closes on the first event loop turn that reports one.  A fixed
+#: wall clock window cannot carry this gate.  ``app.UNATTENDED_EXIT_MS`` is 350 ms, sized for a
+#: launch that draws nothing, and since CONTRACT.md 10.22 a bare launch builds a device and
+#: presents a frame before the asset arrives -- so the clock ended the run while the worker was
+#: still decoding (measured standing alone with a 1200 ms window: ``load_phase running``,
+#: ``graph_nodes 0``).  The product's documented auto exit stays as the backstop at
+#: ``app.AUTO_EXIT_MAX_MS`` (5000 ms; section 10.7 gives a GUI child 15 s), so the child still
+#: closes itself with nobody nudging it, but the report is taken when the state the gate asks
+#: about is true.  A load that settles -- the normal case -- closes sooner than any of those
+#: windows, which is why this is not a costlier gate, only a deterministic one.
+_SWITCH_CHILD_POLL_MS = 100
+_SWITCH_CHILD_POLL_LIMIT = 45
+_SWITCH_CHILD_EXIT_MS = str(app_module.AUTO_EXIT_MAX_MS)
+#: :meth:`atreeviewer.ui.main_window.MainWindow` load phases that mean the worker is finished.
+#: Anything else (``running``, or no phase yet) keeps the child waiting.
+_SWITCH_CHILD_TERMINAL_PHASES = ("ready", "failed", "abandoned")
 
 
 def child_launch_switches(asset: str) -> int:
@@ -4623,9 +4632,11 @@ def child_launch_switches(asset: str) -> int:
 
     Runs dev4's module entry inside a fresh interpreter, with ``atreeviewer.app``'s
     window factory observed rather than replaced, so the numbers below are what the
-    shell was asked for and what the widget actually became.  The window is closed by
-    the documented unattended auto exit, which is also where the report is taken, so the
-    size is read after ``show()`` and a real event loop turn -- not from the argument.
+    shell was asked for and what the widget actually became.  The report is taken on a
+    real event loop turn -- never from the argument -- either when the forwarded
+    ``--load`` reaches a terminal phase or when the documented unattended auto exit
+    closes the window, whichever comes first; the poll count is printed so the parent can
+    see the loop actually turned.
     """
     import atreeviewer.__main__ as entry_module
 
@@ -4639,8 +4650,14 @@ def child_launch_switches(asset: str) -> int:
         window = real_make(controller, width, height, title, settings)
         seen["made"] = (window.width(), window.height())
         closer = window.close
+        state = {"polls": 0, "reported": False}
 
         def note_close():
+            if state["reported"]:
+                # The auto exit timer can still fire behind a poll close: the report is
+                # the child's answer to this gate, so it is printed once.
+                return closer()
+            state["reported"] = True
             snap = window.snapshot()
             load = snap.get("load") or {}
             print("asked", seen.get("asked"))
@@ -4651,10 +4668,21 @@ def child_launch_switches(asset: str) -> int:
             print("load_error", (load.get("error") or "none")[:120])
             print("loaded_path", os.path.basename(str(snap.get("path") or "")) or "none")
             print("graph_nodes", int((snap.get("graph") or {}).get("nodes") or 0))
+            print("settle_polls", state["polls"])
             sys.stdout.flush()
             return closer()
 
+        def poll():
+            state["polls"] += 1
+            phase = str((window.snapshot().get("load") or {}).get("phase") or "none")
+            if (phase in _SWITCH_CHILD_TERMINAL_PHASES
+                    or state["polls"] >= _SWITCH_CHILD_POLL_LIMIT):
+                note_close()
+                return
+            QTimer.singleShot(_SWITCH_CHILD_POLL_MS, poll)
+
         window.close = note_close
+        QTimer.singleShot(_SWITCH_CHILD_POLL_MS, poll)
         return window
 
     app_module.make_window = spy
@@ -4827,11 +4855,13 @@ class TestProcessExitCodes(unittest.TestCase):
         (1024x640, neither the parser default nor 1280x800), and the assertions are on
         the shell's own report of the widget at close time.  The ``--load`` value is
         asserted through the same report: the asset it names is what the background load
-        ended up adopting.  That last claim needs the close to happen after the decode, so
-        the child asks for ``_SWITCH_CHILD_EXIT_MS`` instead of taking the 350 ms a bare
-        launch gets: since 10.22 an empty startup builds the device and presents a frame
-        before the asset arrives, and the suite runs its children together, which is how a
-        350 ms window started ending on a still running worker.
+        ended up adopting.  That claim cannot sit on a stopwatch, so the child waits for the
+        load it forwarded to reach a terminal phase (see :data:`_SWITCH_CHILD_EXIT_MS`): a
+        fixed window -- 350 ms, or the 1200 ms that replaced it in this phase -- ends on a
+        still running worker on a cold or loaded box, which is a timing flake rather than a
+        product finding.  The two assertions below are the consequence: the phase the report
+        carries is terminal, and the poll count proves the event loop turned on its own before
+        the close.
         """
         result = _child('launch_switches')
         out = result.stdout
@@ -4850,6 +4880,15 @@ class TestProcessExitCodes(unittest.TestCase):
                             "a default size cannot prove the switches were forwarded")
         self.assertEqual(_probe_value(out, "load_mode"), "async",
                          "the launch entry does not load in the background: %s" % out)
+        polls = _probe_value(out, "settle_polls")
+        self.assertTrue(polls.isdigit(),
+                        "the child reported without a poll count, so the close was not taken "
+                        "on a loop turn the probe watched: %r in %s" % (polls, out[-400:]))
+        self.assertGreaterEqual(int(polls), 1,
+                                "the child closed before its first poll: %s" % out[-400:])
+        self.assertIn(_probe_value(out, "load_phase"),
+                      _SWITCH_CHILD_TERMINAL_PHASES,
+                      "the report was taken on a load that had not settled: %s" % out[-500:])
         if _has_asset():
             self.assertEqual(_probe_value(out, "load_phase"), "ready", out)
             self.assertEqual(_probe_value(out, "loaded_path"),
