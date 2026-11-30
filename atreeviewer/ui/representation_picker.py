@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QVBoxLayout, QWidget,
 )
 
+from . import icons
 from .facade import default_representation as facade_default_representation
 from .facade import representation_items
 
@@ -195,7 +196,11 @@ class RepresentationPicker(QWidget):
         self.header.setWordWrap(False)
         layout.addWidget(self.header)
 
-        self.combo = QComboBox(self)
+        # A themed combo: the sheet styles the drop-down strip, and icons.ThemedComboBox
+        # draws the arrow inside it (CONTRACT.md 10.32 -- the sheet cannot supply one without
+        # an image file, and the transparent-border triangle it used to try paints a black
+        # square).
+        self.combo = icons.make_combo(self)
         self.combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.combo.setMinimumContentsLength(12)
@@ -553,13 +558,14 @@ class RepresentationPicker(QWidget):
         }
 
 
-class RepresentationPopup(QComboBox):
+class RepresentationPopup(icons.ThemedComboBox):
     """Dropdown anchored next to a node, listing all its representations.
 
     Shown when the clicked node exposes more than one representation, per the
     brief.  It is a real ``QComboBox`` (rectangular through the theme) so the
     interaction matches the side panel, and it commits straight back into the
-    owning :class:`RepresentationPicker`.
+    owning :class:`RepresentationPicker`.  The themed arrow is the same one the
+    side panel combo carries, so the two affordances cannot drift.
     """
 
     chosen = Signal(int, int)  # node, representation index

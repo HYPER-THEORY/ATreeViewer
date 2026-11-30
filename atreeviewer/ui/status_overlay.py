@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from . import theme
+from . import icons, theme
 
 #: Overlay margin from the host's top right corner, in pixels.
 MARGIN = 6
@@ -402,12 +402,15 @@ class OverlayControls(QWidget):
                        self.layers_button, self.idle_check):
             row.addWidget(widget)
 
-        # The arrow sub controls are styled on purpose.  With only the outer rules Qt
-        # paints its native indicator: a light grey box with a black blob for the combo
-        # arrow, and on the tool button an arrow sitting on top of the last character of
-        # the label.  Both showed up in the state 05 screenshot.  A triangle built from
-        # borders keeps the black/white/accent rectangles and needs no image asset, and
-        # the text gets a strip of its own so nothing overlaps.
+        # The drop-down strip is styled on purpose.  With only the outer rules Qt paints
+        # its native indicator: a light grey box with a black blob for the combo arrow, and
+        # on the tool button an arrow sitting on top of the last character of the label.
+        # Both showed up in the state 05 screenshot.  The strip keeps a reservation of its
+        # own so nothing overlaps, and the arrow inside it is drawn by
+        # atreeviewer/ui/icons.py:ThemedComboBox.  The transparent-border triangle that
+        # used to sit here painted a filled 8x5 black rectangle instead of a triangle
+        # (CONTRACT.md 10.32), and the accent is the one theme color that reads on the
+        # overlay's black panel.
         palette = theme.PALETTE
         self.setStyleSheet(
             "OverlayControls {{ background: transparent; border: none; }}"
@@ -419,10 +422,6 @@ class OverlayControls(QWidget):
             "OverlayControls QComboBox::drop-down {{ subcontrol-origin: padding;"
             " subcontrol-position: top right; width: {arrow}px; border-radius: 0;"
             " border-left: 1px solid {accent}; background: {dark}; }}"
-            "OverlayControls QComboBox::down-arrow {{ image: none; width: 0;"
-            " height: 0; border-left: 4px solid transparent;"
-            " border-right: 4px solid transparent;"
-            " border-top: 5px solid {accent}; }}"
             "OverlayControls QToolButton {{ background: {dark}; color: {accent};"
             " border: 1px solid {accent}; border-radius: 0;"
             " padding: 0 {arrow}px 0 2px; text-align: left; }}"
@@ -536,7 +535,7 @@ class OverlayControls(QWidget):
 
 
 def _make_combo(tip: str, parent: QWidget) -> QComboBox:
-    combo = QComboBox(parent)
+    combo = icons.make_combo(parent)
     combo.setObjectName("overlayCombo")
     combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
     combo.setToolTip(tip)
