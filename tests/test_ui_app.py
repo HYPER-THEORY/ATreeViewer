@@ -2765,6 +2765,7 @@ class _FakeBitmapContext(object):
 
     def __init__(self) -> None:
         self.bitmaps = []
+        self.images: list = []
         self.refuse = ""
 
     def set_bitmap(self, array):
@@ -2774,6 +2775,13 @@ class _FakeBitmapContext(object):
         if len(shape) < 2 or str(getattr(array, "dtype", "")) != "uint8":
             raise RuntimeError("set_bitmap wants a uint8 image")
         self.bitmaps.append(shape)
+        # The shapes say a frame arrived; the pixels say what it looks like, which is what
+        # CONTRACT.md 10.22 needs.  The copy is deliberate: the gate then reads the image the
+        # canvas was handed, not whatever the source double holds at assert time.
+        self.images.append(array.copy())
+
+    def last_image(self):
+        return self.images[-1] if self.images else None
 
 
 class _FakeCanvas(QWidget):
@@ -3146,6 +3154,41 @@ class TestCanvasPresentation(unittest.TestCase):
 # CONTRACT.md section 10.20: the frame a target is owed
 # ---------------------------------------------------------------------------
 
+#: #bdc3c7 and #2c3e50: the two endpoints CONTRACT.md requirement 4.3 fixes for the empty
+#: viewport background, named once here so the ui gate and the numbers cannot drift apart.
+#: ``atreeviewer/render/renderer.py`` paints them and
+#: ``tests/test_render_channels.py::EmptyViewportFrameTest`` pins that paint; what this layer
+#: owns is that the frame which reaches the canvas *is* that gradient, so the same tolerance
+#: style dev2 uses in ``assert_gradient_frame`` is restated here rather than imported across
+#: suites (the render tests are not an importable module of this one).
+GRADIENT_TOP_RGB = (189, 195, 199)
+GRADIENT_BOTTOM_RGB = (44, 62, 80)
+#: Per channel slack for a float shader, a uint8 store and an 8 bit readback.  The all black
+#: frame this phase retired measures 11.2 against the top endpoint and 189 against the bottom
+#: one, so the tolerance cannot be what lets a flat fill through -- the span below is.
+GRADIENT_CHANNEL_TOLERANCE = 12
+#: The two rows have to be this far apart in the sum of channel differences, which is what
+#: makes "a gradient" a claim about the picture instead of a coincidence of two endpoints.
+GRADIENT_MIN_SPAN = 60.0
+
+
+def gradient_pixels(height: int = 24, width: int = 16):
+    """A ``(height, width, 4)`` uint8 image running 4.3's top colour into its bottom one.
+
+    Used as the frame source of an empty session: the ui gate below asks whether the tab
+    delivers *this* picture to the canvas, which is the pixel half of CONTRACT.md 10.22.
+    """
+    import numpy as np
+
+    steps = np.linspace(0.0, 1.0, max(2, int(height)))[:, None, None]
+    top = np.array(GRADIENT_TOP_RGB, dtype=float)
+    bottom = np.array(GRADIENT_BOTTOM_RGB, dtype=float)
+    image = np.zeros((max(2, int(height)), max(1, int(width)), 4), dtype="uint8")
+    image[..., :3] = np.rint(top + (bottom - top) * steps).astype("uint8")
+    image[..., 3] = 255
+    return image
+
+
 class _LateRenderer(object):
     """A frame source that says no a fixed number of times, then draws.
 
@@ -3186,9 +3229,12 @@ class TestFirstFrameObligation(unittest.TestCase):
     had never produced a frame simply stopped.  10.20 splits the fix -- the renderer has to
     answer an empty draw list with the gradient, and this layer has to *request and present*
     at least one frame after a target is attached and after the last tab closes.  What is
-    pinned here is the ui half, and it is pinned on presented state and frame counts rather
-    than on pixels, because a screenshot cannot tell "the ui never asked" from "the renderer
-    had nothing to draw".
+    pinned here is the ui half: the ask, the bound on a source that never answers, and since
+    phase 8 the picture itself, which is CONTRACT.md 10.22's ruled empty session: gradient
+    first (see :meth:`test_an_empty_session_presents_the_gradient_then_stands_down`), then the
+    idle stand-down.  Pixels are gated on the image the canvas is handed rather than on a
+    screenshot, because a screenshot cannot tell "the ui never asked" from "the renderer had
+    nothing to draw".
     """
 
     def setUp(self):
@@ -3267,6 +3313,76 @@ class TestFirstFrameObligation(unittest.TestCase):
         self.assertEqual(tab.base_frame_state()["settled_count"], 2, tab.snapshot())
         second.setParent(None)
         second.deleteLater()
+
+    def test_an_empty_session_presents_the_gradient_then_stands_down(self):
+        """CONTRACT.md 10.22, in process and without a GPU device: renders, then stops.
+
+        The phase 7 delivery proved the *ask* (above) and the *bound on a refusal* (below),
+        and left the picture itself to a screenshot -- which is how an all black startup frame
+        ended up archived as the expected state.  This gate closes that hole where it belongs:
+        a source that publishes requirement 4.3's background pass is mounted on an empty
+        session, and the frame the canvas is handed has to be that gradient, after which the
+        idle budget is allowed to halt the pump and a settled viewport has to stop asking.  The
+        tolerance is dev2's style: both endpoints within :data:`GRADIENT_CHANNEL_TOLERANCE` per
+        channel, opaque, and separated by at least :data:`GRADIENT_MIN_SPAN`, so a flat fill of
+        any colour -- including the retired black -- cannot satisfy it.
+        """
+        self.tab = ViewportTab()
+        tab = self.tab
+        image = gradient_pixels(24, 16)
+        context = _FakeBitmapContext()
+        canvas = _FakeCanvas(bitmap_context=context, parent=tab)
+        tab.set_renderer(_LateRenderer(pixels=image))
+        tab.attach_canvas(canvas)
+        armed = tab.base_frame_state()
+        self.assertEqual(armed["owed"], 1, armed)
+        self.assertEqual(armed["reason"], "canvas attached", armed)
+        self.assertEqual(tab.presented_frames(), 0, tab.snapshot())
+        # Renders: the first tick after the target exists lands a frame, and the debt is
+        # discharged by a presentation rather than by the bound running out.
+        self.assertEqual(tab.step(1), 1, tab.snapshot())
+        state = tab.base_frame_state()
+        self.assertEqual(state["settled"], "presented", state)
+        self.assertEqual(state["unmet_count"], 0, state)
+        self.assertEqual(tab.frame_error(), "", tab.snapshot())
+        # And what it lands is the requirement, not merely some pixels: read the image the
+        # canvas was actually handed, the only pixel evidence a bitmap route gives a test.
+        pushed = context.last_image()
+        self.assertIsNotNone(pushed, context.bitmaps)
+        self.assertEqual(tuple(pushed.shape), (24, 16, 4), context.bitmaps)
+        column = 16 // 2
+        rows = {}
+        for label, row in (("top", 0), ("bottom", pushed.shape[0] - 1)):
+            got = [int(value) for value in pushed[row, column][:3]]
+            rows[label] = got
+            self.assertEqual(int(pushed[row, column][3]), 255,
+                             "the empty viewport frame is not opaque at the %s row" % label)
+            want = (GRADIENT_TOP_RGB if label == "top" else GRADIENT_BOTTOM_RGB)
+            drift = [abs(a - b) for a, b in zip(got, want)]
+            self.assertTrue(all(one <= GRADIENT_CHANNEL_TOLERANCE for one in drift),
+                            "the %s row of the frame the canvas got is %r, %r away from "
+                            "requirement 4.3's %r (tolerance %d per channel)"
+                            % (label, got, drift, want, GRADIENT_CHANNEL_TOLERANCE))
+        span = float(sum(abs(a - b) for a, b in zip(rows["top"], rows["bottom"])))
+        self.assertGreaterEqual(span, GRADIENT_MIN_SPAN,
+                                "the frame is flat: top %r and bottom %r are %r apart, and a "
+                                "uniform fill is the accident this gate replaces"
+                                % (rows["top"], rows["bottom"], round(span, 1)))
+        # Stops: the debt is closed, so the idle budget is allowed to halt the pump, and a
+        # settled empty viewport asks no more.  This is the half that must survive the ruling --
+        # rendering the background is not licence to keep the GPU busy.
+        tab.set_idle_ms(0.0)
+        tab.step(1)
+        self.assertFalse(tab.pump_active(), tab.snapshot())
+        self.assertTrue(tab.is_idle(), tab.snapshot())
+        asks = tab.frame_requests()
+        presented = tab.presented_frames()
+        tab.step(3)
+        self.assertLessEqual(tab.frame_requests(), asks + 1, tab.snapshot())
+        self.assertEqual(tab.presented_frames(), presented, tab.snapshot())
+        self.assertEqual(tab.base_frame_state()["owed"], 0, tab.snapshot())
+        canvas.setParent(None)
+        canvas.deleteLater()
 
     def test_a_refused_first_frame_is_reported_and_bounded(self):
         import numpy as np
@@ -3468,10 +3584,12 @@ def child_loaded_session(asset: str = "") -> int:
     mounted and the window on screen -- the visible half of the section 5 load proof
     together.
 
-    The window is shown before anything is loaded, which is also the order a launch
-    happens in: the lines printed at that point are the empty session gate (a window with
-    nothing to draw has to stand its pump down instead of asking the GPU for work), and
-    the frames below come from ``ViewportTab.step``, the forced door that ignores the
+    The window is shown before anything is loaded, which is also the order a launch happens
+    in: the lines printed at that point are the empty session gate CONTRACT.md 10.22 rules on
+    -- MainWindow attaches the canvas as the window comes up, so an empty session already owes
+    one frame and has already asked for it -- and the lines after the explicit
+    ``ensure_render_canvas()`` are the same obligation read through the door the probe owns.
+    The frames below come from ``ViewportTab.step``, the forced door that ignores the
     visibility gate, plus the timer ticks that follow it.
     """
     qt = app_module.create_application([])
@@ -3489,10 +3607,15 @@ def child_loaded_session(asset: str = "") -> int:
     print("pump_visible", bool(tab and tab.pump_active()))
     print("pump_idle", bool(tab and tab.is_idle()))
     print("empty_frames", -1 if tab is None else int(tab.frame_count()))
+    print("empty_debt", -1 if tab is None else
+          int((tab.base_frame_state() or {}).get("owed") or 0))
     # Ruling R10 on a real launch: the empty session is a state, so the tab reports it in
     # its own field and leaves the failure field empty.  Before that ruling the only reason
     # the pump was standing down below was a bogus "render failed", which is why the wording
-    # and the pump are now proven separately.
+    # and the pump are now proven separately.  ``empty_debt`` is the 10.22 half of the same
+    # story: MainWindow attaches the canvas when the window is shown, so an empty session is
+    # already OWED a frame at this point -- the zero in ``empty_frames`` is a frame that has
+    # not landed yet, not a state that is allowed to stay blank.
     print("empty_error", (tab.frame_error() or "none") if tab is not None else "no tab")
     print("empty_note", (tab.idle_note() or "none") if tab is not None else "no tab")
     if tab is not None:
@@ -3511,6 +3634,54 @@ def child_loaded_session(asset: str = "") -> int:
     print("canvas_widget", canvas is not None)
     print("canvas_type", type(canvas).__name__)
     print("parented", canvas is not None and canvas.parentWidget() is not None)
+    if tab is not None and canvas is not None:
+        # CONTRACT.md 10.22 on a real launch: the canvas is the target, so the empty session has
+        # owed exactly one frame since the shell attached it -- often already settled by now.
+        # Three of the four facts that follow belong to the ui and are gated by the parent: it
+        # asks, the debt closes instead of staying open, the closure is bounded, and the pump
+        # then stands down.  The fourth -- whether the frame actually lands -- is the
+        # controller's half, so it is reported rather than asserted away: an empty build whose
+        # frame source publishes no background pass answers "refused", and that is a finding
+        # about dev4's side, not a licence for the viewport to keep asking or to word a refusal
+        # as a broken render.
+        armed = tab.base_frame_state()
+        print("target_reason", str(armed.get("reason") or "none").replace("\n", " ")[:70])
+        print("target_owed", int(armed.get("owed") or 0))
+        asks_before = int(tab.frame_requests())
+        shown_before = int(tab.presented_frames())
+        print("target_asks_before", asks_before)
+        closed = tab.base_frame_state()
+        if int(closed.get("owed") or 0):
+            # The shell had not answered the ask yet, so drive it through the same door the
+            # timer uses: the closure is then a fact of this run instead of a race against
+            # scheduler luck.
+            print("target_ticks", int(tab.step(FIRST_FRAME_ATTEMPTS + 2)))
+            closed = tab.base_frame_state()
+        else:
+            # Already settled by the time the probe looked: the shell asked and answered (or
+            # was refused) on its own, which is the behaviour 10.22 wants and needs no push.
+            print("target_ticks", 0)
+        print("target_settled", str(closed.get("settled") or "open"))
+        print("target_owed_after", int(closed.get("owed") or 0))
+        print("target_presented", int(tab.presented_frames()) - shown_before)
+        print("target_asks_after", int(tab.frame_requests()) - asks_before)
+        print("target_unmet", int(closed.get("unmet_count") or 0))
+        print("target_note", str(closed.get("note") or "none").replace("\n", " ")[:140])
+        print("target_error", tab.frame_error() or "none")
+        print("target_route", str(tab.canvas_route() or "none"))
+        physical = tab.physical_size()
+        try:
+            print("target_physical", [int(physical[0]), int(physical[1])])
+        except Exception:
+            print("target_physical", [0, 0])
+        # Then the stand-down, measured the same way as before the target existed: the idle
+        # budget goes to zero, the pump halts, and a settled empty viewport asks no more.
+        asks_at_debt = int(tab.frame_requests())
+        tab.set_idle_ms(0.0)
+        _settle_pump(qt, 90.0)
+        print("target_pump_after_idle", bool(tab.pump_active()))
+        print("target_asks_quiet", int(tab.frame_requests()) - asks_at_debt)
+        tab.set_idle_ms(DEFAULT_IDLE_MS)
     if asset and tab is not None:
         # CONTRACT.md section 5 on a real platform: the asset is handed to the
         # controller's worker thread, the call returns while the load is still running,
@@ -3873,8 +4044,10 @@ class TestCanvasLifetimeProbe(unittest.TestCase):
         self.assertIn("disposed_before False", out)
         self.assertIn("canvas_released True", out)
         # A shown window is what the pump gate reads, and the viewport really is on
-        # screen for it: an empty session owns no frame source, so its pump has to be
-        # stopped again (asserted below), while a loaded one has to be running.
+        # screen for it.  An empty session's pump ends up stopped because its frame debt
+        # closed -- presented, or bounded and reported (CONTRACT.md 10.22) -- not because the
+        # tab owns no frame source, which is the claim this phase retired.  A loaded one has
+        # to be running, and is.
         self.assertIn("visible True", out, out)
         self.assertIn("tab_visible True", out, out)
         self.assertIn("pump_", out)
@@ -3918,20 +4091,31 @@ class TestCanvasLifetimeProbe(unittest.TestCase):
         return _child('canvas_loaded')
 
     def test_offscreen_launch_with_canvas_exits_clean(self):
-        """An empty session owns a canvas, reports itself honestly and burns no frame budget.
+        """A launch owns a canvas, says what it is doing, and renders before it stands down.
 
         The viewport exists from startup, so a window with nothing loaded still has a
         real canvas widget that has to be released before the process leaves (section
         9.2).  Ruling R10 split what that proof rests on: an empty session is a *state*, so
         the pump is no longer stopped by a fake failure -- it stands down on its own idle
         budget, and the tab has to stay ready to draw the first real frame without anybody
-        re-arming it.  Both halves are pinned here, on the launch that owns a real canvas:
-        the wording (no failure line, a neutral note), the zero frame count, and the
-        stand-down once the idle budget expires.  With the asset present the loaded child
-        below goes through exactly that state on its way to a real frame (it shows the
-        window before it loads anything), so CONTRACT.md section 10.8's ui budget is not
-        spent on a second interpreter for the same evidence; without it that child is
-        skipped and this one runs the probe on its own.
+        re-arming it.  CONTRACT.md 10.22 then said what an empty session has to *draw*: once a
+        target is attached it owes one frame, and the ruled shape is "renders the gradient,
+        then stops", not "is refused".  So this gate is split the way the ruling is.  The
+        empty window already OWES the frame before this probe mounts anything (MainWindow
+        attaches the canvas as the window comes up, which is what ``empty_debt`` reads), so the
+        zero in ``empty_frames`` is a frame that has not landed, not a state allowed to stay
+        blank -- and it is reported, not gated.  What is asserted outright is the half the ui
+        owns: it asks, the debt closes instead of sitting open, it closes inside
+        ``FIRST_FRAME_ATTEMPTS``, the closure is not worded as a failed render, and the pump
+        then halts on the idle budget without asking again.  Whether the frame lands is the
+        controller's half, so the settled state and the presented count are read and reported:
+        a refusal prints which side is missing, and TestFirstFrameObligation's
+        :meth:`test_an_empty_session_presents_the_gradient_then_stands_down` is what pins the
+        gradient itself without waiting on a GPU device.  With the asset
+        present the loaded child below goes through exactly that state on its way to a real
+        frame (it shows the window before it loads anything), so CONTRACT.md section 10.8's ui
+        budget is not spent on a second interpreter for the same evidence; without it that
+        child is skipped and this one runs the probe on its own.
         """
         result = (self._loaded_probe() if _has_asset() else _child('canvas_empty'))
         out = result.stdout
@@ -3943,8 +4127,46 @@ class TestCanvasLifetimeProbe(unittest.TestCase):
         self.assertEqual(_probe_value(out, "error_after_idle"), "none", out)
         self.assertEqual(_probe_value(out, "empty_note"),
                          status_text.NO_ASSET_HINT, out)
-        self.assertEqual(_probe_value(out, "empty_frames"), "0", out)
-        self.assertEqual(_probe_value(out, "frames_after_idle"), "0", out)
+        # What CONTRACT.md 10.22 says a launched empty session looks like: the shell has
+        # already armed the ask on its own (``empty_debt`` is one before this probe mounts
+        # anything, because MainWindow attaches the canvas when the window is shown), and the
+        # pump then stands down without producing more frames.  The frame count itself is not
+        # the requirement and is not gated as one: it reads 0 in a build whose frame source
+        # refuses an empty session and 1 in a build that hands over the background pass, so the
+        # gate reports which of the two it saw instead of freezing the pre-10.22 accident --
+        # that inversion is exactly what this phase was raised to remove.  What is pinned is the
+        # "then stops" half: no frame appears after the idle stand-down.
+        self.assertGreaterEqual(int(_probe_value(out, "empty_debt")), 1, out)
+        self.assertEqual(_probe_value(out, "frames_after_idle"),
+                         _probe_value(out, "empty_frames"), out)
+        # The ruled empty session, on the launch that owns a real target.
+        self.assertIn(_probe_value(out, "target_settled"), ("presented", "refused"), out)
+        self.assertIn("canvas attached", _probe_value(out, "target_reason"), out)
+        # The ask is not left to the forced door below: a shown empty window asks for its
+        # frame by itself, and the bound on that ask is what keeps the pump from spinning.
+        self.assertGreaterEqual(int(_probe_value(out, "target_asks_before")), 1, out)
+        self.assertLessEqual(int(_probe_value(out, "target_asks_before")),
+                             FIRST_FRAME_ATTEMPTS, out)
+        self.assertLessEqual(int(_probe_value(out, "target_asks_after")),
+                             FIRST_FRAME_ATTEMPTS + 2, out)
+        self.assertEqual(_probe_value(out, "target_owed_after"), "0", out)
+        self.assertLessEqual(int(_probe_value(out, "target_unmet")), 1, out)
+        self.assertEqual(_probe_value(out, "target_error"), "none", out)
+        self.assertIn("target_pump_after_idle False", out, out)
+        self.assertEqual(_probe_value(out, "target_asks_quiet"), "0", out)
+        presented = int(_probe_value(out, "target_presented"))
+        if _probe_value(out, "target_settled") == "refused":
+            # The ui did its job and the frame still did not land, so name the missing half
+            # instead of relaxing the gate: 10.22 puts the background pass of an empty session
+            # in the controller's frame source (dev4's side this phase), and the pixel proof of
+            # the requirement lives in TestFirstFrameObligation's
+            # :meth:`test_an_empty_session_presents_the_gradient_then_stands_down`.
+            print("blocked(10.22): the launched empty session asked %s times and was refused "
+                  "(%s), so the gradient at startup waits on the controller half"
+                  % (_probe_value(out, "target_asks_before"),
+                     _probe_value(out, "target_note")))
+        else:
+            self.assertGreaterEqual(presented, 1, out)
 
     @unittest.skipUnless(_has_asset(), "self test asset is not checked out")
     def test_canvas_with_real_asset_exits_clean(self):

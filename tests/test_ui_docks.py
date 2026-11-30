@@ -913,11 +913,15 @@ class _ArrayPixelRenderer(FakeRenderer):
 
 
 class _RefusingRenderer(FakeRenderer):
-    """A frame source that never answers, the way an empty session behaves today.
+    """A frame source that never answers, which is a broken source and not an empty session.
 
     The wording is the controller's real refusal so the tab classifies it the same way it
-    does in the running app.  Nothing is presented and no frame counter moves, which is
-    what makes this the case that exercises the bound on the CONTRACT.md 10.20 ask.
+    does in the running app.  Nothing is presented and no frame counter moves, which is what
+    makes this the case that exercises the bound on the CONTRACT.md 10.20 ask.  It is
+    deliberately NOT a picture of startup: CONTRACT.md 10.22 rules that an empty session draws
+    requirement 4.3's gradient and then stands down, so this double stands for the failure path
+    the bound exists to contain.  The ruled empty session -- gradient presented, then quiet --
+    is pinned in ``tests/test_ui_app.py::TestFirstFrameObligation``.
     """
 
     def render(self):
@@ -1026,9 +1030,12 @@ class TestFirstFrameAfterClose(unittest.TestCase):
     def test_a_side_panel_close_arms_an_ask_that_stays_bounded(self):
         """More than one panel survives, so the wording is the plain close.
 
-        The frame source here always refuses, which is the case the cap exists for: an
-        empty session cannot present, and a viewport that keeps asking for a frame that
-        never lands holds the pump open and burns GPU time on nothing.
+        The frame source here always refuses, which is the case the cap exists for: a source
+        that never answers must not hold the pump open and burn GPU time on nothing.  That is
+        a failure path, not the startup story -- CONTRACT.md 10.22 says an empty session
+        presents 4.3's gradient and then stands down, and the gate above is the one that holds
+        that.  What is pinned here is that when a source does refuse, the close still arms
+        exactly one bounded ask instead of an open one.
         """
         tab = self._fed_viewport()
         tab.step(1)
@@ -2694,12 +2701,13 @@ class _BytesSource(object):
 
 
 class _UnloadedSource(object):
-    """A frame source that reads pixels back but cannot draw yet: the empty session.
+    """A frame source that reads pixels back but refuses to draw: the failure path of an export.
 
-    Right after launch the renderer and its target exist and ``render`` refuses because
-    nothing has been loaded.  An export then has to speak the empty-session wording, not the
-    broken-exporter wording -- ruling R10 applies to this line exactly as it does to the
-    status bar.
+    ``render`` raises because nothing has been loaded.  An export asked of such a source has to
+    speak the not-loaded wording, not the broken-exporter wording -- ruling R10 applies to this
+    line exactly as it does to the status bar.  This is not what CONTRACT.md 10.22 says a launch
+    looks like: an empty session with the shipped frame source presents requirement 4.3's
+    gradient, and :class:`TestEmptyViewportResize` is the gate that holds it.
     """
 
     def __init__(self) -> None:
@@ -2828,9 +2836,11 @@ class TestRenderImageExport(unittest.TestCase):
         self.assertEqual(self.tab.last_capture()["path"], "")
 
     def test_a_refusal_from_the_draw_door_is_reported_as_no_frame(self):
-        # An empty session draws nothing and says so; that is not a broken exporter, and it
-        # must not be worded like one (ruling R10 applies to this line as much as to the
-        # status bar).
+        # A source that refuses to draw says so, and the refusal is not a broken exporter: it
+        # must not be worded like one (ruling R10 applies to this line as much as to the status
+        # bar).  An empty session with the shipped source is not this case -- CONTRACT.md 10.22
+        # gives it a gradient frame, which :class:`TestEmptyViewportResize` pins -- so the gate
+        # here is about the wording of a genuine refusal.
         blind = _UnloadedSource()
         self.tab.set_renderer(blind)
         path = self._out("export_empty.png")
