@@ -58,7 +58,8 @@ _TREE_CACHE: dict = {}
 #: Contract 7 pins the syntax level, and every AST rule in this module reads it from
 #: one shared parse per file at that level. ``parsed`` caches the tree and the syntax
 #: error together, so the suite costs one read and one parse per module instead of
-#: three of each (contract 10.8 gives the static checks two seconds of the budget).
+#: three of each (the contract 10.8 re-cut pays the static group 3 s of the 45 s
+#: guard, and this suite is 1.85 to 1.88 s of it).
 _FEATURE_VERSION = (3, 10)
 
 

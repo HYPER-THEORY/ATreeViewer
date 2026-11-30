@@ -1,0 +1,621 @@
+"""Phase 8 (owner dev4): a session with no asset loaded is a renderable state.
+
+Contract 10.20 makes the empty viewport a *rendered* frame, and requirement 1 plus
+4.3 says the window a user first sees is 1280x800 with the sky-to-ground gradient
+behind an empty draw list.  Until this round the CLI refused that state: both frame
+doors began with ``require_resource()``, so ``render`` answered
+``no asset loaded, run 'load <path>' first``.  Measured consequence on merged main:
+the live viewport tab opened its frame debt, burned all eight attempts on that
+refusal, presented nothing, and ``tools/visual_acceptance.py`` could not write either
+empty viewport PNG.
+
+This suite is the regression gate for that refusal.  Three layers, cheapest first:
+
+* :class:`EmptySessionPostureTest` -- no GPU at all.  Every data verb keeps the exact
+  refusal line, a frame requested while a decode is still in flight keeps the
+  ``still running`` refusal, a bad size keeps its grammar error, a machine that cannot
+  enumerate an adapter is refused in one line by both frame doors with nothing written,
+  and constructing a controller plus refusing fourteen commands creates no renderer and
+  no device.
+* :class:`EmptySessionFrameTest` -- one asset-free ``HeadlessController`` in this
+  process, so the wgpu device is initialised once.  The frame record, the PNG pixel
+  column, the UI's ``render_to_target`` door and the repeatability of the frame.
+* :class:`EmptySessionWireTest` -- one real ``python -m atreeviewer.cli --json-stdio``
+  child, so the answers are the JSON lines a user gets.  It also proves the state
+  transition the ruling cares about: empty frames first, an asset after that, and one
+  renderer drawing both, which is why no submitted frame can reference a target the
+  empty state retired (the exit-127 symptom constraint 3 warns about).  Since phase 8 it
+  is additionally the envelope witness for the map: the twenty nine replies it already
+  pays for carry the five envelope keys, a timing and ASCII JSON each, which is what
+  two separate ``EnvelopeTest`` children used to cost to learn.
+
+Skip policy for a machine without a GPU.  Contract 9.4 keeps "a missing driver or
+adapter is a failure, never a skip" for the suites that owe pixel evidence, and
+``harness.require_gpu`` implements that.  The phase 8 ruling asks one narrower thing
+of the empty-session cases: they must skip with a stated reason on a machine that has
+no adapter, so this module gates on ``harness.gpu_adapter_present()``, which
+enumerates adapters and creates no device.  On this machine the probe reports the
+discrete Vulkan adapter, so the gate never fires and every case here runs.
+
+Cost, measured on this machine with python 3.13.11 and the discrete adapter.  The
+posture class touches no GPU.  The in-process session costs one renderer object plus
+its first frame (0.35 s and 0.20 s once some earlier suite in the process has created
+the cached device, 2.62 s more when this module runs alone).  The wire child always
+pays its own cold device: 0.17 s to start the process, 1.15 s for the first frame in
+a fresh process whatever its size, 0.06-0.08 s for each 1280x800 frame after it and
+0.15 s for the load, which is 1.9-2.4 s for the whole conversation.  Frame size is not
+the cost driver, the device is, which is why the child draws requirement 1's real
+1280x800 rather than a token.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+import threading
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+for entry in (ROOT, HERE, os.path.join(ROOT, "tests", "fixtures")):
+    if entry not in sys.path:
+        sys.path.insert(0, entry)
+
+import harness  # noqa: E402
+from atreeviewer.cli import controller as controller_module  # noqa: E402
+from atreeviewer.cli import protocol  # noqa: E402
+from atreeviewer.render import device as render_device  # noqa: E402
+
+#: Requirement 1's startup size, restated here so the frame this suite proves is the
+#: frame the brief asks for and not whatever a helper happens to default to.
+STARTUP_WIDTH = 1280
+STARTUP_HEIGHT = 800
+
+#: Contract section 4's endpoints.  ``harness.BACKGROUND_TOP`` and
+#: ``harness.BACKGROUND_BOTTOM`` carry the same numbers, and
+#: ``test_the_gradient_constants_are_the_contract_colors`` pins the two together, so a
+#: constant edited in one place cannot pass quietly.
+SKY_TOP = (189, 195, 199)
+GROUND_BOTTOM = (44, 62, 80)
+
+#: The honest refusal the data verbs keep, verbatim from the phase 7 wording.
+NO_ASSET = "no asset loaded, run 'load <path>' first"
+
+#: One runnable line per name in ``HeadlessController.REQUIRES_ASSET``.
+#: ``test_the_data_verbs_keep_the_exact_refusal`` asserts the two lists cover each other,
+#: so a verb cannot leave the asset gate without this suite noticing.
+DATA_LINES = (
+    "info",
+    "describe",
+    "describe 0",
+    "nodes",
+    "representations 0",
+    "select 0",
+    "unselect 0",
+    "pick 0",
+    "channel shade",
+    "vertex_color raw",
+    "voxel_backend boxes",
+    "debug all on",
+    "camera fit",
+    "material list",
+)
+
+#: The verbs that answered an empty session before this round and still do.  The three
+#: tab lines came over from ``EnvelopeTest`` in phase 8: a dock layout claim needs the
+#: same asset-free session the frame verbs need, and paying a second child for it would
+#: only buy the same answer twice.
+STATE_LINES = (
+    "ping",
+    "stats",
+    "tab list",
+    "tab new viewport extra",
+    "tab hide 0",
+    "tab show 0",
+    "layout grid",
+    "help render",
+)
+
+#: sha1 of an empty buffer, which is what ``foreground_signature`` is when nothing was
+#: drawn.  Written out through hashlib rather than read back from a private helper.
+EMPTY_FOREGROUND = hashlib.sha1(b"").hexdigest()[:16]
+
+
+def synthetic() -> str:
+    return harness.synthetic_assets()["default_lz4"].replace("\\", "/")
+
+
+def source_of(member: str) -> str:
+    import inspect
+
+    return inspect.getsource(getattr(controller_module.HeadlessController, member))
+
+
+def run_line(controller, line: str) -> tuple:
+    """The single reply tuple of one input line, failing loudly on a split line."""
+    replies = controller.run_line(line)
+    if len(replies) != 1:
+        raise harness.HarnessError("'%s' answered %d replies, expected 1" % (line, len(replies)))
+    return replies[0]
+
+
+def data_of(reply: dict, *keys):
+    """Walk one reply's data payload, naming the command when a key is not there."""
+    node = reply.get("data", {})
+    for key in keys:
+        if not isinstance(node, dict) or key not in node:
+            raise harness.HarnessError(
+                "the reply to %r has no data[%r]: %s"
+                % (reply.get("cmd"), key, sorted(node) if isinstance(node, dict) else node)
+            )
+        node = node[key]
+    return node
+
+
+def require_adapter(context: str) -> None:
+    """Skip with a stated reason when this machine has no adapter to draw with."""
+    ready, info = harness.gpu_adapter_present()
+    if not ready:
+        raise unittest.SkipTest(
+            "%s draws real pixels and this machine offered no wgpu adapter to draw with: %s"
+            % (context, info.get("reason") or info)
+        )
+
+
+def endpoint_delta(row, expected) -> int:
+    """Worst per-channel distance between a pixel row and an expected endpoint."""
+    return max(abs(int(row[index]) - int(expected[index])) for index in range(3))
+
+
+_SHARED: dict = {}
+
+
+def shared_session() -> dict:
+    """One asset-free controller and its frames, built once per process.
+
+    Memoised on purpose: the assertions live in test methods, so a regression is a
+    named failure rather than a class setup error, while the device, the renderer and
+    the three frames are paid once for the whole suite.
+    """
+    if _SHARED:
+        return _SHARED
+    controller = controller_module.HeadlessController()
+    directory = harness.cache_dir("cli_empty_session")
+    png = os.path.join(directory, "empty_startup_%dx%d.png" % (STARTUP_WIDTH, STARTUP_HEIGHT))
+    snapshot = {
+        "controller": controller,
+        "renderer_before_frame": controller.renderer,
+        "devices_before_frame": len(render_device._CACHE),
+        "png": png.replace("\\", "/"),
+    }
+    try:
+        # The frames go in through ``run_line``, the entry point the REPL itself uses, so
+        # what is measured is the gated command path rather than a direct method call.
+        snapshot["frame"] = _frame_of(controller, "render %d %d %s" % (STARTUP_WIDTH, STARTUP_HEIGHT, snapshot["png"]))
+        snapshot["repeated"] = _frame_of(controller, "render %d %d" % (STARTUP_WIDTH, STARTUP_HEIGHT))
+        # The facade call is the UI's own convention: ``ui/viewport_tab.py`` reaches the
+        # same method through ``facade_attempt``, which is why there is no verb for it.
+        snapshot["facade"] = controller.render_to_target(STARTUP_WIDTH, STARTUP_HEIGHT)
+    except Exception as exc:  # the phase 8 regression, reported as a failure with its text
+        raise AssertionError(
+            "an empty session must answer the frame verbs with a frame, got %s: %s"
+            % (type(exc).__name__, exc)
+        ) from None
+    snapshot["array"] = harness.load_png(snapshot["png"])
+    _SHARED.update(snapshot)
+    return _SHARED
+
+
+def _frame_of(controller, line: str) -> dict:
+    ok, _name, data, _ms, err = run_line(controller, line)
+    if not ok:
+        raise AssertionError("'%s' answered %r instead of a frame" % (line, err))
+    return data
+
+
+class _EmptySessionCase(unittest.TestCase):
+    """Base: the adapter gate and the shared asset-free session."""
+
+    CONTEXT = "the empty session frame suite"
+
+    @classmethod
+    def setUpClass(cls):
+        require_adapter(cls.CONTEXT)
+        cls.session = shared_session()
+
+
+class EmptySessionPostureTest(unittest.TestCase):
+    """What still refuses with nothing loaded, and what no longer does.
+
+    No case here may create a wgpu device: a refusal is a reply, not a draw, and
+    constraint 2 of the phase 8 ruling is that the device appears at the first frame
+    request and nowhere earlier.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.controller = controller_module.HeadlessController()
+        cls.devices_at_start = len(render_device._CACHE)
+
+    def test_a_bad_size_and_an_incomplete_line_keep_their_errors(self):
+        """Removing the asset gate must not hide the range check behind a draw."""
+        ok, _name, _data, _ms, err = run_line(self.controller, "render 0 0")
+        self.assertFalse(ok, "render 0 0 must not draw")
+        self.assertIn("out of range", err, err)
+        ok, _name, _data, _ms, err = run_line(self.controller, "render 1280")
+        self.assertFalse(ok, "an incomplete frame command must not draw")
+        self.assertIn("render", err.lower(), err)
+
+    def test_a_machine_without_an_adapter_refuses_the_frame_in_one_line(self):
+        """Constraint 2 with contract 10.17: the device appears at the frame request.
+
+        ``get_device`` is the single availability entry point, so replacing it with a
+        refuser is the only honest way to ask what a machine with no adapter answers.
+        The reply must be one line naming the cause, the session must still hold no
+        renderer and no device, and nothing may be written: a refusal is a reply, and
+        the process keeps serving, which is what the wire class proves for the refusals
+        that need no patch at all.
+        """
+
+        def refuse():
+            raise RuntimeError("no adapter enumerated on this machine")
+
+        target = os.path.join(harness.cache_dir("cli_empty_session"), "no_adapter.png").replace("\\", "/")
+        original = render_device.get_device
+        render_device.get_device = refuse
+        controller = controller_module.HeadlessController()
+        devices_before = len(render_device._CACHE)
+        try:
+            ok, _name, _data, _ms, err = run_line(controller, "render 1280 800")
+            self.assertFalse(ok, "render claimed a frame on a machine with no device")
+            self.assertIn("no wgpu device", err, err)
+            self.assertIn("RuntimeError", err, "the refusal must name the cause: %s" % err)
+            self.assertNotIn("Traceback", err, err)
+            self.assertNotIn("\n", err.strip(), "the refusal is not one line: %r" % err)
+            self.assertEqual(
+                len(render_device._CACHE),
+                devices_before,
+                "the refusal reached the device helper and kept the device",
+            )
+            # The facade method the viewport tab calls is not a REPL verb, so it is
+            # asked directly: it must raise the same one line refusal, and the REPL
+            # turns that into ok false with no traceback on stderr.
+            with self.assertRaises(protocol.CommandError) as caught:
+                controller.render_to_target(1280, 800, target)
+            message = str(caught.exception)
+            self.assertIn("no wgpu device", message, message)
+            self.assertNotIn("\n", message.strip(), "the facade refusal is not one line: %r" % message)
+            self.assertFalse(os.path.exists(target), "a refused frame wrote its png anyway")
+            self.assertIsNone(controller.renderer, "a refusal built a renderer")
+        finally:
+            render_device.get_device = original
+
+    def test_a_frame_asked_while_a_decode_runs_still_refuses(self):
+        """The one frame refusal that survives: nothing to show *and* a decode in flight.
+
+        Deterministic by construction: the reader is held on a gate instead of racing a
+        real parse, so the reply is measured against a decode that is provably still
+        running and has produced no resource.
+        """
+        controller = controller_module.HeadlessController()
+        entered = threading.Event()
+        release = threading.Event()
+
+        class _BlockedLoader(object):
+            def load(self, path):
+                entered.set()
+                if not release.wait(20.0):
+                    raise RuntimeError("the test never released the loader")
+                raise RuntimeError("the released loader still refuses to produce a resource")
+
+        controller._resource_loader = lambda: (_BlockedLoader(), "blocked")
+        devices_before = len(render_device._CACHE)
+        try:
+            ok, _name, data, _ms, err = run_line(controller, "load_async %s" % synthetic())
+            self.assertTrue(ok, err)
+            self.assertTrue(data.get("pending"), "load_async must report a pending decode")
+            self.assertTrue(entered.wait(10.0), "the background decode never started")
+            ok, _name, _data, _ms, err = run_line(controller, "render 64 64")
+            self.assertFalse(ok, "the frame verb drew while its first decode was running")
+            self.assertIn("still running", err, err)
+            self.assertIn("run 'wait' first", err, err)
+            self.assertNotIn(NO_ASSET, err, "the in-flight refusal must stay distinct: %s" % err)
+            ok, _name, _data, _ms, err = run_line(controller, "info")
+            self.assertFalse(ok, "a data verb answered during an in-flight decode")
+            self.assertIn("still running", err, err)
+            self.assertIsNone(controller.renderer, "a refused frame built a renderer")
+            self.assertEqual(len(render_device._CACHE), devices_before, "a refused frame built a device")
+        finally:
+            release.set()
+            record = getattr(controller, "_async", None)
+            thread = record["thread"] if isinstance(record, dict) else None
+            if isinstance(thread, threading.Thread):
+                thread.join(20.0)
+
+    def test_the_data_verbs_keep_the_exact_refusal(self):
+        for line in DATA_LINES:
+            ok, _name, _data, _ms, err = run_line(self.controller, line)
+            self.assertFalse(ok, "%s answered ok, but nothing is loaded" % line)
+            self.assertEqual(err, NO_ASSET, "%s changed the honest refusal text" % line)
+        self.assertEqual(
+            sorted({line.split()[0] for line in DATA_LINES}),
+            sorted(self.controller.REQUIRES_ASSET),
+            "DATA_LINES and HeadlessController.REQUIRES_ASSET drifted apart, so a verb "
+            "left the asset gate without this suite noticing",
+        )
+
+    def test_the_refusals_built_neither_a_renderer_nor_a_device(self):
+        self.assertIsNone(
+            self.controller.renderer,
+            "an asset-free session that was only refused created a renderer",
+        )
+        self.assertEqual(
+            len(render_device._CACHE),
+            self.devices_at_start,
+            "refusing commands created a wgpu device, which constraint 2 forbids",
+        )
+
+    def test_the_gradient_constants_are_the_contract_colors(self):
+        self.assertEqual(tuple(harness.BACKGROUND_TOP), SKY_TOP, "harness drifted from contract 4")
+        self.assertEqual(tuple(harness.BACKGROUND_BOTTOM), GROUND_BOTTOM, "harness drifted from contract 4")
+        self.assertEqual(
+            harness.GRADIENT_LSB_TOLERANCE,
+            2,
+            "the render suite derives its gradient with a 2 LSB tolerance, so the CLI must share it",
+        )
+
+    def test_the_state_verbs_answer_an_empty_session(self):
+        for line in STATE_LINES:
+            ok, _name, _data, _ms, err = run_line(self.controller, line)
+            self.assertTrue(ok, "%s refused an empty session: %s" % (line, err))
+
+
+class EmptySessionFrameTest(_EmptySessionCase):
+    """The frame an empty session answers with, measured down to the pixel column."""
+
+    CONTEXT = "the empty session frame record"
+
+    def test_the_frame_verbs_are_answered_by_the_controller(self):
+        frame = self.session["frame"]
+        self.assertEqual(frame["width"], STARTUP_WIDTH, "requirement 1 asks for a 1280 wide window")
+        self.assertEqual(frame["height"], STARTUP_HEIGHT, "requirement 1 asks for an 800 tall window")
+        self.assertEqual(frame["items"], 0, "an empty session has an empty draw list")
+        self.assertIsNone(frame["asset"], "the frame must state that nothing is loaded")
+        self.assertGreater(frame["ms"], 0.0, "the frame does not report the time it took")
+
+    def test_the_reply_reports_the_real_renderer(self):
+        frame = self.session["frame"]
+        self.assertEqual(frame["backend"], "wgpu", "the CLI half of 10.20 runs on the real renderer")
+        self.assertEqual(frame["renderer"], "ViewerRenderer", "a stub renderer proves nothing")
+        self.assertIsNotNone(self.session["controller"].renderer, "the first frame never built a renderer")
+        self.assertGreater(self.session["controller"].last_frame_ms(), 0.0, "last_frame_ms lost the frame")
+        pixels = frame["pixels"]
+        self.assertEqual(pixels["source"], "renderer", "the pixels did not come from the draw")
+        self.assertEqual(pixels["format"], "%dx%dx4" % (STARTUP_WIDTH, STARTUP_HEIGHT), "wrong readback shape")
+        self.assertEqual(pixels["width"], STARTUP_WIDTH)
+        self.assertEqual(pixels["height"], STARTUP_HEIGHT)
+
+    def test_the_empty_frame_measures_nothing_drawn(self):
+        pixels = self.session["frame"]["pixels"]
+        harness.assert_undrawn(pixels, "the empty session frame")
+        self.assertEqual(pixels["coverage"], 0.0, "an empty draw list covers no pixel")
+        self.assertEqual(pixels["background_rows"], STARTUP_HEIGHT, "some row is not background")
+        self.assertEqual(pixels["max_background_deviation"], 0, "something deviated from the gradient")
+        self.assertEqual(pixels["foreground_histogram"], {}, "there is a foreground to count")
+        self.assertEqual(
+            pixels["foreground_signature"],
+            EMPTY_FOREGROUND,
+            "the foreground hash of an empty draw list must be the hash of nothing",
+        )
+
+    def test_the_first_frame_is_what_created_the_renderer(self):
+        """Laziness, measured around the call rather than asserted from a comment."""
+        self.assertIsNone(self.session["renderer_before_frame"], "the session built a renderer up front")
+        self.assertIsNotNone(self.session["controller"].renderer, "the frame left the renderer unset")
+
+    def test_the_png_is_the_gradient_row_by_row(self):
+        """Real pixels: endpoints within the render suite's LSB tolerance, monotonic between."""
+        array = self.session["array"]
+        self.assertEqual(array.shape[0], STARTUP_HEIGHT, "the png is not 800 rows tall")
+        self.assertEqual(array.shape[1], STARTUP_WIDTH, "the png is not 1280 columns wide")
+        measured = harness.assert_frame_gradient(array, "the empty session PNG")
+        self.assertLessEqual(measured["worst_lsb"], harness.GRADIENT_LSB_TOLERANCE)
+        self.assertLessEqual(endpoint_delta(array[0, STARTUP_WIDTH // 2], SKY_TOP), harness.GRADIENT_LSB_TOLERANCE)
+        self.assertLessEqual(
+            endpoint_delta(array[STARTUP_HEIGHT - 1, STARTUP_WIDTH // 2], GROUND_BOTTOM),
+            harness.GRADIENT_LSB_TOLERANCE,
+        )
+
+    def test_the_reply_endpoints_match_the_png(self):
+        pixels = self.session["frame"]["pixels"]
+        array = self.session["array"]
+        for key, row in (("top_row_rgb", 0), ("bottom_row_rgb", STARTUP_HEIGHT - 1)):
+            for index in range(3):
+                self.assertLessEqual(
+                    abs(int(pixels[key][index]) - int(array[row, STARTUP_WIDTH // 2, index])),
+                    harness.GRADIENT_LSB_TOLERANCE,
+                    "pixels.%s disagrees with the png it describes on channel %d" % (key, index),
+                )
+        harness.assert_background_gradient(pixels)
+
+    def test_the_ui_door_returns_the_same_frame_as_the_verb(self):
+        """No divergence: the facade the viewport tab calls is this method, not a second path."""
+        facade = self.session["facade"]
+        self.assertEqual(facade["width"], STARTUP_WIDTH)
+        self.assertEqual(facade["height"], STARTUP_HEIGHT)
+        self.assertEqual(facade["items"], 0, "the UI door drew something with nothing loaded")
+        self.assertIsNone(facade["asset"], "the UI door did not say the session is empty")
+        self.assertFalse(facade["attached"], "a facade call without a view must not attach a target")
+        self.assertEqual(facade["draws"], 1, "the UI door drew more than once")
+        harness.assert_undrawn(facade["pixels"], "render_to_target on an empty session")
+        harness.assert_frames_match(
+            self.session["frame"]["pixels"], facade["pixels"], "the UI door versus the render verb"
+        )
+        source = source_of("render_to_target")
+        self.assertIn("self.require_frame_session()", source, "the UI door lost its empty-session guard")
+        self.assertIn("self.render(", source, "the UI door no longer draws through the render verb")
+        self.assertNotIn("require_resource()", source, "the UI door asked for a resource again")
+
+    def test_the_empty_frame_repeats_exactly(self):
+        first = self.session["frame"]
+        again = self.session["repeated"]
+        harness.assert_frames_match(first["pixels"], again["pixels"], "two empty frames")
+        self.assertEqual(first["items"], again["items"])
+        self.assertIsNone(again["asset"])
+        for key, expected in (("top_row_rgb", SKY_TOP), ("bottom_row_rgb", GROUND_BOTTOM)):
+            self.assertLessEqual(
+                endpoint_delta(again["pixels"][key], expected),
+                harness.GRADIENT_LSB_TOLERANCE,
+                "the repeated frame moved pixels.%s off the contract gradient" % key,
+            )
+
+
+class EmptySessionWireTest(unittest.TestCase):
+    """The same answers across the real process boundary, as JSON lines."""
+
+    @classmethod
+    def setUpClass(cls):
+        require_adapter("the empty session REPL session")
+        directory = harness.cache_dir("cli_empty_session")
+        cls.png_a = os.path.join(directory, "wire_empty_a.png").replace("\\", "/")
+        cls.png_b = os.path.join(directory, "wire_empty_b.png").replace("\\", "/")
+        cls.png_c = os.path.join(directory, "wire_geometry.png").replace("\\", "/")
+        cls.lines = (
+            ["ping"]
+            + list(STATE_LINES)
+            + list(DATA_LINES)
+            + [
+                "render %d %d %s" % (STARTUP_WIDTH, STARTUP_HEIGHT, cls.png_a),
+                "render %d %d %s" % (STARTUP_WIDTH, STARTUP_HEIGHT, cls.png_b),
+                "load %s" % synthetic(),
+                "select 0",
+                "render 96 64 %s" % cls.png_c,
+                "info",
+                "nodes 2",
+                "stats",
+                "quit",
+            ]
+        )
+        cls.replies, cls.code, cls.stderr = harness.run_cli(cls.lines, timeout=90.0)
+        cls.pairs = list(zip(cls.lines, cls.replies))
+        cls.answered = {}
+        for line, reply in cls.pairs:
+            cls.answered.setdefault(reply["cmd"], []).append((line, reply))
+
+    def frames(self):
+        return [reply["data"] for _line, reply in self.answered["render"] if reply["ok"]]
+
+    def reply_for(self, line: str) -> dict:
+        for candidate, reply in self.answered.get(line.split()[0], []):
+            if candidate == line:
+                return reply
+        raise harness.HarnessError("the REPL never answered %r, answered verbs: %s" % (line, sorted(self.answered)))
+
+    def last_reply_for(self, verb: str) -> dict:
+        """The newest answer for a verb, because the session sends ``stats`` twice."""
+        answers = [reply for _candidate, reply in self.answered.get(verb, [])]
+        if not answers:
+            raise harness.HarnessError("the REPL never answered %r" % verb)
+        return answers[-1]
+
+    def latest_reply_line(self, line: str) -> dict:
+        """The newest reply to this exact input line.
+
+        ``info`` and ``nodes 2`` are sent twice on purpose: once while the session is
+        empty, where they must refuse, and once after the load, where they must answer.
+        """
+        matches = [reply for candidate, reply in self.pairs if candidate == line]
+        if not matches:
+            raise harness.HarnessError("the REPL never answered %r" % line)
+        return matches[-1]
+
+    def test_the_wire_answers_state_verbs_and_keeps_the_envelope(self):
+        """One ASCII JSON object per line, and no state verb needs an asset.
+
+        This is the claim ``EnvelopeTest.test_state_only_commands_work_without_an_asset``
+        and ``EnvelopeTest.test_replies_are_single_line_json`` used to buy with two extra
+        child processes.  It is measured here against the twenty nine replies this session
+        already pays for, so the wire format is proven on refusals and on frames and not
+        only on the ok path.  ``harness.CliProcess`` already rejects a reply that is
+        missing an envelope key or whose ``ok`` and ``err`` disagree; what is added here is
+        the key set, the timing field and the ASCII rule.
+        """
+        for line in STATE_LINES:
+            reply = self.reply_for(line)
+            self.assertTrue(reply["ok"], "%s refused an empty session over the wire: %s" % (line, reply["err"]))
+        self.assertEqual(
+            data_of(self.reply_for("tab new viewport extra"), "tabs")[-1]["title"],
+            "extra",
+            "the dock command did not add the tab it was asked for",
+        )
+        self.assertFalse(
+            data_of(self.reply_for("tab hide 0"), "tabs")[0]["visible"],
+            "tab hide 0 answered ok without hiding anything",
+        )
+        self.assertTrue(
+            data_of(self.reply_for("tab show 0"), "tabs")[0]["visible"],
+            "tab show 0 answered ok without showing the tab again",
+        )
+        self.assertEqual(data_of(self.reply_for("layout grid"), "layout"), "grid", "layout grid did not take")
+        self.assertEqual(data_of(self.latest_reply_line("info"), "backend"), "core", "the loaded session lost its reader")
+        self.assertEqual(data_of(self.latest_reply_line("nodes 2"), "shown"), 2, "nodes 2 did not honour its limit")
+        self.assertEqual(len(self.replies), len(self.lines), "a command went unanswered")
+        for reply in self.replies:
+            self.assertEqual(
+                set(reply), set(protocol.ENVELOPE_KEYS), "a reply line lost the envelope: %s" % sorted(reply)
+            )
+            self.assertGreaterEqual(reply["ms"], 0.0, "a reply line carries no timing")
+            self.assertTrue(json.dumps(reply, sort_keys=True).isascii(), "a reply line is not ASCII JSON")
+
+    def test_the_conversation_survived_its_own_refusals(self):
+        self.assertEqual(len(self.replies), len(self.lines), "a command went unanswered")
+        self.assertEqual(self.stderr, "", "the REPL wrote to stderr: %s" % self.stderr[:400])
+        self.assertNotIn("Traceback", self.stderr, "a refusal reached the user as a traceback")
+        self.assertEqual(self.code, 1, "a session that contains a refusal must exit 1")
+
+    def test_the_wire_refuses_data_verbs_and_answers_frame_verbs(self):
+        for line in DATA_LINES:
+            reply = self.reply_for(line)
+            self.assertFalse(reply["ok"], "%s answered ok over the wire" % line)
+            self.assertEqual(reply["err"], NO_ASSET, "%s changed the refusal over the wire" % line)
+        frames = self.frames()
+        self.assertEqual(len(frames), 3, "the REPL answered a different number of frames than it was sent")
+        for index in (0, 1):
+            frame = frames[index]
+            self.assertEqual(frame["width"], STARTUP_WIDTH, "requirement 1's width is missing from the wire reply")
+            self.assertEqual(frame["height"], STARTUP_HEIGHT, "requirement 1's height is missing from the wire reply")
+            self.assertEqual(frame["items"], 0, "the wire frame drew something with nothing loaded")
+            self.assertIsNone(frame["asset"], "the wire reply did not say the session is empty")
+            self.assertEqual(frame["renderer"], "ViewerRenderer")
+            harness.assert_undrawn(frame["pixels"], "the wire frame")
+
+    def test_the_wire_png_is_the_gradient(self):
+        self.assertTrue(os.path.isfile(self.png_a), "the wire render wrote no png")
+        self.assertTrue(os.path.isfile(self.png_b), "the repeated wire render wrote no png")
+        measured = harness.assert_frame_gradient(harness.load_png(self.png_a), "the wire png")
+        self.assertLessEqual(measured["worst_lsb"], harness.GRADIENT_LSB_TOLERANCE)
+        frames = self.frames()
+        harness.assert_frames_match(
+            frames[0]["pixels"], frames[1]["pixels"], "two wire frames of an empty session"
+        )
+
+    def test_the_same_session_draws_geometry_after_an_asset_arrives(self):
+        """One renderer serves the empty state and the loaded one, so an empty frame
+        never leaves a destroyed target behind for a submitted command to reference."""
+        frames = self.frames()
+        geometry = frames[2]
+        self.assertEqual(geometry["width"], 96)
+        self.assertEqual(geometry["height"], 64)
+        self.assertGreater(geometry["items"], 0, "the selection drew nothing after the load")
+        self.assertIsNotNone(geometry["asset"], "the frame record lost the asset it drew")
+        harness.assert_geometry_drawn(geometry["pixels"], 0.001, "the frame after the load")
+        harness.assert_background_gradient(geometry["pixels"])
+        self.assertNotEqual(
+            frames[0]["pixels"]["signature"], geometry["pixels"]["signature"], "loading changed no pixel"
+        )
+        stats = self.last_reply_for("stats")["data"]
+        self.assertEqual(int(stats["renders"]), 3, "the session miscounted the frames it drew")
+        self.assertEqual(int(stats["errors"]), len(DATA_LINES), "the refusals were not counted as errors")
+        self.assertEqual(int(stats["loads"]), 1, "the wire session miscounted loads")

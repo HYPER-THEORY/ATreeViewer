@@ -173,9 +173,11 @@ REQUIREMENT_MAP: tuple = (
     {
         "req": "1",
         "statement": "the tool is an application window with docks that opens with no asset loaded",
-        "commands": ("tab", "layout", "stats"),
+        "commands": ("tab", "layout", "stats", "render"),
         "tests": (
-            "EnvelopeTest.test_state_only_commands_work_without_an_asset",
+            "test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope",
+            "test_cli_empty_session.EmptySessionWireTest.test_the_wire_refuses_data_verbs_and_answers_frame_verbs",
+            "test_cli_empty_session.EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row",
             "GuiLinkageTest.test_offscreen_window_starts_loads_and_closes",
         ),
         "basis": "docs/CONTRACT.md 10.15 and 10.20 state requirement 1 as the empty starting window",
@@ -186,7 +188,7 @@ REQUIREMENT_MAP: tuple = (
         "commands": ("load", "info", "nodes"),
         "tests": (
             "RealAssetTest.test_header_counts_and_arrays",
-            "EnvelopeTest.test_replies_are_single_line_json",
+            "test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope",
             "MalformedContainerTest.test_bad_magic",
             "FallbackParityTest.test_the_fallback_never_replaces_the_default_reader",
         ),
@@ -245,6 +247,8 @@ REQUIREMENT_MAP: tuple = (
         "commands": ("render",),
         "tests": (
             "PixelEvidenceTest.test_background_gradient_and_geometry",
+            "test_cli_empty_session.EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row",
+            "test_cli_empty_session.EmptySessionWireTest.test_the_wire_png_is_the_gradient",
             "test_cli_vram_pressure.TightBudgetPressureTest.test_the_session_still_answers_after_the_pressure",
         ),
         "basis": "docs/CONTRACT.md 10.20 quotes requirement 4.3 for the gradient",
@@ -317,9 +321,10 @@ REQUIREMENT_MAP: tuple = (
         "commands": ("ping", "help", "quit", "load", "render"),
         "tests": (
             "EnvelopeTest.test_ping_and_preload",
-            "EnvelopeTest.test_replies_are_single_line_json",
+            "test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope",
             "NewVerbTest.test_grammar_lists_the_new_verbs",
             "GrammarErrorTest.test_each_error_path",
+            "test_cli_empty_session.EmptySessionPostureTest.test_a_machine_without_an_adapter_refuses_the_frame_in_one_line",
             "ControllerBehaviourTest.test_command_surface_is_complete",
         ),
         "basis": "contract section 6 is the CLI protocol the map is written against",
@@ -330,7 +335,7 @@ REQUIREMENT_MAP: tuple = (
         "commands": ("info", "stats"),
         "tests": (
             "PackageEntryTest.test_info_flag_reports_the_real_backends",
-            "EnvelopeTest.test_replies_are_single_line_json",
+            "test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope",
             "PristineSessionTest.test_stats_reports_the_active_backends",
         ),
         "basis": "INFERRED: contract section 7 conventions plus the _deps lookup in tests/harness.py",
@@ -362,7 +367,7 @@ REQUIREMENT_MAP: tuple = (
             "AssetGateTest.test_missing_shipped_assets_are_not_green",
             "RealAssetTest.test_container_truth_table",
             "RealAssetTest.test_selection_of_real_nodes_renders",
-            "EnvelopeTest.test_replies_are_single_line_json",
+            "test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope",
             "PixelEvidenceTest.test_the_gpu_report_reaches_the_cli",
         ),
         "basis": "INFERRED: rulings 10.16 and 10.19 make this the acceptance rule",
@@ -418,12 +423,33 @@ REQUIREMENT_FRAMES: dict = {
     "8.2": ("11_saved_render_image",),
 }
 
+#: Which run a row's proof needs. Ruling 10.21, phase 8 ratification: "a row is not
+#: complete unless it names a case that runs in the delivered default tier, so the map
+#: carries a frame column and a tier column". A row absent here is fully proven inside
+#: ``python -m tests.selftest`` as delivered. A row listed here names the cited cases
+#: that only run under ``--full``, so the row says what it needs instead of reading as
+#: covered. Ruling 10.23 is why this is data and not prose:
+#: ``tests/test_static_rules.py`` re-reads the skip decorators on every cited case and
+#: fails if the claim and the gate disagree in either direction.
+REQUIREMENT_TIERS: dict = {
+    "4.2": (
+        "delivered + full",
+        (
+            "test_cli_vram_pressure.FullSelectionPressureTest.test_selecting_every_node_states_its_limit_and_the_session_recovers",
+            "test_cli_vram_pressure.FullSelectionEvictionTest.test_every_node_of_the_asset_evicts_and_the_scene_still_clears_to_the_gradient",
+            "test_cli_vram_pressure.EvictionChurnSurvivalTest.test_rotating_selections_under_a_256_kib_ceiling_keep_the_child_alive",
+        ),
+    ),
+}
+
 #: Rows whose acceptance evidence is not complete on this branch. Ruling 10.20 splits
-#: ownership: dev2 proved the render half, dev3 owes the ui half. A row listed here is
-#: reported as in flight in README and can never be counted as proven by a frame alone.
+#: ownership: dev2 proved the render half, dev3 owes the ui half. 10.22 then ruled the
+#: empty session a renderable state and named the refusal as the bug, which is what the
+#: cli half of these two rows delivers. A row listed here is reported as in flight in
+#: README and can never be counted as proven by a frame alone.
 ACCEPTANCE_IN_FLIGHT: dict = {
-    "1": "dev3, contract 10.20: the real window has to request and present a frame after a target is attached and after the last tab closes; 01_empty_viewport is proven render-side by EmptyViewportFrameTest.test_the_frame_after_the_last_geometry_is_pure_gradient in tests/test_render_channels.py and CLI-side by TightBudgetPressureTest.test_the_session_still_answers_after_the_pressure, but no ui test names the presented gradient yet",
-    "4.3": "dev3, contract 10.20: the empty draw list gradient is proven render-side by EmptyViewportFrameTest.test_the_frame_after_the_last_geometry_is_pure_gradient in tests/test_render_channels.py and CLI-side by PixelEvidenceTest.test_background_gradient_and_geometry; the ui side that shows it in the live window is being fixed on dev/3",
+    "1": "dev3, contracts 10.20 and 10.22: the CLI half landed in phase 8, where test_cli_empty_session.EmptySessionWireTest.test_the_wire_refuses_data_verbs_and_answers_frame_verbs draws 1280x800 from a session with no asset across the real --json-stdio boundary and EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row measures that png row by row, and tools/visual_acceptance.py now writes 01_empty_viewport from a presented frame (measured on this tree: the widget grab is 1280x701, top row (189, 195, 199), bottom row (44, 62, 80), within one lsb of the contract ramp); what is still owed is the ui half -- no ui test names the gradient the live window presents, and two cases in tests/test_ui_app.py still assert the frameless posture phase 8 replaced, which 10.22 says has to become the empty session producing the gradient frame and then standing down on the 400 ms idle budget",
+    "4.3": "dev3, contracts 10.20 and 10.22: the gradient behind an empty draw list is proven render-side by EmptyViewportFrameTest.test_the_frame_after_the_last_geometry_is_pure_gradient in tests/test_render_channels.py and, since phase 8, CLI-side by EmptySessionFrameTest.test_the_ui_door_returns_the_same_frame_as_the_verb, which shows the facade method the viewport tab calls answers the same frame the render verb does, plus PixelEvidenceTest.test_background_gradient_and_geometry; the live window shows it when the acceptance tool grabs it, and the ui side that asserts it in a test is being fixed on dev/3",
 }
 
 
@@ -516,7 +542,19 @@ def require_table_support(reply, table, members, consequence, owner="dev1", sect
 
 
 class EnvelopeTest(unittest.TestCase):
-    """Wire format rules that hold before any asset exists."""
+    """Wire format rules that hold before any asset exists.
+
+    Two more of this class's children went in phase 8.  The pre-load refusal list is now
+    ``tests/test_cli_empty_session.py::EmptySessionWireTest``, which runs the same fourteen
+    data-verb refusals (and the same exit code 1) in the one child that also proves the two
+    frame verbs answer an empty session.  ``test_state_only_commands_work_without_an_asset``
+    and ``test_replies_are_single_line_json`` moved into the same class as
+    ``test_the_wire_answers_state_verbs_and_keeps_the_envelope``: that child answers the
+    state verbs, the refusals, three frames and a load, so the envelope is checked on
+    twenty nine replies instead of six, and the dock claims keep their payload assertions.
+    What stays here is what only a separate process can show: a session that never refuses
+    (``test_ping_and_preload``, the exit code 0 witness) and the two launch forms.
+    """
 
     def test_ping_and_preload(self):
         replies, code, stderr = harness.run_cli(["ping", "quit"], args=DEFAULT_ARGS)
@@ -529,40 +567,6 @@ class EnvelopeTest(unittest.TestCase):
         self.assertEqual(replies[0]["data"]["reader_backend"], "core", "the default path resolves to dev1's reader")
         self.assertEqual(replies[0]["data"]["resource_backend"], "none", "nothing is loaded yet")
         self.assertEqual(replies[0]["data"]["renderer"], "wgpu", "the default renderer is dev2's ViewerRenderer")
-
-    def test_commands_before_load_are_rejected(self):
-        lines = [
-            "info",
-            "describe",
-            "describe 0",
-            "nodes",
-            "representations 0",
-            "select 0",
-            "pick 0",
-            "channel shade",
-            "camera fit",
-            "render 8 8",
-            "material list",
-            "vertex_color raw",
-            "voxel_backend boxes",
-            "debug all on",
-        ]
-        replies, code, _stderr = harness.run_cli(lines + ["quit"], args=DEFAULT_ARGS)
-        for line, reply in zip(lines, replies):
-            self.assertFalse(reply["ok"], "%s should fail before load" % line)
-            self.assertIn("load", reply["err"].lower(), "%s must point at the missing load" % line)
-        self.assertEqual(code, 1, "a failing command must show in the exit code")
-
-    def test_state_only_commands_work_without_an_asset(self):
-        replies, code, stderr = harness.run_cli(
-            ["tab list", "tab new viewport extra", "tab hide 0", "tab show 0", "layout grid", "stats", "quit"],
-            args=DEFAULT_ARGS,
-        )
-        self.assertTrue(all(reply["ok"] for reply in replies), stderr)
-        self.assertEqual(code, 0)
-        self.assertEqual(reply_value(replies[1], "tabs")[-1]["title"], "extra")
-        self.assertFalse(reply_value(replies[2], "tabs")[0]["visible"])
-        self.assertEqual(reply_value(replies[4], "layout"), "grid")
 
     def test_one_shot_command_form(self):
         proc = harness.run_python_code(
@@ -589,16 +593,6 @@ class EnvelopeTest(unittest.TestCase):
         self.assertEqual(first["cmd"], "load")
         self.assertTrue(first["ok"], first["err"])
         self.assertEqual(first["data"]["backend"], "core", "--load must use the default reader")
-
-    def test_replies_are_single_line_json(self):
-        replies, _code, _stderr = harness.run_cli(
-            ["ping", "load %s" % synthetic(), "info", "nodes 2", "stats", "quit"], args=DEFAULT_ARGS
-        )
-        self.assertEqual(len(replies), 6)
-        for reply in replies:
-            self.assertEqual(set(reply), set(protocol.ENVELOPE_KEYS))
-            self.assertGreaterEqual(reply["ms"], 0.0)
-            self.assertTrue(json.dumps(reply).isascii(), "a reply line must be ASCII JSON")
 
 
 # -----------------------------------------------------------------------------

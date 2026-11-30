@@ -48,6 +48,14 @@ BACKGROUND_TOP = (189, 195, 199)
 BACKGROUND_BOTTOM = (44, 62, 80)
 BACKGROUND_TOLERANCE = 6
 
+#: Row accurate gradient tolerance, taken from dev2's render suite
+#: (``tests/test_render_channels.py:LSB_TOLERANCE``) so the CLI and the render layer
+#: cannot hold two different opinions about what "is the gradient" means. Rounding is
+#: 0.5 LSB and the pixel centre sits half a row off an endpoint, which leaves a two fold
+#: margin. ``BACKGROUND_TOLERANCE`` above stays the coarser "did anything change" bound
+#: that the coverage masks use.
+GRADIENT_LSB_TOLERANCE = 2
+
 #: Prefix every blocked capability carries, so a run reports what siblings owe.
 BLOCKED_TAG = "BLOCKED"
 
@@ -451,6 +459,110 @@ def assert_background_gradient(pixels: Dict[str, Any], tolerance: int = BACKGROU
                     "pixels.%s %s differs from the contract gradient %s by %d on channel %d"
                     % (key, list(got), list(expected), delta, index)
                 )
+
+
+def expected_gradient_rows(height: int):
+    """The bytes contract 4.3 requires on every row of a ``height`` tall frame.
+
+    Same model dev2 asserts the renderer against: ``background.wgsl`` interpolates
+    linearly in normalized device y, the centre of row ``r`` sits at
+    ``t = 1 - (2r + 1) / (2 * height)``, and the expected byte is
+    ``round(lerp(GROUND_BOTTOM, SKY_TOP, t))`` per channel.
+    """
+    import numpy as np
+
+    height = int(height)
+    rows = np.arange(height, dtype=np.float64)
+    t = 1.0 - (2.0 * rows + 1.0) / (2.0 * float(max(height, 1)))
+    top = np.asarray(BACKGROUND_TOP, dtype=np.float64)
+    bottom = np.asarray(BACKGROUND_BOTTOM, dtype=np.float64)
+    return np.round(bottom[None, :] * (1.0 - t[:, None]) + top[None, :] * t[:, None])
+
+
+def assert_frame_gradient(array, what: str = "frame", tolerance: int = GRADIENT_LSB_TOLERANCE) -> Dict[str, Any]:
+    """Assert an (H, W, >=3) pixel buffer *is* the contract gradient, row by row.
+
+    Three separable claims, all measured rather than assumed:
+
+    * every row of the centre column is within ``tolerance`` bytes of the analytic
+      gradient, so a black frame, a cleared frame or an inverted ramp cannot pass;
+    * the endpoints are ``BACKGROUND_TOP`` / ``BACKGROUND_BOTTOM`` within the same
+      tolerance;
+    * each channel is non-increasing going down the column and actually spans the
+      ramp, so a flat colour that happens to hit one endpoint cannot pass either.
+
+    Returns the measured numbers (worst row error, endpoints, per channel span) so a
+    caller can print them in the run log.
+    """
+    import numpy as np
+
+    if array is None or not hasattr(array, "shape") or len(array.shape) < 3:
+        raise HarnessError("%s is not a pixel buffer with channels, got %r" % (what, getattr(array, "shape", array)))
+    height, width = int(array.shape[0]), int(array.shape[1])
+    if height < 2 or width < 2:
+        raise HarnessError("%s is %dx%d, too small to carry a gradient" % (what, width, height))
+    column = array[:height, width // 2, :3].astype(np.float64)
+    expected = expected_gradient_rows(height)
+    worst = int(np.max(np.abs(column - expected)))
+    if worst > tolerance:
+        row = int(np.argmax(np.max(np.abs(column - expected), axis=1)))
+        raise HarnessError(
+            "%s is %d LSB from the contract gradient at row %d: got %s, expected %s of %d rows"
+            % (what, worst, row, [int(v) for v in column[row]], [int(v) for v in expected[row]], height)
+        )
+    for label, got, want in (("top", column[0], BACKGROUND_TOP), ("bottom", column[-1], BACKGROUND_BOTTOM)):
+        delta = int(np.max(np.abs(got - np.asarray(want, dtype=np.float64))))
+        if delta > tolerance:
+            raise HarnessError(
+                "%s %s row %s differs from the contract endpoint %s by %d LSB"
+                % (what, label, [int(v) for v in got], list(want), delta)
+            )
+    steps = column[1:] - column[:-1]
+    up = int(np.count_nonzero(steps > 0))
+    if up:
+        index = int(np.argmax(np.max(steps, axis=1) > 0)) + 1
+        raise HarnessError(
+            "%s is not monotonic down the column: channel rises at row %d (%s after %s), so this is "
+            "not the sky-to-ground ramp" % (what, index, [int(v) for v in column[index]], [int(v) for v in column[index - 1]])
+        )
+    spans = [int(column[0][channel] - column[-1][channel]) for channel in range(3)]
+    if min(spans) < 100:
+        raise HarnessError(
+            "%s spans only %s bytes per channel down the column, expected the full 145/133/119 ramp"
+            % (what, spans)
+        )
+    if array.shape[2] >= 4:
+        holes = int(np.count_nonzero(array[..., 3] != 255))
+        if holes:
+            raise HarnessError(
+                "%s leaves %d of %d pixels non opaque, so the background pass missed them"
+                % (what, holes, height * width)
+            )
+    return {"worst_lsb": worst, "top": [int(v) for v in column[0]], "bottom": [int(v) for v in column[-1]], "spans": spans, "rows": height, "column": width // 2}
+
+
+def gpu_adapter_present() -> Tuple[bool, Dict[str, Any]]:
+    """Is there a wgpu adapter on this machine? Enumerates one, creates no device.
+
+    Contract section 9.4 keeps its force for the suites that *owe* pixel evidence:
+    ``require_gpu`` raises and a missing driver is a red run. This probe exists for the
+    other shape, a test whose whole subject is a frame that any GPU can produce, where
+    the phase 8 ruling is to state a reason and step aside rather than fail a machine
+    that has no adapter at all. It deliberately does not call ``get_device()``: asking
+    for a device here would create the very resource the test is only trying to find out
+    about.
+    """
+    try:
+        module = importlib.import_module("atreeviewer.render.device")
+    except Exception as exc:
+        return False, {"error": "atreeviewer.render.device is not importable: %s: %s" % (type(exc).__name__, exc)}
+    try:
+        adapter = module.pick_adapter()
+    except Exception as exc:
+        return False, {"error": "%s: %s" % (type(exc).__name__, exc)}
+    if adapter is None:
+        return False, {"error": "the device module reported no adapter"}
+    return True, {"summary": str(getattr(adapter, "summary", ""))}
 
 
 def assert_geometry_drawn(pixels: Dict[str, Any], minimum: float = 0.001, what: str = "frame") -> float:
