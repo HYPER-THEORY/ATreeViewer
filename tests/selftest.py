@@ -124,6 +124,16 @@ DEMO_PIXEL_LINES: Tuple[str, ...] = (
     "material 0 clear_map bc",
 )
 
+#: The first frame of a fresh child pays real device initialisation: 1.15 s measured for
+#: the first ``render`` of a new process and 2-85 ms for every frame after it, which is
+#: the same split ``tests/test_cli_empty_session.py`` reports for its own child.  The demo
+#: child therefore waits on its own clock instead of the tier's remaining seconds: a
+#: per line timeout squeezed by what the tier has left turns a slow run into a false
+#: ``no reply to 'render 64 64 ...'`` failure, and requirement 8.2 forbids reporting a
+#: result that was never measured.  The private budget still bounds the session.
+DEMO_CHILD_BUDGET_S = 20.0
+DEMO_LINE_TIMEOUT_S = 8.0
+
 #: Members this checkout's default path actually uses. Every row probes the exact
 #: attribute name, so a change in a sibling module shows up here as a state that is
 #: not PRESENT rather than as a guessed word in a note. Dotted member names walk one
@@ -699,7 +709,9 @@ def step_demo(budget: harness.Budget, paths: Dict[str, str], stream, quiet: bool
     Contract section 9.4: the default path may not use the bundled fallback reader or
     the stub renderer, and a frame is only accepted when the downloaded pixels say so.
     The pixel lines run in the same child process as the documented chain, so the
-    evidence costs one device initialisation and nothing is skipped.
+    evidence costs one device initialisation and nothing is skipped.  That first frame is
+    what the child waits for, so it waits on DEMO_CHILD_BUDGET_S rather than on the
+    seconds the tier happens to have left.
     """
     rows: List[List[Any]] = []
     asset = paths.get("default_lz4") or next(iter(paths.values()), "")
@@ -724,7 +736,11 @@ def step_demo(budget: harness.Budget, paths: Dict[str, str], stream, quiet: bool
     lines = [line.format(**fields) for line in DEMO_LINES + DEMO_PIXEL_LINES] + ["quit"]
     started = time.perf_counter()
     try:
-        replies, code, stderr = harness.run_cli(lines, budget=budget, timeout=30.0)
+        replies, code, stderr = harness.run_cli(
+            lines,
+            budget=harness.Budget(max(DEMO_CHILD_BUDGET_S, budget.remaining()), "demo session"),
+            timeout=DEMO_LINE_TIMEOUT_S,
+        )
     except Exception as exc:
         ms = (time.perf_counter() - started) * 1000.0
         rows.append(["steps", "demo", "FAIL", round(ms, 1), "%s: %s" % (type(exc).__name__, exc)])
