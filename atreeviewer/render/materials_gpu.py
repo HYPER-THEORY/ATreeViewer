@@ -35,7 +35,7 @@ from __future__ import annotations
 import io
 import os
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import numpy as np
 
@@ -190,6 +190,30 @@ def _mip_levels(width: int, height: int, count: int) -> int:
     return levels
 
 
+class _MaterialRow(NamedTuple):
+    """One table row as ``MaterialLibrary._collect`` read it, before any GPU object.
+
+    The row is collected first and bound afterwards so the whole table can be compared
+    against what is already bound (contract 10.32): the resolved map path and the
+    texture handle it produced are part of the row, and those are exactly what a bind
+    group points at.
+    """
+
+    index: int
+    name: str
+    alpha_clip: float
+    declared: bool
+    two_sided: bool
+    color: Tuple[float, float, float, float]
+    base_color_path: str
+    normal_path: str
+    base_color_handle: Any
+    normal_handle: Any
+    has_base_color: int
+    has_normal: int
+    notes: Tuple[str, ...]
+
+
 class MaterialLibrary:
     """Owns the group 2 bind layout, the sampler, decoded textures and cache.
 
@@ -213,6 +237,20 @@ class MaterialLibrary:
         self._groups: Dict[int, MaterialEntry] = {}
         self._notes: List[str] = []
         self._stats = {"decodes": 0, "texture_bytes": 0, "cache_hits": 0}
+        #: Bumped whenever the texture cache loses entries a resolved table points
+        #: at, so the sync gate below re builds instead of keeping bind groups over
+        #: released textures.
+        self._generation = 0
+        #: Counts syncs that really rebuilt the bind groups. The renderer reads it in
+        #: its draw list signature, because such a sync releases the groups a previous
+        #: draw record bound.
+        self._sync_generation = 0
+        #: The entries the last real sync bound, in table order.
+        self._entries: List[MaterialEntry] = []
+        #: Key of ``_entries``, see ``_table_key``; None once anything bound changed.
+        self._sync_key: Optional[Tuple[Any, ...]] = None
+        #: Syncs handed the previous entries back without touching the device.
+        self._sync_skips = 0
         #: Global two sided fallback, see ``set_two_sided_default`` and contract 9.5.
         self._two_sided_default = False
         #: The whole packed table, kept so a fallback flip can rewrite one record.
@@ -457,36 +495,36 @@ class MaterialLibrary:
                 return candidate
         return None
 
-    def sync(
-        self,
-        table: Any,
-        roots: Optional[List[str]] = None,
-        two_sided: Optional[bool] = None,
-    ) -> List[MaterialEntry]:
-        """Rebuild the per material bind groups from a material table.
+    @property
+    def generation(self) -> int:
+        """Texture cache generation, part of the ``sync`` dirty key."""
+        return int(self._generation)
 
-        ``table`` goes through ``channels.material_entries``, the single reader for
-        every shape a table has: the real ``core.materials.MaterialTable`` is not
-        iterable at all (``len(table)`` plus ``params(index)`` and a ``names``
-        list), the CLI forwards a list of dicts with ``base_color_map`` style keys,
-        and the fixtures are dataclasses. Iterating the core table produced an empty
-        list, which read as "this asset has no textures".
+    @property
+    def sync_generation(self) -> int:
+        """Counts the ``sync`` calls that replaced the bind groups it handed out.
 
-        ``two_sided`` is the global fallback for a material the table cannot answer.
-        A resolved ``double_sided`` wins, then an older field spelling, then the
-        material name rule (contract 9.5); only when all three are silent does this
-        value apply, so ``renderer.set_two_sided`` cannot override an asset.
-        Materials whose map file is missing keep working with the placeholder
-        texture and record a note.
+        ``ViewerRenderer._draw_signature`` reads this: a caller that syncs the library
+        directly releases the bind groups the current draw records still name, and the
+        renderer has to rebuild even when its own item list and material revision are
+        untouched. Without it that rebuild would depend on the caller going through
+        ``set_materials``.
         """
-        if self._disposed:
-            raise MaterialUploadError("material library is disposed")
-        if two_sided is not None:
-            self._two_sided_default = bool(two_sided)
-        materials = channels_module.material_entries(table)
-        entries: List[MaterialEntry] = []
-        packed = np.zeros((max(1, len(materials)) * MATERIAL_SIZE // 4,), np.float32)
-        self._notes = []
+        return int(self._sync_generation)
+
+    def _collect(
+        self, materials: List[dict], roots: Optional[List[str]]
+    ) -> Tuple[List[_MaterialRow], List[str]]:
+        """Read every row ``sync`` would bind, and the notes that go with them.
+
+        No GPU object is created here. Map paths are resolved and their handles looked
+        up, which is what makes the gate honest rather than optimistic: a map file that
+        appeared since the last sync produces a different handle and therefore a
+        different table key, an unchanged one is a texture cache hit, and a row that
+        still cannot find its file keeps its note and its placeholder.
+        """
+        rows: List[_MaterialRow] = []
+        notes: List[str] = []
         undetermined = 0
         for record in materials[:_MAX_MATERIALS_PER_TABLE]:
             index = int(record["index"])
@@ -513,43 +551,166 @@ class MaterialLibrary:
             nm_handle = self._placeholder_nm
             has_bc = 0
             has_nm = 0
-            notes: List[str] = []
+            row_notes: List[str] = []
             for kind, raw_path in (("base_color", bc_path), ("normal", nm_path)):
                 if not raw_path:
                     continue
                 resolved = self.resolve_path(raw_path, roots)
                 if resolved is None:
-                    notes.append("%s map missing for material %d: %s" % (kind, index, raw_path))
+                    row_notes.append(
+                        "%s map missing for material %d: %s" % (kind, index, raw_path)
+                    )
                     continue
                 try:
                     handle = self.texture(resolved)
                 except MaterialUploadError as exc:
-                    notes.append("%s map unusable: %s" % (kind, exc))
+                    row_notes.append("%s map unusable: %s" % (kind, exc))
                     continue
                 if kind == "base_color":
                     bc_handle, has_bc = handle, 1
+                    bc_path = resolved
                 else:
                     nm_handle, has_nm = handle, 1
-
-            packed_record = pack_material(
-                color, alpha_clip, has_bc, has_nm, 1 if two_sided_value else 0
+                    nm_path = resolved
+            rows.append(
+                _MaterialRow(
+                    index=index,
+                    name=name,
+                    alpha_clip=alpha_clip,
+                    declared=declared,
+                    two_sided=two_sided_value,
+                    color=color,
+                    base_color_path=str(bc_path or ""),
+                    normal_path=str(nm_path or ""),
+                    base_color_handle=bc_handle,
+                    normal_handle=nm_handle,
+                    has_base_color=has_bc,
+                    has_normal=has_nm,
+                    notes=tuple(row_notes),
+                )
             )
-            offset = index * (MATERIAL_SIZE // 4)
-            packed[offset:offset + packed_record.size] = packed_record
+            notes.extend(row_notes)
+        if undetermined:
+            # Say it out loud: the global fallback is in charge for these rows, which
+            # is the gap contract 9.5 asks dev1 to close.
+            notes.append(
+                "%d materials declare no two sided state, the global default %s is used"
+                % (undetermined, "on" if self._two_sided_default else "off")
+            )
+        return rows, notes
 
+    def _table_key(
+        self, rows: List[_MaterialRow], material_count: int, roots: Optional[List[str]]
+    ) -> Tuple[Any, ...]:
+        """Content key of the state ``_collect`` just read.
+
+        Everything that reaches a bind group or the parameter buffer is in here: the
+        texture cache generation, the upload size and mip count, the global two sided
+        fallback, the roots, how many rows the table has at all (not just how many were
+        taken), and per row the index, the name, the resolved map paths, the identity of
+        the handles those paths produced, the alpha clip sentinel, the two sided answer
+        and the base color. Two tables that key alike cannot differ in what the device
+        holds, which is the whole claim the gate in ``sync`` makes.
+
+        The sync generation is deliberately absent: it counts uploads, so putting it in
+        the key it gates would make every upload a reason to upload again. The renderer
+        reads it separately, in its draw list signature.
+        """
+        return (
+            int(self._generation),
+            int(self._max_size),
+            int(self._mips),
+            bool(self._two_sided_default),
+            tuple(str(root) for root in (roots or ())),
+            int(material_count),
+            tuple(
+                (
+                    row.index,
+                    row.name,
+                    row.base_color_path,
+                    row.normal_path,
+                    row.alpha_clip,
+                    row.two_sided,
+                    row.color,
+                    id(row.base_color_handle),
+                    id(row.normal_handle),
+                )
+                for row in rows
+            ),
+        )
+
+    def sync(
+        self,
+        table: Any,
+        roots: Optional[List[str]] = None,
+        two_sided: Optional[bool] = None,
+    ) -> List[MaterialEntry]:
+        """Rebuild the per material bind groups from a material table.
+
+        ``table`` goes through ``channels.material_entries``, the single reader for
+        every shape a table has: the real ``core.materials.MaterialTable`` is not
+        iterable at all (``len(table)`` plus ``params(index)`` and a ``names``
+        list), the CLI forwards a list of dicts with ``base_color_map`` style keys,
+        and the fixtures are dataclasses. Iterating the core table produced an empty
+        list, which read as "this asset has no textures".
+
+        ``two_sided`` is the global fallback for a material the table cannot answer.
+        A resolved ``double_sided`` wins, then an older field spelling, then the
+        material name rule (contract 9.5); only when all three are silent does this
+        value apply, so ``renderer.set_two_sided`` cannot override an asset.
+        Materials whose map file is missing keep working with the placeholder
+        texture and record a note.
+
+        Contract 10.32 gates the call. The rows are collected first (``_collect``) and
+        keyed (``_table_key``); a table that keys the same as the entries already bound
+        returns those entries without creating a bind group, writing the parameter
+        buffer or releasing anything. The renderer's ``set_materials`` reads
+        ``sync_generation`` across the call to learn whether the draws it built from
+        the previous answer are still valid.
+        """
+        if self._disposed:
+            raise MaterialUploadError("material library is disposed")
+        if two_sided is not None:
+            self._two_sided_default = bool(two_sided)
+        materials = channels_module.material_entries(table)
+        rows, notes = self._collect(materials, roots)
+        self._notes = notes
+        key = self._table_key(rows, len(materials), roots)
+        if key == self._sync_key and len(self._entries) == len(rows):
+            # Contract 10.32: the controller pushes its table on every presented frame.
+            # Rows that resolve to the maps, the parameter bytes and the two sided
+            # answers already bound need no new bind group, no parameter write and no
+            # release of the groups the live draw records point at, so the previous
+            # entries are handed straight back. This is also what makes the sync cheap
+            # enough to keep calling ``_collect`` per frame: the filesystem and the
+            # texture cache are still consulted, the device is not.
+            self._sync_skips += 1
+            return list(self._entries)
+        entries: List[MaterialEntry] = []
+        packed = np.zeros((max(1, len(materials)) * MATERIAL_SIZE // 4,), np.float32)
+        for row in rows:
+            packed_record = pack_material(
+                row.color,
+                row.alpha_clip,
+                row.has_base_color,
+                row.has_normal,
+                1 if row.two_sided else 0,
+            )
+            offset = row.index * (MATERIAL_SIZE // 4)
+            packed[offset:offset + packed_record.size] = packed_record
             param_buffer = self._param_buffer
             bind_group = self._device.create_bind_group(
-                label="atree-material-%d" % index,
+                label="atree-material-%d" % row.index,
                 layout=self.bind_group_layout,
                 entries=[
                     {"binding": 0, "resource": self._sampler},
-                    {"binding": 1, "resource": bc_handle.view},
-                    {"binding": 2, "resource": nm_handle.view},
+                    {"binding": 1, "resource": row.base_color_handle.view},
+                    {"binding": 2, "resource": row.normal_handle.view},
                     {
                         "binding": 3,
                         "resource": {
                             "buffer": param_buffer,
-                            "offset": index * MATERIAL_SIZE,
+                            "offset": row.index * MATERIAL_SIZE,
                             "size": MATERIAL_SIZE,
                         },
                     },
@@ -557,27 +718,18 @@ class MaterialLibrary:
             )
             entries.append(
                 MaterialEntry(
-                    index=index,
-                    name=name,
+                    index=row.index,
+                    name=row.name,
                     bind_group=bind_group,
                     packed=packed_record,
-                    two_sided=two_sided_value,
-                    has_base_color_map=bool(has_bc),
-                    has_normal_map=bool(has_nm),
-                    alpha_clip=alpha_clip,
-                    notes=notes,
-                    two_sided_declared=declared,
-                    base_color=color,
+                    two_sided=row.two_sided,
+                    has_base_color_map=bool(row.has_base_color),
+                    has_normal_map=bool(row.has_normal),
+                    alpha_clip=row.alpha_clip,
+                    notes=list(row.notes),
+                    two_sided_declared=row.declared,
+                    base_color=row.color,
                 )
-            )
-            self._notes.extend(notes)
-
-        if undetermined:
-            # Say it out loud: the global fallback is in charge for these rows, which
-            # is the gap contract 9.5 asks dev1 to close.
-            self._notes.append(
-                "%d materials declare no two sided state, the global default %s is used"
-                % (undetermined, "on" if self._two_sided_default else "off")
             )
         if entries:
             self._device.queue.write_buffer(
@@ -589,8 +741,11 @@ class MaterialLibrary:
             except Exception:
                 pass
         self._groups = {entry.index: entry for entry in entries}
+        self._entries = entries
         self._packed_all = packed
-        return entries
+        self._sync_key = key
+        self._sync_generation += 1
+        return list(entries)
 
     def set_two_sided_default(self, enabled: bool) -> bool:
         """Change the global fallback without reloading a single texture.
@@ -643,6 +798,21 @@ class MaterialLibrary:
     def notes(self) -> List[str]:
         return list(self._notes)
 
+    @property
+    def entries(self) -> List[MaterialEntry]:
+        """What this library currently has bound, in table order.
+
+        Read this instead of keeping a copy elsewhere: ``sync`` returns the same list
+        on a gated call and a fresh one after an upload, and a copy can outlive the
+        bind groups a later sync released.
+        """
+        return self._entries
+
+    @property
+    def sync_key(self) -> Optional[Tuple[Any, ...]]:
+        """Key of the entries ``sync`` last really uploaded, None before that."""
+        return self._sync_key
+
     def entry(self, index: int) -> Optional[MaterialEntry]:
         return self._groups.get(int(index))
 
@@ -680,6 +850,12 @@ class MaterialLibrary:
             "two_sided_default": bool(self._two_sided_default),
             "two_sided_declared": declared,
             "two_sided_fallback": len(self._groups) - declared,
+            # Contract 10.32 evidence: sync_skips counts the sync calls that handed
+            # back the already bound entries instead of rebuilding them, so a caller
+            # can watch the dirty gate work without instrumenting the device.
+            "sync_skips": self._sync_skips,
+            "sync_generation": int(self._sync_generation),
+            "texture_generation": int(self._generation),
         }
 
     def clear_textures(self) -> None:
@@ -687,6 +863,10 @@ class MaterialLibrary:
             handle.release()
         self._cache.clear()
         self._stats["texture_bytes"] = 0
+        # Every handle the cached table keyed on is gone, and a fresh upload of the
+        # same path can land on a recycled address, so the gate has to forget it.
+        self._generation += 1
+        self._sync_key = None
 
     def dispose(self) -> None:
         """Release every GPU object this library owns. Idempotent."""
@@ -698,6 +878,8 @@ class MaterialLibrary:
             except Exception:
                 pass
         self._groups.clear()
+        self._entries = []
+        self._sync_key = None
         for resource in (self._fallback_entry,):
             if resource is not None and resource.bind_group is not None:
                 try:
