@@ -3078,31 +3078,34 @@ class PresentedFrameGateTest(unittest.TestCase):
     The material dirty gate sits inside ``MaterialLibrary.sync``, not in front of it, so
     a table the gate skips still has its map paths resolved and its texture reuse
     counted. ``RenderChannelTest.test_material_maps_load_and_downscale`` is the evidence
-    for that choice: a gate that hid the resolve would have quietly broken it, and a
-    map that only appears later still reaches the pixels.
+    for that choice: a gate that hid the resolve would have quietly broken it, and the
+    last case below pins the other half, a map whose file only appears after the table
+    was first read.
 
     Each case is the report of one broken chain. ``cache/tmp_dev2_waveA_gates.py`` runs
     this class in seven subprocesses, keeps the tracebacks in
     ``cache/waveA/gates_matrix.log`` and prints the first failure of each; restoring the
-    mechanism returns the class to four passes and no errors:
+    mechanism returns the class to five passes and no errors:
 
-    * the whole wave off, i.e. the phase 15 build: all four cases fail, the rebuild case
-      on ``72 != 0 : 72 bind groups were created over three clean frames`` and the
-      readback cases on ``the second reader of a frame nobody redrew got its own copy``.
+    * the whole wave off, i.e. the phase 15 build: all five cases fail, the rebuild case
+      on ``72 != 0 : 72 bind groups were created over three clean frames``, the late map
+      on ``0 != 1 : a table naming a map that is not on disk did not upload: {}`` (that
+      build has no gate to report, so the stats key is simply absent) and the readback
+      cases on ``the second reader of a frame nobody redrew got its own copy``.
     * memo off (every call takes the device path): three cases fail, all on that same
-      identity message. The rebuild case stays green, so the break is confined to the
-      read it should be confined to.
+      identity message. The rebuild case and the late map stay green, so the break is
+      confined to the read it should be confined to.
     * download buffer reuse off (a fresh buffer per read): the two readback cases fail on
       ``create_buffer``, with 1 and with 4 over four steady frames, and the identity
       assertions stay green -- the memo still answers, the allocation is what came back.
     * draw gate off (rebuild on every presented frame): the steady state case fails on
       ``write_buffer`` with 8 for four frames (48 bind groups behind it) and the rebuild
       case on ``draw_rebuilds == 0`` with 3; the readback cases stay green.
-    * material dirty gate off (the library key is forced to differ on every call): the
-      same two cases fail, on ``write_buffer`` 8 for four frames and on
-      ``material_syncs == 0`` with 3. That is the per frame table re-upload this wave
-      removes, and it is gated inside the library so the map paths of a skipped table
-      are still resolved and still counted as cache hits.
+    * material dirty gate off (the library key is forced to differ on every call): three
+      cases fail -- the steady state one on ``write_buffer`` 8, the rebuild one on
+      ``material_syncs == 0`` with 3, and the late map on ``2 != 0 : the same unresolved
+      map re-uploaded on every call``. That is the per frame table re-upload this wave
+      removes, and its red proves the gate is what the late map case is measuring.
     * draw signature blind to the library sync generation: the rebuild case fails on
       ``an external sync released the bind groups the draw records name and the draw set
       did not notice``. Without that term the records keep bind groups a
@@ -3426,6 +3429,67 @@ class PresentedFrameGateTest(unittest.TestCase):
             int(np.count_nonzero(pixels[..., 3] > 0)), 200,
             "nothing painted after the rebuild gates ran",
         )
+
+    def test_a_map_that_appears_after_it_was_first_resolved_still_uploads(self):
+        """Gate: skipping an unchanged table may not freeze which paths resolve."""
+        renderer = self.renderer
+        path = os.path.join(_tmp_dir(), "gate_late_map.png")
+        if os.path.isfile(path):
+            os.remove(path)
+        rows = [dict(row, base_color_map_path=path) for row in self.rows]
+        try:
+            with _Watched(renderer) as missing:
+                renderer.set_materials(rows)
+                renderer.set_items(self._wrap(self.triples))
+                renderer.render()
+            self.assertEqual(
+                missing.gates.get("material_syncs", 0), 1,
+                "a table naming a map that is not on disk did not upload: %s"
+                % missing.gates,
+            )
+            gated_before = renderer._materials.counters()
+            with _Watched(renderer) as gated:
+                renderer.set_materials(rows)
+                renderer.set_materials(rows)
+            self.assertEqual(
+                gated.gates.get("material_syncs", 0), 0,
+                "the same unresolved map re-uploaded on every call: %s" % gated.gates,
+            )
+            self.assertEqual(
+                renderer._materials.counters()["decodes"], gated_before["decodes"],
+                "an unresolved map still decoded a texture: %s -> %s"
+                % (gated_before["decodes"], renderer._materials.counters()["decodes"]),
+            )
+            import PIL.Image
+
+            array = np.zeros((8, 8, 4), np.uint8)
+            array[..., 0] = 180
+            array[..., 3] = 255
+            PIL.Image.fromarray(array, "RGBA").save(path)
+            with _Watched(renderer) as arrived:
+                renderer.set_materials(rows)
+            self.assertEqual(
+                arrived.gates.get("material_syncs", 0), 1,
+                "a map that appeared after it was first resolved stayed gated away, so "
+                "the material keeps binding the entry built without it: %s"
+                % arrived.gates,
+            )
+            entry = renderer._material_entries[0]
+            self.assertTrue(
+                entry.has_base_color_map,
+                "the upload ran but the entry still says it has no map",
+            )
+            self.assertEqual(
+                renderer._materials.counters()["decodes"], gated_before["decodes"] + 1,
+                "the map that appeared was not decoded by the upload it forced: %s -> %s"
+                % (gated_before["decodes"], renderer._materials.counters()["decodes"]),
+            )
+        finally:
+            if os.path.isfile(path):
+                os.remove(path)
+            renderer.set_materials(self.rows)
+            renderer.set_items(self._wrap(self.triples))
+            renderer.render()
 
     def test_a_new_target_invalidates_the_memo(self):
         """The memo key is the target, its size and the frame drawn into it."""
