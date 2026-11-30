@@ -180,12 +180,17 @@ CHILD_LIFETIME_S = 25.0
 #: platform, measured while phase 8 re-cut the timing gates.  A ceiling that is only a number
 #: cannot be judged on a slower box -- nobody can tell a 16x margin from a 1.2x one -- so the
 #: gates below name the measurement they sit above and print it, with the observed value,
-#: when they trip.
+#: when they trip.  Read these as the standalone cost of one child: ``setUpModule`` fires all
+#: five together, and a contended run of the same five measured 4.04-4.11 s for every one of
+#: them (5.18 s for the canvas child), which is why the written bounds below are the operative
+#: number and ``measured * CHILD_SLOWDOWN_NAMED`` only ever raises a ceiling, never lowers one.
+#: ``launch_switches`` was re-measured in phase 9, when its settle window went 350 ms -> 1200 ms
+#: to cover the 700 ms re-ask of CONTRACT.md 10.22: 2.52 s alone, 4.11 s contended.
 CHILD_SECONDS_MEASURED = {
     "exit_environment": 0.52,
     "app_flag": 0.52,
     "exit_bare": 0.74,
-    "launch_switches": 4.01,
+    "launch_switches": 4.11,
     "canvas_loaded": 4.49,
 }
 #: How many times slower than that measurement a ceiling is willing to call a hang.  Used to
