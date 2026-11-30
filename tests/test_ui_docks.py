@@ -13,6 +13,7 @@ lets this branch be verified on its own.
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 import subprocess
@@ -100,7 +101,7 @@ def _load(window, path: str, wait_ms: int = 2000) -> dict:
     tests assert on the loaded UI, so they ask for the same bounded wait the startup path
     uses: the worker still owns the decode and only the readiness poll is driven by hand.
     ``wait_ms`` is a ceiling rather than a sleep, so an already finished load returns inside
-    one poll interval and this stays cheap enough for the 12 s section 10.8 UI quota.
+    one poll interval and this stays cheap enough for the 16 s section 10.8 UI slice.
     """
     summary = window.open_path(path, wait_ms=wait_ms)
     _pump(2)
@@ -113,8 +114,11 @@ def _settle(milliseconds: float = 30.0, times: int = 6) -> None:
     ``processEvents`` alone does not advance the clock, so a ``QTimer`` interval that
     has not expired yet will not fire no matter how often the loop is pumped.  Anything
     that waits for the viewport pump therefore needs wall clock time, which is what this
-    is for.  It stays short: CONTRACT.md section 10.8 pays both UI suites 12 s together, and
-    this file is the cheaper half of that.
+    is for.  It stays short: CONTRACT.md section 10.8 pays the two UI suites 16 s of the
+    45 s default run together (phase 8 re-cut: core 4 s, render 4 s, ui 16 s, cli 16 s,
+    static 3 s, steps 2 s; requirement 8.2's ceiling for the whole default run is 60 s),
+    and this file is the cheaper half of that (3.02-3.21 s measured against 11.54 s for
+    ``test_ui_app``).
     """
     deadline = time.perf_counter() + max(0.0, float(milliseconds)) / 1000.0
     while time.perf_counter() < deadline:
@@ -909,11 +913,15 @@ class _ArrayPixelRenderer(FakeRenderer):
 
 
 class _RefusingRenderer(FakeRenderer):
-    """A frame source that never answers, the way an empty session behaves today.
+    """A frame source that never answers, which is a broken source and not an empty session.
 
     The wording is the controller's real refusal so the tab classifies it the same way it
-    does in the running app.  Nothing is presented and no frame counter moves, which is
-    what makes this the case that exercises the bound on the CONTRACT.md 10.20 ask.
+    does in the running app.  Nothing is presented and no frame counter moves, which is what
+    makes this the case that exercises the bound on the CONTRACT.md 10.20 ask.  It is
+    deliberately NOT a picture of startup: CONTRACT.md 10.22 rules that an empty session draws
+    requirement 4.3's gradient and then stands down, so this double stands for the failure path
+    the bound exists to contain.  The ruled empty session -- gradient presented, then quiet --
+    is pinned in ``tests/test_ui_app.py::TestFirstFrameObligation``.
     """
 
     def render(self):
@@ -1022,9 +1030,12 @@ class TestFirstFrameAfterClose(unittest.TestCase):
     def test_a_side_panel_close_arms_an_ask_that_stays_bounded(self):
         """More than one panel survives, so the wording is the plain close.
 
-        The frame source here always refuses, which is the case the cap exists for: an
-        empty session cannot present, and a viewport that keeps asking for a frame that
-        never lands holds the pump open and burns GPU time on nothing.
+        The frame source here always refuses, which is the case the cap exists for: a source
+        that never answers must not hold the pump open and burn GPU time on nothing.  That is
+        a failure path, not the startup story -- CONTRACT.md 10.22 says an empty session
+        presents 4.3's gradient and then stands down, and the gate above is the one that holds
+        that.  What is pinned here is that when a source does refuse, the close still arms
+        exactly one bounded ask instead of an open one.
         """
         tab = self._fed_viewport()
         tab.step(1)
@@ -2690,12 +2701,13 @@ class _BytesSource(object):
 
 
 class _UnloadedSource(object):
-    """A frame source that reads pixels back but cannot draw yet: the empty session.
+    """A frame source that reads pixels back but refuses to draw: the failure path of an export.
 
-    Right after launch the renderer and its target exist and ``render`` refuses because
-    nothing has been loaded.  An export then has to speak the empty-session wording, not the
-    broken-exporter wording -- ruling R10 applies to this line exactly as it does to the
-    status bar.
+    ``render`` raises because nothing has been loaded.  An export asked of such a source has to
+    speak the not-loaded wording, not the broken-exporter wording -- ruling R10 applies to this
+    line exactly as it does to the status bar.  This is not what CONTRACT.md 10.22 says a launch
+    looks like: an empty session with the shipped frame source presents requirement 4.3's
+    gradient, and :class:`TestEmptyViewportResize` is the gate that holds it.
     """
 
     def __init__(self) -> None:
@@ -2824,9 +2836,11 @@ class TestRenderImageExport(unittest.TestCase):
         self.assertEqual(self.tab.last_capture()["path"], "")
 
     def test_a_refusal_from_the_draw_door_is_reported_as_no_frame(self):
-        # An empty session draws nothing and says so; that is not a broken exporter, and it
-        # must not be worded like one (ruling R10 applies to this line as much as to the
-        # status bar).
+        # A source that refuses to draw says so, and the refusal is not a broken exporter: it
+        # must not be worded like one (ruling R10 applies to this line as much as to the status
+        # bar).  An empty session with the shipped source is not this case -- CONTRACT.md 10.22
+        # gives it a gradient frame, which :class:`TestEmptyViewportResize` pins -- so the gate
+        # here is about the wording of a genuine refusal.
         blind = _UnloadedSource()
         self.tab.set_renderer(blind)
         path = self._out("export_empty.png")
@@ -3913,6 +3927,93 @@ class TestWindowWiring(unittest.TestCase):
 # module hygiene
 # ---------------------------------------------------------------------------
 
+#: Names ``unittest.TestCase`` itself provides.  Taken from the installed class rather than
+#: typed out by hand, so a Python that adds an assertion does not make the gate below cry
+#: about a phantom attribute.
+_UNITTEST_API = frozenset(name for name in dir(unittest.TestCase))
+
+
+def _self_bound_names(node) -> set:
+    """Names a class can legally reach through ``self``: its body plus every ``self.x`` store.
+
+    Method locals are excluded on purpose.  ``x = 1`` inside a method is not ``self.x``, and
+    counting it is exactly how an audit of this shape hides the gate it was written to find.
+    """
+    got = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Attribute) and isinstance(child.value, ast.Name) \
+                and child.value.id == "self":
+            if isinstance(child.ctx, (ast.Store, ast.Del)):
+                got.add(child.attr)
+        elif isinstance(child, ast.Call) and isinstance(child.func, ast.Name) \
+                and child.func.id in ("setattr", ) and len(child.args) > 1 \
+                and isinstance(child.args[0], ast.Name) and child.args[0].id == "self" \
+                and isinstance(child.args[1], ast.Constant):
+            got.add(str(child.args[1].value))
+        elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            got.add(child.name)
+    for child in node.body:
+        if isinstance(child, ast.Assign):
+            for target in child.targets:
+                if isinstance(target, ast.Name):
+                    got.add(target.id)
+        elif isinstance(child, ast.AnnAssign) and isinstance(child.target, ast.Name):
+            got.add(child.target.id)
+        elif isinstance(child, (ast.AugAssign, ast.For, ast.With, ast.Try)):
+            # A class body statement that binds names without an Assign node (a loop over
+            # constants, for instance) is rare here; nothing is audited through it.
+            continue
+    return got
+
+
+def _self_read_names(node) -> dict:
+    """``{attribute: first line number}`` for every ``self.<name>`` the class reads."""
+    reads = {}
+    for child in ast.walk(node):
+        if isinstance(child, ast.Attribute) and isinstance(child.value, ast.Name) \
+                and child.value.id == "self" and isinstance(child.ctx, ast.Load):
+            reads.setdefault(child.attr, child.lineno)
+    return reads
+
+
+def _phantom_self_reads(path: str) -> list:
+    """Test classes in ``path`` that read a ``self`` attribute nothing in the file sets.
+
+    Returns one string per read, ``"file:line Class.self.name"``, empty when the file is
+    clean.  A class whose bases are outside the module (a Qt widget, a renderer double) is
+    skipped rather than guessed at: this gate has to be free of false positives to be worth
+    running, and the shape it exists to catch -- a ``unittest`` case reading a name no case
+    ever assigned -- only needs the ``TestCase`` line to be checked.
+    """
+    with open(path, "r", encoding="utf-8") as handle:
+        tree = ast.parse(handle.read(), filename=path)
+    declared = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    findings = []
+    for name, node in sorted(declared.items()):
+        allowed = _self_bound_names(node)
+        audited = False
+        skip = False
+        for base in node.bases:
+            base_name = (base.id if isinstance(base, ast.Name)
+                         else base.attr if isinstance(base, ast.Attribute) else None)
+            if base_name in declared:
+                allowed |= _self_bound_names(declared[base_name])
+                continue
+            if base_name == "TestCase":
+                allowed |= _UNITTEST_API
+                audited = True
+                continue
+            skip = True
+        if skip and not audited:
+            continue
+        for attr, lineno in sorted(_self_read_names(node).items(), key=lambda kv: kv[1]):
+            if attr in allowed:
+                continue
+            findings.append("%s:%d %s.self.%s"
+                            % (os.path.basename(path), lineno, name, attr))
+    return findings
+
+
 class TestModuleHygiene(unittest.TestCase):
     UI_DIR = os.path.join(_PKG_ROOT, "atreeviewer", "ui")
     OWNED = (
@@ -3928,6 +4029,11 @@ class TestModuleHygiene(unittest.TestCase):
         os.path.join(UI_DIR, "status_text.py"),
         os.path.join(UI_DIR, "material_editor.py"),
         os.path.join(_PKG_ROOT, "tests", "test_ui_docks.py"),
+    )
+    #: The two modules the UI tier ships, both audited for dead gates below.
+    TEST_FILES = (
+        os.path.join(_PKG_ROOT, "tests", "test_ui_docks.py"),
+        os.path.join(_PKG_ROOT, "tests", "test_ui_app.py"),
     )
 
     def test_all_owned_files_exist(self):
@@ -4000,6 +4106,25 @@ class TestModuleHygiene(unittest.TestCase):
             self.assertIn("int(index)", line,
                           "the shading door is forwarded without a row index: {0}"
                           .format(line))
+
+    def test_no_gate_reads_an_attribute_nothing_sets(self):
+        """A check that raises AttributeError is a check that never asserted anything.
+
+        Phase 8 found one here: the canvas exit filter read ``self.probe_ok``, an attribute no
+        code in either UI test module ever assigned, so on the runs where the rendercanvas exit
+        race actually appeared the tolerated line became an error, and on every other run the
+        filter's three real rules -- exact text, after the child's marker, under the cap --
+        were never executed.  That shape is invisible to a green suite and easy to miss in a
+        review that reads only assertions, so it is caught structurally: every ``self.<name>``
+        a test class reads has to be unittest's own API, a binding in that class's body, an
+        attribute some method stores on ``self``, or a binding in a base class this module
+        declares.
+        """
+        findings = []
+        for path in self.TEST_FILES:
+            findings.extend(_phantom_self_reads(path))
+        self.assertEqual(findings, [],
+                         "test gates reading an attribute nothing sets: %r" % (findings,))
 
     def test_import_works_in_clean_subprocess(self):
         script = (
@@ -4108,7 +4233,7 @@ class _TimedResult(unittest.TextTestResult):
 #: Set to 2 for a normal run, 1 when only the timing summary matters.
 VERBOSITY = 2
 #: Hard ceiling for the whole offscreen UI process, in seconds.  CONTRACT.md section
-#: 10.8 pays the two UI suites 15 s of the default run together; this one carries no GPU
+#: 10.8 pays the two UI suites 16 s of the 45 s default run together; this one carries no GPU
 #: child, so it holds itself far below its share and leaves the rest to ``test_ui_app``,
 #: whose own ceiling tracks the measured canvas child.  3.0 s was set when the file last
 #: measured 2.3 s.  The CONTRACT.md 10.20 close-path cases (``TestFirstFrameAfterClose``)
