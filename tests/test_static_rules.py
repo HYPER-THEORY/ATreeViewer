@@ -1,0 +1,906 @@
+"""Static rules: the 10.21 requirement matrix and the CLI ownership boundary.
+
+Owner: dev4, contract 10.21, phase 7 tasks 1 and 4. Nothing here starts a process,
+needs a GPU or reads a shipped asset, so the suite runs in every tier (``--quick``
+included) and stays under a second.
+
+Two families of checks live in this file.
+
+``RequirementMatrixTest`` reads the matrix *data* out of ``test_cli_end_to_end.py``
+(ruling 10.21 names that file as the map's home, so the rows stay there and the
+enforcement lives here), the frame ids out of ``tools/visual_acceptance.py``, and the
+published table out of ``README.md``. Every row of every one of those three views has
+to agree with the data, and a row that cannot cite a frame has to carry a human reason
+instead of silence, which is exactly what 10.21 asks for.
+
+``OwnershipBoundaryTest`` is the second half of 10.21: it pins every universe the CLI
+grammar repeats to the module that owns it, pins the material constants the CLI still
+holds as a degraded fallback, freezes how many owner member names each CLI module may
+mention so a second opinion cannot be added without editing this file, and runs
+dev1's ``default_representation`` against the CLI's degraded copy node by node.
+
+The data is read with ``ast`` rather than by importing, so a map row that stops being a
+literal is a failure, and so this suite cannot be dragged into a sibling module's
+import side effects.
+"""
+
+from __future__ import annotations
+
+import ast
+import os
+import re
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+for entry in (ROOT, HERE, os.path.join(ROOT, "tests", "fixtures")):
+    if entry not in sys.path:
+        sys.path.insert(0, entry)
+
+import harness  # noqa: E402
+from atreeviewer.cli import protocol  # noqa: E402
+
+CLI_DIR = os.path.join(ROOT, "atreeviewer", "cli")
+TOOL = os.path.join(ROOT, "tools", "visual_acceptance.py")
+README = os.path.join(ROOT, "README.md")
+MAP_FILE = os.path.join(HERE, "test_cli_end_to_end.py")
+MATRIX_HEADING = "### Requirement coverage map"
+
+#: The rows 10.21 allows to have no acceptance frame, and the reason each one is
+#: frozen here as well as in the map: a new gap needs a sentence in this file, never a
+#: silent empty cell. Remove an entry when the frame lands.
+FROZEN_FRAME_GAPS = ("4.5", "6", "7.1", "8.1")
+
+#: The rows 10.21 allows the CLI to answer only partly, for the same reason.
+FROZEN_CLI_GAPS = ("1", "4.4", "7.1")
+
+#: How many distinct member names of each owner universe each CLI module may mention
+#: today. protocol.py is the grammar authority and is exempt. A larger number, or a new
+#: (file, universe) pair, fails: that is the "cannot grow" half of ruling 10.21. Lower
+#: the number, or delete the row, when a copy is forwarded away.
+FROZEN_MEMBER_COPIES = {
+    ("_fallback.py", "DEBUG_LAYERS"): 1,
+    ("_fallback.py", "KINDS"): 2,
+    ("_stub_renderer.py", "CHANNELS"): 6,
+    ("controller.py", "CHANNELS"): 6,
+    ("controller.py", "COLOR_MODES"): 1,
+    ("controller.py", "DEBUG_LAYERS"): 1,
+    ("controller.py", "KINDS"): 2,
+    ("controller.py", "LAYOUTS"): 1,
+    ("controller.py", "TABS"): 3,
+    ("controller.py", "VOXEL_BACKENDS"): 2,
+}
+
+#: Universe names that must not be *defined* anywhere in the CLI except protocol.py.
+UNIVERSE_NAMES = (
+    "CHANNELS",
+    "COLOR_MODES",
+    "DEBUG_LAYERS",
+    "KINDS",
+    "LAYOUTS",
+    "TABS",
+    "VOXEL_BACKENDS",
+    "ALL_CHANNELS",
+    "DEBUG_LAYER_NAMES",
+    "TAB_KINDS",
+    "LAYOUT_MODES",
+)
+
+_TREES: dict = {}
+
+
+def _source(path: str) -> str:
+    with open(path, "r", encoding="utf-8") as handle:
+        return handle.read()
+
+
+def _tree(path: str):
+    tree = _TREES.get(path)
+    if tree is None:
+        tree = ast.parse(_source(path), filename=path)
+        _TREES[path] = tree
+    return tree
+
+
+def _value(node, symbols: dict):
+    """Evaluate a literal expression, resolving names through ``symbols``."""
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Tuple):
+        return tuple(_value(element, symbols) for element in node.elts)
+    if isinstance(node, ast.List):
+        return [_value(element, symbols) for element in node.elts]
+    if isinstance(node, ast.Set):
+        return {_value(element, symbols) for element in node.elts}
+    if isinstance(node, ast.Dict):
+        if any(key is None for key in node.keys):
+            raise ValueError("dict unpacking is not a literal")
+        return {_value(key, symbols): _value(value, symbols) for key, value in zip(node.keys, node.values)}
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        number = _value(node.operand, symbols)
+        return -number if isinstance(node.op, ast.USub) else +number
+    if isinstance(node, ast.BinOp):
+        left = _value(node.left, symbols)
+        right = _value(node.right, symbols)
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, ast.LShift):
+            return int(left) << int(right)
+        if isinstance(node.op, ast.RShift):
+            return int(left) >> int(right)
+        raise ValueError("unsupported operator")
+    if isinstance(node, ast.Name):
+        if node.id not in symbols:
+            raise KeyError(node.id)
+        return symbols[node.id]
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in ("keys", "values")
+        and isinstance(node.func.value, ast.Name)
+        and not node.args
+        and not node.keywords
+    ):
+        mapping = symbols.get(node.func.value.id)
+        if not isinstance(mapping, dict):
+            raise KeyError(node.func.value.id)
+        return list(mapping.keys()) if node.func.attr == "keys" else list(mapping.values())
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in ("list", "tuple", "set", "frozenset", "sorted")
+        and len(node.args) == 1
+        and not node.keywords
+    ):
+        inner = _value(node.args[0], symbols)
+        if node.func.id == "set":
+            return set(inner)
+        if node.func.id == "frozenset":
+            return frozenset(inner)
+        if node.func.id == "sorted":
+            return sorted(inner)
+        return tuple(inner) if node.func.id == "tuple" else list(inner)
+    raise ValueError("not a literal: %s" % type(node).__name__)
+
+
+def _constants(path: str) -> dict:
+    """{name: value} for every module level constant this file can resolve."""
+    pending = []
+    for node in _tree(path).body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    pending.append((target.id, node.value))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if node.value is not None:
+                pending.append((node.target.id, node.value))
+    resolved: dict = {}
+    while pending:
+        progress = False
+        remaining = []
+        for name, node in pending:
+            try:
+                resolved[name] = _value(node, resolved)
+                progress = True
+            except (KeyError, ValueError):
+                remaining.append((name, node))
+        if not progress:
+            break
+        pending = remaining
+    return resolved
+
+
+def _constant(path: str, name: str):
+    constants = _constants(path)
+    if name not in constants:
+        raise AssertionError("%s does not define a literal %s" % (os.path.basename(path), name))
+    return constants[name]
+
+
+def _string_constants(path: str) -> set:
+    found = set()
+    for node in ast.walk(_tree(path)):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            found.add(node.value)
+    return found
+
+
+def _heads_in(node) -> set:
+    """Verbs that appear as the head of a command string inside this subtree."""
+    heads = set()
+    for child in ast.walk(node):
+        if not isinstance(child, ast.Constant) or not isinstance(child.value, str):
+            continue
+        for chunk in child.value.split(";"):
+            words = chunk.split()
+            if words and words[0] in protocol.COMMAND_NAMES:
+                heads.add(words[0])
+    return heads
+
+
+def _scoped_commands(path: str) -> dict:
+    """{Class.method: verbs that method, its class, its bases or the module can send}."""
+    tree = _tree(path)
+    source = _source(path)
+    module_heads = set()
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            module_heads |= _heads_in(node)
+    helpers: dict = {}
+    own: dict = {}
+    parents: dict = {}
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        helpers[node.name] = set()
+        own[node.name] = {}
+        parents[node.name] = [base.id for base in node.bases if isinstance(base, ast.Name)]
+        for method in node.body:
+            if not isinstance(method, ast.FunctionDef):
+                continue
+            heads = _heads_in(method)
+            own[node.name][method.name] = heads
+            if not method.name.startswith("test"):
+                helpers[node.name] |= heads
+
+    def scope(name, seen=None):
+        seen = seen or set()
+        if name in seen or name not in helpers:
+            return set(module_heads)
+        seen.add(name)
+        out = set(module_heads) | helpers[name]
+        for parent in parents[name]:
+            out |= scope(parent, seen)
+        return out
+
+    scoped = {}
+    for class_name, methods in own.items():
+        base_scope = scope(class_name)
+        for method_name, heads in methods.items():
+            scoped["%s.%s" % (class_name, method_name)] = base_scope | heads
+    del source
+    return scoped
+
+
+_SCOPE_CACHE: dict = {}
+
+
+def _scoped(path: str) -> dict:
+    cached = _SCOPE_CACHE.get(path)
+    if cached is None:
+        cached = _scoped_commands(path)
+        _SCOPE_CACHE[path] = cached
+    return cached
+
+
+def _test_file(test_id: str) -> str:
+    parts = test_id.split(".")
+    if len(parts) == 2:
+        return MAP_FILE
+    if len(parts) == 3:
+        return os.path.join(HERE, parts[0] + ".py")
+    raise AssertionError("test id %r is not Class.method or module.Class.method" % test_id)
+
+
+def _class_methods(path: str) -> dict:
+    tree = _tree(path)
+    return {
+        node.name: {child.name for child in node.body if isinstance(child, ast.FunctionDef)}
+        for node in tree.body
+        if isinstance(node, ast.ClassDef)
+    }
+
+
+def _frame_universe():
+    """(literal step ids, family prefixes, all tool strings) of the acceptance tool."""
+    literals = set()
+    families = set()
+    for node in ast.walk(_tree(TOOL)):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else None
+        if name not in ("shot", "file_shot"):
+            continue
+        first = node.args[0] if node.args else None
+        if first is None:
+            continue
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            literals.add(first.value)
+            continue
+        if (
+            isinstance(first, ast.BinOp)
+            and isinstance(first.op, ast.Mod)
+            and isinstance(first.left, ast.Constant)
+            and isinstance(first.left.value, str)
+        ):
+            families.add(first.left.value.split("%")[0] + "*")
+    for node in ast.walk(_tree(TOOL)):
+        if isinstance(node, ast.keyword) and node.arg == "mid_shot_id":
+            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                literals.add(node.value.value)
+    return literals, families, _string_constants(TOOL)
+
+
+def _short_id(test_id: str) -> str:
+    """Keep the module on a cross file citation, drop it on a local one."""
+    parts = test_id.split(".")
+    return test_id if len(parts) == 3 else ".".join(parts[-2:])
+
+
+def _verbs_cell(commands) -> str:
+    return " ".join("`%s`" % command for command in commands)
+
+
+def _tests_cell(tests) -> str:
+    return ", ".join("`%s`" % _short_id(test_id) for test_id in tests)
+
+
+def _frames_cell(frames) -> str:
+    if frames and frames[0] == "gap":
+        return "no frame (reason below)"
+    return " ".join("`%s`" % frame for frame in frames)
+
+
+def _status_cell(requirement: str, frames) -> str:
+    if requirement in ACCEPTANCE_IN_FLIGHT:
+        return "in flight"
+    if frames and frames[0] == "gap":
+        return "no frame"
+    return "proven"
+
+
+def _test_citations(text: str) -> list:
+    """Test class (and optional method) names a prose note leans on."""
+    return sorted(set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*Test(?:\.test_[A-Za-z0-9_]+)?", str(text))))
+
+
+def _citation_is_live(citation: str) -> bool:
+    parts = citation.split(".")
+    for entry in sorted(os.listdir(HERE)):
+        if not entry.startswith("test_") or not entry.endswith(".py"):
+            continue
+        if parts[0] in _class_methods(os.path.join(HERE, entry)):
+            return True
+    return False
+
+
+def _matrix_row(requirement: str, statement: str, commands, tests, frames, status: str) -> str:
+    return "| %s | %s | %s | %s | %s | %s |" % (
+        requirement,
+        statement,
+        _verbs_cell(commands),
+        _tests_cell(tests),
+        _frames_cell(frames),
+        status,
+    )
+
+
+def _readme_section() -> str:
+    text = _source(README)
+    if MATRIX_HEADING not in text:
+        raise AssertionError("README.md no longer has a '%s' section" % MATRIX_HEADING)
+    rest = text.split(MATRIX_HEADING, 1)[1]
+    end = rest.find("\n### ")
+    return rest[:end] if end != -1 else rest
+
+
+_MAP = _constants(MAP_FILE)
+REQUIREMENT_MAP = _MAP["REQUIREMENT_MAP"]
+REQUIRED_REQUIREMENTS = _MAP["REQUIRED_REQUIREMENTS"]
+UNMAPPED_COMMANDS = _MAP["UNMAPPED_COMMANDS"]
+REQUIREMENT_GAPS = _MAP["REQUIREMENT_GAPS"]
+REQUIREMENT_FRAMES = _MAP["REQUIREMENT_FRAMES"]
+ACCEPTANCE_IN_FLIGHT = _MAP["ACCEPTANCE_IN_FLIGHT"]
+
+
+class RequirementMatrixTest(unittest.TestCase):
+    """Ruling 10.21: every requirement maps to a verb, a test and a frame, or says why not."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rows = {str(row["req"]): row for row in REQUIREMENT_MAP}
+        cls.literal_frames, cls.frame_families, cls.tool_strings = _frame_universe()
+
+    def test_the_map_is_literal_data_in_the_file_ruling_10_21_names(self):
+        """The map has to stay readable without importing the suite that owns it."""
+        for name in (
+            "REQUIREMENT_MAP",
+            "REQUIRED_REQUIREMENTS",
+            "UNMAPPED_COMMANDS",
+            "REQUIREMENT_GAPS",
+            "REQUIREMENT_FRAMES",
+            "ACCEPTANCE_IN_FLIGHT",
+        ):
+            self.assertIn(name, _MAP, "test_cli_end_to_end.py no longer defines %s as a literal" % name)
+        self.assertEqual(len(REQUIREMENT_MAP), len(self.rows), "two rows carry the same requirement number")
+
+    def test_the_map_carries_every_numbered_requirement(self):
+        rows = [str(row["req"]) for row in REQUIREMENT_MAP]
+        self.assertEqual(len(rows), len(set(rows)), "a requirement is listed twice: %s" % rows)
+        self.assertEqual(tuple(rows), REQUIRED_REQUIREMENTS, "the map no longer matches the brief numbering")
+        self.assertEqual(
+            sorted(self.rows),
+            sorted(REQUIREMENT_FRAMES),
+            "REQUIREMENT_FRAMES and REQUIREMENT_MAP do not cover the same rows",
+        )
+        print("requirement map: %d rows for %s" % (len(rows), ", ".join(rows)))
+
+    def test_every_mapped_verb_is_still_in_the_grammar(self):
+        for row in REQUIREMENT_MAP:
+            commands = tuple(row["commands"])
+            self.assertTrue(commands, "row %s claims no command and states no reason" % row["req"])
+            for command in commands:
+                self.assertIn(
+                    command,
+                    protocol.COMMAND_NAMES,
+                    "row %s maps %s, which the grammar does not have" % (row["req"], command),
+                )
+
+    def test_no_verb_is_left_outside_the_map(self):
+        mapped = set()
+        for row in REQUIREMENT_MAP:
+            mapped |= set(row["commands"])
+        unclaimed = sorted(set(protocol.COMMAND_NAMES) - mapped)
+        stale = sorted(set(UNMAPPED_COMMANDS) - set(protocol.COMMAND_NAMES))
+        self.assertEqual(stale, [], "UNMAPPED_COMMANDS explains verbs that no longer exist: %s" % stale)
+        self.assertEqual(
+            unclaimed,
+            sorted(UNMAPPED_COMMANDS),
+            "these verbs need a requirement row or an entry in UNMAPPED_COMMANDS: %s" % unclaimed,
+        )
+
+    def test_every_row_names_a_live_test(self):
+        live = 0
+        for row in REQUIREMENT_MAP:
+            tests = tuple(row["tests"])
+            self.assertTrue(tests, "row %s has no test, which is the gap 10.21 is about" % row["req"])
+            for test_id in tests:
+                path = _test_file(test_id)
+                self.assertTrue(os.path.isfile(path), "row %s cites %s, whose file is not here" % (row["req"], test_id))
+                parts = test_id.split(".")
+                klass, method = parts[-2], parts[-1]
+                methods = _class_methods(path).get(klass)
+                self.assertIsNotNone(
+                    methods, "row %s cites %s, which %s does not define" % (row["req"], test_id, os.path.basename(path))
+                )
+                self.assertIn(method, methods, "row %s cites %s, which has no such method" % (row["req"], test_id))
+                self.assertTrue(method.startswith("test"), "%s is not a test method" % test_id)
+                live += 1
+        print("requirement map: %d cited tests resolve to live methods" % live)
+
+    def test_a_mapped_verb_is_actually_sent_where_the_row_points(self):
+        """A row is only real if its own test sends the verb, not merely names it."""
+        for row in REQUIREMENT_MAP:
+            heads = set()
+            for test_id in row["tests"]:
+                path = _test_file(test_id)
+                parts = test_id.split(".")
+                key = ".".join(parts[-2:])
+                scoped = _scoped(path)
+                self.assertIn(
+                    key, scoped, "the map cites %s, which this parse does not see as a test method" % test_id
+                )
+                heads |= scoped[key]
+            silent = [command for command in row["commands"] if command not in heads]
+            self.assertEqual(silent, [], "row %s maps %s but the cited tests never send them" % (row["req"], silent))
+
+    def test_every_row_says_how_the_requirement_is_known(self):
+        inferred = []
+        for row in REQUIREMENT_MAP:
+            basis = str(row.get("basis") or "")
+            self.assertTrue(len(basis) > 12, "row %s has no basis for its reading of the brief" % row["req"])
+            if basis.startswith("INFERRED"):
+                inferred.append(row["req"])
+        print(
+            "requirement map: %d rows tied to a contract ruling, %d inferred from the API they exercise (%s)"
+            % (len(REQUIREMENT_MAP) - len(inferred), len(inferred), ", ".join(inferred))
+        )
+
+    def test_a_stated_cli_gap_names_a_requirement_and_a_reason(self):
+        stale = sorted(set(REQUIREMENT_GAPS) - set(self.rows))
+        self.assertEqual(stale, [], "REQUIREMENT_GAPS describes rows the map no longer carries: %s" % stale)
+        for requirement, note in sorted(REQUIREMENT_GAPS.items()):
+            self.assertGreater(len(str(note)), 30, "the gap for %s is not an explanation" % requirement)
+        self.assertEqual(
+            sorted(REQUIREMENT_GAPS),
+            sorted(FROZEN_CLI_GAPS),
+            "the set of partly covered requirements changed: it is %s, this file pins %s"
+            % (sorted(REQUIREMENT_GAPS), sorted(FROZEN_CLI_GAPS)),
+        )
+        print("stated partial CLI coverage: %s" % ", ".join(sorted(REQUIREMENT_GAPS)))
+
+    def test_every_row_names_an_acceptance_frame_or_a_human_reason(self):
+        gaps = []
+        cited = 0
+        for requirement in REQUIRED_REQUIREMENTS:
+            frames = REQUIREMENT_FRAMES.get(requirement)
+            self.assertTrue(frames, "row %s cites no frame and states no reason" % requirement)
+            if frames[0] == "gap":
+                gaps.append(requirement)
+                self.assertGreater(
+                    len(frames), 1, "row %s is a frame gap with no reason attached" % requirement
+                )
+                self.assertGreater(
+                    len(str(frames[1])), 40, "the frame reason for %s is not an explanation" % requirement
+                )
+                continue
+            for frame in frames:
+                self.assertIsInstance(frame, str, "row %s cites a frame that is not a string" % requirement)
+                self.assertTrue(frame, "row %s cites an empty frame id" % requirement)
+            cited += len(frames)
+        self.assertEqual(
+            sorted(gaps),
+            sorted(FROZEN_FRAME_GAPS),
+            "the frameless rows changed: they are %s, this file pins %s" % (sorted(gaps), sorted(FROZEN_FRAME_GAPS)),
+        )
+        print(
+            "acceptance frames: %d citations across %d rows, %d rows state a reason instead (%s)"
+            % (cited, len(REQUIRED_REQUIREMENTS) - len(gaps), len(gaps), ", ".join(gaps))
+        )
+
+    def test_cited_frames_exist_in_the_acceptance_tool(self):
+        for requirement, frames in sorted(REQUIREMENT_FRAMES.items()):
+            if frames[0] == "gap":
+                continue
+            for frame in frames:
+                if frame.endswith("*"):
+                    self.assertIn(
+                        frame,
+                        self.frame_families,
+                        "row %s cites the family %s, which the tool does not build" % (requirement, frame),
+                    )
+                    continue
+                known = frame in self.literal_frames or any(frame == family[:-1] or frame.startswith(family[:-1]) for family in self.frame_families)
+                self.assertTrue(
+                    known,
+                    "row %s cites %s, which tools/visual_acceptance.py never writes (literals: %s)"
+                    % (requirement, frame, ", ".join(sorted(self.literal_frames)[:3])),
+                )
+                matched = [family for family in self.frame_families if frame.startswith(family[:-1])]
+                if matched and frame not in self.literal_frames:
+                    suffix = frame[len(matched[0]) - 1 :]
+                    self.assertTrue(
+                        suffix in self.tool_strings or suffix in protocol.CHANNELS or suffix in protocol.LAYOUTS,
+                        "row %s cites %s, whose family suffix %r the tool never offers"
+                        % (requirement, frame, suffix),
+                    )
+
+    def test_no_gap_row_disowns_a_frame_the_tool_actually_writes(self):
+        """The debug row is frameless because the tool never toggles an overlay.
+
+        That is a claim about the tool, so it is checked here: if a debug or overlay
+        step lands in ``tools/visual_acceptance.py``, row 4.5 has to cite it instead of
+        stating a gap, and this rule says so.
+        """
+        frames = self.literal_frames | self.frame_families
+        overlay = sorted(name for name in frames if "debug" in name or "overlay" in name)
+        self.assertEqual(
+            overlay,
+            [],
+            "row 4.5 states a frame gap because the acceptance tool has no overlay step; it now "
+            "writes %s, so the row has to cite a frame instead" % overlay,
+        )
+
+    def test_the_matrix_has_more_frame_rows_than_gap_rows(self):
+        """A guard against a map that stops asserting: gaps may not become the norm."""
+        gaps = [requirement for requirement, frames in REQUIREMENT_FRAMES.items() if frames[0] == "gap"]
+        self.assertLess(
+            len(gaps) * 2,
+            len(REQUIREMENT_FRAMES),
+            "half the rows have no frame any more: %s" % ", ".join(sorted(gaps)),
+        )
+
+    def test_in_flight_rows_name_an_owner_a_ruling_and_a_live_proof(self):
+        stale = sorted(set(ACCEPTANCE_IN_FLIGHT) - set(self.rows))
+        self.assertEqual(stale, [], "ACCEPTANCE_IN_FLIGHT describes rows the map no longer carries: %s" % stale)
+        for requirement, note in sorted(ACCEPTANCE_IN_FLIGHT.items()):
+            self.assertRegex(str(note), r"dev\d", "row %s is in flight without naming who owes it" % requirement)
+            self.assertRegex(str(note), r"10\.\d", "row %s is in flight without naming a ruling" % requirement)
+            names = _test_citations(note)
+            self.assertTrue(names, "row %s is in flight and cites no proof of the part that is done" % requirement)
+            for citation in names:
+                self.assertTrue(
+                    _citation_is_live(citation),
+                    "row %s cites %s, which is not a test class in tests/" % (requirement, citation),
+                )
+        print("acceptance in flight: %s" % ", ".join(sorted(ACCEPTANCE_IN_FLIGHT)) or "none")
+
+    def test_a_prose_reason_only_cites_tests_that_exist(self):
+        """Gap and in flight notes may name a proof, and that proof has to be real."""
+        notes = []
+        for requirement, note in sorted(REQUIREMENT_GAPS.items()):
+            notes.append(("cli gap %s" % requirement, note))
+        for requirement, frames in sorted(REQUIREMENT_FRAMES.items()):
+            if frames[0] == "gap":
+                notes.append(("frame gap %s" % requirement, frames[1]))
+        for requirement, note in sorted(ACCEPTANCE_IN_FLIGHT.items()):
+            notes.append(("in flight %s" % requirement, note))
+        checked = 0
+        for context, note in notes:
+            for citation in _test_citations(note):
+                self.assertTrue(
+                    _citation_is_live(citation),
+                    "the note for %s cites %s, which is not a test class in tests/" % (context, citation),
+                )
+                checked += 1
+        self.assertGreaterEqual(checked, 4, "the prose reasons stopped citing any test at all")
+
+    def test_the_readme_matrix_mirrors_the_map_row_for_row(self):
+        section = _readme_section()
+        lines = [line.strip() for line in section.splitlines() if line.strip().startswith("|")]
+        body = [line for line in lines if not set(line) <= set("|-: ")]
+        expected = []
+        for row in REQUIREMENT_MAP:
+            requirement = str(row["req"])
+            frames = REQUIREMENT_FRAMES[requirement]
+            expected.append(
+                _matrix_row(requirement, str(row["statement"]), tuple(row["commands"]), tuple(row["tests"]), frames, _status_cell(requirement, frames))
+            )
+        published = [line for line in body if not line.startswith("| req ")]
+        self.assertEqual(
+            len(published),
+            len(expected),
+            "README publishes %d matrix rows, the map holds %d" % (len(published), len(expected)),
+        )
+        for published_row, expected_row in zip(published, expected):
+            self.assertEqual(published_row, expected_row, "this README row drifted from the map:\n  have: %s\n  want: %s" % (published_row, expected_row))
+
+    def test_the_readme_states_the_gaps_and_the_in_flight_rows_verbatim(self):
+        section = _readme_section()
+        for requirement, note in sorted(REQUIREMENT_GAPS.items()):
+            self.assertIn(str(note), section, "README does not state the CLI gap for %s" % requirement)
+        for requirement, frames in sorted(REQUIREMENT_FRAMES.items()):
+            if frames[0] != "gap":
+                continue
+            self.assertIn(str(frames[1]), section, "README does not state the frame gap for %s" % requirement)
+        for requirement, note in sorted(ACCEPTANCE_IN_FLIGHT.items()):
+            self.assertIn(str(note), section, "README does not state what is in flight for %s" % requirement)
+        self.assertIn("delivered run", section, "README must say which run is the delivered number")
+
+    def test_the_readme_does_not_call_an_in_flight_row_proven(self):
+        section = _readme_section()
+        for line in section.splitlines():
+            if not line.strip().startswith("|"):
+                continue
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if len(cells) < 6 or cells[0] not in ACCEPTANCE_IN_FLIGHT:
+                continue
+            self.assertEqual(cells[5], "in flight", "README row %s is labelled %s while it is in flight" % (cells[0], cells[5]))
+
+
+class OwnershipBoundaryTest(unittest.TestCase):
+    """Ruling 10.21, second half: the CLI forwards, and what it copies is pinned."""
+
+    def test_the_protocol_universals_equal_the_render_owner(self):
+        channels = _constants(os.path.join(ROOT, "atreeviewer", "render", "channels.py"))
+        pairs = (
+            ("CHANNELS", tuple(channels["ALL_CHANNELS"])),
+            ("DEBUG_LAYERS", tuple(channels["DEBUG_LAYER_NAMES"])),
+            ("COLOR_MODES", tuple(channels["COLOR_MODES"])),
+            ("VOXEL_BACKENDS", tuple(channels["VOXEL_BACKEND_NAMES"])),
+        )
+        for name, owner in pairs:
+            self.assertEqual(
+                tuple(getattr(protocol, name)),
+                owner,
+                "cli/protocol.py %s is no longer render/channels.py's universe" % name,
+            )
+
+    def test_the_protocol_universals_equal_the_ui_and_core_owners(self):
+        docks = _constants(os.path.join(ROOT, "atreeviewer", "ui", "dock_manager.py"))
+        window = _constants(os.path.join(ROOT, "atreeviewer", "ui", "main_window.py"))
+        model = _constants(os.path.join(ROOT, "atreeviewer", "core", "model.py"))
+        self.assertEqual(
+            tuple(protocol.LAYOUTS),
+            tuple(docks["LAYOUT_MODES"]),
+            "cli/protocol.py LAYOUTS is no longer ui/dock_manager.py's set",
+        )
+        self.assertEqual(
+            tuple(protocol.TABS),
+            tuple(window["TAB_KINDS"]),
+            "cli/protocol.py TABS is no longer ui/main_window.py's tab kinds",
+        )
+        self.assertEqual(
+            tuple(protocol.KINDS),
+            (model["KIND_MESH"], model["KIND_VOXEL"]),
+            "cli/protocol.py KINDS is no longer core/model.py's representation kinds",
+        )
+
+    def test_the_cli_material_fallbacks_equal_the_owner_constants(self):
+        materials = _constants(os.path.join(ROOT, "atreeviewer", "core", "materials.py"))
+        fallbacks = _constant(os.path.join(CLI_DIR, "controller.py"), "_MATERIAL_FALLBACKS")
+        self.assertEqual(
+            sorted(fallbacks),
+            sorted(("DEFAULT_ALPHA_CLIP", "ALPHA_CLIP_MIN", "ALPHA_CLIP_MAX")),
+            "the CLI fallback table changed shape; forwarding is the fix, not a new key",
+        )
+        for name, value in sorted(fallbacks.items()):
+            self.assertAlmostEqual(
+                float(value),
+                float(materials[name]),
+                msg="the CLI fallback for %s disagrees with core/materials.py" % name,
+            )
+
+    def test_the_cli_material_defaults_are_read_from_the_owner_not_hardcoded(self):
+        """The three call sites must ask ``_material_rule``, which is what keeps them honest."""
+        source = _source(os.path.join(CLI_DIR, "controller.py"))
+        self.assertIn('_material_rule("DEFAULT_ALPHA_CLIP")', source)
+        self.assertIn('_material_rule("ALPHA_CLIP_MIN")', source)
+        self.assertIn('_material_rule("ALPHA_CLIP_MAX")', source)
+        for name, value in sorted(_constant(os.path.join(CLI_DIR, "controller.py"), "_MATERIAL_FALLBACKS").items()):
+            literal = "%s = %s" % (name, value)
+            self.assertNotIn(literal, source, "%s is stated as a live constant as well as a fallback" % name)
+
+    def test_only_protocol_defines_a_requirement_universe(self):
+        found = []
+        for entry in sorted(os.listdir(CLI_DIR)):
+            if not entry.endswith(".py"):
+                continue
+            for name, _value_ in _top_level_names(os.path.join(CLI_DIR, entry)):
+                if name in UNIVERSE_NAMES:
+                    found.append((entry, name))
+        allowed = {("protocol.py", name) for name in UNIVERSE_NAMES}
+        unexpected = sorted(set(found) - allowed)
+        self.assertEqual(
+            unexpected,
+            [],
+            "these CLI files define a copy of an owner universe: %s; forward instead of "
+            "adding a second authority" % unexpected,
+        )
+
+    def test_owner_member_names_in_the_cli_cannot_grow(self):
+        universes = {
+            "CHANNELS": set(protocol.CHANNELS),
+            "COLOR_MODES": set(protocol.COLOR_MODES),
+            "DEBUG_LAYERS": set(protocol.DEBUG_LAYERS),
+            "KINDS": set(protocol.KINDS),
+            "LAYOUTS": set(protocol.LAYOUTS),
+            "TABS": set(protocol.TABS),
+            "VOXEL_BACKENDS": set(protocol.VOXEL_BACKENDS),
+        }
+        measured = {}
+        for entry in sorted(os.listdir(CLI_DIR)):
+            if not entry.endswith(".py") or entry == "protocol.py":
+                continue
+            strings = _string_constants(os.path.join(CLI_DIR, entry))
+            for name, members in universes.items():
+                hits = strings & members
+                if hits:
+                    measured[(entry, name)] = len(hits)
+        grown = {
+            key: value
+            for key, value in measured.items()
+            if value > FROZEN_MEMBER_COPIES.get(key, 0)
+        }
+        self.assertEqual(
+            grown,
+            {},
+            "these CLI files mention more owner universe members than the frozen copy "
+            "budget allows: %s. Forward to the owner, or lower a number here with a "
+            "contract note." % grown,
+        )
+        tightened = {key: measured[key] for key in FROZEN_MEMBER_COPIES if key not in measured or measured[key] < FROZEN_MEMBER_COPIES[key]}
+        self.assertEqual(
+            tightened,
+            {},
+            "these copies shrank, so the budget has to shrink with them: %s" % tightened,
+        )
+
+    def test_the_degraded_lod_rule_matches_dev1s_answer_node_by_node(self):
+        """The CLI's copy of the representation choice has to be the owner's choice."""
+        from atreeviewer.cli import controller as cli_controller
+
+        assets = harness.synthetic_assets()
+        checked = 0
+        for name in sorted(assets):
+            if not name.endswith("lz4"):
+                continue
+            path = assets[name]
+            real = cli_controller.HeadlessController()
+            real.load(path)
+            owner = {}
+            for node in range(real.resource.node_count()):
+                row = real.default_representation(node)
+                owner[node] = None if row is None else (row["cluster"], row["kind"])
+            original = cli_controller._optional
+            degraded = cli_controller.HeadlessController(fallback_reader=True)
+
+            def hidden(role, _original=original):
+                return None if role == "resource" else _original(role)
+
+            cli_controller._optional = hidden
+            try:
+                degraded.load(path)
+                self.assertIs(
+                    getattr(degraded.resource, "default_representation", None),
+                    None,
+                    "the fallback reader grew the owner's method, so the degraded copy is dead code",
+                )
+                for node in range(degraded.resource.node_count()):
+                    row = degraded.default_representation(node)
+                    mine = None if row is None else (row["cluster"], row["kind"])
+                    self.assertEqual(
+                        mine,
+                        owner[node],
+                        "node %d: the CLI's degraded choice %r is not dev1's choice %r" % (node, mine, owner[node]),
+                    )
+                    checked += 1
+            finally:
+                cli_controller._optional = original
+        self.assertGreaterEqual(checked, 8, "the parity check saw too few nodes to mean anything")
+        print("ownership: %d nodes where the CLI's degraded LOD rule equals dev1's" % checked)
+
+    def test_the_degraded_lod_rule_still_picks_the_finest_voxel_for_a_meshless_leaf(self):
+        """Branch three of the rule, which no synthetic asset exercises on its own."""
+        from atreeviewer.cli import controller as cli_controller
+
+        path = harness.synthetic_assets()["default_lz4"]
+        original = cli_controller._optional
+        degraded = cli_controller.HeadlessController(fallback_reader=True)
+
+        def hidden(role, _original=original):
+            return None if role == "resource" else _original(role)
+
+        class MeshlessLeaf:
+            """The fallback resource with the mesh dropped from one leaf."""
+
+            def __init__(self, inner, node):
+                self._inner = inner
+                self._node = node
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+            def representations(self, index):
+                rows = list(self._inner.representations(index))
+                if index == self._node:
+                    rows = [row for row in rows if str(row.get("kind")) != "mesh"]
+                return rows
+
+        cli_controller._optional = hidden
+        try:
+            degraded.load(path)
+            resource = degraded.resource
+            node = next(
+                index
+                for index in range(resource.node_count())
+                if bool(resource.is_leaf(index)) and len(resource.representations(index)) > 1
+            )
+            trimmed = [row for row in resource.representations(node) if str(row.get("kind")) != "mesh"]
+            self.assertGreater(len(trimmed), 1, "the fixture no longer has a multi level leaf")
+            finest = trimmed[-1]
+            degraded.resource = MeshlessLeaf(resource, node)
+            row = degraded.default_representation(node)
+            self.assertIsNotNone(row, "a leaf with only voxels has to get a representation")
+            self.assertEqual(
+                (row["cluster"], row["kind"]),
+                (finest["cluster"], finest["kind"]),
+                "a meshless leaf must get its finest voxel level, the owner's third rule",
+            )
+            errors = [rep["lod_error"] for rep in trimmed if rep.get("lod_error") is not None]
+            self.assertEqual(errors, sorted(errors, reverse=True), "representations must arrive coarse to fine")
+            self.assertAlmostEqual(float(row["lod_error"]), min(float(value) for value in errors), places=6)
+        finally:
+            degraded.resource = resource
+            cli_controller._optional = original
+
+
+def _top_level_names(path: str):
+    tree = _tree(path)
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    yield target.id, node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            yield node.target.id, node.value
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main(verbosity=2)
