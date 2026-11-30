@@ -491,7 +491,8 @@ dev3's, and dev4 does not edit that file.
 `TestProcessExitCodes.test_the_forwarded_switches_build_the_window_they_describe` is a fourth case
 in the same file that has nothing to do with the gradient: it waits for the window to report
 `ready`, it passed in all seven default runs above, and it failed with `'running' != 'ready'` in
-one `--quick` re-record and in one `--full` run that was sharing the machine with a second suite.
+one of the `--quick` runs taken while this round landed and in one `--full` run that was sharing the
+machine with a second suite.
 The recorded quick and full runs quoted in the table have it passing. No cli,
 static, core, render, material
 or steps case fails in any tier, and the numbers below are quoted from the recorded 44.67 s run.
@@ -590,9 +591,12 @@ seven default-tier runs it summed 15.92, 17.06, 17.23, 17.46, 17.63, 17.69 and 1
 fastest run fits 16 s, and the spread is almost entirely `test_cli_end_to_end`: the same 89 cases
 measured 11964 ms in the fastest run and 13861 ms in the slowest default-tier run, while
 `test_cli_empty_session` (2481 to 2656 ms) and `test_cli_vram_pressure` (1459 to 1503 ms) are
-steady. (Three standalone `--suite cli` runs on the final tree, where the 20-case empty-session
-suite is present, summed 16.89, 18.02 and 18.10 s and printed 18.34, 19.46 and 19.54 s of wall clock
-in their `TOTAL` lines; three older standalone runs of the narrower suite summed 15.91, 15.94 and
+steady. (Four standalone `--suite cli` runs on the final tree, where the 20-case empty-session
+suite is present, summed 16.89, 18.02, 18.10 and 18.20 s of suite time and printed 18.34, 19.46,
+19.54 and 19.64 s of wall clock in their `TOTAL` lines; a fifth run of the same filtered suite
+printed 18.17 s of wall clock without leaving its per suite timers behind, and every one of them
+reported 121 pass, 0 fail, 0 error and 7 skip. Three older standalone runs of the narrower suite
+summed 15.91, 15.94 and
 17.37 s for 17.30 to 18.77 s of wall clock. The cli figure
 the ruling charges is the sum of the suite timers, not the wall clock, because the wall clock also
 carries interpreter start and synthetic asset preparation.)
@@ -603,7 +607,7 @@ process on this machine) plus the frames it draws, in process and on the one sha
 Within the trio `test_cli_end_to_end` fell from 12724 ms to 11964 ms in one run, because the
 requirement map guard now lives in `test_static_rules` and the two `EnvelopeTest` children it
 used to launch are answered by the empty-session wire child, and it measures 12.9 to 13.9 s in the
-other six default-tier runs and 12.8 to 14.0 s in the three standalone ones. And every process that
+other six default-tier runs and 12.8 to 14.2 s in the standalone ones. And every process that
 paints a
 first frame pays 2 to 3 s of device and renderer construction inside that one command, which the
 measured cost paragraph below breaks down. That is
@@ -890,9 +894,10 @@ blocked assertions. What is left is outside files dev4 owns.
   1454, 1468 and 1483 ms, and the 45.08 s run never reached it). The case
   outcomes are otherwise deterministic: 732 pass, 7 skip and the same two dev3 failures in every
   run of the final tree, and `--suite cli` reports 121 pass, 0 fail, 0 error, 7 skip in each of its
-  three runs. The async timing case named in the bullet
+  five runs. The async timing case named in the bullet
   above failed in two of the eight pre-phase-8 runs, passed in all seven default runs of this
-  round, and failed once in the two `--quick` re-records. What has no
+  round, and failed in one of the `--quick` runs taken while this round landed; the 40.97 s `--quick`
+  record the tier table quotes has it passing. What has no
   headroom is the guard, because the phase 8 slice figures sum to exactly 45 s while the two
   groups at the top of the range (cli 15.92 to 17.82 s of 16, ui 17.22 to 17.70 s of 16) measure
   over their own figures in the runs recorded for this page. Either the guard gains a few seconds
