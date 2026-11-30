@@ -721,16 +721,26 @@ module explicitly rather than rely on it being absent. Owner dev4.
 ### 10.8 Time envelope for merged main
 
 Target: the default self test finishes in at most 45 s of the 60 s hard budget.
-Allocation re-cut from the merged run at 32f8208 (621 pass, 0 fail, 0 error,
-1 skip, 33.36 s / 34.70 s / 33.67 s measured over three consecutive clean runs;
-the feb1973 figure of "1 fail" was dev4's Qt static check rejecting dev3's
-acceptance tool and that failure is gone): core 3 s (measured 2.17, counting
-`test_core_format` 2.088 and `test_format_synthetic` 0.081), render suites 5 s
-(measured 2.91: `test_render_channels` 1.270, `test_render_debug` 1.228,
-`test_render_voxel` 0.289, `test_channels_synthetic` 0.117), ui suites 15 s
-(measured 13.51: `test_ui_app` 10.589, `test_ui_docks` 2.915), cli 13 s
-(measured 11.407), static checks 3 s (measured 1.614), asset and demo steps 3 s
-(measured 1.490), 6 s of slack.
+Allocation re-cut from the merged run at d9a4f46. Two consecutive runs of that
+commit: 710 pass / 0 fail / 0 error / 7 skip in 37.02 s, and 707 pass / 3 error
+in 38.33 s (the 3 errors are Item A of the phase 8 brief, a tolerance gate in
+`TestCanvasLifetimeProbe` that raises `AttributeError` instead of asserting, not
+a product failure); `--full` on the same commit: 717 pass / 0 fail / 0 error /
+0 skip in 53.00 s. Measured per group, from the run table: core 3.50 s
+(`test_core_format` 2.014, `test_format_synthetic` 0.071,
+`test_channels_synthetic` 0.103, `test_material_columns` 1.313 - this suite was
+missing from the previous cut and is now billed to core, which is where its
+reader-side cross-check belongs), render 2.98 s (`test_render_channels` 1.344,
+`test_render_debug` 1.357, `test_render_voxel` 0.282), ui 15.01 s
+(`test_ui_app` 11.538, `test_ui_docks` 3.476), cli 13.09 s
+(`test_cli_end_to_end` 11.617, `test_cli_vram_pressure` 1.468; dev4 separately
+observed 14.20-15.60 s), static 2.09 s (`test_static_checks` 1.878,
+`test_static_rules` 0.212), asset and demo steps 1.49 s.
+Slices: core 4 s, render 4 s, ui 16 s, cli 16 s, static 3 s, steps 2 s - 45 s
+total, every slice at or above its highest observed value, so a slice overrun is
+a signal and not a formality. The delivered default tier runs at 37-39 s, which
+is 21 s inside the 60 s ceiling the user set; that margin is the number that
+matters, not the 45 s internal budget.
 Two items own most of the ui and cli cost and are the first things to trim if a
 suite grows past its figure: `TestCanvasLifetimeProbe.test_canvas_with_real_asset_exits_clean`
 (2454 ms) and `TestProcessExitCodes.test_the_forwarded_switches_build_the_window_they_describe`
@@ -926,6 +936,21 @@ post close presents through the existing offscreen window harness. The idle
 detector may still stop after that one frame; `RENDER 0.00 ms` over a correct
 gradient is honest, over black is not.
 
+Two corrections, both from measurement, and both mine to make because I wrote the
+paragraph:
+
+- the background pass was never "tied to having something to draw". dev2 measured
+  it in 7929888: the gradient draw has been unconditional since contract 4.3, it
+  costs 3-7 us (`stats()["last_background_ms"]`, median 0.0031-0.0066 ms), it
+  allocates nothing per frame, and 10.20 introduced no extra draw record. The
+  black acceptance frame was therefore not a renderer condition; it was the
+  absence of any frame source, which is 10.22.
+- the ui half was never "not requesting a frame". dev3 traced the live window: the
+  tab opens the frame debt and burns all 8 attempts, and every attempt is refused
+  upstream with `no asset loaded` (`presented 0`, `capture_note: image save failed:
+  no frame source publishes a pixel readback`). My phase 7 brief said otherwise and
+  was wrong; the split of ownership in this section stands, the diagnosis did not.
+
 ### 10.21 The CLI must be shown to cover the requirements, not assumed
 
 Requirement 8.1 says the self test drives the CLI interface for all
@@ -938,3 +963,65 @@ command disappears from `cli/protocol.py` or when a requirement row has no live
 test. Owner dev4, `cli`, `tests/selftest.py`, `tests/harness.py`,
 `tests/test_static_checks.py`, `tests/test_cli_end_to_end.py` and `README.md`
 only; no `ui` or `render` file.
+
+Phase 8 ratification of what dev4 shipped (f9e83c6, fa4c765) and of the four rules
+that keep the map from decaying into decoration:
+
+- a row is not complete unless it names a case that runs in the delivered default
+  tier, so the map carries a frame column and a tier column and a row proven only
+  by a subprocess or an acceptance shot says so instead of reading as covered;
+- `README.md` mirrors the map rather than restating it by hand, and
+  `tests/test_static_rules.py` compares the two, so a drift is a red test and not a
+  documentation bug someone forgets;
+- only `cli/protocol.py` defines a requirement level universe. Member copies of a
+  verb list are frozen fixtures, and a rule that reads a frozen copy proves nothing
+  about the protocol;
+- a matrix row moves from implemented to verified only on a run I can point at. The
+  map is evidence about the tests, not evidence about the product.
+
+### 10.22 An empty session is a renderable state, and the refusal was the bug
+
+`cli/controller.py` gates `render` and `render_to_target` on `require_resource()`,
+so with nothing loaded every frame verb answers
+`CommandError: no asset loaded, run 'load <path>' first`. That is the whole reason
+the startup window is black, and it is the last open item of requirement 1 and 4.3.
+Rule: an empty session is a state, not an error. The frame verbs must answer it with
+a real frame whose pixels are the 4.3 gradient over an empty draw list, because the
+user's first observation of this application is the window before any file exists.
+Data verbs keep the refusal - `summary`, `nodes`, `tree`, `select` and the material
+verbs genuinely have nothing to describe, and a silent empty answer there would be
+the worse lie. `fa4c765` made an empty *selection* renderable, which was necessary
+and is not sufficient: that is asset loaded, nothing selected, which is a different
+state from this one. Owner dev4, `atreeviewer/cli/**` and `tests/test_cli_*`.
+
+Two consequences members must respect rather than work around:
+
+- a device must not exist because a window opened. The renderer is built lazily on
+  the first frame request, and if the machine cannot make one the answer is one
+  honest line naming the cause, never a traceback and never exit 127;
+- an empty session now draws, then stands down on the 400 ms idle budget. Any ui
+  assertion phrased as "frame requests went unanswered" or "burns no frame budget"
+  describes the old refusal and has to become "produces the gradient frame, then
+  stops". Owner dev3, `atreeviewer/ui/**` and `tests/test_ui_*`.
+
+### 10.23 A gate that cannot run is a red line, and a baseline is not a requirement
+
+Two ways this project lied to itself in the same round, both found by running the
+suite twice instead of once:
+
+- `TestCanvasLifetimeProbe._assert_only_known_exit_noise` reads `self.probe_ok`, an
+  attribute that exists nowhere: the child prints the bare literal `probe_ok` and
+  there is no PHASE prefix mechanism in the file. The method returns early when the
+  rendercanvas exit race is absent, so the broken line is reached exactly when the
+  race it exists to tolerate happens - and then raises `AttributeError`, turning
+  tolerated noise into 3 errors (my run 2: 707 pass, 3 error, 38.33 s, against run
+  1: 710 pass, 0 error, 37.02 s). Rule: any branch that tolerates, retries or
+  classifies must be exercised by a case that feeds it the condition synthetically.
+  A gate with no deterministic input has never run, whatever green says.
+- `tools/pixel_baseline/01_empty_viewport.png` is `#0a0a0a` everywhere because the
+  controller refused the frame, and `01_empty_viewport` sits in `BASELINE_SUBSET`
+  with `BASELINE_MAX_MEAN_ABS` 0.5. The archived pixels froze the defect into a red
+  line that would fail the fix. Rule: a baseline records a state that satisfies a
+  requirement; where the state is known defective the shot is recorded and
+  annotated, not gated, and the requirement itself is asserted by pixel shape
+  (top row `#bdc3c7`, bottom row `#2c3e50`, monotonic down the column). Owner dev3.
