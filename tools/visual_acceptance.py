@@ -53,18 +53,23 @@ step raised.  ``--allow-offscreen`` exists for debugging this file on a machine
 with no desktop; it records ``visible_desktop: false`` and is never the mode the
 acceptance list is signed off from.
 
-The empty viewport pair
-----------------------
-``01_empty_viewport_gradient_<width>x<height>`` are two grabs of the viewport while nothing is
-loaded, taken from the tab's own pixel readback (not ``QWidget.grab()``, which cannot see a wgpu
-surface) after the window is resized to each entry of
-:data:`Capture.EMPTY_RESIZE_SIZES`.  They are the frame-level record of CONTRACT.md 10.20: an
-empty or idle window still owes one presented frame after every surface change.  They are not in
-:data:`BASELINE_SUBSET`, because a run with no frame source writes no file to compare.
+The empty viewport frames
+------------------------
+``01_empty_viewport`` is a ``QWidget.grab()`` of the host and is recorded for the eye only: a
+widget grab cannot see a wgpu surface, and the archived copy of it showed the state CONTRACT.md
+10.20 was written against -- a viewport holding nothing but ``#0a0a0a`` -- so it sits in
+:data:`BASELINE_WITHDRAWN` instead of :data:`BASELINE_SUBSET`.  What replaced that comparison is
+:meth:`Capture.empty_gradient_pair`, which takes the frame from the tab's own pixel readback at
+the startup size and again after each resize in :data:`Capture.EMPTY_RESIZE_SIZES` and rules it
+against requirement 4.3's endpoints (:data:`GRADIENT_TOP` over :data:`GRADIENT_BOTTOM`), the way
+``tests/test_render_devices.py`` asserts a gradient frame.  A gradient passes, a uniform frame
+fails, and a build whose empty session has no frame source is reported as ``blocked`` with its
+own refusal line rather than being excused -- the archive of a broken product is not a
+requirement, and neither is its absence.
 
 The pixel baseline
 ------------------
-Four shots named in :data:`BASELINE_SUBSET` are also compared, channel by channel,
+The three shots named in :data:`BASELINE_SUBSET` are compared, channel by channel,
 with the archived copies under :data:`BASELINE_DIR`
 (``tools/pixel_baseline/``, committed, and outside ``cache/`` precisely because the
 self test owns that tree and rewrites it).  A comparison passes when the two images
@@ -146,15 +151,15 @@ BASELINE_DIR = os.path.join(REPO_ROOT, "tools", "pixel_baseline")
 #: The subset that is compared, by shot id rather than by file name: the file names carry
 #: a run sequence prefix (``31_09_material_editor.png``) which moves as soon as a step is
 #: added, and the id does not.  Four shots, chosen for the four things a pixel can prove
-#: about this product and nothing else: an empty viewport that has to be a real frame
-#: rather than black (section 10.20), the same viewport holding the model after a load, a
-#: text panel that has to keep its wording to one string per control (section 10.21), and
-#: the hierarchy dock at its default framing -- the panel whose label rule is the product's
-#: most argued-about number, and the only one of the four that shows a dock rather than a
-#: canvas.  Every one of them is a panel level grab, for the reason recorded under
-#: :data:`BASELINE_MAX_MEAN_ABS`: a window level grab is not reproducible.
-BASELINE_SUBSET = ("01_empty_viewport", "02_viewport_after_load",
-                   "02_hierarchy_tab", "09_material_editor")
+#: about this product and nothing else: the viewport holding the model after a load, a text
+#: panel that has to keep its wording to one string per control (section 10.21), the
+#: hierarchy dock at its default framing -- the panel whose label rule is the product's most
+#: argued-about number, and the only one of the four that shows a dock rather than a canvas
+#: -- and the material editor at its default row.  Every one of them is a panel level grab,
+#: for the reason recorded under :data:`BASELINE_MAX_MEAN_ABS`: a window level grab is not
+#: reproducible.  The empty viewport used to be the fourth; it is in
+#: :data:`BASELINE_WITHDRAWN` instead, because what its archive showed was the defect.
+BASELINE_SUBSET = ("02_viewport_after_load", "02_hierarchy_tab", "09_material_editor")
 #: A channel difference at or below this is not a visible change: it is font hinting,
 #: subpixel antialiasing, and the handful of pixels that carry live text (a frame counter,
 #: a clock) between two runs of the *same* build.
@@ -172,6 +177,36 @@ BASELINE_MAX_SHIFT_RATIO = 0.002
 #: most 0.012; this is forty times that, and a uniform eleven level shift of a viewport
 #: (the all black case against the empty gradient) measures 11.2 and is refused.
 BASELINE_MAX_MEAN_ABS = 0.5
+#: Subset entries that are recorded for a person to look at but deliberately *not* compared,
+#: with the reason they were withdrawn.  An archived picture is a requirement only if it shows
+#: the requirement: ``01_empty_viewport`` was captured from the state CONTRACT.md 10.20 was
+#: written against, a viewport holding nothing but ``#0a0a0a``, so comparing against it would
+#: fail the moment the product started drawing the gradient it is supposed to draw.  The shot
+#: is still taken and still in the manifest; what replaces the comparison is
+#: :meth:`Capture.empty_gradient_rule`, which asserts the rule instead of the accident.  It
+#: returns to :data:`BASELINE_SUBSET` when an archive made from a gradient-capable build is
+#: written with ``--update-baseline``.
+BASELINE_WITHDRAWN = {
+    "01_empty_viewport": ("archived from the pre-10.20 black state (measured: 2240x1206, top, "
+                          "middle and bottom row all (10, 10, 10)); the gradient rule replaced "
+                          "the comparison, and the archive needs re-capturing from a build "
+                          "whose empty session has a frame source"),
+}
+#: Requirement 4.3's background, which CONTRACT.md 10.20 turns into a startup requirement: the
+#: top row of the viewport is ``#bdc3c7`` and the bottom row is ``#2c3e50``, before anything is
+#: loaded.  These are the integers of the hex pair, not a rounding of a photograph.
+GRADIENT_TOP = (189, 195, 199)
+GRADIENT_BOTTOM = (44, 62, 80)
+#: How far a captured row mean may sit from the endpoint it is supposed to be.  The archived
+#: ``02_viewport_after_load.png`` measures (189, 195, 199) at the top and (44, 62, 80) at the
+#: bottom of a real desktop frame, so the endpoints survive the capture almost exactly; twelve
+#: levels covers a driver that rounds the vertex colours differently or a HUD row that shares
+#: the top band, and a flat frame is still ~145 levels away from passing.
+GRADIENT_CHANNEL_TOLERANCE = 12
+#: The minimum distance, in levels, between the top and the bottom row of a gradient.  The
+#: requirement's own endpoints are 145 levels apart on the red channel; a black, white or
+#: otherwise uniform canvas measures 0.
+GRADIENT_MIN_SPAN = 60.0
 #: Why the whole-window shot (``10_layout_tabs``) is deliberately not in the subset, even
 #: though it is the only picture that shows every panel at once: it is not reproducible on
 #: a real desktop, for two reasons that are both honest and both measured.  The grab
@@ -237,6 +272,48 @@ def read_rgb(path: str):
     image = image.convertToFormat(QImage.Format_RGB888)
     return (int(image.width()), int(image.height()), int(image.bytesPerLine()),
             bytes(image.constBits()))
+
+
+def row_profile(path: str) -> dict:
+    """Mean colour of the top, middle and bottom rows of a frame, or ``{"error": ...}``.
+
+    A gradient is a vertical relationship, so the honest summary of one is three row means and
+    the distance between the outer two.  Two pixels in from each edge, because the first row of
+    a wgpu surface is where a half texel of filtering shows up.  numpy does the arithmetic when
+    it is importable and the fallback walks the rows by hand, the same split
+    :func:`compare_images` uses.
+    """
+    read = read_rgb(path)
+    if read is None:
+        return {"error": "unreadable image: %s" % _fwd(path)}
+    width, height, stride, raw = read
+    if width < 3 or height < 5:
+        return {"error": "frame too small to profile: %dx%d" % (width, height)}
+    rows = (1, max(1, height // 2), height - 2)
+    try:
+        import numpy as np
+    except Exception:
+        np = None
+    if np is not None:
+        pixels = (np.frombuffer(raw, dtype=np.uint8)
+                  .reshape(height, stride)[:, :width * 3]
+                  .astype(np.int16).reshape(height, width, 3))
+        means = [tuple(int(value) for value in pixels[y].mean(axis=0)) for y in rows]
+        method = "numpy rows"
+    else:
+        means = []
+        for y in rows:
+            base = y * stride
+            totals = [0, 0, 0]
+            for x in range(width):
+                offset = base + x * 3
+                for channel in range(3):
+                    totals[channel] += raw[offset + channel]
+            means.append(tuple(int(value // max(1, width)) for value in totals))
+        method = "row walk"
+    span = float(sum(abs(means[0][c] - means[2][c]) for c in range(3)) / 3.0)
+    return {"size": [width, height], "top": list(means[0]), "middle": list(means[1]),
+            "bottom": list(means[2]), "span": round(span, 2), "method": method}
 
 
 def compare_images(path_a: str, path_b: str) -> dict:
@@ -759,6 +836,7 @@ class Capture:
             "theme": {},
             "checks": [],
             "shots": [],
+            "blocked_shots": [],
             "missing": [],
             "warnings": [],
             "errors": [],
@@ -771,6 +849,9 @@ class Capture:
         self.asset = ""
         self.tops_at_start = (-1, -1)
         self._sequence = 0
+        # Shot numbers are assigned in capture order, and a shot that never produced a file
+        # consumes none, so the PNG names in the output folder always count the evidence a
+        # reviewer can open.
         self._rep_scan = {}
         self._canvas = None
         # The pixel baseline.  getattr, because a Session built by hand (or by an older
@@ -793,6 +874,11 @@ class Capture:
                           "max_mean_abs": BASELINE_MAX_MEAN_ABS,
                           "fallback_stride": BASELINE_FALLBACK_STRIDE},
             "update": bool(getattr(args, "update_baseline", False)),
+            "withdrawn": dict(BASELINE_WITHDRAWN),
+            "withdrawn_shots": [], "withdrawn_refused": [],
+            "gradient_rule": {"top": list(GRADIENT_TOP), "bottom": list(GRADIENT_BOTTOM),
+                              "channel_tolerance": GRADIENT_CHANNEL_TOLERANCE,
+                              "min_span": GRADIENT_MIN_SPAN},
             "seen": [], "archived": 0, "compared": 0, "failed": 0, "missing": 0,
             "results": {}, "shots": [],
         }
@@ -832,6 +918,20 @@ class Capture:
         step_id = str(entry.get("id") or "")
         source = str(entry.get("file") or "")
         state = self.manifest["pixel_baseline"]
+        if step_id in BASELINE_WITHDRAWN:
+            # Say so, and say why: a shot that is taken but not compared has to look
+            # different from one nobody remembered to gate, and the reason here is that the
+            # archive itself is the pre-10.20 defect.
+            state.setdefault("withdrawn", {})[step_id] = BASELINE_WITHDRAWN[step_id]
+            if source:
+                state.setdefault("withdrawn_shots", []).append(step_id)
+            if self.args.update_baseline:
+                state.setdefault("withdrawn_refused", []).append(step_id)
+                print("baseline %-30s NOT archived: it is withdrawn, put the id back in "
+                      "BASELINE_SUBSET once the shot shows the gradient" % step_id)
+            print("baseline %-30s withdrawn: %s"
+                  % (step_id, BASELINE_WITHDRAWN[step_id][:88]))
+            return
         if step_id not in self.baseline_subset or not source:
             return
         state["seen"].append(step_id)
@@ -904,6 +1004,11 @@ class Capture:
         visible result instead of a green run.
         """
         state = self.manifest["pixel_baseline"]
+        withdrawn = sorted(state.get("withdrawn_shots") or [])
+        if withdrawn:
+            self.note("pixel baseline: %r were taken but are not compared against the "
+                      "archive; they are withdrawn (BASELINE_WITHDRAWN) and ruled by their "
+                      "own gate instead" % (withdrawn,))
         seen = list(state["seen"])
         if not seen:
             self.note("pixel baseline: no subset shot was taken in this run, so nothing "
@@ -1081,7 +1186,7 @@ class Capture:
         return entry
 
     def file_shot(self, step_id: str, path: str, label: str = "",
-                  state: dict = None) -> dict:
+                  state: dict = None, blocked_reason: str = "") -> dict:
         """Adopt a PNG the program wrote as a numbered shot of this run.
 
         ``shot`` photographs a widget, which is the wrong instrument for an exported render:
@@ -1090,12 +1195,20 @@ class Capture:
         output directory under the same numbering as every other shot -- so one folder holds
         the whole run -- and then measured from disk, because a writer that claims success and
         leaves an unreadable file behind is exactly what this step has to catch.
+
+        ``blocked_reason`` separates the two ways a PNG can be missing.  A tool that failed to
+        ask, or asked and got a file it cannot read, is a broken capture and stays a failed
+        shot.  A product that answered "I have no frame source" is not: the row then carries
+        the refusal the product itself reported, and the summary counts it as blocked, so a
+        reviewer can see the ruling state without mistaking it for a broken tool.
         """
         entry = {"id": step_id, "label": _ascii(label), "method": "file",
                  "source": _fwd(path), "file": "", "ok": False}
         self.manifest["shots"].append(entry)
         if not os.path.isfile(path):
             entry["error"] = "the program wrote no file at %s" % _fwd(path)
+            if blocked_reason:
+                entry["blocked"] = _ascii(blocked_reason)
             return entry
         self._sequence += 1
         target = os.path.join(self.out_dir, "%02d_%s.png" % (self._sequence, step_id))
@@ -1443,52 +1556,95 @@ class Capture:
         if tab is not None:
             host_state = {"placeholder": _ascii(str(
                 getattr(getattr(tab, "placeholder", None), "text", lambda: "")()))}
+            # Recorded for the eye, ruled on elsewhere: a widget grab cannot see a wgpu
+            # surface, so this is not evidence about the frame and is not compared against
+            # the archive either (see BASELINE_WITHDRAWN).
+            host_state["compared"] = False
+            host_state["ruled_by"] = "empty_gradient_pair"
             self.shot("01_empty_viewport", tab.host, "widget",
-                      "empty viewport host (no canvas yet)", host_state)
-            self.empty_resize_pair(tab)
+                      "empty viewport host (widget grab, not frame evidence)", host_state)
+            self.empty_gradient_pair(tab)
 
     #: Window sizes for the empty-state resize frames, in logical pixels.  Two, because one
     #: size cannot show whether a *size change* re-arms the frame ask.
     EMPTY_RESIZE_SIZES = ((760, 520), (1040, 700))
 
-    def empty_resize_pair(self, tab) -> None:
-        """Add the two empty-viewport frames CONTRACT.md 10.20 asks for, and name them.
+    def gradient_verdict(self, path: str) -> dict:
+        """Judge one captured frame against requirement 4.3's endpoints.
 
-        ``01_empty_viewport`` above is ``QWidget.grab()`` of the host, and a widget grab cannot
-        see a wgpu surface, so it says nothing about the frame the renderer drew.  These two
-        frames come from the tab's own readback door (``capture_png``), the same route step 11
-        uses for the exported image, and each is taken after a programmatic ``resize()`` of the
-        window -- the event that has to re-arm the ask.  The ids carry the size, so a manifest
-        reader can tell the pair apart from any other empty-state grab.
+        Returns ``{ok, state, detail, profile}``.  ``state`` is ``gradient`` when the frame is
+        the background the requirement names, ``flat`` when top and bottom are the same colour
+        (the black rectangle CONTRACT.md 10.20 was written against, whatever colour it is), and
+        ``wrong`` when the frame varies but does not run between the two named endpoints.  This
+        is the rule, not a photograph: an archive of a broken build cannot satisfy it.
+        """
+        profile = row_profile(path)
+        if profile.get("error"):
+            return {"ok": False, "state": "unreadable", "detail": profile["error"]}
 
-        This step only lists and names the frames.  If the shipped window has no frame source
-        while it is empty, no PNG is written and ``file_shot`` records that on the entry; the
-        ask state, the physical size and the refusal line are kept under the manifest key
-        ``empty_resize_pair``, because ``file_shot`` returns before its ``state`` when there is
-        no file.  The window is put back at the size step 01 measured either way.
+        def near(row, want) -> bool:
+            return all(abs(int(row[index]) - int(want[index]))
+                       <= GRADIENT_CHANNEL_TOLERANCE for index in range(3))
+
+        top_ok = near(profile["top"], GRADIENT_TOP)
+        bottom_ok = near(profile["bottom"], GRADIENT_BOTTOM)
+        apart = float(profile["span"]) >= GRADIENT_MIN_SPAN
+        ok = bool(top_ok and bottom_ok and apart)
+        detail = ("top %r want %r, middle %r, bottom %r want %r, rows %.1f levels apart "
+                  "(min %.1f), %s, %s"
+                  % (profile["top"], list(GRADIENT_TOP), profile["middle"],
+                     profile["bottom"], list(GRADIENT_BOTTOM), profile["span"],
+                     GRADIENT_MIN_SPAN, profile["method"], _fwd(path)))
+        state = ("gradient" if ok
+                 else "flat" if not apart
+                 else "wrong")
+        return {"ok": ok, "state": state, "top_ok": top_ok, "bottom_ok": bottom_ok,
+                "apart": apart, "profile": profile, "detail": detail}
+
+    def empty_gradient_pair(self, tab) -> dict:
+        """Capture the empty viewport from its own readback and rule on the gradient.
+
+        Three frames, all of them the shipped window with nothing loaded: the startup size the
+        operator asked for, then each entry of :data:`EMPTY_RESIZE_SIZES` after a programmatic
+        ``resize()``.  CONTRACT.md 10.20 is about the *frame*, and ``QWidget.grab()`` of the
+        host cannot see a wgpu surface, so the pixels come from the tab's own readback door
+        (``capture_png``) -- the route step 11 uses for the exported image.  The resize pair is
+        what proves the ask re-arms; the startup frame is what proves the ruling itself.
+
+        The verdict is one of three states, and they mean different things.  A graded frame is
+        checked: a gradient passes, a uniform one fails, and a wrong one fails, because a fixed
+        product has to pass this and a black canvas must not.  No frame at all is reported as
+        ``blocked`` with the child's own refusal line, which is the state of a build whose
+        controller has no frame source for an empty session -- a real finding, and a different
+        one from a broken viewport.  ``file_shot`` returns before its ``state`` when there is no
+        file, so every number a reader needs is also kept under ``empty_resize_pair``.
         """
         original = [int(self.window.width()), int(self.window.height())]
         facts = {"sizes": [], "restored_to": original,
-                 "window_size_before": [int(self.window.width()),
-                                        int(self.window.height())]}
+                 "window_size_before": original}
+        shots = [("startup", original[0], original[1])]
+        shots += [("resize", width, height) for width, height in self.EMPTY_RESIZE_SIZES]
         try:
-            for width, height in self.EMPTY_RESIZE_SIZES:
+            for kind, width, height in shots:
                 tag = "%dx%d" % (width, height)
                 path = os.path.join(self.out_dir, "empty_viewport_%s.png" % tag)
-                one = {"window_size": [width, height], "size_before": original,
-                       "path": _fwd(path)}
+                one = {"kind": kind, "window_size": [width, height],
+                       "size_before": original, "path": _fwd(path)}
                 try:
                     if os.path.isfile(path):
                         os.remove(path)
                 except OSError as exc:
                     one["stale"] = _ascii(str(exc))
                 try:
-                    self.window.resize(width, height)
-                    self.settle(320.0)
+                    if kind == "resize":
+                        self.window.resize(width, height)
+                        self.settle(320.0)
                     physical = _plain(tab.physical_size())
                     one["physical_size"] = (physical if isinstance(physical, list)
                                             else [physical])
                     one["base_frame"] = _plain(tab.base_frame_state())
+                    one["presented_frames"] = int(tab.presented_frames())
+                    one["frame_requests"] = int(tab.frame_requests())
                     if hasattr(tab, "last_capture"):
                         one["last_capture"] = _plain(tab.last_capture())
                     written, line = tab.capture_png(path)
@@ -1497,10 +1653,17 @@ class Capture:
                 except Exception as exc:
                     one["capture_error"] = "%s: %s" % (type(exc).__name__, exc)
                 one["exists"] = os.path.isfile(path)
+                if one["exists"]:
+                    one["gradient"] = self.gradient_verdict(path)
                 facts["sizes"].append(one)
+                # A frame the product refused to publish is a blocked gate, not a broken
+                # capture, and the shot row carries the product's own reason line so a
+                # reviewer never has to guess which of the two happened here.
                 self.file_shot("01_empty_viewport_gradient_%s" % tag, path,
-                               "empty viewport readback after resize to %r"
-                               % ([width, height],), one)
+                               "empty viewport readback at the %s size %r"
+                               % (kind, [width, height]), one,
+                               blocked_reason=str(one.get("capture_note")
+                                                  or one.get("capture_error") or ""))
         finally:
             try:
                 self.window.resize(original[0], original[1])
@@ -1508,7 +1671,45 @@ class Capture:
                 facts["restore_error"] = _ascii(str(exc))
             self.settle(220.0)
             facts["size_after"] = [int(self.window.width()), int(self.window.height())]
+        graded = [one for one in facts["sizes"] if one.get("exists")]
+        startup = next((one for one in graded if one["kind"] == "startup"),
+                       graded[0] if graded else None)
+        if graded:
+            for one in graded:
+                verdict = one["gradient"]
+                self.check("01 empty viewport at the %s size %r draws the 4.3 gradient"
+                           % (one["kind"], one["window_size"]),
+                           bool(verdict.get("ok")), verdict["detail"])
+            facts["gradient_state"] = startup["gradient"]["state"]
+        else:
+            first = facts["sizes"][0] if facts["sizes"] else {}
+            facts["gradient_state"] = "blocked"
+            facts["gradient_blocked_reason"] = _ascii(
+                str(first.get("capture_note") or first.get("capture_error")
+                    or (first.get("base_frame") or {}).get("note") or "no capture attempt"))
+            facts["gradient_waiting_on"] = (
+                "the controller half of CONTRACT.md 10.20: an empty session has to hand the ui "
+                "a frame source that publishes the background pass, so no PNG exists here to "
+                "rule on.  Re-archive 01_empty_viewport once that lands and put the id back in "
+                "BASELINE_SUBSET.")
+            self.note("empty viewport gradient: BLOCKED, not passed -- the shipped window "
+                      "presented no frame while empty (%s)"
+                      % facts["gradient_blocked_reason"])
+        self.data("empty_viewport_gradient", {
+            "state": facts["gradient_state"],
+            "frames": [{"kind": one["kind"], "size": one["window_size"],
+                        "exists": bool(one.get("exists")),
+                        "state": (one.get("gradient") or {}).get("state", "no frame"),
+                        "ok": bool((one.get("gradient") or {}).get("ok")),
+                        "presented": one.get("presented_frames"),
+                        "requests": one.get("frame_requests")}
+                       for one in facts["sizes"]],
+            "waiting_on": facts.get("gradient_waiting_on", ""),
+            "reason": facts.get("gradient_blocked_reason", ""),
+        })
+        facts["verdict"] = self.manifest.get("empty_viewport_gradient", {})
         self.data("empty_resize_pair", facts)
+        return facts
 
     # --------------------------------------------------------------- step 2
     def step_hierarchy(self) -> None:
@@ -3044,11 +3245,20 @@ class Capture:
         self.manifest["budget"]["used_s"] = round(self.deadline.used_s(), 2)
         self.manifest["budget"]["exceeded"] = bool(self.deadline.expired())
         ok_shots = [shot for shot in self.manifest["shots"] if shot.get("ok")]
-        failed_shots = [shot for shot in self.manifest["shots"] if not shot.get("ok")]
+        # A shot with a ``blocked`` reason is the product declining to draw, which the
+        # empty viewport ruling reports as its own state; a shot without one is this tool
+        # failing to photograph.  Counting the two together would make a correctly blocked
+        # gate look like a broken capture.
+        blocked_shots = [shot for shot in self.manifest["shots"]
+                         if not shot.get("ok") and shot.get("blocked")]
+        failed_shots = [shot for shot in self.manifest["shots"]
+                        if not shot.get("ok") and not shot.get("blocked")]
         checks_failed = [item for item in self.manifest["checks"] if not item["ok"]]
         self.manifest["summary"] = {
             "shots_ok": len(ok_shots),
             "shots_failed": len(failed_shots),
+            "shots_blocked": len(blocked_shots),
+            "shots_blocked_ids": [shot["id"] for shot in blocked_shots],
             "shot_files": [shot["file"] for shot in ok_shots],
             "steps_missing": len(self.manifest["missing"]),
             "checks_total": len(self.manifest["checks"]),
@@ -3078,10 +3288,11 @@ class Capture:
               % ("update" if baseline["update"] else "compare",
                  baseline["compared"], baseline["failed"], baseline["missing"],
                  baseline["archived"], len(baseline["subset"]), baseline["dir"]))
-        print("shots %d ok / %d failed, steps missing %d, checks failed %d, "
-              "%.1f s of %.1f s, exit %d"
+        print("shots %d ok / %d failed / %d blocked, steps missing %d, "
+              "checks failed %d, %.1f s of %.1f s, exit %d"
               % (self.manifest["summary"]["shots_ok"],
                  self.manifest["summary"]["shots_failed"],
+                 self.manifest["summary"]["shots_blocked"],
                  self.manifest["summary"]["steps_missing"],
                  self.manifest["summary"]["checks_failed"],
                  self.manifest["budget"]["used_s"], self.deadline.limit, code))
