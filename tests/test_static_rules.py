@@ -266,6 +266,17 @@ def _heads_in(node) -> set:
     return heads
 
 
+def _names_in(node) -> set:
+    """Bare names and attribute names an expression mentions, for ``if x:`` style tests."""
+    found = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name):
+            found.add(child.id)
+        elif isinstance(child, ast.Attribute):
+            found.add(child.attr)
+    return found
+
+
 def _scoped_commands(path: str) -> dict:
     """{Class.method: verbs that method, its class, its bases or the module can send}."""
     tree = _tree(path)
@@ -1332,6 +1343,342 @@ class LoadWitnessWiringTest(unittest.TestCase):
             self.assertEqual(int(_constant(self.SELFTEST, name)), value, "%s changed: 10.30 keeps the exit codes" % name)
         self.assertIn("budget.exceeded()", selftest_source.replace("exceeded()", "exceeded()"),
                       "the budget stop has to keep refusing the tier exactly as before")
+
+    #: ---- contract 10.31: one sample is no longer a record, the pair is ----
+    def test_the_run_samples_the_machine_at_both_ends(self):
+        """Three sampling sites, and the guard-trip one has to stay reachable.
+
+        The start sample is the machine the run began on; the trip sample is the machine that
+        stopped it; the finish sample is the machine its seconds describe.  Dropping any one of
+        them is not a wording change, it is a run that records a tier it cannot explain, so the
+        rule here is about the calls themselves rather than about the text they print.
+        """
+        main = _module_function(self.SELFTEST, "main")
+        samples = _calls_any(main, "load_witness")
+        self.assertGreaterEqual(
+            len(samples), 3,
+            "the run takes %d load_witness() samples; 10.31 needs a start sample, one on the "
+            "guard-trip path and one on the normal finish: lines %s"
+            % (len(samples), sorted(call.lineno for call in samples)),
+        )
+        tripped = [
+            (node, handler)
+            for node in ast.walk(main)
+            if isinstance(node, ast.Try) and _calls_any(node, "run_suites")
+            for handler in node.handlers
+            if "BudgetExceeded" in _names_in(handler.type) and _calls_any(handler, "load_witness")
+        ]
+        self.assertEqual(
+            len(tripped), 1,
+            "the guard-trip path no longer takes its own sample around the suite loop, so a "
+            "stopped run would print only the machine it started on (matches: %s)"
+            % sorted(handler.lineno for _node, handler in tripped),
+        )
+        recorded = _first_call_any(main, "record_tier")
+        self.assertIsNotNone(recorded, "main() no longer records a tier, so no sample reaches the ledger")
+        self.assertTrue(
+            all(sample.lineno < recorded.lineno for sample in samples),
+            "every sample has to be taken before the record is written: samples %s, record %s"
+            % (sorted(sample.lineno for sample in samples), recorded.lineno),
+        )
+        start = min(samples, key=lambda call: call.lineno)
+        first_case = _first_call_any(main, "run_suites")
+        self.assertIsNotNone(first_case, "main() no longer runs the suites")
+        self.assertLess(start.lineno, first_case.lineno, "the start sample must precede the cases it describes")
+        self.assertGreater(
+            tripped[0][1].lineno, first_case.lineno,
+            "the trip sample follows the suites it describes, it is not the start sample renamed",
+        )
+
+    def test_the_end_sample_never_buys_the_run_more_time(self):
+        """The pair explains a stopped run; it may not decide whether the run stopped.
+
+        ``total_ms`` and the guard verdict are read into ``over_guard`` before the finish sample
+        is taken, so the extra ~0.07 s of the second reading cannot turn a green run into a trip
+        or move the printed seconds.  Reordering those two statements is the way this guarantee
+        quietly disappears, so the order is pinned here.
+        """
+        main = _module_function(self.SELFTEST, "main")
+        total = None
+        guard = None
+        for node in ast.walk(main):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "total_ms":
+                        total = node.lineno
+                    if isinstance(target, ast.Name) and target.id == "over_guard":
+                        guard = node.lineno
+        self.assertIsNotNone(total, "main() no longer snapshots its own seconds before reporting")
+        self.assertIsNotNone(guard, "the guard verdict is no longer snapshotted in over_guard")
+        finish = [call for call in _calls_any(main, "load_witness") if call.lineno > guard]
+        self.assertTrue(finish, "the finish sample is gone; the ledger would record no end reading")
+        self.assertLess(
+            guard, min(call.lineno for call in finish),
+            "the guard verdict has to be taken before the end sample runs, not after it: "
+            "over_guard line %s, end sample line %s" % (guard, min(call.lineno for call in finish)),
+        )
+        self.assertTrue(
+            any(isinstance(node, ast.If) and _names_in(node.test) == {"witness_end"} and _calls_any(node, "load_witness")
+                for node in ast.walk(main)),
+            "the finish sample is no longer guarded by ``if witness_end is None``, so a stopped run "
+            "would overwrite the sample the guard took",
+        )
+
+    def test_the_record_call_site_and_the_refusal_both_state_the_pair(self):
+        """Every place a record is written or refused has to name both samples, not one."""
+        main = _module_function(self.SELFTEST, "main")
+        recorded = _first_call_any(main, "record_tier")
+        keywords = {arg.arg for arg in recorded.keywords}
+        self.assertIn("witness_end", keywords, "record_tier is called without the end sample: %s" % sorted(keywords))
+        printed = _calls_any(main, "witness_pair_note")
+        described = _calls_any(main, "describe_witness")
+        self.assertTrue(described, "the run prints no witness line at all, so there is no pair to check")
+        ended = max(described, key=lambda call: call.lineno)
+        self.assertTrue(
+            [call for call in printed if call.lineno > ended.lineno],
+            "the finished-run pair line no longer follows the end sample it summarises: pair %s, end print %s"
+            % (sorted(call.lineno for call in printed), ended.lineno),
+        )
+        stopped = [
+            node
+            for node in ast.walk(main)
+            if isinstance(node, ast.If) and _names_in(node.test) == {"exceeded"} and _calls_any(node, "witness_pair_note")
+        ]
+        self.assertEqual(
+            len(stopped), 1,
+            "the guard-trip branch no longer prints the pair, so a stopped run states the machine "
+            "once instead of twice (branches: %s)" % sorted(node.lineno for node in stopped),
+        )
+        self.assertGreaterEqual(
+            len(_calls_any(main, "witness_pair_note")), 2,
+            "the refusal line and the finished-run line are two separate prints of the pair",
+        )
+        body = _module_function(self.SELFTEST, "record_tier")
+        gated = {
+            node.operand.args[0].id
+            for node in ast.walk(body)
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not)
+            and isinstance(node.operand, ast.Call)
+            and isinstance(node.operand.func, ast.Name) and node.operand.func.id == "isinstance"
+            and node.operand.args and isinstance(node.operand.args[0], ast.Name)
+        }
+        self.assertEqual(
+            gated, {"witness", "witness_end"},
+            "record_tier refuses on %s; 10.31 requires it to refuse on both samples" % sorted(gated),
+        )
+        stored = {
+            node.value
+            for node in ast.walk(body)
+            if isinstance(node, ast.Constant) and node.value in ("witness", "witness_end")
+        }
+        self.assertEqual(stored, {"witness", "witness_end"}, "the ledger entry stores %s" % sorted(stored))
+        invented = [
+            node.value
+            for node in ast.walk(body)
+            if isinstance(node, ast.Constant) and isinstance(node.value, float) and node.value == 1.0
+        ]
+        self.assertEqual(invented, [], "a missing end sample must never be defaulted to 1.0: %s" % invented)
+        payload_keys = {
+            node.value
+            for node in ast.walk(main)
+            if isinstance(node, ast.Constant) and node.value in ("witness", "witness_end")
+        }
+        self.assertEqual(
+            payload_keys, {"witness", "witness_end"},
+            "the machine-readable record lost one side of the pair: %s" % sorted(payload_keys),
+        )
+
+    def test_the_pair_wording_names_both_moments(self):
+        """A number with no moment attached is the contract 10.30 sentence, not the 10.31 one."""
+        note = _module_function(self.SELFTEST, "witness_note")
+        text = {
+            node.value
+            for node in ast.walk(note)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        }
+        self.assertTrue(any("when the run ended" in chunk for chunk in text), sorted(text))
+        self.assertTrue(
+            any("end sample unmeasured" in chunk for chunk in text),
+            "a pre-10.31 entry has to be printed as a half-record, not repaired: %s" % sorted(text),
+        )
+        self.assertTrue(any("not recorded" in chunk for chunk in text), sorted(text))
+        pair = _module_function(self.HARNESS, "witness_pair_note")
+        params = [arg.arg for arg in pair.args.args]
+        self.assertEqual(params, ["start", "end"], "the pair note takes the two readings in run order: %s" % params)
+        pair_text = {
+            node.value
+            for node in ast.walk(pair)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        }
+        self.assertTrue(any("unmeasured" in chunk for chunk in pair_text), sorted(pair_text))
+        self.assertTrue(any(chunk.startswith("load witness pair") for chunk in pair_text), sorted(pair_text))
+        described = _module_function(self.HARNESS, "describe_witness")
+        described_params = [arg.arg for arg in described.args.args]
+        self.assertEqual(
+            described_params, ["witness", "label"],
+            "describe_witness keeps its contract 10.30 first argument and gains only a label: %s" % described_params,
+        )
+        witness_fn = _module_function(self.HARNESS, "load_witness")
+        self.assertEqual(
+            [arg.arg for arg in witness_fn.args.args],
+            ["bursts"],
+            "10.31 keeps load_witness() importable with a compatible signature: it takes bursts and nothing else",
+        )
+        self.assertEqual(
+            len(witness_fn.args.defaults), 1,
+            "bursts keeps its default, so a bare harness.load_witness() is still the whole train",
+        )
+        self.assertEqual(
+            len(described.args.defaults), 1,
+            "describe_witness gained label as an optional second argument, not a required one",
+        )
+
+    def test_a_missing_end_sample_has_a_case_and_a_number_of_its_own(self):
+        """The refusal for one half of the pair needs a test, or the next edit deletes the branch."""
+        cli = os.path.join(HERE, "test_cli_end_to_end.py")
+        methods = _class_methods(cli)
+        self.assertIn("LoadWitnessTest", methods, "the witness class disappeared")
+        cases = set(methods["LoadWitnessTest"])
+        for name in (
+            "test_a_record_missing_only_the_end_sample_is_refused",
+            "test_the_two_samples_are_one_workload_read_twice",
+            "test_a_run_without_a_witness_is_refused_and_not_defaulted",
+            "test_the_ledger_entry_stores_the_witness_beside_the_seconds",
+        ):
+            self.assertIn(name, cases, "the pair lost the case that pins %s" % name)
+        source = _source(cli)
+        self.assertIn("witness_end=None", source, "no case any longer hands record_tier a missing end sample")
+        self.assertIn("witness_pair_note", source, "no case any longer checks the sentence the run prints")
+
+
+class Phase15CostRuleTest(unittest.TestCase):
+    """Ruling 10.31 item 2: the cli trio comes back inside its slice by spending less, not less truth.
+
+    Every trim in the delivered tier has to be a *repeated measurement*, never a removed one, and
+    it has to stay trimmed.  Without a rule here the next edit can put the duplicate work back and
+    nobody names the seconds again, so each of the three trims gets a sentence:
+
+    * ``LoadWitnessTest`` samples the machine twice in ``setUpClass`` instead of once per case
+      (seven samples, 485.7 ms of the cli slice in ``cache/tmp/p15_rows.txt``, 67.5 to 75.4 ms a
+      sample in ``cache/tmp/p14_q2.txt``);
+    * ``harness.gpu_adapter_present()`` remembers a positive answer (383.6 ms and 391.1 ms for the
+      two calls the delivered trio made, both inside ``test_cli_empty_session``, in
+      ``cache/tmp/p15_cost_probe.txt``);
+    * the package entry case asks the child for the cli suites only, instead of importing all
+      fourteen test modules to print a table of names (598.7 ms in ``cache/tmp/p14_q2.txt``).
+
+    None of the three touches a case count, an assertion, a guard or a sleep interval, which is
+    what the rules below check.
+    """
+
+    CLI = os.path.join(HERE, "test_cli_end_to_end.py")
+    HARNESS = os.path.join(HERE, "harness.py")
+
+    def test_the_witness_class_shares_two_samples_instead_of_seven(self):
+        setup = _class_method(self.CLI, "LoadWitnessTest", "setUpClass")
+        self.assertIsNotNone(setup, "LoadWitnessTest no longer takes its samples once for the class")
+        self.assertEqual(
+            len(_calls_any(setup, "load_witness")), 2,
+            "the class fixture takes the pair, not one sample and not a re-sample per case",
+        )
+        cases = [
+            name
+            for name in _class_methods(self.CLI)["LoadWitnessTest"]
+            if name.startswith("test_")
+        ]
+        retaken = []
+        tree = _tree(self.CLI)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name in cases:
+                hits = _calls_any(node, "load_witness")
+                if len(hits) > 2:
+                    retaken.append("%s takes %d samples" % (node.name, len(hits)))
+        self.assertEqual(
+            retaken, [],
+            "a case that re-samples the machine per run is the cost this ruling removed: %s" % retaken,
+        )
+
+    def test_the_adapter_probe_remembers_only_a_positive_answer(self):
+        probe = _module_function(self.HARNESS, "gpu_adapter_present")
+        params = [arg.arg for arg in probe.args.args]
+        self.assertEqual(params, ["force"], "the adapter probe keeps a force for the suites that owe evidence")
+        short = [
+            node
+            for node in probe.body
+            if isinstance(node, ast.If)
+            and "_ADAPTER_STATE" in _names_in(node.test)
+            and any(isinstance(child, ast.Return) for child in ast.walk(node))
+        ]
+        self.assertTrue(
+            short,
+            "gpu_adapter_present() no longer answers from the remembered probe, so every class "
+            "setup pays 388 to 743 ms again",
+        )
+        writes = [
+            node
+            for node in ast.walk(probe)
+            if isinstance(node, ast.Assign) and "_ADAPTER_STATE" in _names_in(node)
+        ]
+        self.assertTrue(writes, "nothing writes the adapter cache, so the short circuit can never be reached")
+        cached_negatives = [
+            node
+            for node in ast.walk(probe)
+            if isinstance(node, ast.Assign)
+            and "_ADAPTER_STATE" in _names_in(node)
+            and any(isinstance(child, ast.Constant) and child.value is False for child in ast.walk(node))
+        ]
+        self.assertEqual(
+            cached_negatives, [],
+            "a machine with no adapter must keep being re-probed: an absent driver may answer the "
+            "next time, and a remembered no is how a skipped suite outlives its reason",
+        )
+        self.assertTrue(
+            any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict"
+                for node in ast.walk(probe)),
+            "the remembered dict is handed out as a copy, or a caller could rewrite the machine",
+        )
+
+    def test_the_entry_case_forwards_a_suite_filter_rather_than_a_full_listing(self):
+        methods = _class_methods(self.CLI)
+        self.assertIn("PackageEntryTest", methods, "the package entry class disappeared")
+        body = _class_method(self.CLI, "PackageEntryTest", "test_selftest_flag_forwards_arguments")
+        self.assertIsNotNone(body, "the argument-forwarding case is gone, so --selftest is unpinned")
+        literals = [
+            node.value
+            for node in ast.walk(body)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        ]
+        self.assertIn("--suite", literals, "the forwarding case no longer sends --suite: %s" % literals)
+        self.assertIn("cli", literals, "the forwarding case no longer narrows to the cli suites: %s" % literals)
+        self.assertIn("--list", literals, "the forwarding case no longer sends --list: %s" % literals)
+        self.assertTrue(
+            any("test_core_format" in text for text in literals),
+            "narrowing without naming what must be absent stops proving the filter arrived",
+        )
+
+    def test_the_trims_removed_no_case_and_nothing_was_weakened(self):
+        """10.31 buys seconds from repeated measurement, so the case count may only grow."""
+        cli = _source(self.CLI)
+        self.assertGreaterEqual(
+            cli.count("def test_"), 100,
+            "test_cli_end_to_end delivered 98 cases in phase 14 and the pair added two; a lower "
+            "count means a case was bought back as seconds",
+        )
+        self.assertEqual(
+            cli.count("@unittest.skipIf"), 2,
+            "the suite has exactly the two shipped-asset conditional skips it had before; a third "
+            "is a conditional skip, which 10.30 and 10.31 forbid as a way to buy time",
+        )
+        self.assertNotIn("@unittest.skip(", cli, "an unconditional skip in the cli suite is not a trim, it is a removed promise")
+        self.assertNotIn("@unittest.expectedFailure", cli, "a silenced failure is not a trim")
+        self.assertEqual(
+            int(_constant(self.HARNESS, "WITNESS_BURSTS")), 40,
+            "the witness train itself is not shrunk to buy seconds",
+        )
+        self.assertEqual(
+            int(_constant(self.HARNESS, "WITNESS_BURST_ITERS")), 20000,
+            "the witness workload itself is not shrunk to buy seconds",
+        )
 
 
 
