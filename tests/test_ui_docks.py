@@ -2500,9 +2500,10 @@ class TestViewportTab(unittest.TestCase):
         self.assertTrue(self.tab.overlay.is_idle())
         baseline = self.tab.frame_count()
         renderer_calls = self.renderer.render_count
-        # 250 ms is 25 pump intervals at the 10 ms tick this test asked for, so a
-        # pump that never stopped would still be caught.
-        deadline = time.monotonic() + 0.25
+        # 160 ms is 16 pump intervals at the 10 ms tick this test asked for and it is
+        # longer than the 150 ms idle threshold above, so a pump that never stopped -- or
+        # restarted after stopping -- is still caught inside the window.
+        deadline = time.monotonic() + 0.16
         while time.monotonic() < deadline:
             _pump(1)
         self.assertEqual(self.tab.frame_count(), baseline)
@@ -2510,7 +2511,9 @@ class TestViewportTab(unittest.TestCase):
                          "renderer must not be called while idle")
 
     def test_interaction_resumes_rendering(self):
-        self.tab.set_idle_ms(120.0)
+        # 60 ms still has to be survived twice: once to stop the pump and once to show the
+        # interaction restarted it.  The shipped default is what step 08 measures.
+        self.tab.set_idle_ms(60.0)
         self.tab.set_pump_interval_ms(10.0)
         self.tab.wait_idle(2000.0)
         self.assertTrue(self.tab.is_idle())
@@ -2523,7 +2526,7 @@ class TestViewportTab(unittest.TestCase):
         self.assertFalse(self.tab.overlay.is_idle())
 
     def test_selection_change_resumes_rendering(self):
-        self.tab.set_idle_ms(120.0)
+        self.tab.set_idle_ms(60.0)
         self.tab.set_pump_interval_ms(10.0)
         self.tab.wait_idle(2000.0)
         before = self.renderer.render_count
@@ -3064,6 +3067,26 @@ class TestMaterialEditor(unittest.TestCase):
         self.assertEqual((self.tab.clip_spin.minimum(),
                           self.tab.clip_spin.maximum()), (0.0, 1.0))
 
+    def test_zero_alpha_clip_is_a_value_not_an_absence(self):
+        """CONTRACT.md 10.14: 0.0 is a number the editor has to show and send.
+
+        The rule exists because a falsy test on a float turns "clip nothing" into "no value",
+        which is a different material.  The spin box keeps its own text, the tab reports 0.0,
+        and the change log carries 0.0 instead of dropping the write -- all three have to hold
+        for a 0.0 alpha_clip to survive the round trip.
+        """
+        self.tab.set_alpha_clip(0, 0.0)
+        _pump()
+        self.assertAlmostEqual(self.tab.alpha_clip(0), 0.0, places=6)
+        self.assertAlmostEqual(self.tab.clip_spin.value(), 0.0, places=6)
+        text = str(self.tab.clip_spin.lineEdit().text()).strip()
+        self.assertNotIn(text, ("", "-", "--"), "the field blanked a real 0.0: %r" % text)
+        self.assertIn("0", text)
+        self.assertEqual(self.controller.materials()[0]["alpha_clip"], 0.0)
+        self.assertIn((0, "alpha_clip", 0.0), self.tab.change_log,
+                      "the 0.0 write never reached the change log: %r"
+                      % (self.tab.change_log[-3:],))
+
     def test_lists_materials_with_usd_names(self):
         self.assertEqual(self.tab.material_combo.count(), 2)
         names = [m["name"] for m in self.tab.materials()]
@@ -3390,6 +3413,65 @@ def _duplicated_row_texts(root) -> List[str]:
     return findings
 
 
+def _visible_printers(root) -> List:
+    """``(left, top, right, bottom, shown text)`` for every printer root paints on screen."""
+    out = []
+    for widget in [root] + list(root.findChildren(QWidget)):
+        if not isinstance(widget, _TEXT_PRINTERS) or not widget.isVisibleTo(root):
+            continue
+        text = _shown_text(widget).strip()
+        if len(text) < 3:
+            continue
+        size = widget.size()
+        try:
+            corner = widget.mapTo(root, QPoint(0, 0))
+        except RuntimeError:
+            continue
+        out.append((float(corner.x()), float(corner.y()),
+                    float(corner.x()) + float(size.width()),
+                    float(corner.y()) + float(size.height()), text))
+    return out
+
+
+def _duplicated_band_texts(root) -> List[str]:
+    """Every horizontal band in which one string is painted by two widgets.
+
+    The geometric reading of the same rule as :func:`_duplicated_row_texts`.  That one asks Qt
+    who owns the widget; this one asks where the pixels land, because a form can parent a label
+    and its readout differently and still draw them on one line, which is exactly what
+    ``31_09_material_editor.png`` showed.  Two printers share a band when their rectangles
+    overlap vertically by at least half the shorter one, so a row is a row the way the eye reads
+    it, not the way the widget tree is nested.
+    """
+    printers = _visible_printers(root)
+    bands: List[list] = []
+    for left, top, right, bottom, text in sorted(printers, key=lambda row: (row[1], row[0])):
+        height = max(1.0, bottom - top)
+        placed = False
+        for band in bands:
+            overlap = min(bottom, band[3]) - max(top, band[1])
+            if overlap >= 0.5 * min(height, band[3] - band[1]):
+                band[0] = min(band[0], left)
+                band[1] = min(band[1], top)
+                band[2] = max(band[2], right)
+                band[3] = max(band[3], bottom)
+                band[4].append(text)
+                placed = True
+                break
+        if not placed:
+            bands.append([left, top, right, bottom, [text]])
+    findings: List[str] = []
+    for band in bands:
+        seen: dict = {}
+        for text in band[4]:
+            seen.setdefault(text.casefold(), []).append(text)
+        for folded, printed in seen.items():
+            if len(printed) > 1:
+                findings.append("y=%.0f prints %s" % (
+                    band[1], " | ".join(repr(item) for item in printed)))
+    return findings
+
+
 def _repeated_item_words(list_widget) -> List[str]:
     """Item rows whose own text says the same word twice, or spells out a check state.
 
@@ -3565,9 +3647,12 @@ class TestControlTextHygiene(unittest.TestCase):
 
         :func:`_echoed_control_text` compares a label against the control beside it, which
         is the wording a state annotation may share.  This sweep is the mechanical half the
-        acceptance shot failed: the same string may not be printed by two widgets on one
-        line, wherever that line is built -- the form rows, the button rows and the header
-        row of the material editor, and every row of the representation picker.
+        acceptance shot failed, and it runs on two views of "one row":
+        :func:`_duplicated_row_texts` asks Qt which container owns each printer, and
+        :func:`_duplicated_band_texts` asks where the pixels land.  A duplicate only has to
+        survive one reading to be on the screen, so both have to be clean -- the form rows,
+        the button rows and the header row of the material editor, and every row of the
+        representation picker.
         """
         controller = FakeController(12, materials=2)
         # The two panels the ruling names.  The HUD and the hierarchy sweep are already
@@ -3578,6 +3663,31 @@ class TestControlTextHygiene(unittest.TestCase):
         for name, panel in panels:
             with self.subTest(panel=name):
                 self.assertEqual(_duplicated_row_texts(panel), [])
+                self.assertEqual(_duplicated_band_texts(panel), [])
+
+    def test_the_band_sweep_fires_on_the_shape_it_is_written_for(self):
+        """Positive control for the geometric half, so it cannot pass by being blind.
+
+        Two strings printed at the same height in different containers: the parent grouped
+        sweep cannot see it, and the band sweep must.
+        """
+        panel = self._material_panel()
+        before = _duplicated_band_texts(panel)
+        first = QLabel("Two sided", panel)
+        first.move(8, 24)
+        first.resize(120, 18)
+        second = QLabel("Two sided", panel)
+        second.move(160, 30)
+        second.resize(120, 18)
+        for widget in (first, second):
+            widget.show()
+            self.widgets.append(widget)
+        _pump()
+        after = _duplicated_band_texts(panel)
+        self.assertEqual(before, [])
+        self.assertGreater(len(after), len(before),
+                           "a duplicated string drawn on one band was not reported")
+        self.assertTrue(any("Two sided" in item for item in after), after)
 
     def test_the_picker_rows_print_their_words_once(self):
         """The bool column belongs to the check indicator, never to the row text."""
@@ -3996,14 +4106,18 @@ class _TimedResult(unittest.TextTestResult):
 #: Set to 2 for a normal run, 1 when only the timing summary matters.
 VERBOSITY = 2
 #: Hard ceiling for the whole offscreen UI process, in seconds.  CONTRACT.md section
-#: 10.8 pays the two UI suites 15 s of the default run together (measured 13.51 at the
-#: re-cut); this one carries no GPU child, so it holds itself far below its share and
-#: leaves the rest to ``test_ui_app``, whose own ceiling tracks the measured canvas child.
-#: 3.0 s was set when the file last measured 2.3 s.  The CONTRACT.md 10.20 close-path
-#: cases (``TestFirstFrameAfterClose``) build three real windows with a mounted canvas and
-#: cost ~0.17 s, which puts the measured run at 3.02-3.21 s, so the ceiling moved to 3.4 s
-#: rather than cutting an assertion.  The pair still sits inside the 10.8 allocation, and a
-#: change here has to be checked against the other file.
+#: 10.8 pays the two UI suites 15 s of the default run together; this one carries no GPU
+#: child, so it holds itself far below its share and leaves the rest to ``test_ui_app``,
+#: whose own ceiling tracks the measured canvas child.  3.0 s was set when the file last
+#: measured 2.3 s.  The CONTRACT.md 10.20 close-path cases (``TestFirstFrameAfterClose``)
+#: and the empty-resize pixel case (``TestEmptyViewportResize``) build real windows with a
+#: mounted canvas, which put the measured run at 3.02-3.21 s, so the ceiling moved to 3.4 s
+#: rather than cutting an assertion.  When the row sweeps and the alpha_clip case were added
+#: the run crossed the ceiling, so the same commit trimmed waits instead of assertions: the
+#: idle-stop confirmation window went 250 ms -> 160 ms (still 16 ticks at the 10 ms interval
+#: and still longer than the 150 ms idle threshold it is checking) and the two resume cases
+#: idle at 60 ms instead of 120 ms, which measures 3.10-3.17 s.  The pair still sits inside
+#: the 10.8 allocation, and a change here has to be checked against the other file.
 TIME_BUDGET_S = 3.4
 #: Live top level widgets after the suite.  Every fixture owns the windows it builds
 #: and destroys them through ``_destroy``, and the count is taken after a DeferredDelete
