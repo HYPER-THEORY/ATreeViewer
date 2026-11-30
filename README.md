@@ -498,9 +498,16 @@ evidence-free frame). Twelve deliberate breaks -- forcing the download back on, 
 always true, putting a `0` in it, reporting a zero `readback_ms`, re-measuring the attached draw,
 drawing twice, inlining an `np.median` into `render()`, flipping the default off, letting the
 `render` verb opt out, turning the statistics back on for a png, reordering `_json_safe`, running
-the statistics on an unasked frame -- each turn one of those gates red in
-cache/tmp/p16_negprobe.txt, and restoring the file turns the class green again with the bytes
+the statistics on an unasked frame -- each turn at least one rule of `FrameEvidenceGateTest` red, by
+name, in cache/tmp/p16_negprobe.txt, and restoring the file turns the class green again with the bytes
 verified identical. The empty-session counts a stub renderer sees are in cache/tmp/p16_probe.txt.
+The seventh rule of that class is not a frame gate:
+`test_json_safe_keeps_the_branch_order_the_reply_line_depends_on` pins the sanitizer every reply line
+passes through -- the order it narrows in, that each container branch still recurses, that bytes still
+decode as `ascii` with `replace`, and that the docstring which calls the order load bearing is still
+there. It pins shape and comment, not new behaviour: this wave adds no reachable byte source, so the
+rule's job is to fail the reorder that would one day print `b'x'` on the single ASCII reply line, which
+is probe n11 of that log.
 
 Not yet wired, and not this file's to wire: `atreeviewer/ui/facade.py` and the viewport tab belong
 to dev3, and the live window only gets the second row of that table once dev3's pump call names
