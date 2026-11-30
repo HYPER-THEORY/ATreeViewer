@@ -22,11 +22,14 @@ never modified) and proves, record by record:
 * A6 ``render.channels.available_channels`` returns the contract list for those
   assets, for both cluster kinds.
 
-Deliberately NOT asserted here: ``render.geometry.element_ranges``. dev2 is
-changing that function this round (voxel per brick materials collapsed onto
-material 0), so an assertion on its output would collide with his fix and report
-a false red. A5 therefore stops at the core decode layer, which is the bridge
-this module pinned down in the phase 3 contract discussion.
+Deliberately NOT asserted here: ``render.geometry.element_ranges``. That is not
+because the split is unproven -- dev2's expansion landed in phase 6, and
+``tests/test_material_columns.py`` compares ``element_ranges`` against the core
+columns for every cluster of both shipped assets. It is because this module
+imports nothing but ``atreeviewer.core`` and ``atreeviewer.render.channels`` on
+purpose, so it stays an independent oracle of the decode layer: A5 proves the
+core side (one id per brick, and the ``brick_counts`` / ``voxel_brick_index``
+expansion into per voxel ids) without borrowing the renderer's own arithmetic.
 
 The writer's byte layout is already proven byte exact by
 ``tests/test_format_synthetic.py``; equality with what the writer intended is

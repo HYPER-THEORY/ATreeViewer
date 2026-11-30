@@ -554,7 +554,11 @@ class MaterialTable(object):
                 "material preset %s uses format %r, expected %d"
                 % (source, version, PRESET_FORMAT_VERSION)
             )
-        return MaterialTable.from_dict({"materials": data.get("materials", [])})
+        if "materials" not in data:
+            # An absent list is a broken preset, not an empty table: loading it
+            # quietly would clear every material the user has.
+            raise AtreeFormatError("material preset %s has no materials list" % source)
+        return MaterialTable.from_dict(data)
 
     def __eq__(self, other):
         # type: (object) -> bool

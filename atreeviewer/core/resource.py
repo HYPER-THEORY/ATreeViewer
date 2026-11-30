@@ -332,14 +332,21 @@ class AtreeResource(object):
 
     def material_ids_of_cluster(self, cluster):
         # type: (int) -> np.ndarray
-        """One uint32 material index per triangle, or per brick for voxels."""
+        """One uint32 material index per triangle, or per brick for voxels.
+
+        Every id names a row of :attr:`material_names`: the range table is checked
+        against the material count while it is expanded, so a caller may index the
+        table with any value this returns.
+        """
         cluster = int(cluster)
         rec = self.clusters[cluster]
         ranges = self._material_ranges_of(cluster)
         element_count = (
             int(rec["num_bricks"]) if self.is_voxel_cluster(cluster) else int(rec["num_tris"])
         )
-        return D.element_material_from_ranges(ranges, element_count)
+        return D.element_material_from_ranges(
+            ranges, element_count, self.num_materials
+        )
 
     def _material_ranges_of(self, cluster):
         # type: (int) -> np.ndarray
@@ -438,7 +445,7 @@ class AtreeResource(object):
             colors=colors,
             uv_sets=uv_sets,
             element_material=D.element_material_from_ranges(
-                self._material_ranges_of(cluster), num_tris
+                self._material_ranges_of(cluster), num_tris, self.num_materials
             ),
             voxel_size=0.0,
             bounds=positions_bounds(positions),
@@ -514,7 +521,7 @@ class AtreeResource(object):
             colors=colors,
             uv_sets=uv_sets,
             element_material=D.element_material_from_ranges(
-                self._material_ranges_of(cluster), num_bricks
+                self._material_ranges_of(cluster), num_bricks, self.num_materials
             ),
             voxel_size=lod_error,
             bounds=positions_bounds(positions),
