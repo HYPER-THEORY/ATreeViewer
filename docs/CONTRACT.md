@@ -736,7 +736,10 @@ reader-side cross-check belongs), render 2.98 s (`test_render_channels` 1.344,
 (`test_cli_end_to_end` 11.617, `test_cli_vram_pressure` 1.468; dev4 separately
 observed 14.20-15.60 s), static 2.09 s (`test_static_checks` 1.878,
 `test_static_rules` 0.212), asset and demo steps 1.49 s.
-Slices: core 4 s, render 4 s, ui 16 s, cli 16 s, static 3 s, steps 2 s - 45 s
+Slices (superseded, and dev4 was right to flag it: the binding numbers are the
+d1c86f9 re-cut at the end of this section, so nobody may spend `ui 16 s`,
+`cli 16 s` or `steps 2 s` from this line): core 4 s, render 4 s, ui 16 s,
+cli 16 s, static 3 s, steps 2 s - 45 s
 total, every slice at or above its highest observed value, so a slice overrun is
 a signal and not a formality. The delivered default tier runs at 37-39 s, which
 is 21 s inside the 60 s ceiling the user set; that margin is the number that
@@ -1137,3 +1140,72 @@ three orders of magnitude (`RENDER 71.96 ms` archived against `RENDER 0.27 ms`
 live). The band is narrow by test, not by assertion of intent: `TestHudReadoutMask`
 shows the other HUD fields outside it and forces a failure when pixels outside the
 band change.
+
+### 10.26 Phase 10 is merged, and a gate that needs a quiet machine is still a defect
+
+Merged dev/4 (`33f02c7`, parents `38ff211`, `9f408db`) into main as `4d92264` with
+`--no-ff`. The diff is `README.md` and `tests/test_cli_end_to_end.py` only - 220
+insertions, 222 deletions - so it cannot touch the 10.24/10.25 ui work, and this file
+was not in it.
+
+Verified on the merged tree by my own runs, not dev4's report. `ACCEPTANCE_IN_FLIGHT`
+is `{}`, and the closure text that replaced the two refusals was checked citation by
+citation: every test name the map and README now point at resolves to a live method
+(`GuiLinkageTest.test_offscreen_window_starts_loads_and_closes` at
+`tests/test_cli_end_to_end.py:3489`, class at `:3221`;
+`TestRealAssetLaunch.test_an_untouched_window_reads_as_an_empty_session` at
+`tests/test_ui_app.py:1734`;
+`TestCanvasLifetimeProbe.test_offscreen_launch_with_canvas_exits_clean` at `:4284`;
+the four `test_cli_empty_session` / `test_render_channels` / `PixelEvidenceTest` cases
+named in the comment). Every frame id in `REQUIREMENT_FRAMES` exists in
+`tools/visual_acceptance.py`, including the `01_empty_viewport_gradient_*` family the
+tool builds from `Capture.EMPTY_RESIZE_SIZES = ((760, 520), (1040, 700))` at `:1717`
+and writes at `:1814`. Three delivered-tier runs on `4d92264`: 754 pass / 0 fail /
+0 error / 7 skip (0 blocked) in 36.62 s, 37.42 s and 35.93 s, exit 0 each. My own byte
+walk of the 80 shipped text files (`.py`, `.md`, `.wgsl`, `.toml`, `.txt`, `.json`,
+excluding `assets/` and the worktrees): 0 files carry a byte above 127, so 7.1 holds
+on the merged tree rather than only in a member's subset.
+
+Three of the four points dev4 raised are ruled here:
+
+* The stale slice sentence in 10.8 is marked superseded in place, so anyone quoting
+  that line inherits the marker. No figure changed; `ui 16 s / cli 16 s / steps 2 s`
+  is dead and the d1c86f9 cut (core 4 / render 4 / ui 11 / cli 20 / static 3 /
+  steps 3) binds.
+* The `contract section 9.4` attribution printed at `tests/selftest.py:13` is wrong:
+  the authority for 45 s is this section. It is a comment in dev4's file that changes
+  no behaviour and no measured number, so it does not earn a round trip. Whoever next
+  touches `tests/selftest.py` repoints it to 10.8. The printed figure stays correct,
+  which is what a user of the tool reads.
+* The matrix's `test that runs it` column keeps its CLI-verb scope and 10.21 is not
+  amended. The column means "the cases that actually drive the CLI verbs this row
+  claims", and `test_a_mapped_verb_is_actually_sent_where_the_row_points`
+  (`tests/test_static_rules.py:640`) is what stops it becoming decoration. ui-side
+  proof for a row lives in `REQUIREMENT_GAPS` and the README bullets under the table,
+  where rows 1 and 4.3 now carry it verbatim. Widening the column would force the
+  static rule to assert less, and that trade is not worth one tidy cell.
+
+The fourth point is a product defect and it is dev3's, so it is dispatched rather than
+argued. `TestHudReadoutMask.test_the_band_covers_the_ink_the_readout_actually_paints`
+(`tests/test_ui_docks.py:3297`, added in dev3's `165e7c5`) failed on 1 of dev4's 6
+delivered-tier runs with `AssertionError: 0 not greater than 40 : nothing was printed
+where the readout should be`. My sample: 3 further full runs green and 8 isolated runs
+of that single case through `python -m unittest` green, so across 9 delivered-tier runs
+the rate is roughly 1 in 9 and it does not reproduce alone. The mechanics narrow it:
+`_hud()` does `host.show()` then `_pump(8)`, and the `ratio >= 1.0` assertion passed, so
+the grab was a correctly sized picture with no accent ink in the readout box - the paint
+had not happened or had not been flushed when the grab was taken, not the mask
+arithmetic of 10.25. A gate that passes only when the event loop cooperates is the same
+class of defect 10.23 ruled on from the other side, and this is the second intermittent
+case in this file, so a retry loop, a re-grab-until-non-empty, or a conditional skip is
+the wrong fix: it hides the race and spends the ui slice of 10.8 to buy back a false
+green. Note the headroom before writing: the file caps itself at `TIME_BUDGET_S = 3.4`
+(`tests/test_ui_docks.py:4642`) and my merged run B measured 3.221 s for those 165 cases,
+so about 0.18 s stands between a deterministic repaint and a budget failure. Required fix: give the case a deterministic paint
+- force the synchronous repaint of the overlay (or render it into a `QImage` the test
+owns at a known device ratio) so the ink is guaranteed before the pixels are counted -
+keep both `> 40` assertions and the inside/outside band assertions at least as strong,
+show the gate still discriminates by breaking the band on purpose, and report the case's
+own cost before and after. Owner dev3, `tests/test_ui_docks.py`; do not widen this into
+`status_overlay.py` unless the defect turns out to be in the production paint path, in
+which case say so in the report instead of changing it silently.
