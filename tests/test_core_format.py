@@ -2365,6 +2365,259 @@ class ReaderStrictnessTest(unittest.TestCase):
             self.assertEqual(len(MaterialTable.load_preset(path)), 0)
 
 
+class FallbackTextDecodingTest(unittest.TestCase):
+    """Contract 10.24: the fallback oracle decides text exactly as the reader does.
+
+    ``atreeviewer/cli/_fallback.py`` used ``decode("ascii", "replace")`` for the two
+    text fields it owns, which is wrong in both directions at once: a corrupt byte
+    became U+FFFD instead of being refused, and a legal printable accent became U+FFFD
+    instead of being kept. The production rule is
+    ``atreeviewer/core/container.py::_material_name`` (strict UTF-8, then no control
+    characters, printable non ASCII kept) plus ``_decode_cstring`` for the fixed width
+    header fields. Importing them is not available to the fallback -- the package
+    ``__init__`` pulls in ``atreeviewer.core.resource``, the very module this oracle
+    replaces -- so the rule is mirrored there and pinned from here: same bytes in, same
+    verdict out. Non ASCII test bytes are escapes, per requirement 7.1.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        # type: () -> None
+        if SYNTH is None:
+            raise unittest.SkipTest("synthetic asset writer is not present")
+        from atreeviewer.cli import _fallback
+
+        cls.FB = _fallback
+        synth_assets, _synth_atree = SYNTH
+        cls._tmp = tempfile.TemporaryDirectory(prefix="atree_text_")
+        cls.addClassCleanup(cls._tmp.cleanup)
+        cls._seq = 0
+        base = synth_assets.write_default_asset(
+            str(Path(cls._tmp.name) / "base.atree"), compress=False
+        )
+        cls.path = str(base["path"])
+        cls.clean_names = list(base["material_names"])
+        header, payload = C.read_container(cls.path)
+        cls.num_materials = int(header.num_materials)
+        # material_names is array 0 of the table, so its blob is the payload head.
+        cls.blob = payload.tobytes()[: int(header.counts[0])]
+
+    # -- helpers --------------------------------------------------------------
+
+    @staticmethod
+    def verdict(call):
+        # type: (object) -> tuple
+        """('ok', value) or ('refused', exception name, message): what a reader answers."""
+        try:
+            return ("ok", call())
+        except Exception as exc:
+            return ("refused", type(exc).__name__, str(exc))
+
+    def core_names(self, blob, count):
+        # type: (bytes, int) -> object
+        return lambda: C.split_material_names(np.frombuffer(blob, dtype=np.uint8), count)
+
+    def fallback_names(self, blob, count):
+        # type: (bytes, int) -> object
+        read = self.FB.FallbackResource._read_material_names
+        return lambda: read(blob, 0, len(blob), count)
+
+    def assert_one_line_ascii(self, text, allow_empty=False):
+        # type: (str, bool) -> None
+        if not allow_empty:
+            self.assertTrue(text)
+        self.assertNotIn("\n", text)
+        self.assertNotIn("\r", text)
+        for ch in text:
+            self.assertLessEqual(ord(ch), 127, "non ASCII in: %r" % text)
+
+    def write_case(self, mutate):
+        # type: (object) -> str
+        """The base container with its name blob mutated, as a file both readers open."""
+        blob = bytearray(self.blob)
+        mutate(blob)
+        raw = bytearray(Path(self.path).read_bytes())
+        raw[C.HEADER_SIZE : C.HEADER_SIZE + len(self.blob)] = blob
+        self._seq += 1
+        path = str(Path(self._tmp.name) / ("case_%d.atree" % self._seq))
+        Path(path).write_bytes(bytes(raw))
+        return path
+
+    # -- the byte classes, at the helper level --------------------------------
+
+    def test_name_blob_verdicts_are_identical_at_the_helper_level(self):
+        # type: () -> None
+        cases = (
+            ("valid ascii", b"alpha\x00beta gamma\x00", 2),
+            ("printable non ascii", b"caf\xc3\xa9\x00", 1),
+            ("invalid continuation", b"caf\xffe\x00", 1),
+            ("tab", b"line1\x09line2\x00", 1),
+            ("delete", b"odd\x7fname\x00", 1),
+            # An embedded NUL is the separator, so the reachable shape of a lost
+            # terminator is a truncated table, which both readers must refuse.
+            ("no terminator", b"alpha beta gamma", 1),
+        )
+        for label, blob, count in cases:
+            with self.subTest(label=label):
+                mine = self.verdict(self.core_names(blob, count))
+                other = self.verdict(self.fallback_names(blob, count))
+                self.assertEqual(
+                    mine[0], other[0], "%s: one reader accepted, the other refused" % label
+                )
+                if mine[0] == "refused":
+                    self.assert_one_line_ascii(mine[2])
+                    self.assert_one_line_ascii(other[2])
+                if mine[0] == "ok":
+                    self.assertEqual(mine[1], other[1], "%s: the decoded names differ" % label)
+                    continue
+                # Both refused. The exception name is what the CLI prints (controller.py
+                # :421), so it has to match; the wording may, and the truncation message
+                # does not, because this oracle is written from the bytes up.
+                self.assertEqual(mine[1], other[1], "%s: exception types differ" % label)
+
+    def test_refusal_wording_agrees_where_the_rule_is_the_same_rule(self):
+        # type: () -> None
+        for blob, reason in (
+            (b"caf\xffe\x00", "material 0 name is not valid UTF-8"),
+            (b"line1\x0aline2\x00", "material 0 name contains control characters"),
+        ):
+            with self.subTest(reason=reason):
+                mine = self.verdict(self.core_names(blob, 1))
+                other = self.verdict(self.fallback_names(blob, 1))
+                self.assertEqual(mine, other, "the refusal is reported differently")
+                self.assertIn(reason, mine[2])
+
+    def test_printable_non_ascii_is_kept_not_laundered(self):
+        # type: () -> None
+        blob = b"caf\xc3\xa9\x00"
+        names = self.FB.FallbackResource._read_material_names(blob, 0, len(blob), 1)
+        self.assertEqual(names, ["caf\u00e9"])
+        self.assertNotIn("\ufffd", names[0], "U+FFFD survived the fallback decode")
+
+    def test_an_invalid_byte_is_refused_not_replaced(self):
+        # type: () -> None
+        blob = b"caf\xffe\x00"
+        with self.assertRaises(self.FB.AtreeFormatError) as caught:
+            self.FB.FallbackResource._read_material_names(blob, 0, len(blob), 1)
+        self.assertIn("not valid UTF-8", str(caught.exception))
+        self.assertNotIn("\ufffd", str(caught.exception))
+
+    # -- the fixed width header field ----------------------------------------
+
+    def test_builder_version_is_normalized_the_same_way(self):
+        # type: () -> None
+        fields = (
+            b"ARP AssemblyTree Builder 2.0.0",
+            b"set\x00and padded padding padding",
+            b"caf\xc3\xa9\x00padding",
+            b"line1\nline2\x00padding",
+            b"\xff\xfe\x00padding",
+            b"\x00" * 8,
+            b"",
+        )
+        for field in fields:
+            with self.subTest(field=repr(field)):
+                mine = C._decode_cstring(field)
+                other = self.FB._decode_cstring(field)
+                self.assertEqual(mine, other)
+                self.assert_one_line_ascii(other, allow_empty=True)
+                self.assertNotIn("\ufffd", other)
+
+    def test_a_header_field_cannot_put_replacement_text_into_the_envelope(self):
+        # type: () -> None
+        """The regression: the fallback used to hand U+FFFD to summary()['builder_version']."""
+        field = b"builder \xc3\xa9\xff\n\tv1"
+        self.assertIn("\ufffd", field.decode("ascii", "replace"))
+        cleaned = self.FB._decode_cstring(field)
+        self.assertNotIn("\ufffd", cleaned)
+        self.assertEqual(cleaned, C._decode_cstring(field))
+
+    def test_a_fallback_error_message_cannot_break_the_envelope(self):
+        # type: () -> None
+        """The third site of the same class: the oracle's error text had no sanitizer."""
+        loud = self.FB.AtreeIoError("no such file: /tmp/caf\u00e9\n\tand more")
+        # single_line_ascii drops every byte outside printable ASCII, so the accent goes
+        # away rather than becoming U+FFFD. That is what production does (core/errors.py
+        # :12-26) and it is why an err line can be pasted into a JSON envelope.
+        self.assertEqual(str(loud), "no such file: /tmp/caf and more")
+        self.assertNotIn("\ufffd", str(loud))
+        message = "no such file: /tmp/caf\u00e9\n\tand more"
+        self.assertEqual(str(loud), str(AtreeIoError(message)), "the two readers report a path differently")
+        self.assert_one_line_ascii(str(loud))
+        self.assertEqual(type(loud).__name__, "AtreeIoError")
+        self.assertTrue(issubclass(self.FB.AtreeFormatError, Exception))
+
+    # -- through real containers ---------------------------------------------
+
+    def test_both_readers_decide_a_poisoned_name_blob_the_same_way(self):
+        # type: () -> None
+        fallback_resource = self.FB.FallbackResource
+        cases = (
+            ("clean", None),
+            ("accent", lambda blob: blob.__setitem__(slice(0, 3), b"M\xc3\xa9")),
+            ("invalid byte", lambda blob: blob.__setitem__(0, 0xFF)),
+            ("newline", lambda blob: blob.__setitem__(0, 0x0A)),
+            ("lost terminator", lambda blob: blob.__setitem__(slice(0, 34), b"x" * 34)),
+        )
+        for label, mutate in cases:
+            with self.subTest(label=label):
+                path = self.write_case(mutate) if mutate else self.path
+                mine = self.verdict(lambda p=path: AtreeResource.load(p).material_names)
+                other = self.verdict(lambda p=path: fallback_resource.load(p).material_names)
+                self.assertEqual(
+                    mine[0], other[0], "%s: readers disagree on accept or refuse" % label
+                )
+                if mine[0] == "ok":
+                    self.assertEqual(mine[1], other[1], "%s: the decoded names differ" % label)
+                    self.assertNotIn("\ufffd", "".join(other[1]))
+                else:
+                    self.assertEqual(mine[1], other[1], "%s: exception types differ" % label)
+                    self.assert_one_line_ascii(other[2])
+
+    def test_the_clean_container_reports_the_names_the_file_holds(self):
+        # type: () -> None
+        self.assertEqual(self.clean_names, self.FB.FallbackResource.load(self.path).material_names)
+        self.assertEqual(self.clean_names, AtreeResource.load(self.path).material_names)
+        self.assertEqual(3, self.num_materials)
+
+    # -- through the CLI envelope --------------------------------------------
+
+    def test_the_cli_refuses_the_same_asset_on_both_backends(self):
+        # type: () -> None
+        """Outside in: the err line is the same text whichever reader served the load."""
+        from atreeviewer.cli import controller as cli_controller
+
+        path = self.write_case(lambda blob: blob.__setitem__(0, 0xFF))
+        plain = cli_controller.HeadlessController(stub_renderer=True)
+        try:
+            core_error = self.verdict(lambda: plain.load(path))
+        finally:
+            plain.dispose()
+        self.assertEqual(core_error[0], "refused")
+        # The fallback is reached only when the core reader cannot be resolved, which is
+        # what hiding the collaborator role reproduces (test_static_rules.py:974).
+        original = cli_controller._optional
+        degraded = cli_controller.HeadlessController(stub_renderer=True, fallback_reader=True)
+
+        def hidden(role, _original=original):
+            # type: (str) -> object
+            return None if role == "resource" else _original(role)
+
+        cli_controller._optional = hidden
+        try:
+            fallback_error = self.verdict(lambda: degraded.load(path))
+            served_by = degraded.resource_backend
+            left = degraded.resource
+        finally:
+            cli_controller._optional = original
+            degraded.dispose()
+        self.assertEqual(left, None, "a refused load must not leave a resource behind")
+        self.assertEqual(served_by, "atreeviewer.cli._fallback", "the fallback never served it")
+        self.assertEqual(fallback_error, core_error, "the two backends answer differently")
+        self.assertIn("AtreeFormatError: material 0 name is not valid UTF-8", core_error[2])
+        self.assert_one_line_ascii(core_error[2])
+
+
 @unittest.skipUnless(assets_ready(), "test assets are not present")
 class HierarchyReferenceTest(unittest.TestCase):
     """Node references are either the absent marker or a real row, never a guess."""
