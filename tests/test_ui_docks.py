@@ -13,6 +13,7 @@ lets this branch be verified on its own.
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 import subprocess
@@ -3915,6 +3916,93 @@ class TestWindowWiring(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # module hygiene
 # ---------------------------------------------------------------------------
+
+#: Names ``unittest.TestCase`` itself provides.  Taken from the installed class rather than
+#: typed out by hand, so a Python that adds an assertion does not make the gate below cry
+#: about a phantom attribute.
+_UNITTEST_API = frozenset(name for name in dir(unittest.TestCase))
+
+
+def _self_bound_names(node) -> set:
+    """Names a class can legally reach through ``self``: its body plus every ``self.x`` store.
+
+    Method locals are excluded on purpose.  ``x = 1`` inside a method is not ``self.x``, and
+    counting it is exactly how an audit of this shape hides the gate it was written to find.
+    """
+    got = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Attribute) and isinstance(child.value, ast.Name) \
+                and child.value.id == "self":
+            if isinstance(child.ctx, (ast.Store, ast.Del)):
+                got.add(child.attr)
+        elif isinstance(child, ast.Call) and isinstance(child.func, ast.Name) \
+                and child.func.id in ("setattr", ) and len(child.args) > 1 \
+                and isinstance(child.args[0], ast.Name) and child.args[0].id == "self" \
+                and isinstance(child.args[1], ast.Constant):
+            got.add(str(child.args[1].value))
+        elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            got.add(child.name)
+    for child in node.body:
+        if isinstance(child, ast.Assign):
+            for target in child.targets:
+                if isinstance(target, ast.Name):
+                    got.add(target.id)
+        elif isinstance(child, ast.AnnAssign) and isinstance(child.target, ast.Name):
+            got.add(child.target.id)
+        elif isinstance(child, (ast.AugAssign, ast.For, ast.With, ast.Try)):
+            # A class body statement that binds names without an Assign node (a loop over
+            # constants, for instance) is rare here; nothing is audited through it.
+            continue
+    return got
+
+
+def _self_read_names(node) -> dict:
+    """``{attribute: first line number}`` for every ``self.<name>`` the class reads."""
+    reads = {}
+    for child in ast.walk(node):
+        if isinstance(child, ast.Attribute) and isinstance(child.value, ast.Name) \
+                and child.value.id == "self" and isinstance(child.ctx, ast.Load):
+            reads.setdefault(child.attr, child.lineno)
+    return reads
+
+
+def _phantom_self_reads(path: str) -> list:
+    """Test classes in ``path`` that read a ``self`` attribute nothing in the file sets.
+
+    Returns one string per read, ``"file:line Class.self.name"``, empty when the file is
+    clean.  A class whose bases are outside the module (a Qt widget, a renderer double) is
+    skipped rather than guessed at: this gate has to be free of false positives to be worth
+    running, and the shape it exists to catch -- a ``unittest`` case reading a name no case
+    ever assigned -- only needs the ``TestCase`` line to be checked.
+    """
+    with open(path, "r", encoding="utf-8") as handle:
+        tree = ast.parse(handle.read(), filename=path)
+    declared = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    findings = []
+    for name, node in sorted(declared.items()):
+        allowed = _self_bound_names(node)
+        audited = False
+        skip = False
+        for base in node.bases:
+            base_name = (base.id if isinstance(base, ast.Name)
+                         else base.attr if isinstance(base, ast.Attribute) else None)
+            if base_name in declared:
+                allowed |= _self_bound_names(declared[base_name])
+                continue
+            if base_name == "TestCase":
+                allowed |= _UNITTEST_API
+                audited = True
+                continue
+            skip = True
+        if skip and not audited:
+            continue
+        for attr, lineno in sorted(_self_read_names(node).items(), key=lambda kv: kv[1]):
+            if attr in allowed:
+                continue
+            findings.append("%s:%d %s.self.%s"
+                            % (os.path.basename(path), lineno, name, attr))
+    return findings
+
 
 class TestModuleHygiene(unittest.TestCase):
     UI_DIR = os.path.join(_PKG_ROOT, "atreeviewer", "ui")
