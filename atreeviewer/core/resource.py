@@ -32,6 +32,7 @@ from .model import (
     SPACE_PART,
     Geometry,
     HierarchyIndex,
+    HierarchyProjection,
     RepresentationId,
     identity_matrix,
     instance_matrix,
@@ -81,6 +82,7 @@ class AtreeResource(object):
         self._views = views
         self._geometry_cache = {}  # type: Dict[int, Geometry]
         self._attr_dtype_cache = {}  # type: Dict[Tuple[int, bool, bool], np.dtype]
+        self._hierarchy_projection = None  # type: Optional[HierarchyProjection]
 
         self.path = str(path) if path is not None else None
         self.material_names = list(material_names)
@@ -532,6 +534,46 @@ class AtreeResource(object):
     def clear_geometry_cache(self):
         # type: () -> None
         self._geometry_cache.clear()
+
+    def hierarchy_projection(self):
+        # type: () -> HierarchyProjection
+        """The node tree as row indexed arrays, built once and cached.
+
+        This is the batch twin of :meth:`node_summary`, :meth:`node_children`,
+        :meth:`is_leaf` and :meth:`default_representation`: one call returns the
+        parent link, the children CSR, the depth, the DFS row order, the
+        representative representation and the cluster, triangle, voxel and element
+        counts of every node, all as numpy arrays in display row order. A view that
+        paints one row per node should read this instead of calling the per node
+        accessors, which cost a dict and a representation list each: the 2361 rows of
+        tier A are about 90 ms swept one node at a time and about 1 ms built here.
+
+        The projection depends only on ``nodes``, ``clusters`` and
+        ``voxel_cluster_indices``, none of which a viewer mutates, so it is computed
+        on first use and reused for the life of the resource. Visibility, selection,
+        the chosen representation and the LOD state are *not* part of it: keep those
+        in the caller and use :meth:`HierarchyProjection.subtree_rollup` or the
+        ``cluster_*`` arrays to combine them with the static structure. Call this
+        after :meth:`invalidate_hierarchy_projection` only if the node table itself
+        was replaced.
+        """
+        projection = self._hierarchy_projection
+        if projection is None:
+            projection = HierarchyProjection(
+                self.nodes, self.clusters, self.voxel_cluster_indices
+            )
+            self._hierarchy_projection = projection
+        return projection
+
+    def invalidate_hierarchy_projection(self):
+        # type: () -> None
+        """Drop the cached projection, for a caller that changed the node table.
+
+        Separate from :meth:`clear_geometry_cache` on purpose: a geometry cache miss
+        costs a decode, a projection miss costs a full rebuild of every row, so the
+        two must not be tied together.
+        """
+        self._hierarchy_projection = None
 
     def transformed_positions(self, node, cluster):
         # type: (int, int) -> np.ndarray

@@ -309,6 +309,18 @@ class ContainerHeader(object):
     def to_dict(self):
         # type: () -> Dict[str, object]
         return {
+            # Dead by two independent reasons, pinned by tests rather than trusted.
+            # One: this method has no caller in the repository (the readers that
+            # serialize a header go through ``ArraySpan.to_dict``,
+            # ``MaterialParams.to_dict`` and ``OrbitCamera.to_dict``). Two: if a
+            # caller is added, the "replace" handler still cannot fire, because
+            # ``parse_header`` is the only construction site and it calls
+            # ``validate``, which refuses any magic other than the four ASCII bytes
+            # of ``MAGIC``. ``ContainerHeaderMagicTest`` pins both the exact
+            # ``to_dict`` magic and that the ``!= MAGIC`` guard runs before
+            # ``to_dict`` can be reached, so widening or deleting the check turns the
+            # suite red instead of leaving this branch silently untested (contract
+            # 10.23).
             "magic": self.magic.decode("ascii", "replace"),
             "container_version": self.container_version,
             "format_version": self.format_version,
