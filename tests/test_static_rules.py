@@ -1760,6 +1760,14 @@ class FrameEvidenceGateTest(unittest.TestCase):
     def test_an_unmeasured_frame_never_runs_the_frame_statistics(self):
         """The pump's cost has to be zero calls, not a smaller number of them."""
         payload, renderer, tally = self._door(method="render_to_target", pixel_evidence=False)
+        # The counted calls come first so a break names the call that moved, not the reply
+        # shape that followed from it (cache/tmp/p16_negprobe.txt, n12).
+        for name in self.MEASURED_SITES + self.DIGEST_SITES:
+            self.assertEqual(
+                tally.counts.get("cls." + name, 0) + tally.counts.get("mod." + name, 0), 0,
+                "an evidence-free frame still calls %s, which is the cost ruling 10.32 takes "
+                "off the interactive path" % name,
+            )
         self.assertIs(
             payload.get("pixel_evidence"), False,
             "the reply does not say it skipped the measurement, so a reader cannot tell a frame "
@@ -1769,12 +1777,6 @@ class FrameEvidenceGateTest(unittest.TestCase):
             "pixels", payload,
             "a frame reporting pixel_evidence false still carries a pixels block",
         )
-        for name in self.MEASURED_SITES + self.DIGEST_SITES:
-            self.assertEqual(
-                tally.counts.get("cls." + name, 0) + tally.counts.get("mod." + name, 0), 0,
-                "an evidence-free frame still calls %s, which is the cost ruling 10.32 takes "
-                "off the interactive path" % name,
-            )
         self.assertEqual(renderer.reads, 0, "an evidence-free frame still submitted a pixel readback")
         self.assertEqual(
             renderer.renders, 1,
