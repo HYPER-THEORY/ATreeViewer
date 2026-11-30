@@ -2969,6 +2969,494 @@ class BackgroundRecordCostTest(unittest.TestCase):
         )
 
 
+class _CallCounter:
+    """Forward ``target`` while counting the calls named in ``counts``.
+
+    Only attribute lookup is wrapped, so the real device and queue are untouched and
+    every object created before the watch keeps working: the counters see exactly the
+    wgpu calls made inside the watched block.
+    """
+
+    def __init__(self, target, counts):
+        object.__setattr__(self, "_target", target)
+        object.__setattr__(self, "_counts", counts)
+
+    def __getattr__(self, name):
+        value = getattr(object.__getattribute__(self, "_target"), name)
+        counts = object.__getattribute__(self, "_counts")
+        if name not in counts or not callable(value):
+            return value
+
+        def counted(*args, **kwargs):
+            counts[name] += 1
+            return value(*args, **kwargs)
+
+        return counted
+
+
+#: Device and queue calls the contract 10.32 gates are written in terms of.
+WATCHED_CALLS = (
+    "create_buffer",
+    "create_bind_group",
+    "create_texture",
+    "create_sampler",
+    "create_render_pipeline",
+    "create_pipeline_layout",
+    "create_command_encoder",
+    "submit",
+    "write_buffer",
+    "write_texture",
+)
+
+
+class _Watched:
+    """Device call counts and renderer gate counters for one code block.
+
+    The device counts are the ground truth: they are taken at the real wgpu calls, so
+    they read the same on a build that keeps no gate counters. ``gates`` is the
+    renderer's own account of why a call was made or skipped, and reads as zeros on a
+    build that does not count, which is the shape this file had before wave A.
+    """
+
+    def __init__(self, renderer):
+        self.renderer = renderer
+        self.seen = dict.fromkeys(WATCHED_CALLS, 0)
+        self._device = renderer._device
+        self._queue = renderer._queue
+        self._before = dict(renderer.stats().get("gates") or {})
+
+    def __enter__(self):
+        self.renderer._device = _CallCounter(self._device, self.seen)
+        self.renderer._queue = _CallCounter(self._queue, self.seen)
+        return self
+
+    def __exit__(self, *_exc):
+        self.renderer._device = self._device
+        self.renderer._queue = self._queue
+        return False
+
+    @property
+    def gates(self):
+        after = dict(self.renderer.stats().get("gates") or {})
+        keys = set(after) | set(self._before)
+        return {
+            key: int(after.get(key, 0)) - int(self._before.get(key, 0))
+            for key in sorted(keys)
+        }
+
+
+class PresentedFrameGateTest(unittest.TestCase):
+    """Contract 10.32 wave A: one readback per frame, no steady state allocation.
+
+    The controller pushes the whole scene description on every presented frame and
+    then reads the target twice, once for its pixel evidence and once for the viewport
+    bitmap. On the phase 15 build that cost, per frame at 1280x720 with 291 selected
+    representations (``cache/tmp_dev2_waveA.py``, ``cache/waveA/baseline_probe.log``
+    against ``cache/waveA/working_probe.log``, both on a quiet machine)::
+
+        cost per presented frame     baseline  working
+        create_buffer                2.0      0
+        create_bind_group          582.0      0
+        create_command_encoder       3.0    2.0
+        submit                       3.0    2.0
+        write_buffer                 3.0    1.0
+        buffer map_sync              2.0    1.0
+        set_items                  5.611ms 0.075ms
+        set_materials              5.669ms 0.021ms
+        ten presented frames       19.34ms  6.99ms
+        the same frame read 200 times  235.1ms  0.04ms
+
+    The cases below are the structural half of that: they count calls, so no ceiling
+    moves and no absolute millisecond figure is asserted anywhere in this class. Over
+    the same window the working build reports, per scenario, 13 readbacks with 13 hits
+    and 0 download buffers, one draw rebuild against 12 gated skips, and 291 params bind
+    groups created once for the whole run instead of 582 per frame. The pixel digests of
+    the three scenarios are identical between the two builds
+    (``162682040236fe7f`` empty, ``19f446cd171b8c19`` one item, ``a6c4ed0251d261e1``
+    291 items), which is the half that says the saving did not change what is drawn.
+
+    The material dirty gate sits inside ``MaterialLibrary.sync``, not in front of it, so
+    a table the gate skips still has its map paths resolved and its texture reuse
+    counted. ``RenderChannelTest.test_material_maps_load_and_downscale`` is the evidence
+    for that choice: a gate that hid the resolve would have quietly broken it, and a
+    map that only appears later still reaches the pixels.
+
+    Each case is the report of one broken chain. ``cache/tmp_dev2_waveA_gates.py`` runs
+    this class in seven subprocesses, keeps the tracebacks in
+    ``cache/waveA/gates_matrix.log`` and prints the first failure of each; restoring the
+    mechanism returns the class to four passes and no errors:
+
+    * the whole wave off, i.e. the phase 15 build: all four cases fail, the rebuild case
+      on ``72 != 0 : 72 bind groups were created over three clean frames`` and the
+      readback cases on ``the second reader of a frame nobody redrew got its own copy``.
+    * memo off (every call takes the device path): three cases fail, all on that same
+      identity message. The rebuild case stays green, so the break is confined to the
+      read it should be confined to.
+    * download buffer reuse off (a fresh buffer per read): the two readback cases fail on
+      ``create_buffer``, with 1 and with 4 over four steady frames, and the identity
+      assertions stay green -- the memo still answers, the allocation is what came back.
+    * draw gate off (rebuild on every presented frame): the steady state case fails on
+      ``write_buffer`` with 8 for four frames (48 bind groups behind it) and the rebuild
+      case on ``draw_rebuilds == 0`` with 3; the readback cases stay green.
+    * material dirty gate off (the library key is forced to differ on every call): the
+      same two cases fail, on ``write_buffer`` 8 for four frames and on
+      ``material_syncs == 0`` with 3. That is the per frame table re-upload this wave
+      removes, and it is gated inside the library so the map paths of a skipped table
+      are still resolved and still counted as cache hits.
+    * draw signature blind to the library sync generation: the rebuild case fails on
+      ``an external sync released the bind groups the draw records name and the draw set
+      did not notice``. Without that term the records keep bind groups a
+      ``MaterialLibrary.sync`` the caller ran behind ``set_materials`` already destroyed.
+    """
+
+    #: Twelve single cube uploads: wide enough that a rebuild is unmistakable in a bind
+    #: group count, small enough that the case costs milliseconds.
+    ITEMS = 12
+    FRAMES = 4
+
+    @classmethod
+    def setUpClass(cls):
+        if not _runnable(None):
+            raise unittest.SkipTest(_STATE.get("skip", "no device"))
+        cls.device = _STATE["device"]
+        # Their own cache, so the shared renderer keeps the entry count the other
+        # classes assert on and a release here cannot touch another case.
+        cls.cache = GeometryCache(cls.device)
+        cls.renderer = ViewerRenderer(
+            cls.device, "rgba8unorm", MEASURE_WIDTH, MEASURE_HEIGHT
+        )
+        cls.renderer.set_background_enabled(False)
+        cls.renderer.set_channel("shade")
+        cls.renderer.set_alpha_clip(DEFAULT_ALPHA_CLIP)
+        cls.rows = [{"name": "gate-mat", "alpha_clip": 0.333}]
+        cls.other_rows = [
+            {
+                "name": "gate-mat",
+                "alpha_clip": 0.333,
+                "base_color": (0.2, 0.6, 0.9, 1.0),
+            }
+        ]
+        cls.renderer.set_materials(cls.rows)
+        cls.triples = cls._upload(0.0)
+        # A different selection, offset along y so every upload is a new geometry.
+        cls.other = cls._upload(0.9)
+        cls.renderer.set_items(cls._wrap(cls.triples))
+        cls.renderer.render()
+
+    @classmethod
+    def tearDownClass(cls):
+        renderer = getattr(cls, "renderer", None)
+        if renderer is not None:
+            renderer.set_two_sided(False)
+            renderer.dispose()
+        cache = getattr(cls, "cache", None)
+        if cache is not None:
+            cache.clear()
+
+    @classmethod
+    def _upload(cls, offset):
+        """``ITEMS`` distinct cube uploads as (geo, node, cluster) triples."""
+        triples = []
+        for index in range(cls.ITEMS):
+            matrix = np.eye(4, dtype=np.float32)
+            matrix[3, 0] = 0.05 * index
+            matrix[3, 1] = offset
+            triples.append((cls.cache.upload(_STATE["cube"], matrix), 11 + index, 11))
+        return triples
+
+    @staticmethod
+    def _wrap(triples):
+        """Fresh ``RenderItem`` objects around existing uploads.
+
+        This is what the controller hands the renderer on every frame: new wrappers,
+        cache identical contents. The rebuild gate has to read through the wrapper
+        identity, so every case here goes through this.
+        """
+        return [
+            RenderItem(geo=geo, node=node, cluster=cluster)
+            for geo, node, cluster in triples
+        ]
+
+    def _presented_frame(self, triples=None):
+        """One controller frame: camera, materials, items, render, two readers."""
+        renderer = self.renderer
+        renderer.set_camera(*_STATE["cube_camera"])
+        renderer.set_materials(self.rows)
+        renderer.set_items(self._wrap(triples if triples is not None else self.triples))
+        renderer.render()
+        first = renderer.read_pixels()
+        second = renderer.read_pixels()
+        return first, second
+
+    def test_the_two_readers_of_a_frame_cost_one_readback(self):
+        """Gate: one readback submit per presented frame, and it is one array."""
+        renderer = self.renderer
+        self._presented_frame()
+        self._presented_frame()
+        renderer.set_camera(*_STATE["cube_camera"])
+        renderer.set_materials(self.rows)
+        renderer.set_items(self._wrap(self.triples))
+        renderer.render()
+        with _Watched(renderer) as watch:
+            first = renderer.read_pixels()
+            second = renderer.read_pixels()
+        self.assertTrue(
+            second is first,
+            "the second reader of a frame nobody redrew got its own copy of a %s MB "
+            "target and a second submit for bytes that cannot differ"
+            % round(MEASURE_WIDTH * MEASURE_HEIGHT * 4 / 1048576.0, 2),
+        )
+        self.assertEqual(
+            watch.seen["submit"], 1,
+            "two readers of one presented frame submitted %d command buffers; the "
+            "contract 10.32 gate is one (gates %s)"
+            % (watch.seen["submit"], watch.gates),
+        )
+        self.assertEqual(
+            watch.seen["create_command_encoder"], 1,
+            "one readback per frame needs one encoder, saw %d"
+            % watch.seen["create_command_encoder"],
+        )
+        self.assertEqual(
+            watch.seen["create_buffer"], 0,
+            "the readback allocated a download buffer instead of reusing the target "
+            "sized one (gates %s)" % watch.gates,
+        )
+        self.assertEqual(watch.gates.get("readbacks", 0), 1, watch.gates)
+        self.assertEqual(watch.gates.get("readback_hits", 0), 1, watch.gates)
+        # A forced read still goes to the device and returns the same bytes, so the
+        # memo is a saving and not a stale frame.
+        with _Watched(renderer) as forced:
+            third = renderer.read_pixels(refresh=True)
+        self.assertEqual(
+            forced.seen["submit"], 1, "refresh=True never reached the device"
+        )
+        self.assertTrue(third is not first, "refresh=True returned the memo object")
+        self.assertTrue(
+            np.array_equal(third, first),
+            "the forced read of an untouched target disagreed with the memo",
+        )
+        # A re-render always re-downloads, even of an unchanged scene.
+        renderer.render()
+        with _Watched(renderer) as again:
+            fourth = renderer.read_pixels()
+        self.assertEqual(
+            again.seen["submit"], 1, "a new frame reused the previous readback"
+        )
+        self.assertTrue(
+            fourth is not first,
+            "a re-render handed back the previous frame's array object",
+        )
+
+    def test_a_steady_state_frame_allocates_nothing(self):
+        """Gate: an interaction frame that changes nothing creates no GPU object."""
+        renderer = self.renderer
+        for _ in range(3):
+            self._presented_frame()
+        with _Watched(renderer) as watch:
+            for _ in range(self.FRAMES):
+                first, second = self._presented_frame()
+                self.assertTrue(
+                    second is first, "the second reader of a steady frame re-downloaded"
+                )
+        counts = watch.seen
+        for name in (
+            "create_buffer",
+            "create_bind_group",
+            "create_texture",
+            "create_sampler",
+            "create_render_pipeline",
+            "create_pipeline_layout",
+            "write_texture",
+        ):
+            self.assertEqual(
+                counts[name], 0,
+                "%s ran %d times over %d steady frames; the contract 10.32 steady "
+                "state frame creates no GPU object (gates %s)"
+                % (name, counts[name], self.FRAMES, watch.gates),
+            )
+        self.assertEqual(
+            counts["submit"], 2 * self.FRAMES,
+            "a steady frame is one draw and one readback, saw %d submits"
+            % counts["submit"],
+        )
+        self.assertEqual(
+            counts["create_command_encoder"], 2 * self.FRAMES,
+            "a steady frame records two encoders, saw %d"
+            % counts["create_command_encoder"],
+        )
+        self.assertEqual(
+            counts["write_buffer"], self.FRAMES,
+            "only the frame uniform should be written per frame, saw %d writes"
+            % counts["write_buffer"],
+        )
+        gates = watch.gates
+        self.assertEqual(gates.get("draw_rebuilds", 0), 0, gates)
+        self.assertEqual(gates.get("material_syncs", 0), 0, gates)
+        self.assertEqual(gates.get("params_groups", 0), 0, gates)
+        self.assertEqual(gates.get("readbacks", 0), self.FRAMES, gates)
+        self.assertEqual(gates.get("readback_hits", 0), self.FRAMES, gates)
+        # Zero allocation is not zero information: the same target has to keep
+        # answering with the bytes a camera change produces.
+        before = renderer.read_pixels()
+        self.assertGreater(int(np.count_nonzero(before[..., 3] > 0)), 200,
+                           "the steady frame painted nothing to read")
+        renderer.set_camera(*_STATE["scene_camera"])
+        renderer.render()
+        after = renderer.read_pixels()
+        self.assertTrue(after is not before, "a new frame reused the old array")
+        self.assertFalse(
+            np.array_equal(after, before),
+            "a different camera produced the same pixels, the frame is frozen",
+        )
+        renderer.set_camera(*_STATE["cube_camera"])
+        renderer.render()
+
+    def test_the_draw_set_rebuilds_only_when_a_bound_input_moves(self):
+        """Gate: no rebuild while clean, exactly one when a bound input changed."""
+        renderer = self.renderer
+        self._presented_frame()
+        self._presented_frame()
+        # Clean: equal content through fresh wrappers and a rebuilt row list. The row
+        # list is a new object holding the same values every frame, which is how the
+        # controller builds it, so neither the wrapper identity nor the list object
+        # may be what gates the rebuild.
+        with _Watched(renderer) as clean:
+            for _ in range(3):
+                renderer.set_items(self._wrap(self.triples))
+                renderer.set_materials([dict(row) for row in self.rows])
+                renderer.set_camera(*_STATE["cube_camera"])
+                renderer.set_channel("shade")
+                renderer.set_alpha_clip(DEFAULT_ALPHA_CLIP)
+                renderer.render()
+        self.assertEqual(
+            clean.gates.get("draw_rebuilds", 0), 0,
+            "an unchanged selection rebuilt the draw set: %s" % clean.gates,
+        )
+        self.assertEqual(
+            clean.gates.get("material_syncs", 0), 0,
+            "an unchanged material table re-uploaded: %s" % clean.gates,
+        )
+        self.assertEqual(
+            clean.seen["create_bind_group"], 0,
+            "%d bind groups were created over three clean frames"
+            % clean.seen["create_bind_group"],
+        )
+        cases = (
+            (
+                "the selection changed",
+                lambda: renderer.set_items(self._wrap(self.other)),
+            ),
+            (
+                "the material table changed",
+                lambda: renderer.set_materials(self.other_rows),
+            ),
+            ("the two sided default changed", lambda: renderer.set_two_sided(True)),
+        )
+        for label, apply in cases:
+            with _Watched(renderer) as dirty:
+                apply()
+                renderer.set_items(self._wrap(self.triples))
+            self.assertGreaterEqual(
+                dirty.gates.get("draw_rebuilds", 0), 1,
+                "the draw set survived %s without being rebuilt, so the frame still "
+                "binds state that no longer describes it: %s" % (label, dirty.gates),
+            )
+            with _Watched(renderer) as settled:
+                renderer.set_items(self._wrap(self.triples))
+                renderer.render()
+            self.assertEqual(
+                settled.gates.get("draw_rebuilds", 0), 0,
+                "still rebuilding every frame after %s: %s" % (label, settled.gates),
+            )
+        renderer.set_two_sided(False)
+        renderer.set_materials(self.rows)
+        # A caller that syncs the library behind the renderer is only safe because the
+        # entries are read through the library. Two things follow, and both are gates.
+        # An identical table is genuinely idempotent: the library hands back the bind
+        # groups it already made, nothing is released, so the renderer has nothing to
+        # re-upload and the frame still paints. A different table does release them, and
+        # the only thing standing between that and a frame binding dead groups is the
+        # library sync generation inside the draw signature.
+        with _Watched(renderer) as quiet_sync:
+            renderer._materials.sync(self.rows)
+            renderer.set_materials(self.rows)
+            renderer.set_items(self._wrap(self.triples))
+            renderer.render()
+        self.assertEqual(
+            quiet_sync.gates.get("material_syncs", 0), 0,
+            "an external sync of the table already bound made the renderer re-upload it "
+            "and rebuild: %s" % quiet_sync.gates,
+        )
+        self.assertEqual(quiet_sync.gates.get("draw_rebuilds", 0), 0, quiet_sync.gates)
+        with _Watched(renderer) as dirty_sync:
+            renderer._materials.sync(self.other_rows)
+            renderer.set_items(self._wrap(self.triples))
+        self.assertGreaterEqual(
+            dirty_sync.gates.get("draw_rebuilds", 0), 1,
+            "an external sync released the bind groups the draw records name and the draw "
+            "set did not notice: %s" % dirty_sync.gates,
+        )
+        with _Watched(renderer) as dirty_settled:
+            renderer.set_items(self._wrap(self.triples))
+            renderer.render()
+        self.assertEqual(
+            dirty_settled.gates.get("draw_rebuilds", 0), 0, dirty_settled.gates
+        )
+        self.assertEqual(
+            dirty_settled.gates.get("material_syncs", 0), 0, dirty_settled.gates
+        )
+        renderer.set_materials(self.rows)
+        self._presented_frame()
+        with _Watched(renderer) as revived_settled:
+            self._presented_frame()
+        self.assertEqual(
+            revived_settled.gates.get("draw_rebuilds", 0), 0, revived_settled.gates
+        )
+        self.assertEqual(
+            revived_settled.gates.get("material_syncs", 0), 0, revived_settled.gates
+        )
+        # The gate is not a frozen draw list: what is bound follows what is in.
+        renderer.set_items([])
+        self.assertEqual(int(renderer.stats()["draws"]), 0)
+        renderer.set_items(self._wrap(self.triples))
+        self.assertGreaterEqual(int(renderer.stats()["draws"]), self.ITEMS)
+        pixels = offscreen.render_to_array(renderer)
+        self.assertGreater(
+            int(np.count_nonzero(pixels[..., 3] > 0)), 200,
+            "nothing painted after the rebuild gates ran",
+        )
+
+    def test_a_new_target_invalidates_the_memo(self):
+        """The memo key is the target, its size and the frame drawn into it."""
+        renderer = self.renderer
+        self._presented_frame()
+        cached = renderer.read_pixels()
+        self.assertEqual(cached.shape, (MEASURE_HEIGHT, MEASURE_WIDTH, 4))
+        with _Watched(renderer) as hit:
+            again = renderer.read_pixels()
+        self.assertTrue(again is cached, "the second reader of an idle target re-downloaded")
+        self.assertEqual(hit.seen["submit"], 0, "the memo re-downloaded an idle target")
+        renderer.resize(MEASURE_WIDTH // 2, MEASURE_HEIGHT // 2)
+        renderer.render()
+        with _Watched(renderer) as miss:
+            small = renderer.read_pixels()
+        self.assertEqual(
+            miss.seen["submit"], 1, "a resized target reused the old readback"
+        )
+        self.assertEqual(small.shape, (MEASURE_HEIGHT // 2, MEASURE_WIDTH // 2, 4))
+        renderer.resize(MEASURE_WIDTH, MEASURE_HEIGHT)
+        renderer.render()
+        self._presented_frame()
+        with _Watched(renderer) as dropped:
+            renderer.invalidate_readback()
+            fresh = renderer.read_pixels()
+        self.assertEqual(
+            dropped.seen["submit"], 1,
+            "invalidate_readback did not force the next read back to the device",
+        )
+        self.assertTrue(fresh is not cached, "invalidate_readback returned the memo")
+
 class RenderTargetLifecycleTest(unittest.TestCase):
     """Contract 9.2 ``attach_target`` / ``detach_target`` ownership rules.
 
