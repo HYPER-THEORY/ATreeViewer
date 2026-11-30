@@ -1163,7 +1163,12 @@ class ViewportTab(QWidget):
                 self.render_failed.emit(self._frame_error)
             return 0.0
         self._frame_error = ""
-        self._idle_note = ""
+        # Requirement 1's discoverability outlives CONTRACT.md 10.22: an empty session now
+        # *renders* (the 4.3 gradient), so the refusal that used to carry the "no asset loaded"
+        # sentence no longer arrives, and the viewport would go silent about how to get content
+        # into it.  The sentence is therefore read from the session state below, never from an
+        # error path, and a frame drawn from real content clears it.
+        self._idle_note = self._empty_session_note()
         # A frame that drew is proof the canvas path works, so whatever made an earlier
         # attempt fail is history.  ``MainWindow.last_error`` reads this field, so
         # keeping it set would report a failure the user can see is not happening.
@@ -1281,6 +1286,32 @@ class ViewportTab(QWidget):
             # frame path, which must be reported instead of counting a frame.
             return 0.0, RuntimeError(status_text.NO_RENDER_PATH)
         return 0.0, RuntimeError("no renderer and no controller")
+
+    def _empty_session_note(self) -> str:
+        """:data:`status_text.NO_ASSET_HINT` while the session holds nothing, else ``""``.
+
+        CONTRACT.md 10.22 made an empty session a rendered state, which removed the only thing
+        that used to write requirement 1's hint: the not-loaded refusal in :meth:`_apply_frame`.
+        The hint therefore comes from the session, and it is asked in the order the two answers
+        are most specific:
+
+        * the ``asset`` field of the frame reply that produced this frame -- dev4's half of
+          10.22 -- which is ``None`` with no resource in hand, the loaded path once there is
+          one, and ``""`` for a session holding generated content that has no file behind it.
+          Only ``None`` means "nothing to show", so an unnamed asset does not re-raise the hint;
+        * :meth:`_asset_state`, the documented facade query, for a frame source that does not
+          answer with ``asset`` at all (an injected renderer, a canvas draw handler returning a
+          bare number).  ``None`` there means the facade does not say, which is deliberately not
+          folded into "empty": a viewport must not tell a user to load a file when the answer is
+          simply unknown.
+
+        No error text is read here, and nothing is suppressed to make the line appear: the
+        failure fields stay exactly as :meth:`_apply_frame` left them.
+        """
+        reply = self._last_frame if isinstance(self._last_frame, dict) else {}
+        if "asset" in reply:
+            return "" if reply.get("asset") is not None else status_text.NO_ASSET_HINT
+        return "" if self._asset_state() is not False else status_text.NO_ASSET_HINT
 
     def _asset_state(self) -> Optional[bool]:
         """``True`` loaded, ``False`` nothing to draw, ``None`` the facade does not say.
@@ -1421,11 +1452,13 @@ class ViewportTab(QWidget):
         return self._frame_error
 
     def idle_note(self) -> str:
-        """The neutral reason nothing is on screen yet, "" once a frame has drawn.
+        """The neutral state line: what the session holds, not what the renderer did.
 
-        Kept apart from :meth:`frame_error` on purpose: an empty session has to be readable as
-        an empty session, and every consumer of ``frame_error`` treats a line there as a
-        renderer that failed.
+        Empty sessions keep :data:`status_text.NO_ASSET_HINT` even while they render the 4.3
+        background (CONTRACT.md 10.22 made the frame and the hint independent), and the line
+        goes back to ``""`` as soon as the session has content in it.  Kept apart from
+        :meth:`frame_error` on purpose: an empty session has to be readable as an empty session,
+        and every consumer of ``frame_error`` treats a line there as a renderer that failed.
         """
         return self._idle_note
 

@@ -180,12 +180,25 @@ CHILD_LIFETIME_S = 25.0
 #: platform, measured while phase 8 re-cut the timing gates.  A ceiling that is only a number
 #: cannot be judged on a slower box -- nobody can tell a 16x margin from a 1.2x one -- so the
 #: gates below name the measurement they sit above and print it, with the observed value,
-#: when they trip.
+#: when they trip.  Read these as roughly the standalone cost of one child.  ``setUpModule``
+#: fires all five together, and a contended run of the same five measured 4.17-4.26 s for the
+#: four children that only build a window and 4.94 s for the canvas child -- that is the box
+#: floor for a PySide process here, not a per-test cost -- which is why the written bounds
+#: below are the operative number and ``measured * CHILD_SLOWDOWN_NAMED`` only ever *raises* a
+#: ceiling, never lowers one: raising ``exit_environment`` from its measured 0.52 to the 4.17
+#: it costs in contention would lift its ceiling from 8 s to 16 s and let a child that hangs
+#: for a quarter of the suite budget pass.  That is why only ``launch_switches`` moved when its
+#: child changed in phase 9 (a 350 ms fixed settle window -- which lost the async decode on a
+#: cold cache, the real flake this round fixed -- then a poll until the load reaches a terminal
+#: phase) and ``canvas_loaded`` when the re-ask grew: they got measurably more work to do, so
+#: the recorded launch_switches figure went 2.52 -> 4.11 -> 4.26 s.  ``canvas_loaded`` stays at
+#: its written 4.49 even though it now costs 4.94 in contention, because a canvas teardown that
+#: genuinely needs 4.94 s is exactly the regression that bound is there to notice.
 CHILD_SECONDS_MEASURED = {
     "exit_environment": 0.52,
     "app_flag": 0.52,
     "exit_bare": 0.74,
-    "launch_switches": 4.01,
+    "launch_switches": 4.26,
     "canvas_loaded": 4.49,
 }
 #: How many times slower than that measurement a ceiling is willing to call a hang.  Used to
@@ -328,6 +341,21 @@ def _start_shared_children() -> None:
     for key in sorted(_CHILD_LAUNCHES):
         if key not in _CHILD_SLOTS:
             _start_child(key)
+
+
+def setUpModule() -> None:
+    """Give every runner the pre start that :func:`main` gives itself.
+
+    ``main`` is not the only way this suite runs: ``tests/selftest.py`` loads the module
+    through :mod:`unittest` and never calls it, so the registered children started one at a
+    time inside whichever test asked for them.  On the run this phase opened with that cost
+    7.1 s of serial waiting in :class:`TestProcessExitCodes` and 2.6 s more in the canvas
+    probe, while five interpreters that were going to run anyway sat idle behind every other
+    class.  The fixture is the setup half of CONTRACT.md section 10.8's "trim setup cost
+    rather than assertions" -- no assertion moved, no child was dropped, and every number the
+    gates read is still the child's own measured lifetime rather than a test's wait.
+    """
+    _start_shared_children()
 
 
 def _register_children() -> None:
@@ -534,6 +562,38 @@ def _probe_value(stdout: str, key: str) -> str:
     return ""
 
 
+def _parse_row(text: str) -> list:
+    """The inverse of :func:`_row_text`, for a parent reading its child's report.
+
+    A row the child could not measure comes back as an empty list, and
+    :func:`assert_gradient_rows` fails on that instead of skipping it: "none" on the wire has to
+    be a failed gate, because the startup frame this phase retired printed real rows.
+    """
+    parts = [part.strip() for part in str(text or "").split(",")]
+    if len(parts) < 3:
+        return []
+    try:
+        return [int(part) for part in parts[:3]]
+    except ValueError:
+        return []
+
+
+def _asset_name(reply) -> str:
+    """The ``asset`` field of a frame reply as a bare file name.
+
+    :func:`_asset_text` caps a path at 60 characters so a stdout line stays readable, and a
+    Windows asset path is longer than that, so a gate that has to *name* the asset reads its
+    basename instead.  ``"none"`` and ``"missing"`` pass through: they are the two answers a
+    loaded session must not give, and truncating them would hide the difference.
+    """
+    if not isinstance(reply, dict) or "asset" not in reply:
+        return "missing"
+    value = reply.get("asset")
+    if value is None:
+        return "none"
+    return os.path.basename(str(value).replace("\\", "/"))
+
+
 def _probe_fields(stdout: str, key: str) -> dict:
     """Parse a ``key name=value name=value`` probe line into a dict."""
     fields = {}
@@ -542,6 +602,35 @@ def _probe_fields(stdout: str, key: str) -> dict:
         if sep:
             fields[name] = value
     return fields
+
+
+def _asset_text(reply) -> str:
+    """One printable word for the ``asset`` field of a frame reply.
+
+    ``"none"`` is the empty session -- the value the controller publishes when it holds no
+    resource -- ``"missing"`` is a frame source that does not answer the field at all, and any
+    other word is the path the frame was drawn from.  The gate has to tell all three apart: the
+    first is what makes the viewport say "no asset loaded", the second sends it back to the
+    facade query, and a path is the state in which the sentence must be gone.
+    """
+    if not isinstance(reply, dict) or "asset" not in reply:
+        return "missing"
+    value = reply.get("asset")
+    return "none" if value is None else str(value)[:60]
+
+
+def _row_text(value) -> str:
+    """One RGB row as a printable triple ("189,195,199"), or ``"none"`` for no evidence.
+
+    A child process reports its picture on stdout, so the pixel gate needs a transport that
+    survives print/parse: comma separated keeps the row in one field for :func:`_probe_value`,
+    and ``"none"`` stays distinguishable from a real row -- ``"0,0,0"`` is the retired all
+    black startup frame, and it has to arrive as a row the tolerance can reject, not as absent
+    evidence the gate could read either way.
+    """
+    if not isinstance(value, (list, tuple)) or len(value) < 3:
+        return "none"
+    return ",".join(str(int(v)) for v in list(value)[:3])
 
 
 def _exit_noise_findings(stdout: str, marker: str = PROBE_MARKER,
@@ -1643,7 +1732,7 @@ class TestRealAssetLaunch(unittest.TestCase):
             _pump(1)
 
     def test_an_untouched_window_reads_as_an_empty_session(self):
-        """Ruling R10 against the real controller: the first screen must not claim failure.
+        """Ruling R10 plus CONTRACT.md 10.22 against the real controller.
 
         ``launch_once([])`` is the mandated startup -- a window, the real controller, no
         asset handed to it.  Every line of that window used to say
@@ -1652,6 +1741,13 @@ class TestRealAssetLaunch(unittest.TestCase):
         reported message log, the tab's own error field and the exit report all have to
         agree that nothing is loaded, and the tab has to stay ready to draw the moment
         something is.
+
+        10.22 added the other half, and the two halves only coexist because of where each
+        sentence now comes from: the window *draws* requirement 4.3's gradient and still
+        says nothing is loaded, because the statement is read from the session (the frame
+        reply's ``asset`` field) instead of from a refusal.  So this case gates a frame and
+        its pixels and the hint together, and an empty ``frame_error`` alongside them --
+        which is the proof the hint was not bought by suppressing a failure.
         """
         info = self.launch([])
         window = info["window"]
@@ -1663,9 +1759,18 @@ class TestRealAssetLaunch(unittest.TestCase):
         _pump(3)
         snap = tab.snapshot()
         self.assertEqual(tab.frame_error(), "", snap)
+        self.assertEqual(snap["frame_error"], "", snap)
         self.assertEqual(tab.idle_note(), status_text.NO_ASSET_HINT, snap)
         self.assertEqual(snap["idle_note"], status_text.NO_ASSET_HINT, snap)
-        self.assertEqual(snap["frames"], 0, snap)
+        # 10.22: the empty session is a renderable state, so a frame landed and reached the
+        # widget.  Where it came from is recorded too: the documented target door.
+        self.assertGreaterEqual(snap["frames"], 1, snap)
+        self.assertGreaterEqual(snap["presented"], 1, snap)
+        self.assertEqual(tab.frame_source(), "render_to_target", snap)
+        # The reply itself is the source of the sentence above: ``asset`` is the session
+        # state dev4 publishes, and ``None`` is the only value that means "nothing loaded".
+        self.assertIsNone(snap["frame"].get("asset"), snap)
+        assert_gradient_rows(self, snap["pixels"], "untouched window")
         messages = list(window.status_messages())
         joined = " | ".join(messages)
         self.assertNotIn(status_text.RENDER_FAILED, joined, messages)
@@ -3189,6 +3294,45 @@ def gradient_pixels(height: int = 24, width: int = 16):
     return image
 
 
+def assert_gradient_rows(case, pixels, label=""):
+    """Gate requirement 4.3's two endpoints on a frame reply's ``pixels`` block.
+
+    :meth:`atreeviewer.ui.viewport_tab.ViewportTab.snapshot` republishes the readback the frame
+    source measured (``atreeviewer/cli/controller.py::_frame_stats``), which is the only pixel
+    evidence an in-process ui gate gets from a real session.  The rule is dev2's tolerance style
+    restated for a dict instead of a buffer: the top row within :data:`GRADIENT_CHANNEL_TOLERANCE`
+    per channel of ``#bdc3c7``, the bottom row of ``#2c3e50``, and the two rows at least
+    :data:`GRADIENT_MIN_SPAN` apart in summed channel distance.  That last clause is what makes
+    this a gradient gate rather than a colour gate: the all black startup frame this phase
+    retired is 11.2 away from the top endpoint and 189 from the bottom one, and a flat fill of
+    either colour fails the span.
+
+    A block without rows is a failure, never a skip: 10.23 forbids a gate that quietly stops
+    measuring, and a frame that will not report its pixels has not been shown to draw anything.
+    """
+    case.assertTrue(isinstance(pixels, dict) and bool(pixels),
+                    "%s: the frame reply carries no pixel block: %r" % (label, pixels))
+    rows = {}
+    for key, want in (("top_row_rgb", GRADIENT_TOP_RGB),
+                      ("bottom_row_rgb", GRADIENT_BOTTOM_RGB)):
+        case.assertIn(key, pixels, "%s: pixel block names %r" % (label, sorted(pixels)))
+        got = [int(value) for value in list(pixels[key])[:3]]
+        rows[key] = got
+        drift = [abs(a - b) for a, b in zip(got, want)]
+        case.assertTrue(all(one <= GRADIENT_CHANNEL_TOLERANCE for one in drift),
+                        "%s: the %s row of the viewport is %r, %r away from requirement 4.3's "
+                        "%r (tolerance %d per channel)" % (label, key, got, drift, want,
+                                                           GRADIENT_CHANNEL_TOLERANCE))
+    span = float(sum(abs(a - b) for a, b in
+                     zip(rows["top_row_rgb"], rows["bottom_row_rgb"])))
+    case.assertGreaterEqual(span, GRADIENT_MIN_SPAN,
+                            "%s: the viewport frame is flat: top %r and bottom %r are %r apart, "
+                            "and a uniform fill is the accident this gate exists to catch"
+                            % (label, rows["top_row_rgb"], rows["bottom_row_rgb"],
+                               round(span, 1)))
+    return span
+
+
 class _LateRenderer(object):
     """A frame source that says no a fixed number of times, then draws.
 
@@ -3606,18 +3750,40 @@ def child_loaded_session(asset: str = "") -> int:
     print("tab_visible", bool(tab and tab.isVisible()))
     print("pump_visible", bool(tab and tab.pump_active()))
     print("pump_idle", bool(tab and tab.is_idle()))
+    if tab is not None:
+        # Bounded wait rather than a fixed sleep: the ask 10.20 opens is discharged the moment a
+        # frame lands, so waiting for the debt to close makes the empty-session reading below a
+        # property of the build instead of a coincidence of scheduling.  FIRST_FRAME_ATTEMPTS
+        # caps the asks, so this always leaves; what it must leave with is the parent's gate.
+        deadline = time.perf_counter() + 0.6
+        while time.perf_counter() < deadline:
+            _settle_pump(qt, 20.0)
+            if not int((tab.base_frame_state() or {}).get("owed") or 0):
+                break
     print("empty_frames", -1 if tab is None else int(tab.frame_count()))
     print("empty_debt", -1 if tab is None else
           int((tab.base_frame_state() or {}).get("owed") or 0))
+    print("empty_word", "none" if tab is None else
+          str((tab.base_frame_state() or {}).get("settled") or "open"))
+    print("empty_presented", -1 if tab is None else int(tab.presented_frames()))
     # Ruling R10 on a real launch: the empty session is a state, so the tab reports it in
     # its own field and leaves the failure field empty.  Before that ruling the only reason
     # the pump was standing down below was a bogus "render failed", which is why the wording
-    # and the pump are now proven separately.  ``empty_debt`` is the 10.22 half of the same
-    # story: MainWindow attaches the canvas when the window is shown, so an empty session is
-    # already OWED a frame at this point -- the zero in ``empty_frames`` is a frame that has
-    # not landed yet, not a state that is allowed to stay blank.
+    # and the pump are now proven separately.  The two rows and ``empty_asset`` are the 10.22
+    # half: the debt above is closed by a presentation, and the picture that presentation put
+    # on the widget is requirement 4.3's gradient, which is what the hint is now read beside.
     print("empty_error", (tab.frame_error() or "none") if tab is not None else "no tab")
     print("empty_note", (tab.idle_note() or "none") if tab is not None else "no tab")
+    if tab is not None:
+        early = tab.snapshot()
+        early_pixels = early.get("pixels") or {}
+        print("empty_asset", _asset_text(early.get("frame")))
+        print("empty_pixels_top", _row_text(early_pixels.get("top_row_rgb")))
+        print("empty_pixels_bottom", _row_text(early_pixels.get("bottom_row_rgb")))
+    else:
+        print("empty_asset no-tab")
+        print("empty_pixels_top none")
+        print("empty_pixels_bottom none")
     if tab is not None:
         # "An idle empty window must not keep asking the GPU for work" is the pump's idle
         # budget doing its job, not a render failure doing it.  The budget is driven to zero
@@ -3629,6 +3795,11 @@ def child_loaded_session(asset: str = "") -> int:
         print("idle_after_idle", bool(tab.is_idle()))
         print("frames_after_idle", int(tab.frame_count()))
         print("error_after_idle", tab.frame_error() or "none")
+        # A second sample of the same halted pump, because the honest statement of "then
+        # stops" is that nothing arrives afterwards -- not that the count matched a reading
+        # taken before the frame had its chance to land, which is a race with the scheduler.
+        _settle_pump(qt, 90.0)
+        print("frames_after_idle_again", int(tab.frame_count()))
         tab.set_idle_ms(DEFAULT_IDLE_MS)
     canvas = tab.ensure_render_canvas() if tab is not None else None
     print("canvas_widget", canvas is not None)
@@ -3669,6 +3840,20 @@ def child_loaded_session(asset: str = "") -> int:
         print("target_note", str(closed.get("note") or "none").replace("\n", " ")[:140])
         print("target_error", tab.frame_error() or "none")
         print("target_route", str(tab.canvas_route() or "none"))
+        # The 10.22 evidence, absolute rather than a delta, so the parent can gate the
+        # presentation without knowing when the shell landed it.  ``target_asset`` is the reply
+        # field the "no asset loaded" sentence is now read from, and the two rows are the
+        # picture: an empty session that draws requirement 4.3's background shows them, and a
+        # frame source that publishes no readback shows "none" (which the parent fails on).
+        totals = tab.snapshot()
+        print("target_presented_total", int(tab.presented_frames()))
+        print("target_asks_total", int(tab.frame_requests()))
+        print("target_frames_total", int(totals.get("frames") or 0))
+        print("target_idle_note", (tab.idle_note() or "none").replace("\n", " ")[:80])
+        print("target_asset", _asset_text(totals.get("frame")))
+        block = totals.get("pixels") or {}
+        print("target_pixels_top", _row_text(block.get("top_row_rgb")))
+        print("target_pixels_bottom", _row_text(block.get("bottom_row_rgb")))
         physical = tab.physical_size()
         try:
             print("target_physical", [int(physical[0]), int(physical[1])])
@@ -3740,6 +3925,12 @@ def child_loaded_session(asset: str = "") -> int:
               "x".join(str(int(d)) for d in snap["presented_shape"]) or "none")
         print("size", "%ix%i" % tuple(int(d) for d in snap["size"]))
         print("pixels", _clean_pixels(snap["pixels"]))
+        # The residue gate: this is the same tab that had to say "no asset loaded" while the
+        # session was empty, and the frame below is drawn from a loaded asset with geometry in
+        # it, so the sentence has to be gone.  It is printed here rather than inferred from the
+        # status bar because the bar also carries the asset name and the node count.
+        print("loaded_note", (tab.idle_note() or "none").replace("\n", " ")[:80])
+        print("loaded_asset", _asset_name(snap.get("frame")))
         print("camera_path", tab.camera_path() or "none")
         print("channel", tab.channel())
         print("overlay_text", snap["overlay"]["text"].replace("\n", " | "))
@@ -4091,31 +4282,34 @@ class TestCanvasLifetimeProbe(unittest.TestCase):
         return _child('canvas_loaded')
 
     def test_offscreen_launch_with_canvas_exits_clean(self):
-        """A launch owns a canvas, says what it is doing, and renders before it stands down.
+        """A launch owns a canvas, draws the empty session, says so, and stands down.
 
         The viewport exists from startup, so a window with nothing loaded still has a
         real canvas widget that has to be released before the process leaves (section
         9.2).  Ruling R10 split what that proof rests on: an empty session is a *state*, so
         the pump is no longer stopped by a fake failure -- it stands down on its own idle
         budget, and the tab has to stay ready to draw the first real frame without anybody
-        re-arming it.  CONTRACT.md 10.22 then said what an empty session has to *draw*: once a
-        target is attached it owes one frame, and the ruled shape is "renders the gradient,
-        then stops", not "is refused".  So this gate is split the way the ruling is.  The
-        empty window already OWES the frame before this probe mounts anything (MainWindow
-        attaches the canvas as the window comes up, which is what ``empty_debt`` reads), so the
-        zero in ``empty_frames`` is a frame that has not landed, not a state allowed to stay
-        blank -- and it is reported, not gated.  What is asserted outright is the half the ui
-        owns: it asks, the debt closes instead of sitting open, it closes inside
-        ``FIRST_FRAME_ATTEMPTS``, the closure is not worded as a failed render, and the pump
-        then halts on the idle budget without asking again.  Whether the frame lands is the
-        controller's half, so the settled state and the presented count are read and reported:
-        a refusal prints which side is missing, and TestFirstFrameObligation's
-        :meth:`test_an_empty_session_presents_the_gradient_then_stands_down` is what pins the
-        gradient itself without waiting on a GPU device.  With the asset
-        present the loaded child below goes through exactly that state on its way to a real
-        frame (it shows the window before it loads anything), so CONTRACT.md section 10.8's ui
-        budget is not spent on a second interpreter for the same evidence; without it that
-        child is skipped and this one runs the probe on its own.
+        re-arming it.  CONTRACT.md 10.22 then closed the remaining gap, and both of its halves
+        are gated here rather than reported: a launched empty session has to *draw* the frame it
+        owes (settled as "presented", never as "refused"), and the picture it draws has to be
+        requirement 4.3's gradient, which is read off the frame reply's own pixel rows.  The
+        startup frame is now also the thing that carries requirement 1's sentence -- the hint is
+        derived from the session state in that same reply -- so the gate reads the frame, the
+        hint and an empty failure field together, which is what proves the hint was not bought by
+        reporting a failure that no longer happens.
+
+        Only the ask itself is reported instead of asserted: MainWindow attaches the canvas as
+        the window comes up, so ``empty_debt`` may already read zero because the shell both asked
+        and landed the frame, and that is the same outcome as a still open debt seen a tick
+        earlier.  What is pinned outright is that between the two readings at least one ask
+        happened, that the ask is bounded by ``FIRST_FRAME_ATTEMPTS``, that it closes without a
+        failure word, and that the pump then goes quiet and stays quiet.  TestFirstFrameObligation's
+        :meth:`test_an_empty_session_presents_the_gradient_then_stands_down` keeps the same rule
+        without a GPU device; this is the version that runs against a real controller on a real
+        window.  With the asset present the loaded child below goes through exactly that state on
+        its way to a real frame (it shows the window before it loads anything), so CONTRACT.md
+        section 10.8's ui budget is not spent on a second interpreter for the same evidence;
+        without it that child is skipped and this one runs the probe on its own.
         """
         result = (self._loaded_probe() if _has_asset() else _child('canvas_empty'))
         out = result.stdout
@@ -4127,46 +4321,49 @@ class TestCanvasLifetimeProbe(unittest.TestCase):
         self.assertEqual(_probe_value(out, "error_after_idle"), "none", out)
         self.assertEqual(_probe_value(out, "empty_note"),
                          status_text.NO_ASSET_HINT, out)
-        # What CONTRACT.md 10.22 says a launched empty session looks like: the shell has
-        # already armed the ask on its own (``empty_debt`` is one before this probe mounts
-        # anything, because MainWindow attaches the canvas when the window is shown), and the
-        # pump then stands down without producing more frames.  The frame count itself is not
-        # the requirement and is not gated as one: it reads 0 in a build whose frame source
-        # refuses an empty session and 1 in a build that hands over the background pass, so the
-        # gate reports which of the two it saw instead of freezing the pre-10.22 accident --
-        # that inversion is exactly what this phase was raised to remove.  What is pinned is the
-        # "then stops" half: no frame appears after the idle stand-down.
-        self.assertGreaterEqual(int(_probe_value(out, "empty_debt")), 1, out)
-        self.assertEqual(_probe_value(out, "frames_after_idle"),
-                         _probe_value(out, "empty_frames"), out)
-        # The ruled empty session, on the launch that owns a real target.
-        self.assertIn(_probe_value(out, "target_settled"), ("presented", "refused"), out)
+        # CONTRACT.md 10.22, on the launch that really owns a target: the child waits (bounded,
+        # by FIRST_FRAME_ATTEMPTS) for the debt the shell opened to settle, so what follows is the
+        # build's behaviour and not a race against the scheduler.  An empty session draws.
+        self.assertEqual(_probe_value(out, "empty_word"), "presented", out)
+        self.assertGreaterEqual(int(_probe_value(out, "empty_frames")), 1, out)
+        self.assertGreaterEqual(int(_probe_value(out, "empty_presented")), 1, out)
+        self.assertEqual(_probe_value(out, "empty_debt"), "0", out)
+        self.assertEqual(_probe_value(out, "empty_asset"), "none", out)
+        assert_gradient_rows(self, {
+            "top_row_rgb": _parse_row(_probe_value(out, "empty_pixels_top")),
+            "bottom_row_rgb": _parse_row(_probe_value(out, "empty_pixels_bottom")),
+        }, "launched empty window")
+        # "Then stops": no frame arrives after the halted pump, and the count the halt was read
+        # at is the count a second later.  The frame itself is not in that pair, because it had
+        # already landed -- the gate above owns it.
+        self.assertEqual(_probe_value(out, "frames_after_idle_again"),
+                         _probe_value(out, "frames_after_idle"), out)
+        self.assertGreaterEqual(int(_probe_value(out, "frames_after_idle")),
+                                int(_probe_value(out, "empty_frames")), out)
+        # The same settled state read through the door this probe owns, after it mounted its own
+        # target: asked, closed by a presentation, bounded, and not worded as a broken render.
+        self.assertEqual(_probe_value(out, "target_settled"), "presented", out)
         self.assertIn("canvas attached", _probe_value(out, "target_reason"), out)
-        # The ask is not left to the forced door below: a shown empty window asks for its
-        # frame by itself, and the bound on that ask is what keeps the pump from spinning.
-        self.assertGreaterEqual(int(_probe_value(out, "target_asks_before")), 1, out)
+        self.assertGreaterEqual(int(_probe_value(out, "target_asks_total")), 1, out)
         self.assertLessEqual(int(_probe_value(out, "target_asks_before")),
                              FIRST_FRAME_ATTEMPTS, out)
         self.assertLessEqual(int(_probe_value(out, "target_asks_after")),
                              FIRST_FRAME_ATTEMPTS + 2, out)
+        self.assertLessEqual(int(_probe_value(out, "target_asks_total")),
+                             2 * FIRST_FRAME_ATTEMPTS + 2, out)
+        self.assertGreaterEqual(int(_probe_value(out, "target_presented_total")), 1, out)
         self.assertEqual(_probe_value(out, "target_owed_after"), "0", out)
-        self.assertLessEqual(int(_probe_value(out, "target_unmet")), 1, out)
+        self.assertEqual(_probe_value(out, "target_unmet"), "0", out)
         self.assertEqual(_probe_value(out, "target_error"), "none", out)
+        self.assertEqual(_probe_value(out, "target_asset"), "none", out)
+        self.assertEqual(_probe_value(out, "target_idle_note"),
+                         status_text.NO_ASSET_HINT, out)
+        assert_gradient_rows(self, {
+            "top_row_rgb": _parse_row(_probe_value(out, "target_pixels_top")),
+            "bottom_row_rgb": _parse_row(_probe_value(out, "target_pixels_bottom")),
+        }, "launched empty session, probe target")
         self.assertIn("target_pump_after_idle False", out, out)
         self.assertEqual(_probe_value(out, "target_asks_quiet"), "0", out)
-        presented = int(_probe_value(out, "target_presented"))
-        if _probe_value(out, "target_settled") == "refused":
-            # The ui did its job and the frame still did not land, so name the missing half
-            # instead of relaxing the gate: 10.22 puts the background pass of an empty session
-            # in the controller's frame source (dev4's side this phase), and the pixel proof of
-            # the requirement lives in TestFirstFrameObligation's
-            # :meth:`test_an_empty_session_presents_the_gradient_then_stands_down`.
-            print("blocked(10.22): the launched empty session asked %s times and was refused "
-                  "(%s), so the gradient at startup waits on the controller half"
-                  % (_probe_value(out, "target_asks_before"),
-                     _probe_value(out, "target_note")))
-        else:
-            self.assertGreaterEqual(presented, 1, out)
 
     @unittest.skipUnless(_has_asset(), "self test asset is not checked out")
     def test_canvas_with_real_asset_exits_clean(self):
@@ -4406,6 +4603,14 @@ class TestCanvasLifetimeProbe(unittest.TestCase):
         self.assertTrue(_pixels_have_content(pixels),
                         "pixel block carries no evidence of a drawn frame: %r"
                         % sorted(pixels))
+        # CONTRACT.md 10.22's other edge, on the same launch: the sentence that was correct while
+        # the session was empty must not outlive the empty session.  ``loaded_asset`` is the
+        # reply's own field, so the tab is being read against the state that changed -- the name
+        # of the asset the frame below was drawn from -- rather than against a word the shell set
+        # once and never took back.
+        self.assertEqual(_probe_value(out, "loaded_note"), "none", out)
+        self.assertEqual(_probe_value(out, "loaded_asset"),
+                         os.path.basename(_ASSET), out)
         # The overlay reports the same frame the tab counted, and names the channel.
         channel = _probe_value(out, "channel")
         overlay = _probe_value(out, "overlay_text")
@@ -4426,14 +4631,35 @@ class TestCanvasLifetimeProbe(unittest.TestCase):
 _LOAD_SENTINEL = "forwarded_switch_probe.atree"
 
 
+#: How the forwarded switch child decides it is done: it watches the ``--load`` it forwarded
+#: reach a terminal phase and closes on the first event loop turn that reports one.  A fixed
+#: wall clock window cannot carry this gate.  ``app.UNATTENDED_EXIT_MS`` is 350 ms, sized for a
+#: launch that draws nothing, and since CONTRACT.md 10.22 a bare launch builds a device and
+#: presents a frame before the asset arrives -- so the clock ended the run while the worker was
+#: still decoding (measured standing alone with a 1200 ms window: ``load_phase running``,
+#: ``graph_nodes 0``).  The product's documented auto exit stays as the backstop at
+#: ``app.AUTO_EXIT_MAX_MS`` (5000 ms; section 10.7 gives a GUI child 15 s), so the child still
+#: closes itself with nobody nudging it, but the report is taken when the state the gate asks
+#: about is true.  A load that settles -- the normal case -- closes sooner than any of those
+#: windows, which is why this is not a costlier gate, only a deterministic one.
+_SWITCH_CHILD_POLL_MS = 100
+_SWITCH_CHILD_POLL_LIMIT = 45
+_SWITCH_CHILD_EXIT_MS = str(app_module.AUTO_EXIT_MAX_MS)
+#: :meth:`atreeviewer.ui.main_window.MainWindow` load phases that mean the worker is finished.
+#: Anything else (``running``, or no phase yet) keeps the child waiting.
+_SWITCH_CHILD_TERMINAL_PHASES = ("ready", "failed", "abandoned")
+
+
 def child_launch_switches(asset: str) -> int:
     """Child body of the real launch: what ``python -m atreeviewer`` hands over.
 
     Runs dev4's module entry inside a fresh interpreter, with ``atreeviewer.app``'s
     window factory observed rather than replaced, so the numbers below are what the
-    shell was asked for and what the widget actually became.  The window is closed by
-    the documented unattended auto exit, which is also where the report is taken, so the
-    size is read after ``show()`` and a real event loop turn -- not from the argument.
+    shell was asked for and what the widget actually became.  The report is taken on a
+    real event loop turn -- never from the argument -- either when the forwarded
+    ``--load`` reaches a terminal phase or when the documented unattended auto exit
+    closes the window, whichever comes first; the poll count is printed so the parent can
+    see the loop actually turned.
     """
     import atreeviewer.__main__ as entry_module
 
@@ -4447,8 +4673,14 @@ def child_launch_switches(asset: str) -> int:
         window = real_make(controller, width, height, title, settings)
         seen["made"] = (window.width(), window.height())
         closer = window.close
+        state = {"polls": 0, "reported": False}
 
         def note_close():
+            if state["reported"]:
+                # The auto exit timer can still fire behind a poll close: the report is
+                # the child's answer to this gate, so it is printed once.
+                return closer()
+            state["reported"] = True
             snap = window.snapshot()
             load = snap.get("load") or {}
             print("asked", seen.get("asked"))
@@ -4459,14 +4691,26 @@ def child_launch_switches(asset: str) -> int:
             print("load_error", (load.get("error") or "none")[:120])
             print("loaded_path", os.path.basename(str(snap.get("path") or "")) or "none")
             print("graph_nodes", int((snap.get("graph") or {}).get("nodes") or 0))
+            print("settle_polls", state["polls"])
             sys.stdout.flush()
             return closer()
 
+        def poll():
+            state["polls"] += 1
+            phase = str((window.snapshot().get("load") or {}).get("phase") or "none")
+            if (phase in _SWITCH_CHILD_TERMINAL_PHASES
+                    or state["polls"] >= _SWITCH_CHILD_POLL_LIMIT):
+                note_close()
+                return
+            QTimer.singleShot(_SWITCH_CHILD_POLL_MS, poll)
+
         window.close = note_close
+        QTimer.singleShot(_SWITCH_CHILD_POLL_MS, poll)
         return window
 
     app_module.make_window = spy
-    argv = ["--width", "1024", "--height", "640", "--load",
+    argv = ["--width", "1024", "--height", "640",
+            "--exit-after", _SWITCH_CHILD_EXIT_MS, "--load",
             asset or _LOAD_SENTINEL]
     code = entry_module.main(argv)
     print("entry_code", int(code))
@@ -4634,7 +4878,13 @@ class TestProcessExitCodes(unittest.TestCase):
         (1024x640, neither the parser default nor 1280x800), and the assertions are on
         the shell's own report of the widget at close time.  The ``--load`` value is
         asserted through the same report: the asset it names is what the background load
-        ended up adopting.
+        ended up adopting.  That claim cannot sit on a stopwatch, so the child waits for the
+        load it forwarded to reach a terminal phase (see :data:`_SWITCH_CHILD_EXIT_MS`): a
+        fixed window -- 350 ms, or the 1200 ms that replaced it in this phase -- ends on a
+        still running worker on a cold or loaded box, which is a timing flake rather than a
+        product finding.  The two assertions below are the consequence: the phase the report
+        carries is terminal, and the poll count proves the event loop turned on its own before
+        the close.
         """
         result = _child('launch_switches')
         out = result.stdout
@@ -4653,6 +4903,15 @@ class TestProcessExitCodes(unittest.TestCase):
                             "a default size cannot prove the switches were forwarded")
         self.assertEqual(_probe_value(out, "load_mode"), "async",
                          "the launch entry does not load in the background: %s" % out)
+        polls = _probe_value(out, "settle_polls")
+        self.assertTrue(polls.isdigit(),
+                        "the child reported without a poll count, so the close was not taken "
+                        "on a loop turn the probe watched: %r in %s" % (polls, out[-400:]))
+        self.assertGreaterEqual(int(polls), 1,
+                                "the child closed before its first poll: %s" % out[-400:])
+        self.assertIn(_probe_value(out, "load_phase"),
+                      _SWITCH_CHILD_TERMINAL_PHASES,
+                      "the report was taken on a load that had not settled: %s" % out[-500:])
         if _has_asset():
             self.assertEqual(_probe_value(out, "load_phase"), "ready", out)
             self.assertEqual(_probe_value(out, "loaded_path"),

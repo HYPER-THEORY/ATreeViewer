@@ -65,7 +65,9 @@ from atreeviewer.ui.material_editor import (  # noqa: E402
 from atreeviewer.ui.representation_picker import (  # noqa: E402
     RepresentationPicker, RepresentationPopup, default_choice,
 )
-from atreeviewer.ui.status_overlay import StatusOverlay  # noqa: E402
+from atreeviewer.ui.status_overlay import (  # noqa: E402
+    READOUT_SLACK, StatusOverlay, readout_device_rect,
+)
 from atreeviewer.ui.viewport_tab import FIRST_FRAME_ATTEMPTS, ViewportTab  # noqa: E402
 
 _TEST_ORG = "ATreeViewerSelfTest"
@@ -1383,14 +1385,52 @@ class _RefusingFacade:
         self.calls.append("dispose")
 
 
+class _SessionStateFacade:
+    """A frame source that answers CONTRACT.md 10.22 the way the merged controller does.
+
+    dev4's ``render``/``render_to_target`` replies now carry ``asset``: ``None`` when the session
+    holds no resource, the loaded path once it holds one, and ``""`` for content that exists in
+    the session but has no file behind it.  That field is what the viewport reads requirement 1's
+    sentence from now that an empty session draws instead of being refused, so all three shapes
+    need pinning apart -- and apart from a source that does not answer the field at all, which is
+    what :meth:`ViewportTab._asset_state` is the fallback for.
+
+    ``loaded`` is a sentinel rather than a default ``""`` because the facade probe has to be able
+    to report "this source has no such door": an attribute that exists and is empty answers
+    ``False``, an attribute that is absent answers nothing.
+    """
+
+    _NO_ANSWER = object()
+
+    def __init__(self, asset=None, *, ms: float = 4.0, loaded=_NO_ANSWER) -> None:
+        self.asset = asset
+        self.ms = float(ms)
+        self.calls: List[str] = []
+        if loaded is not self._NO_ANSWER:
+            self.loaded_path = loaded
+
+    def render_to_target(self, width: int, height: int) -> dict:
+        self.calls.append("render_to_target:%dx%d" % (int(width), int(height)))
+        return {"ms": self.ms,
+                "pixels": {"width": int(width), "height": int(height),
+                           "covered_pixels": 0, "coverage": 0.0},
+                "asset": self.asset}
+
+    def render(self, width: int, height: int) -> dict:
+        return self.render_to_target(width, height)
+
+
 class TestEmptySessionWording(unittest.TestCase):
     """Ruling R10: an empty session must read as empty, never as a failed render.
 
     The wording, the pump state and the ``render_failed`` signal all belong to the
     distinction, so each is pinned here: a not-loaded refusal sets ``idle_note`` and leaves
     ``frame_error`` empty and the signal silent, a real failure keeps the old line and stops
-    the pump, and a frame clears both.  ``status_text`` owns the strings so no second copy
-    can drift, which the last test in this class asserts.
+    the pump, and a frame clears both.  CONTRACT.md 10.22 moved where the neutral line comes
+    from, so the class now pins both shapes: the refusal (the only source there was) and a
+    frame that *succeeded* on a session holding nothing, which has to keep saying "no asset
+    loaded" from the reply's ``asset`` field while ``frame_error`` stays empty.  ``status_text``
+    owns the strings so no second copy can drift, which the last test in this class asserts.
     """
 
     NOT_LOADED = "no asset loaded, run 'load <path>' first"
@@ -1544,6 +1584,87 @@ class TestEmptySessionWording(unittest.TestCase):
         self.assertEqual(tab.frame_error(), "", tab.snapshot())
         self.assertEqual(tab.snapshot()["frames"], 1, tab.snapshot())
         self.assertEqual(tab.frame_source(), "render_to_target", tab.snapshot())
+
+    def test_a_drawn_empty_session_keeps_the_hint_and_still_has_no_error(self):
+        """CONTRACT.md 10.22 and requirement 1 together, on a frame that succeeded.
+
+        Before the ruling the sentence arrived with a refusal, so a build that draws the
+        background silently lost it.  This is the gate that keeps both halves true without
+        faking either: one frame counted, ``frame_error`` still empty, no ``render_failed``
+        emitted, and the hint standing in the neutral field because the reply said ``asset`` is
+        ``None``.
+        """
+        facade = _SessionStateFacade(asset=None)
+        tab = self._tab(facade)
+        signals: list = []
+        tab.render_failed.connect(lambda text: signals.append(text))
+        tab.step(1)
+        snap = tab.snapshot()
+        self.assertEqual(snap["frames"], 1, snap)
+        self.assertEqual(tab.frame_error(), "", snap)
+        self.assertEqual(snap["frame"].get("asset"), None, snap)
+        self.assertEqual(tab.idle_note(), status_text.NO_ASSET_HINT, snap)
+        self.assertEqual(snap["idle_note"], status_text.NO_ASSET_HINT, snap)
+        self.assertNotIn(status_text.RENDER_FAILED, tab.idle_note(), snap)
+        self.assertNotIn("failed", tab.idle_note(), snap)
+        self.assertEqual(signals, [], snap)
+
+    def test_the_hint_leaves_when_the_reply_names_an_asset(self):
+        """No residue: the sentence is session state, so an asset retires it."""
+        tab = self._tab(_SessionStateFacade(asset="C:/data/a.atree"))
+        tab.step(1)
+        snap = tab.snapshot()
+        self.assertEqual(snap["frames"], 1, snap)
+        self.assertEqual(tab.idle_note(), "", snap)
+        self.assertEqual(snap["idle_note"], "", snap)
+
+    def test_content_without_a_file_is_not_reported_as_an_empty_session(self):
+        """``asset`` is ``""`` for generated content, which is not "nothing loaded".
+
+        Folding the two together would tell a user who has something on screen to go and load a
+        file, so only ``None`` raises the hint.  The distinction is exactly the one a bare
+        ``if not asset`` would erase, which is why it gets its own case.
+        """
+        tab = self._tab(_SessionStateFacade(asset=""))
+        tab.step(1)
+        snap = tab.snapshot()
+        self.assertEqual(snap["frames"], 1, snap)
+        self.assertEqual(tab.idle_note(), "", snap)
+
+    def test_a_source_omitting_the_field_is_asked_of_the_facade_instead(self):
+        """The fallback, in both directions: an empty session says so, an unknown one says nothing.
+
+        :class:`_RefusingFacade` above already covers the refusal that used to be the only source
+        of the sentence; this pins the other path, a frame that succeeds on a source that answers
+        no ``asset`` field.  A facade that reports nothing loaded has to keep the hint, and a
+        facade that does not answer the question at all must not put the hint up: telling somebody
+        to load a file because the ui could not read a field is its own wrong claim.
+        """
+        class _BareReply:
+            """A frame source that replies with the contract's other shape: milliseconds only."""
+
+            def __init__(self, loaded=_SessionStateFacade._NO_ANSWER) -> None:
+                self.calls: List[str] = []
+                # The sentinel, not None: an accessor that exists and answers None is the facade
+                # saying "nothing loaded", while no accessor at all is the facade not speaking.
+                if loaded is not _SessionStateFacade._NO_ANSWER:
+                    self.loaded_path = loaded
+
+            def render_to_target(self, width: int, height: int) -> float:
+                self.calls.append("render_to_target")
+                return 5.0
+
+        empty = self._tab(_BareReply(loaded=None))
+        empty.step(1)
+        self.assertEqual(empty.snapshot()["frames"], 1, empty.snapshot())
+        self.assertIs(False, empty._asset_state(), empty.snapshot())
+        self.assertEqual(empty.idle_note(), status_text.NO_ASSET_HINT, empty.snapshot())
+
+        silent = self._tab(_BareReply())
+        silent.step(1)
+        self.assertEqual(silent.snapshot()["frames"], 1, silent.snapshot())
+        self.assertIsNone(silent._asset_state(), silent.snapshot())
+        self.assertEqual(silent.idle_note(), "", silent.snapshot())
 
     def test_fallback_strings_are_one_line_ascii_and_distinct(self):
         strings = status_text.fallback_strings()
@@ -3054,6 +3175,279 @@ class TestStatusOverlay(unittest.TestCase):
         self.assertLess(overlay.overlay_geometry()["y"], host.height() // 2)
         _destroy(overlay)
         _destroy(host)
+
+
+# ---------------------------------------------------------------------------
+# the band the pixel baseline may leave out
+# ---------------------------------------------------------------------------
+
+class TestHudReadoutMask(unittest.TestCase):
+    """The frame-time row of the HUD: the one band ``tools/visual_acceptance.py`` excludes.
+
+    A baseline comparison of a viewport grab has to ignore the ``RENDER x.xx ms`` line and nothing
+    else, because that line prints a measurement of the machine: the shipped archive was written at
+    ``73.59 ms`` and a later run of the same build on the same desktop read ``0.26 ms``, which moved
+    0.338 per cent of the picture against a 0.200 per cent ceiling.  The tool cannot be imported
+    here (``tests/test_static_checks.py`` keeps the desktop tool out of the self test), so what is
+    pinned is the geometry the tool is handed and the conversion it applies to it: the band has to
+    contain every pixel of the printed readout, must not touch a single pixel of the four fields
+    that share the card with it, and must be computed from the picture it is applied to rather than
+    from a rectangle anyone remembers.
+    """
+
+    def setUp(self):
+        # Every test here lays out real widgets, and a widget with no QApplication is a hard crash
+        # rather than a failure, so the app is taken before the first rectangle is asked for.
+        self.app = _app()
+
+    def _hud(self, width: int = 1280, height: int = 652, ms: float = 73.59):
+        """A laid out host with the full overlay: three lines and the control rows."""
+        host = QWidget()
+        host.resize(width, height)
+        overlay = StatusOverlay(host=host)
+        overlay.set_frame_ms(ms)
+        overlay.set_channel("detailed_normal")
+        overlay.set_idle(False)
+        overlay.set_item_count(291)
+        controls = overlay.enable_controls()
+        controls.set_backends(["auto", "opengl", "wgpu"], "auto")
+        controls.set_color_modes(["object", "vertex"], "object")
+        controls.set_layers(["lod", "cluster"], {"lod": True})
+        controls.idle_check.setChecked(True)
+        host.show()
+        _pump(8)
+        return host, overlay, controls
+
+    def _cleanup(self, host, overlay):
+        _destroy(overlay)
+        _destroy(host)
+
+    def _rect_of(self, widget, ref):
+        corner = widget.mapTo(ref, QPoint(0, 0))
+        return {"x": int(corner.x()), "y": int(corner.y()),
+                "width": int(widget.width()), "height": int(widget.height())}
+
+    def _device(self, geometry, rect, image_w: int, image_h: int) -> dict:
+        """A field rect of the same report, converted the way the baseline converts the band."""
+        return readout_device_rect(dict(geometry, row=rect), image_w, image_h)
+
+    def test_the_band_contains_the_line_it_claims_to_cover(self):
+        host, overlay, controls = self._hud()
+        try:
+            geometry = overlay.readout_geometry(host)
+            self.assertTrue(geometry.get("row"), geometry)
+            self.assertTrue(geometry["text"].startswith("RENDER"), geometry)
+            self.assertIn("73.59", geometry["text"], geometry)
+            row = geometry["row"]
+            label = geometry["label"]
+            self.assertLessEqual(row["x"], label["x"], geometry)
+            self.assertLessEqual(row["y"], label["y"], geometry)
+            self.assertGreaterEqual(row["x"] + row["width"],
+                                    label["x"] + label["width"], geometry)
+            self.assertGreaterEqual(row["y"] + row["height"],
+                                    label["y"] + label["height"], geometry)
+            # The band is one text row of the card, not the card: the shipped card is 155 px of
+            # fields that stay compared, and a band half as tall as it is still a single line.
+            card = geometry["card"]
+            self.assertLess(row["height"], card["height"] // 2, geometry)
+            self.assertLess(row["width"], host.width() // 4, geometry)
+            self.assertLessEqual(card["y"], row["y"], geometry)
+            self.assertGreaterEqual(card["y"] + card["height"],
+                                    row["y"] + row["height"], geometry)
+        finally:
+            self._cleanup(host, overlay)
+
+    def test_the_band_leaves_every_other_hud_field_out(self):
+        """Channel, idle line and the four controls: none of them may fall in the band.
+
+        Checked twice, because the baseline works in device pixels: once on the reported logical
+        rectangles and once on the rectangles after the conversion, which is the shape that is
+        actually excluded from the comparison.
+        """
+        host, overlay, controls = self._hud()
+        try:
+            geometry = overlay.readout_geometry(host)
+            row = geometry["row"]
+            image_w, image_h = 2240, 1141
+            band = readout_device_rect(geometry, image_w, image_h)
+            self.assertTrue(band, geometry)
+            fields = {"channel": overlay.channel_label,
+                      "idle": overlay.state_label,
+                      "backend": controls.backend_combo,
+                      "color mode": controls.mode_combo,
+                      "debug layers": controls.layers_button,
+                      "stop when still": controls.idle_check}
+            for name, widget in fields.items():
+                rect = self._rect_of(widget, host)
+                vertical_overlap = not (rect["y"] + rect["height"] <= row["y"]
+                                        or row["y"] + row["height"] <= rect["y"])
+                self.assertFalse(vertical_overlap,
+                                 "the masked band sits on the %s row: band %r, %s %r"
+                                 % (name, row, name, rect))
+                self.assertTrue(widget.isVisible(), name)
+                device = self._device(geometry, rect, image_w, image_h)
+                self.assertTrue(device, (name, rect, geometry))
+                disjoint = device["y1"] <= band["y0"] or band["y1"] <= device["y0"]
+                self.assertFalse(not disjoint,
+                                 "the device band covers the %s field: band %r, field %r"
+                                 % (name, band, device))
+        finally:
+            self._cleanup(host, overlay)
+
+    def test_the_band_covers_the_ink_the_readout_actually_paints(self):
+        """Pixel evidence, not rectangle arithmetic: the printed digits are inside it.
+
+        The overlay paints accent coloured text on a dark card.  Whatever is accent coloured
+        inside the readout label's own box has to fall inside the excluded band, and whatever is
+        accent coloured inside the channel label's box has to fall outside it -- so the proof is
+        about the pixels a comparison sees, and a band that drifted off the text would fail it.
+        """
+        from PySide6.QtGui import QColor, QImage
+        host, overlay, controls = self._hud(ms=179.21)
+        try:
+            geometry = overlay.readout_geometry(host)
+            image = host.grab().toImage().convertToFormat(QImage.Format_RGB888)
+            ratio = image.width() / float(max(1, host.width()))
+            self.assertGreaterEqual(ratio, 1.0, (image.width(), host.width()))
+            band = readout_device_rect(geometry, image.width(), image.height())
+            accent = QColor(theme_module.ACCENT)
+
+            def accent_pixels(box):
+                """Accent coloured pixels inside a device rectangle (x0, y0, x1, y1)."""
+                hits = 0
+                for y in range(box["y0"], box["y1"]):
+                    for x in range(box["x0"], box["x1"]):
+                        if x < 0 or y < 0 or x >= image.width() or y >= image.height():
+                            continue
+                        color = image.pixelColor(x, y)
+                        if (abs(color.red() - accent.red()) <= 24
+                                and abs(color.green() - accent.green()) <= 24
+                                and abs(color.blue() - accent.blue()) <= 24):
+                            hits += 1
+                return hits
+
+            def to_device(rect):
+                return self._device(geometry, rect, image.width(), image.height())
+
+            readout = to_device(self._rect_of(overlay.time_label, host))
+            channel = to_device(self._rect_of(overlay.channel_label, host))
+            self.assertTrue(readout, (geometry, self._rect_of(overlay.time_label, host)))
+            self.assertTrue(channel, (geometry, self._rect_of(overlay.channel_label, host)))
+            self.assertGreater(accent_pixels(readout), 40,
+                               "nothing was printed where the readout should be")
+            self.assertGreater(accent_pixels(channel), 40,
+                               "nothing was printed where the channel should be")
+            inside_band = (readout["x0"] >= band["x0"] and readout["x1"] <= band["x1"]
+                           and readout["y0"] >= band["y0"] and readout["y1"] <= band["y1"])
+            self.assertTrue(inside_band, (band, readout))
+            outside_band = channel["y1"] <= band["y0"] or channel["y0"] >= band["y1"]
+            self.assertTrue(outside_band, (band, channel))
+        finally:
+            self._cleanup(host, overlay)
+
+    def test_the_conversion_follows_the_picture_it_is_applied_to(self):
+        """Same geometry, three pictures: the band is a ratio away, not a constant.
+
+        The device pixel ratio of the desktop is not part of the answer this returns; the size of
+        the picture is, because that is what the comparison walks.  1280 logical pixels become
+        2240 in a grab at ratio 1.75, so the same row is 129 pixels wide in one picture and 226 in
+        the other, and a band that failed to scale would leave the digits outside it.
+        """
+        host, overlay, controls = self._hud()
+        try:
+            geometry = overlay.readout_geometry(host)
+            row = geometry["row"]
+            self.assertGreaterEqual(geometry["dpr"], 1.0, geometry)
+            at_ratio = readout_device_rect(geometry, 2240, 1141)
+            self.assertEqual(at_ratio["dpr"], geometry["dpr"], (at_ratio, geometry))
+            at_one = readout_device_rect(geometry, 1280, 652)
+            at_double = readout_device_rect(geometry, 2560, 1304)
+            self.assertEqual(at_one["x0"], row["x"], at_one)
+            self.assertEqual(at_one["x1"], row["x"] + row["width"], at_one)
+            self.assertEqual(at_one["ratio"], [1.0, 1.0], at_one)
+            self.assertEqual(at_ratio["ratio"], [1.75, 1.75], at_ratio)
+            self.assertLessEqual(at_ratio["x0"], int(row["x"] * 1.75), at_ratio)
+            self.assertGreaterEqual(at_ratio["x1"],
+                                    int((row["x"] + row["width"]) * 1.75), at_ratio)
+            self.assertGreater(at_ratio["pixels"], at_one["pixels"], (at_ratio, at_one))
+            self.assertGreater(at_double["pixels"], at_ratio["pixels"],
+                               (at_double, at_ratio))
+            self.assertEqual(at_double["pixels"], row["width"] * 2 * (row["height"] * 2),
+                             at_double)
+        finally:
+            self._cleanup(host, overlay)
+
+    def test_the_band_tracks_a_window_that_changes_size(self):
+        """Three window sizes: the band keeps covering the readout and keeps releasing the rest.
+
+        The card hangs off the host's right edge, so a resize moves the whole band.  If the
+        conversion were a remembered rectangle, one of these sizes would mask the wrong pixels and
+        leave the readout compared -- or swallow the channel line with it.
+        """
+        host = QWidget()
+        host.resize(1280, 652)
+        overlay = StatusOverlay(host=host)
+        overlay.set_frame_ms(73.59)
+        overlay.set_channel("detailed_normal")
+        overlay.set_idle(False)
+        controls = overlay.enable_controls()
+        controls.set_backends(["auto", "opengl"], "auto")
+        controls.set_color_modes(["object", "vertex"], "object")
+        controls.set_layers(["lod"], {})
+        host.show()
+        _pump(6)
+        try:
+            sizes = [(1280, 652), (1040, 700), (760, 520), (1440, 820)]
+            seen = []
+            for width, height in sizes:
+                host.resize(width, height)
+                _pump(6)
+                geometry = overlay.readout_geometry(host)
+                image_w = int(round(width * 1.75))
+                image_h = int(round(height * 1.75))
+                band = readout_device_rect(geometry, image_w, image_h)
+                self.assertTrue(band, geometry)
+                row = geometry["row"]
+                label = geometry["label"]
+                # still exactly the readout line
+                self.assertLessEqual(band["x0"], int(label["x"] * 1.75), (width, band, geometry))
+                self.assertGreaterEqual(band["x1"],
+                                        int((label["x"] + label["width"]) * 1.75),
+                                        (width, band, geometry))
+                # the card is right anchored, so the band reaches the right edge of the picture
+                self.assertGreaterEqual(band["x1"], image_w - 2, (width, band, geometry))
+                # and it is still one text row at every size
+                self.assertLess(band["y1"] - band["y0"],
+                                int(geometry["card"]["height"] * 1.75) // 2,
+                                (width, band, geometry))
+                channel = self._device(geometry, self._rect_of(overlay.channel_label, host),
+                                       image_w, image_h)
+                self.assertTrue(channel["y1"] <= band["y0"] or channel["y0"] >= band["y1"],
+                                (width, band, channel))
+                seen.append(band["x0"])
+            self.assertEqual(len(set(seen)), len(sizes),
+                             "the band did not move with the window: %r" % (seen,))
+        finally:
+            self._cleanup(host, overlay)
+
+    def test_a_hud_that_was_never_placed_reports_nothing(self):
+        """No host, no layout, no picture: the door says nothing rather than guessing."""
+        overlay = StatusOverlay()
+        try:
+            self.assertEqual(overlay.readout_geometry(), {}, overlay.overlay_geometry())
+        finally:
+            _destroy(overlay)
+        self.assertEqual(readout_device_rect({}, 2240, 1141), {})
+        self.assertEqual(readout_device_rect(None, 2240, 1141), {})
+        bare = {"row": {"x": 0, "y": 0, "width": 0, "height": 10}, "widget": [1280, 652]}
+        self.assertEqual(readout_device_rect(bare, 2240, 1141), {})
+        offscreen = {"row": {"x": 5000, "y": 0, "width": 40, "height": 10},
+                     "widget": [1280, 652]}
+        self.assertEqual(readout_device_rect(offscreen, 2240, 1141), {})
+        self.assertEqual(readout_device_rect({"row": {"x": 0, "y": 0, "width": 10,
+                                                      "height": 10},
+                                              "widget": [0, 0]}, 2240, 1141), {})
+        self.assertEqual(READOUT_SLACK, 6)
 
 
 # ---------------------------------------------------------------------------
