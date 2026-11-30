@@ -1213,7 +1213,9 @@ class of defect 10.23 ruled on from the other side, and this is the second inter
 case in this file, so a retry loop, a re-grab-until-non-empty, or a conditional skip is
 the wrong fix: it hides the race and spends the ui slice of 10.8 to buy back a false
 green. Note the headroom before writing: the file caps itself at `TIME_BUDGET_S = 3.4`
-(`tests/test_ui_docks.py:4642`) and my merged runs measured that suite at 3.221 s and
+(`tests/test_ui_docks.py:4642`; superseded - dev3 moved it to `3.8` and it is now at
+`tests/test_ui_docks.py:4927`, see 10.33, and the headroom sentence below is quoted from
+the run that measured 3.4) and my merged runs measured that suite at 3.221 s and
 3.316 s, so 84 ms stands between a deterministic repaint and a budget failure. Required fix: give the case a deterministic paint
 - force the synchronous repaint of the overlay (or render it into a `QImage` the test
 owns at a known device ratio) so the ink is guaranteed before the pixels are counted -
@@ -1688,4 +1690,100 @@ this phase is automatic evidence only -- the user does not want a window started
 confirmation -- which means the frame counters, the per-stage timings and the regenerated
 acceptance frames are the delivery, and a claim of "not laggy" without them is not a claim I will
 merge.
+
+## 10.33 Phase 15 is merged, the presentation route is reversed on dev2's numbers, and wave A opens with four disjoint file sets
+
+Three of the four phase-15 branches carried code and all three were merged into `main` with
+integration commits (`545ccfc` dev/1, `7b68553` dev/4, `7471529` dev/3); the merges are true merges,
+not fast-forwards, because 10.32 moved main past `9f178e9`. No file is shared between them -
+dev/1 is `atreeviewer/cli/_fallback.py` plus `tests/test_core_format.py`, dev/4 is
+`tests/harness.py`/`tests/selftest.py`/`tests/test_cli_end_to_end.py`/`tests/test_static_rules.py`
+plus `README.md`, dev/3 is `tests/test_ui_app.py` alone - so the integration carried no conflict and
+no semantic reconciliation. All four worktrees were then fast-forwarded to `7471529`, which is the
+base every wave-A branch starts from.
+
+The merged tree was measured by me on a quiet machine, which matters because this is the first
+phase whose clock has to be read together with its witness: **799 pass, 0 fail, 7 skip, 36.03 s of
+the 45 s guard, exit 0, load witness pair start 1.04x / end 1.08x against the 1.60 quiet band**
+(`cache/pm/phase15_merged_selftest.json`). 799 is 786 (dev/4's branch figure) plus dev/1's ten
+decoding cases plus dev/3's three ceiling-bound cases, so no test was lost in the merges. The wall
+clock improved from the 40.32 s recorded in 10.31 for one reason: the box was idle during this run,
+which is exactly the condition dev4's paired witness exists to expose. The same mechanism that
+proved the pair works also fired on dev1's branch run - 785 cases, 0 failures, 45.62 s, exit 3, pair
+1.32x then 1.67x, so the guard stopped a run whose own new cases cost 32 ms. That is a machine
+condition, not a case cost, and the ruling follows the doctrine rather than the discomfort: **the
+45 s guard does not move**, delivered acceptance is taken on a machine whose pair sits inside the
+band, and a guard-tripped run is reported with its pair rather than re-run until it passes.
+
+dev3's phase-15 final message was not a delivery. It committed real work (`91a53fc`, +358/-24 in
+`tests/test_ui_app.py`: `CHILD_HANG_ALLOWANCE_S = 15.0` tied to the 10.7 GUI-child allowance, a
+`_child_ceiling_s` bound that only ever *lowers* a raised ceiling, `_load_condition()` in the slow
+message, and `TestChildCeilingBounds` feeding the helper deliberate numbers instead of meeting its
+bounds by coincidence) and then ended its turn stating that the full selftest was still running
+detached and the UI-suite repeats were being held. So the merge is verified by my quiet run of the
+merged tree - the UI suite is in that 799 - but the wiring-gate evidence for the two failure
+directions of `TestProcessExitCodes` was never delivered. It is folded into dev3's wave-A request as
+a carry-over instead of being re-dispatched as work, together with an explanation owed for
+`test_canvas_with_real_asset_exits_clean` moving 0.8 ms to 616.7 ms. A branch that is green in a
+merged tree still owes its gate proof.
+
+Two rulings came out of dev2's diagnosis, and one of them reverses part of what I recorded in 10.32.
+
+**The viewport does not switch to direct canvas presentation.** Ruling 2 told the team to move the
+viewport to `render_to_canvas` and leave readback to offscreen/CLI/acceptance. dev2's measured
+comparison says that route is the wrong half of the fix: delivered frame 19.36 ms / 58.1 fps through
+an on-screen surface against 6.30 ms / 271 fps through the bitmap route, with 0 % of surface frames
+capturable - which would destroy every pixel assertion, the `frame`/`render` PNG contract and the
+acceptance tool, all to buy a route that is three times slower per delivered frame. The real cost was
+never the presentation path: `HeadlessController._frame_stats` (`controller.py:2236-2280`, the int32
+upcast, the float64 ramp broadcast, abs/max, `tobytes()` plus sha1, `np.unique` and the full-frame
+mean) runs 140.5-231 ms per frame and is 91-95 % of the frame, on top of two texture-to-buffer
+readbacks per frame (the 10.5 MB staging buffer allocated and destroyed at `renderer.py:1692-1736`
+per call), a per-frame material re-upload, `_rebuild_draws` twice per presented frame and 98 bind
+groups per frame (`renderer.py:960-1010`). So the route stays bitmap, and the surviving half of
+Ruling 2 - no pixel *evidence* computation in the interactive frame path - is what gets built. I
+record this as my deviation from a user ruling taken on my own wrong premise, and I will state it to
+the user rather than bury it: the acceptance they asked for is 30 FPS during interaction with no
+sub-10 FPS interval, and that target is reachable through laziness where it is not reachable through
+the surface route.
+
+**Wave A file sets are disjoint by construction**, because 10.32's rulings 1 and 2 both want
+`controller.py`, `harness.py` and `README.md`:
+
+| member | files | work |
+| --- | --- | --- |
+| dev1 | `atreeviewer/core/**`, `tests/test_core_format.py`, `docs/FORMAT.md`, `atreeviewer/cli/_fallback.py` | one-call bulk hierarchy projection for wave B (parent array, child CSR or first-child/next-sibling, depth, DFS row order, representative representation, leaf flag, bulk element counts), plus its two phase-15 loose ends |
+| dev2 | `atreeviewer/render/**`, `tests/test_render_*.py` | IF-2 single-readback memo keyed on (target, size, revision), revision dirty gates, bind-group cache, zero steady-state allocation |
+| dev3 | `atreeviewer/ui/**` (new `icons.py` allowed), `tests/test_ui_docks.py`, `tests/test_ui_app.py` | ruling 3 icons (IF-5), evidence-free GUI frame requests (IF-3), `grab()` pixel gates that go red when the old QSS trick is restored, plus the phase-15 carry-over |
+| dev4 | `atreeviewer/cli/controller.py`, `tests/harness.py`, `tests/selftest.py`, `tests/test_cli_*.py`, `tests/test_static_rules.py`, `README.md` | `pixel_evidence` keyword with an explicit reply key, HUD reporting end-to-end wall frame time, three structural gates asserted as counters not milliseconds, cli trio re-measured |
+
+The gradient is deliberately **not** in wave A. Ruling 1's shader change and its consumers
+(`controller.BACKGROUND_TOP/BOTTOM` and the ramp maths inside `_frame_stats`,
+`harness.expected_gradient_rows`/`_foreground_mask`/`assert_background_gradient`,
+`test_cli_empty_session`'s row tables, `tools/visual_acceptance.py` plus the baseline PNGs, README
+4.3) are one atomic change: the shader alone turns the CLI suites red, and the consumers alone are
+red against the old shader. It goes to dev2 as wave A2 with `atreeviewer/render/**` free of its own
+frame-path work, so the whole ruling lands in one branch with the baselines regenerated from the
+same tree that renders them. The formula is frozen now so both ends can code against it once: colour
+is `mix(GROUND_BOTTOM, SKY_TOP, t)` with `t = 0.5 + 0.5 * ray.y` in **world** space, the two endpoint
+constants unchanged, the viewport size reaching the shader through the already-reserved but unwritten
+`pad1`/`pad2` slots of `pack_frame_uniform` (`geometry.py:542-584`) so the 224-byte uniform layout
+does not move, and `transpose(mat3x3(view))` instead of the `inverse()` this naga build refuses to
+parse. The consequence of the user's choice is stated plainly: at a horizontal default pose the
+viewport shows the middle of the ramp, and `#bdc3c7`/`#2c3e50` only fill it when looking up or down -
+dev2's probe at `eye (0, 1.2, 3)` looking level read rows 2/400/797 as 150,159,167 / 116,128,139 /
+83,98,112, and 116,128,139 is the exact arithmetic midpoint of the two spec colours, which is what
+confirms the model. Wave A2 therefore also has to name the documented camera pose and publish its
+byte table, because requirement 4.3's exact-byte evidence now lives there and nowhere else.
+
+What is verified: phase 15 is integrated, the merged tree is the greenest it has ever measured
+(799 cases, 36.03 s, exit 0, both witness samples inside the quiet band), each member's file
+boundary for wave A is written down before anyone edits, and the route decision that reverses part
+of 10.32 is backed by a measured comparison rather than by preference. What is not: no branch has
+yet proved the 30 FPS ruling end to end - wave A produces the pieces (evidence-free GUI frames, one
+readback, dirty-gated uploads) and the combined gesture frame-time distribution is my merge gate
+after wave A2, taken through the real pump path with the load witness alongside it; the gradient is
+entirely unbuilt; the Hierarchy redesign, the `02_hierarchy_tab` baseline retirement and the
+hidden-means-not-pickable rule are all wave B; and dev3's exit-gate wiring proof is still only
+implied by a merged green run rather than shown.
 
