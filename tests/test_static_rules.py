@@ -4,7 +4,7 @@ Owner: dev4, contract 10.21, phase 7 tasks 1 and 4. Nothing here starts a proces
 needs a GPU or reads a shipped asset, so the suite runs in every tier (``--quick``
 included) and stays under a second.
 
-Two families of checks live in this file.
+Two families of checks and one posture gate live in this file.
 
 ``RequirementMatrixTest`` reads the matrix *data* out of ``test_cli_end_to_end.py``
 (ruling 10.21 names that file as the map's home, so the rows stay there and the
@@ -18,6 +18,12 @@ grammar repeats to the module that owns it, pins the material constants the CLI 
 holds as a degraded fallback, freezes how many owner member names each CLI module may
 mention so a second opinion cannot be added without editing this file, and runs
 dev1's ``default_representation`` against the CLI's degraded copy node by node.
+
+``EmptySessionFrameRuleTest`` is the phase 8 gate on top of them: it pins which verbs the
+CLI refuses with nothing loaded and which answer with a frame, reads the first executable
+statement of both frame doors so the guard cannot silently return to ``require_resource``,
+and proves that neither the REPL entry modules nor ``HeadlessController.__init__`` can reach
+a wgpu device before a frame has been asked for.
 
 The data is read with ``ast`` rather than by importing, so a map row that stops being a
 literal is a failure, and so this suite cannot be dragged into a sibling module's
@@ -88,6 +94,35 @@ UNIVERSE_NAMES = (
 )
 
 _TREES: dict = {}
+
+
+#: Phase 8, contract 10.20: the verbs that answer an empty session with a frame, and
+#: the data verbs that keep refusing it.  Both lists are frozen here as well as in the
+#: controller, because the whole point of the ruling is that the two sets may not be
+#: traded against each other.
+FROZEN_FRAME_VERBS = ("render", "render_to_target")
+FROZEN_DATA_REFUSALS = (
+    "camera",
+    "channel",
+    "debug",
+    "describe",
+    "info",
+    "material",
+    "nodes",
+    "pick",
+    "representations",
+    "select",
+    "unselect",
+    "vertex_color",
+    "voxel_backend",
+)
+
+#: The refusal a data verb answers with, verbatim.
+NO_ASSET_REFUSAL = "no asset loaded, run 'load <path>' first"
+
+#: Calls that must not appear in the REPL entry modules: opening a session may not cost
+#: a GPU device (phase 8 constraint 2).  The renderer asks lazily on the first frame.
+FORBIDDEN_STARTUP_CALLS = ("get_device", "request_adapter_sync", "request_device_sync", "ViewerRenderer")
 
 
 def _source(path: str) -> str:
@@ -900,6 +935,222 @@ def _top_level_names(path: str):
                     yield target.id, node.value
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             yield node.target.id, node.value
+
+
+class EmptySessionFrameRuleTest(unittest.TestCase):
+    """Phase 8 ruling 10.20/requirement 1: which verbs refuse an empty session.
+
+    ``tests/test_cli_end_to_end.py`` used to refuse ``render`` before a load, and a
+    reviewer restoring that line would break the startup gradient the user sees.  These
+    rules read the controller's own literals and statement order, so the posture is a
+    checked fact rather than a comment: the data verbs keep the asset gate, the frame
+    verbs do not, and neither reaches for a device before a frame is asked for.
+    """
+
+    CONTROLLER = os.path.join(CLI_DIR, "controller.py")
+    CLASS = "HeadlessController"
+    VIEWPORT = os.path.join(ROOT, "atreeviewer", "ui", "viewport_tab.py")
+    EVIDENCE = os.path.join(HERE, "test_cli_empty_session.py")
+
+    def test_the_asset_gate_holds_exactly_the_data_verbs(self):
+        gate = tuple(_class_attribute(self.CONTROLLER, self.CLASS, "REQUIRES_ASSET"))
+        self.assertEqual(
+            sorted(gate),
+            sorted(FROZEN_DATA_REFUSALS),
+            "the set of verbs that refuse an empty session changed; phase 8 keeps this list "
+            "for data verbs only and moves a change here with it",
+        )
+        frames = tuple(_class_attribute(self.CONTROLLER, self.CLASS, "FRAME_VERBS"))
+        self.assertEqual(
+            sorted(frames),
+            sorted(FROZEN_FRAME_VERBS),
+            "the verbs that answer an empty session with a frame changed: %s" % (frames,),
+        )
+        self.assertEqual(
+            sorted(set(gate) & set(frames)),
+            [],
+            "a frame verb is back inside REQUIRES_ASSET, which is the phase 8 refusal",
+        )
+        members = set(_class_method_names(self.CONTROLLER, self.CLASS))
+        for verb in frames:
+            self.assertTrue(
+                verb in protocol.COMMAND_NAMES or verb in members,
+                "%s is neither a grammar verb nor a controller method, so nothing answers it" % verb,
+            )
+
+    def test_the_frame_verbs_guard_on_the_frame_session_not_a_resource(self):
+        for verb in FROZEN_FRAME_VERBS:
+            method = _class_method(self.CONTROLLER, self.CLASS, verb)
+            first = _first_executable_statement(method)
+            self.assertIsNotNone(
+                _call_named(first, "require_frame_session"),
+                "%s no longer opens with require_frame_session(), so an empty session is "
+                "refused again" % verb,
+            )
+            self.assertIsNone(
+                _first_call_named(method, "require_resource"),
+                "%s asks for a resource again; contract 10.20 makes the empty session drawable" % verb,
+            )
+
+    def test_the_data_refusal_text_is_still_the_honest_one(self):
+        method = _class_method(self.CONTROLLER, self.CLASS, "require_resource")
+        literals = {
+            node.value
+            for node in ast.walk(method)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        }
+        self.assertIn(NO_ASSET_REFUSAL, literals, "the data verb refusal text changed")
+        message = _class_method(self.CONTROLLER, self.CLASS, "_running_load_message")
+        joined = " ".join(
+            sorted(
+                node.value
+                for node in ast.walk(message)
+                if isinstance(node, ast.Constant) and isinstance(node.value, str)
+            )
+        )
+        self.assertIn("still running", joined, "the in-flight load refusal disappeared")
+        self.assertIn("run 'wait' first", joined, "the in-flight refusal stopped pointing at wait")
+        guard = _class_method(self.CONTROLLER, self.CLASS, "require_frame_session")
+        self.assertIsNotNone(
+            _first_call_named(guard, "_running_load_message"),
+            "the frame guard no longer reuses the single in-flight refusal message",
+        )
+        self.assertIsNone(
+            _first_call_named(guard, "require_resource"),
+            "require_frame_session asks for a resource, which is the phase 8 refusal",
+        )
+
+    def test_no_device_is_reached_for_before_the_first_frame(self):
+        """Constraint 2, checked structurally: construction and the REPL entry create no device."""
+        for path in (os.path.join(CLI_DIR, "repl.py"), os.path.join(CLI_DIR, "__main__.py")):
+            for name in FORBIDDEN_STARTUP_CALLS:
+                self.assertIsNone(
+                    _first_call_named(_tree(path), name),
+                    "%s calls %s before a frame is asked for" % (os.path.basename(path), name),
+                )
+        init = _class_method(self.CONTROLLER, self.CLASS, "__init__")
+        for name in ("_ensure_renderer", "_create_renderer", "get_device"):
+            self.assertIsNone(
+                _first_call_named(init, name),
+                "HeadlessController.__init__ reaches for a renderer, so opening a session costs a device",
+            )
+        creator = _class_method(self.CONTROLLER, self.CLASS, "_create_renderer")
+        self.assertIsNotNone(
+            _first_call_named(creator, "get_device"),
+            "the renderer stopped asking the single availability entry point (contract 10.17)",
+        )
+        literals = {
+            node.value
+            for node in ast.walk(creator)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        }
+        self.assertTrue(
+            any("a missing driver or adapter is a failure" in text for text in literals),
+            "device creation must still refuse with one line naming the cause (contract 9.4)",
+        )
+
+    def test_the_gui_and_the_cli_share_one_frame_door(self):
+        """Requirement 1 plus 4.3: the startup gradient the user sees is this code path."""
+        source = _source(self.VIEWPORT)
+        self.assertIn('("render_to_target",)', source, "the viewport tab no longer asks the facade for render_to_target")
+        self.assertIn('("render",)', source, "the viewport tab no longer falls back to the render verb")
+        facade = _class_method(self.CONTROLLER, self.CLASS, "render_to_target")
+        self.assertIsNotNone(
+            _first_call_named(facade, "render"),
+            "render_to_target no longer draws through render(), so headless and GUI would diverge",
+        )
+
+    def test_the_empty_session_evidence_lives_in_the_suite_the_ruling_names(self):
+        self.assertTrue(os.path.isfile(self.EVIDENCE), "tests/test_cli_empty_session.py disappeared")
+        methods = _class_methods(self.EVIDENCE)
+        for name in ("EmptySessionPostureTest", "EmptySessionFrameTest", "EmptySessionWireTest"):
+            self.assertIn(name, methods, "%s no longer defines %s" % (os.path.basename(self.EVIDENCE), name))
+        scoped = _scoped(self.EVIDENCE)
+        pixel = scoped.get("EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row")
+        self.assertIsNotNone(pixel, "the png gradient case disappeared from the frame class")
+        evidence = _source(self.EVIDENCE)
+        for token in ("assert_frame_gradient", "load_png", "gpu_adapter_present", "GRADIENT_LSB_TOLERANCE"):
+            self.assertIn(token, evidence, "the pixel evidence stopped leaning on harness.%s" % token)
+        self.assertIn("unittest.SkipTest", evidence, "the GPU gate must skip with a reason, not fail")
+
+    def test_the_frame_surface_still_reports_the_empty_state(self):
+        """The payload has to say why ``items`` is zero instead of leaving it ambiguous."""
+        render = _class_method(self.CONTROLLER, self.CLASS, "render")
+        keys = {
+            node.value
+            for node in ast.walk(render)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        }
+        for key in ("asset", "items", "pixels", "width", "height"):
+            self.assertIn(key, keys, "the frame payload lost %r, which requirement 1's evidence reads" % key)
+
+
+def _class_nodes(path: str, class_name: str) -> list:
+    return [
+        node
+        for node in ast.walk(_tree(path))
+        if isinstance(node, ast.ClassDef) and node.name == class_name
+    ]
+
+
+def _class_attribute(path: str, class_name: str, name: str):
+    """The literal value of a class level assignment, resolved like a module constant."""
+    symbols = _constants(path)
+    for node in _class_nodes(path, class_name):
+        for child in node.body:
+            targets = []
+            if isinstance(child, ast.Assign):
+                targets = child.targets
+            elif isinstance(child, ast.AnnAssign) and isinstance(child.target, ast.Name):
+                targets = [child.target]
+            for target in targets:
+                if isinstance(target, ast.Name) and target.id == name and child.value is not None:
+                    return _value(child.value, symbols)
+    raise AssertionError("%s.%s does not define a literal %s" % (os.path.basename(path), class_name, name))
+
+
+def _class_method_names(path: str, class_name: str) -> list:
+    names = []
+    for node in _class_nodes(path, class_name):
+        names.extend(child.name for child in node.body if isinstance(child, ast.FunctionDef))
+    return names
+
+
+def _class_method(path: str, class_name: str, method: str) -> ast.FunctionDef:
+    for node in _class_nodes(path, class_name):
+        for child in node.body:
+            if isinstance(child, ast.FunctionDef) and child.name == method:
+                return child
+    raise AssertionError("%s no longer defines %s.%s" % (os.path.basename(path), class_name, method))
+
+
+def _first_executable_statement(method: ast.FunctionDef):
+    """The first statement that is not the docstring."""
+    for statement in method.body:
+        if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant):
+            continue
+        return statement
+    return None
+
+
+def _call_named(node, name: str):
+    """The ``self.name()`` call this node opens with, or None."""
+    if (
+        isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Attribute)
+        and node.value.func.attr == name
+    ):
+        return node.value
+    return None
+
+
+def _first_call_named(node, name: str):
+    """The first call to ``.name(...)`` anywhere inside this subtree, or None."""
+    for child in ast.walk(node):
+        if isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute) and child.func.attr == name:
+            return child
+    return None
 
 
 if __name__ == "__main__":  # pragma: no cover

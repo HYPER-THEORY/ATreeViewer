@@ -173,9 +173,11 @@ REQUIREMENT_MAP: tuple = (
     {
         "req": "1",
         "statement": "the tool is an application window with docks that opens with no asset loaded",
-        "commands": ("tab", "layout", "stats"),
+        "commands": ("tab", "layout", "stats", "render"),
         "tests": (
             "EnvelopeTest.test_state_only_commands_work_without_an_asset",
+            "test_cli_empty_session.EmptySessionWireTest.test_the_wire_refuses_data_verbs_and_answers_frame_verbs",
+            "test_cli_empty_session.EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row",
             "GuiLinkageTest.test_offscreen_window_starts_loads_and_closes",
         ),
         "basis": "docs/CONTRACT.md 10.15 and 10.20 state requirement 1 as the empty starting window",
@@ -245,6 +247,8 @@ REQUIREMENT_MAP: tuple = (
         "commands": ("render",),
         "tests": (
             "PixelEvidenceTest.test_background_gradient_and_geometry",
+            "test_cli_empty_session.EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row",
+            "test_cli_empty_session.EmptySessionWireTest.test_the_wire_png_is_the_gradient",
             "test_cli_vram_pressure.TightBudgetPressureTest.test_the_session_still_answers_after_the_pressure",
         ),
         "basis": "docs/CONTRACT.md 10.20 quotes requirement 4.3 for the gradient",
@@ -422,8 +426,8 @@ REQUIREMENT_FRAMES: dict = {
 #: ownership: dev2 proved the render half, dev3 owes the ui half. A row listed here is
 #: reported as in flight in README and can never be counted as proven by a frame alone.
 ACCEPTANCE_IN_FLIGHT: dict = {
-    "1": "dev3, contract 10.20: the real window has to request and present a frame after a target is attached and after the last tab closes; 01_empty_viewport is proven render-side by EmptyViewportFrameTest.test_the_frame_after_the_last_geometry_is_pure_gradient in tests/test_render_channels.py and CLI-side by TightBudgetPressureTest.test_the_session_still_answers_after_the_pressure, but no ui test names the presented gradient yet",
-    "4.3": "dev3, contract 10.20: the empty draw list gradient is proven render-side by EmptyViewportFrameTest.test_the_frame_after_the_last_geometry_is_pure_gradient in tests/test_render_channels.py and CLI-side by PixelEvidenceTest.test_background_gradient_and_geometry; the ui side that shows it in the live window is being fixed on dev/3",
+    "1": "dev3, contract 10.20: the CLI half landed in phase 8, where test_cli_empty_session.EmptySessionWireTest.test_the_wire_refuses_data_verbs_and_answers_frame_verbs draws 1280x800 from a session with no asset across the real --json-stdio boundary and EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row measures that png row by row; what is still owed is the ui half -- no ui test names the gradient the live window presents, and tools/visual_acceptance.py has to write 01_empty_viewport from a presented frame",
+    "4.3": "dev3, contract 10.20: the gradient behind an empty draw list is proven render-side by EmptyViewportFrameTest.test_the_frame_after_the_last_geometry_is_pure_gradient in tests/test_render_channels.py and, since phase 8, CLI-side by EmptySessionFrameTest.test_the_ui_door_returns_the_same_frame_as_the_verb, which shows the facade method the viewport tab calls answers the same frame the render verb does, plus PixelEvidenceTest.test_background_gradient_and_geometry; the ui side that shows it in the live window is being fixed on dev/3",
 }
 
 
