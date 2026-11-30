@@ -781,15 +781,17 @@ frame covering 0.07092);
 that run, no refusal, the child exiting 0); `UnboundedCacheControlTest` is the negative control in two parts, a
 cache with `ATREEVIEWER_GPU_CACHE_BYTES=-1` that grows to 5.2 MiB over 8 entries and retires
 nothing, and a repeat of the same unchanged selection that is served from those entries
-(`geometry_cache_hits` 16 against 8 uploads), together 1.25 s. The name therefore means "the
+(`geometry_cache_hits` 16 against 8 uploads), together 1.26 s (1253.4 and 3.6 ms). The name therefore means "the
 expensive tiers", not "deeper assertions", and the delivered default run keeps every claim it
 makes provable inside its guard: the select-all eviction case stays in `--full` because its
 3.02 s would take dev4's cli trio from the recorded 20.41 s to 23.43 s against the 20 s
 allocation that same run already spends, and the
 default tier keeps `TightBudgetPressureTest`, which asserts the same three things (nonzero
 `geometry_evictions` and `geometry_evicted_bytes`, a correct frame, and the gradient after the
-selection is cleared) over 8 nodes at a 4 MiB ceiling and accounts for 1.17 s of the
-pressure suite's 1.48 s in the recorded default run. `--quick` never reads the
+selection is cleared) over 8 nodes at a 4 MiB ceiling and accounts for 1.28 s of the
+pressure suite's 1.66 s in the recorded default run (1226.7, 24.7, 8.2 and 19.2 ms of case
+time; the same four are 1.27 s of a 1.64 s suite in the fastest finished run, and the suite
+stood between 1.64 s and 1.76 s in all six finished runs). `--quick` never reads the
 shipped assets.
 Suites are plain `unittest`, pytest is not used anywhere
 (`tests/test_static_checks.py` fails the build if it comes back).
