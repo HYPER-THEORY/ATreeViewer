@@ -449,7 +449,10 @@ def build_scene(
     node id list the UI holds: ``selection_hull`` hulls those nodes and
     ``mip_label`` draws their text in the accent. An empty selection makes
     ``selection_hull`` fall back to every resolved cluster and say so in a note, so
-    the layer is never silently blank. Returns ``(line_vertices, label_vertices,
+    the layer is never silently blank.  An empty *draw list* -- the state contract
+    10.20 calls an ordinary frame -- is named by every draw driven layer too, so a
+    toggle that produced nothing can be told apart from a toggle that is broken
+    (contract 10.3). Returns ``(line_vertices, label_vertices,
     notes)``.
     """
     if world_aabb is None:
@@ -494,6 +497,12 @@ def build_scene(
             box_lines(lines, box, palette["cluster_bounds"])
         if missing:
             notes.append("cluster_bounds: %d draws have no usable box" % missing)
+        # An empty draw list is the session contract 10.20 describes, not a rendering
+        # error, but the person who just pressed the toggle still has to learn which
+        # of the two happened.  A layer that draws nothing and says nothing is
+        # indistinguishable from a broken toggle, which is what contract 10.3 forbids.
+        if not draws:
+            notes.append("cluster_bounds: no resolved draw to bound")
     if layers.get("selection_hull"):
         hulls = 0
         missed = 0
@@ -529,7 +538,15 @@ def build_scene(
                 corner_ticks(lines, box, palette["selection_hull"])
                 hulls += 1
         if not wanted:
-            notes.append("selection_hull: no selection, hulling every cluster")
+            if hulls:
+                notes.append("selection_hull: no selection, hulling every cluster")
+            elif not draws:
+                # That note is a statement about what was drawn, so it may only be
+                # written when something was.  Claiming "hulling every cluster" from an
+                # empty scene would be worse than silence: a report reads a note as
+                # evidence the layer ran.  Draws that exist but have no usable box are
+                # already accounted for by the missed count below.
+                notes.append("selection_hull: no resolved draw to hull")
         elif not hulls:
             notes.append(
                 "selection_hull: none of %s matches a cluster or node"
@@ -561,6 +578,11 @@ def build_scene(
             notes.append(
                 "voxel_grid_hint: %d draws have no usable box" % missing_box
             )
+        # A mesh-only asset legitimately has no lattice, which the loop above stays
+        # quiet about on purpose; having no draws at all is a different state and is
+        # the one the empty viewport actually reaches.
+        if not draws:
+            notes.append("voxel_grid_hint: no resolved draw to grid")
     node_lines, _rows, node_notes = hierarchy_lines(source, layers, palette)
     lines.extend(node_lines)
     notes.extend(node_notes)
