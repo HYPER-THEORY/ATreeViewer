@@ -1336,3 +1336,93 @@ individually in one 0.113 s run; the phase-12 diff and the merged file are pure 
 and parse under `feature_version=(3,10)`. With this merge every numbered user
 requirement has wired, discriminated evidence; the final per-requirement verdict
 follows in the delivery summary.
+
+## 10.29 The late dev/1 core strictness commit, audited and merged
+
+The worktree audit asked for by the user ("check dev1/2/3/4") found that all four
+worktrees are clean (no modified or untracked deliverable, no stash; the only
+untracked content is gitignored `__pycache__/`, `cache/` and `tests/cache/`), that
+`dev/2`, `dev/3` and `dev/4` carry nothing ahead of main, and that `dev/1` carries one
+commit main never received: `331dbf7` "Refuse the silent guesses the core sweep found",
+stamped 09:07 after the element granularity merge `54583d0` had already taken `c0e5159`.
+So the branch was 65 behind and 1 ahead, and the extra commit was never delivered, never
+reviewed and never merged. The user authorized integrating it through the existing
+process.
+
+What it changes (8 files, +296/-65, all inside `atreeviewer/core` and `tests`): four sites
+that turned a contradiction in the file into a value that reads as normal now raise
+`AtreeFormatError` with a one line ASCII message. `container.split_material_names` decodes
+each name blob through the new `_material_name` instead of `errors="replace"`, so a corrupt
+byte can no longer reach the viewer as U+FFFD and a control character can no longer reach
+the CLI envelope; `decode.element_material_from_ranges` takes an optional `num_materials`
+and refuses a range naming a row outside the table; `materials.MaterialTable.load_preset`
+treats an absent `materials` key as a broken preset rather than an empty table; and
+`model.HierarchyIndex` refuses a node whose `mesh_cluster_index` or `instance_index` names
+nothing, instead of dropping the node from the owner tables.
+
+PM review of the implementation, before merging:
+- `mesh` and `inst` are `.astype(np.int64)` before the new masks, so the marker
+  normalisation `np.where(inst == K_INVALID_INDEX, -1, inst)` cannot wrap through an
+  unsigned dtype; the pre-existing `valid = mesh != K_INVALID_INDEX` keeps the absent marker
+  legal while any other negative value is refused by the new range test.
+- `num_materials=None` keeps the old signature working, and a grep of main confirmed the
+  claim that `atreeviewer/core/resource.py` holds exactly three call sites, all three of
+  which now pass `self.num_materials`; `material_ids_of_cluster` documents that its result is
+  therefore safe to index the name table with.
+- `ui.material_editor.MaterialEditor.load_preset` is a separate implementation over
+  `PRESET_VERSION`, not a call into `MaterialTable.load_preset`, so tightening the preset
+  reader does not change any widget path. The only other consumers of `load_preset` are the
+  tests at `tests/test_core_format.py:2432/2461/2562/2574/2580/2582`, all of which write the
+  `materials` key they then read.
+- No assertion was weakened to fit the new behaviour. The removed `GranularityEvidenceTest`
+  is accepted because `cross_check` already states each of its facts in equal or stronger
+  form: per cluster it asserts `stored.size == summary["elements"] == summary["bricks"] ==
+  geo.brick_count`, `elements == summary["voxels"]`, `elements >= stored.size`, and for mesh
+  `stored.size == summary["triangles"]` plus `index_count == stored.size * 3` and the drawn
+  column against the stored one, which is strictly more than the deleted per-triangle loop.
+  The one link that genuinely was unproven is the one the new
+  `test_the_index_count_is_the_one_the_renderer_uploads` adds: it expands the smallest cluster
+  of each kind of A and D through the same `render_geometry.build_vertex_block` the upload
+  uses and compares `indices.size` with `draw_shape`. Sampling four clusters rather than all
+  is enough because the full per-cluster tiling is compared by `cross_check` itself.
+
+Discrimination was proven by removing each guard in the working tree, one at a time, and
+re-running only the test that is supposed to notice (`cache/negprobe_dev1.py`, tree restored
+to clean afterwards, `git status` empty): all six went red. Material name laundering, the
+material id limit, the preset key check, the dangling mesh refusal and the dangling instance
+refusal fail as assertion failures; the missing `-1` normalisation fails as an error, because
+without it the huge marker reaches `instances["part_index"]` and raises `IndexError`. That
+pair is the strongest form of the finding: the guard is what turns an opaque index error into
+a stated format error.
+
+Merge and re-verification on the current main, not the branch's own numbers: merged as
+`94e3e9c` after a conflict-free `git merge-tree --write-tree main dev/1`. Static gates:
+`tools/check_ascii.py` 81 files clean, `tools/check_py310.py` 66 files clean, and all eight
+changed files were confirmed to be inside the enumerated scan set (`tools/_scan.py` walks
+`git ls-files --cached --others --exclude-standard`). Default self test, four quiet runs:
+763 pass / 0 fail / 0 error / 7 skip (0 blocked) at 37.07, 38.37, 38.71 and 39.02 s against
+the 45 s guard, exit 0, tiers A,B,C,D read; a fifth run taken while other tools were live
+measured 40.08 s. The new cases are not what moved the wall clock: `test_core_format` went
+2069 to 2246 ms for eight added cases while `test_material_columns` went 1326 to 1116 ms for
+one removed case, a net -33 ms, and the rest of the difference sits in `test_cli_end_to_end`
+(+1.0 s) and ordinary variance in suites this commit does not touch. Ratified envelopes hold
+without a new ruling: core 3 s (2.246 s), docks self cap 3.8 s (3.444 s). Visual acceptance
+on the merged tree: 48 shots ok / 0 failed / 0 blocked, every step check PASS, pixel baseline
+4 compared / 0 drifted / 0 no archive, 29.9 s of 55 s, exit 0, so the parse layer tightening
+moves no rendered pixel.
+
+Two consequences are recorded rather than fixed:
+- The guards change behaviour only for a file that was already wrong. A real asset with a
+  dangling node reference now fails to load instead of loading with a node that quietly owns
+  no mesh; that is the ratified reading of "a wrong file must not read as a right one", and
+  A (2361 nodes) and D (291) carry none, which the shipped asset tiers re-prove on main.
+- `atreeviewer/cli/_fallback.py` is a deliberately independent oracle and still decodes name
+  bytes with `errors="ascii" + replace` at line 336. The production reader now refuses what
+  the oracle launders. `FallbackParityTest` only compares the two over well formed synthetic
+  files, so no gate notices the divergence. Accepted as bookkeeping in the same class as the
+  10.27 B1 ruling, with the condition that if the fallback is ever promoted back into a
+  shipping path its name decoding has to be brought in line first; the module docstring and
+  contract 9.4 already keep it out of the default run.
+
+dev1's own figures (637 pass, 39.75 s, `test_material_columns` at 1.42 s) were measured against
+a main 65 commits older and are void as delivery evidence; the numbers above are the record.
