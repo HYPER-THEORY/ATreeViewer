@@ -27,6 +27,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import statistics
 import sys
 import time
 import unittest
@@ -206,6 +207,12 @@ def _retire_key(cache, key):
 #: The empty window requirement 1 starts with, and the size CONTRACT 10.20 names.
 STARTUP_WIDTH = 1280
 STARTUP_HEIGHT = 800
+
+#: The second viewport the phase 7 measurement asks the background cost for. Smaller,
+#: so the frames this file times stay cheap; the cost is in render pass calls, which
+#: do not scale with the extent.
+MEASURE_WIDTH = 800
+MEASURE_HEIGHT = 500
 
 
 def _expected_gradient_rows(height: int) -> np.ndarray:
@@ -1245,6 +1252,84 @@ class RenderChannelTest(unittest.TestCase):
             "the entry count after releasing both cubes is wrong",
         )
 
+    def test_a_retired_recycled_entry_keeps_drawing_for_its_holder(self):
+        """Refusing a recycled address must not destroy buffers somebody is drawing.
+
+        The guard in ``upload`` has to make sure the incoming geometry does not inherit
+        the dead one's buffers, and the honest way to retire the old entry is the way
+        ``_evict`` already retires one: drop the cache reference.  Calling ``release()``
+        there destroyed the buffers of an entry a live item list still held, which both
+        dropped clusters from a frame and risks the uncatchable submit panic the method
+        docstring warns about.  The phase 7 measurement hit exactly this with three
+        renderers on one device, which is why the surviving holder's buffers are asserted
+        here instead of the failure being argued about.
+        """
+        cache = _STATE["renderer"].geometry_cache
+        ident = np.eye(4, dtype=np.float32)
+        holder = _fake.cube_geometry(cluster=43, half=0.5)
+        entry = cache.upload(holder, ident)
+        buffers = (entry.vertex_buffer, entry.index_buffer, entry.voxel_buffer)
+        self.assertIsNotNone(entry.vertex_buffer)
+        heir = _fake.cube_geometry(cluster=44, half=0.25)
+        heir_key = (id(heir), ident.tobytes())
+        _retire_key(cache, heir_key)
+        cache._entries[heir_key] = entry
+        before = cache.stats()
+        try:
+            again = cache.upload(heir, ident)
+        finally:
+            cache.release(heir)
+        try:
+            self.assertIsNot(again, entry, "the recycled address was served")
+            self.assertIs(entry.vertex_buffer, buffers[0])
+            self.assertIs(entry.index_buffer, buffers[1])
+            self.assertIsNotNone(
+                entry.vertex_buffer,
+                "retiring a stale entry destroyed buffers its holder still draws",
+            )
+            after = cache.stats()
+            self.assertEqual(after["stale"], before["stale"] + 1)
+            self.assertLess(after["live_bytes"], before["live_bytes"])
+        finally:
+            cache.release(holder)
+            self.assertIsNone(entry.vertex_buffer, "release must still destroy")
+
+    def test_a_frame_that_loses_released_geometry_says_so(self):
+        """An explicit caller release is legitimate, but the frame must neither crash nor go quiet.
+
+        ``GeometryCache.release`` destroys, so a draw record built before it names
+        buffers that no longer exist.  Handing one to the pass is the worst failure mode
+        in this layer: wgpu aborts the process inside ``wgpuQueueSubmit`` with a Rust
+        panic and no Python exception, which is how this case presented when the phase 7
+        measurement hit it.  The record is now dropped, and contract 10.3 still wants the
+        lost clusters named rather than vanished, so the frame carries a runtime note.
+        """
+        renderer = ViewerRenderer(_STATE["device"], "rgba8unorm", 96, 72)
+        self.addCleanup(renderer.dispose)
+        renderer.set_materials(_STATE["default_materials"])
+        renderer.set_channel("shade")
+        geometry = _fake.cube_geometry(cluster=51, half=0.7)
+        renderer.set_camera(*camera_util.fit_view(geometry.bounds, 96.0 / 72.0)[:3])
+        ident = np.eye(4, dtype=np.float32)
+        entry = renderer.geometry_cache.upload(geometry, ident)
+        renderer.set_items([RenderItem(geo=entry, node=1, cluster=51)])
+        renderer.render()
+        self.assertEqual(renderer.stats()["draws"], 1)
+        plain = renderer.read_pixels()
+        renderer.geometry_cache.release(geometry, ident)
+        self.assertIsNone(entry.vertex_buffer, "release was expected to destroy")
+        frame_ms = renderer.render()
+        self.assertGreater(frame_ms, 0.0, "the frame after the release was not recorded")
+        pixels = renderer.read_pixels()
+        notes = renderer.stats()["runtime_notes"]
+        self.assertTrue(
+            any("no buffers" in note for note in notes),
+            "a frame that dropped its only geometry reported nothing: %s" % notes,
+        )
+        # Only the background is left, so the cluster's pixels are gone as well -- the
+        # note describes a real loss rather than a bookkeeping complaint.
+        self.assertFalse(np.array_equal(plain[..., :3], pixels[..., :3]))
+
     def test_device_and_channel_helpers(self):
         self.assertEqual(
             channels.channel_name(channels.channel_code("uv2")), channels.UV2
@@ -1917,6 +2002,143 @@ class GeometryCacheBudgetTest(unittest.TestCase):
         self.assertEqual(cache.stats()["evicted"], 1)
 
 
+class _MapFailed(Exception):
+    """Stand in for a device that refused the readback map."""
+
+
+class BufferReleaseSwallowTest(unittest.TestCase):
+    """Why the release paths swallow: commit 5415a4b's ruling, bound to cases.
+
+    ``GpuGeometry.release`` and the target and readback releases in
+    ``ViewerRenderer`` keep an ``except Exception: pass`` around every
+    ``destroy()``/``_release()``. That reads like a leftover; it was reviewed and
+    kept as a ruling, so the measured reason is written down where it can be
+    falsified. On wgpu-py 0.33.0, native backend, measured directly:
+
+    * ``destroy()`` twice is a silent no-op, and ``destroy()`` while the buffer is
+      mapped is accepted -- so a healthy teardown never raises here;
+    * ``map_sync()`` after ``destroy()`` raises ``GPUValidationError``, and
+      ``unmap()`` on a buffer that is not currently mapped raises ``RuntimeError``
+      ("Can only unmap a buffer if its currently mapped."), whether or not the
+      buffer was destroyed first;
+    * a buffer exposes no ``destroyed`` attribute to ask before calling, which is
+      why the ``None`` that ``release`` leaves behind is the signal the draw
+      records read (``renderer._buffer_unusable``).
+
+    So the cost of dropping a swallow is not a crash on the happy path, it is what
+    a raise does to the code around it. A ``release`` that aborts part way through
+    its buffers leaves ``vertex_buffer`` naming a destroyed buffer while the entry
+    still reads as uploaded, and the next frame that submits it aborts the process
+    inside ``wgpuQueueSubmit`` -- which no Python handler can catch. A
+    ``read_pixels`` whose ``finally`` re-raised the unmap would report a mapping
+    failure as "Can only unmap a buffer if its currently mapped", hiding the reason
+    the readback failed. The two cases below pin both shapes.
+    """
+
+    def setUp(self):
+        if not _runnable(None):
+            self.skipTest(_STATE.get("skip", "no device"))
+
+    def _buffer(self, label):
+        usage = int(wgpu.BufferUsage.COPY_DST) | int(wgpu.BufferUsage.MAP_READ)
+        return _STATE["device"].create_buffer(label=label, size=64, usage=usage)
+
+    def test_a_release_that_raises_part_way_still_clears_the_entry(self):
+        """The guard is per buffer, and that is the whole point of it."""
+
+        class AngryBuffer:
+            def __init__(self):
+                self.calls = 0
+
+            def destroy(self):
+                self.calls += 1
+                raise RuntimeError("simulated teardown failure")
+
+        cache = GeometryCache(_StubDevice(), max_bytes=-1)
+        entry = cache.upload(_STATE["cube"], np.eye(4, dtype=np.float32))
+        index_buffer = entry.index_buffer
+        angry = AngryBuffer()
+        entry.vertex_buffer = angry
+        try:
+            entry.release()
+        except Exception as exc:
+            self.fail(
+                "a teardown failure escaped release(), so the entry keeps naming a "
+                "buffer it could not destroy: %r" % (exc,)
+            )
+        self.assertEqual(angry.calls, 1, "release skipped the buffer that raised")
+        self.assertTrue(
+            index_buffer.destroyed,
+            "the raise from the first buffer abandoned the loop, leaving the index "
+            "buffer alive and the entry half released",
+        )
+        self.assertIsNone(entry.vertex_buffer)
+        self.assertIsNone(entry.index_buffer)
+        self.assertIsNone(entry.voxel_buffer)
+        entry.release()
+        self.assertEqual(angry.calls, 1, "a released entry destroys its buffers again")
+
+    def test_double_destroy_of_a_real_buffer_is_silent(self):
+        """The no-op that lets a cleanup run twice without a flag."""
+        buffer = self._buffer("atree-release-probe")
+        try:
+            buffer.destroy()
+            buffer.destroy()
+        except Exception as exc:
+            self.fail("destroy() twice raised on this binding: %r" % (exc,))
+        self.assertFalse(
+            hasattr(buffer, "destroyed"),
+            "wgpu-py now reports a destroyed flag, so the draw records could ask the "
+            "buffer instead of relying on release() clearing it",
+        )
+
+    def test_a_teardown_call_after_destroy_does_raise(self):
+        """The calls that sit next to destroy are not idempotent.
+
+        Only the fact that they raise is asserted, not the exception class: the
+        class is wgpu-py's to choose, and what the swallows exist for is that a
+        cleanup step cannot be trusted to stay quiet.
+        """
+        buffer = self._buffer("atree-unmap-probe")
+        with self.assertRaises(Exception) as caught:
+            buffer.unmap()
+        self.assertIn(
+            "unmap", str(caught.exception).lower(),
+            "the never-mapped unmap failure changed shape: %s" % caught.exception,
+        )
+        buffer.destroy()
+        with self.assertRaises(Exception):
+            buffer.map_sync(wgpu.MapMode.READ)
+
+    def test_a_map_failure_still_reports_the_map_not_the_unmap(self):
+        """The readback finally block must not replace the error it is cleaning up."""
+        renderer = ViewerRenderer(
+            _STATE["device"], "rgba8unorm", MEASURE_WIDTH, MEASURE_HEIGHT
+        )
+        self.addCleanup(renderer.dispose)
+        renderer.set_items([])
+        renderer.render()
+        buffer_class = type(renderer._read_buffer)
+        original = buffer_class.map_sync
+
+        def refuse(self, mode):
+            raise _MapFailed("simulated map failure")
+
+        buffer_class.map_sync = refuse
+        try:
+            with self.assertRaises(_MapFailed) as caught:
+                renderer.read_pixels()
+        finally:
+            buffer_class.map_sync = original
+        self.assertNotIn(
+            "unmap", str(caught.exception).lower(),
+            "the unmap inside the readback finally block replaced the map failure, "
+            "which is what removing its swallow would do: %s" % caught.exception,
+        )
+        self.assertEqual(renderer.stats()["runtime_notes"], [],
+                         "a failed readback left a runtime note behind")
+
+
 class _RecordingBuffer:
     """A real buffer plus a counter of ``destroy`` calls made through the wrapper.
 
@@ -2484,6 +2706,269 @@ class EmptyViewportFrameTest(unittest.TestCase):
         )
 
 
+class _CallForwarder:
+    """Forwards every attribute to ``target`` so one renderer can be watched.
+
+    Assigning this to ``renderer._device`` keeps the shared device instance clean:
+    no other test's renderer sees the patched attribute, and nothing has to be
+    restored on a library class.
+    """
+
+    def __init__(self, target):
+        self._target = target
+
+    def __getattr__(self, name):
+        return getattr(self._target, name)
+
+
+class BackgroundRecordCostTest(unittest.TestCase):
+    """Contract 4.3 and 10.20: the background frame costs one record, not an allocation.
+
+    10.20 keeps the gradient alive when the draw list is empty, so on an empty
+    viewport the background record is all a frame contains. That has to stay cheap,
+    and cheap needs a number rather than a claim. ``stats()["last_background_ms"]``
+    brackets the two binds and the one triangle, measured here over 15 frames per
+    cell with the private renderer (wgpu-py 0.33.0, native backend), medians and the
+    top of the spread::
+
+        scene  draws  1280x800 median   p90     800x500 median   p90
+        empty      0      0.0035     0.0045      0.0055     0.0066
+        asset     50      0.0040     0.0062      0.0033     0.0048
+
+    The whole frame around it, background on minus off, 9 repeats of the same build
+    interleaved so clock drift hits both halves equally (``cache/tmp_dev2_bg.py``,
+    noise is the half-split floor of the same run; 1280x800 then 800x500)::
+
+        scene  backend  channel       on      off    delta    noise
+        empty  boxes    shade       0.135   0.123  +0.011   0.022
+        empty  boxes    base_color  0.130   0.109  +0.021   0.006
+        empty  compute  shade       0.148   0.120  +0.028   0.035
+        empty  compute  base_color  0.132   0.121  +0.011   0.012
+        asset  boxes    shade       0.611   0.574  +0.037   0.182
+        asset  boxes    base_color  0.424   0.408  +0.016   0.127
+        asset  compute  shade       2.412   2.217  +0.195   0.373
+        asset  compute  base_color  2.273   2.261  +0.012   0.282
+        empty  boxes    shade       0.124   0.106  +0.018   0.013
+        empty  boxes    base_color  0.130   0.116  +0.014   0.013
+        empty  compute  shade       0.128   0.118  +0.010   0.010
+        empty  compute  base_color  0.139   0.122  +0.017   0.014
+        asset  boxes    shade       0.416   0.412  +0.004   0.009
+        asset  boxes    base_color  0.431   0.503  -0.072   0.387
+        asset  compute  shade       2.460   3.003  -0.544   1.211
+        asset  compute  base_color  2.057   2.070  -0.013   0.134
+
+    Every empty-scene delta is 10 to 30 microseconds, the same three render pass
+    calls at the roughly 5 microseconds each that ``cache/tmp_dev2_ranges.py``
+    measured per record, and none of them separates from its own noise floor. The
+    only negative readings are the two cells whose noise is a quarter to one and a
+    quarter millisecond, which is GPU queue depth, not this record. So contract 10.20
+    stands as written: the extra record is real and it is free to keep.
+
+    What the bound covers was checked by injection, not assumed
+    (``cache/tmp_dev2_negative.py``): one extra per-frame ``create_bind_group``,
+    ``create_buffer``, ``write_buffer``, ``create_command_encoder`` or ``submit``
+    inside the bracket moves the median to 0.0079, 0.0110, 0.0115, 0.0079 and
+    0.0324 ms -- a 2 to 9x jump each, and the deterministic cases below fail on
+    every one of them because they count device calls, where the budget is zero.
+    ``BOUND_MS`` at ~10x the measured median is therefore the tripwire for what a
+    count cannot see: a stall recorded inside the background record, a second
+    submit, a map or a fence wait, which cost milliseconds and blow far past it.
+    """
+
+    BOUND_MS = 0.05
+    FRAMES = 12
+
+    @classmethod
+    def setUpClass(cls):
+        if not _runnable(None):
+            raise unittest.SkipTest(_STATE.get("skip", "no device"))
+        # One renderer for the class: building one costs a shader compile, which is
+        # half a second and has nothing to do with what these cases measure.
+        cls.renderer = ViewerRenderer(
+            _STATE["device"], "rgba8unorm", MEASURE_WIDTH, MEASURE_HEIGHT
+        )
+        cls.renderer.set_materials(_STATE["default_materials"])
+        cls.renderer.set_items([])
+
+    @classmethod
+    def tearDownClass(cls):
+        renderer = getattr(cls, "renderer", None)
+        if renderer is not None:
+            renderer.dispose()
+
+    def _background_ms(self, frames):
+        samples = []
+        for _ in range(frames):
+            self.renderer.render()
+            samples.append(float(self.renderer.stats()["last_background_ms"]))
+        return samples
+
+    def _pass_calls(self, background):
+        """Count render pass calls for one frame with the background on or off."""
+        counts = dict.fromkeys(
+            ("draw", "draw_indexed", "set_pipeline", "set_bind_group"), 0)
+        renderer = self.renderer
+        renderer.set_background_enabled(background)
+        renderer.render()
+        real_device = renderer._device
+        forwarder = _CallForwarder(real_device)
+        real_encoder = real_device.create_command_encoder
+
+        def create_encoder(*args, **kwargs):
+            encoder = real_encoder(*args, **kwargs)
+            real_begin = encoder.begin_render_pass
+
+            def begin(*begin_args, **begin_kwargs):
+                render_pass = real_begin(*begin_args, **begin_kwargs)
+                for name in counts:
+                    real_call = getattr(render_pass, name)
+
+                    def record(*call_args, _fn=real_call, _name=name, **call_kwargs):
+                        counts[_name] += 1
+                        return _fn(*call_args, **call_kwargs)
+
+                    setattr(render_pass, name, record)
+                return render_pass
+
+            encoder.begin_render_pass = begin
+            return encoder
+
+        forwarder.create_command_encoder = create_encoder
+        renderer._device = forwarder
+        try:
+            renderer.render()
+        finally:
+            # Restore here, not in a cleanup: a second call would otherwise read the
+            # first forwarder back out of the renderer and count the same frames twice.
+            renderer._device = real_device
+        return counts
+
+    def test_the_background_record_stays_under_the_measured_bound(self):
+        renderer = self.renderer
+        renderer.set_background_enabled(True)
+        for _ in range(3):
+            # Warm up: the first frame after a target is created pays the driver's
+            # lazy pipeline compile, measured at 7.7 ms once against 0.0035 ms steady
+            # state. A steady state bound is what has to hold.
+            renderer.render()
+        samples = self._background_ms(self.FRAMES)
+        median = statistics.median(samples)
+        self.assertLessEqual(
+            median, self.BOUND_MS,
+            "the background record costs %.4f ms of the frame, over a bound of %s ms "
+            "(measured median 0.0033 to 0.0055 ms at 800x500 and 1280x800, empty draw "
+            "list and 50 draw asset selection; samples %s)"
+            % (median, self.BOUND_MS, samples),
+        )
+        self.assertGreater(median, 0.0, "the background draw was never timed")
+        frame = renderer.last_frame_ms()
+        self.assertLess(
+            median, frame,
+            "the background measured %.4f ms of a %.4f ms frame" % (median, frame),
+        )
+
+    def test_the_timer_is_zero_when_the_background_is_off(self):
+        renderer = self.renderer
+        renderer.set_background_enabled(False)
+        samples = self._background_ms(4)
+        self.assertEqual(samples, [0.0, 0.0, 0.0, 0.0],
+                         "the background timer ran with the background off")
+        self.assertGreater(renderer.last_frame_ms(), 0.0, "no frame was timed at all")
+        renderer.set_background_enabled(True)
+        renderer.render()
+        self.assertGreater(renderer.stats()["last_background_ms"], 0.0,
+                           "turning the background back on timed nothing")
+
+    def test_the_background_creates_and_writes_nothing_per_frame(self):
+        """No per-frame allocation between the two draws, in either state.
+
+        Timers drift; this does not. Both states get the same number of frames and
+        must show the same device calls, and the only ones allowed are the encoder
+        and the submit that every frame needs.
+        """
+        def count_state(background):
+            renderer = self.renderer
+            renderer.set_background_enabled(background)
+            renderer.render()
+            real_device = renderer._device
+            forwarder = _CallForwarder(real_device)
+            names = ("create_command_encoder", "create_buffer", "create_texture",
+                     "create_bind_group", "create_pipeline_layout",
+                     "create_render_pipeline", "create_sampler")
+            calls = dict.fromkeys(names, 0)
+            for name in names:
+                real_call = getattr(real_device, name)
+
+                def record(*args, _fn=real_call, _name=name, **kwargs):
+                    calls[_name] += 1
+                    return _fn(*args, **kwargs)
+
+                setattr(forwarder, name, record)
+            real_queue = renderer._queue
+            queue_forwarder = _CallForwarder(real_queue)
+            queue_calls = dict.fromkeys(("submit", "write_buffer"), 0)
+            for name in queue_calls:
+                real_call = getattr(real_queue, name)
+
+                def record(*args, _fn=real_call, _name=name, **kwargs):
+                    queue_calls[_name] += 1
+                    return _fn(*args, **kwargs)
+
+                setattr(queue_forwarder, name, record)
+            renderer._device = forwarder
+            renderer._queue = queue_forwarder
+            frames = 3
+            try:
+                for _ in range(frames):
+                    renderer.render()
+            finally:
+                renderer._device = real_device
+                renderer._queue = real_queue
+            calls.update(queue_calls)
+            return calls
+
+        frames = 3
+        on = count_state(True)
+        off = count_state(False)
+        self.assertEqual(
+            on, off,
+            "the background on/off states make different device calls: %s versus %s"
+            % (on, off),
+        )
+        self.assertEqual(on["create_command_encoder"], frames, on)
+        self.assertEqual(on["submit"], frames, on)
+        for name in ("create_buffer", "create_texture", "create_bind_group",
+                     "create_pipeline_layout", "create_render_pipeline",
+                     "create_sampler", "write_buffer"):
+            self.assertEqual(on[name], 0,
+                             "%s ran %d times over %d frames: %s"
+                             % (name, on[name], frames, on))
+
+    def test_the_gradient_adds_exactly_one_draw_record(self):
+        """One draw for the whole gradient, and the scene draw count does not see it."""
+        on = self._pass_calls(True)
+        off = self._pass_calls(False)
+        self.assertEqual(on["draw"] - off["draw"], 1,
+                         "the gradient is not one full screen triangle: %s versus %s"
+                         % (on, off))
+        self.assertEqual(off["draw"], 0, "an empty scene drew something anyway")
+        self.assertEqual(on["draw_indexed"], 0, on)
+        self.assertEqual(
+            on["set_bind_group"] - off["set_bind_group"], 1,
+            "the gradient binds more than the frame group: %s versus %s"
+            % (on, off),
+        )
+        self.assertEqual(
+            on["set_pipeline"] - off["set_pipeline"], 1,
+            "the gradient binds more than its pipeline: %s versus %s" % (on, off),
+        )
+        self.assertEqual(
+            self.renderer.stats()["draws"], 0,
+            "the background leaked into stats draws, which the ui and the culling "
+            "counters read as scene geometry",
+        )
+
+
 class RenderTargetLifecycleTest(unittest.TestCase):
     """Contract 9.2 ``attach_target`` / ``detach_target`` ownership rules.
 
@@ -2937,6 +3422,163 @@ def _write_large_tga(_unused=None):
         array = np.tile(block, (32, 32, 1))
         PIL.Image.fromarray(array, "RGBA").save(path)
     return path
+
+
+class DrawStateCallTest(unittest.TestCase):
+    """The frame loop binds changed state only, and still draws every material run.
+
+    Contract 10.12 makes a cluster one draw record per material run, and the phase 7
+    measurement put the cost of that at 5 to 9 microseconds of CPU per extra draw on this
+    machine -- nearly all of it repeated ``render_pass`` calls that cannot have changed any
+    state.  Binding only what changed is what the elision buys.  A timing assertion cannot
+    protect that on shared hardware (the same build produced a 58 ms outlier frame once),
+    but a recording pass makes the call sequence exact, so that is what is asserted here:
+    one geometry means one pipeline, one frame group and one buffer pair for the whole run
+    sequence, while the per run params slice, material group, ``first_index`` and ``count``
+    stay distinct.  A private renderer keeps the shared one's items, material table and
+    session notes untouched; it is built once for the class because a renderer is the
+    expensive part (shader compile), not the asserts.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        if not _runnable(None):
+            raise unittest.SkipTest(_STATE.get("skip", "no device"))
+        cls.renderer = ViewerRenderer(_STATE["renderer"]._device, "rgba8unorm", 64, 48)
+        cls.renderer.set_materials(_STATE["default_materials"])
+
+    @classmethod
+    def tearDownClass(cls):
+        renderer = getattr(cls, "renderer", None)
+        if renderer is not None:
+            renderer.dispose()
+
+    def setUp(self):
+        self.renderer.set_items([])
+        self.renderer.set_background_enabled(True)
+        self.ident = np.eye(4, dtype=np.float32)
+
+    def _encode(self, resolve=False):
+        """Run one draw encode against a pass that only records what it was told."""
+        calls = []
+
+        class _Pass:
+            def set_pipeline(self, pipeline):
+                calls.append(("pipeline", id(pipeline)))
+
+            def set_bind_group(self, slot, group):
+                calls.append(("bind%d" % slot, id(group)))
+
+            def set_vertex_buffer(self, slot, buffer):
+                calls.append(("vertex", id(buffer)))
+
+            def set_index_buffer(self, buffer, fmt, offset):
+                calls.append(("index", id(buffer)))
+
+            def draw_indexed(self, count, instance_count=1, first_index=0, base_vertex=0):
+                calls.append(("draw", int(count), int(first_index)))
+
+        return calls, self.renderer._encode_draws(_Pass(), resolve)
+
+    def test_runs_of_one_geometry_repeat_no_state_call(self):
+        voxels = _fake.brick_voxel_geometry(cluster=61, lod_error=0.25)
+        entry = self.renderer.geometry_cache.upload(voxels, self.ident)
+        self.renderer.set_items([RenderItem(geo=entry, node=61, cluster=61)])
+        self.assertGreater(
+            len(entry.ranges), 1, "the fixture has no material split to measure"
+        )
+        self.assertTrue(self.renderer._draws, "no draw records were built")
+        calls, skipped = self._encode()
+        self.assertEqual(skipped, 0, "a usable record was treated as released")
+        draws = [call for call in calls if call[0] == "draw"]
+        self.assertEqual(len(draws), len(self.renderer._draws), "a run was not drawn")
+        for kind in ("pipeline", "vertex", "index"):
+            self.assertEqual(
+                len([call for call in calls if call[0] == kind]), 1,
+                "%s was repeated per run: %s" % (kind, calls),
+            )
+        # Slot 0 is the frame group and is identical for every record.  The background
+        # pass binds it just before this loop runs, so the loop must not bind it again.
+        self.assertTrue(self.renderer._background_enabled, "the fixture lost its background")
+        self.assertEqual(
+            len([call for call in calls if call[0] == "bind0"]), 0,
+            "the frame group was rebound after the background pass: %s" % calls,
+        )
+        # Every run still gets its own draw params slice: that is the part of the cost
+        # the current ABI cannot remove, see the phase 7 report.
+        self.assertEqual(
+            len([call for call in calls if call[0] == "bind1"]), len(draws)
+        )
+        # The material group is bound once per distinct group, not once per run.
+        self.assertEqual(
+            len([call for call in calls if call[0] == "bind2"]),
+            len(set(id(draw.material_group) for draw in self.renderer._draws)),
+        )
+        self.assertEqual(
+            [call[2] for call in draws],
+            [int(item.first_element) for item in entry.ranges],
+            "the elision changed which range is drawn",
+        )
+        self.assertEqual(
+            [call[1] for call in draws],
+            [int(item.count) for item in entry.ranges],
+            "the elision changed how much of a range is drawn",
+        )
+
+    def test_a_frame_without_background_binds_the_frame_group(self):
+        """Nothing else bound slot 0, so the loop has to.
+
+        The elision seeds ``bound_frame`` from the background pass.  Seeding it when no
+        background was drawn would leave every geometry draw reading whatever group the
+        previous command left in slot 0, which is a wrong camera rather than a crash.
+        """
+        voxels = _fake.brick_voxel_geometry(cluster=64, lod_error=0.25)
+        entry = self.renderer.geometry_cache.upload(voxels, self.ident)
+        self.renderer.set_items([RenderItem(geo=entry, node=64, cluster=64)])
+        self.renderer.set_background_enabled(False)
+        calls, skipped = self._encode()
+        self.assertEqual(skipped, 0)
+        self.assertEqual(
+            [call[0] for call in calls].count("bind0"), 1,
+            "the frame group is not bound at all without a background pass: %s" % calls,
+        )
+        self.assertEqual(
+            [call[0] for call in calls].count("draw"), len(self.renderer._draws)
+        )
+
+    def test_a_record_without_buffers_is_skipped_and_said(self):
+        """``_encode_draws`` drops unusable records instead of naming them to wgpu."""
+        voxels = _fake.brick_voxel_geometry(cluster=62, lod_error=0.25)
+        entry = self.renderer.geometry_cache.upload(voxels, self.ident)
+        self.renderer.set_items([RenderItem(geo=entry, node=62, cluster=62)])
+        calls, skipped = self._encode()
+        self.assertEqual(skipped, 0)
+        self.assertIn("draw", [call[0] for call in calls])
+        # The caller released the geometry, so every record built from it now names
+        # buffers that no longer exist.  wgpu aborts the process when a submitted command
+        # names a destroyed buffer -- no Python exception -- so the frame has to skip
+        # them and say so, rather than draw a scene that quietly lost a cluster.
+        self.renderer.geometry_cache.release(voxels, self.ident)
+        self.assertIsNone(entry.vertex_buffer, "release must null the buffers")
+        calls, skipped = self._encode()
+        self.assertEqual(skipped, len(self.renderer._draws))
+        self.assertEqual(calls, [], "a released buffer was named to the device")
+        notes = self.renderer.stats()["runtime_notes"]
+        self.assertTrue(any("no buffers" in note for note in notes), notes)
+
+    def test_resolving_skips_voxel_records(self):
+        """The elided loop must not lose the voxel/mesh resolve split either."""
+        voxels = _fake.brick_voxel_geometry(cluster=63, lod_error=0.25)
+        entry = self.renderer.geometry_cache.upload(voxels, self.ident)
+        self.renderer.set_items([RenderItem(geo=entry, node=63, cluster=63)])
+        total = len(self.renderer._draws)
+        self.assertGreater(total, 1)
+        calls, skipped = self._encode(resolve=True)
+        self.assertEqual(
+            [call for call in calls if call[0] == "draw"], [],
+            "the raster resolve pass was given voxel records",
+        )
+        self.renderer.set_items([])
 
 
 class _TimingResult(unittest.TextTestResult):

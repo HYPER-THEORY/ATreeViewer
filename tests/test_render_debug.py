@@ -497,6 +497,54 @@ class OverlayGeometryTest(unittest.TestCase):
         self.assertEqual(used, 2)
         self.assertTrue(any("truncated" in note for note in notes), notes)
 
+    def test_an_empty_draw_list_is_named_by_every_draw_layer(self):
+        """Contract 10.20's frame resolves nothing, and 10.3 still wants a statement.
+
+        The three draw driven layers used to be silent with an empty draw list, and
+        ``selection_hull`` was worse than silent: it announced "no selection, hulling
+        every cluster" while hulling nothing, so a note that reads as proof the layer
+        ran was a false statement in a report.  A mesh only asset is deliberately not
+        covered here -- ``voxel_grid_hint`` has no lattice to draw there and says
+        nothing, which :meth:`test_build_scene_skips_mesh_clusters_for_the_grid_hint`
+        pins.
+        """
+        for name, phrase in (
+            ("cluster_bounds", "no resolved draw to bound"),
+            ("selection_hull", "no resolved draw to hull"),
+            ("voxel_grid_hint", "no resolved draw to grid"),
+        ):
+            lines, _labels, notes = build_scene(
+                _only(name), [], source=self.table,
+                world_aabb=renderer_module.world_aabb,
+            )
+            self.assertEqual(lines, [], name)
+            self.assertEqual(
+                [note for note in notes if note.startswith(name + ":")],
+                ["%s: %s" % (name, phrase)],
+                "%s wrote %s" % (name, notes),
+            )
+        _lines, _labels, notes = build_scene(
+            _only("selection_hull"), [], source=self.table,
+            world_aabb=renderer_module.world_aabb,
+        )
+        self.assertFalse(
+            any("hulling every cluster" in note for note in notes), notes
+        )
+        # Draws that exist but resolve to no box keep the separate, accurate report.
+        _lines, _labels, notes = build_scene(
+            _only("cluster_bounds"), self.draws, source=self.table,
+            world_aabb=lambda bounds, model: None,
+        )
+        self.assertTrue(any("no usable box" in note for note in notes), notes)
+        self.assertFalse(any("no resolved draw" in note for note in notes), notes)
+        # A selection the table can answer needs no note about an empty scene.
+        lines, _labels, notes = build_scene(
+            _only("selection_hull"), [], source=self.table, selection=[0],
+            world_aabb=renderer_module.world_aabb,
+        )
+        self.assertEqual(_match_color(lines, "selection_hull"), HULL_VERTS)
+        self.assertEqual(notes, [])
+
     def test_build_scene_isolates_each_layer(self):
         for name in LAYER_NAMES:
             lines, labels, notes = build_scene(
@@ -905,6 +953,45 @@ class DebugOverlayPixelTest(unittest.TestCase):
         pixels = self._shoot(["bvh_box"], source="keep")
         self.assertGreater(_layer_pixels(pixels, self.plain, "bvh_box"), 0)
         self.assertEqual(renderer.stats()["overlay"]["errors"], [])
+
+    def test_an_unbuildable_font_atlas_is_reported_not_silent(self):
+        """Pillow is the one optional dependency the overlay needs (contract 9.2).
+
+        Contract 10.3 makes a silent layer a failure, so a machine without Pillow has to
+        read the reason in the renderer notes rather than watch a toggle that claims to
+        be on and draws nothing.  This repository computes no convex hull and never
+        imports scipy, so the font atlas is the real optional dependency path the rule
+        applies to, and it is asserted here as such.
+        """
+        from atreeviewer.render import debug_font
+        renderer = self.renderer
+        original = debug_font.load_or_build
+
+        def refuse(path=None, pixel_height=13, save_when_missing=True):
+            raise ImportError("No module named 'PIL'")
+
+        try:
+            debug_font.load_or_build = refuse
+            renderer._dispose_overlay()  # a fresh overlay has to build the atlas again
+            pixels = self._shoot(["mip_label"])
+            notes = renderer.stats()["runtime_notes"]
+            self.assertTrue(
+                any("debug overlay unavailable" in note and "PIL" in note
+                    for note in notes),
+                notes,
+            )
+            self.assertEqual(
+                _layer_pixels(pixels, self.plain, "mip_label"), 0,
+                "the layer painted with its dependency missing",
+            )
+        finally:
+            debug_font.load_or_build = original
+        renderer._dispose_overlay()
+        restored = self._shoot(["mip_label"])
+        self.assertGreater(
+            _layer_pixels(restored, self.plain, "mip_label"), 0,
+            "the overlay never came back once the dependency was present again",
+        )
 
     def test_voxel_backend_does_not_move_the_overlay(self):
         renderer = self.renderer

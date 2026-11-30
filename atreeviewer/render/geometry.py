@@ -134,6 +134,18 @@ class GpuGeometry:
         for buffer in (self.vertex_buffer, self.index_buffer, self.voxel_buffer):
             if buffer is None:
                 continue
+            # Deliberate: the guard stays per buffer, and it is not decoration.
+            # Measured on wgpu-py 0.33.0 (native): ``destroy()`` twice is a silent
+            # no-op and ``destroy()`` while mapped is fine, but the calls a teardown
+            # sits next to are not -- ``unmap()`` on a buffer that is not currently
+            # mapped raises ``RuntimeError("Can only unmap a buffer if its currently
+            # mapped.")``, ``unmap()`` or ``map_sync()`` after ``destroy()`` raises
+            # ``GPUValidationError``, and there is no ``destroyed`` attribute to test
+            # first. So a teardown that raises part way through this loop leaves
+            # ``vertex_buffer`` pointing at a destroyed buffer while the entry still
+            # reads as uploaded, and the next frame that names it in a submit aborts
+            # the process inside ``wgpuQueueSubmit`` -- the uncatchable panic above.
+            # Dropping this ``except`` trades a swallowed cleanup error for a crash.
             try:
                 buffer.destroy()
             except Exception:
@@ -769,9 +781,18 @@ class GeometryCache:
         key = (id(geo), matrix.tobytes())
         hit = self._entries.get(key)
         if hit is not None and hit.owner is not None and hit.owner() is not geo:
+            # The address was recycled, so this entry is not the geometry being
+            # uploaded and must not be served.  Retiring it means dropping the cache
+            # reference only, exactly like ``_evict``: ``release()`` would destroy
+            # buffers this method has no way to know nobody is reading.  A live item
+            # list can hold the very same ``GpuGeometry``, and destroying those buffers
+            # both drops geometry from a frame without a word and risks the
+            # uncatchable panic ``release`` documents -- measured in phase 7 with three
+            # renderers over one device, where 144 of 291 draws lost their buffers
+            # mid frame.  An entry nothing else holds is freed by the garbage collector
+            # through the same path eviction relies on.
             self._entries.pop(key, None)
             self._live_bytes -= hit.byte_size
-            hit.release()
             self._stats["stale"] += 1
             hit = None
         if hit is not None:

@@ -440,7 +440,11 @@ class VoxelComputeRaster:
         if cached is not None:
             return cached
         buffer = getattr(draw, "voxel_buffer", None)
-        if buffer is None:
+        if buffer is None or bool(getattr(buffer, "destroyed", False)):
+            # A destroyed record buffer cannot be bound: a bind group over it reaches
+            # ``wgpuQueueSubmit`` as a destroyed resource, which aborts the process with
+            # a Rust panic instead of raising.  Returning ``None`` routes the range
+            # through the reported fallback, the same answer a missing buffer gets.
             return None
         index_count = int(getattr(draw, "index_count", 0) or 0)
         first_index = int(getattr(draw, "first_index", 0) or 0)

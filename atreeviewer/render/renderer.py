@@ -18,6 +18,10 @@ in ``last_frame_ms``. ``last_submit_ms`` brackets only ``queue.submit``. The UI
 shows the largest of the two as "last render time"; both are CPU side because
 wgpu-py has no timestamp query wrapper here, so the number is "time the app was
 busy producing this frame", which is what the contract asks to display.
+``last_background_ms`` brackets only the viewport background record -- the two
+binds and the one full screen triangle -- so the cost of drawing the gradient on
+top of the clear op is separately checkable. See ``BackgroundRecordCostTest`` in
+``tests/test_render_channels.py``.
 
 Idle behaviour
 --------------
@@ -172,23 +176,28 @@ def common_source() -> str:
 
 @dataclass
 class _Draw:
-    """One resolved draw command for the current item list."""
+    """One resolved draw command for the current item list.
+
+    The GPU buffers are read *through* ``geo`` at frame time instead of being copied
+    into this record.  ``GpuGeometry.release`` destroys them and sets the attributes to
+    ``None``, and a record that still named a destroyed buffer would abort the process
+    inside ``wgpuQueueSubmit`` with a Rust panic -- no Python exception to catch, and
+    wgpu-py 0.33 offers no ``destroyed`` query to test after the fact (measured in phase
+    7).  Going through the entry is the only way a later frame can tell the difference.
+    """
 
     voxel: bool
     two_sided: bool
     index_count: int
     first_index: int
-    vertex_buffer: Any
-    index_buffer: Any
     params_group: Any
     material_group: Any
     node: int
     cluster: int
     material_index: int
-    #: Per voxel record buffer of the source geometry, ``None`` for a mesh cluster
-    #: or a cluster that was never uploaded as voxels. The compute backend binds a
-    #: slice of it instead of drawing the expanded boxes.
-    voxel_buffer: Any = None
+    #: The uploaded geometry this record draws from, or ``None`` for a record built
+    #: without one. Source of the three buffer properties below.
+    geo: Any = None
     #: Cluster local bounds and the model matrix, used for the frustum test.
     bounds: Any = None
     model: Any = None
@@ -198,6 +207,39 @@ class _Draw:
     #: The compute raster job, filled on demand by ``VoxelComputeRaster.job_for``.
     #: It lives and dies with this record because it wraps this record's bind groups.
     voxel_job: Any = None
+
+    def _buffer(self, name: str) -> Any:
+        return None if self.geo is None else getattr(self.geo, name, None)
+
+    @property
+    def vertex_buffer(self) -> Any:
+        return self._buffer("vertex_buffer")
+
+    @property
+    def index_buffer(self) -> Any:
+        return self._buffer("index_buffer")
+
+    @property
+    def voxel_buffer(self) -> Any:
+        """Per voxel record buffer of the source geometry, ``None`` for a mesh cluster.
+
+        The compute backend binds a slice of it instead of drawing the expanded boxes.
+        """
+        return self._buffer("voxel_buffer")
+
+
+def _buffer_unusable(buffer: Any) -> bool:
+    """True when a draw may not name ``buffer`` to the device.
+
+    ``GpuGeometry.release`` destroys its buffers and leaves ``None`` behind, which is the
+    only signal this binding offers: wgpu-py 0.33 has no ``destroyed`` query on a buffer
+    (measured, the attribute does not exist), so asking the entry after the fact cannot
+    work and the draw records read through it instead.  The flag is still honoured when a
+    binding does expose one, and a missing buffer is always unusable.
+    """
+    if buffer is None:
+        return True
+    return bool(getattr(buffer, "destroyed", False))
 
 
 def world_aabb(bounds: Any, transform: Any) -> Optional[np.ndarray]:
@@ -435,6 +477,7 @@ class ViewerRenderer:
 
         self._last_frame_ms = 0.0
         self._last_submit_ms = 0.0
+        self._last_background_ms = 0.0
         self._frames = 0
         self._disposed = False
         self._stats = RenderStats()
@@ -681,7 +724,15 @@ class ViewerRenderer:
 
     def set_background_enabled(self, enabled: bool) -> None:
         """Turn the gradient pass off. Discarded fragments then keep the clear
-        value, which is how the alpha clip test counts clipped pixels."""
+        value, which is how the alpha clip test counts clipped pixels.
+
+        Off also changes the clear value to a transparent black, so a canvas that
+        composites over a widget background still gets the colour it asked for.
+        The on path costs one render pass record -- two binds and one triangle --
+        and nothing else: no per-frame buffer, texture, bind group or pipeline is
+        created or written, which is what ``stats()["last_background_ms"]`` and
+        ``BackgroundRecordCostTest`` keep checked.
+        """
         self._background_enabled = bool(enabled)
         self._clear_color = NO_BACKGROUND_CLEAR if not enabled else (0.0, 0.0, 0.0, 1.0)
 
@@ -908,14 +959,12 @@ class ViewerRenderer:
                     two_sided=two_sided,
                     index_count=index_count,
                     first_index=first_index,
-                    vertex_buffer=geo.vertex_buffer,
-                    index_buffer=geo.index_buffer,
                     params_group=self._params_bind_group(position * DRAW_PARAMS_SIZE),
                     material_group=material_group,
                     node=node,
                     cluster=cluster,
                     material_index=material_index,
-                    voxel_buffer=getattr(geo, "voxel_buffer", None),
+                    geo=geo,
                     bounds=geo.bounds,
                     model=geo.transform,
                     voxel_size=float(getattr(geo, "voxel_size", 0.0) or 0.0),
@@ -1391,6 +1440,100 @@ class ViewerRenderer:
         if text not in notes and len(notes) < 32:
             notes.append(text)
 
+    def _encode_draws(self, render_pass: Any, resolve: bool) -> int:
+        """Record every geometry draw of one frame; return the records it skipped.
+
+        Bind state elision.  Two material runs of one cluster share the pipeline, the
+        frame group and both vertex buffers, and differ only in the draw params slice
+        and the material group, so repeating those calls cannot have changed anything.
+        Every ``render_pass`` call is a Python to Rust transition, and the phase 7
+        measurement says what that costs: two runs of 40 interleaved frames at 960x600
+        over every sixth cluster of the shipped asset D (98 records against 49 for a
+        pixel identical frame) put the repeated binds at 25 to 26 percent of the per frame
+        encode cost -- median encode 1.13 ms raw against 0.85 ms elided, and 0.76 against
+        0.56 -- and the marginal CPU price of one extra draw at 6.5 to 9.3 microseconds
+        raw against 4.2 to 5.0 microseconds elided.  The readback median, the only queue
+        completion number this binding can get, moved by under two percent either way, so
+        all of it is host side.  That is why the contract 10.12 material split stays
+        affordable: the runs themselves are already minimal (one per material change,
+        never one per brick), so the only lever left is the state around them.  A pipeline
+        change does not reset bind groups or vertex buffers in WebGPU, so no invalidation
+        is needed; the identity of the bound object is the whole test.  Binding slot 0 is
+        seeded from the background pass that ``_render`` records immediately before this
+        call, and only when that pass is enabled: with the background off nothing is bound
+        yet, so the first draw binds the frame group itself.
+
+        Kept as its own method because the guarantee is about the *call sequence*, which
+        a timing assertion on shared hardware cannot pin down: ``tests`` drives it with a
+        recording pass and counts the calls exactly.
+        """
+        bound_pipeline = None
+        bound_frame = self._frame_group if self._background_enabled else None
+        bound_params = None
+        bound_material = None
+        bound_vertex = None
+        bound_index = None
+        released = 0
+        for draw in self._draws:
+            if resolve and draw.voxel:
+                # Replaced by the cell resolve.
+                continue
+            vertex_buffer = draw.vertex_buffer
+            index_buffer = draw.index_buffer
+            if _buffer_unusable(vertex_buffer) or _buffer_unusable(index_buffer):
+                # The record names buffers that no longer exist: never uploaded, or
+                # destroyed by a ``GeometryCache.release`` after the record was built.
+                # Naming a destroyed buffer to the device is not a recoverable error --
+                # wgpu aborts the process inside ``wgpuQueueSubmit`` with a Rust panic
+                # and no Python exception, measured in phase 7 by the regression test
+                # that first reached this case -- so the record is dropped here and the
+                # loss is named once instead of silently shrinking the frame
+                # (contract 10.3).
+                released += 1
+                continue
+            shader = "voxel" if draw.voxel else "mesh"
+            try:
+                pipeline = self._pipeline(shader, self._sample_format, draw.two_sided)
+            except ShaderCompileError as exc:
+                if not draw.voxel:
+                    raise
+                # Dropping a voxel draw is the documented degradation (a device that
+                # cannot compile the voxel pipeline still shows the mesh tree), but it
+                # has to leave a trace: without the note the frame just looks empty.
+                self._note("voxel pipeline unavailable (%s), skipping voxel draws"
+                           % sanitize(str(exc)))
+                continue
+            if pipeline is not bound_pipeline:
+                render_pass.set_pipeline(pipeline)
+                bound_pipeline = pipeline
+            if bound_frame is not self._frame_group:
+                render_pass.set_bind_group(0, self._frame_group)
+                bound_frame = self._frame_group
+            if draw.params_group is not bound_params:
+                render_pass.set_bind_group(1, draw.params_group)
+                bound_params = draw.params_group
+            if draw.material_group is not bound_material:
+                render_pass.set_bind_group(2, draw.material_group)
+                bound_material = draw.material_group
+            if vertex_buffer is not bound_vertex:
+                render_pass.set_vertex_buffer(0, vertex_buffer)
+                bound_vertex = vertex_buffer
+            if index_buffer is not bound_index:
+                render_pass.set_index_buffer(index_buffer, "uint32", 0)
+                bound_index = index_buffer
+            render_pass.draw_indexed(
+                draw.index_count,
+                instance_count=1,
+                first_index=draw.first_index,
+                base_vertex=0,
+            )
+        if released:
+            self._note(
+                "geometry released by the caller: %d draw records have no buffers "
+                "and are not in this frame" % released
+            )
+        return released
+
     def _render(self, view: Any, width: int, height: int) -> float:
         if self._disposed:
             raise RuntimeError("ViewerRenderer was disposed")
@@ -1431,39 +1574,22 @@ class ViewerRenderer:
             },
         )
         if self._background_enabled:
+            # Costed on its own so a regression between this record and the next
+            # one is attributable. Three render pass calls are what this is: no
+            # buffer, texture, bind group or pipeline is created or written here,
+            # and the pipeline and the frame bind group are built once in
+            # __init__. Measured (stats()["last_background_ms"], 15 frames per
+            # cell): 0.0031 to 0.0066 ms median at 800x500 and 1280x800, empty
+            # draw list and a 50 draw asset selection, while the whole frame moves
+            # by 0.004 to 0.037 ms on or off. Checked by BackgroundRecordCostTest.
+            background_started = time.perf_counter()
             render_pass.set_pipeline(self._pipelines[("background", self._sample_format, False)])
             render_pass.set_bind_group(0, self._frame_group)
             render_pass.draw(3, 1)
-        for draw in self._draws:
-            if resolve and draw.voxel:
-                # Replaced by the cell resolve.
-                continue
-            shader = "voxel" if draw.voxel else "mesh"
-            try:
-                pipeline = self._pipeline(shader, self._sample_format, draw.two_sided)
-            except ShaderCompileError as exc:
-                if not draw.voxel:
-                    raise
-                # Dropping a voxel draw is the documented degradation (a device that
-                # cannot compile the voxel pipeline still shows the mesh tree), but it
-                # has to leave a trace: without the note the frame just looks empty.
-                self._note("voxel pipeline unavailable (%s), skipping voxel draws"
-                           % sanitize(str(exc)))
-                continue
-            render_pass.set_pipeline(pipeline)
-            render_pass.set_bind_group(0, self._frame_group)
-            render_pass.set_bind_group(1, draw.params_group)
-            render_pass.set_bind_group(2, draw.material_group)
-            if draw.vertex_buffer is None or draw.index_buffer is None:
-                continue
-            render_pass.set_vertex_buffer(0, draw.vertex_buffer)
-            render_pass.set_index_buffer(draw.index_buffer, "uint32", 0)
-            render_pass.draw_indexed(
-                draw.index_count,
-                instance_count=1,
-                first_index=draw.first_index,
-                base_vertex=0,
-            )
+            self._last_background_ms = (time.perf_counter() - background_started) * 1000.0
+        else:
+            self._last_background_ms = 0.0
+        self._encode_draws(render_pass, resolve)
         if resolve:
             # Drawn last: the resolve writes voxel colour and depth with a normal
             # less comparison, so mesh geometry recorded above still occludes a
@@ -1627,6 +1753,9 @@ class ViewerRenderer:
                 "frame_flushes": int(self._frame_flushes),
                 "last_frame_ms": round(self._last_frame_ms, 3),
                 "last_submit_ms": round(self._last_submit_ms, 3),
+                # Four decimals, not three: this record is tens of microseconds, and
+                # rounding it to milliseconds would report 0.0 for every frame.
+                "last_background_ms": round(self._last_background_ms, 4),
                 "channel": self._channel,
                 "channel_code": self._channel_code,
                 "vertex_color_mode": self.vertex_color_mode(),
