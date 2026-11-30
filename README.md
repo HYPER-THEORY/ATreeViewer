@@ -498,15 +498,21 @@ the same suite with cases removed or added, never the same cases run weaker.
 
 | invocation | items | wall clock |
 |------------|-------|------------|
-| `python -m tests.selftest` (delivered) | 754 pass, 7 skip (0 blocked), 0 fail, 0 error | 38.71 s recorded, exit 0, of the 45 s budget; the second run taken for this page measured 37.76 s with the same counts. The phase 8 record was 44.99 s with 732 pass and 2 fail, and nine runs of that tree measured 43.05 to 45.66 s, four of them over the guard (Known limitations) |
+| `python -m tests.selftest` (delivered) | 754 pass, 7 skip (0 blocked), 0 fail, 0 error | 38.71 s recorded, exit 0, of the 45 s budget; four runs taken for this page measured 38.71, 37.76, 37.39 and 36.12 s, three of them 754 pass / 0 fail and one 753 pass / 1 fail (the intermittent dev3 HUD grab in Known limitations). The phase 8 record was 44.99 s with 732 pass and 2 fail, and nine runs of that tree measured 43.05 to 45.66 s, four of them over the guard |
 | `python -m tests.selftest --quick` | 736 pass, 13 skip (0 blocked), 0 fail, 0 error | 32.01 s recorded, exit 0, of the 45 s budget. The shipped assets are absent by construction here and the run says so, which is what exit 4 would be for on a run that did not opt out |
 | `python -m tests.selftest --full` | 761 pass, 0 skip (0 blocked), 0 fail, 0 error | 53.22 s recorded, exit 0, of the 120 s budget |
 
-No case fails in any tier of the tree this page now describes: both delivered runs quoted above are
-754 pass / 0 fail / 0 error / 7 skip, and the quick and full figures come from runs taken the same
-way on this same tree. What used to sit in this paragraph was dev3's debt, and phase 9 paid it in
-`tests/test_ui_app.py`. The two cases that asserted the status line an empty session used to print
-instead of the frame it now draws --
+Four default runs were taken on this tree and they are reported as measured: 754 pass / 0 fail /
+0 error / 7 skip (0 blocked) in 38.71 s, the same counts in 37.76 s, the same counts again in
+36.12 s on the committed tree, and one run of 753 pass / 1 fail in 37.39 s. The single failure is
+intermittent, belongs to dev3's file, and is named in Known limitations:
+`TestHudReadoutMask.test_the_band_covers_the_ink_the_readout_actually_paints`, added in `165e7c5`,
+printed `AssertionError: 0 not greater than 40 : nothing was printed where the readout should be`
+because the offscreen `host.grab()` handed it no accent pixels to count. It passed in the other
+three default runs and in both the `--quick` (32.01 s, 736 pass / 0 fail / 13 skip) and `--full`
+(53.22 s, 761 pass / 0 fail / 0 skip) runs quoted below, which were taken the same way on the same
+tree. What phase 8 dispatched to dev3 is paid: the two cases that asserted the status line an empty
+session used to print instead of the frame it now draws --
 `TestRealAssetLaunch.test_an_untouched_window_reads_as_an_empty_session` and
 `TestCanvasLifetimeProbe.test_offscreen_launch_with_canvas_exits_clean` -- assert the presented
 gradient frame and pin single settled values, which is the posture contract 10.24 states. The dead
@@ -857,6 +863,16 @@ blocked assertions. What is left is outside files dev4 owns.
   rather than an observed failure. The dropped ticks are GIL scheduling while the controller's decode thread runs,
   and the number of chances to drop one grows with the window, so a fixed tolerance of two
   cannot hold at every decode time. dev4 does not edit this file; the numbers are for dev3.
+* `tests/test_ui_docks.py` (owner dev3) gained a second intermittent case in phase 9, and dev4
+  reports it rather than rerunning until it is quiet:
+  `TestHudReadoutMask.test_the_band_covers_the_ink_the_readout_actually_paints` counts accent
+  pixels inside the readout band of an offscreen `host.grab()`, and in one of the four default runs
+  taken for this page the grab came back with none, so the case printed
+  `AssertionError: 0 not greater than 40 : nothing was printed where the readout should be` in
+  11.5 ms. The other three default runs, the `--quick` run and the `--full` run all pass it
+  (6 of 6 of its sibling cases in each). A pixel-evidence case whose input is a widget grab is
+  exactly the kind of gate that needs a synthetic painting path fed to it, which is the rule
+  contract 10.23 states for tolerance branches and which dev4 cannot apply from outside this file.
 * Phase 9 closed the dev3 items phase 8 dispatched. The two `tests/test_ui_app.py` cases that used
   to fail in every tier -- `TestCanvasLifetimeProbe.test_offscreen_launch_with_canvas_exits_clean`
   and `TestRealAssetLaunch.test_an_untouched_window_reads_as_an_empty_session` -- now pin the
