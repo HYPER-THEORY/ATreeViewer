@@ -55,21 +55,21 @@ acceptance list is signed off from.
 
 The empty viewport frames
 ------------------------
-``01_empty_viewport`` is a ``QWidget.grab()`` of the host and is recorded for the eye only: a
-widget grab cannot see a wgpu surface, and the archived copy of it showed the state CONTRACT.md
-10.20 was written against -- a viewport holding nothing but ``#0a0a0a`` -- so it sits in
-:data:`BASELINE_WITHDRAWN` instead of :data:`BASELINE_SUBSET`.  What replaced that comparison is
-:meth:`Capture.empty_gradient_pair`, which takes the frame from the tab's own pixel readback at
-the startup size and again after each resize in :data:`Capture.EMPTY_RESIZE_SIZES` and rules it
-against requirement 4.3's endpoints (:data:`GRADIENT_TOP` over :data:`GRADIENT_BOTTOM`), the way
-``tests/test_render_devices.py`` asserts a gradient frame.  A gradient passes, a uniform frame
-fails, and a build whose empty session has no frame source is reported as ``blocked`` with its
-own refusal line rather than being excused -- the archive of a broken product is not a
-requirement, and neither is its absence.
+An empty session is a renderable state (CONTRACT.md 10.22), so ``01_empty_viewport`` is both a
+compared baseline entry and a ruled frame.  The ``QWidget.grab()`` of the host is archived and
+compared like any other subset shot, and :meth:`Capture.empty_gradient_pair` additionally takes
+the frame from the tab's own pixel readback at the startup size and again after each resize in
+:data:`Capture.EMPTY_RESIZE_SIZES`, because a widget grab is not frame evidence on its own.  Each
+of those is graded row by row against requirement 4.3's endpoints (:data:`GRADIENT_TOP` over
+:data:`GRADIENT_BOTTOM`), the way ``tests/test_render_devices.py`` asserts a gradient frame: a
+gradient passes, a uniform frame fails, and a frame the product did not publish fails with its own
+refusal line in the detail.  There is deliberately no ``blocked`` state in that rule any more -- it
+was the shape this file accepted from a build whose empty session had no frame source, 10.22 ruled
+that build out, and a gate that reports a defect as a footnote is a dead gate (10.23).
 
 The pixel baseline
 ------------------
-The three shots named in :data:`BASELINE_SUBSET` are compared, channel by channel,
+The four shots named in :data:`BASELINE_SUBSET` are compared, channel by channel,
 with the archived copies under :data:`BASELINE_DIR`
 (``tools/pixel_baseline/``, committed, and outside ``cache/`` precisely because the
 self test owns that tree and rewrites it).  A comparison passes when the two images
@@ -86,6 +86,20 @@ every ``self.check`` in this tool is an assertion, so any one of them leaving th
 unhappy turns the exit code into ``EXIT_CAPTURE_FAILED`` rather than a printed warning.
 The self test does not
 run this tool (section 10.13) and this section does not change that.
+
+One band is left out of a comparison, and it is exactly one band: the frame-time row of the HUD.
+Those digits print a measurement of the machine, so the same build on the same desktop reported
+``73.59 ms`` against an archive written at ``0.26 ms`` and moved 0.338 per cent of the picture --
+over the ceiling, and evidence about nothing the product did.  The rectangle comes from the widget
+itself (:meth:`atreeviewer.ui.status_overlay.StatusOverlay.readout_geometry`, widened to the card
+because the card is right anchored and its left edge travels with the widest line, and tall only
+as the label plus half the layout spacing) and is converted to device pixels by
+:func:`atreeviewer.ui.status_overlay.readout_device_rect` at the ratio the PNG was actually
+written at (1280 logical to 2240 pixels here, i.e. 1.75).  The channel name, the idle line, the
+two drop-downs, the debug layer button and the stop-when-still box live in the same card and are
+*not* excluded; they stay under the same tolerance as every other pixel, and a shot with no HUD in
+it is compared whole.  Each comparison prints the band and what share of the picture it is, so a
+mask that ever grew past one text row is visible on the run output instead of only in the manifest.
 
 The window this tool builds is not allowed to be the product's memory
 ---------------------------------------------------------------------
@@ -157,9 +171,12 @@ BASELINE_DIR = os.path.join(REPO_ROOT, "tools", "pixel_baseline")
 #: argued-about number, and the only one of the four that shows a dock rather than a canvas
 #: -- and the material editor at its default row.  Every one of them is a panel level grab,
 #: for the reason recorded under :data:`BASELINE_MAX_MEAN_ABS`: a window level grab is not
-#: reproducible.  The empty viewport used to be the fourth; it is in
-#: :data:`BASELINE_WITHDRAWN` instead, because what its archive showed was the defect.
-BASELINE_SUBSET = ("02_viewport_after_load", "02_hierarchy_tab", "09_material_editor")
+#: reproducible.  ``01_empty_viewport`` was withdrawn while the product still answered an
+#: empty session with a refusal (see :data:`BASELINE_WITHDRAWN`); CONTRACT.md 10.22 made the
+#: empty session a renderable state, its gradient is now asserted row by row by
+#: :meth:`Capture.empty_gradient_pair`, and the id is back in the compared set.
+BASELINE_SUBSET = ("01_empty_viewport", "02_viewport_after_load", "02_hierarchy_tab",
+                   "09_material_editor")
 #: A channel difference at or below this is not a visible change: it is font hinting,
 #: subpixel antialiasing, and the handful of pixels that carry live text (a frame counter,
 #: a clock) between two runs of the *same* build.
@@ -179,19 +196,24 @@ BASELINE_MAX_SHIFT_RATIO = 0.002
 BASELINE_MAX_MEAN_ABS = 0.5
 #: Subset entries that are recorded for a person to look at but deliberately *not* compared,
 #: with the reason they were withdrawn.  An archived picture is a requirement only if it shows
-#: the requirement: ``01_empty_viewport`` was captured from the state CONTRACT.md 10.20 was
-#: written against, a viewport holding nothing but ``#0a0a0a``, so comparing against it would
-#: fail the moment the product started drawing the gradient it is supposed to draw.  The shot
-#: is still taken and still in the manifest; what replaces the comparison is
-#: :meth:`Capture.empty_gradient_rule`, which asserts the rule instead of the accident.  It
-#: returns to :data:`BASELINE_SUBSET` when an archive made from a gradient-capable build is
-#: written with ``--update-baseline``.
-BASELINE_WITHDRAWN = {
-    "01_empty_viewport": ("archived from the pre-10.20 black state (measured: 2240x1206, top, "
-                          "middle and bottom row all (10, 10, 10)); the gradient rule replaced "
-                          "the comparison, and the archive needs re-capturing from a build "
-                          "whose empty session has a frame source"),
-}
+#: the requirement, so this holds the ids whose archive was made from a state the product has
+#: since been ruled away from -- and it is empty now, because the one entry it had was
+#: ``01_empty_viewport``, captured from the pre-10.20 viewport that held nothing but
+#: ``#0a0a0a``.  CONTRACT.md 10.22 made an empty session a renderable state, the gradient rule
+#: (:meth:`Capture.empty_gradient_pair`) proves the shipped build really draws it, and
+#: ``--update-baseline`` re-archived the shot from a visible window, so the id sits in
+#: :data:`BASELINE_SUBSET` again.  Withdrawing an entry needs a reason written here, and a
+#: reason that goes away has to take the entry with it back into the compared set.
+BASELINE_WITHDRAWN = {}
+#: The one band a viewport comparison leaves out, and why.  Kept as a constant so the manifest
+#: states the policy without a reader having to open the code: see :func:`hud_readout_geometry`
+#: for the derivation, :func:`compare_images` for the use and
+#: :meth:`Capture.record_baseline` for what each run prints about it.
+READOUT_MASK_POLICY = (
+    "the HUD's frame-time row only, from atreeviewer.ui.status_overlay.readout_geometry "
+    "converted by readout_device_rect (device pixels = logical rect times the ratio the PNG "
+    "was written at); the channel name, the idle line and the four controls in the same card "
+    "stay compared")
 #: Requirement 4.3's background, which CONTRACT.md 10.20 turns into a startup requirement: the
 #: top row of the viewport is ``#bdc3c7`` and the bottom row is ``#2c3e50``, before anything is
 #: loaded.  These are the integers of the hex pair, not a rounding of a photograph.
@@ -316,7 +338,56 @@ def row_profile(path: str) -> dict:
             "bottom": list(means[2]), "span": round(span, 2), "method": method}
 
 
-def compare_images(path_a: str, path_b: str) -> dict:
+def hud_readout_geometry(widget) -> dict:
+    """What the HUD's frame-time row occupies inside ``widget``, in the widget's own pixels.
+
+    ``{}`` when the grabbed widget holds no overlay, which is the case for a dock, a menu, or an
+    exported frame: those pictures are then compared whole, with nothing excluded.  Otherwise the
+    answer is read from the live widget through the overlay's own door, so the tool never has to
+    know how tall a Consolas line is or where the card sits -- and never has to be re-measured
+    when the HUD changes shape.
+    """
+    if widget is None:
+        return {}
+    try:
+        from atreeviewer.ui.status_overlay import StatusOverlay
+    except Exception as exc:
+        return {"error": "overlay unavailable: %s" % _ascii("%s: %s"
+                                                           % (type(exc).__name__, exc))}
+    try:
+        overlays = list(widget.findChildren(StatusOverlay))
+        visible = [item for item in overlays if item.isVisible()]
+        overlay = (visible or overlays or [None])[0]
+        if overlay is None:
+            return {}
+        geometry = overlay.readout_geometry(widget)
+    except Exception as exc:
+        return {"error": "readout geometry: %s" % _ascii("%s: %s"
+                                                         % (type(exc).__name__, exc))}
+    return _plain(geometry)
+
+
+def hud_device_rect(hud: dict, image_width: int, image_height: int) -> dict:
+    """The device pixel rectangle of ``hud``'s readout row in an ``image_width`` picture.
+
+    Thin delegation to :func:`atreeviewer.ui.status_overlay.readout_device_rect`: the band is
+    the overlay's own geometry question, and letting the tool keep a second copy of the answer
+    is how a mask ends up pointing at last release's HUD.  The import is lazy because this file
+    has to report a missing environment before it can import Qt at all.
+    """
+    if not hud or "row" not in hud:
+        return {}
+    try:
+        from atreeviewer.ui.status_overlay import readout_device_rect
+    except Exception:
+        return {}
+    try:
+        return readout_device_rect(hud, image_width, image_height) or {}
+    except Exception:
+        return {}
+
+
+def compare_images(path_a: str, path_b: str, hud: dict = None) -> dict:
     """Difference statistics between two PNGs, as ``{mean_abs, shift_ratio, ...}``.
 
     ``size`` mismatch is reported instead of measured -- a different window size is a
@@ -324,6 +395,15 @@ def compare_images(path_a: str, path_b: str) -> dict:
     when it is importable (it is, on any install that can render a canvas); the fallback
     samples a grid so a baseline check degrades in resolution rather than crashing on the
     machine that most needs to run it.
+
+    ``hud`` is the readout geometry :meth:`Capture.shot` recorded for the picture at ``path_a``
+    (empty for anything that holds no HUD).  When it is there, the device pixels of the
+    frame-time row are left out of every number this returns: that line prints a measurement of
+    the machine, not a property of the product, and it is the one part of a viewport grab two
+    runs of one build cannot be asked to agree on.  The row alone is excluded -- see
+    :func:`hud_device_rect` for how the band is derived and :meth:`Capture.record_baseline` for
+    what the run prints about it -- so the channel name, the idle line and the four controls
+    that share the card stay under the same tolerance as the rest of the picture.
     """
     left = read_rgb(path_a)
     right = read_rgb(path_b)
@@ -336,6 +416,7 @@ def compare_images(path_a: str, path_b: str) -> dict:
     if (width, height) != (width_b, height_b):
         return {"error": "size %dx%d vs %dx%d" % (width, height, width_b, height_b)}
     out = {"size": [width, height]}
+    mask = hud_device_rect(hud or {}, width, height)
     try:
         import numpy as np
     except Exception:
@@ -346,12 +427,21 @@ def compare_images(path_a: str, path_b: str) -> dict:
         first = first[:, :width * 3].astype(np.int16).reshape(height, width, 3)
         second = second[:, :width * 3].astype(np.int16).reshape(height, width, 3)
         delta = np.abs(first - second)
+        per_pixel = delta.max(axis=2)
+        keep = np.ones((height, width), dtype=bool)
+        if mask:
+            keep[mask["y0"]:mask["y1"], mask["x0"]:mask["x1"]] = False
+        kept = int(keep.sum())
+        if kept <= 0:
+            return {"error": "the masked region covered the whole %dx%d picture"
+                             % (width, height)}
         out["method"] = "numpy full"
-        out["sampled"] = int(width * height)
-        out["mean_abs"] = round(float(delta.mean()), 4)
+        out["sampled"] = kept
+        out["mean_abs"] = round(float(delta[keep].mean()), 4)
         out["shift_ratio"] = round(float(
-            (delta.max(axis=2) > BASELINE_CHANNEL_SPAN).mean()), 6)
-        out["max_abs"] = int(delta.max())
+            (per_pixel[keep] > BASELINE_CHANNEL_SPAN).mean()), 6)
+        out["max_abs"] = int(per_pixel[keep].max())
+        out["masked"] = mask
         return out
     total = 0
     summed = 0
@@ -364,6 +454,9 @@ def compare_images(path_a: str, path_b: str) -> dict:
         row_b = y * stride_b
         x = 0
         while x < width:
+            if mask and mask["x0"] <= x < mask["x1"] and mask["y0"] <= y < mask["y1"]:
+                x += step
+                continue
             offset_a = row_a + x * 3
             offset_b = row_b + x * 3
             channel_max = 0
@@ -384,6 +477,7 @@ def compare_images(path_a: str, path_b: str) -> dict:
     out["mean_abs"] = round(summed / float(max(1, total * 3)), 4)
     out["shift_ratio"] = round(moved / float(max(1, total)), 6)
     out["max_abs"] = int(worst)
+    out["masked"] = mask
     return out
 
 
@@ -872,7 +966,8 @@ class Capture:
             "tolerance": {"channel_span": BASELINE_CHANNEL_SPAN,
                           "max_shift_ratio": BASELINE_MAX_SHIFT_RATIO,
                           "max_mean_abs": BASELINE_MAX_MEAN_ABS,
-                          "fallback_stride": BASELINE_FALLBACK_STRIDE},
+                          "fallback_stride": BASELINE_FALLBACK_STRIDE,
+                          "readout_row_excluded": READOUT_MASK_POLICY},
             "update": bool(getattr(args, "update_baseline", False)),
             "withdrawn": dict(BASELINE_WITHDRAWN),
             "withdrawn_shots": [], "withdrawn_refused": [],
@@ -880,7 +975,7 @@ class Capture:
                               "channel_tolerance": GRADIENT_CHANNEL_TOLERANCE,
                               "min_span": GRADIENT_MIN_SPAN},
             "seen": [], "archived": 0, "compared": 0, "failed": 0, "missing": 0,
-            "results": {}, "shots": [],
+            "masked": 0, "results": {}, "shots": [],
         }
 
     # ---------------------------------------------------------- recording
@@ -956,10 +1051,20 @@ class Capture:
             record["action"] = "archived"
             record["reference"] = _fwd(target)
             record["bytes"] = len(blob)
+            # What a future run will leave out of this comparison, stated at the moment the
+            # reference is written: an archive whose mask nobody remembered is how a baseline
+            # starts hiding a panel.
+            size = _plain(entry.get("size") or [])
+            record["size"] = [int(value) for value in size][:2] if len(size) >= 2 else []
+            record["mask"] = hud_device_rect(entry.get("hud_row") or {},
+                                             record["size"][0] if record["size"] else 0,
+                                             record["size"][1] if len(record["size"]) > 1 else 0)
             state["archived"] += 1
             state["results"][step_id] = "archived"
-            print("baseline %-30s archived %s (%d bytes)"
-                  % (step_id, _fwd(target), len(blob)))
+            print("baseline %-30s archived %s (%d bytes, %s, mask %s)"
+                  % (step_id, _fwd(target), len(blob),
+                     "%dx%d" % tuple(record["size"] or [0, 0]),
+                     record["mask"] or "none"))
             return
         if not os.path.isfile(target):
             record["action"] = "no archive"
@@ -968,7 +1073,7 @@ class Capture:
             state["results"][step_id] = "no archive"
             print("baseline %-30s no archive: %s" % (step_id, _fwd(target)))
             return
-        delta = compare_images(source, target)
+        delta = compare_images(source, target, hud=entry.get("hud_row") or {})
         record["action"] = "compared"
         record["reference"] = _fwd(target)
         if delta.get("error"):
@@ -985,12 +1090,23 @@ class Capture:
         state["results"][step_id] = "ok" if ok else "drift"
         if not ok:
             state["failed"] += 1
+        mask = delta.get("masked") or {}
         detail = ("mean_abs %.3f of %.1f, shifted %.3f%% of %.3f%%, worst channel %d, "
                   "%d px, %s" % (delta["mean_abs"], BASELINE_MAX_MEAN_ABS,
                                  100.0 * float(delta["shift_ratio"]),
                                  100.0 * BASELINE_MAX_SHIFT_RATIO,
                                  int(delta["max_abs"]), int(delta["sampled"]),
                                  delta["method"]))
+        if mask:
+            # Say what was excluded and how much of the picture that is, so a mask that grew
+            # past one text row is visible on the run output rather than only in the manifest.
+            detail += (", frame-time row [%d, %d, %d, %d] excluded: %d px of %d (%.4f%%), %s"
+                       % (mask["x0"], mask["y0"], mask["x1"], mask["y1"],
+                          mask["pixels"], int(delta["size"][0]) * int(delta["size"][1]),
+                          100.0 * mask["pixels"] / float(max(1, int(delta["size"][0])
+                                                            * int(delta["size"][1]))),
+                          mask.get("text") or ""))
+            state["masked"] = int(state.get("masked") or 0) + 1
         self.check("90 pixel baseline %s" % step_id, ok, detail)
         print("baseline %-30s %s  %s"
               % (step_id, "PASS" if ok else "FAIL", detail))
@@ -1002,6 +1118,11 @@ class Capture:
         with ``--only`` that skipped the whole subset would report zero failures out of
         simple absence.  This is the gate that turns "nothing was compared" into a
         visible result instead of a green run.
+
+        A full run is also held to the subset list itself: an entry that produced no picture
+        never reaches ``seen``, and comparing three of four named shots is not what four named
+        shots mean.  Without that, the archive of a state could disappear from a run quietly,
+        which is the dead gate CONTRACT.md 10.23 exists to forbid.
         """
         state = self.manifest["pixel_baseline"]
         withdrawn = sorted(state.get("withdrawn_shots") or [])
@@ -1021,6 +1142,10 @@ class Capture:
         environment = self.manifest.get("environment") or {}
         if not environment.get("visible_desktop"):
             suffix = ", captured without a visible desktop"
+        masked = int(state.get("masked") or 0)
+        mask_note = ("; frame-time row of the HUD excluded in %d of %d compares (%s)"
+                     % (masked, len(seen), READOUT_MASK_POLICY) if masked else
+                     "; no compare excluded a frame-time row (no HUD geometry was reported)")
         if self.args.update_baseline:
             self.check("90 pixel baseline archive written",
                        counts.get("archived", 0) == len(seen),
@@ -1028,16 +1153,22 @@ class Capture:
                        % (counts.get("archived", 0), len(seen),
                           _fwd(self.baseline_dir), suffix))
             return
+        absent = [name for name in self.baseline_subset if name not in seen]
+        if not self.args.only:
+            self.check("90 every baseline subset shot was compared", not absent,
+                       "subset %r, taken and compared %r, absent %r -- a named reference that "
+                       "no shot reached is not a gate"
+                       % (list(self.baseline_subset), seen, absent))
         self.check("90 pixel baseline compared",
                    counts["no archive"] == 0 and counts["error"] == 0
                    and counts["drift"] == 0,
                    "%d compared, %d drifted, %d errors, %d with no archive of %d subset "
-                   "shots%s (tolerance mean_abs<=%.1f, shifted<=%.3f%% at span %d; "
+                   "shots%s (tolerance mean_abs<=%.1f, shifted<=%.3f%% at span %d%s; "
                    "--update-baseline re-archives)"
                    % (counts["ok"], counts["drift"], counts["error"],
                       counts["no archive"], len(seen), suffix,
                       BASELINE_MAX_MEAN_ABS, 100.0 * BASELINE_MAX_SHIFT_RATIO,
-                      BASELINE_CHANNEL_SPAN))
+                      BASELINE_CHANNEL_SPAN, mask_note))
 
     # ------------------------------------------------------------ accessors
     def viewport(self):
@@ -1170,6 +1301,12 @@ class Capture:
         entry["bytes"] = os.path.getsize(path) if os.path.isfile(path) else 0
         entry.update(rgb_stats(pixmap.toImage()))
         entry["ok"] = True
+        if method == "widget":
+            # Recorded before the baseline comparison, from the widget that produced this very
+            # pixmap, so the one band the product cannot promise to print twice is the only band
+            # the comparison leaves out.  A grab with no HUD in it stores an empty dict and is
+            # compared whole.
+            entry["hud_row"] = hud_readout_geometry(target)
         if method == "screen" and int(entry["color_buckets"]) <= 2:
             # Measured on this desktop: grabWindow(0) hands back the wallpaper with
             # no windows in it, so a screen grab is not evidence here and the
@@ -1289,6 +1426,11 @@ class Capture:
         entry["bytes"] = os.path.getsize(path) if os.path.isfile(path) else 0
         entry.update(rgb_stats(image))
         entry["ok"] = True
+        # Deliberately no ``hud_row`` here.  A composite is stitched from a device resolution
+        # base grab and logical coordinate popup grabs, so no rectangle derived from one widget
+        # tree describes the picture, and a band that cannot be derived honestly must not be
+        # excluded from a comparison.  No composite id is in BASELINE_SUBSET for the same reason
+        # the popup shots are not reference images.
         if state:
             entry["state"] = _plain(state)
         self.record_baseline(entry)
@@ -1309,6 +1451,8 @@ class Capture:
             out["overlay"] = _plain(values() if callable(values) else values)
             out["overlay_text"] = _ascii(overlay.status_text())
             out["overlay_geometry"] = _plain(overlay.overlay_geometry())
+            out["overlay_readout_row"] = _plain(
+                overlay.readout_geometry(self.host()) if self.host() is not None else {})
             out["overlay_top_right"] = bool(overlay.is_top_right())
             out["overlay_visible"] = bool(overlay.isVisible())
             out["overlay_clipped"] = _overlay_clips_text(overlay)
@@ -1556,13 +1700,16 @@ class Capture:
         if tab is not None:
             host_state = {"placeholder": _ascii(str(
                 getattr(getattr(tab, "placeholder", None), "text", lambda: "")()))}
-            # Recorded for the eye, ruled on elsewhere: a widget grab cannot see a wgpu
-            # surface, so this is not evidence about the frame and is not compared against
-            # the archive either (see BASELINE_WITHDRAWN).
-            host_state["compared"] = False
+            # The archive of the shipped empty viewport, compared like every other subset entry
+            # with only its frame-time row left out (see READOUT_MASK_POLICY), and additionally
+            # ruled on the frame the product read back rather than on this photograph: 10.22 made
+            # the empty session renderable, which is what put the id back in BASELINE_SUBSET.
+            host_state["compared"] = True
+            host_state["frame_evidence"] = "empty_gradient_pair"
             host_state["ruled_by"] = "empty_gradient_pair"
             self.shot("01_empty_viewport", tab.host, "widget",
-                      "empty viewport host (widget grab, not frame evidence)", host_state)
+                      "empty viewport host (widget grab; the frame itself is read back by "
+                      "empty_gradient_pair)", host_state)
             self.empty_gradient_pair(tab)
 
     #: Window sizes for the empty-state resize frames, in logical pixels.  Two, because one
@@ -1606,18 +1753,22 @@ class Capture:
 
         Three frames, all of them the shipped window with nothing loaded: the startup size the
         operator asked for, then each entry of :data:`EMPTY_RESIZE_SIZES` after a programmatic
-        ``resize()``.  CONTRACT.md 10.20 is about the *frame*, and ``QWidget.grab()`` of the
-        host cannot see a wgpu surface, so the pixels come from the tab's own readback door
-        (``capture_png``) -- the route step 11 uses for the exported image.  The resize pair is
-        what proves the ask re-arms; the startup frame is what proves the ruling itself.
+        ``resize()``.  CONTRACT.md 10.20 is about the *frame*, so the pixels come from the tab's own
+        readback door (``capture_png``, the route step 11 uses for the exported image) rather than
+        from a photograph of the widget: the host grab on this desktop does reproduce the same rows
+        (measured: 2240x1206, top (189, 195, 199), bottom (44, 62, 80)), but a grab of a widget
+        holding a GPU surface is not something to build a requirement on.  The resize pair is what
+        proves the ask re-arms; the startup frame is what proves the ruling itself.
 
         The verdict is one of three states, and they mean different things.  A graded frame is
         checked: a gradient passes, a uniform one fails, and a wrong one fails, because a fixed
-        product has to pass this and a black canvas must not.  No frame at all is reported as
-        ``blocked`` with the child's own refusal line, which is the state of a build whose
-        controller has no frame source for an empty session -- a real finding, and a different
-        one from a broken viewport.  ``file_shot`` returns before its ``state`` when there is no
-        file, so every number a reader needs is also kept under ``empty_resize_pair``.
+        product has to pass this and a black canvas must not.  No frame at all is now a failing
+        check that quotes the window's own reason line: CONTRACT.md 10.22 made the empty session a
+        renderable state, so the state this rule used to file as ``blocked`` -- a controller with no
+        frame source for a session that holds nothing -- is a product defect, and a gate that
+        reported it as a footnote would be the dead gate 10.23 forbids.  ``file_shot`` returns
+        before its ``state`` when there is no file, so every number a reader needs is also kept
+        under ``empty_resize_pair``.
         """
         original = [int(self.window.width()), int(self.window.height())]
         facts = {"sizes": [], "restored_to": original,
@@ -1656,14 +1807,13 @@ class Capture:
                 if one["exists"]:
                     one["gradient"] = self.gradient_verdict(path)
                 facts["sizes"].append(one)
-                # A frame the product refused to publish is a blocked gate, not a broken
-                # capture, and the shot row carries the product's own reason line so a
-                # reviewer never has to guess which of the two happened here.
+                # Under CONTRACT.md 10.22 an empty session that publishes no frame is a defect,
+                # not a refusal to be filed under "blocked": the readback of the shipped window is
+                # the frame evidence this step exists to collect, so a missing file stays a missing
+                # file and the gate below fails on it with the product's own reason line.
                 self.file_shot("01_empty_viewport_gradient_%s" % tag, path,
                                "empty viewport readback at the %s size %r"
-                               % (kind, [width, height]), one,
-                               blocked_reason=str(one.get("capture_note")
-                                                  or one.get("capture_error") or ""))
+                               % (kind, [width, height]), one)
         finally:
             try:
                 self.window.resize(original[0], original[1])
@@ -1683,18 +1833,20 @@ class Capture:
             facts["gradient_state"] = startup["gradient"]["state"]
         else:
             first = facts["sizes"][0] if facts["sizes"] else {}
-            facts["gradient_state"] = "blocked"
+            facts["gradient_state"] = "no frame"
             facts["gradient_blocked_reason"] = _ascii(
                 str(first.get("capture_note") or first.get("capture_error")
                     or (first.get("base_frame") or {}).get("note") or "no capture attempt"))
-            facts["gradient_waiting_on"] = (
-                "the controller half of CONTRACT.md 10.20: an empty session has to hand the ui "
-                "a frame source that publishes the background pass, so no PNG exists here to "
-                "rule on.  Re-archive 01_empty_viewport once that lands and put the id back in "
-                "BASELINE_SUBSET.")
-            self.note("empty viewport gradient: BLOCKED, not passed -- the shipped window "
-                      "presented no frame while empty (%s)"
-                      % facts["gradient_blocked_reason"])
+            self.check("01 the empty session publishes a frame to read back", False,
+                       "no readback PNG at any of %r; the window said: %s -- CONTRACT.md 10.22 "
+                       "makes an empty session a renderable state, so this is a product failure "
+                       "rather than a capture gap (see the manifest's environment and "
+                       "empty_viewport_gradient.frames sections for what the tab reported)"
+                       % ([[one["window_size"][0], one["window_size"][1]]
+                           for one in facts["sizes"]], facts["gradient_blocked_reason"]))
+            facts["gradient_note"] = (
+                "10.22 landed, so there is nothing left to wait for: the ids that used to point "
+                "here as a blocked gate are compared against the archive in BASELINE_SUBSET.")
         self.data("empty_viewport_gradient", {
             "state": facts["gradient_state"],
             "frames": [{"kind": one["kind"], "size": one["window_size"],
@@ -1704,7 +1856,7 @@ class Capture:
                         "presented": one.get("presented_frames"),
                         "requests": one.get("frame_requests")}
                        for one in facts["sizes"]],
-            "waiting_on": facts.get("gradient_waiting_on", ""),
+            "waiting_on": facts.get("gradient_note", ""),
             "reason": facts.get("gradient_blocked_reason", ""),
         })
         facts["verdict"] = self.manifest.get("empty_viewport_gradient", {})

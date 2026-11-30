@@ -7,10 +7,16 @@ text assertable from tests.
 
 :class:`StatusOverlay` parents itself into a host widget and floats above it,
 following every resize.
+
+:func:`readout_device_rect` is the geometry door the pixel baseline borrows.  The render time is
+a measurement of the machine, so two runs of one build cannot be asked to print the same digits;
+the door turns the rectangle that line occupies into the device pixels of a photograph of the
+host, which lets a comparison leave that row out while every field next to it stays compared.
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List, Optional, Sequence
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QTimer, Qt
@@ -39,6 +45,15 @@ _BOX_INSET = 4
 
 #: Width of the strip reserved on the right of a control for its drop-down indicator.
 ARROW_RESERVE = 16
+
+#: How far left of the card the frame-time row's exclusion band reaches, in
+#: :meth:`StatusOverlay.readout_geometry`.  The card hangs off the host's right edge at
+#: :data:`MARGIN`, so its right edge never moves while its left edge travels with the width of
+#: the widest line: a readout that grows one character widens the card and every row in it
+#: shifts left.  A pixel comparison that masks the row has to cover where the *previous* run
+#: printed the same digits, and that distance is bounded by the anchor the card is allowed to
+#: sit at, which is :data:`MARGIN`.  Clamped to the host, so a narrow host simply masks less.
+READOUT_SLACK = MARGIN
 
 
 class StatusOverlay(QWidget):
@@ -260,6 +275,70 @@ class StatusOverlay(QWidget):
         near_right = abs(host.width() - (rect.x() + rect.width())) <= MARGIN + 2
         return bool(near_right and rect.y() <= MARGIN + 2)
 
+    def readout_geometry(self,
+                         relative_to: Optional[QWidget] = None) -> Dict[str, Any]:
+        """Where the frame-time readout is, measured in another widget's pixels.
+
+        :meth:`overlay_geometry` reports the whole card, and the card is exactly the wrong
+        answer for a pixel comparison: four of its rows are fields a run has to keep honest
+        about -- the channel name, the idle line, the two drop-downs, the debug layer button and
+        the stop-when-still box -- and only the top row prints a measurement of the machine,
+        which is the one line two runs of one build cannot be expected to agree on.  So this
+        reports the band that one row occupies.
+
+        The band is derived from the live layout rather than remembered: it is the readout
+        label's own rectangle, grown vertically by half the layout spacing (that half is the
+        whole gap to the next line, so the neighbours stay outside it by construction) and
+        widened horizontally to the card plus :data:`READOUT_SLACK` for the reason given there.
+
+        ``relative_to`` selects the coordinate system -- the widget that will be photographed,
+        so the caller converts once.  Returns ``{}`` when there is no readout to place, which an
+        overlay under construction genuinely is.
+        """
+        label = getattr(self, "time_label", None)
+        host = getattr(self, "_host", None)
+        if label is None or host is None:
+            return {}
+        ref = host if relative_to is None else relative_to
+        layout = self.layout()
+        spacing = int(layout.spacing()) if layout is not None else 0
+        margins = layout.contentsMargins() if layout is not None else None
+        left = int(margins.left()) if margins is not None else 0
+        right = int(margins.right()) if margins is not None else 0
+        card = self.geometry()
+        pad = max(0, spacing // 2)
+        try:
+            origin = label.mapTo(ref, QPoint(0, 0))
+            # ``mapTo`` takes a point in this widget's own coordinates, whose origin is the
+            # card's top left; ``card.x()`` is already the card's position in the parent, so
+            # feeding it in would count the offset twice and land the band off the panel.
+            corner = self.mapTo(ref, QPoint(0, 0))
+            card_left = int(corner.x())
+            card_right = int(corner.x()) + int(card.width())
+        except RuntimeError:  # a half-disposed widget, which is not a placement
+            return {}
+        width = max(1, int(ref.width()))
+        label_box = {"x": int(origin.x()), "y": int(origin.y()),
+                     "width": int(label.width()), "height": int(label.height())}
+        row = {"x": max(0, card_left - READOUT_SLACK),
+               "y": max(0, int(label_box["y"]) - pad),
+               "width": min(width, card_right + READOUT_SLACK)
+               - max(0, card_left - READOUT_SLACK),
+               "height": int(label_box["height"]) + 2 * pad}
+        return {
+            "row": row,
+            "label": label_box,
+            "card": {"x": card_left, "y": int(corner.y()),
+                     "width": int(card.width()), "height": int(card.height())},
+            "text": str(label.text() or ""),
+            "widget": [int(ref.width()), int(ref.height())],
+            "dpr": float(ref.devicePixelRatioF()),
+            "spacing": spacing,
+            "pad": pad,
+            "slack": READOUT_SLACK,
+            "inset": [left, right],
+        }
+
     # --------------------------------------------------------------- controls
     def enable_controls(self) -> "OverlayControls":
         """Add the render switch row to the panel (CONTRACT.md section 5).
@@ -478,3 +557,57 @@ def _make_label(text: str, font: QFont, parent: QWidget) -> QLabel:
 
 def _clip(text: str, width: int) -> str:
     return text if len(text) <= width else text[: max(0, width - 1)] + "~"
+
+
+def readout_device_rect(geometry: Optional[Dict[str, Any]], image_width: int,
+                        image_height: int) -> Dict[str, Any]:
+    """``readout_geometry``'s row, expressed in the pixels of a photograph of the host.
+
+    A grab is not in the coordinates widgets are laid out in: ``QWidget.grab()`` on this desktop
+    renders a 1280 logical pixel wide host into a 2240 pixel PNG, because the screen's device
+    pixel ratio is 1.75.  The scale is therefore *derived*, never typed -- the two authorities
+    are the widget's own logical size, which :meth:`StatusOverlay.readout_geometry` reports, and
+    the size of the image the caller is about to compare -- so the same call is correct at 760,
+    1040 or 1280, at ratio 1.0 or 1.75, and at a ratio the widget itself did not expect.  The
+    reported ``dpr`` travels along so a disagreement between what the widget thought and what the
+    picture measures stays visible instead of being silently averaged away.
+
+    Edges go outward (``floor`` for the first, ``ceil`` for the one past the last) because the
+    question being asked is whether any printed pixel of the readout escapes the band; a band
+    that is one pixel short would let a changed digit slip into a comparison, and one pixel of
+    gradient on the edge of a text row is not evidence anyone loses.  ``{}`` means there is
+    nothing to exclude: no overlay, no row, or a row that lands outside the picture.
+    """
+    if not isinstance(geometry, dict) or not isinstance(geometry.get("row"), dict):
+        return {}
+    row = geometry["row"]
+    widget = geometry.get("widget") or [0, 0]
+    try:
+        logical_width = float(widget[0])
+        logical_height = float(widget[1])
+        box = [float(row["x"]), float(row["y"]),
+               float(row["width"]), float(row["height"])]
+        width = int(image_width)
+        height = int(image_height)
+    except (TypeError, ValueError, IndexError, KeyError):
+        return {}
+    if width <= 0 or height <= 0 or logical_width <= 0.0 or logical_height <= 0.0:
+        return {}
+    if box[2] <= 0.0 or box[3] <= 0.0:
+        return {}
+    scale_x = width / logical_width
+    scale_y = height / logical_height
+    x0 = max(0, int(math.floor(box[0] * scale_x)))
+    y0 = max(0, int(math.floor(box[1] * scale_y)))
+    x1 = min(width, int(math.ceil((box[0] + box[2]) * scale_x)))
+    y1 = min(height, int(math.ceil((box[1] + box[3]) * scale_y)))
+    if x1 <= x0 or y1 <= y0:
+        return {}
+    return {
+        "x0": x0, "y0": y0, "x1": x1, "y1": y1,
+        "pixels": (x1 - x0) * (y1 - y0),
+        "ratio": [round(scale_x, 4), round(scale_y, 4)],
+        "dpr": geometry.get("dpr"),
+        "text": _clip(str(geometry.get("text") or ""), 40),
+    }
+
