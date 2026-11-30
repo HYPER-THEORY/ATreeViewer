@@ -180,17 +180,25 @@ CHILD_LIFETIME_S = 25.0
 #: platform, measured while phase 8 re-cut the timing gates.  A ceiling that is only a number
 #: cannot be judged on a slower box -- nobody can tell a 16x margin from a 1.2x one -- so the
 #: gates below name the measurement they sit above and print it, with the observed value,
-#: when they trip.  Read these as the standalone cost of one child: ``setUpModule`` fires all
-#: five together, and a contended run of the same five measured 4.04-4.11 s for every one of
-#: them (5.18 s for the canvas child), which is why the written bounds below are the operative
-#: number and ``measured * CHILD_SLOWDOWN_NAMED`` only ever raises a ceiling, never lowers one.
-#: ``launch_switches`` was re-measured in phase 9, when its settle window went 350 ms -> 1200 ms
-#: to cover the 700 ms re-ask of CONTRACT.md 10.22: 2.52 s alone, 4.11 s contended.
+#: when they trip.  Read these as roughly the standalone cost of one child.  ``setUpModule``
+#: fires all five together, and a contended run of the same five measured 4.17-4.26 s for the
+#: four children that only build a window and 4.94 s for the canvas child -- that is the box
+#: floor for a PySide process here, not a per-test cost -- which is why the written bounds
+#: below are the operative number and ``measured * CHILD_SLOWDOWN_NAMED`` only ever *raises* a
+#: ceiling, never lowers one: raising ``exit_environment`` from its measured 0.52 to the 4.17
+#: it costs in contention would lift its ceiling from 8 s to 16 s and let a child that hangs
+#: for a quarter of the suite budget pass.  That is why only ``launch_switches`` moved when its
+#: child changed in phase 9 (a 350 ms fixed settle window -- which lost the async decode on a
+#: cold cache, the real flake this round fixed -- then a poll until the load reaches a terminal
+#: phase) and ``canvas_loaded`` when the re-ask grew: they got measurably more work to do, so
+#: the recorded launch_switches figure went 2.52 -> 4.11 -> 4.26 s.  ``canvas_loaded`` stays at
+#: its written 4.49 even though it now costs 4.94 in contention, because a canvas teardown that
+#: genuinely needs 4.94 s is exactly the regression that bound is there to notice.
 CHILD_SECONDS_MEASURED = {
     "exit_environment": 0.52,
     "app_flag": 0.52,
     "exit_bare": 0.74,
-    "launch_switches": 4.11,
+    "launch_switches": 4.26,
     "canvas_loaded": 4.49,
 }
 #: How many times slower than that measurement a ceiling is willing to call a hang.  Used to
