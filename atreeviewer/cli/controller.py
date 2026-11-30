@@ -219,7 +219,13 @@ class _ChannelSource(object):
 class HeadlessController(object):
     """Session state and the whole command surface."""
 
-    #: commands that are meaningless before an asset is loaded
+    #: Commands that are meaningless before an asset is loaded. The frame verbs are
+    #: deliberately absent: contract 10.20 makes the empty viewport a rendered state, and
+    #: requirement 1 is the window a user sees before loading anything. `render` and
+    #: `render_to_target` are guarded by :meth:`require_frame_session`, which keeps the
+    #: refusal for a decode that is still running and names the GPU cause when the device
+    #: cannot be created. ``tests/test_static_rules.py`` pins both lists, so a frame verb
+    #: cannot quietly move back into the refusing set.
     REQUIRES_ASSET = (
         "info",
         "describe",
@@ -233,9 +239,11 @@ class HeadlessController(object):
         "voxel_backend",
         "debug",
         "camera",
-        "render",
         "material",
     )
+
+    #: The commands that answer an empty session with a real frame.
+    FRAME_VERBS = ("render", "render_to_target")
 
     def __init__(
         self,
@@ -593,18 +601,49 @@ class HeadlessController(object):
             self.tabs.append({"index": self._next_tab, "kind": kind, "title": title, "visible": True})
             self._next_tab += 1
 
-    def require_resource(self) -> Any:
+    def _running_load(self) -> Optional[Dict[str, Any]]:
+        """The background decode still in flight, or None. One poll, one message source."""
         self._poll_async()
+        with self._async_lock:
+            record = self._async
+        if record is not None and record["state"] == "running":
+            return record
+        return None
+
+    @staticmethod
+    def _running_load_message(record: Dict[str, Any]) -> str:
+        return "the async load of %s is still running, run 'wait' first" % str(record["path"]).replace("\\", "/")
+
+    def require_resource(self) -> Any:
+        record = self._running_load()
         if self.resource is None:
-            with self._async_lock:
-                record = self._async
-            if record is not None and record["state"] == "running":
-                raise CommandError(
-                    "the async load of %s is still running, run 'wait' first"
-                    % str(record["path"]).replace("\\", "/")
-                )
+            if record is not None:
+                raise CommandError(self._running_load_message(record))
             raise CommandError("no asset loaded, run 'load <path>' first")
         return self.resource
+
+    def require_frame_session(self) -> None:
+        """Guard for the frame verbs: an empty session draws, a running decode does not.
+
+        Requirement 1 together with 4.3 says the window the user first sees is 1280x800 and
+        its background is the sky-to-ground gradient, and contract 10.20 makes that gradient
+        a *rendered* frame with an empty draw list rather than a widget background. So a
+        frame request must not ask for a resource: ``render_items`` already answers ``[]``
+        for an empty session, and dev2 proved the renderer paints the gradient behind an
+        empty list (``EmptyViewportFrameTest.test_the_frame_after_the_last_geometry_is_pure_gradient``).
+
+        Two refusals survive, both one line rather than a traceback: a background decode
+        that has not finished and has nothing to show yet (the frame would be neither the
+        empty scene nor a loaded one), and a machine that cannot give up a wgpu device,
+        which :meth:`_create_renderer` reports through
+        ``atreeviewer.render.device.get_device`` - the single availability entry point
+        (contract 10.17). The device is created lazily on this first frame request, never
+        when the REPL starts or a window opens. A session that already holds an asset keeps
+        drawing it while a second file decodes, exactly as before.
+        """
+        record = self._running_load()
+        if record is not None and self.resource is None:
+            raise CommandError(self._running_load_message(record))
 
     def _check_node(self, resource: Any, node: int) -> int:
         total = self.node_count()
@@ -1922,7 +1961,7 @@ class HeadlessController(object):
     # -- rendering ----------------------------------------------------------------------
 
     def render(self, width: int, height: int, png_path: Optional[str] = None) -> Dict[str, Any]:
-        self.require_resource()
+        self.require_frame_session()
         width = int(width)
         height = int(height)
         if not (1 <= width <= 8192 and 1 <= height <= 8192):
@@ -1933,7 +1972,9 @@ class HeadlessController(object):
         # empty scene - that is the only way requirement 1's startup viewport and the
         # state after the last selection is cleared can be measured here. Dev2 proved
         # the draw-list-empty gradient on main (tests/test_render_channels.py
-        # EmptyViewportFrameTest); this line is the CLI half of the same ruling.
+        # EmptyViewportFrameTest); this line is the CLI half of the same ruling. The
+        # empty *session* (no asset at all) reaches that same line, which is what the
+        # user sees before loading anything: tests/test_cli_empty_session.py.
         renderer = self._ensure_renderer(width, height)
         self._push_to_renderer(renderer, items, width, height)
         started = time.perf_counter()
@@ -1952,6 +1993,10 @@ class HeadlessController(object):
             "height": height,
             "renderer": type(renderer).__name__,
             "backend": self.renderer_backend,
+            #: The state the frame was drawn from, so a reader never has to guess whether
+            #: ``items: 0`` means "nothing selected" or "nothing loaded". Both are rendered
+            #: states with the gradient behind them (requirement 1 plus 4.3).
+            "asset": None if self.resource is None else str(self.path or ""),
             "items": len(items),
             "gpu_ms": round(gpu_ms, 3),
             "ms": round(total_ms, 3),
@@ -2269,8 +2314,13 @@ class HeadlessController(object):
         second time.  Because only the internal target is readable, an attached
         request draws the canvas frame and then the same scene offscreen, so the
         pixel evidence in the reply is never a stale backbuffer.
+
+        This is the door the UI paints through: ``ui/viewport_tab.py`` asks the facade for
+        ``render_to_target`` on resize and on the frame debt, so the startup gradient the
+        user sees is produced by this method, with no asset in hand, through the same code
+        the ``render`` verb uses (requirement 1 plus 4.3).
         """
-        self.require_resource()
+        self.require_frame_session()
         width = int(width)
         height = int(height)
         renderer = self._ensure_renderer(width, height)
