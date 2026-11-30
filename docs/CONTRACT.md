@@ -1611,3 +1611,81 @@ condition it was measured under, with that condition reproducible from the logs.
 trio still has no headroom against its slice, a run whose machine becomes busy mid-run still prints
 a quiet band above its own stop, and the whole record is one platform, one GPU and one developer
 desktop with the product window open in the background of some of it.
+
+## 10.32 Three live-window defects and a Hierarchy tab redesign: the user's rulings, taken before any code moves
+
+The user tried the delivered window and reported three defects plus a redesign demand: the
+`#bdc3c7` to `#2c3e50` background does not rotate with a drag, orbit and Hierarchy pan/zoom both
+run under 10 FPS, the representation dropdown shows a black square where its arrow should be and
+the tab-corner close buttons are not visible, and the Hierarchy tab's node arrangement is messy
+and its interaction logic unintuitive. Twenty questions were put to the user and answered; those
+answers are the specification below, and they are binding on the dispatched work. Nothing here is
+implemented yet -- this section records the rulings, the ownership and the acceptance bar, and the
+measurements dev2 is taking now are inputs to the implementation briefs, not to these decisions.
+
+Ruling 1, the background. Section 4.3 is redefined from a screen-space ramp to a **world-zenith
+ramp read from the view direction**: the colour at a pixel comes from the angle between the ray
+toward that pixel and the world up axis, so orbiting rotates the gradient, looking straight down
+fills the frame with the ground colour and looking up with the sky colour, and camera roll moves
+it too. The current cause is `atreeviewer/render/shaders/background.wgsl`, which sets
+`t = 0.5 * (ndc.y + 1.0)` from the fullscreen triangle's own NDC coordinate; nothing about the
+camera enters the ramp, so no amount of camera work can move it. The exact-byte evidence is not
+abandoned: it moves from "top row of the image" to "**at a documented camera pose**", where the
+zenith angles at the top and bottom of the frame are known and the ramp still evaluates to the
+literal `#bdc3c7` and `#2c3e50` bytes, and one new assertion is added proving that a known camera
+rotation moves the ramp. `docs/CONTRACT.md` 4.3, `tests/test_render_channels.py`,
+`tools/visual_acceptance.py`'s `BASELINE_SUBSET` (`01_empty_viewport`, `02_viewport_after_load`)
+and the README rows that quote them all change together, in the same commit, and the baselines are
+regenerated rather than patched. Quality does not drop for any other reason: the user allowed no
+fidelity trade-off anywhere in this phase, only the removal of wasted work.
+
+Ruling 2, the frame path. The viewport presents **directly to the canvas** (`render_to_canvas` into
+the rendercanvas backbuffer); the pixel-readback route stays only where it is genuinely required,
+which is offscreen rendering, the CLI self test and the visual-acceptance screenshots. That is a
+user decision, taken because `ViewerRenderer.read_pixels` allocates a fresh MAP_READ buffer per
+call, copies the texture, submits and then `map_sync`s -- a synchronous GPU stall plus a numpy copy
+in the middle of every interactive frame -- and it is the prime suspect for a sub-10 FPS window.
+The acceptance bar the user set is **at least 30 FPS during interaction, with no sub-10 FPS
+interval at all**, measured on this machine; idle still means no frames. The self test gains a
+gate of the structural kind only: it is a hard red when a frame creates a texture, buffer, bind
+group, shader module or pipeline, or performs a pixel readback, while absolute frame times are
+**reported, not asserted**, and any frame-time number quoted anywhere carries its load witness as
+10.30 and 10.31 require. Raising the 45 s guard, re-cutting the 10.8 slices, adding retries or
+softening assertions remain out. Camera feel stays as it is -- no inertia, no damping, HUD unchanged
+apart from whatever the numbers themselves now show.
+
+Ruling 3, the icons. Both defects are styling, not rendering: `atreeviewer/ui/theme.py:229` builds
+`QComboBox::down-arrow` out of the CSS transparent-border triangle, which Qt's stylesheet engine
+does not render as a triangle and paints as a filled black box, and `theme.py:152-153` sets
+`titlebar-close-icon: none` and `titlebar-normal-icon: none`, which removes the glyphs and leaves
+`QDockWidget::close-button, ::float-button` (line 166) as a 14x14 transparent hit area with nothing
+drawn -- the invisible tab-corner buttons, since the tabs in this app are tabified docks
+(`atreeviewer/ui/dock_manager.py`), not a `QTabWidget`. The user's ruling is that **the program
+paints its own icons into QPixmaps in the theme colours** -- black, white and `#00E5A0`,
+rectangular, no rounded corners, no new asset directory, no font glyph and therefore no non-ASCII
+character anywhere in source (requirement 7.1 still binds, and `tools/check_ascii.py` proves it).
+The fix has to be complete rather than symptomatic: every QSS subcontrol in `theme.py` that uses the
+transparent-border trick is found and converted, not just the combo arrow.
+
+Ruling 4, the Hierarchy tab. The graph view is **removed**, not kept behind a switch: the tab
+becomes an outliner. `QTreeView` with a custom item delegate, virtualized by Qt rather than by hand;
+default expansion **two levels deep**; wheel scrolls and Ctrl+wheel zooms the text; full multi-select
+including subtree selection, with **selecting in the outline flying the viewport camera smoothly to
+the node's bounds**; a row carries name, fold triangle, representation badge (mesh / voxel / LOD
+count), material swatch and a visibility toggle, with details on hover; and a full toolbar -- search,
+expand all, collapse all, locate current selection, visibility bulk actions, node count. Visibility
+off means **the node is not rendered at all** and is not pickable, which is the semantics the
+requirement 4.1 wording already implies. Any test or acceptance frame pinned to the old graph is
+retired in the same change that removes it, and the CLI contract the graph currently feeds has to be
+named and preserved before the file is touched.
+
+Sequencing, as the user chose: the three defects are fixed and verified first, the Hierarchy
+redesign is a later phase. Phase 15 (dev4's end-of-run witness sample and cli trim, dev1's
+`_fallback.py` name-decoding bookkeeping, dev3's `TestProcessExitCodes` timing exposure) is already
+in flight on files this phase must not collide with, so the implementation dispatches for rulings 1
+to 3 wait for dev2's measurements, and the redesign waits for phase 15 to be merged. Acceptance for
+this phase is automatic evidence only -- the user does not want a window started for manual
+confirmation -- which means the frame counters, the per-stage timings and the regenerated
+acceptance frames are the delivery, and a claim of "not laggy" without them is not a claim I will
+merge.
+
