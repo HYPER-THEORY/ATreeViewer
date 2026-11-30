@@ -3662,8 +3662,8 @@ class TestControlTextHygiene(unittest.TestCase):
                   ("representation picker", self._picker_panel()))
         for name, panel in panels:
             with self.subTest(panel=name):
-                self.assertEqual(_duplicated_row_texts(panel), [])
-                self.assertEqual(_duplicated_band_texts(panel), [])
+                self.assertEqual(_duplicated_row_texts(panel)
+                                 + _duplicated_band_texts(panel), [])
 
     def test_the_band_sweep_fires_on_the_shape_it_is_written_for(self):
         """Positive control for the geometric half, so it cannot pass by being blind.
