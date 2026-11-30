@@ -1383,14 +1383,52 @@ class _RefusingFacade:
         self.calls.append("dispose")
 
 
+class _SessionStateFacade:
+    """A frame source that answers CONTRACT.md 10.22 the way the merged controller does.
+
+    dev4's ``render``/``render_to_target`` replies now carry ``asset``: ``None`` when the session
+    holds no resource, the loaded path once it holds one, and ``""`` for content that exists in
+    the session but has no file behind it.  That field is what the viewport reads requirement 1's
+    sentence from now that an empty session draws instead of being refused, so all three shapes
+    need pinning apart -- and apart from a source that does not answer the field at all, which is
+    what :meth:`ViewportTab._asset_state` is the fallback for.
+
+    ``loaded`` is a sentinel rather than a default ``""`` because the facade probe has to be able
+    to report "this source has no such door": an attribute that exists and is empty answers
+    ``False``, an attribute that is absent answers nothing.
+    """
+
+    _NO_ANSWER = object()
+
+    def __init__(self, asset=None, *, ms: float = 4.0, loaded=_NO_ANSWER) -> None:
+        self.asset = asset
+        self.ms = float(ms)
+        self.calls: List[str] = []
+        if loaded is not self._NO_ANSWER:
+            self.loaded_path = loaded
+
+    def render_to_target(self, width: int, height: int) -> dict:
+        self.calls.append("render_to_target:%dx%d" % (int(width), int(height)))
+        return {"ms": self.ms,
+                "pixels": {"width": int(width), "height": int(height),
+                           "covered_pixels": 0, "coverage": 0.0},
+                "asset": self.asset}
+
+    def render(self, width: int, height: int) -> dict:
+        return self.render_to_target(width, height)
+
+
 class TestEmptySessionWording(unittest.TestCase):
     """Ruling R10: an empty session must read as empty, never as a failed render.
 
     The wording, the pump state and the ``render_failed`` signal all belong to the
     distinction, so each is pinned here: a not-loaded refusal sets ``idle_note`` and leaves
     ``frame_error`` empty and the signal silent, a real failure keeps the old line and stops
-    the pump, and a frame clears both.  ``status_text`` owns the strings so no second copy
-    can drift, which the last test in this class asserts.
+    the pump, and a frame clears both.  CONTRACT.md 10.22 moved where the neutral line comes
+    from, so the class now pins both shapes: the refusal (the only source there was) and a
+    frame that *succeeded* on a session holding nothing, which has to keep saying "no asset
+    loaded" from the reply's ``asset`` field while ``frame_error`` stays empty.  ``status_text``
+    owns the strings so no second copy can drift, which the last test in this class asserts.
     """
 
     NOT_LOADED = "no asset loaded, run 'load <path>' first"
@@ -1544,6 +1582,87 @@ class TestEmptySessionWording(unittest.TestCase):
         self.assertEqual(tab.frame_error(), "", tab.snapshot())
         self.assertEqual(tab.snapshot()["frames"], 1, tab.snapshot())
         self.assertEqual(tab.frame_source(), "render_to_target", tab.snapshot())
+
+    def test_a_drawn_empty_session_keeps_the_hint_and_still_has_no_error(self):
+        """CONTRACT.md 10.22 and requirement 1 together, on a frame that succeeded.
+
+        Before the ruling the sentence arrived with a refusal, so a build that draws the
+        background silently lost it.  This is the gate that keeps both halves true without
+        faking either: one frame counted, ``frame_error`` still empty, no ``render_failed``
+        emitted, and the hint standing in the neutral field because the reply said ``asset`` is
+        ``None``.
+        """
+        facade = _SessionStateFacade(asset=None)
+        tab = self._tab(facade)
+        signals: list = []
+        tab.render_failed.connect(lambda text: signals.append(text))
+        tab.step(1)
+        snap = tab.snapshot()
+        self.assertEqual(snap["frames"], 1, snap)
+        self.assertEqual(tab.frame_error(), "", snap)
+        self.assertEqual(snap["frame"].get("asset"), None, snap)
+        self.assertEqual(tab.idle_note(), status_text.NO_ASSET_HINT, snap)
+        self.assertEqual(snap["idle_note"], status_text.NO_ASSET_HINT, snap)
+        self.assertNotIn(status_text.RENDER_FAILED, tab.idle_note(), snap)
+        self.assertNotIn("failed", tab.idle_note(), snap)
+        self.assertEqual(signals, [], snap)
+
+    def test_the_hint_leaves_when_the_reply_names_an_asset(self):
+        """No residue: the sentence is session state, so an asset retires it."""
+        tab = self._tab(_SessionStateFacade(asset="C:/data/a.atree"))
+        tab.step(1)
+        snap = tab.snapshot()
+        self.assertEqual(snap["frames"], 1, snap)
+        self.assertEqual(tab.idle_note(), "", snap)
+        self.assertEqual(snap["idle_note"], "", snap)
+
+    def test_content_without_a_file_is_not_reported_as_an_empty_session(self):
+        """``asset`` is ``""`` for generated content, which is not "nothing loaded".
+
+        Folding the two together would tell a user who has something on screen to go and load a
+        file, so only ``None`` raises the hint.  The distinction is exactly the one a bare
+        ``if not asset`` would erase, which is why it gets its own case.
+        """
+        tab = self._tab(_SessionStateFacade(asset=""))
+        tab.step(1)
+        snap = tab.snapshot()
+        self.assertEqual(snap["frames"], 1, snap)
+        self.assertEqual(tab.idle_note(), "", snap)
+
+    def test_a_source_omitting_the_field_is_asked_of_the_facade_instead(self):
+        """The fallback, in both directions: an empty session says so, an unknown one says nothing.
+
+        :class:`_RefusingFacade` above already covers the refusal that used to be the only source
+        of the sentence; this pins the other path, a frame that succeeds on a source that answers
+        no ``asset`` field.  A facade that reports nothing loaded has to keep the hint, and a
+        facade that does not answer the question at all must not put the hint up: telling somebody
+        to load a file because the ui could not read a field is its own wrong claim.
+        """
+        class _BareReply:
+            """A frame source that replies with the contract's other shape: milliseconds only."""
+
+            def __init__(self, loaded=_SessionStateFacade._NO_ANSWER) -> None:
+                self.calls: List[str] = []
+                # The sentinel, not None: an accessor that exists and answers None is the facade
+                # saying "nothing loaded", while no accessor at all is the facade not speaking.
+                if loaded is not _SessionStateFacade._NO_ANSWER:
+                    self.loaded_path = loaded
+
+            def render_to_target(self, width: int, height: int) -> float:
+                self.calls.append("render_to_target")
+                return 5.0
+
+        empty = self._tab(_BareReply(loaded=None))
+        empty.step(1)
+        self.assertEqual(empty.snapshot()["frames"], 1, empty.snapshot())
+        self.assertIs(False, empty._asset_state(), empty.snapshot())
+        self.assertEqual(empty.idle_note(), status_text.NO_ASSET_HINT, empty.snapshot())
+
+        silent = self._tab(_BareReply())
+        silent.step(1)
+        self.assertEqual(silent.snapshot()["frames"], 1, silent.snapshot())
+        self.assertIsNone(silent._asset_state(), silent.snapshot())
+        self.assertEqual(silent.idle_note(), "", silent.snapshot())
 
     def test_fallback_strings_are_one_line_ascii_and_distinct(self):
         strings = status_text.fallback_strings()
