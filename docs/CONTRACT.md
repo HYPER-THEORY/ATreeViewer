@@ -795,6 +795,17 @@ for a member is unchanged: the group that grows past its figure trims setup and 
 process cost, not assertions, and says so in the report. Nobody may spend the freed
 seconds on more child processes.
 
+Six more delivered-tier runs on the merged phase 10 tree (`4d92264`), taken to sample
+the 10.26 flake, widen the observed spread without changing any slice: totals 34.77 to
+39.11 s, worst per group core 3.75 s, render 3.18 s, ui 10.04 s, cli 18.27 s, static
+2.59 s, steps 1.72 s. Every group is still under its figure, but the cli slack is
+1.7 s at the worst run rather than the 4.7 s the two-run cut implied, and that spread
+is machine load, not new work - the diff between `d1c86f9` and `4d92264` is README
+prose and comment text. The slices therefore stay as cut, and the honest reading of the
+budget is "34-39 s on this desktop, guard at 45 s, ceiling at 60 s". Anyone who needs
+more than the observed 1.7 s on cli trims child processes first and says what they
+trimmed.
+
 ### 10.9 Blocked reasons must be re-derived, and three of them are now stale
 
 The 3 remaining blocked items carry hardcoded reasons that contradict the live
@@ -1189,9 +1200,11 @@ The fourth point is a product defect and it is dev3's, so it is dispatched rathe
 argued. `TestHudReadoutMask.test_the_band_covers_the_ink_the_readout_actually_paints`
 (`tests/test_ui_docks.py:3297`, added in dev3's `165e7c5`) failed on 1 of dev4's 6
 delivered-tier runs with `AssertionError: 0 not greater than 40 : nothing was printed
-where the readout should be`. My sample: 3 further full runs green and 8 isolated runs
-of that single case through `python -m unittest` green, so across 9 delivered-tier runs
-the rate is roughly 1 in 9 and it does not reproduce alone. The mechanics narrow it:
+where the readout should be`. My sample on `4d92264`: six full delivered-tier runs green
+(754 pass / 0 fail / 0 error / 7 skip at 36.62, 37.42, 35.93, 34.77, 39.11 and 38.25 s,
+exit 0 each) and 8 isolated runs of that single case through `python -m unittest` green,
+so across 12 delivered-tier runs (mine plus dev4's six) the rate is about 1 in 12 and it
+does not reproduce alone. The mechanics narrow it:
 `_hud()` does `host.show()` then `_pump(8)`, and the `ratio >= 1.0` assertion passed, so
 the grab was a correctly sized picture with no accent ink in the readout box - the paint
 had not happened or had not been flushed when the grab was taken, not the mask
@@ -1200,8 +1213,8 @@ class of defect 10.23 ruled on from the other side, and this is the second inter
 case in this file, so a retry loop, a re-grab-until-non-empty, or a conditional skip is
 the wrong fix: it hides the race and spends the ui slice of 10.8 to buy back a false
 green. Note the headroom before writing: the file caps itself at `TIME_BUDGET_S = 3.4`
-(`tests/test_ui_docks.py:4642`) and my merged run B measured 3.221 s for those 165 cases,
-so about 0.18 s stands between a deterministic repaint and a budget failure. Required fix: give the case a deterministic paint
+(`tests/test_ui_docks.py:4642`) and my merged runs measured that suite at 3.221 s and
+3.316 s, so 84 ms stands between a deterministic repaint and a budget failure. Required fix: give the case a deterministic paint
 - force the synchronous repaint of the overlay (or render it into a `QImage` the test
 owns at a known device ratio) so the ink is guaranteed before the pixels are counted -
 keep both `> 40` assertions and the inside/outside band assertions at least as strong,
