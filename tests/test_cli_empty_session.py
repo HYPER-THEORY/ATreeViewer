@@ -22,7 +22,10 @@ This suite is the regression gate for that refusal.  Three layers, cheapest firs
   child, so the answers are the JSON lines a user gets.  It also proves the state
   transition the ruling cares about: empty frames first, an asset after that, and one
   renderer drawing both, which is why no submitted frame can reference a target the
-  empty state retired (the exit-127 symptom constraint 3 warns about).
+  empty state retired (the exit-127 symptom constraint 3 warns about).  Since phase 8 it
+  is additionally the envelope witness for the map: the twenty nine replies it already
+  pays for carry the five envelope keys, a timing and ASCII JSON each, which is what
+  two separate ``EnvelopeTest`` children used to cost to learn.
 
 Skip policy for a machine without a GPU.  Contract 9.4 keeps "a missing driver or
 adapter is a failure, never a skip" for the suites that owe pixel evidence, and
@@ -32,16 +35,21 @@ no adapter, so this module gates on ``harness.gpu_adapter_present()``, which
 enumerates adapters and creates no device.  On this machine the probe reports the
 discrete Vulkan adapter, so the gate never fires and every case here runs.
 
-Cost.  The posture class touches no GPU.  The in-process session costs the renderer
-object plus its first frame once (0.35 s and 0.20 s measured; 2.62 s more when this
-module runs alone, because then nothing earlier in the process created the cached
-device).  The wire child always pays its own cold device, measured 2.17 s for its
-first empty frame, and 0.003 s for every 64x64 frame after it.
+Cost, measured on this machine with python 3.13.11 and the discrete adapter.  The
+posture class touches no GPU.  The in-process session costs one renderer object plus
+its first frame (0.35 s and 0.20 s once some earlier suite in the process has created
+the cached device, 2.62 s more when this module runs alone).  The wire child always
+pays its own cold device: 0.17 s to start the process, 1.15 s for the first frame in
+a fresh process whatever its size, 0.06-0.08 s for each 1280x800 frame after it and
+0.15 s for the load, which is 1.9-2.4 s for the whole conversation.  Frame size is not
+the cost driver, the device is, which is why the child draws requirement 1's real
+1280x800 rather than a token.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sys
 import threading
@@ -55,6 +63,7 @@ for entry in (ROOT, HERE, os.path.join(ROOT, "tests", "fixtures")):
 
 import harness  # noqa: E402
 from atreeviewer.cli import controller as controller_module  # noqa: E402
+from atreeviewer.cli import protocol  # noqa: E402
 from atreeviewer.render import device as render_device  # noqa: E402
 
 #: Requirement 1's startup size, restated here so the frame this suite proves is the
@@ -92,8 +101,20 @@ DATA_LINES = (
     "material list",
 )
 
-#: The verbs that answered an empty session before this round and still do.
-STATE_LINES = ("ping", "stats", "tab list", "layout grid", "help render")
+#: The verbs that answered an empty session before this round and still do.  The three
+#: tab lines came over from ``EnvelopeTest`` in phase 8: a dock layout claim needs the
+#: same asset-free session the frame verbs need, and paying a second child for it would
+#: only buy the same answer twice.
+STATE_LINES = (
+    "ping",
+    "stats",
+    "tab list",
+    "tab new viewport extra",
+    "tab hide 0",
+    "tab show 0",
+    "layout grid",
+    "help render",
+)
 
 #: sha1 of an empty buffer, which is what ``foreground_signature`` is when nothing was
 #: drawn.  Written out through hashlib rather than read back from a private helper.
@@ -116,6 +137,19 @@ def run_line(controller, line: str) -> tuple:
     if len(replies) != 1:
         raise harness.HarnessError("'%s' answered %d replies, expected 1" % (line, len(replies)))
     return replies[0]
+
+
+def data_of(reply: dict, *keys):
+    """Walk one reply's data payload, naming the command when a key is not there."""
+    node = reply.get("data", {})
+    for key in keys:
+        if not isinstance(node, dict) or key not in node:
+            raise harness.HarnessError(
+                "the reply to %r has no data[%r]: %s"
+                % (reply.get("cmd"), key, sorted(node) if isinstance(node, dict) else node)
+            )
+        node = node[key]
+    return node
 
 
 def require_adapter(context: str) -> None:
@@ -412,13 +446,16 @@ class EmptySessionWireTest(unittest.TestCase):
                 "load %s" % synthetic(),
                 "select 0",
                 "render 96 64 %s" % cls.png_c,
+                "info",
+                "nodes 2",
                 "stats",
                 "quit",
             ]
         )
         cls.replies, cls.code, cls.stderr = harness.run_cli(cls.lines, timeout=90.0)
+        cls.pairs = list(zip(cls.lines, cls.replies))
         cls.answered = {}
-        for line, reply in zip(cls.lines, cls.replies):
+        for line, reply in cls.pairs:
             cls.answered.setdefault(reply["cmd"], []).append((line, reply))
 
     def frames(self):
@@ -436,6 +473,55 @@ class EmptySessionWireTest(unittest.TestCase):
         if not answers:
             raise harness.HarnessError("the REPL never answered %r" % verb)
         return answers[-1]
+
+    def latest_reply_line(self, line: str) -> dict:
+        """The newest reply to this exact input line.
+
+        ``info`` and ``nodes 2`` are sent twice on purpose: once while the session is
+        empty, where they must refuse, and once after the load, where they must answer.
+        """
+        matches = [reply for candidate, reply in self.pairs if candidate == line]
+        if not matches:
+            raise harness.HarnessError("the REPL never answered %r" % line)
+        return matches[-1]
+
+    def test_the_wire_answers_state_verbs_and_keeps_the_envelope(self):
+        """One ASCII JSON object per line, and no state verb needs an asset.
+
+        This is the claim ``EnvelopeTest.test_state_only_commands_work_without_an_asset``
+        and ``EnvelopeTest.test_replies_are_single_line_json`` used to buy with two extra
+        child processes.  It is measured here against the twenty nine replies this session
+        already pays for, so the wire format is proven on refusals and on frames and not
+        only on the ok path.  ``harness.CliProcess`` already rejects a reply that is
+        missing an envelope key or whose ``ok`` and ``err`` disagree; what is added here is
+        the key set, the timing field and the ASCII rule.
+        """
+        for line in STATE_LINES:
+            reply = self.reply_for(line)
+            self.assertTrue(reply["ok"], "%s refused an empty session over the wire: %s" % (line, reply["err"]))
+        self.assertEqual(
+            data_of(self.reply_for("tab new viewport extra"), "tabs")[-1]["title"],
+            "extra",
+            "the dock command did not add the tab it was asked for",
+        )
+        self.assertFalse(
+            data_of(self.reply_for("tab hide 0"), "tabs")[0]["visible"],
+            "tab hide 0 answered ok without hiding anything",
+        )
+        self.assertTrue(
+            data_of(self.reply_for("tab show 0"), "tabs")[0]["visible"],
+            "tab show 0 answered ok without showing the tab again",
+        )
+        self.assertEqual(data_of(self.reply_for("layout grid"), "layout"), "grid", "layout grid did not take")
+        self.assertEqual(data_of(self.latest_reply_line("info"), "backend"), "core", "the loaded session lost its reader")
+        self.assertEqual(data_of(self.latest_reply_line("nodes 2"), "shown"), 2, "nodes 2 did not honour its limit")
+        self.assertEqual(len(self.replies), len(self.lines), "a command went unanswered")
+        for reply in self.replies:
+            self.assertEqual(
+                set(reply), set(protocol.ENVELOPE_KEYS), "a reply line lost the envelope: %s" % sorted(reply)
+            )
+            self.assertGreaterEqual(reply["ms"], 0.0, "a reply line carries no timing")
+            self.assertTrue(json.dumps(reply, sort_keys=True).isascii(), "a reply line is not ASCII JSON")
 
     def test_the_conversation_survived_its_own_refusals(self):
         self.assertEqual(len(self.replies), len(self.lines), "a command went unanswered")

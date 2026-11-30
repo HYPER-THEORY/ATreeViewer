@@ -175,7 +175,7 @@ REQUIREMENT_MAP: tuple = (
         "statement": "the tool is an application window with docks that opens with no asset loaded",
         "commands": ("tab", "layout", "stats", "render"),
         "tests": (
-            "EnvelopeTest.test_state_only_commands_work_without_an_asset",
+            "test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope",
             "test_cli_empty_session.EmptySessionWireTest.test_the_wire_refuses_data_verbs_and_answers_frame_verbs",
             "test_cli_empty_session.EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row",
             "GuiLinkageTest.test_offscreen_window_starts_loads_and_closes",
@@ -188,7 +188,7 @@ REQUIREMENT_MAP: tuple = (
         "commands": ("load", "info", "nodes"),
         "tests": (
             "RealAssetTest.test_header_counts_and_arrays",
-            "EnvelopeTest.test_replies_are_single_line_json",
+            "test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope",
             "MalformedContainerTest.test_bad_magic",
             "FallbackParityTest.test_the_fallback_never_replaces_the_default_reader",
         ),
@@ -321,7 +321,7 @@ REQUIREMENT_MAP: tuple = (
         "commands": ("ping", "help", "quit", "load", "render"),
         "tests": (
             "EnvelopeTest.test_ping_and_preload",
-            "EnvelopeTest.test_replies_are_single_line_json",
+            "test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope",
             "NewVerbTest.test_grammar_lists_the_new_verbs",
             "GrammarErrorTest.test_each_error_path",
             "ControllerBehaviourTest.test_command_surface_is_complete",
@@ -334,7 +334,7 @@ REQUIREMENT_MAP: tuple = (
         "commands": ("info", "stats"),
         "tests": (
             "PackageEntryTest.test_info_flag_reports_the_real_backends",
-            "EnvelopeTest.test_replies_are_single_line_json",
+            "test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope",
             "PristineSessionTest.test_stats_reports_the_active_backends",
         ),
         "basis": "INFERRED: contract section 7 conventions plus the _deps lookup in tests/harness.py",
@@ -366,7 +366,7 @@ REQUIREMENT_MAP: tuple = (
             "AssetGateTest.test_missing_shipped_assets_are_not_green",
             "RealAssetTest.test_container_truth_table",
             "RealAssetTest.test_selection_of_real_nodes_renders",
-            "EnvelopeTest.test_replies_are_single_line_json",
+            "test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope",
             "PixelEvidenceTest.test_the_gpu_report_reaches_the_cli",
         ),
         "basis": "INFERRED: rulings 10.16 and 10.19 make this the acceptance rule",
@@ -522,10 +522,16 @@ def require_table_support(reply, table, members, consequence, owner="dev1", sect
 class EnvelopeTest(unittest.TestCase):
     """Wire format rules that hold before any asset exists.
 
-    The pre-load refusal list lived here until phase 8.  It now belongs to
+    Two more of this class's children went in phase 8.  The pre-load refusal list is now
     ``tests/test_cli_empty_session.py::EmptySessionWireTest``, which runs the same fourteen
     data-verb refusals (and the same exit code 1) in the one child that also proves the two
-    frame verbs answer an empty session, so the claim is measured without a second child.
+    frame verbs answer an empty session.  ``test_state_only_commands_work_without_an_asset``
+    and ``test_replies_are_single_line_json`` moved into the same class as
+    ``test_the_wire_answers_state_verbs_and_keeps_the_envelope``: that child answers the
+    state verbs, the refusals, three frames and a load, so the envelope is checked on
+    twenty nine replies instead of six, and the dock claims keep their payload assertions.
+    What stays here is what only a separate process can show: a session that never refuses
+    (``test_ping_and_preload``, the exit code 0 witness) and the two launch forms.
     """
 
     def test_ping_and_preload(self):
@@ -539,17 +545,6 @@ class EnvelopeTest(unittest.TestCase):
         self.assertEqual(replies[0]["data"]["reader_backend"], "core", "the default path resolves to dev1's reader")
         self.assertEqual(replies[0]["data"]["resource_backend"], "none", "nothing is loaded yet")
         self.assertEqual(replies[0]["data"]["renderer"], "wgpu", "the default renderer is dev2's ViewerRenderer")
-
-    def test_state_only_commands_work_without_an_asset(self):
-        replies, code, stderr = harness.run_cli(
-            ["tab list", "tab new viewport extra", "tab hide 0", "tab show 0", "layout grid", "stats", "quit"],
-            args=DEFAULT_ARGS,
-        )
-        self.assertTrue(all(reply["ok"] for reply in replies), stderr)
-        self.assertEqual(code, 0)
-        self.assertEqual(reply_value(replies[1], "tabs")[-1]["title"], "extra")
-        self.assertFalse(reply_value(replies[2], "tabs")[0]["visible"])
-        self.assertEqual(reply_value(replies[4], "layout"), "grid")
 
     def test_one_shot_command_form(self):
         proc = harness.run_python_code(
@@ -576,16 +571,6 @@ class EnvelopeTest(unittest.TestCase):
         self.assertEqual(first["cmd"], "load")
         self.assertTrue(first["ok"], first["err"])
         self.assertEqual(first["data"]["backend"], "core", "--load must use the default reader")
-
-    def test_replies_are_single_line_json(self):
-        replies, _code, _stderr = harness.run_cli(
-            ["ping", "load %s" % synthetic(), "info", "nodes 2", "stats", "quit"], args=DEFAULT_ARGS
-        )
-        self.assertEqual(len(replies), 6)
-        for reply in replies:
-            self.assertEqual(set(reply), set(protocol.ENVELOPE_KEYS))
-            self.assertGreaterEqual(reply["ms"], 0.0)
-            self.assertTrue(json.dumps(reply).isascii(), "a reply line must be ASCII JSON")
 
 
 # -----------------------------------------------------------------------------
