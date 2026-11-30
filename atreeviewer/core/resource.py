@@ -648,6 +648,17 @@ class AtreeResource(object):
         cheap enough to run on hover. ``has_colors`` is the flag the decoded
         :class:`Geometry` obeys: voxel clusters always carry a color slot, mesh
         clusters only when the header says so.
+
+        ``elements`` is the element count of :attr:`Geometry.element_material`
+        under the contract 3 rule for that array: one entry per triangle for a
+        mesh cluster (so it equals ``triangles`` there) and one entry per 4x4x4
+        brick for a voxel cluster (so it equals ``bricks``, not ``voxels``). The
+        renderer expands it to a per voxel column before drawing; this summary
+        reports the stored granularity because that is what a reader of the
+        container can verify without decoding. ``material_runs`` is the number of
+        ``material_ranges`` entries of the cluster and can exceed ``len(materials)``
+        when one material is assigned in several runs; ``materials`` stays the
+        deduplicated id list the material editor needs.
         """
         if isinstance(rep, RepresentationId):
             cluster = int(rep.cluster)
@@ -667,6 +678,8 @@ class AtreeResource(object):
         instance = int(self.hierarchy.mesh_owner_instance[cluster])
         info = self.decode_info(cluster)
         uv_sets = max(0, min(int(DECODE_UV_SETS), self.num_tex_coords))
+        triangles = int(rec["num_tris"])
+        bricks = int(rec["num_bricks"])
         return {
             "cluster": cluster,
             "node": node if node >= 0 else None,
@@ -675,16 +688,18 @@ class AtreeResource(object):
             "space": self.cluster_space(cluster),
             "lod_error": float(rec["lod_error"]),
             "vertices": int(rec["num_verts"]),
-            "triangles": int(rec["num_tris"]),
-            "indices": int(rec["num_tris"]) * 3,
+            "triangles": triangles,
+            "indices": triangles * 3,
             "voxels": int(rec["num_voxels"]),
-            "bricks": int(rec["num_bricks"]),
+            "bricks": bricks,
+            "elements": bricks if voxel else triangles,
             "attribute_stride": int(
                 rec["voxel_attribute_stride"] if voxel else rec["attribute_stride"]
             ),
             "owner_node": owner if owner >= 0 else None,
             "owner_instance": instance if instance >= 0 else None,
             "materials": materials,
+            "material_runs": len(ranges),
             "material_names": [
                 self.material_names[i] for i in materials if 0 <= i < len(self.material_names)
             ],
