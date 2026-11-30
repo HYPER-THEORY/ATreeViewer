@@ -158,10 +158,11 @@ def synthetic(name: str = "default_lz4") -> str:
 #:
 #: One row per numbered requirement of the original brief. Each row names the CLI
 #: commands that carry the requirement and the test that runs them, so a requirement
-#: cannot lose its only assertion without a check failing. RequirementMapTest proves
-#: three things about this table: every command in it still exists in cli/protocol.py,
-#: every test id still resolves to a live test method, and every numbered requirement
-#: of the brief still has a row.
+#: cannot lose its only assertion without a check failing. ``tests/test_static_rules.py``
+#: proves that the grammar still holds every verb in the table, that every cited test id
+#: still resolves to a live method that really sends the verb, that every numbered
+#: requirement still has a row, that every row names a frame the acceptance tool writes
+#: or states a reason, and that README.md publishes exactly these rows.
 #:
 #: The brief itself is not checked into this repository, so a row that only reflects
 #: what docs/CONTRACT.md records about that number says so in basis. A number whose
@@ -231,15 +232,21 @@ REQUIREMENT_MAP: tuple = (
         "tests": (
             "RealAssetTest.test_selection_of_real_nodes_renders",
             "test_cli_vram_pressure.TightBudgetPressureTest.test_crossing_the_budget_evicts_and_reports_it",
+            "test_cli_vram_pressure.TightBudgetPressureTest.test_the_session_still_answers_after_the_pressure",
             "test_cli_vram_pressure.FullSelectionPressureTest.test_selecting_every_node_states_its_limit_and_the_session_recovers",
+            "test_cli_vram_pressure.FullSelectionEvictionTest.test_every_node_of_the_asset_evicts_and_the_scene_still_clears_to_the_gradient",
+            "test_cli_vram_pressure.EvictionChurnSurvivalTest.test_rotating_selections_under_a_256_kib_ceiling_keep_the_child_alive",
         ),
-        "basis": "phase 7 task 2, the 25.9 GB worst case of asset A",
+        "basis": "phase 7 task 2, the 25.9 GB worst case of asset A and the 2 MiB select-all pressure",
     },
     {
         "req": "4.3",
         "statement": "the viewport background is the gradient from #bdc3c7 to #2c3e50 and geometry is what leaves it",
         "commands": ("render",),
-        "tests": ("PixelEvidenceTest.test_background_gradient_and_geometry",),
+        "tests": (
+            "PixelEvidenceTest.test_background_gradient_and_geometry",
+            "test_cli_vram_pressure.TightBudgetPressureTest.test_the_session_still_answers_after_the_pressure",
+        ),
         "basis": "docs/CONTRACT.md 10.20 quotes requirement 4.3 for the gradient",
     },
     {
@@ -383,9 +390,41 @@ REQUIREMENT_GAPS: dict = {
     "7.1": "Qt binding selection is decided by the ui process; the CLI reports which bindings and backend it resolved",
 }
 
+#: Requirement to the ``tools/visual_acceptance.py`` frame that shows it. Frame ids are
+#: the ``shot()`` step ids, which is what the run manifest lists as ``id`` and what the
+#: file name carries after a monotonic ``%02d_`` sequence prefix, so a rerun cannot break
+#: a citation. A trailing ``*`` is a family the tool builds in a loop (one frame per
+#: offered channel, per layout mode, per menu). A requirement with no frame of its own is
+#: ``("gap", reason)``: ruling 10.21 asks for a human reason instead of silence.
+#: Enforced by tests/test_static_rules.py against the tool source and the README matrix.
+REQUIREMENT_FRAMES: dict = {
+    "1": ("01_empty_window", "01_empty_viewport"),
+    "2": ("02_loaded_window", "02_viewport_after_load"),
+    "3.1": ("02_hierarchy_tab",),
+    "3.2": ("04_representation_list", "04_representation_switched"),
+    "4.1": ("02_hierarchy_tab", "02b_selected_node_keeps_its_name"),
+    "4.2": ("03_selection_single", "03_selection_multi"),
+    "4.3": ("01_empty_viewport",),
+    "4.4": ("05_default_channel_hud", "08_idle_stopped"),
+    "4.5": ("gap", "the debug overlay has no acceptance step of its own on main: step_channels and step_materials never toggle a layer, so the overlay is proven by tests/test_render_debug.RealAssetOverlayTest pixel diffs and by the CLI debug verb instead"),
+    "5.1": ("09_material_editor", "09_materials_window"),
+    "5.2": ("06_channel_*",),
+    "5.3": ("06_channel_vertex_color",),
+    "5.4": ("09_material_editor",),
+    "6": ("gap", "the JSON protocol is a pipe with no window, so there is nothing to photograph; the envelope is proven by EnvelopeTest and by the documented demo chain in tests/selftest.py"),
+    "7.1": ("gap", "which Qt binding won is process state the tool reports in its manifest rather than a frame; the window frames above only exist because the resolved binding drew them"),
+    "7.2": ("02_loaded_window",),
+    "8.1": ("gap", "requirement 8.1 is about the self test itself: its frames are every other row of this table, and its own proof is the suite output plus SyntheticSessionTest.test_documented_acceptance_chain"),
+    "8.2": ("11_saved_render_image",),
+}
 
-#: Parsed command scopes for the map guard, keyed by source file.
-_MAP_SOURCE_CACHE: dict = {}
+#: Rows whose acceptance evidence is not complete on this branch. Ruling 10.20 splits
+#: ownership: dev2 proved the render half, dev3 owes the ui half. A row listed here is
+#: reported as in flight in README and can never be counted as proven by a frame alone.
+ACCEPTANCE_IN_FLIGHT: dict = {
+    "1": "dev3, contract 10.20: the real window has to request and present a frame after a target is attached and after the last tab closes; 01_empty_viewport is proven render-side by EmptyViewportFrameTest.test_the_frame_after_the_last_geometry_is_pure_gradient in tests/test_render_channels.py and CLI-side by TightBudgetPressureTest.test_the_session_still_answers_after_the_pressure, but no ui test names the presented gradient yet",
+    "4.3": "dev3, contract 10.20: the empty draw list gradient is proven render-side by EmptyViewportFrameTest.test_the_frame_after_the_last_geometry_is_pure_gradient in tests/test_render_channels.py and CLI-side by PixelEvidenceTest.test_background_gradient_and_geometry; the ui side that shows it in the live window is being fixed on dev/3",
+}
 
 
 def reply_value(reply: dict, *keys):
@@ -3542,183 +3581,6 @@ class GuiLinkageTest(unittest.TestCase):
         )
         self.assertEqual(state["rejections"], 1, "exactly one load was refused during this session: %r" % (state,))
         self.assertGreater(steps["nodes"], 100, "the refused path must not have replaced the loaded asset")
-
-
-class RequirementMapTest(unittest.TestCase):
-    """The guard ruling 10.21 asks for: the map has to stay true, not stay written.
-
-    Nothing here keys off a line number or a sentence inside a sibling module. The
-    checks are structural: the grammar still contains the verbs, the test ids still
-    resolve to methods, every numbered requirement still has a row, and the verbs a
-    row claims still appear as real command strings in the file that holds its test.
-    """
-
-    @staticmethod
-    def _command_heads(text: str) -> set:
-        """Verbs that appear as the head of a command string in the given source text."""
-        heads = set()
-        for node in ast.walk(ast.parse(text)):
-            if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
-                continue
-            for chunk in node.value.split(";"):
-                words = chunk.split()
-                if words and words[0] in protocol.COMMAND_NAMES:
-                    heads.add(words[0])
-        return heads
-
-    def _sources(self, path: str) -> dict:
-        """{Class.method: verbs sent by that method or its own class or module helpers}.
-
-        Scoped per test rather than per file so a row cannot borrow another test's
-        command string. Module level helpers are included because that is where the
-        command builders of this suite live.
-        """
-        cached = _MAP_SOURCE_CACHE.get(path)
-        if cached is not None:
-            return cached
-        with open(path, "r", encoding="utf-8") as handle:
-            source = handle.read()
-        tree = ast.parse(source, filename=path)
-        module_heads = set()
-        for node in tree.body:
-            if isinstance(node, ast.FunctionDef):
-                module_heads |= self._command_heads(ast.get_source_segment(source, node) or "")
-        scoped = {}
-        helpers = {}
-        parents = {}
-        own = {}
-        for node in tree.body:
-            if not isinstance(node, ast.ClassDef):
-                continue
-            helpers[node.name] = set()
-            own[node.name] = {}
-            parents[node.name] = [base.id for base in node.bases if isinstance(base, ast.Name)]
-            for method in node.body:
-                if not isinstance(method, ast.FunctionDef):
-                    continue
-                heads = self._command_heads(ast.get_source_segment(source, method) or "")
-                own[node.name][method.name] = heads
-                if not method.name.startswith("test"):
-                    helpers[node.name] |= heads
-
-        def scope(name, seen=None):
-            """Module helpers, the class helpers, and the helpers it inherits."""
-            seen = seen or set()
-            if name in seen or name not in helpers:
-                return set(module_heads)
-            seen.add(name)
-            out = set(module_heads) | helpers[name]
-            for parent in parents[name]:
-                out |= scope(parent, seen)
-            return out
-
-        for class_name, methods in own.items():
-            base_scope = scope(class_name)
-            for method_name, heads in methods.items():
-                scoped["%s.%s" % (class_name, method_name)] = base_scope | heads
-        _MAP_SOURCE_CACHE[path] = scoped
-        return scoped
-
-    def _module_path(self, test_id: str) -> str:
-        parts = test_id.split(".")
-        if len(parts) == 2:
-            return os.path.join(HERE, "test_cli_end_to_end.py")
-        return os.path.join(HERE, parts[0] + ".py")
-
-    def _resolve(self, test_id: str):
-        parts = test_id.split(".")
-        if len(parts) == 2:
-            module, klass, method = sys.modules[__name__], parts[0], parts[1]
-        elif len(parts) == 3:
-            module = harness.load_test_module(os.path.join(HERE, parts[0] + ".py"))
-            klass, method = parts[1], parts[2]
-        else:
-            raise AssertionError("test id %r is not Class.method or module.Class.method" % test_id)
-        target = getattr(module, klass, None)
-        self.assertIsNotNone(target, "the map cites %s, which no longer exists" % test_id)
-        self.assertTrue(callable(getattr(target, method, None)), "%s has no method %s" % (klass, method))
-        self.assertTrue(method.startswith("test"), "%s is not a test method" % test_id)
-        return target
-
-    def test_the_map_carries_every_numbered_requirement(self):
-        rows = [str(row["req"]) for row in REQUIREMENT_MAP]
-        self.assertEqual(len(rows), len(set(rows)), "a requirement is listed twice: %s" % rows)
-        self.assertEqual(tuple(rows), REQUIRED_REQUIREMENTS, "the map no longer matches the brief numbering")
-        print("requirement map: %d rows for %s" % (len(rows), ", ".join(rows)))
-
-    def test_every_mapped_command_is_still_in_the_grammar(self):
-        for row in REQUIREMENT_MAP:
-            commands = tuple(row["commands"])
-            self.assertTrue(commands, "row %s claims no command and states no reason" % row["req"])
-            for command in commands:
-                self.assertIn(command, protocol.COMMAND_NAMES, "row %s maps %s, which the grammar does not have" % (row["req"], command))
-
-    def test_a_stated_gap_names_a_requirement_and_a_reason(self):
-        """Ruling 10.21 prefers an honest gap to a fake row, so the gaps are checked too."""
-        rows = {str(row["req"]) for row in REQUIREMENT_MAP}
-        stale = sorted(set(REQUIREMENT_GAPS) - rows)
-        self.assertEqual(stale, [], "REQUIREMENT_GAPS describes requirements the map no longer carries: %s" % stale)
-        for requirement, note in sorted(REQUIREMENT_GAPS.items()):
-            self.assertGreater(len(str(note)), 30, "the gap for %s is not an explanation" % requirement)
-        print("stated partial coverage: %s" % (", ".join(sorted(REQUIREMENT_GAPS)) or "none"))
-
-    def test_every_row_names_a_live_test(self):
-        live = 0
-        for row in REQUIREMENT_MAP:
-            tests = tuple(row["tests"])
-            self.assertTrue(tests, "row %s has no test, which is the gap 10.21 is about" % row["req"])
-            for test_id in tests:
-                self._resolve(test_id)
-                live += 1
-        print("requirement map: %d cited tests resolve to live methods" % live)
-
-    def test_a_mapped_command_is_actually_sent_where_the_row_points(self):
-        """A row is only real if its own test sends the verb, not merely names it.
-
-        The scope is the cited method plus the helpers of its class and the module, so a
-        command built by a shared helper still counts and a verb that only some unrelated
-        test sends does not.
-        """
-        for row in REQUIREMENT_MAP:
-            heads = set()
-            for test_id in row["tests"]:
-                path = self._module_path(test_id)
-                parts = test_id.split(".")
-                key = ".".join(parts[-2:]) if len(parts) == 3 else test_id
-                scoped = self._sources(path)
-                self.assertIn(key, scoped, "the map cites %s, which this parse does not see as a test method" % test_id)
-                heads |= scoped[key]
-            silent = [command for command in row["commands"] if command not in heads]
-            self.assertEqual(
-                silent,
-                [],
-                "row %s maps %s but the cited tests never send them" % (row["req"], silent),
-            )
-
-    def test_no_verb_is_left_outside_the_map(self):
-        mapped = set()
-        for row in REQUIREMENT_MAP:
-            mapped |= set(row["commands"])
-        unclaimed = sorted(set(protocol.COMMAND_NAMES) - mapped)
-        stale = sorted(set(UNMAPPED_COMMANDS) - set(protocol.COMMAND_NAMES))
-        self.assertEqual(stale, [], "UNMAPPED_COMMANDS explains verbs that no longer exist: %s" % stale)
-        self.assertEqual(
-            unclaimed,
-            sorted(UNMAPPED_COMMANDS),
-            "these verbs need a requirement row or an entry in UNMAPPED_COMMANDS: %s" % unclaimed,
-        )
-
-    def test_every_row_says_how_the_requirement_is_known(self):
-        inferred = []
-        for row in REQUIREMENT_MAP:
-            basis = str(row.get("basis") or "")
-            self.assertTrue(len(basis) > 12, "row %s has no basis for its reading of the brief" % row["req"])
-            if basis.startswith("INFERRED"):
-                inferred.append(row["req"])
-        print(
-            "requirement map: %d rows tied to a contract ruling, %d inferred from the API they exercise (%s)"
-            % (len(REQUIREMENT_MAP) - len(inferred), len(inferred), ", ".join(inferred))
-        )
 
 
 def _make_map(name: str, colours) -> str:

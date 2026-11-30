@@ -3,7 +3,7 @@
 Run it from the worktree root::
 
     python tests/selftest.py              # synthetic assets, asset D, every CLI command
-    python tests/selftest.py --full       # also decode assets A, B and C
+    python tests/selftest.py --full       # also decode assets A, B and C, guard 120 s
     python tests/selftest.py --suite cli  # only the test_cli_end_to_end suite
     python tests/selftest.py --budget 90  # raise the wall clock guard
     python tests/selftest.py --list       # show what would run, run nothing
@@ -11,7 +11,10 @@ Run it from the worktree root::
     python tests/selftest.py --assets-check  # only the shipped asset verdict
 
 The default time budget is 45 seconds (contract section 9.4), measured from the first
-step to the last. Exceeding it is a failure, not a warning. The exit codes are:
+step to the last. Exceeding it is a failure, not a warning. --full is a wider case set
+than the delivered run, so its guard is 120 seconds unless --budget names another, and a
+run that stops at its budget measured a prefix of its tier rather than the tier, so it is
+never recorded in the tier ledger. The exit codes are:
 
     0  clean run, and the shipped asset evidence was actually read
     1  at least one item failed or errored
@@ -27,6 +30,12 @@ shipped asset evidence is not part of this run.
 The default suite runs on the real reader, the real wgpu device and the real Qt
 widgets: an unavailable driver or adapter is a failure, never a skip, and the frames
 are measured pixel by pixel. Pass --quick to leave the shipped assets out of it.
+
+The default run is the delivered number: the summary prints the measured wall clock of
+each tier it has recorded, names the cases the default tier does not measure and says
+what --full adds over it. Those seconds come from cache/selftest/tier_ledger.json, which
+every unfiltered run rewrites; a case with no recorded measurement prints as unmeasured
+rather than as a friendly zero (contract 9.5).
 
 Nothing here imports pytest (contract section 7 forbids it), nothing writes outside
 this worktree and every line of this file is ASCII.
@@ -56,6 +65,12 @@ EXIT_FAILURES = 1
 EXIT_HARNESS = 2
 EXIT_BUDGET = 3
 EXIT_ASSETS = 4
+
+#: Contract 10.8 budgets the delivered (default) tier at 45 s of a 60 s hard cap. The
+#: full tier runs strictly more cases (assets A, B and C plus the select all eviction
+#: pressure), so it gets its own guard instead of failing a budget it was never given.
+#: ``--budget`` overrides either number.
+FULL_BUDGET_S = 120.0
 
 #: The shipped tiers the default acceptance path is built on.
 ASSET_TIERS = ("A", "B", "C", "D")
@@ -295,8 +310,15 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help="only run suites whose module name contains NAME (repeatable)",
     )
-    parser.add_argument("--budget", type=float, default=harness.DEFAULT_BUDGET_S, help="wall clock limit in seconds")
-    parser.add_argument("--full", action="store_true", help="also decode assets A, B and C and read every node")
+    parser.add_argument(
+        "--budget",
+        type=float,
+        default=None,
+        help="wall clock limit in seconds (default 45 for the delivered default and quick "
+        "tiers, %.0f for --full, which is a wider case set and not the delivered number)"
+        % FULL_BUDGET_S,
+    )
+    parser.add_argument("--full", action="store_true", help="also decode assets A, B and C and run the cases the delivered default tier leaves out")
     parser.add_argument("--quick", action="store_true", help="skip the shipped assets entirely")
     parser.add_argument("--refresh", action="store_true", help="rewrite the synthetic assets instead of reusing them")
     parser.add_argument("--no-demo", dest="demo", action="store_false", help="skip the end to end JSON demo step")
@@ -367,6 +389,165 @@ def asset_report(verdict: Dict[str, Any], stream) -> None:
             "    to get a green run: check out assets/yoshino_cherry_01 (or point ATREEVIEWER_ASSETS at it), "
             "or pass --quick to state that this run knowingly has no real asset evidence\n"
         )
+
+
+#: Measured per tier seconds, kept between runs so the summary can print exactly which
+#: cases the delivered default run leaves out and what each of them costs. ``cache/`` is
+#: scratch, so on a fresh checkout the case names still come from this run's own skip
+#: notes and the seconds print as ``unmeasured``: contract 9.5 forbids a friendly zero
+#: where nothing was measured, and requirement 8.2 forbids a green that was not run.
+TIER_LEDGER = os.path.join(ROOT, "cache", "selftest", "tier_ledger.json")
+TIER_ORDER = ("quick", "default", "full")
+
+#: The tier each report compares against, and the heading it prints. A case is counted
+#: as "left out by this tier" only when the other tier really measures it, which is read
+#: from the ledger rather than guessed from the wording of a skip note.
+TIER_OTHER = {"quick": "default", "default": "full", "full": "default"}
+TIER_LABELS = {
+    "quick": "cases --quick does not measure (the shipped asset tier)",
+    "default": "cases the delivered default run does not measure",
+    "full": "cases --full does not measure",
+}
+#: The pair whose measured distance the summary prints, as (baseline, wider tier).
+TIER_PAIRS = {"quick": ("quick", "default"), "default": ("default", "full"), "full": ("default", "full")}
+
+
+def tier_name(args) -> str:
+    """The tier this run belongs to, read the way the suites read it."""
+    if args.quick or os.environ.get("ATREEVIEWER_SKIP_ASSETS", "") == "1":
+        return "quick"
+    if args.full or os.environ.get("ATREEVIEWER_FULL", "") == "1":
+        return "full"
+    return "default"
+
+
+def load_ledger() -> Dict[str, Any]:
+    try:
+        with open(TIER_LEDGER, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (IOError, OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def record_tier(ledger: Dict[str, Any], tier: str, total_s: float, rows: Sequence[Sequence[Any]], stream) -> None:
+    """Store the measured cases of this run; a failed write is said, never hidden."""
+    ledger[tier] = {
+        "total_s": round(float(total_s), 2),
+        "when": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "python": ".".join(str(part) for part in sys.version_info[:3]),
+        "cases": {
+            "%s.%s" % (row[0], row[1]): {"ms": round(float(row[3]), 1), "status": str(row[2])}
+            for row in rows
+            if str(row[2]) != "SKIP"
+        },
+    }
+    try:
+        directory = os.path.dirname(TIER_LEDGER)
+        if directory and not os.path.isdir(directory):
+            os.makedirs(directory)
+        with open(TIER_LEDGER, "w", encoding="utf-8") as handle:
+            json.dump(ledger, handle, indent=1, sort_keys=True, ensure_ascii=True)
+    except (IOError, OSError) as exc:
+        stream.write("  tier ledger not written (%s: %s)\n" % (type(exc).__name__, exc))
+
+
+def _tier_gap(ledger: Dict[str, Any], base: str, wider: str):
+    """(only in wider, only in base, wider's seconds for them, wall clock difference)."""
+    left = ledger.get(base)
+    right = ledger.get(wider)
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return None
+    left_cases = left.get("cases", {})
+    right_cases = right.get("cases", {})
+    added = sorted(set(right_cases) - set(left_cases))
+    lost = sorted(set(left_cases) - set(right_cases))
+    seconds = sum(float(right_cases[case]["ms"]) for case in added) / 1000.0
+    wall = float(right.get("total_s", 0.0)) - float(left.get("total_s", 0.0))
+    return added, lost, seconds, wall
+
+
+def tier_report(tier: str, ledger: Dict[str, Any], rows: Sequence[Sequence[Any]], stream, recorded: bool = True) -> None:
+    """Print the delivered number and the honest measured distance between the tiers."""
+    ledger_path = TIER_LEDGER.replace("\\", "/")
+    stream.write("\n  tiers (the delivered number is the default run: python tests/selftest.py)\n")
+    for name in TIER_ORDER:
+        entry = ledger.get(name)
+        if not isinstance(entry, dict):
+            stream.write("    %-8s unmeasured (no recorded run of this tier in %s)\n" % (name, ledger_path))
+            continue
+        if name != tier:
+            marker = ""
+        elif recorded:
+            marker = " <- this run"
+        else:
+            marker = " <- an earlier complete %s run, this one stopped at its budget" % name
+        stream.write(
+            "    %-8s %6.2f s wall, %d case%s measured, recorded %s on python %s%s\n"
+            % (
+                name,
+                float(entry.get("total_s", 0.0)),
+                len(entry.get("cases", {})),
+                "" if len(entry.get("cases", {})) == 1 else "s",
+                entry.get("when", "?"),
+                entry.get("python", "?"),
+                marker,
+            )
+        )
+
+    other_tier = TIER_OTHER[tier]
+    other = ledger.get(other_tier) if isinstance(ledger.get(other_tier), dict) else {}
+    cases = other.get("cases", {})
+    blocked = {"%s.%s" % (row[0], row[1]) for row in harness.count_blocked(rows)}
+    measured: List[List[Any]] = []
+    unknown: List[List[Any]] = []
+    seconds = 0.0
+    for row in sorted(rows, key=lambda item: "%s.%s" % (item[0], item[1])):
+        if str(row[2]) != "SKIP":
+            continue
+        case = "%s.%s" % (row[0], row[1])
+        if case in blocked:
+            continue  # a sibling's debt, already listed under blocked tests
+        entry = cases.get(case)
+        if isinstance(entry, dict) and float(entry.get("ms", 0.0)) > 0.0:
+            value = float(entry["ms"]) / 1000.0
+            seconds += value
+            measured.append([case, "%.2f s" % value, str(entry.get("status", "?"))])
+        else:
+            unknown.append([case, "no recorded %s run measures it either" % other_tier, "-"])
+    stream.write(
+        "    %s: %d, and they cost %.2f s of measured case time in the %s tier\n"
+        % (TIER_LABELS[tier], len(measured) + len(unknown), seconds, other_tier)
+    )
+    print_table(measured + unknown, ["case", "seconds in the %s tier" % other_tier, "state"], stream, limit=16)
+
+    base, wider = TIER_PAIRS[tier]
+    gap = _tier_gap(ledger, base, wider)
+    if gap is None:
+        stream.write(
+            "    the %s to %s distance is unmeasured until a run of both tiers is recorded in %s\n"
+            % (base, wider, ledger_path)
+        )
+    else:
+        added, lost, case_seconds, wall = gap
+        stream.write(
+            "    %s over %s: %d extra cases, %.2f s of case time, %.2f s of wall clock\n"
+            % (wider, base, len(added), case_seconds, wall)
+        )
+        if lost:
+            stream.write("    and it no longer measures %d: %s\n" % (len(lost), ", ".join(lost[:6])))
+        if not added:
+            stream.write("    stated plainly: %s buys nothing over %s on this machine\n" % (wider, base))
+        elif len(added) <= 3 and case_seconds < 5.0:
+            stream.write(
+                "    stated plainly: %s already measures all but %d cases, so %s is %.2f s of cost rather than "
+                "new coverage\n" % (base, len(added), wider, case_seconds)
+            )
+        else:
+            stream.write(
+                "    %s is the only tier that measures these %d cases: %s\n"
+                % (wider, len(added), ", ".join(added[:8]) + (", ..." if len(added) > 8 else ""))
+            )
 
 
 def header(stream, probe_gpu: bool = True) -> None:
@@ -630,8 +811,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.full:
         os.environ["ATREEVIEWER_FULL"] = "1"
 
+    #: The guard follows the tier unless the caller named one: 45 s is the contract 10.8
+    #: allocation for the delivered default run (and quick is that run minus the assets),
+    #: while --full adds cases and needs the wider number to be a measurement at all.
+    budget_limit = args.budget
+    if budget_limit is None:
+        budget_limit = FULL_BUDGET_S if tier_name(args) == "full" else harness.DEFAULT_BUDGET_S
+
     header(stream, probe_gpu=not args.list_only and not args.assets_check)
-    budget = harness.Budget(args.budget, "selftest")
+    budget = harness.Budget(budget_limit, "selftest")
 
     if args.assets_check:
         opted_out = args.quick or os.environ.get("ATREEVIEWER_SKIP_ASSETS", "") == "1"
@@ -750,6 +938,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         stream.write("  the budget was exceeded, this run fails\n")
         exceeded = True
 
+    #: Tier honesty (contract 10.16 and requirement 8.1): the default run is the number
+    #: that ships, so print what it does not measure and what the missing cases cost.
+    tier = tier_name(args)
+    ledger = load_ledger()
+    if args.suite:
+        stream.write(
+            "\n  tiers: not recorded, this run was filtered by --suite %s, so it is not a tier\n"
+            % ",".join(args.suite)
+        )
+    elif exceeded:
+        #: A run the budget stopped early measured a prefix of the tier, not the tier.
+        #: Recording it would later print that prefix as the tier and turn the comparison
+        #: into arithmetic on a truncated case list, so it is refused out loud.
+        ledger.pop(tier, None)
+        stream.write(
+            "\n  tiers: %s not recorded, this run stopped at the %.0fs budget, so its case list is a "
+            "prefix of the tier rather than the tier\n" % (tier, budget.limit)
+        )
+        stream.write("    raise the guard with --budget %.0f or run the narrower tier\n" % (budget.limit + 60.0))
+        tier_report(tier, ledger, item_rows, stream, recorded=False)
+    else:
+        record_tier(ledger, tier, total_ms / 1000.0, item_rows, stream)
+        tier_report(tier, ledger, item_rows, stream)
+
     #: Green needs the shipped asset evidence, not just green rows. Read after the run so
     #: the skip notes of this very run are what decides it.
     verdict = asset_verdict(
@@ -799,6 +1011,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ],
             "gpu": dict(harness.gpu_state()[1]),
             "python": ".".join(str(part) for part in sys.version_info[:3]),
+            "tier": tier,
+            "tiers": {
+                name: ledger[name] for name in TIER_ORDER if isinstance(ledger.get(name), dict)
+            },
         }
         target = os.path.abspath(args.json)
         with open(target, "w", encoding="utf-8") as handle:

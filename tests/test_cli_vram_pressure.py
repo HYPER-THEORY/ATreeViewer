@@ -21,15 +21,19 @@ A reply whose pixels prove nothing was drawn is not accepted as "empty frame, pa
 Where the frame is expected to fail, the failure itself is the assertion.
 
 Cost, measured on an NVIDIA GeForce RTX 4060 Laptop GPU (Vulkan) over the real
-assets, is what splits the two tiers. The numbers are the ones ``tests/selftest.py``
-charges to the suite budget:
+assets, is what splits the two tiers. Inside the delivered default tier
+``tests/selftest.py`` charges this suite 1.48 to 1.54 s for 7 pass and 5 skip; the full
+tier charges it 17.89 s for 12 pass. The five cases only ``--full`` measures cost 2.46 s
+(every node of tier D under a 2 MiB ceiling), 2.46 s (the 256 KiB churn control), 9.02 s
+(the tier A sweep the shipped 1 GiB budget refuses) and 1.10 s plus 0.00 s (the unbounded
+control). Run standalone the default cases take 3.24 to 3.28 s of wall clock instead, because
+the parent then pays for the module import and the first device touch on top, and the same
+standalone command with ``ATREEVIEWER_FULL=1`` costs 18.87 s.
 
-    default tier  7 pass, 3 skip                                    1645 ms
-    --full tier   10 pass, 0 skip, asset A fully selected           12467 ms
-
-The full sweep is therefore gated on ``--full`` (ATREEVIEWER_FULL) and the default
-run keeps the cheap proxy: the same code path, the same counters, a budget small
-enough that the bound is reached in eight selections instead of four hundred.
+The default run therefore keeps the cheap proxy: the same code path, the same counters,
+a budget small enough that the bound is reached in eight selections instead of four
+hundred, plus the emptied-scene gradient proof. The three expensive sweeps are gated on
+``--full`` (ATREEVIEWER_FULL).
 """
 
 from __future__ import annotations
@@ -273,6 +277,12 @@ class TightBudgetPressureTest(VramChildCase):
         self.select(8)
         frame(self.proc, 96, 96, "pressure frame")
         harness.assert_ok(self.proc.send("select"), "clear the selection")
+        empty = self.proc.send("render 96 96")
+        data = harness.assert_ok(empty, "render with an empty draw list")
+        self.assertEqual(int(data["items"]), 0, "the CLI reported a non empty draw list after clearing: %r" % (data.get("items"),))
+        gradient = harness.pixels_of(empty, "gradient after the pressure")
+        harness.assert_background_gradient(gradient)
+        self.assertAlmostEqual(float(gradient["coverage"]), 0.0, places=6, msg="something was still drawn after the selection was cleared")
         self.select(3)
         pixels = frame(self.proc, 256, 256, "recovery frame")
         coverage = harness.assert_geometry_drawn(pixels, what="recovery frame")
@@ -281,7 +291,150 @@ class TightBudgetPressureTest(VramChildCase):
         stats = harness.assert_ok(self.proc.send("stats"), "stats after pressure")
         selected = (stats.get("state") or {}).get("selected")
         self.assertEqual(len(selected or []), 3, "the session kept a different selection: %r" % (selected,))
-        print("recovered: 3 nodes, %.5f coverage at 256x256, process alive" % coverage)
+        print(
+            "recovered: empty frame is the gradient (top %s bottom %s), then 3 nodes at %.5f coverage, process alive"
+            % (gradient["top_row_rgb"], gradient["bottom_row_rgb"], coverage)
+        )
+
+
+@unittest.skipIf(SKIP_ASSETS, "shipped assets are not read in this run (--quick)")
+@unittest.skipUnless(FULL, "the churn control is part of the --full tier, 12 frames under a 256 KiB ceiling")
+class EvictionChurnSurvivalTest(VramChildCase):
+    """The route that used to end in a dead process: retire buffers while the previous
+    submission may still be in flight.
+
+    A rotating selection under a ceiling far below one entry forces an eviction on every
+    upload, which is the worst case for a policy that drops references. If any frame here
+    killed the child, ``send`` would raise with the exit code and the collected stderr, so
+    the failure names itself; contract 10.16 counts a killed child as a red run, never as
+    a skip. Measured on tier D: the twelve frames take 2.46 s and the case reports
+    2.46 s inside the tier; standalone, where the class pays for the child start and the
+    asset read as well, the same class takes 5.61 s.
+    """
+
+    CACHE_BYTES = str(256 << 10)
+    ASSET = "D"
+    FRAMES = 12
+
+    def test_rotating_selections_under_a_256_kib_ceiling_keep_the_child_alive(self):
+        total = self.node_total()
+        started = time.perf_counter()
+        refusals = 0
+        for index in range(self.FRAMES):
+            window = [(index * 7 + k) % total for k in range(24)]
+            harness.assert_ok(self.proc.send("select " + " ".join(str(n) for n in window)), "select window %d" % (index + 1))
+            reply = self.proc.send("render 384 384")
+            if not reply.get("ok"):
+                refusals += 1
+                err = str(reply.get("err") or "")
+                self.assertIn("geometry upload failed", err, "a frame refused for a reason other than the upload: %s" % err[:160])
+                continue
+            pixels = harness.pixels_of(reply, "churn frame %d" % (index + 1))
+            harness.assert_geometry_drawn(pixels, what="churn frame %d" % (index + 1))
+            self.assertIsNone(self.proc.process.poll(), "the child died during churn frame %d" % (index + 1))
+        churn_s = time.perf_counter() - started
+
+        counters = geometry_counters(self.proc)
+        self.assertGreaterEqual(counters["geometry_evictions"], self.FRAMES, "twelve frames of rotating selections retired less than one entry per frame: %s" % _counter_summary(counters))
+        self.assertGreater(counters["geometry_evicted_bytes"], 0, "evictions were counted but no byte retired: %s" % _counter_summary(counters))
+        harness.assert_ok(self.proc.send("select"), "clear the selection")
+        gradient = harness.pixels_of(self.proc.send("render 128 128"), "gradient after churn")
+        harness.assert_background_gradient(gradient)
+        self.assertAlmostEqual(float(gradient["coverage"]), 0.0, places=6, msg="the churn left pixels behind")
+        harness.assert_ok(self.proc.send("ping"), "ping after churn")
+        print(
+            "churn survived: %d frames in %.2f s, %d refusals, %d uploads, %d evictions, %.1f MiB retired, "
+            "%d entries / %.1f MiB live, empty frame is the gradient"
+            % (
+                self.FRAMES,
+                churn_s,
+                refusals,
+                counters["geometry_uploads"],
+                counters["geometry_evictions"],
+                counters["geometry_evicted_bytes"] / 1048576.0,
+                counters["geometry_cache_entries"],
+                counters["geometry_live_bytes"] / 1048576.0,
+            )
+        )
+
+
+@unittest.skipIf(SKIP_ASSETS, "shipped assets are not read in this run (--quick)")
+@unittest.skipUnless(FULL, "selecting all 291 nodes of tier D under a 2 MiB ceiling costs 2.5 s in the tier, see the module docstring")
+class FullSelectionEvictionTest(VramChildCase):
+    """Every node of a real asset under a ceiling that cannot hold them.
+
+    This is the case phase 7 task 2 asks for: the budget is set below what selecting
+    everything needs, so eviction is not a corner of the policy but the whole run. Tier D
+    was chosen over tier A because it reaches the same code path for a quarter of the
+    wall clock (167 clusters over 291 nodes instead of 1237 over 2361) and the point here
+    is the LRU under load, not the device memory ceiling, which
+    ``FullSelectionPressureTest`` covers on tier A.
+    """
+
+    CACHE_BYTES = str(2 << 20)
+    ASSET = "D"
+
+    def test_every_node_of_the_asset_evicts_and_the_scene_still_clears_to_the_gradient(self):
+        total = self.node_total()
+        self.assertGreater(total, 100, "tier D should carry enough nodes to cross a 2 MiB ceiling")
+        started = time.perf_counter()
+        self.select(total)
+        select_s = time.perf_counter() - started
+
+        started = time.perf_counter()
+        press = self.proc.send("render 128 128")
+        press_s = time.perf_counter() - started
+        self.assertIsNone(self.proc.process.poll(), "the CLI child died under the eviction sweep (exit %s), which is the failure this case exists to catch" % self.proc.process.poll())
+
+        counters = geometry_counters(self.proc)
+        self.assertGreater(counters["geometry_evictions"], 0, "a 2 MiB ceiling over %d nodes evicted nothing: %s" % (total, _counter_summary(counters)))
+        self.assertGreater(counters["geometry_evicted_bytes"], 0, "evictions were counted but no byte was retired: %s" % _counter_summary(counters))
+        self.assertLess(counters["geometry_cache_entries"], counters["geometry_uploads"], "nothing was retired: entries equal uploads: %s" % _counter_summary(counters))
+        live, ceiling, entries = counters["geometry_live_bytes"], counters["geometry_max_bytes"], counters["geometry_cache_entries"]
+        self.assertTrue(
+            live <= ceiling or entries <= 1,
+            "the ceiling is advisory: %d bytes live over %d entries against %d bytes (a single entry "
+            "may legitimately exceed the budget, more than one may not): %s" % (live, entries, ceiling, _counter_summary(counters))
+        )
+        if live > ceiling:
+            print(
+                "note: the LRU cannot retire the entry the current frame is drawing, so one %d byte entry "
+                "sits above the %d byte ceiling (live %d, entries %d)" % (live, ceiling, live, entries)
+            )
+        if press.get("ok"):
+            pixels = harness.pixels_of(press, "full selection under 2 MiB")
+            coverage = harness.assert_geometry_drawn(pixels, what="full selection under 2 MiB")
+            drew = "drew %.5f of the frame" % coverage
+        else:
+            err = str(press.get("err") or "")
+            self.assertTrue(err, "a failed reply must state why it failed")
+            self.assertIn("geometry upload failed", err, "the refusal does not name the upload: %s" % err[:160])
+            drew = "refused loudly: %s" % err[:80]
+
+        harness.assert_ok(self.proc.send("select"), "clear the selection")
+        empty = self.proc.send("render 128 128")
+        data = harness.assert_ok(empty, "render the emptied scene")
+        self.assertEqual(int(data["items"]), 0, "the emptied scene still reports a draw list: %r" % (data.get("items"),))
+        gradient = harness.pixels_of(empty, "gradient after the eviction sweep")
+        harness.assert_background_gradient(gradient)
+        self.assertAlmostEqual(float(gradient["coverage"]), 0.0, places=6, msg="pixels are left in the frame after the selection was cleared")
+        harness.assert_ok(self.proc.send("ping"), "ping after the eviction sweep")
+        print(
+            "all %d nodes of D under a %.0f MiB ceiling: %s, %d uploads, %d evictions, %.1f MiB retired, "
+            "%d entries / %.1f MiB live, empty frame is the gradient (select %.2f s, frame %.2f s)"
+            % (
+                total,
+                counters["geometry_max_bytes"] / 1048576.0,
+                drew,
+                counters["geometry_uploads"],
+                counters["geometry_evictions"],
+                counters["geometry_evicted_bytes"] / 1048576.0,
+                counters["geometry_cache_entries"],
+                counters["geometry_live_bytes"] / 1048576.0,
+                select_s,
+                press_s,
+            )
+        )
 
 
 @unittest.skipIf(SKIP_ASSETS, "shipped assets are not read in this run (--quick)")

@@ -101,6 +101,31 @@ def _optional(role: str) -> Optional[Any]:
         return None
 
 
+#: Material rule values used only when ``atreeviewer.core.materials`` cannot be
+#: imported, which is the standalone reader path. Contract 10.21 puts the rule with
+#: its owner, so these are fallbacks and not a second authority:
+#: ``tests/test_static_rules.py`` pins every entry to the owner's constant and fails
+#: when the CLI grows a new rule copy instead of forwarding to one.
+_MATERIAL_FALLBACKS: Dict[str, float] = {
+    "DEFAULT_ALPHA_CLIP": 0.333,
+    "ALPHA_CLIP_MIN": 0.0,
+    "ALPHA_CLIP_MAX": 1.0,
+}
+
+_MATERIAL_RULE_CACHE: Dict[str, float] = {}
+
+
+def _material_rule(name: str) -> float:
+    """One material constant, read from dev1's module, cached per process."""
+    if name not in _MATERIAL_RULE_CACHE:
+        module = _optional("materials")
+        value = getattr(module, name, None) if module is not None else None
+        if value is None:
+            value = _MATERIAL_FALLBACKS[name]
+        _MATERIAL_RULE_CACHE[name] = float(value)
+    return _MATERIAL_RULE_CACHE[name]
+
+
 def _rep_attr(rep: Any, key: str) -> Any:
     """Read one field of a representation.
 
@@ -925,19 +950,20 @@ class HeadlessController(object):
         reps = list(resource.representations(index))
         if not reps:
             return None
-        voxels = [rep for rep in reps if str(_rep_attr(rep, "kind")) == "voxel"]
-        meshes = [rep for rep in reps if str(_rep_attr(rep, "kind")) == "mesh"]
-        leaf = bool(resource.is_leaf(index))
-        if leaf and meshes:
-            picked = meshes[-1]
-        elif not leaf and voxels:
-            picked = voxels[0]
-        elif voxels:
-            picked = voxels[-1]
-        elif meshes:
-            picked = meshes[-1]
-        else:  # pragma: no cover - representations() only yields the two kinds
-            picked = reps[-1]
+        # Degraded copy of dev1's rule, reached only when the resource has no
+        # default_representation. It mirrors atreeviewer/core/resource.py exactly:
+        # representations() arrives in descending lod_error order, so reps[0] is the
+        # coarsest level and reps[-1] the finest; a branch takes the coarsest level of
+        # any kind, a leaf that owns a mesh takes the first mesh in that order, and
+        # anything else takes its finest level. tests/test_static_rules.py compares
+        # this branch against the owner's answer node by node, so the copy cannot
+        # drift into a second opinion.
+        if not bool(resource.is_leaf(index)):
+            picked = reps[0]
+        else:
+            picked = next((rep for rep in reps if str(_rep_attr(rep, "kind")) == "mesh"), None)
+            if picked is None:
+                picked = reps[-1]
         return self._representation_row(index, picked)
 
     def choose(self, node: int, ref: Any) -> Dict[str, Any]:
@@ -1693,7 +1719,7 @@ class HeadlessController(object):
                     "short_name": str(name).rsplit("/", 1)[-1],
                     "base_color_map": params.get("base_color_map_path") or "",
                     "normal_map": params.get("normal_map_path") or "",
-                    "alpha_clip": float(params.get("alpha_clip", 0.333)),
+                    "alpha_clip": float(params.get("alpha_clip", _material_rule("DEFAULT_ALPHA_CLIP"))),
                     "double_sided": self._double_sided_of(index, params),
                     "used_by_voxels": bool((mask >> index) & 1),
                 }
@@ -1775,15 +1801,17 @@ class HeadlessController(object):
 
     def set_alpha_clip(self, index: int, value: float) -> Dict[str, Any]:
         row = self._material_row(index)
-        if not 0.0 <= float(value) <= 1.0:
-            raise CommandError("alpha_clip must be within 0..1, got %s" % value)
+        low = _material_rule("ALPHA_CLIP_MIN")
+        high = _material_rule("ALPHA_CLIP_MAX")
+        if not low <= float(value) <= high:
+            raise CommandError("alpha_clip must be within %g..%g, got %s" % (low, high, value))
         if self._materials is not None:
             try:
                 self._materials.set_alpha_clip(int(index), float(value))
             except Exception as exc:
                 raise CommandError("MaterialTable.set_alpha_clip: %s" % self._one_line(exc))
         self._invalidate_frame()
-        payload = {"index": row["index"], "name": row["name"], "alpha_clip": float(value), "default": 0.333}
+        payload = {"index": row["index"], "name": row["name"], "alpha_clip": float(value), "default": _material_rule("DEFAULT_ALPHA_CLIP")}
         self.notify("material", payload)
         return payload
 
@@ -1900,8 +1928,12 @@ class HeadlessController(object):
         if not (1 <= width <= 8192 and 1 <= height <= 8192):
             raise CommandError("render size %dx%d is out of range 1..8192" % (width, height))
         items = self.render_items()
-        if not items:
-            raise CommandError("nothing selected, run 'select <node>' before render")
+        # Contract 10.20: an empty draw list is a rendered frame, not an error. The
+        # renderer owns the background pass, so the CLI has to be able to ask for the
+        # empty scene - that is the only way requirement 1's startup viewport and the
+        # state after the last selection is cleared can be measured here. Dev2 proved
+        # the draw-list-empty gradient on main (tests/test_render_channels.py
+        # EmptyViewportFrameTest); this line is the CLI half of the same ruling.
         renderer = self._ensure_renderer(width, height)
         self._push_to_renderer(renderer, items, width, height)
         started = time.perf_counter()
