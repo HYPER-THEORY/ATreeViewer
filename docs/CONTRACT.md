@@ -749,6 +749,26 @@ The old core figure of 8 s was never real and is retired; nobody may spend it.
 If a suite grows past its figure, the owner trims setup and child process cost
 rather than assertions, and says so in the report.
 
+Re-cut from the merged run at b829218 (dev/3 phase 8 plus dev/4 phase 8), my own
+run: 742 pass / 2 fail / 0 error / 7 skip in 44.65 s. The 2 failures are the
+cross-member seam 10.24 rules on, not a suite defect. Measured per group: core
+3.37 s (`test_core_format` 2.037, `test_format_synthetic` 0.073,
+`test_material_columns` 1.139, `test_channels_synthetic` 0.124), render 2.84 s
+(`test_render_channels` 1.291, `test_render_debug` 1.251, `test_render_voxel`
+0.300), ui 17.67 s (`test_ui_app` 14.470, `test_ui_docks` 3.201), cli 16.71 s
+(`test_cli_end_to_end` 12.633, `test_cli_empty_session` 2.573,
+`test_cli_vram_pressure` 1.499), static 2.27 s (`test_static_checks` 1.922,
+`test_static_rules` 0.343), asset and demo steps 1.49 s. New slices: core 4 s,
+render 4 s, ui 19 s, cli 18 s, static 3 s, steps 2 s - 50 s total, and the
+internal target moves from 45 s to 50 s with it. Reason: the 10.22 empty-session
+suite and the 10.21 map cost 7.6 s (37.02 s to 44.65 s), which leaves 0.35 s on
+the old figure, and a budget with no headroom stops being a signal and becomes a
+tax that members pay by deleting assertions. The 60 s ceiling the user set is
+unchanged, so the delivered margin is now 15 s instead of 21 s; that is still the
+number that matters. dev4 owns syncing the printed budget figure in
+`tests/selftest.py` to 50 s; nobody may spend the freed 5 s on new child
+processes.
+
 ### 10.9 Blocked reasons must be re-derived, and three of them are now stale
 
 The 3 remaining blocked items carry hardcoded reasons that contradict the live
@@ -1025,3 +1045,49 @@ suite twice instead of once:
   requirement; where the state is known defective the shot is recorded and
   annotated, not gated, and the requirement itself is asserted by pixel shape
   (top row `#bdc3c7`, bottom row `#2c3e50`, monotonic down the column). Owner dev3.
+
+### 10.24 A statement that lived on a refusal must survive the refusal being fixed
+
+10.22 removed the controller's refusal for an empty session, and that removal took
+a user-visible sentence with it. `atreeviewer/ui/viewport_tab.py` writes
+`self._idle_note = status_text.not_loaded_note(error)` only on the refusal branch
+(:1152) and clears it on a successful frame (:1157, :1166), so once the frame
+arrived the viewport no longer said what it was: the two gates in
+`tests/test_ui_app.py` that assert `idle_note == NO_ASSET_HINT` (the in-process
+:1666 and the child probe `empty_note` at :4129) went red on merged main, and the
+first screen of requirement 1 lost its "use File > Load atree, or drop an .atree
+file here" guidance inside the viewport.
+
+Ruling: an empty session is a rendered state *and* a stated state. The viewport
+owes the 4.3 gradient frame and the no-asset hint at the same time; the hint comes
+from the session state (the `asset` field `render` now returns, or an equivalent
+state query on the facade), never from an error path, and it must not be bought by
+suppressing `frame_error`, the `RENDER_FAILED` wording or the status bar. Once an
+asset is loaded and a frame with geometry lands, the note goes back to empty.
+Rule for the team: when a fix removes a refusal, grep for every message, note and
+status string that was produced by that refusal and give each one a state-based
+source, or delete the claim it makes. A sentence that only existed because
+something failed is a defect waiting for the failure to be fixed. Owner dev3.
+
+### 10.25 A baseline may not gate a number that is allowed to change
+
+`tools/visual_acceptance.py` reported at b829218: `02_viewport_after_load` FAIL,
+mean_abs 0.315 of 0.5, shifted 0.338% of 0.200%, worst channel 229. Every
+differing pixel is inside rows 11..281, cols 2025..2210 - the frame-time readout
+in the viewport HUD, which said `RENDER 0.26 ms` this run and `RENDER 73.59 ms`
+when the archive was written. The value changed because 10.22 creates the device
+on the first frame request, so the pipeline is warm before the asset arrives.
+Nothing about the rendered model moved.
+
+Ruling: the frame-time readout is excluded from the pixel comparison, by a region
+derived from the HUD's own geometry (window coordinates, device pixel ratio
+included) and documented as such - not a magic rectangle. The exclusion must be
+tight: the `RENDER <ms> ms` digits only, while `CHANNEL <name>`, `IDLE`, the voxel
+backend rows, `debug layers` and `stop when still` stay under the gate, and a test
+has to show both halves and that the region tracks a resized window. Global
+tolerances are not relaxed and no shot leaves `BASELINE_SUBSET` to dodge this.
+Rule for the team: a baseline gates a state the product can reproduce; a field
+that reports a measurement (milliseconds, byte counts, timestamps) is asserted by
+its own gate, not by pixel equality. Owner dev3, with the re-archived
+`01_empty_viewport` back in `BASELINE_SUBSET` once the mask is in place, keeping
+the row-by-row gradient assertion of 10.23.
