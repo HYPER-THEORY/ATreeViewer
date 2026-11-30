@@ -100,7 +100,7 @@ def _load(window, path: str, wait_ms: int = 2000) -> dict:
     tests assert on the loaded UI, so they ask for the same bounded wait the startup path
     uses: the worker still owns the decode and only the readiness poll is driven by hand.
     ``wait_ms`` is a ceiling rather than a sleep, so an already finished load returns inside
-    one poll interval and this stays cheap enough for the 12 s section 10.8 UI quota.
+    one poll interval and this stays cheap enough for the 16 s section 10.8 UI slice.
     """
     summary = window.open_path(path, wait_ms=wait_ms)
     _pump(2)
@@ -113,8 +113,11 @@ def _settle(milliseconds: float = 30.0, times: int = 6) -> None:
     ``processEvents`` alone does not advance the clock, so a ``QTimer`` interval that
     has not expired yet will not fire no matter how often the loop is pumped.  Anything
     that waits for the viewport pump therefore needs wall clock time, which is what this
-    is for.  It stays short: CONTRACT.md section 10.8 pays both UI suites 12 s together, and
-    this file is the cheaper half of that.
+    is for.  It stays short: CONTRACT.md section 10.8 pays the two UI suites 16 s of the
+    45 s default run together (phase 8 re-cut: core 4 s, render 4 s, ui 16 s, cli 16 s,
+    static 3 s, steps 2 s; requirement 8.2's ceiling for the whole default run is 60 s),
+    and this file is the cheaper half of that (3.02-3.21 s measured against 11.54 s for
+    ``test_ui_app``).
     """
     deadline = time.perf_counter() + max(0.0, float(milliseconds)) / 1000.0
     while time.perf_counter() < deadline:
@@ -3929,6 +3932,11 @@ class TestModuleHygiene(unittest.TestCase):
         os.path.join(UI_DIR, "material_editor.py"),
         os.path.join(_PKG_ROOT, "tests", "test_ui_docks.py"),
     )
+    #: The two modules the UI tier ships, both audited for dead gates below.
+    TEST_FILES = (
+        os.path.join(_PKG_ROOT, "tests", "test_ui_docks.py"),
+        os.path.join(_PKG_ROOT, "tests", "test_ui_app.py"),
+    )
 
     def test_all_owned_files_exist(self):
         for path in self.OWNED:
@@ -4000,6 +4008,25 @@ class TestModuleHygiene(unittest.TestCase):
             self.assertIn("int(index)", line,
                           "the shading door is forwarded without a row index: {0}"
                           .format(line))
+
+    def test_no_gate_reads_an_attribute_nothing_sets(self):
+        """A check that raises AttributeError is a check that never asserted anything.
+
+        Phase 8 found one here: the canvas exit filter read ``self.probe_ok``, an attribute no
+        code in either UI test module ever assigned, so on the runs where the rendercanvas exit
+        race actually appeared the tolerated line became an error, and on every other run the
+        filter's three real rules -- exact text, after the child's marker, under the cap --
+        were never executed.  That shape is invisible to a green suite and easy to miss in a
+        review that reads only assertions, so it is caught structurally: every ``self.<name>``
+        a test class reads has to be unittest's own API, a binding in that class's body, an
+        attribute some method stores on ``self``, or a binding in a base class this module
+        declares.
+        """
+        findings = []
+        for path in self.TEST_FILES:
+            findings.extend(_phantom_self_reads(path))
+        self.assertEqual(findings, [],
+                         "test gates reading an attribute nothing sets: %r" % (findings,))
 
     def test_import_works_in_clean_subprocess(self):
         script = (
@@ -4108,7 +4135,7 @@ class _TimedResult(unittest.TextTestResult):
 #: Set to 2 for a normal run, 1 when only the timing summary matters.
 VERBOSITY = 2
 #: Hard ceiling for the whole offscreen UI process, in seconds.  CONTRACT.md section
-#: 10.8 pays the two UI suites 15 s of the default run together; this one carries no GPU
+#: 10.8 pays the two UI suites 16 s of the 45 s default run together; this one carries no GPU
 #: child, so it holds itself far below its share and leaves the rest to ``test_ui_app``,
 #: whose own ceiling tracks the measured canvas child.  3.0 s was set when the file last
 #: measured 2.3 s.  The CONTRACT.md 10.20 close-path cases (``TestFirstFrameAfterClose``)
