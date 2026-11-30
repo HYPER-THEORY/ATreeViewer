@@ -203,6 +203,71 @@ def _retire_key(cache, key):
     return True
 
 
+#: The empty window requirement 1 starts with, and the size CONTRACT 10.20 names.
+STARTUP_WIDTH = 1280
+STARTUP_HEIGHT = 800
+
+
+def _expected_gradient_rows(height: int) -> np.ndarray:
+    """The bytes contract 4.3 requires on every row of a ``height`` tall frame.
+
+    ``background.wgsl`` interpolates linearly in normalized device y, and the centre of
+    row ``r`` sits at ``t = 1 - (2r + 1) / (2 * height)``, so the expected byte value is
+    ``round(lerp(GROUND_BOTTOM, SKY_TOP, t))`` per channel. Measured against real frames
+    the worst distance is 1 LSB for every row at both 480x300 and 1280x800, which is
+    where ``LSB_TOLERANCE = 2`` comes from: rounding accounts for 0.5 of it and the
+    pixel centre sitting half a row off the endpoint for the rest, so the assertion keeps
+    a two fold margin. The endpoints are 145 bytes apart in red, so a black frame, a
+    cleared frame or an inverted gradient cannot satisfy it at any tolerance that still
+    accepts the real image.
+    """
+    t = 1.0 - (2.0 * np.arange(height, dtype=np.float64) + 1.0) / (2.0 * float(height))
+    sky = SKY_TOP.astype(np.float64)
+    ground = GROUND_BOTTOM.astype(np.float64)
+    return np.round(ground[None, :] * (1.0 - t[:, None]) + sky[None, :] * t[:, None])
+
+
+def _gradient_worst_error(pixels: np.ndarray) -> int:
+    """Worst byte distance from the required gradient, sampled down the centre column."""
+    expected = _expected_gradient_rows(int(pixels.shape[0]))
+    column = pixels[:, pixels.shape[1] // 2, :3].astype(np.float64)
+    return int(np.max(np.abs(column - expected)))
+
+
+def assert_gradient_frame(case, pixels, label):
+    """Assert ``pixels`` is the contract 4.3 gradient, and return the worst row error.
+
+    Shared by every case that has to prove a frame is the background: the empty startup
+    render, the frame after the last item disappears, and a frame drawn into a view the
+    canvas handed over. Tolerance and its derivation live in
+    :func:`_expected_gradient_rows`.
+    """
+    worst = _gradient_worst_error(pixels)
+    top = pixels[0, pixels.shape[1] // 2, :3].astype(np.int16)
+    bottom = pixels[-1, pixels.shape[1] // 2, :3].astype(np.int16)
+    case.assertLessEqual(
+        worst, LSB_TOLERANCE,
+        "%s: worst row %d LSB from the contract gradient at %s, top %s bottom %s"
+        % (label, worst, pixels.shape, top.tolist(), bottom.tolist()),
+    )
+    case.assertLessEqual(
+        int(np.max(np.abs(top - SKY_TOP))), LSB_TOLERANCE,
+        "%s: top row %s is not #bdc3c7" % (label, top.tolist()),
+    )
+    case.assertLessEqual(
+        int(np.max(np.abs(bottom - GROUND_BOTTOM))), LSB_TOLERANCE,
+        "%s: bottom row %s is not #2c3e50" % (label, bottom.tolist()),
+    )
+    opaque = int(np.count_nonzero(pixels[..., 3] == 255))
+    case.assertEqual(
+        opaque, pixels.shape[0] * pixels.shape[1],
+        "%s: %d of %d pixels are not opaque, so the background pass missed them"
+        % (label, pixels.shape[0] * pixels.shape[1] - opaque,
+           pixels.shape[0] * pixels.shape[1]),
+    )
+    return worst
+
+
 class RenderChannelTest(unittest.TestCase):
     """Contract section 4 acceptance cases."""
 
@@ -2352,6 +2417,73 @@ class FirstFrameStateTest(unittest.TestCase):
         self.assertTrue(state["frame_pending"])
 
 
+class EmptyViewportFrameTest(unittest.TestCase):
+    """Contract 10.20: an empty viewport is a rendered frame, not a black rectangle.
+
+    Requirement 4.3 fixes the gradient and requirement 1 starts the application with an
+    empty 1280x800 window, so the frame the user sees before the first asset and after
+    the last tab is closed has to come out of the renderer with nothing to draw. These
+    cases hold the render layer to that promise offscreen; the ui asking for the frame
+    at all is dev3's half of 10.20.
+    """
+
+    def setUp(self):
+        if not _runnable(None):
+            self.skipTest(_STATE.get("skip", "no device"))
+
+    def test_one_render_with_no_asset_no_camera_and_no_items_is_the_gradient(self):
+        """The startup state: nothing was ever handed to this renderer."""
+        renderer = ViewerRenderer(
+            _STATE["device"], "rgba8unorm", STARTUP_WIDTH, STARTUP_HEIGHT
+        )
+        self.addCleanup(renderer.dispose)
+        before = renderer.stats()
+        self.assertEqual(before["draws"], 0, "a fresh renderer already has draw records")
+        took_ms = renderer.render()
+        self.assertGreater(took_ms, 0.0, "the empty frame reported no time at all")
+        pixels = renderer.read_pixels()
+        self.assertEqual(pixels.shape, (STARTUP_HEIGHT, STARTUP_WIDTH, 4))
+        worst = assert_gradient_frame(self, pixels, "empty startup frame")
+        state = renderer.stats()
+        self.assertEqual(state["draws"], 0, "an empty scene produced draw records")
+        self.assertEqual(
+            state["runtime_notes"], [],
+            "the empty frame reported runtime notes: %r" % (state["runtime_notes"],),
+        )
+        print(
+            "empty viewport %dx%d: worst row %d LSB from the gradient, top %s bottom %s,"
+            " frame %.2f ms"
+            % (STARTUP_WIDTH, STARTUP_HEIGHT, worst,
+               pixels[0, STARTUP_WIDTH // 2, :3].tolist(),
+               pixels[-1, STARTUP_WIDTH // 2, :3].tolist(), took_ms)
+        )
+
+    def test_the_frame_after_the_last_geometry_is_pure_gradient(self):
+        """Closing the last tab must clear the model out of the target, not over it."""
+        with_geometry = render_plane(
+            "shade", background=True, items=[_STATE["cube_item"]],
+            camera=_STATE["cube_camera"],
+        )
+        covered = int(np.count_nonzero(
+            np.max(np.abs(with_geometry[..., :3].astype(np.int16)
+                          - _expected_gradient_rows(with_geometry.shape[0])[:, None, :]),
+                   axis=-1) > LSB_TOLERANCE
+        ))
+        self.assertGreater(
+            covered, 2000,
+            "the cube frame does not differ from the gradient, so it drew nothing and "
+            "this case would prove nothing",
+        )
+        empty = render_plane("shade", background=True, items=[])
+        assert_gradient_frame(self, empty, "frame after the last item")
+        changed = int(np.count_nonzero(np.any(empty != with_geometry, axis=-1)))
+        self.assertGreater(
+            changed, covered - 1,
+            "only %d pixels changed when the geometry disappeared, so the old frame "
+            "was partly left behind" % changed,
+        )
+
+
 class RenderTargetLifecycleTest(unittest.TestCase):
     """Contract 9.2 ``attach_target`` / ``detach_target`` ownership rules.
 
@@ -2416,6 +2548,34 @@ class RenderTargetLifecycleTest(unittest.TestCase):
         renderer.detach_target()
         renderer.resize(WIDTH, HEIGHT)
         self._scene()
+
+    def test_an_attached_view_gets_the_gradient_when_there_is_nothing_to_draw(self):
+        """Contract 10.20 on the canvas route: a borrowed view is filled while empty.
+
+        The black acceptance frame was taken with a canvas attached, so the render side
+        question that screenshot raises is whether a caller supplied view still receives
+        the background pass when the draw list is empty. It has to, because that is the
+        state before the first asset loads and after the last tab closes.
+        """
+        renderer = _STATE["renderer"]
+        renderer.set_background_enabled(True)
+        renderer.set_channel("shade")
+        renderer.set_camera(*_STATE["cube_camera"])
+        renderer.set_materials(_STATE["default_materials"])
+        renderer.set_voxel_backend("boxes")
+        renderer.set_items([])
+        self.assertEqual(
+            renderer.stats()["draws"], 0, "the empty session still queued draw records")
+        texture, view = self._make_target(WIDTH, HEIGHT)
+        try:
+            renderer.attach_target(view, WIDTH, HEIGHT)
+            renderer.render()
+            pixels = self._read(texture, WIDTH, HEIGHT)
+            self.assertEqual(pixels.shape, (HEIGHT, WIDTH, 4))
+            assert_gradient_frame(self, pixels, "attached empty view")
+        finally:
+            self._detach()
+            texture.destroy()
 
     def test_attach_renders_into_the_callers_view(self):
         if _STATE.get("skip"):
