@@ -769,9 +769,18 @@ class GeometryCache:
         key = (id(geo), matrix.tobytes())
         hit = self._entries.get(key)
         if hit is not None and hit.owner is not None and hit.owner() is not geo:
+            # The address was recycled, so this entry is not the geometry being
+            # uploaded and must not be served.  Retiring it means dropping the cache
+            # reference only, exactly like ``_evict``: ``release()`` would destroy
+            # buffers this method has no way to know nobody is reading.  A live item
+            # list can hold the very same ``GpuGeometry``, and destroying those buffers
+            # both drops geometry from a frame without a word and risks the
+            # uncatchable panic ``release`` documents -- measured in phase 7 with three
+            # renderers over one device, where 144 of 291 draws lost their buffers
+            # mid frame.  An entry nothing else holds is freed by the garbage collector
+            # through the same path eviction relies on.
             self._entries.pop(key, None)
             self._live_bytes -= hit.byte_size
-            hit.release()
             self._stats["stale"] += 1
             hit = None
         if hit is not None:
