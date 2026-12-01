@@ -1787,3 +1787,69 @@ entirely unbuilt; the Hierarchy redesign, the `02_hierarchy_tab` baseline retire
 hidden-means-not-pickable rule are all wave B; and dev3's exit-gate wiring proof is still only
 implied by a merged green run rather than shown.
 
+## 10.34 Wave A is merged: the drag goes 6.96 to 62.99 frames per second, and the whole gain is the evidence block
+
+All four wave-A branches came back with commits and clean trees, and all four merged into `main`
+without conflict (`7824d21` dev/1, `8368563` dev/2, `9b64f8d` dev/3, `a1221c6` dev/4). The file sets
+I partitioned held: dev/1 is `atreeviewer/core/**` (a 554-line bulk projection in `model.py`, 42
+lines in `resource.py`, 12 in `container.py`) plus `tests/test_core_format.py`; dev/2 is
+`atreeviewer/render/materials_gpu.py`, `atreeviewer/render/renderer.py` and
+`tests/test_render_channels.py`; dev/3 is `atreeviewer/ui/**` with the new `icons.py` (343 lines),
+`tests/test_ui_docks.py` and 5 lines in `tests/test_static_checks.py`; dev/4 is
+`atreeviewer/cli/controller.py`, `tests/test_static_rules.py` and `README.md`. dev/4 did not need
+`tests/harness.py` or `tests/selftest.py` after all - the structural gates it was asked for landed in
+dev/2's `PresentedFrameGateTest` instead, which is the better home because that is where the frame is
+produced.
+
+The A/B was measured by me with dev2's own live-window probe (`cache/tmp_perf.py drag`), same
+machine, same script, minutes apart, log at `cache/pm/waveA_drag_ab.log`:
+
+| | before `7471529` | after `a1221c6` |
+| --- | --- | --- |
+| drag rate as shipped | 6.96 frames/s | 62.99 frames/s |
+| `HeadlessController._frame_stats` | 14 calls, median 141.31 ms | absent from the interactive path |
+| `ViewerRenderer.read_pixels` | 2 per drawn frame | 126 calls for 126 frames |
+| `ViewerRenderer._rebuild_draws` | 2 per frame, median 2.52 ms | 1 per frame, median 0.01 ms |
+| `ViewerRenderer.set_materials` | median 2.99 ms per frame | median 0.03 ms |
+| `ViewportTab._tick_body` | median 9.62 ms | median 3.90 ms |
+
+The attribution matters more than the headline. The probe's second pass - the same tree asked to
+skip the evidence block - measured 62.82 frames/s on the *before* commit. So the entire user-visible
+gain is ruling 2's surviving half: an interactive frame no longer measures its own picture. dev2's
+renderer work did not move the frame rate on this metric, because the pump was already the limit;
+what it bought is the structural truth behind the number (one texture download instead of two, no
+per-frame draw-set rebuild, no per-frame material re-upload, 582 bind groups per heavy frame gone) and
+the headroom that keeps `_tick_body` at 3.90 ms instead of 9.62 ms while the scene is heavy. 62.99
+frames/s is the 16 ms pump interval's ceiling, so during interaction the application is now pump-bound
+rather than work-bound; if the user ever wants a rate above 62.5 the knob is the pump interval, not
+the renderer.
+
+The merges were not green. `C:/Users/hyper/AppData/Local/Programs/Python/Python313/python.exe
+tests/selftest.py` on `a1221c6` gives **871 pass, 3 fail, 7 skip, 40.44 s, exit 1** with the witness
+pair inside the band (1.03x at both ends), and all three failures are in `tests/test_ui_app.py` with
+one cause: the launched-child probes read their picture out of `tab.snapshot()["pixels"]`
+(`tests/test_ui_app.py:3869-3877`, `:4006-4018`), and a snapshot of an evidence-free interactive
+frame legitimately carries `{}`. `assert_gradient_rows` and `_pixels_have_content` were right to go
+red - an unmeasured frame must not be allowed to look like a black viewport, which is the defect
+10.20 was about - but the probes were written against the old always-measured pump. This is exactly
+the class of gap wave A could not see from inside any single branch: dev/4's default was evidence-on,
+dev/3's pump was evidence-off, and both trees were individually green.
+
+Rework dispatched to dev3, restricted to `tests/test_ui_app.py` and `atreeviewer/ui/viewport_tab.py`:
+make the probes ask for evidence through the documented door (`last_pixels()`, one
+`pixel_evidence=True` call, or the `render` verb) without pushing the pump back to measuring every
+frame, keep every flat-frame and empty-block judgement at least as strong, and prove each repaired
+gate still discriminates by feeding it an empty block and a uniform fill. A second, smaller item
+went with it: the shipped drag calls `_blit_bitmap` 252 times for 126 presented frames, so one blit
+per frame is wasted work (median 1.00 ms, about fifteen per cent of a 6.5 ms frame budget at the
+pump ceiling); it is to be removed with a counter gate, which is waste removal and not a quality
+trade. dev3 also still owes the wiring-gate evidence for `TestProcessExitCodes` from phase 15.
+
+Every worktree has been fast-forwarded to `a1221c6` so the next dispatch starts from wave A. What is
+still open after this round: ruling 1 (the world-zenith gradient plus its consumers and the regenerated
+acceptance frames) has not been built at all and goes next as one atomic change; the Hierarchy
+redesign, the `02_hierarchy_tab` baseline retirement and the hidden-means-not-pickable rule are wave B;
+and the drag rate is proven only for the viewport - the Hierarchy tab's lag is answered by replacing
+that view, not by tuning it, so no number for it is claimed here.
+
+
