@@ -352,8 +352,23 @@ class ViewerRenderer:
 
         self._items: List[RenderItem] = []
         self._draws: List[_Draw] = []
-        self._material_entries: List[Any] = []
         self._fallback_group: Any = None
+        #: Content revision of the material table. Only a table that really
+        #: resolved to different rows moves it, see ``set_materials``.
+        self._material_revision = 0
+        #: Signature of the draw list inputs: the item identity tuple plus
+        #: ``_material_revision``. ``_rebuild_draws`` returns without touching the
+        #: GPU while it matches, which is what keeps a steady state frame from
+        #: rebuilding the draw set at all (contract 10.32).
+        self._draw_signature_value: Optional[Tuple[Any, ...]] = None
+        #: Items the signature above was taken from, kept alive so the ``id`` values
+        #: it holds cannot be recycled under it.
+        self._draw_signature_keep: Tuple[Any, ...] = ()
+        #: Params bind groups, keyed by their slice offset in ``_params_buffer``.
+        #: They are only valid for the buffer they were created with, so the owner
+        #: is checked before every reuse.
+        self._params_groups: Dict[int, Any] = {}
+        self._params_group_owner: Any = None
 
         self._channel = channels_module.SHADE
         self._channel_code = channels_module.channel_code(self._channel)
@@ -411,6 +426,13 @@ class ViewerRenderer:
         #: renderer exists, before it has a camera, an item list or a target.
         self._frame_dirty = True
         self._frame_flushes = 0
+        #: Scene revision counter, and the revision the frame now in the color
+        #: target was drawn from. ``read_pixels`` keys its per frame memo on the
+        #: second one (contract 10.32): the copy describes the drawn frame, so a
+        #: setter that runs after a render cannot make it wrong, and the next
+        #: render that does change the target moves the key.
+        self._scene_revision = 0
+        self._frame_scene_revision = 0
         self._frame_buffer = device.create_buffer(
             label="atree-frame",
             size=FRAME_UNIFORM_SIZE,
@@ -472,6 +494,25 @@ class ViewerRenderer:
         self._depth_view = None
         self._read_buffer = None
         self._read_stride = 0
+        #: Generation of the color target. ``_ensure_targets`` bumps it whenever it
+        #: reallocates, so a memo can never outlive the texture it was copied from.
+        self._target_generation = 0
+        #: ``read_pixels`` memo: ``{"key": tuple, "array": np.ndarray}`` for the one
+        #: frame that is currently in the color target.
+        self._read_cache: Optional[Dict[str, Any]] = None
+        #: Structural counters (contract 10.32). ``readback_submits`` is the number
+        #: of GPU readbacks really issued and ``readback_hits`` the memo serves that
+        #: would otherwise have issued, ``readback_buffer_creates`` counts staging
+        #: allocations, ``draw_rebuilds``/``draw_rebuild_skips`` the draw set gate
+        #: and ``params_group_creates`` the bind group cache.
+        self._readback_submits = 0
+        self._readback_hits = 0
+        self._readback_buffer_creates = 0
+        self._draw_rebuilds = 0
+        self._draw_rebuild_skips = 0
+        self._params_group_creates = 0
+        self._material_syncs = 0
+        self._material_sync_skips = 0
         self._depth_cache: Dict[Tuple[int, int], Tuple[Any, Any]] = {}
         self._ensure_targets()
 
@@ -654,6 +695,12 @@ class ViewerRenderer:
         self._depth_view = self._depth_texture.create_view(label="atree-depth-view")
         self._target_size = (width, height)
         self._read_stride = ((width * 4 + 255) // 256) * 256
+        #: A new color target makes every copy of the old one meaningless, so the
+        #: memo goes with it. The readback itself is synchronous (``map_sync``), so
+        #: by the time a frame could be re-attached there is never an in flight
+        #: command naming the buffer being retired here.
+        self._target_generation += 1
+        self._read_cache = None
         if self._read_buffer is not None:
             try:
                 self._read_buffer.destroy()
@@ -664,6 +711,7 @@ class ViewerRenderer:
             size=self._read_stride * height,
             usage=int(wgpu.BufferUsage.COPY_DST) | int(wgpu.BufferUsage.MAP_READ),
         )
+        self._readback_buffer_creates += 1
 
     @property
     def width(self) -> int:
@@ -746,7 +794,11 @@ class ViewerRenderer:
         self._two_sided_default = 1 if enabled else 0
         if self._materials.set_two_sided_default(bool(enabled)):
             # A packed record changed, and a record's two sided flag selects the
-            # pipeline, so the draw list has to be resolved again.
+            # pipeline, so the draw list has to be resolved again. The records are
+            # rewritten in place, which the item signature cannot see, so the
+            # material revision moves with them.
+            self._material_revision += 1
+            self._scene_revision += 1
             self._rebuild_draws()
         self._write_frame()
 
@@ -767,9 +819,15 @@ class ViewerRenderer:
         a renderer that has already submitted a frame writes through at once.
         ``_flush_frame`` is what actually touches the queue, and ``_render`` calls
         it before encoding, so the uniform is always current when a frame reads it.
+
+        Every call also moves ``_scene_revision``, because this is the funnel every
+        pixel changing setter runs through. ``_render`` records the value it drew
+        with, and that recorded pair is what the ``read_pixels`` memo keys on, so a
+        setter never invalidates a copy that is still the truth about the target.
         """
         if self._disposed:
             return
+        self._scene_revision += 1
         self._frame_block = pack_frame_uniform(
             self._camera["view"],
             self._camera["proj"],
@@ -824,16 +882,40 @@ class ViewerRenderer:
 
         The current global two sided default is handed to the library so a table
         synced after ``set_two_sided`` still honours it, see contract 9.5.
+
+        Contract 10.32: the controller pushes its table on every presented frame, so
+        an unchanged table has to cost nothing. The dirty gate itself lives in
+        ``MaterialLibrary.sync``, not here, because only the library knows which rows
+        its bound bind groups were built from. It still resolves the map paths of a
+        table it skips, so the texture cache evidence stays honest, but it creates no
+        texture, no bind group and no parameter write. What this method watches is
+        ``sync_generation``, which moves only when the bound entries really were
+        replaced: a quiet call returns before the draw set is rebuilt, a call that
+        moved it bumps the material and scene revisions and rebuilds.
         """
-        self._material_entries = list(
-            self._materials.sync(
-                table, roots, two_sided=bool(self._two_sided_default)
-            )
-        )
+        before = self._materials.sync_generation
+        self._materials.sync(table, roots, two_sided=bool(self._two_sided_default))
+        entries = self._material_entries
         self._fallback_group = None
-        if self._material_entries:
-            self._fallback_group = self._material_entries[0].bind_group
+        if entries:
+            self._fallback_group = entries[0].bind_group
+        if self._materials.sync_generation == before:
+            self._material_sync_skips += 1
+            return
+        self._material_syncs += 1
+        self._material_revision += 1
+        self._scene_revision += 1
         self._rebuild_draws()
+
+    @property
+    def _material_entries(self) -> List[Any]:
+        """The entries the material library currently has bound.
+
+        Read through the library rather than kept as a copy here: contract 10.32 lets
+        anyone sync the library directly, and a snapshot would keep pointing at bind
+        groups the next sync released. See ``MaterialLibrary.entries``.
+        """
+        return self._materials.entries
 
     def set_items(self, items: List[RenderItem]) -> None:
         """Replace the visible representation list."""
@@ -844,11 +926,12 @@ class ViewerRenderer:
 
     def _material_for(self, index: int) -> Tuple[Any, Any, bool]:
         """Return ``(bind_group, packed_record, two_sided)`` for a material id."""
-        if index >= 0 and index < len(self._material_entries):
-            entry = self._material_entries[index]
+        entries = self._material_entries
+        if index >= 0 and index < len(entries):
+            entry = entries[index]
             return entry.bind_group, entry.packed, entry.two_sided
-        if self._material_entries:
-            entry = self._material_entries[0]
+        if entries:
+            entry = entries[0]
             return entry.bind_group, entry.packed, entry.two_sided
         return None, None, False
 
@@ -860,7 +943,18 @@ class ViewerRenderer:
         is large enough, then create one bind group per record. The order is not
         cosmetic: a bind group whose slice runs past the end of its buffer is a
         validation error at draw time, so capacity must be settled first.
+
+        Contract 10.32 makes the first sentence true instead of aspirational. The
+        controller pushes its item list on every presented frame and rebuilds the
+        ``RenderItem`` wrappers each time, so the call arrives with fresh objects
+        holding unchanged content; the gate below compares ``_draw_signature``
+        against the signature of the draw list that is in place and returns without
+        touching the device when they agree.
         """
+        signature = self._draw_signature()
+        if signature == self._draw_signature_value:
+            self._draw_rebuild_skips += 1
+            return
         pending: List[Tuple[Any, Any, bool, int, int, int]] = []
         records: List[np.ndarray] = []
         total_vertices = 0
@@ -972,6 +1066,15 @@ class ViewerRenderer:
             )
         self._draws = draws
         self._overlay_dirty = True
+        self._draw_signature_value = signature
+        # The signature is built from ``id(geo)``, and CPython recycles an address
+        # as soon as the object dies, so the objects it names have to outlive it.
+        # ``_draws`` already pins every geometry that made a record; this pins the
+        # items whose record was dropped (no material table yet, empty index list)
+        # for exactly as long as the signature is the reason not to rebuild.
+        self._draw_signature_keep = tuple(self._items)
+        self._draw_rebuilds += 1
+        self._scene_revision += 1
         self._stats = RenderStats(
             draws=len(draws),
             items=len(self._items),
@@ -981,35 +1084,98 @@ class ViewerRenderer:
             notes=notes,
         )
 
-    def _release_draw_groups(self) -> None:
-        """Drop bind groups that reference the previous params buffer."""
-        for draw in self._draws:
+    def _draw_signature(self) -> Tuple[Any, ...]:
+        """Content key of the draw list the current inputs would produce.
+
+        One ``GpuGeometry`` is built once per (source geometry, transform) by
+        ``GeometryCache.upload`` and never rewritten, so the identity of the entry
+        plus the node and cluster it is drawn for decides every field
+        ``_rebuild_draws`` packs. The material side enters twice, as the revision
+        and as the library's sync generation: a record's color, two sided flag and
+        bind group come from the table, and the second counter also catches a
+        ``MaterialLibrary.sync`` a caller ran without going through
+        ``set_materials``, which is exactly when the old bind groups died.
+        """
+        parts: List[Any] = [
+            self._material_revision,
+            int(getattr(self._materials, "sync_generation", 0)),
+        ]
+        for item in self._items:
+            geo = getattr(item, "geo", None)
+            cluster = getattr(item, "cluster", None)
+            if cluster is None and geo is not None:
+                cluster = getattr(geo, "cluster", -1)
             try:
-                draw.params_group._release()
-            except Exception:
-                pass
-            # The compute job wraps the same groups, so it goes with them. Leaving
-            # it behind is how a later frame would bind a destroyed group.
+                node = int(getattr(item, "node", -1))
+                cluster = -1 if cluster is None else int(cluster)
+            except (TypeError, ValueError):
+                node = -1
+                cluster = -1
+            parts.append((id(geo), node, cluster))
+        return tuple(parts)
+
+    def _release_draw_groups(self) -> None:
+        """Retire the draw records the renderer is about to replace.
+
+        The params bind groups are not released here any more (contract 10.32):
+        they are cached per slice offset in ``_params_groups`` and shared by every
+        record that reads the same slice of the same buffer, so a rebuild of an
+        unchanged selection recycles them. ``_params_bind_group`` retires the whole
+        cache the moment ``_params_buffer`` changes identity, which is the only
+        event that makes a cached group wrong. Releasing them here would also free
+        groups the frames still queued for the device had already bound.
+        """
+        for draw in self._draws:
+            # The compute job wraps the same groups, so it goes with the record.
+            # Leaving it behind is how a later frame would bind a stale group.
             draw.voxel_job = None
         if self._raster is not None:
             self._raster.invalidate_jobs()
         self._draws = []
 
     def _params_bind_group(self, offset: int) -> Any:
-        return self._device.create_bind_group(
-            label="atree-draw-group-%d" % offset,
-            layout=self._draw_layout,
-            entries=[
-                {
-                    "binding": 0,
-                    "resource": {
-                        "buffer": self._params_buffer,
-                        "offset": int(offset),
-                        "size": DRAW_PARAMS_SIZE,
-                    },
-                }
-            ],
-        )
+        """Bind group for one ``DRAW_PARAMS_SIZE`` slice, created at most once.
+
+        The offset addresses a slice of ``_params_buffer``, so a cached group is
+        right for as long as that is the buffer the renderer writes its records
+        into. Growth replaces the buffer (``_rebuild_draws`` retires the old one),
+        and the first lookup after that drops the cache before re-creating, so no
+        group is ever reused against a different allocation.
+        """
+        if self._params_group_owner is not self._params_buffer:
+            self._release_params_groups()
+        key = int(offset)
+        group = self._params_groups.get(key)
+        if group is None:
+            group = self._device.create_bind_group(
+                label="atree-draw-group-%d" % key,
+                layout=self._draw_layout,
+                entries=[
+                    {
+                        "binding": 0,
+                        "resource": {
+                            "buffer": self._params_buffer,
+                            "offset": key,
+                            "size": DRAW_PARAMS_SIZE,
+                        },
+                    }
+                ],
+            )
+            self._params_groups[key] = group
+            self._params_group_owner = self._params_buffer
+            self._params_group_creates += 1
+        return group
+
+    def _release_params_groups(self) -> None:
+        """Drop every cached params bind group. Idempotent."""
+        groups = self._params_groups
+        self._params_groups = {}
+        self._params_group_owner = None
+        for group in groups.values():
+            try:
+                group._release()
+            except Exception:
+                pass
 
     # -- rendering ----------------------------------------------------------
 
@@ -1618,6 +1784,10 @@ class ViewerRenderer:
         self._last_submit_ms = (submit_done - submitted) * 1000.0
         self._last_frame_ms = (submit_done - started) * 1000.0
         self._frames += 1
+        # The target now holds this scene, so this is the revision a readback of it
+        # describes. See read_pixels: the memo is keyed on the frame that was drawn,
+        # not on whatever state a setter moved afterwards.
+        self._frame_scene_revision = self._scene_revision
         return self._last_frame_ms
 
     def _depth_view_for(self, width: int, height: int) -> Any:
@@ -1689,7 +1859,7 @@ class ViewerRenderer:
 
     # -- readback -----------------------------------------------------------
 
-    def read_pixels(self) -> np.ndarray:
+    def read_pixels(self, refresh: bool = False) -> np.ndarray:
         """Copy the internal color target back as a contiguous ``(H, W, 4)`` uint8.
 
         ``bytes_per_row`` must be a multiple of 256, so the download buffer is
@@ -1697,16 +1867,40 @@ class ViewerRenderer:
         target is readable: a canvas backbuffer is presented by rendercanvas and
         reading it every frame would stall the swapchain. Call ``render()`` (or
         ``offscreen.render_to_array``) first.
+
+        Contract 10.32 makes one readback serve a frame. The viewer downloads the
+        same target twice per presented frame -- the controller computes its pixel
+        evidence, the viewport builds its bitmap -- and a second copy of a target
+        nobody redrew between the two calls can only return the same bytes. So the
+        result is memoed against the thing that decides those bytes: the color
+        target generation, the size, and the scene revision ``_render`` recorded for
+        the frame now in the target. A new frame, a new target or a new size is a
+        new key and takes the full path; ``refresh`` skips the memo for a caller
+        that wants a read of the device rather than of the cache.
+
+        The array is the memo, so within one frame both callers get the same object
+        and neither may write into it (nothing in this repository does; the pixel
+        evidence path only reduces it). ``read_mapped`` hands back its own copy of
+        the mapped range, which is what makes it safe to reuse the one persistent
+        staging buffer for the next frame instead of allocating ten megabytes per
+        read.
         """
         if self._color_texture is None:
             raise RuntimeError("renderer has no color target, call render() first")
         width, height = self._width, self._height
-        stride = ((width * 4 + 255) // 256) * 256
-        buffer = self._device.create_buffer(
-            label="atree-readback-temp",
-            size=stride * height,
-            usage=int(wgpu.BufferUsage.COPY_DST) | int(wgpu.BufferUsage.MAP_READ),
+        key = (
+            int(self._target_generation),
+            int(width),
+            int(height),
+            int(self._frame_scene_revision),
+            int(self._frames),
         )
+        cached = self._read_cache
+        if not refresh and cached is not None and cached["key"] == key:
+            self._readback_hits += 1
+            return cached["array"]
+        stride = ((width * 4 + 255) // 256) * 256
+        buffer, owns_buffer = self._readback_buffer(stride, height)
         encoder = self._device.create_command_encoder(label="atree-readback")
         encoder.copy_texture_to_buffer(
             {
@@ -1723,17 +1917,69 @@ class ViewerRenderer:
             (width, height, 1),
         )
         self._queue.submit([encoder.finish()])
+        self._readback_submits += 1
         try:
             buffer.map_sync(wgpu.MapMode.READ)
             raw = buffer.read_mapped()
             array = np.frombuffer(raw, np.uint8).reshape(height, stride // 4, 4)
-            return np.ascontiguousarray(array[:, :width, :])
+            array = np.ascontiguousarray(array[:, :width, :])
         finally:
+            # The unmap stays swallowed: a map that failed has to report the map
+            # failure, not the cleanup (see the readback teardown contract).
             try:
                 buffer.unmap()
             except Exception:
                 pass
-            buffer.destroy()
+            if owns_buffer:
+                # Only a buffer this call allocated, never the persistent target
+                # sized one: that one is retired by ``_ensure_targets`` after the
+                # synchronous readback above has completed, so nothing submitted can
+                # still name it here.
+                try:
+                    buffer.destroy()
+                except Exception:
+                    pass
+        self._read_cache = {"key": key, "array": array}
+        return array
+
+    def invalidate_readback(self) -> None:
+        """Drop the ``read_pixels`` memo without touching the device.
+
+        Every path the renderer itself takes already moves the key: a frame
+        records a new scene revision, ``_ensure_targets`` reallocates the target and
+        clears the memo, ``dispose`` drops it. This exists for a caller that writes
+        into the color texture behind the renderer's back and needs the next read to
+        come from the device.
+        """
+        self._read_cache = None
+
+    def _readback_buffer(self, stride: int, height: int) -> Tuple[Any, bool]:
+        """Return ``(buffer, allocated_here)`` for one ``stride * height`` readback.
+
+        ``_ensure_targets`` already keeps one COPY_DST | MAP_READ buffer sized to
+        the internal target, and it is the buffer the contract has always intended
+        for the download; until now ``read_pixels`` ignored it and allocated a fresh
+        one per call. The persistent buffer is returned whenever it still matches
+        the target, and a caller that gets a temporary one (a size the targets have
+        not been rebuilt for yet) is told to destroy it, which is the pre 10.32
+        shape. Either way the caller maps, copies and unmaps, so the buffer is only
+        ever held by one readback at a time.
+        """
+        needed = int(stride) * int(height)
+        buffer = self._read_buffer
+        if (
+            buffer is not None
+            and int(self._read_stride) == int(stride)
+            and int(getattr(buffer, "size", 0)) >= needed
+        ):
+            return buffer, False
+        allocated = self._device.create_buffer(
+            label="atree-readback-temp",
+            size=needed,
+            usage=int(wgpu.BufferUsage.COPY_DST) | int(wgpu.BufferUsage.MAP_READ),
+        )
+        self._readback_buffer_creates += 1
+        return allocated, True
 
     # -- diagnostics / teardown --------------------------------------------
 
@@ -1770,6 +2016,23 @@ class ViewerRenderer:
                 "geometry": self._cache.stats(),
                 "materials": self._materials.stats(),
                 "material_notes": self._materials.notes,
+                # Contract 10.32 structural counters. These are what the readback,
+                # draw set and bind group gates are judged on: an absolute frame
+                # time on shared hardware is a report, a device call count is an
+                # assertion. ``render_to_target`` style callers diff them around a
+                # frame instead of timing one.
+                "gates": {
+                    "readbacks": int(self._readback_submits),
+                    "readback_hits": int(self._readback_hits),
+                    "readback_buffers": int(self._readback_buffer_creates),
+                    "draw_rebuilds": int(self._draw_rebuilds),
+                    "draw_rebuild_skips": int(self._draw_rebuild_skips),
+                    "params_groups": int(self._params_group_creates),
+                    "material_syncs": int(self._material_syncs),
+                    "material_sync_skips": int(self._material_sync_skips),
+                    "scene_revision": int(self._scene_revision),
+                    "frame_scene_revision": int(self._frame_scene_revision),
+                },
             }
         )
         return data
@@ -1791,6 +2054,11 @@ class ViewerRenderer:
         self._disposed = True
         self._draws = []
         self._items = []
+        # Cached before the buffers they point at go away below.
+        self._release_params_groups()
+        self._draw_signature_value = None
+        self._draw_signature_keep = ()
+        self._read_cache = None
         self._attached = None
         self._last_jobs = []
         self._debug_source = None
