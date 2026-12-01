@@ -27,6 +27,15 @@ SPACE_ASSEMBLY = "assembly"
 KIND_MESH = "mesh"
 KIND_VOXEL = "voxel"
 
+#: ``HierarchyProjection.rep_kind`` values. Plain integers because the array is
+#: read once per visible row by an outline view, which cannot pay for a string
+#: compare; they map onto ``KIND_MESH`` / ``KIND_VOXEL`` through
+#: :data:`REP_KIND_NAMES`.
+REP_NONE = 0
+REP_VOXEL = 1
+REP_MESH = 2
+REP_KIND_NAMES = {REP_NONE: None, REP_VOXEL: KIND_VOXEL, REP_MESH: KIND_MESH}
+
 _INVALID = np.uint32(K_INVALID_INDEX)
 
 
@@ -431,6 +440,551 @@ class HierarchyIndex(object):
                 )
             )
         return out
+
+
+class HierarchyProjection(object):
+    """The whole node tree projected once into arrays a view reads directly.
+
+    The Hierarchy tab has to fill one row per node on every rebuild. The per node
+    accessors on :class:`~atreeviewer.core.resource.AtreeResource` are correct but
+    each one allocates a dict, a list of ``RepresentationId`` and a run of numpy
+    scalar reads: one sweep of the 2361 rows of tier A through
+    ``controller.node_info()`` measures 88 to 95 ms on the development machine, and
+    the phase 15 report put the whole ``hierarchy_graph.rebuild()`` that wraps such a
+    sweep at 332.89 ms. Building this class for the same tree measures about 0.8 ms.
+    This class answers the same questions in **one call**: every attribute below is a
+    numpy array indexed by *row*, and a model builds thousands of rows with no Python
+    loop over nodes and no per node allocation.
+
+    Row order
+        Depth first, children left to right (``child0`` before ``child1``), roots
+        in ascending node order. That is the order an outline view displays, and it
+        makes ``docs/FORMAT.md`` ("a subtree occupies the contiguous range") a
+        property of the arrays: ``subtree_rows(row)`` is
+        ``[row, row + subtree_size[row])``. The order is computed from the child
+        links, not read off the payload, so a file whose node table is not stored
+        in preorder still projects correctly; ``node_at_row`` and ``row_of_node``
+        translate between node ids and rows.
+
+    Absent indices
+        Every index array is ``uint32`` and uses the container's own marker
+        ``K_INVALID_INDEX`` (``0xFFFFFFFF``): ``parent_row`` at a root,
+        ``rep_cluster`` for a node that carries no geometry, ``child_rows`` only
+        inside the ranges named by ``child_indptr``. No array here substitutes ``0``
+        for "absent" -- ``0`` is the root's id and a fake there would read as a
+        real edge.
+
+    Refused input
+        A child id outside the node array, a node named by two parents, a node
+        that names itself, and nodes unreachable from any root (which is what a
+        cycle looks like) all raise :class:`AtreeFormatError`, the same way
+        :meth:`HierarchyIndex.__init__` refuses an out of range mesh reference
+        instead of quietly dropping it: a wrong file must not read as a right one.
+        A single child in ``child1`` with ``child0`` absent is refused too, because
+        :attr:`HierarchyIndex.leaf_mask` defines a leaf by ``child0`` and would
+        otherwise report a leaf that has a child.
+
+    Static versus mutable
+        Everything here is a function of ``nodes``, ``clusters`` and
+        ``voxel_cluster_indices`` alone. None of those tables change during a
+        session -- visibility, selection, the chosen representation and the LOD
+        state live in ``atreeviewer/ui/facade.py`` and
+        ``atreeviewer/cli/controller.py`` -- so the projection is computed once per
+        resource and nothing in the viewer invalidates it. The one per node value
+        that *is* mutable is which representation a node is currently showing, and
+        it is deliberately not stored here: keep a ``uint32`` vector of cluster ids
+        (seed it from :attr:`rep_cluster`), and refresh every visible count with one
+        gather against :attr:`cluster_triangles` / :attr:`cluster_voxels` /
+        :attr:`cluster_elements`. If a future edit path ever replaces the node table
+        wholesale, :meth:`~atreeviewer.core.resource.AtreeResource.invalidate_hierarchy_projection`
+        is the documented hook.
+    """
+
+    __slots__ = (
+        "row_count", "node_at_row", "row_of_node", "depth", "parent_row",
+        "child_indptr", "child_rows", "subtree_size", "leaf", "interior",
+        "root_rows", "max_depth", "rep_cluster", "rep_kind",
+        "clusters_own", "triangles_own", "voxels_own", "elements_own",
+        "clusters_subtree", "triangles_subtree", "voxels_subtree",
+        "elements_subtree", "cluster_triangles", "cluster_voxels",
+        "cluster_bricks", "cluster_elements", "cluster_is_voxel",
+    )
+
+    def __init__(self, nodes, clusters, voxel_cluster_indices=None):
+        # type: (np.ndarray, np.ndarray, Optional[np.ndarray]) -> None
+        nodes = np.asarray(nodes)
+        clusters = np.asarray(clusters)
+        if nodes.ndim != 1:
+            raise AtreeFormatError(
+                "hierarchy projection needs a 1-D node array, got %d dimensions"
+                % int(nodes.ndim)
+            )
+        count = int(nodes.shape[0])
+        child0 = nodes["child0"]
+        child1 = nodes["child1"]
+        has0 = child0 != _INVALID
+        has1 = child1 != _INVALID
+
+        lone = np.flatnonzero(~has0 & has1)
+        if lone.size:
+            raise AtreeFormatError(
+                "node %d names child1 %d while child0 is absent, but the node table"
+                " spells a leaf as child0 == 0xFFFFFFFF"
+                % (int(lone[0]), int(child1[lone[0]]))
+            )
+
+        self.row_count = count
+        self._build_cluster_arrays(clusters)
+        if count == 0:
+            self._set_empty()
+            return
+
+        parent = self._derive_parent(child0, child1, has0, has1, count)
+        depth, roots, max_depth = self._derive_depth(parent, child0, child1, count)
+        self.max_depth = int(max_depth)
+        size = self._derive_subtree_size(depth, parent, max_depth, count)
+        rank = self._derive_rows(depth, parent, child0, child1, has1, roots, size, max_depth, count)
+
+        node_at_row = np.empty(count, dtype=np.uint32)
+        node_at_row[rank] = np.arange(count, dtype=np.uint32)
+        rows = node_at_row.astype(np.int64)
+        self.node_at_row = node_at_row
+        self.row_of_node = np.ascontiguousarray(rank, dtype=np.uint32)
+        self.depth = np.ascontiguousarray(depth[rows], dtype=np.uint32)
+
+        parent_of_row = parent[rows]
+        has_parent = parent_of_row != _INVALID
+        parent_row = np.full(count, K_INVALID_INDEX, dtype=np.uint32)
+        parent_row[has_parent] = rank[parent_of_row[has_parent].astype(np.int64)]
+        self.parent_row = np.ascontiguousarray(parent_row, dtype=np.uint32)
+        self.root_rows = np.flatnonzero(~has_parent).astype(np.uint32)
+
+        leaf = np.ascontiguousarray(child0[rows] == _INVALID)
+        self.leaf = leaf
+        self.interior = np.ascontiguousarray(~leaf)
+        # ``size`` is derived in node order, so it has to be gathered the same way
+        # ``depth`` and ``parent_row`` are. Every array of this class is indexed by
+        # row, and a stored table that is not in DFS preorder (which the shipped
+        # assets happen to be, hiding the difference) would otherwise report the
+        # subtree width of some other node.
+        self.subtree_size = np.ascontiguousarray(size[rows], dtype=np.uint32)
+        self._build_children(leaf, child0, child1, rows, count)
+
+        mesh = nodes["mesh_cluster_index"][rows]
+        has_mesh = np.ascontiguousarray(mesh != _INVALID)
+        offsets = nodes["voxel_index_offset"][rows].astype(np.int64)
+        levels = nodes["voxel_index_count"][rows].astype(np.int64)
+        flat = self._voxel_flat(voxel_cluster_indices, offsets, levels, count)
+        self._build_counts(flat, offsets, levels, mesh, has_mesh, leaf, count)
+        self._build_representatives(flat, offsets, levels, mesh, has_mesh, leaf, clusters, count)
+        self._roll_up(count)
+
+    # ------------------------------------------------------------------ setup
+    def _voxel_flat(self, voxel_cluster_indices, offsets, levels, count):
+        # type: (Optional[np.ndarray], np.ndarray, np.ndarray, int) -> np.ndarray
+        if voxel_cluster_indices is None:
+            voxel_cluster_indices = np.zeros(0, dtype=np.uint32)
+        flat = np.asarray(voxel_cluster_indices).astype(np.int64).ravel()
+        beyond = np.flatnonzero(offsets + levels > flat.size)
+        if beyond.size:
+            row = int(beyond[0])
+            raise AtreeFormatError(
+                "row %d voxel range [%d, %d) is outside the voxel cluster index"
+                " array (%d entries)"
+                % (row, int(offsets[row]), int(offsets[row] + levels[row]), int(flat.size))
+            )
+        if flat.size and bool((flat < 0).any()):
+            raise AtreeFormatError("voxel cluster index array holds a negative entry")
+        return flat
+
+    def _set_empty(self):
+        # type: () -> None
+        empty = np.zeros(0, dtype=np.uint32)
+        zero_i = np.zeros(0, dtype=np.int64)
+        self.node_at_row = empty
+        self.row_of_node = empty.copy()
+        self.depth = empty.copy()
+        self.parent_row = empty.copy()
+        self.child_indptr = np.zeros(1, dtype=np.uint32)
+        self.child_rows = empty.copy()
+        self.subtree_size = empty.copy()
+        self.leaf = np.zeros(0, dtype=bool)
+        self.interior = np.zeros(0, dtype=bool)
+        self.root_rows = empty.copy()
+        self.max_depth = -1
+        self.rep_cluster = empty.copy()
+        self.rep_kind = np.zeros(0, dtype=np.uint8)
+        self.clusters_own = zero_i
+        self.triangles_own = zero_i.copy()
+        self.voxels_own = zero_i.copy()
+        self.elements_own = zero_i.copy()
+        self.clusters_subtree = zero_i.copy()
+        self.triangles_subtree = zero_i.copy()
+        self.voxels_subtree = zero_i.copy()
+        self.elements_subtree = zero_i.copy()
+
+    def _build_cluster_arrays(self, clusters):
+        # type: (np.ndarray) -> None
+        """Per cluster element counts, so a mutable choice costs one gather.
+
+        ``cluster_elements`` follows the contract 3 rule :meth:`
+        AtreeResource.cluster_summary` documents for ``Geometry.element_material``:
+        one entry per brick for a voxel cluster, one per triangle for a mesh
+        cluster. ``docs/FORMAT.md`` says the unused payload of a cluster is zero,
+        so the triangle and voxel columns are already honest without a mask.
+        """
+        rows = int(clusters.shape[0]) if clusters.ndim == 1 else 0
+        if clusters.ndim == 1 and clusters.dtype.names:
+            flags = clusters["flags"]
+            triangles = clusters["num_tris"].astype(np.int64)
+            voxels = clusters["num_voxels"].astype(np.int64)
+            bricks = clusters["num_bricks"].astype(np.int64)
+        else:
+            flags = np.zeros(rows, dtype=np.uint32)
+            triangles = np.zeros(rows, dtype=np.int64)
+            voxels = np.zeros(rows, dtype=np.int64)
+            bricks = np.zeros(rows, dtype=np.int64)
+        is_voxel = np.ascontiguousarray((flags & np.uint32(CLUSTER_FLAG_VOXEL)) != 0)
+        self.cluster_is_voxel = is_voxel
+        self.cluster_triangles = np.ascontiguousarray(triangles)
+        self.cluster_voxels = np.ascontiguousarray(voxels)
+        self.cluster_bricks = np.ascontiguousarray(bricks)
+        self.cluster_elements = np.ascontiguousarray(np.where(is_voxel, bricks, triangles))
+
+    # ------------------------------------------------------------- derivation
+    def _derive_parent(self, child0, child1, has0, has1, count):
+        # type: (np.ndarray, np.ndarray, np.ndarray, np.ndarray, int) -> np.ndarray
+        parent = np.full(count, K_INVALID_INDEX, dtype=np.uint32)
+        kids = np.concatenate(
+            (child0[has0].astype(np.int64), child1[has1].astype(np.int64))
+        )
+        src = np.concatenate((np.flatnonzero(has0), np.flatnonzero(has1)))
+        if kids.size == 0:
+            return parent
+        outside = np.flatnonzero((kids < 0) | (kids >= count))
+        if outside.size:
+            bad = int(outside[0])
+            raise AtreeFormatError(
+                "node %d names child %d, outside the node array of %d nodes"
+                % (int(src[bad]), int(kids[bad]), count)
+            )
+        loops = np.flatnonzero(kids == src)
+        if loops.size:
+            bad = int(loops[0])
+            raise AtreeFormatError(
+                "node %d names itself as its own child, so the hierarchy has no root"
+                % int(src[bad])
+            )
+        refs = np.bincount(kids, minlength=count)
+        shared = np.flatnonzero(refs > 1)
+        if shared.size:
+            node = int(shared[0])
+            owners = src[kids == node]
+            raise AtreeFormatError(
+                "node %d is named as a child by %d nodes (%d and %d), so the"
+                " hierarchy is not a tree"
+                % (node, int(refs[node]), int(owners[0]), int(owners[1]))
+            )
+        parent[kids] = src.astype(np.uint32)
+        return parent
+
+    def _derive_depth(self, parent, child0, child1, count):
+        # type: (np.ndarray, np.ndarray, np.ndarray, int) -> Tuple[np.ndarray, np.ndarray, int]
+        roots = np.flatnonzero(parent == _INVALID)
+        depth = np.full(count, K_INVALID_INDEX, dtype=np.uint32)
+        if roots.size == 0:
+            raise AtreeFormatError(
+                "the node table has no root: every node is named as a child by"
+                " another node, so the hierarchy contains a cycle"
+            )
+        depth[roots] = 0
+        frontier = roots
+        level = 0
+        while frontier.size and level <= count:
+            left = frontier[child0[frontier] != _INVALID]
+            right = frontier[child1[frontier] != _INVALID]
+            parts = []
+            if left.size:
+                parts.append(child0[left].astype(np.int64))
+            if right.size:
+                parts.append(child1[right].astype(np.int64))
+            level += 1
+            if not parts:
+                break
+            kids = np.concatenate(parts)
+            fresh = kids[depth[kids] == _INVALID]
+            depth[fresh] = level
+            frontier = fresh
+        unreached = np.flatnonzero(depth == _INVALID)
+        if unreached.size:
+            raise AtreeFormatError(
+                "%d node(s) are not reachable from any root, the first being node"
+                " %d, so the hierarchy is a cycle or a forest with a broken edge"
+                % (int(unreached.size), int(unreached[0]))
+            )
+        return depth, roots, int(depth.max())
+
+    def _derive_subtree_size(self, depth, parent, max_depth, count):
+        # type: (np.ndarray, np.ndarray, int, int) -> np.ndarray
+        """One scatter per depth level, deepest first, so children settle first.
+
+        The loop runs ``max_depth`` times over whole levels; it is never a loop
+        over nodes, which is what the phase 15 build could not afford.
+        """
+        size = np.ones(count, dtype=np.int64)
+        parents = parent.astype(np.int64)
+        for level in range(max_depth, 0, -1):
+            at = np.flatnonzero(depth == level)
+            if at.size == 0:
+                continue
+            np.add.at(size, parents[at], size[at])
+        return size
+
+    def _derive_rows(self, depth, parent, child0, child1, has1, roots, size, max_depth, count):
+        # type: (np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int) -> np.ndarray
+        """DFS preorder rank, one vector pass per level.
+
+        A first child takes the row right after its parent; a second child takes
+        the row after the whole subtree of the first. Both follow from preorder,
+        so one forward sweep over the levels fixes every rank without recursion.
+        """
+        rank = np.full(count, K_INVALID_INDEX, dtype=np.uint32)
+        starts = np.zeros(roots.size, dtype=np.int64)
+        if roots.size > 1:
+            np.cumsum(size[roots][:-1], out=starts[1:])
+        rank[roots] = starts.astype(np.uint32)
+        for level in range(0, max_depth):
+            at = np.flatnonzero(depth == level)
+            if at.size == 0:
+                continue
+            left = at[child0[at] != _INVALID]
+            if left.size:
+                rank[child0[left].astype(np.int64)] = rank[left] + 1
+            right = at[has1[at]]
+            if right.size:
+                first = child0[right].astype(np.int64)
+                rank[child1[right].astype(np.int64)] = rank[right] + 1 + size[first]
+        missing = np.flatnonzero(rank == _INVALID)
+        if missing.size:
+            raise AtreeFormatError(
+                "node %d got no DFS row, which means a child link skips a level"
+                % int(missing[0])
+            )
+        clash = np.flatnonzero(np.bincount(rank.astype(np.int64), minlength=count) > 1)
+        if clash.size:
+            raise AtreeFormatError(
+                "two nodes both project to DFS row %d, so the child links are not"
+                " a tree" % int(clash[0])
+            )
+        return rank
+
+    def _build_children(self, leaf, child0, child1, rows, count):
+        # type: (np.ndarray, np.ndarray, np.ndarray, np.ndarray, int) -> None
+        """Children as CSR, holding *row* numbers so no conversion is needed.
+
+        ``child_rows`` is read with ``child_indptr``: the children of row ``i``
+        are ``child_rows[child_indptr[i]:child_indptr[i + 1]]``, left to right. The
+        entries are the ranks of the child nodes themselves, so the CSR cannot drift
+        away from ``node_at_row`` -- it is the same map applied to the same edges.
+        """
+        padded = np.full((count, 2), K_INVALID_INDEX, dtype=np.uint32)
+        left = np.flatnonzero(~leaf)
+        right = np.flatnonzero(child1[rows] != _INVALID)
+        if left.size:
+            padded[left, 0] = self.row_of_node[child0[rows[left]].astype(np.int64)]
+        if right.size:
+            padded[right, 1] = self.row_of_node[child1[rows[right]].astype(np.int64)]
+        counts = np.zeros(count, dtype=np.int64)
+        counts[left] += 1
+        counts[right] += 1
+        indptr = np.zeros(count + 1, dtype=np.int64)
+        np.cumsum(counts, out=indptr[1:])
+        flat = padded.ravel()
+        self.child_indptr = np.ascontiguousarray(indptr, dtype=np.uint32)
+        self.child_rows = np.ascontiguousarray(flat[flat != _INVALID], dtype=np.uint32)
+
+    def _build_counts(self, flat, offsets, levels, mesh, has_mesh, leaf, count):
+        # type: (np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int) -> None
+        """Own clusters, triangles, voxels and elements per row, by range sum.
+
+        ``voxel_cluster_indices`` is one contiguous range per node, so a node's
+        voxel totals are a prefix-sum difference: four numpy calls for the whole
+        tree, no per node work at all.
+        """
+        tris = self.cluster_triangles
+        vox = self.cluster_voxels
+        bricks = self.cluster_bricks
+        if flat.size:
+            outside = np.flatnonzero(flat >= tris.size)
+            if outside.size:
+                raise AtreeFormatError(
+                    "voxel cluster index array names cluster %d, past the cluster"
+                    " table of %d rows" % (int(flat[outside[0]]), int(tris.size))
+                )
+        mesh_cluster = np.where(has_mesh, mesh.astype(np.int64), 0)
+        mesh_tri = np.zeros(count, dtype=np.int64)
+        if has_mesh.any():
+            over = np.flatnonzero(mesh_cluster >= tris.size)
+            if over.size:
+                raise AtreeFormatError(
+                    "row %d names mesh cluster %d, past the cluster table of %d rows"
+                    % (int(over[0]), int(mesh[over[0]]), int(tris.size))
+                )
+            mesh_tri[has_mesh] = tris[mesh_cluster[has_mesh]]
+        self.clusters_own = levels + has_mesh.astype(np.int64)
+        self.triangles_own = _segment_sum(tris[flat], offsets, levels) + mesh_tri
+        self.voxels_own = _segment_sum(vox[flat], offsets, levels)
+        self.elements_own = _segment_sum(bricks[flat], offsets, levels) + mesh_tri
+        del mesh_cluster
+
+    def _build_representatives(self, flat, offsets, levels, mesh, has_mesh, leaf, clusters, count):
+        # type: (np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int) -> None
+        """The representation each row should show, by the rule in
+        :meth:`~atreeviewer.core.resource.AtreeResource.default_representation`.
+
+        Kept in one place and read by the same priority list, so the batch answer
+        and the per node answer cannot drift: an internal node with voxel levels
+        gets its coarsest, any node with a mesh and no voxel level gets the mesh, a
+        leaf gets its mesh when it owns one and otherwise its finest voxel level.
+        ``HierarchyIndex.representations`` orders by a stable sort of descending
+        ``lod_error``, so the coarsest is the *first* stored entry among the maximum
+        errors and the finest the *last* among the minimum ones; both tie breaks are
+        reproduced below. The scan runs once per LOD level (10 on tier A), never once
+        per node.
+        """
+        coarse = np.full(count, K_INVALID_INDEX, dtype=np.uint32)
+        fine = np.full(count, K_INVALID_INDEX, dtype=np.uint32)
+        coarse_err = np.full(count, -np.inf, dtype=np.float64)
+        fine_err = np.full(count, np.inf, dtype=np.float64)
+        errors = clusters["lod_error"].astype(np.float64) if flat.size else np.zeros(0, dtype=np.float64)
+        max_levels = int(levels.max()) if count else 0
+        for step in range(max_levels):
+            at = np.flatnonzero(levels > step)
+            if at.size == 0:
+                continue
+            cluster = flat[offsets[at] + step]
+            err = errors[cluster]
+            higher = err > coarse_err[at]
+            if higher.any():
+                picked = at[higher]
+                coarse[picked] = cluster[higher]
+                coarse_err[picked] = err[higher]
+            lower = err <= fine_err[at]
+            if lower.any():
+                picked = at[lower]
+                fine[picked] = cluster[lower]
+                fine_err[picked] = err[lower]
+        has_voxels = levels > 0
+        rep = np.full(count, K_INVALID_INDEX, dtype=np.uint32)
+        kind = np.zeros(count, dtype=np.uint8)
+        first = ~leaf & has_voxels
+        second = ~first & has_mesh
+        third = ~first & ~second & has_voxels
+        rep[first] = coarse[first]
+        kind[first] = REP_VOXEL
+        rep[second] = mesh[second]
+        kind[second] = REP_MESH
+        rep[third] = fine[third]
+        kind[third] = REP_VOXEL
+        self.rep_cluster = np.ascontiguousarray(rep, dtype=np.uint32)
+        self.rep_kind = np.ascontiguousarray(kind, dtype=np.uint8)
+
+    def _roll_up(self, count):
+        # type: (int) -> None
+        self.clusters_subtree = self.subtree_rollup(self.clusters_own)
+        self.triangles_subtree = self.subtree_rollup(self.triangles_own)
+        self.voxels_subtree = self.subtree_rollup(self.voxels_own)
+        self.elements_subtree = self.subtree_rollup(self.elements_own)
+
+    # ------------------------------------------------------------- accessors
+    def subtree_rollup(self, values):
+        # type: (np.ndarray) -> np.ndarray
+        """Sum a per row vector over each row's subtree, in two numpy calls.
+
+        Preorder makes a subtree the contiguous range ``[row, row + size)``, so the
+        rollup is a prefix-sum difference. Use it for anything mutable the view
+        owns: visible node counts, selected totals, per material sums.
+        """
+        values = np.asarray(values)
+        if values.shape[0] != self.row_count:
+            raise AtreeFormatError(
+                "subtree rollup expects %d rows, got %d" % (self.row_count, int(values.shape[0]))
+            )
+        dtype = values.dtype if values.dtype.kind in "ifc" else np.float64
+        prefix = np.zeros(self.row_count + 1, dtype=np.promote_types(dtype, np.int64))
+        np.cumsum(values, out=prefix[1:])
+        rows = np.arange(self.row_count, dtype=np.int64)
+        out = prefix[rows + self.subtree_size.astype(np.int64)] - prefix[rows]
+        return np.ascontiguousarray(out)
+
+    def subtree_rows(self, row):
+        # type: (int) -> Tuple[int, int]
+        """Half open row range of the subtree rooted at ``row``, itself included."""
+        index = self._check_row(row)
+        return index, index + int(self.subtree_size[index])
+
+    def children(self, row):
+        # type: (int) -> np.ndarray
+        """Row numbers of a row's children, left to right (empty for a leaf)."""
+        index = self._check_row(row)
+        start = int(self.child_indptr[index])
+        stop = int(self.child_indptr[index + 1])
+        return self.child_rows[start:stop]
+
+    def descendants(self, row):
+        # type: (int) -> np.ndarray
+        """Every row of a subtree, in display order, the row itself first."""
+        start, stop = self.subtree_rows(row)
+        return np.arange(start, stop, dtype=np.uint32)
+
+    def ancestors(self, row):
+        # type: (int) -> np.ndarray
+        """Row numbers from the parent up to the root, nearest first."""
+        index = self._check_row(row)
+        chain = []
+        guard = 0
+        while guard <= self.row_count:
+            parent = int(self.parent_row[index])
+            if parent == int(K_INVALID_INDEX):
+                return np.asarray(chain, dtype=np.uint32)
+            chain.append(parent)
+            index = parent
+            guard += 1
+        raise AtreeFormatError(
+            "row %d has more ancestors than there are rows, so parent_row is cyclic"
+            % index
+        )
+
+    def rep_kind_name(self, row):
+        # type: (int) -> Optional[str]
+        """``"mesh"``, ``"voxel"`` or ``None`` for the row's representative."""
+        return REP_KIND_NAMES[int(self.rep_kind[self._check_row(row)])]
+
+    def _check_row(self, row):
+        # type: (int) -> int
+        index = int(row)
+        if index < 0 or index >= self.row_count:
+            raise AtreeFormatError(
+                "row %d out of range 0..%d" % (index, max(0, self.row_count - 1))
+            )
+        return index
+
+    def __repr__(self):
+        # type: () -> str
+        return "HierarchyProjection(rows=%d, max_depth=%d, leaves=%d)" % (
+            self.row_count, self.max_depth, int(self.leaf.sum())
+        )
+
+
+def _segment_sum(values, offsets, lengths):
+    # type: (np.ndarray, np.ndarray, np.ndarray) -> np.ndarray
+    """Per range totals of a contiguous CSR, as a prefix-sum difference."""
+    out = np.zeros(offsets.shape[0], dtype=np.int64)
+    if values.size == 0:
+        return out
+    prefix = np.zeros(values.size + 1, dtype=np.int64)
+    np.cumsum(values, out=prefix[1:])
+    return prefix[offsets + lengths] - prefix[offsets]
 
 
 def voxel_label(node, rank, lod_error):

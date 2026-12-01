@@ -51,8 +51,13 @@ from atreeviewer.core.materials import (  # noqa: E402
     MaterialTable,
 )
 from atreeviewer.core.model import (  # noqa: E402
+    REP_KIND_NAMES,
+    REP_MESH,
+    REP_NONE,
+    REP_VOXEL,
     Geometry,
     HierarchyIndex,
+    HierarchyProjection,
     RepresentationId,
     transform_positions,
 )
@@ -2716,6 +2721,1112 @@ class HierarchyReferenceTest(unittest.TestCase):
         np.testing.assert_array_equal(
             index.mesh_owner_instance, res.hierarchy.mesh_owner_instance
         )
+
+
+def projection_node_table(edges, lod_error=None):
+    # type: (Sequence[Sequence[int]], Optional[float]) -> np.ndarray
+    """A standalone node table from ``edges[node] = (child0, child1)``.
+
+    ``-1`` means the container's absent marker. The tables are built by hand, not
+    read out of an asset, so the tree shapes the shipped assets never show -- no
+    nodes, one node, a chain two hundred deep, a forest, a table that is not in
+    preorder -- are all reachable here without inventing a file, which is what
+    contract 10.23 asks for: a gate needs a deterministic input.
+    """
+    nodes = np.zeros(len(edges), dtype=C.NODE_DTYPE)
+    nodes["child0"] = K_INVALID_INDEX
+    nodes["child1"] = K_INVALID_INDEX
+    nodes["instance_index"] = K_INVALID_INDEX
+    nodes["mesh_cluster_index"] = K_INVALID_INDEX
+    for node, pair in enumerate(edges):
+        for field, value in zip(("child0", "child1"), pair):
+            if int(value) >= 0:
+                nodes[field][node] = int(value)
+    if lod_error is not None:
+        nodes["lod_error"] = float(lod_error)
+    return nodes
+
+
+def projection_cluster_table(triangles=(), voxels=(), bricks=(), errors=()):
+    # type: (Sequence[int], Sequence[int], Sequence[int], Sequence[float]) -> np.ndarray
+    """A cluster table with ``len(triangles)`` mesh rows then ``len(voxels)`` voxel rows.
+
+    Element counts are the only fields the projection reads, so the table stays
+    small and every expected number below is one the test itself wrote.
+    """
+    rows = len(triangles) + len(voxels)
+    clusters = np.zeros(rows, dtype=C.CLUSTER_DTYPE)
+    if rows == 0:
+        return clusters
+    clusters["num_tris"][: len(triangles)] = list(triangles)
+    clusters["flags"][len(triangles) :] = C.CLUSTER_FLAG_VOXEL
+    clusters["num_voxels"][len(triangles) :] = list(voxels)
+    clusters["num_bricks"][len(triangles) :] = list(bricks)
+    clusters["lod_error"][len(triangles) :] = list(errors)
+    return clusters
+
+
+def dfs_reference(nodes):
+    # type: (np.ndarray) -> dict
+    """Recursive preorder, as an oracle that shares no code with the projection.
+
+    Walks the child links the way ``docs/FORMAT.md`` describes them and returns
+    plain Python lists, so a vectorized mistake in ``HierarchyProjection`` cannot
+    hide behind an identically vectorized expectation.
+    """
+    child0 = nodes["child0"]
+    child1 = nodes["child1"]
+    count = int(nodes.shape[0])
+    named = np.zeros(count, dtype=bool)
+    for field in ("child0", "child1"):
+        values = nodes[field]
+        for node, value in enumerate(values):
+            if int(value) != int(K_INVALID_INDEX):
+                named[int(value)] = True
+    order = []  # type: list
+    depth = []  # type: list
+    parent = []  # type: list
+    children = []  # type: list
+
+    def walk(node, level, coming_from):
+        # type: (int, int, int) -> int
+        row = len(order)
+        order.append(node)
+        depth.append(level)
+        parent.append(int(K_INVALID_INDEX) if coming_from < 0 else coming_from)
+        rows = []
+        children.append(rows)
+        for value in (int(child0[node]), int(child1[node])):
+            if value != int(K_INVALID_INDEX):
+                rows.append(walk(value, level + 1, row))
+        return row
+
+    for node in range(count):
+        if not named[node]:
+            walk(node, 0, -1)
+    size = [0] * len(order)
+    for row in range(len(order) - 1, -1, -1):
+        size[row] = 1 + sum(size[child] for child in children[row])
+    return {
+        "node_at_row": order,
+        "depth": depth,
+        "parent_row": parent,
+        "children": children,
+        "subtree_size": size,
+    }
+
+
+class HierarchyProjectionShapeTest(unittest.TestCase):
+    """Tree shapes the shipped assets do not contain, built as bare arrays.
+
+    ``HierarchyProjection`` is a pure function of ``nodes``, ``clusters`` and
+    ``voxel_cluster_indices``, so these cases need no file: the empty table, the
+    one node table, a chain, a breadth first stored complete binary tree and every
+    refusal path are all reachable from a node table written here, which is what
+    makes the refusals deterministic inputs rather than comments.
+    """
+
+    EMPTY_BUILDER_CLUSTERS = None  # type: object
+
+    def build(self, edges, clusters=None, voxel_cluster_indices=None, lod=None):
+        # type: (Sequence[Sequence[int]], Optional[np.ndarray], Optional[np.ndarray], Optional[float]) -> object
+        nodes = projection_node_table(edges, lod)
+        if clusters is None:
+            clusters = projection_cluster_table()
+        return HierarchyProjection(nodes, clusters, voxel_cluster_indices)
+
+    def assert_all_slots_set(self, proj):
+        # type: (object) -> None
+        """Every documented array exists, so a partial build cannot leak through."""
+        missing = []
+        for name in HierarchyProjection.__slots__:
+            try:
+                getattr(proj, name)
+            except AttributeError:
+                missing.append(name)
+        self.assertEqual(missing, [])
+
+    def test_empty_table_projects_zero_rows(self):
+        # type: () -> None
+        proj = self.build([])
+        self.assert_all_slots_set(proj)
+        self.assertEqual(proj.row_count, 0)
+        self.assertEqual(proj.max_depth, -1)
+        self.assertEqual(proj.root_rows.size, 0)
+        for name in (
+            "node_at_row",
+            "row_of_node",
+            "depth",
+            "parent_row",
+            "child_rows",
+            "subtree_size",
+            "rep_cluster",
+            "rep_kind",
+            "clusters_own",
+            "triangles_own",
+            "voxels_own",
+            "elements_own",
+            "clusters_subtree",
+            "triangles_subtree",
+            "voxels_subtree",
+            "elements_subtree",
+        ):
+            self.assertEqual(getattr(proj, name).shape, (0,), name)
+        # A CSR of an empty tree still has its one boundary, so a caller that reads
+        # child_indptr[row + 1] for row 0 would be out of range and notice.
+        self.assertEqual(proj.child_indptr.tolist(), [0])
+        self.assertFalse(bool(proj.leaf.any()) or bool(proj.interior.any()))
+        with self.assertRaises(AtreeFormatError):
+            proj.subtree_rows(0)
+        with self.assertRaises(AtreeFormatError):
+            proj.children(-1)
+
+    def test_empty_table_keeps_the_cluster_arrays(self):
+        # type: () -> None
+        clusters = projection_cluster_table(triangles=[7], voxels=[11], bricks=[3], errors=[0.5])
+        proj = self.build([], clusters=clusters)
+        self.assertEqual(proj.row_count, 0)
+        # the mesh row keeps its triangle count and the voxel row's unused field is
+        # zero, exactly as docs/FORMAT.md says the unused payload of a cluster is.
+        self.assertEqual(proj.cluster_triangles.tolist(), [7, 0])
+        self.assertEqual(proj.cluster_voxels.tolist(), [0, 11])
+        self.assertEqual(proj.cluster_bricks.tolist(), [0, 3])
+        self.assertEqual(proj.cluster_elements.tolist(), [7, 3])
+        self.assertEqual(proj.cluster_is_voxel.tolist(), [False, True])
+
+    def test_single_node_table(self):
+        # type: () -> None
+        clusters = projection_cluster_table(triangles=[12])
+        nodes = projection_node_table([(-1, -1)])
+        nodes["mesh_cluster_index"][0] = 0
+        proj = HierarchyProjection(nodes, clusters)
+        self.assert_all_slots_set(proj)
+        self.assertEqual(proj.row_count, 1)
+        self.assertEqual(proj.max_depth, 0)
+        self.assertEqual(proj.root_rows.tolist(), [0])
+        self.assertEqual(proj.node_at_row.tolist(), [0])
+        self.assertEqual(proj.row_of_node.tolist(), [0])
+        self.assertEqual(proj.depth.tolist(), [0])
+        # The root has no parent, and the answer is the sentinel, never node 0.
+        self.assertEqual(int(proj.parent_row[0]), int(K_INVALID_INDEX))
+        self.assertTrue(bool(proj.leaf[0]))
+        self.assertFalse(bool(proj.interior[0]))
+        self.assertEqual(proj.children(0).size, 0)
+        self.assertEqual(proj.subtree_rows(0), (0, 1))
+        self.assertEqual(proj.descendants(0).tolist(), [0])
+        self.assertEqual(proj.ancestors(0).tolist(), [])
+        self.assertEqual(int(proj.rep_cluster[0]), 0)
+        self.assertEqual(proj.rep_kind_name(0), "mesh")
+        self.assertEqual(proj.clusters_own.tolist(), [1])
+        self.assertEqual(proj.triangles_own.tolist(), [12])
+        self.assertEqual(proj.voxels_own.tolist(), [0])
+        self.assertEqual(proj.elements_own.tolist(), [12])
+        self.assertEqual(proj.triangles_subtree.tolist(), [12])
+
+    def test_lone_node_without_geometry_has_no_representative(self):
+        # type: () -> None
+        proj = self.build([(-1, -1)])
+        self.assertEqual(int(proj.rep_cluster[0]), int(K_INVALID_INDEX))
+        self.assertEqual(int(proj.rep_kind[0]), int(REP_NONE))
+        self.assertIsNone(proj.rep_kind_name(0))
+        self.assertEqual(proj.clusters_own.tolist(), [0])
+        self.assertEqual(proj.elements_own.tolist(), [0])
+
+    def test_deep_chain_rows_depth_and_rollups(self):
+        # type: () -> None
+        count = 200
+        edges = [(i + 1, -1) if i + 1 < count else (-1, -1) for i in range(count)]
+        proj = self.build(edges)
+        self.assert_all_slots_set(proj)
+        self.assertEqual(proj.row_count, count)
+        # A chain is already in preorder, so rows equal node ids.
+        self.assertEqual(proj.node_at_row.tolist(), list(range(count)))
+        self.assertEqual(proj.depth.tolist(), list(range(count)))
+        self.assertEqual(proj.max_depth, count - 1)
+        self.assertEqual(proj.subtree_size.tolist(), [count - i for i in range(count)])
+        self.assertEqual(proj.parent_row[1:].tolist(), list(range(count - 1)))
+        self.assertEqual(int(proj.parent_row[0]), int(K_INVALID_INDEX))
+        self.assertEqual(proj.leaf[-1].item(), True)
+        self.assertEqual(int(proj.leaf[:-1].sum()), 0)
+        self.assertEqual(proj.descendants(count - 1).tolist(), [count - 1])
+        self.assertEqual(proj.ancestors(count - 1).tolist(), list(range(count - 2, -1, -1)))
+        ones = np.ones(count, dtype=np.int64)
+        np.testing.assert_array_equal(proj.subtree_rollup(ones), proj.subtree_size)
+
+    def test_wide_complete_binary_tree_stored_breadth_first(self):
+        # type: () -> None
+        """The stored order is level order here, so DFS rows must be a permutation.
+
+        This is the case a "rows are just node ids" shortcut gets wrong: in a
+        breadth first table the children of node ``i`` are ``2i + 1`` and ``2i + 2``,
+        and the preorder of a 31 node tree starts 0, 1, 3, 7, 15, 16, 8, ...
+        """
+        height = 5
+        count = (1 << height) - 1
+        edges = []
+        for node in range(count):
+            left = 2 * node + 1
+            right = 2 * node + 2
+            edges.append(
+                (
+                    left if left < count else -1,
+                    right if right < count else -1,
+                )
+            )
+        proj = self.build(edges)
+        ref = dfs_reference(projection_node_table(edges))
+        self.assertEqual(proj.node_at_row.tolist(), ref["node_at_row"])
+        self.assertEqual(proj.depth.tolist(), ref["depth"])
+        self.assertEqual(proj.parent_row.tolist(), ref["parent_row"])
+        self.assertEqual(proj.subtree_size.tolist(), ref["subtree_size"])
+        self.assertEqual(proj.max_depth, height - 1)
+        self.assertEqual(proj.node_at_row[1].item(), 1)
+        self.assertEqual(int(proj.node_at_row[2]), 3)
+        self.assertEqual(proj.row_of_node[3].item(), 2)
+        # The left subtree of the root holds 15 nodes, so the right child lands on
+        # row 16 rather than on the stored index 2.
+        self.assertEqual(proj.children(0).tolist(), [1, 16])
+        self.assertEqual(int(proj.subtree_size[1]), 15)
+        # row 2 is stored node 3, the left child of node 1, and its subtree is
+        # seven nodes deep; row 16 is stored node 2 with its own fifteen.
+        self.assertEqual(int(proj.subtree_size[2]), 7)
+        self.assertEqual(int(proj.node_at_row[16]), 2)
+        self.assertEqual(int(proj.subtree_size[16]), 15)
+        # A complete tree of height 5 has 16 leaves and the subtree of the root is
+        # the whole table.
+        self.assertEqual(int(proj.leaf.sum()), 16)
+        self.assertEqual(proj.subtree_rows(0), (0, count))
+        np.testing.assert_array_equal(
+            proj.subtree_rollup(np.arange(count, dtype=np.int64)),
+            [
+                sum(
+                    range(row, row + int(proj.subtree_size[row]))
+                )
+                for row in range(count)
+            ],
+        )
+        for row in range(count):
+            stop = row + int(proj.subtree_size[row])
+            self.assertEqual(proj.descendants(row).tolist(), list(range(row, stop)))
+            self.assertEqual(
+                [int(proj.node_at_row[r]) for r in proj.descendants(row)],
+                ref["node_at_row"][row:stop],
+            )
+
+    def test_children_are_csr_over_rows(self):
+        # type: () -> None
+        edges = [(1, 2), (-1, -1), (3, -1), (-1, -1)]
+        proj = self.build(edges)
+        self.assertEqual(proj.child_indptr.tolist(), [0, 2, 2, 3, 3])
+        self.assertEqual(proj.child_rows.tolist(), [1, 2, 3])
+        self.assertEqual(proj.children(0).tolist(), [1, 2])
+        self.assertEqual(proj.children(2).tolist(), [3])
+        # The CSR counts every non root exactly once.
+        self.assertEqual(int(proj.child_indptr[-1]), proj.row_count - proj.root_rows.size)
+        for row in range(proj.row_count):
+            for child in proj.children(row):
+                self.assertEqual(int(proj.parent_row[int(child)]), row)
+                self.assertEqual(int(proj.depth[int(child)]), int(proj.depth[row]) + 1)
+
+    def test_second_child_alone_is_refused(self):
+        # type: () -> None
+        """``child1`` without ``child0`` contradicts the leaf rule in FORMAT.md."""
+        with self.assertRaises(AtreeFormatError) as caught:
+            self.build([(-1, 1), (-1, -1)])
+        text = str(caught.exception)
+        self.assertIn("names child1", text)
+        self.assertIn("child0 == 0xFFFFFFFF", text)
+        self.assertNotIn("\n", text)
+
+    def test_child_outside_the_table_is_refused(self):
+        # type: () -> None
+        with self.assertRaises(AtreeFormatError) as caught:
+            self.build([(9, -1), (-1, -1)])
+        self.assertIn("outside the node array of 2 nodes", str(caught.exception))
+
+    def test_two_parents_are_refused(self):
+        # type: () -> None
+        with self.assertRaises(AtreeFormatError) as caught:
+            self.build([(2, -1), (2, -1), (-1, -1)])
+        text = str(caught.exception)
+        self.assertIn("node 2 is named as a child by 2 nodes", text)
+        self.assertIn("is not a tree", text)
+
+    def test_same_child_in_both_slots_is_refused(self):
+        # type: () -> None
+        with self.assertRaises(AtreeFormatError) as caught:
+            self.build([(1, 1), (-1, -1)])
+        self.assertIn("node 1 is named as a child by 2 nodes", str(caught.exception))
+
+    def test_self_child_is_refused(self):
+        # type: () -> None
+        with self.assertRaises(AtreeFormatError) as caught:
+            self.build([(0, -1)])
+        self.assertIn("names itself as its own child", str(caught.exception))
+
+    def test_two_node_cycle_is_refused_as_having_no_root(self):
+        # type: () -> None
+        with self.assertRaises(AtreeFormatError) as caught:
+            self.build([(1, -1), (0, -1)])
+        self.assertIn("has no root", str(caught.exception))
+
+    def test_cycle_reaches_no_row_and_is_refused_as_unreachable(self):
+        # type: () -> None
+        """A root exists, so the cycle is only caught by the reachability sweep."""
+        with self.assertRaises(AtreeFormatError) as caught:
+            self.build([(-1, -1), (2, -1), (1, -1)])
+        text = str(caught.exception)
+        self.assertIn("2 node(s) are not reachable from any root", text)
+        self.assertNotIn("\n", text)
+
+    def test_forest_orders_roots_by_node_id(self):
+        # type: () -> None
+        edges = [(-1, -1), (2, -1), (-1, -1), (4, -1), (-1, -1)]
+        proj = self.build(edges)
+        ref = dfs_reference(projection_node_table(edges))
+        self.assertEqual(proj.node_at_row.tolist(), ref["node_at_row"])
+        self.assertEqual(proj.depth.tolist(), ref["depth"])
+        self.assertEqual(proj.parent_row.tolist(), ref["parent_row"])
+        self.assertEqual(proj.root_rows.tolist(), [0, 1, 3])
+        self.assertEqual(proj.subtree_size.tolist(), [1, 2, 1, 2, 1])
+        self.assertEqual(int(proj.parent_row[0]), int(K_INVALID_INDEX))
+        self.assertEqual(int(proj.parent_row[3]), int(K_INVALID_INDEX))
+
+    def test_non_preorder_stored_order_still_projects(self):
+        # type: () -> None
+        """Node 5 is a root, so stored order cannot be trusted as row order."""
+        nodes = projection_node_table([(-1, -1)] * 6)
+        nodes["child0"][5] = 3
+        nodes["child0"][3] = 1
+        nodes["child0"][4] = 2
+        proj = HierarchyProjection(nodes, projection_cluster_table())
+        self.assertEqual(proj.node_at_row.tolist(), [0, 4, 2, 5, 3, 1])
+        self.assertEqual(proj.depth.tolist(), [0, 0, 1, 0, 1, 2])
+        self.assertEqual(proj.row_of_node.tolist(), [0, 5, 2, 4, 1, 3])
+        self.assertEqual(proj.subtree_size.tolist(), [1, 2, 1, 3, 2, 1])
+        self.assertEqual(proj.root_rows.tolist(), [0, 1, 3])
+        self.assertEqual(
+            [int(p) for p in proj.parent_row],
+            [int(K_INVALID_INDEX), int(K_INVALID_INDEX), 1, int(K_INVALID_INDEX), 3, 4],
+        )
+        self.assertEqual(proj.subtree_rows(3), (3, 6))
+        self.assertEqual(proj.children(3).tolist(), [4])
+        self.assertEqual(proj.children(4).tolist(), [5])
+        self.assertEqual(proj.children(1).tolist(), [2])
+        ref = dfs_reference(nodes)
+        self.assertEqual(proj.node_at_row.tolist(), ref["node_at_row"])
+        self.assertEqual(proj.subtree_size.tolist(), ref["subtree_size"])
+        self.assertEqual(proj.child_indptr.tolist(), [0, 0, 1, 1, 2, 3, 3])
+
+    def test_voxels_levels_pick_the_representative(self):
+        # type: () -> None
+        """Coarse first for an interior node, finest for a leaf, mesh when owned."""
+        # 0 is interior with levels (10, 20); 1 is a leaf with levels (30, 40);
+        # 2 is a leaf with a mesh only; 3 is a leaf with both.
+        edges = [(1, 2), (3, -1), (-1, -1), (-1, -1)]
+        clusters = projection_cluster_table(
+            triangles=[5], voxels=[8, 9, 10, 11, 12, 13], bricks=[1, 1, 1, 1, 1, 1],
+            errors=[4.0, 1.0, 3.0, 2.0, 0.5, 0.25],
+        )
+        # mesh is cluster 0, voxels are clusters 1..6.
+        nodes = projection_node_table(edges)
+        nodes["voxel_index_offset"][0] = 0
+        nodes["voxel_index_count"][0] = 2
+        nodes["voxel_index_offset"][1] = 2
+        nodes["voxel_index_count"][1] = 2
+        nodes["voxel_index_offset"][3] = 4
+        nodes["voxel_index_count"][3] = 2
+        nodes["mesh_cluster_index"][2] = 0
+        nodes["mesh_cluster_index"][3] = 0
+        vci = np.asarray([1, 2, 3, 4, 5, 6], dtype=np.uint32)
+        proj = HierarchyProjection(nodes, clusters, vci)
+        self.assert_all_slots_set(proj)
+        # interior node 0 gets the coarsest of its stored levels, cluster 1 (err 4).
+        self.assertEqual(int(proj.rep_cluster[0]), 1)
+        self.assertEqual(proj.rep_kind_name(0), "voxel")
+        # row 1 is interior node 1 -> coarsest of clusters 3 (3.0) and 4 (0.5).
+        self.assertEqual(int(proj.rep_cluster[1]), 3)
+        # row 2 is leaf node 3 with a mesh -> the mesh wins.
+        self.assertEqual(int(proj.rep_cluster[2]), 0)
+        self.assertEqual(proj.rep_kind_name(2), "mesh")
+        # row 3 is leaf node 2 with only a mesh.
+        self.assertEqual(int(proj.rep_cluster[3]), 0)
+        # rows: 0 -> node 0, 1 -> node 1, 2 -> node 3, 3 -> node 2, because 1's
+        # subtree contains 3.
+        self.assertEqual(proj.node_at_row.tolist(), [0, 1, 3, 2])
+        # tie break: equal errors keep the stored order, so the first is coarsest
+        # and the last is finest.
+        tie = projection_cluster_table(
+            voxels=[1, 1, 1], bricks=[1, 1, 1], errors=[2.0, 2.0, 2.0]
+        )
+        tie_nodes = projection_node_table([(-1, -1), (-1, -1)])
+        tie_nodes["voxel_index_count"][0] = 2
+        tie_nodes["voxel_index_offset"][1] = 1
+        tie_nodes["voxel_index_count"][1] = 2
+        tie_nodes["child0"][0] = 1
+        proj = HierarchyProjection(
+            tie_nodes, tie, np.asarray([0, 1, 2], dtype=np.uint32)
+        )
+        self.assertEqual(int(proj.rep_cluster[0]), 0)
+        self.assertEqual(int(proj.rep_cluster[1]), 2)
+
+    def test_leaf_with_only_a_mesh_and_only_voxels_are_distinguished(self):
+        # type: () -> None
+        edges = [(-1, -1), (-1, -1)]
+        clusters = projection_cluster_table(triangles=[6], voxels=[7], bricks=[2], errors=[0.5])
+        nodes = projection_node_table(edges)
+        nodes["mesh_cluster_index"][0] = 0
+        nodes["voxel_index_offset"][1] = 0
+        nodes["voxel_index_count"][1] = 1
+        proj = HierarchyProjection(nodes, clusters, np.asarray([1], dtype=np.uint32))
+        self.assertEqual(proj.rep_kind.tolist(), [REP_MESH, REP_VOXEL])
+        self.assertEqual(proj.triangles_own.tolist(), [6, 0])
+        self.assertEqual(proj.voxels_own.tolist(), [0, 7])
+        self.assertEqual(proj.elements_own.tolist(), [6, 2])
+        self.assertEqual(proj.clusters_own.tolist(), [1, 1])
+
+    def test_voxel_range_outside_the_index_array_is_refused(self):
+        # type: () -> None
+        nodes = projection_node_table([(-1, -1)])
+        nodes["voxel_index_offset"][0] = 1
+        nodes["voxel_index_count"][0] = 2
+        with self.assertRaises(AtreeFormatError) as caught:
+            HierarchyProjection(nodes, projection_cluster_table(), np.asarray([3], dtype=np.uint32))
+        self.assertIn("outside the voxel cluster index array", str(caught.exception))
+
+    def test_cluster_reference_past_the_cluster_table_is_refused(self):
+        # type: () -> None
+        nodes = projection_node_table([(-1, -1)])
+        nodes["mesh_cluster_index"][0] = 4
+        with self.assertRaises(AtreeFormatError) as caught:
+            HierarchyProjection(nodes, projection_cluster_table(triangles=[1]))
+        self.assertIn("names mesh cluster 4, past the cluster table", str(caught.exception))
+
+        vox_nodes = projection_node_table([(-1, -1)])
+        vox_nodes["voxel_index_count"][0] = 1
+        with self.assertRaises(AtreeFormatError) as caught:
+            HierarchyProjection(
+                vox_nodes,
+                projection_cluster_table(voxels=[1], bricks=[1], errors=[0.5]),
+                np.asarray([7], dtype=np.uint32),
+            )
+        self.assertIn("past the cluster table of 1 rows", str(caught.exception))
+
+    def test_a_two_dimensional_node_table_is_refused(self):
+        # type: () -> None
+        nodes = projection_node_table([(-1, -1), (-1, -1)])
+        with self.assertRaises(AtreeFormatError) as caught:
+            HierarchyProjection(np.stack((nodes, nodes)), projection_cluster_table())
+        self.assertIn("needs a 1-D node array, got 2 dimensions", str(caught.exception))
+
+    def test_rollup_rejects_a_vector_of_the_wrong_length(self):
+        # type: () -> None
+        proj = self.build([(1, -1), (-1, -1)])
+        with self.assertRaises(AtreeFormatError) as caught:
+            proj.subtree_rollup(np.zeros(5, dtype=np.int64))
+        self.assertIn("expects 2 rows, got 5", str(caught.exception))
+
+    def test_rollup_accepts_a_float_vector(self):
+        # type: () -> None
+        proj = self.build([(1, 2), (-1, -1), (-1, -1)])
+        out = proj.subtree_rollup(np.asarray([1.5, 0.25, 0.5], dtype=np.float32))
+        self.assertEqual(out.dtype, np.dtype(np.float64))
+        self.assertAlmostEqual(float(out[0]), 2.25, places=6)
+        self.assertAlmostEqual(float(out[1]), 0.25, places=6)
+
+    def test_index_arrays_are_unsigned_and_use_the_container_sentinel(self):
+        # type: () -> None
+        proj = self.build([(1, -1), (-1, -1)])
+        for name in (
+            "node_at_row",
+            "row_of_node",
+            "depth",
+            "parent_row",
+            "child_indptr",
+            "child_rows",
+            "subtree_size",
+            "rep_cluster",
+            "root_rows",
+        ):
+            array = getattr(proj, name)
+            self.assertEqual(array.dtype, np.dtype(np.uint32), name)
+        self.assertEqual(int(proj.parent_row[0]), int(K_INVALID_INDEX))
+        self.assertEqual(int(proj.parent_row[1]), 0)
+        for row in range(proj.row_count):
+            if int(proj.parent_row[row]) != int(K_INVALID_INDEX):
+                self.assertLess(int(proj.parent_row[row]), proj.row_count)
+        self.assertEqual(proj.rep_kind.dtype, np.dtype(np.uint8))
+        self.assertEqual(proj.leaf.dtype, np.dtype(bool))
+        self.assertEqual(proj.triangles_own.dtype, np.dtype(np.int64))
+        self.assertEqual(proj.elements_subtree.dtype, np.dtype(np.int64))
+
+    def test_representative_constants_map_to_the_kind_names(self):
+        # type: () -> None
+        self.assertEqual(
+            [REP_KIND_NAMES[REP_NONE], REP_KIND_NAMES[REP_VOXEL], REP_KIND_NAMES[REP_MESH]],
+            [None, "voxel", "mesh"],
+        )
+        self.assertEqual((REP_NONE, REP_VOXEL, REP_MESH), (0, 1, 2))
+
+    def test_row_accessors_refuse_rows_that_do_not_exist(self):
+        # type: () -> None
+        proj = self.build([(1, -1), (-1, -1)])
+        for method in (
+            proj.subtree_rows,
+            proj.children,
+            proj.descendants,
+            proj.ancestors,
+            proj.rep_kind_name,
+        ):
+            for row in (-1, 2, 9):
+                with self.assertRaises(AtreeFormatError) as caught:
+                    method(row)
+                self.assertIn("row %d out of range 0..1" % row, str(caught.exception))
+                self.assertNotIn("\n", str(caught.exception))
+
+    def test_repr_names_the_shape(self):
+        # type: () -> None
+        proj = self.build([(1, -1), (-1, -1)])
+        text = repr(proj)
+        self.assertEqual(text, "HierarchyProjection(rows=2, max_depth=1, leaves=1)")
+        self.assertTrue(all(ord(ch) <= 127 for ch in text))
+
+    def test_no_voxel_index_array_still_projects(self):
+        # type: () -> None
+        """``voxel_cluster_indices`` is optional, so a caller can project a subtree."""
+        proj = self.build([(1, -1), (-1, -1)])
+        self.assertEqual(proj.voxels_own.tolist(), [0, 0])
+        self.assertEqual(proj.clusters_own.tolist(), [0, 0])
+        self.assertEqual(int(proj.rep_cluster[0]), int(K_INVALID_INDEX))
+
+
+def batch_and_sweep(res, label):
+    # type: (AtreeResource, str) -> tuple
+    """Return ``(batch_seconds, per_node_seconds)`` for one resource and log both.
+
+    The per node half is the cost the projection exists to remove: ``node_summary``
+    is the core layer's own per node row builder, the twin of the controller facade
+    ``node_info`` the Hierarchy tab calls today. The batch half is the best of three
+    cold builds, because a single sample of a sub millisecond call is mostly timer
+    noise. Only the ratio is ever asserted (contract 10.31): the absolute
+    milliseconds describe this machine, so they are recorded into the suite timers
+    and reported, never gated.
+    """
+    batch = None
+    for _ in range(3):
+        res.invalidate_hierarchy_projection()
+        start = time.perf_counter()
+        proj = HierarchyProjection(res.nodes, res.clusters, res.voxel_cluster_indices)
+        elapsed = time.perf_counter() - start
+        batch = elapsed if batch is None else min(batch, elapsed)
+    start = time.perf_counter()
+    for node in range(res.node_count()):
+        res.node_summary(node)
+    per_node = time.perf_counter() - start
+    _record("projection batch build (%s, %d rows)" % (label, proj.row_count), batch)
+    _record("node_summary sweep (%s, %d calls)" % (label, res.node_count()), per_node)
+    return batch, per_node
+
+
+@unittest.skipUnless(assets_ready(), "test assets are not present")
+class HierarchyProjectionAssetTest(unittest.TestCase):
+    """The batch projection must agree with the per node API on real trees.
+
+    Tier A is 2361 nodes deep 11, tier D 291, and both are checked row by row
+    against ``node_summary`` and ``default_representation`` and against the
+    independent recursive ``dfs_reference``. The cost half of the contract 10.23
+    argument lives here too: one test proves the build makes no per node calls.
+    """
+
+    def test_row_order_is_the_dfs_preorder_of_the_shipped_assets(self):
+        # type: () -> None
+        for key in ("D", "C"):
+            res = loaded(key)
+            proj = res.hierarchy_projection()
+            ref = dfs_reference(res.nodes)
+            self.assertEqual(proj.node_at_row.tolist(), ref["node_at_row"], key)
+            self.assertEqual(proj.depth.tolist(), ref["depth"], key)
+            self.assertEqual(proj.parent_row.tolist(), ref["parent_row"], key)
+            self.assertEqual(proj.subtree_size.tolist(), ref["subtree_size"], key)
+            for row in range(proj.row_count):
+                self.assertEqual(
+                    [int(c) for c in proj.children(row)], ref["children"][row], key
+                )
+            # The payload is documented as preorder, so node ids and rows coincide
+            # for the shipped files; that is a property of the asset, not of the
+            # projection, and it is worth pinning because the UI assumes it.
+            self.assertEqual(proj.row_of_node.tolist(), list(range(proj.row_count)), key)
+
+    def test_every_row_matches_node_summary(self):
+        # type: () -> None
+        """The row arrays against the dict the CLI and inspector already publish.
+
+        ``node_summary`` has no children key: it publishes ``child0`` and ``child1``
+        as node ids with ``None`` for absent, which is the form the CSR here has to
+        agree with after translating through ``node_at_row``.
+        """
+        res = loaded("D")
+        proj = res.hierarchy_projection()
+        self.assertEqual(proj.row_count, res.node_count())
+        for row in range(proj.row_count):
+            node = int(proj.node_at_row[row])
+            info = res.node_summary(node)
+            self.assertEqual(bool(info["leaf"]), bool(proj.leaf[row]), row)
+            children = [int(c) for c in proj.children(row)]
+            published = [
+                int(res.node_children(node)[i])
+                for i in range(len(res.node_children(node)))
+            ]
+            self.assertEqual(children, published, row)
+            for field, value in (("child0", info["child0"]), ("child1", info["child1"])):
+                stored = int(res.nodes[field][node])
+                if stored == int(K_INVALID_INDEX):
+                    self.assertIsNone(value, "%s row %d" % (field, row))
+                else:
+                    self.assertEqual(int(value), stored, "%s row %d" % (field, row))
+            if row == 0:
+                self.assertEqual(int(proj.parent_row[row]), int(K_INVALID_INDEX))
+            self.assertEqual(
+                int(proj.clusters_own[row]), int(info["voxel_levels"]) + (
+                    1 if info["mesh_cluster"] is not None else 0
+                ),
+                row,
+            )
+            self.assertEqual(int(proj.voxels_own[row]), int(sum(
+                res.clusters["num_voxels"][int(c)] for c in res.node_voxel_clusters(node)
+            )), row)
+            default = info["default_representation"]
+            if default is None:
+                self.assertEqual(int(proj.rep_cluster[row]), int(K_INVALID_INDEX), row)
+                self.assertEqual(int(proj.rep_kind[row]), int(REP_NONE), row)
+                continue
+            self.assertEqual(int(proj.rep_cluster[row]), int(default["cluster"]), row)
+            self.assertEqual(
+                proj.rep_kind_name(row), "voxel" if default["is_voxel"] else "mesh", row
+            )
+
+    def test_representative_matches_default_representation_on_every_tier(self):
+        # type: () -> None
+        for key in ("D", "C", "B"):
+            res = loaded(key)
+            proj = res.hierarchy_projection()
+            for node in range(res.node_count()):
+                row = int(proj.row_of_node[node])
+                chosen = res.default_representation(node)
+                if chosen is None:
+                    self.assertEqual(int(proj.rep_cluster[row]), int(K_INVALID_INDEX), key)
+                    continue
+                self.assertEqual(int(proj.rep_cluster[row]), int(chosen.cluster), "%s %d" % (key, node))
+                want = REP_VOXEL if chosen.kind == "voxel" else REP_MESH
+                self.assertEqual(int(proj.rep_kind[row]), int(want), "%s %d" % (key, node))
+
+    def test_projection_does_not_call_the_per_node_api(self):
+        # type: () -> None
+        """Proves the O(nodes) claim structurally, not by timing.
+
+        Every per node accessor of the resource is replaced by a function that
+        raises, so a build that walks nodes one at a time fails here even if a
+        future machine made the timing test meaningless.
+        """
+        res = loaded("D")
+        res.invalidate_hierarchy_projection()
+        names = (
+            "node_summary",
+            "cluster_summary",
+            "representations",
+            "default_representation",
+            "node_children",
+            "node_voxel_clusters",
+            "node_mesh_cluster",
+            "is_leaf",
+        )
+        saved = {}
+
+        def boom(*args, **kwargs):
+            # type: (object, object) -> None
+            raise AssertionError("per node accessor called during projection build")
+
+        for name in names:
+            saved[name] = getattr(AtreeResource, name)
+            setattr(AtreeResource, name, boom)
+        try:
+            proj = res.hierarchy_projection()
+        finally:
+            for name in names:
+                setattr(AtreeResource, name, saved[name])
+        self.assertEqual(proj.row_count, res.node_count())
+        # restoring the methods must restore the behaviour, not the cache.
+        self.assertIsNotNone(res.node_summary(0))
+
+    def test_geometry_cache_and_projection_are_independent(self):
+        # type: () -> None
+        """A decode miss must not cost a hierarchy rebuild, and vice versa."""
+        res = loaded("D")
+        first = res.hierarchy_projection()
+        self.assertIs(res.hierarchy_projection(), first)
+        res.clear_geometry_cache()
+        self.assertIs(res.hierarchy_projection(), first)
+        res.geometry(int(first.rep_cluster[0]))
+        res.clear_geometry_cache()
+        self.assertIs(res.hierarchy_projection(), first)
+        res.invalidate_hierarchy_projection()
+        second = res.hierarchy_projection()
+        self.assertIsNot(second, first)
+        self.assertEqual(second.node_at_row.tolist(), first.node_at_row.tolist())
+        self.assertIs(res.hierarchy_projection(), second)
+
+    def test_subtree_rollup_matches_a_recursive_reference(self):
+        # type: () -> None
+        res = loaded("D")
+        proj = res.hierarchy_projection()
+        ref = dfs_reference(res.nodes)
+        rng = np.random.RandomState(20261201)
+        values = rng.randint(0, 97, size=proj.row_count).astype(np.int64)
+        expected = [int(values[row: row + int(proj.subtree_size[row])].sum())
+                    for row in range(proj.row_count)]
+        rolled = proj.subtree_rollup(values)
+        np.testing.assert_array_equal(rolled, expected)
+        # The hand written slice sum is the same answer twice, computed by a
+        # different route: a prefix sum against a per row loop.
+        for row in range(proj.row_count):
+            stop = row + int(ref["subtree_size"][row])
+            self.assertEqual(
+                int(rolled[row]),
+                sum(int(values[node]) for node in ref["node_at_row"][row:stop]),
+                row,
+            )
+            self.assertEqual(int(ref["subtree_size"][row]), int(proj.subtree_size[row]))
+        self.assertEqual(int(rolled[0]), int(values.sum()))
+
+    def test_cluster_element_arrays_match_cluster_summary(self):
+        # type: () -> None
+        """The batch counts the per node summary promised but never derived."""
+        res = loaded("D")
+        proj = res.hierarchy_projection()
+        for cluster in range(res.cluster_count()):
+            summary = res.cluster_summary(cluster)
+            is_voxel = bool(res.is_voxel_cluster(cluster))
+            self.assertEqual(bool(proj.cluster_is_voxel[cluster]), is_voxel, cluster)
+            self.assertEqual(int(proj.cluster_triangles[cluster]), int(summary["triangles"]), cluster)
+            self.assertEqual(int(proj.cluster_voxels[cluster]), int(summary["voxels"]), cluster)
+            self.assertEqual(int(proj.cluster_bricks[cluster]), int(summary["bricks"]), cluster)
+            self.assertEqual(int(proj.cluster_elements[cluster]), int(summary["elements"]), cluster)
+            self.assertEqual(
+                int(proj.cluster_elements[cluster]),
+                int(res.geometry(cluster).element_material.shape[0]),
+                cluster,
+            )
+
+    def test_own_counts_equal_the_sum_of_the_owned_clusters(self):
+        # type: () -> None
+        res = loaded("D")
+        proj = res.hierarchy_projection()
+        for node in range(res.node_count()):
+            row = int(proj.row_of_node[node])
+            clusters = list(res.node_voxel_clusters(node))
+            mesh = res.node_mesh_cluster(node)
+            if mesh is not None:
+                clusters.append(mesh)
+            self.assertEqual(int(proj.clusters_own[row]), len(clusters), node)
+            self.assertEqual(
+                int(proj.triangles_own[row]),
+                int(sum(proj.cluster_triangles[c] for c in clusters)),
+                node,
+            )
+            self.assertEqual(
+                int(proj.voxels_own[row]),
+                int(sum(proj.cluster_voxels[c] for c in clusters)),
+                node,
+            )
+            self.assertEqual(
+                int(proj.elements_own[row]),
+                int(sum(proj.cluster_elements[c] for c in clusters)),
+                node,
+            )
+
+    def test_subtree_totals_are_the_sum_of_the_subtree(self):
+        # type: () -> None
+        res = loaded("D")
+        proj = res.hierarchy_projection()
+        for row in range(proj.row_count):
+            stop = row + int(proj.subtree_size[row])
+            for name in (
+                "clusters",
+                "triangles",
+                "voxels",
+                "elements",
+            ):
+                own = getattr(proj, "%s_own" % name)
+                subtree = getattr(proj, "%s_subtree" % name)
+                self.assertEqual(
+                    int(subtree[row]), int(own[row:stop].sum()), "%s row %d" % (name, row)
+                )
+        self.assertEqual(int(proj.triangles_subtree[0]), int(proj.triangles_own.sum()))
+        self.assertEqual(int(proj.voxels_subtree[0]), int(proj.voxels_own.sum()))
+
+    def test_counts_zero_is_the_material_blob_bytes_not_a_node_count(self):
+        # type: () -> None
+        """``counts[0]`` is bytes of NUL terminated names (FORMAT.md section 3).
+
+        Reading it as a node count would size the Outliner from the material table,
+        so the index that means nodes is pinned by name as well as by number.
+        """
+        node_index = C.ARRAY_NAMES.index("nodes")
+        self.assertEqual(node_index, 2)
+        self.assertEqual(C.ARRAY_NAMES[0], "material_names")
+        self.assertEqual(C.ARRAY_ELEMENT_SIZES[0], 1)
+        self.assertEqual(C.ARRAY_ELEMENT_SIZES[node_index], C.NODE_DTYPE.itemsize)
+        for key in ("A", "B", "C", "D"):
+            res = loaded(key)
+            counts = res.header.counts
+            self.assertEqual(len(counts), 12)
+            self.assertEqual(int(counts[node_index]), res.node_count(), key)
+            self.assertEqual(int(counts[0]), int(res.material_name_blob.shape[0]), key)
+            self.assertGreater(int(counts[0]), res.num_materials, key)
+            # a NUL terminated blob, which is what the count describes: bytes and
+            # terminators, never a number of things the hierarchy could iterate.
+            self.assertGreater(int((res.material_name_blob == 0).sum()), 0, key)
+            self.assertEqual(
+                len(res.material_names), res.num_materials, key
+            )
+            proj = res.hierarchy_projection()
+            self.assertEqual(proj.row_count, int(counts[node_index]), key)
+            self.assertNotEqual(proj.row_count, int(counts[0]), key)
+            # the node array is exactly counts[2] * 76 bytes of payload
+            self.assertEqual(
+                res.nodes.nbytes, int(counts[node_index]) * C.NODE_DTYPE.itemsize, key
+            )
+
+    def test_projection_matches_the_hierarchy_index_leaf_mask(self):
+        # type: () -> None
+        for key in ("D", "A"):
+            res = loaded(key)
+            proj = res.hierarchy_projection()
+            np.testing.assert_array_equal(
+                proj.leaf, np.asarray(res.hierarchy.leaf_mask.tolist(), dtype=bool), key
+            )
+            self.assertEqual(
+                int(proj.leaf.sum()), int(np.count_nonzero(res.hierarchy.leaf_mask)), key
+            )
+
+    def test_fifty_cache_hits_stay_below_one_build(self):
+        # type: () -> None
+        """A view rebuild is free: the cost is the first build, not the reads.
+
+        Fifty hits is more than any Outliner rebuild loop needs, and it has to stay
+        cheaper than the single build it avoids. The identity of the cached object is
+        pinned by ``test_geometry_cache_and_projection_are_independent``.
+        """
+        res = loaded("A")
+        res.invalidate_hierarchy_projection()
+        start = time.perf_counter()
+        HierarchyProjection(res.nodes, res.clusters, res.voxel_cluster_indices)
+        batch = time.perf_counter() - start
+        start = time.perf_counter()
+        for _ in range(50):
+            res.hierarchy_projection()
+        cached = time.perf_counter() - start
+        _record("projection cache hit x50", cached)
+        _record("projection cold build sample (A)", batch)
+        self.assertLess(
+            cached,
+            batch,
+            "50 cache hits (%.6f s) exceeded one build (%.6f s)" % (cached, batch),
+        )
+
+    def test_the_ratio_holds_on_every_shipped_tier(self):
+        # type: () -> None
+        """D, C, B and A each print a batch/per node pair; only ratios are gated.
+
+        The factor has to stay wide as the tree grows, otherwise the batch call is
+        just moving the per node cost somewhere else. The eight recorded labels are
+        the A/B/C/D table the wave report quotes: absolute milliseconds are reported
+        and never asserted, and the scaling of the batch side across four row counts
+        (291, 1235, 1573, 2361) is read from those records rather than gated here,
+        because a sub millisecond sample is too close to the timer resolution to be a
+        budget. The structural half of the same claim is
+        ``test_projection_does_not_call_the_per_node_api``, which refuses to let any
+        per node accessor run while a projection is built.
+        """
+        for key in ("D", "C", "B", "A"):
+            res = loaded(key)
+            batch, per_node = batch_and_sweep(res, key)
+            self.assertLess(
+                batch * 6.0,
+                per_node,
+                "tier %s: batch build %.6f s vs %d node_summary calls %.6f s"
+                % (key, batch, res.node_count(), per_node),
+            )
+
+    def test_read_of_every_row_is_a_gather_away(self):
+        # type: () -> None
+        """The Outliner's actual read pattern: two slices, no Python per row."""
+        res = loaded("A")
+        proj = res.hierarchy_projection()
+        start = time.perf_counter()
+        rows = np.arange(proj.row_count)
+        labels = proj.rep_kind[rows]
+        counts = proj.triangles_subtree[rows]
+        gathered = proj.cluster_triangles[proj.rep_cluster[rows] % res.cluster_count()]
+        read = time.perf_counter() - start
+        _record("projection row read (A, %d rows)" % proj.row_count, read)
+        self.assertEqual(labels.shape, (proj.row_count,))
+        self.assertEqual(counts.shape, (proj.row_count,))
+        self.assertEqual(gathered.shape, (proj.row_count,))
+        # Every node of the shipped assemblies owns geometry, so no row is left
+        # without a kind, and both kinds occur.
+        self.assertIn(int(labels.min()), (int(REP_VOXEL), int(REP_MESH)))
+        self.assertIn(int(labels.max()), (int(REP_VOXEL), int(REP_MESH)))
+        self.assertEqual(int((labels == REP_NONE).sum()), 0)
+        self.assertGreater(int((labels == REP_MESH).sum()), 0)
+        self.assertGreater(int((labels == REP_VOXEL).sum()), 0)
+        self.assertGreaterEqual(int(counts.max()), int(counts.min()))
+        # No absolute millisecond bound here (contract 10.31): the point of the
+        # measurement is reported, and the load witness says what the machine was.
+
+
+    def test_projection_follows_links_not_stored_order(self):
+        # type: () -> None
+        """Same tree with every node id renamed, so rows must follow the links.
+
+        The shipped tables are DFS preorder, which makes a row and a node id the
+        same number and hides any code that reads the payload order. Reversing the
+        ids keeps the tree valid and breaks that coincidence everywhere at once.
+        """
+        res = loaded("D")
+        forward = res.hierarchy_projection()
+        count = forward.row_count
+        order = np.arange(count - 1, -1, -1)
+        remap = order.astype(np.uint32)
+        nodes = res.nodes[order].copy()
+        for field in ("child0", "child1"):
+            old_ids = nodes[field].astype(np.int64)
+            absent = old_ids == int(K_INVALID_INDEX)
+            safe = np.where(absent, 0, old_ids)
+            nodes[field] = np.where(
+                absent, np.uint32(K_INVALID_INDEX), remap[safe]
+            ).astype(np.uint32)
+        proj = HierarchyProjection(nodes, res.clusters, res.voxel_cluster_indices)
+        self.assertEqual(proj.row_count, count)
+        self.assertNotEqual(proj.node_at_row.tolist(), forward.node_at_row.tolist())
+        # Rows are the same DFS positions, so the structural answers agree and only
+        # the node ids carried inside them move.
+        self.assertEqual(
+            [int(remap[n]) for n in forward.node_at_row], proj.node_at_row.tolist()
+        )
+        for name in (
+            "depth",
+            "parent_row",
+            "subtree_size",
+            "child_indptr",
+            "child_rows",
+            "root_rows",
+            "clusters_own",
+            "triangles_own",
+            "voxels_own",
+            "elements_own",
+            "clusters_subtree",
+            "triangles_subtree",
+            "voxels_subtree",
+            "elements_subtree",
+            "rep_kind",
+            "rep_cluster",
+        ):
+            np.testing.assert_array_equal(
+                getattr(proj, name), getattr(forward, name), name
+            )
+
+
+@unittest.skipUnless(assets_ready(), "test assets are not present")
+class ContainerHeaderMagicTest(unittest.TestCase):
+    """Pins the two reasons ``ContainerHeader.to_dict``'s replace handler is dead.
+
+    ``container.py`` decodes the magic with ``errors="replace"``. It is documented
+    there as unreachable: the method has no caller, and ``parse_header`` is the
+    only place a header is built and validates first. Both halves are asserted so
+    the comment cannot rot into a wish.
+    """
+
+    def test_container_header_is_built_only_inside_container_py(self):
+        # type: () -> None
+        """Reason one of the two: no other module even names the class.
+
+        ``read_container`` and ``AtreeResource.summary`` hand out the header
+        object, but nothing constructs one, so ``to_dict`` can only ever see a
+        header that came from ``parse_header``.
+        """
+        named = []
+        for path in sorted((ROOT / "atreeviewer").glob("**/*.py")):
+            if path.name == "container.py":
+                continue
+            if "ContainerHeader" in path.read_text(encoding="ascii"):
+                named.append(path.name)
+        self.assertEqual(named, [])
+        container = (ROOT / "atreeviewer" / "core" / "container.py").read_text(
+            encoding="ascii"
+        )
+        tree = ast.parse(container, filename="container.py")
+        constructions = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "ContainerHeader":
+                constructions.append(node.lineno)
+        # Reason two: the single construction site is parse_header, and it validates.
+        self.assertEqual(len(constructions), 1, constructions)
+        source_lines = container.splitlines()
+        self.assertIn("header = ContainerHeader(", source_lines[constructions[0] - 1])
+        # assertTrue on a derived boolean, so a failure stays one line instead of
+        # dumping the whole module into the suite log.
+        self.assertTrue("header.validate()" in container, "parse_header stopped validating")
+        self.assertTrue(
+            'self.magic.decode("ascii", "replace")' in container,
+            "the replace handler disappeared from to_dict",
+        )
+        self.assertTrue(
+            "if self.magic != MAGIC:" in container,
+            "the magic guard disappeared from validate",
+        )
+
+    def test_a_valid_header_serializes_an_exact_ascii_magic(self):
+        # type: () -> None
+        for key in ("D", "A"):
+            header = loaded(key).header
+            self.assertEqual(header.magic, C.MAGIC, key)
+            data = header.to_dict()
+            self.assertEqual(data["magic"], "ATRE", key)
+            self.assertEqual(len(data["magic"]), 4, key)
+            self.assertTrue(all(ord(ch) <= 127 for ch in data["magic"]), key)
+            self.assertNotIn("?", data["magic"])
+            json.dumps(data)
+
+    def test_a_non_ascii_magic_never_reaches_serialization(self):
+        # type: () -> None
+        """Delete the ``!= MAGIC`` guard in validate() and this test goes red.
+
+        Each candidate is exactly four bytes, holds a byte above 127 and ends in a
+        byte that survives the fixed size field (``numpy`` strips a trailing NUL from
+        a ``S4``, so a candidate ending in 0x00 would report two bytes rather than
+        four). The guard is then the only thing standing between them and
+        ``to_dict``: the read refuses, names the raw bytes, and no header object ever
+        exists to serialize. ``repr`` of bytes is ASCII by construction, which is what
+        keeps the message itself inside the single line ASCII envelope.
+        """
+        raw = bytearray((ASSETS / FILES["D"]).read_bytes())
+        self.assertEqual(bytes(raw[0:4]), C.MAGIC)
+        for bad in (b"\xff\xfe\xfd\xfc", b"\x80\x81\x82\x83", b"A\xc3\xa9t"):
+            self.assertEqual(len(bad), 4, bad)
+            self.assertTrue(any(byte > 127 for byte in bad), bad)
+            self.assertNotEqual(bad[-1], 0, bad)
+            patched = bytearray(raw)
+            patched[0:4] = bad
+            self.assertEqual(len(patched), len(raw))
+            header = None
+            with self.assertRaises(AtreeFormatError) as caught:
+                header = C.parse_header(bytes(patched))
+            self.assertIsNone(header)
+            text = str(caught.exception)
+            self.assertIn("not an Assembly Tree file: magic is", text)
+            self.assertIn(repr(bad), text)
+            self.assertTrue(all(ord(ch) <= 127 for ch in text), text)
 
 
 class DepsTest(unittest.TestCase):
