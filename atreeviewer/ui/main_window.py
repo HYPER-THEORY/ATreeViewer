@@ -11,8 +11,8 @@ Delivers the CONTRACT.md section 5 surface:
     selected_nodes -> list[int]
 
 Plus the behaviours the brief asks for: 1280x800 default size, loading an
-``.atree`` through a button or by dropping the file onto the window, a menu bar
-holding the common actions, and resource release on exit.
+``.atree`` through the File menu or by dropping the file onto the window, a menu
+bar holding the common actions, and resource release on exit.
 
 The controller is the duck typed facade from :mod:`atreeviewer.ui.facade`; no
 module in ``atreeviewer/ui`` imports ``atreeviewer.core``, ``atreeviewer.render``
@@ -33,10 +33,10 @@ import os
 import time
 from typing import Any, Dict, List, Optional, Sequence
 
-from PySide6.QtCore import QEvent, QTimer, QSettings, Qt, Signal
+from PySide6.QtCore import QEvent, QTimer, QSettings, Signal
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QMainWindow, QMessageBox, QToolBar, QWidget,
+    QApplication, QFileDialog, QMainWindow, QMessageBox, QWidget,
 )
 
 from .dock_manager import DockManager, LAYOUT_MODES, ascii_slug
@@ -142,7 +142,6 @@ class MainWindow(QMainWindow):
 
         self._build_actions()
         self._build_menus()
-        self._build_toolbar()
         self._build_status()
         # The viewport exists from the first frame, not only after a load: the
         # contract (section 9.2) makes the canvas lifetime a startup concern, and
@@ -153,6 +152,8 @@ class MainWindow(QMainWindow):
     def _build_actions(self) -> None:
         self.action_load = QAction("Load atree...", self)
         self.action_load.setShortcut(QKeySequence("Ctrl+O"))
+        self.action_load.setToolTip(
+            "Open an .atree file, or drop one anywhere on this window")
         self.action_load.triggered.connect(self._on_load_clicked)
 
         self.action_reload = QAction("Reload current", self)
@@ -245,20 +246,6 @@ class MainWindow(QMainWindow):
 
         help_menu = bar.addMenu("Help")
         help_menu.addAction(self.action_about)
-
-    def _build_toolbar(self) -> None:
-        toolbar = QToolBar("Main", self)
-        toolbar.setObjectName("mainToolbar")
-        toolbar.setMovable(False)
-        toolbar.setFloatable(False)
-        # The default style is icon-only and this app ships no icons, so the bar would
-        # render as an empty strip with nothing to aim at.  Text is what the action has.
-        toolbar.setToolButtonStyle(Qt.ToolButtonTextOnly)
-        self.addToolBar(Qt.TopToolBarArea, toolbar)
-        self.action_load.setToolTip(
-            "Open an .atree file, or drop one anywhere on this window")
-        toolbar.addAction(self.action_load)
-        self._toolbar = toolbar
 
     def _build_status(self) -> None:
         status = self.statusBar()
