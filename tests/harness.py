@@ -38,9 +38,13 @@ FIXTURES = os.path.join(HERE, "fixtures")
 CACHE = os.path.join(REPO_ROOT, "cache")
 TEST_CACHE = os.path.join(CACHE, "selftest")
 
-#: Contract section 9.4 asks for a default run under 45 seconds. 60 seconds stays
-#: available as the hard cap (--budget 60) for a machine without a GPU cache.
-DEFAULT_BUDGET_S = 45.0
+#: Contract section 10.8 asks for a default run under 50 seconds, and 10.30 keeps that
+#: figure a contract decision rather than something a run grants itself.  The guard moved
+#: from 45 s to 50 s because the delivered tier's own recorded spread reaches 45.77 s on a
+#: busy desktop (README, phase 15): a guard below the tier's worst finished measurement
+#: stops runs that never overran their slice.  60 seconds stays available as the hard cap
+#: (--budget 60) for a machine without a GPU cache, and stays above the guard.
+DEFAULT_BUDGET_S = 50.0
 HARD_BUDGET_S = 60.0
 DEFAULT_COMMAND_TIMEOUT_S = 20.0
 

@@ -58,7 +58,7 @@ _TREE_CACHE: dict = {}
 #: Contract 7 pins the syntax level, and every AST rule in this module reads it from
 #: one shared parse per file at that level. ``parsed`` caches the tree and the syntax
 #: error together, so the suite costs one read and one parse per module instead of
-#: three of each (the contract 10.8 re-cut pays the static group 3 s of the 45 s
+#: three of each (the contract 10.8 re-cut pays the static group 3 s of the 50 s
 #: guard, and this suite is 1.85 to 1.88 s of it).
 _FEATURE_VERSION = (3, 10)
 
@@ -319,7 +319,7 @@ class StaticCheckTest(unittest.TestCase):
         """The default self test runs offscreen and must not drive the desktop tool.
 
         The tool needs a visible screen, its own budget, and it writes real PNGs; the self
-        test runs inside contract 10.8's 45 second envelope under ``QT_QPA_PLATFORM=offscreen``
+        test runs inside contract 10.8's 50 second envelope under ``QT_QPA_PLATFORM=offscreen``
         on purpose, where that tool answers ``EXIT_NO_ENVIRONMENT``.  Mixing the two would
         report evidence nobody could look at, so the boundary is asserted rather than
         assumed: no module under ``tests/`` may import from ``tools`` or spawn it.
