@@ -118,6 +118,11 @@ QMenu::indicator {
 QMenu::indicator:checked { background: {accent}; }
 """,
     # ---- tabs -------------------------------------------------------------
+    # QTabBar::close-button keeps only a background here.  A closable tab bar would need the
+    # same treatment the dock title buttons got, because ``image:`` in QSS names a file and
+    # 10.32 forbids a new asset directory -- icons.close_icon() is what such a wiring would
+    # set on the tab bar.  Nothing sets tabsClosable today (this wave leaves that to the
+    # hierarchy-tab rewrite), so the rule is a placeholder for the shape, not a glyph.
     """
 QTabWidget::pane {
     border: 1px solid {border};
@@ -145,12 +150,17 @@ QTabBar::close-button { background: transparent; border-radius: 0; }
 QTabBar::scroller { border-radius: 0; }
 """,
     # ---- docks ------------------------------------------------------------
+    # No titlebar-close-icon or titlebar-normal-icon property here.  Setting either to
+    # ``none`` used to be read as "draw nothing": QStyleSheetStyle answers the property
+    # itself and never asks the style below it, so the two title buttons kept a null icon,
+    # their size hint collapsed to 18x4 and the corner came out invisible (CONTRACT.md
+    # 10.32).  Letting the property go makes QDockWidget ask its style for the standard
+    # pixmaps, which is where atreeviewer/ui/icons.py:arm_titlebar hands back the theme's
+    # own drawn glyphs and keeps them there.
     """
 QDockWidget {
     color: {fg};
     border: 1px solid {border};
-    titlebar-close-icon: none;
-    titlebar-normal-icon: none;
     border-radius: 0;
 }
 QDockWidget::title {
@@ -198,6 +208,15 @@ QPushButton[role="primary"] {
 QPushButton[role="primary"]:pressed { background: {accent_dim}; }
 """,
     # ---- inputs -----------------------------------------------------------
+    # No ``QComboBox::down-arrow`` rule here, deliberately, and the shape is drawn by
+    # atreeviewer/ui/icons.py:ThemedComboBox instead.  Two measurements (CONTRACT.md
+    # 10.32, cache/p16_probe1.log): the CSS transparent-border triangle used to land as a
+    # filled 8x5 black rectangle -- the "black square" in the bug report -- and once a
+    # sheet styles ``QComboBox::drop-down`` at all, QStyleSheetStyle stops delegating the
+    # arrow to the base style, so deleting the rule without drawing anything leaves the
+    # strip empty.  Only the widget can win that argument, so every combo box in the app is
+    # built through icons.make_combo / icons.ThemedComboBox; tests/test_ui_docks.py asserts
+    # that no plain QComboBox survives in the live tree.
     """
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QAbstractSpinBox {
     background: {bg};
@@ -225,13 +244,6 @@ QComboBox::drop-down {
     border-left: 1px solid {border};
     background: {bg_alt};
     border-radius: 0;
-}
-QComboBox::down-arrow {
-    width: 0px;
-    height: 0px;
-    border-left: 4px solid transparent;
-    border-right: 4px solid transparent;
-    border-top: 5px solid {fg};
 }
 QComboBox QAbstractItemView {
     background: {bg};
@@ -504,6 +516,13 @@ def apply_theme(app, accent: Optional[str] = None) -> str:
     The palette travels with the sheet: a widget Qt draws natively has to land on the
     same black/white/accent set as one the sheet styles, or selection highlight comes out
     platform blue.
+
+    Nothing here installs a style.  The two dock title glyphs are armed by
+    :func:`atreeviewer.ui.icons.arm_titlebar` on the dock that owns them, because an
+    application-wide style proxy would put a Python override under every style query the
+    whole ui makes for the sake of two buttons (measured in ``cache/p16_paired.log``).  The
+    combo arrow is painted by :class:`atreeviewer.ui.icons.ThemedComboBox`, which is why
+    this sheet carries no ``QComboBox::down-arrow`` rule at all.
     """
     qss = build_qss(accent)
     if app.styleSheet() != qss:

@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
     QLabel, QPushButton, QVBoxLayout, QWidget,
 )
 
-from . import theme
+from . import icons, theme
 
 #: Contract default for the alpha clip threshold.
 DEFAULT_ALPHA_CLIP = 0.333
@@ -140,7 +140,8 @@ class MaterialEditorTab(QWidget):
         header_row = QHBoxLayout()
         header_row.setSpacing(theme.SPACING)
         header_row.addWidget(QLabel("Material"))
-        self.material_combo = QComboBox(self)
+        # icons.make_combo: the arrow is drawn by the widget, not by QSS (CONTRACT.md 10.32).
+        self.material_combo = icons.make_combo(self)
         self.material_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         self.material_combo.currentIndexChanged.connect(self._on_material_selected)
         header_row.addWidget(self.material_combo, 1)

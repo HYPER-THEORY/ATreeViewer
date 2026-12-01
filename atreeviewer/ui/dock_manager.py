@@ -22,8 +22,14 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional, Sequence
 
-from PySide6.QtCore import QByteArray, QObject, QSettings, Qt, QTimer, Signal
+from PySide6.QtCore import QByteArray, QEvent, QObject, QSettings, Qt, QTimer, Signal
 from PySide6.QtWidgets import QDockWidget, QMainWindow, QWidget
+
+from . import icons
+
+#: Events after which a dock has been (re)polished, and therefore has had its title bar button
+#: icons replaced by whatever its style answers.  ``StyleChange`` is what a sheet edit sends.
+_TITLEBAR_EVENTS = (QEvent.Polish, QEvent.Show, QEvent.StyleChange)
 
 #: Supported layout modes, in menu order.
 LAYOUT_MODES: Sequence[str] = ("tabs", "split_h", "split_v", "grid")
@@ -63,6 +69,12 @@ class TabPanel(QDockWidget):
         )
         # QDockWidget reparents the content widget into its layout.
         self.setWidget(content)
+        # Arm the title glyphs at construction as well as on the polish events below.  Qt does
+        # deliver a Polish to a hidden dock during its own construction (``cache/p16_arm11.log``),
+        # so the hook would reach this state a few calls later; asking here is the site that does
+        # not depend on that, and the panel is then themed before anything can read it -- a saved
+        # layout restore, a grab, a state dump all ask about a panel that was never shown.
+        icons.arm_titlebar(self)
         self.closed.connect(self._on_closed)
         # Closing through the title bar button must run the same bookkeeping as
         # close_tab(); QDockWidget hides itself instead of emitting anything.
@@ -78,6 +90,23 @@ class TabPanel(QDockWidget):
     def closeEvent(self, event):  # noqa: N802 - Qt naming
         self.closed.emit(self.tab_id)
         super().closeEvent(event)
+
+    def event(self, event):  # noqa: N802 - Qt naming
+        """Re-arm the title bar glyphs after Qt has had its turn with the event.
+
+        ``QDockWidget`` owns the two title buttons and refreshes their icons from its style
+        whenever it is polished or shown, which is what wipes an icon handed to a button once.
+        Asking after ``super()`` has run puts the theme's glyph back in the same pass, and
+        :func:`atreeviewer.ui.icons.arm_titlebar` is a no-op when the button already carries it
+        (CONTRACT.md 10.32; the measured alternative was an application-wide style proxy, which
+        costs every style query in the ui).  Arming is also what attaches each button's own guard
+        filter, which is the part that survives ``setFloating``: floating replaces the icon after
+        the last event the dock itself is given.
+        """
+        handled = super().event(event)
+        if event.type() in _TITLEBAR_EVENTS:
+            icons.arm_titlebar(self)
+        return handled
 
     def _on_closed(self, tab_id: str) -> None:
         return None

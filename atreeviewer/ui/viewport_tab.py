@@ -46,6 +46,7 @@ as an empty file.
 
 from __future__ import annotations
 
+import inspect
 import os
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -53,10 +54,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from PySide6.QtCore import QEvent, QObject, QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QImage, QWheelEvent
 from PySide6.QtWidgets import (
-    QComboBox, QLabel, QSizePolicy, QVBoxLayout, QWidget,
+    QLabel, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from . import status_text, theme
+from . import icons, status_text, theme
 from .facade import (
     FallbackOrbitCamera, default_available_channels, facade_attempt, facade_call,
     facade_probe, facade_value, frame_ms, frame_pixels,
@@ -77,6 +78,10 @@ FIRST_FRAME_ATTEMPTS = 8
 FIRST_FRAME_BUDGET_MS = 250.0
 #: Wheel delta for one notch, in the units ``OrbitCamera.zoom`` expects.
 WHEEL_UNIT = 120.0
+#: Keyword CONTRACT.md 10.32 gives a frame door to say "draw this for the screen, do not
+#: measure it".  The interactive pump sends ``False``; :meth:`ViewportTab.last_pixels` is the
+#: only sender of ``True``, so an on-screen frame never enters the pixel statistics.
+EVIDENCE_KWARG = "pixel_evidence"
 
 
 class ViewportTab(QWidget):
@@ -152,6 +157,12 @@ class ViewportTab(QWidget):
         # One frame is never pushed to the widget twice, so the pump and a canvas
         # draw handler cannot double the readback cost.
         self._blit_frame = -1
+        # ``(frame_count, array)`` for the readback this tab already holds: one frame is
+        # downloaded once, however many readers ask for it in that tick.
+        self._readback_memo: Optional[Tuple[int, Any]] = None
+        # ``(facade, supported)`` for the ``pixel_evidence`` keyword, so the signature is
+        # inspected once per controller and not once per frame.
+        self._evidence_capability: Tuple[Any, bool] = (None, False)
         # True once the controller itself handed over a channel list, so the asset
         # capability fallback below stops overriding it.
         self._channels_from_controller = False
@@ -221,7 +232,9 @@ class ViewportTab(QWidget):
         self._camera_path: Optional[str] = None
         self._switch_error = ""
 
-        self.channel_combo = QComboBox(self.host)
+        # icons.make_combo is the app's combo box: it draws its own drop-down arrow, which
+        # the stylesheet cannot do for it (CONTRACT.md 10.32).
+        self.channel_combo = icons.make_combo(self.host)
         self.channel_combo.setObjectName("channelCombo")
         self.channel_combo.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.channel_combo.setToolTip("Visualization channel")
@@ -703,6 +716,7 @@ class ViewportTab(QWidget):
         self._canvas_wgpu_dead = False
         self._canvas_bitmap_dead = False
         self._blit_frame = -1
+        self._readback_memo = None
 
     def _bind_canvas(self) -> None:
         """Hand the canvas to whichever frame source can present to it.
@@ -887,7 +901,7 @@ class ViewportTab(QWidget):
         self._canvas_present = "none"
         return self._canvas_present
 
-    def _readback_array(self) -> Any:
+    def _readback_array(self, reuse: bool = True) -> Any:
         """Pixels the frame source read back from the frame it just drew.
 
         Readback belongs to the frame source, never to this tab: the documented
@@ -897,7 +911,18 @@ class ViewportTab(QWidget):
         image, which is what ``BitmapContext.set_bitmap`` takes; anything else means
         there is nothing to present.  The controller is probed last so a controller
         that ever publishes pixels directly is used without touching the renderer.
+
+        One frame is downloaded once: the answer is memoized against the frame counter, so a
+        second reader inside the same tick (the blit and a capture, say) reuses the array
+        instead of asking the source for a second texture download of the same frame.  A new
+        frame number is the only thing that invalidates it, and :meth:`_reset_canvas_route`
+        drops it because the route that produced the held array is gone.  ``reuse=False`` is
+        for a caller that has just drawn a frame this tab does not count (an export): reusing
+        the held array there could hand back the frame before that one.
         """
+        memo = self._readback_memo
+        if reuse and memo is not None and memo[0] == self._frame_count:
+            return memo[1]
         for holder in self._target_holders():
             array = facade_value(holder, ("read_pixels", "readback", "get_pixels"))
             shape = getattr(array, "shape", None)
@@ -905,6 +930,8 @@ class ViewportTab(QWidget):
                 continue
             if str(getattr(array, "dtype", "")) not in ("uint8", "ubyte"):
                 continue
+            if reuse:
+                self._readback_memo = (self._frame_count, array)
             return array
         return None
 
@@ -1200,8 +1227,50 @@ class ViewportTab(QWidget):
         self._blit_bitmap()
         return ms
 
+    def _evidence_kwargs(self, holder: Any, wanted: bool) -> Dict[str, bool]:
+        """``{EVIDENCE_KWARG: wanted}`` if ``holder``'s door declares it, else ``{}``.
+
+        The keyword is asked for by signature, never sent blind.
+        :func:`atreeviewer.ui.facade.facade_attempt` exists to try several documented names,
+        so it swallows a ``TypeError``: a controller that does not know ``pixel_evidence``
+        yet would answer the blind call by *skipping* ``render_to_target`` and falling to
+        ``render`` -- a different frame path, chosen because of a keyword nobody honored
+        (CONTRACT.md 10.23 forbids exactly that kind of quiet route change).  An unprobed
+        door therefore gets today's call, and the pump gets the evidence-off call as soon as
+        the controller declares the name.
+
+        The answer is memoized per holder because ``inspect.signature`` costs microseconds
+        and this is on the frame path.  The holder itself is part of the memo so a replaced
+        controller cannot inherit the previous one's capability.
+        """
+        cached_facade, cached_value = self._evidence_capability
+        if cached_facade is holder:
+            return {EVIDENCE_KWARG: bool(wanted)} if cached_value else {}
+        supported = False
+        door = getattr(holder, "render_to_target", None)
+        if callable(door):
+            try:
+                parameters = inspect.signature(door).parameters
+            except (TypeError, ValueError):
+                # A callable Python cannot describe: treat it as not knowing the keyword,
+                # which is the choice that keeps the frame path on the documented door.
+                parameters = {}
+            supported = any(
+                key.name == EVIDENCE_KWARG or key.kind is inspect.Parameter.VAR_KEYWORD
+                for key in parameters.values())
+        self._evidence_capability = (holder, supported)
+        return {EVIDENCE_KWARG: bool(wanted)} if supported else {}
+
     def _draw_once(self, width: int, height: int) -> Tuple[float, Optional[Exception]]:
-        """Produce exactly one frame and read its timing and pixel evidence.
+        """Produce exactly one frame and read its timing, and its evidence if it has any.
+
+        One ask per call, and one entry into the controller's frame door per frame: the
+        CONTRACT.md 10.20 obligation is discharged by a presented frame, so a refusal has to
+        be counted as an attempt and not as a frame, and a second ask would buy a second GPU
+        submit for a frame the widget never showed.  The controller ask carries
+        ``pixel_evidence=False`` when the door declares that keyword (10.32: an interactive
+        frame is presented, not measured), so the pump never pays for a pixel report it does
+        not use; :meth:`last_pixels` is the one place evidence is asked for.
 
         Order matters.  A canvas routed to ``wgpu`` (this tab configured its context)
         or to ``attach`` (a frame source took the widget) is drawn through
@@ -1258,8 +1327,9 @@ class ViewportTab(QWidget):
             # draw command, a controller with no draw command at all is broken.  Asking the
             # same names through :func:`facade_attempt` keeps the refusal, which is what the
             # neutral status line is built from.
-            reply, refusal = facade_attempt(self._facade, ("render_to_target",),
-                                            int(width), int(height))
+            reply, refusal = facade_attempt(
+                self._facade, ("render_to_target",), int(width), int(height),
+                **self._evidence_kwargs(self._facade, False))
             if reply is not None:
                 return self._record_frame(reply, "render_to_target", self._facade)
             nothing_loaded = status_text.is_not_loaded(refusal)
@@ -1364,7 +1434,12 @@ class ViewportTab(QWidget):
         ms = frame_ms(result)
         self._last_frame = result if isinstance(result, dict) else {"ms": ms}
         pixels = frame_pixels(result)
-        if not pixels and holder is not None:
+        if not pixels and holder is not None and not isinstance(result, dict):
+            # A bare number is a canvas draw, which carries no block by contract, so the
+            # drawer's own stats report is asked for it.  A dict without one is the opposite
+            # case: that is the frame door answering CONTRACT.md 10.32's evidence-off request,
+            # and chasing it through ``stats()`` would put a whole controller status report --
+            # backends, camera, metrics, counters -- on every tick of the pump.
             stats = facade_value(holder, ("stats", "render_stats"))
             pixels = frame_pixels(stats)
         self._last_pixels = pixels
@@ -1432,16 +1507,22 @@ class ViewportTab(QWidget):
         lazily, and keeps what it measures.  Reading back on every tick would stall the
         pump for a full texture download, and the UI never samples a texture itself:
         the numbers come from the controller, which owns the measurement.
+
+        This is the tab's only forced-evidence entry, so it is also the only caller that
+        asks for it: the frame door gets ``pixel_evidence=True`` when it declares the
+        keyword (CONTRACT.md 10.32 splits the pump, which presents, from the reporter, which
+        measures).  A report that wants the pixels of an interactive frame asks here.
         """
         if self._last_pixels:
             return dict(self._last_pixels)
         if self._facade is None or self._frame_count == 0 or self._disposed:
             return {}
         width, height = self.physical_size()
-        reply = facade_value(self._facade, ("render_to_target",),
-                             int(width), int(height))
+        reply, _ = facade_attempt(
+            self._facade, ("render_to_target",), int(width), int(height),
+            **self._evidence_kwargs(self._facade, True))
         if reply is None:
-            reply = facade_value(self._facade, ("render",), int(width), int(height))
+            reply, _ = facade_attempt(self._facade, ("render",), int(width), int(height))
         pixels = frame_pixels(reply)
         if pixels:
             self._last_pixels = pixels
@@ -1682,7 +1763,7 @@ class ViewportTab(QWidget):
             array = facade_value(holder, ("read_pixels", "readback", "get_pixels"))
             if array is not None and len(getattr(array, "shape", ()) or ()) >= 2:
                 return array, ""
-        held = self._readback_array()
+        held = self._readback_array(reuse=False)
         if held is not None:
             return held, ""
         if notes:
@@ -2020,6 +2101,9 @@ class ViewportTab(QWidget):
             self._mark_targets_destroyed()
             self._dispose_renderer()
         self._renderer = None
+        # The held frame belonged to the source that is now gone; keeping the array would
+        # keep a whole texture alive after the widget is closed.
+        self._readback_memo = None
 
     def _for_each_target(self, name: str) -> None:
         """Call one documented release step on every frame source, once each."""

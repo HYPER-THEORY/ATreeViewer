@@ -38,16 +38,17 @@ from PySide6.QtCore import (  # noqa: E402
 from PySide6.QtGui import QColor, QImage, QWheelEvent  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
-    QApplication, QCheckBox, QComboBox, QDockWidget, QGraphicsItem, QGroupBox,
+    QAbstractButton, QApplication, QCheckBox, QComboBox, QDockWidget, QGraphicsItem, QGroupBox,
     QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMainWindow, QPushButton,
-    QRadioButton, QToolButton, QWidget,
+    QRadioButton, QStyle, QToolButton, QWidget,
 )
 import shiboken6  # noqa: E402
 
+from atreeviewer.ui import icons  # noqa: E402
 from atreeviewer.ui import status_text  # noqa: E402
 from atreeviewer.ui import theme as theme_module  # noqa: E402
 from atreeviewer.ui.dock_manager import (  # noqa: E402
-    DockManager, LAYOUT_MODES, ascii_slug,
+    DockManager, LAYOUT_MODES, TabPanel, ascii_slug,
 )
 from atreeviewer.ui.facade import (  # noqa: E402
     FallbackOrbitCamera, FakeController, FakeRenderer,
@@ -4875,6 +4876,738 @@ def _live_top_names(limit: int = 8) -> str:
         return ""
     names = [type(widget).__name__ for widget in instance.topLevelWidgets()]
     return ", ".join(names[:limit]) + (" ..." if len(names) > limit else "")
+
+
+class _GrabProbe(object):
+    """Row by row pixel evidence for one widget, or for one rectangle of it.
+
+    CONTRACT.md 10.32 asks for the icon acceptance to be a pixel measurement instead of a
+    stylesheet text match, and that is the right bar: the sheet said the correct thing while
+    Qt painted a black square, which is the bug the user reported.  ``widget.grab()`` is the
+    offscreen equivalent of the desktop capture, and counting a run of pixels per row is what
+    separates a drawn triangle from a filled box -- a color count alone cannot, because the
+    old transparent-border rule filled the area with the theme's own ink.
+    """
+
+    def __init__(self, widget, rect=None) -> None:
+        pixmap = widget.grab(rect) if rect is not None else widget.grab()
+        self._set(pixmap)
+
+    @classmethod
+    def from_pixmap(cls, pixmap):
+        """The same probe over an icon pixmap, which has no widget to grab."""
+        probe = cls.__new__(cls)
+        probe._set(pixmap)
+        return probe
+
+    def _set(self, pixmap) -> None:
+        self.image = pixmap.toImage()
+        self.width = self.image.width()
+        self.height = self.image.height()
+
+    def value(self, x: int, y: int) -> str:
+        color = self.image.pixelColor(int(x), int(y))
+        if color.alpha() < 8:
+            return "clear"
+        return "#%06x" % (color.rgb() & 0xFFFFFF)
+
+    def count(self, hexcolor: str) -> int:
+        return sum(1 for y in range(self.height)
+                   for x in range(self.width) if self.value(x, y) == hexcolor)
+
+    def row_widths(self, hexcolor: str) -> list:
+        """How many pixels of ``hexcolor`` each row holds, empty rows included."""
+        target = str(hexcolor).lower()
+        return [sum(1 for x in range(self.width) if self.value(x, y) == target)
+                for y in range(self.height)]
+
+    def filled_block(self, hexcolor: str, min_width: int = 5,
+                     min_rows: int = 3) -> bool:
+        """True when ``min_rows`` consecutive rows all hold the *same* ``min_width`` pixels.
+
+        Equal widths are the point.  A box repeats its width on every row; a tapered arrow
+        never repeats one, and a 1px border strip repeats a width too small to be a glyph.
+        """
+        run = 0
+        previous = None
+        for width in self.row_widths(hexcolor):
+            if width >= min_width and width == previous:
+                run += 1
+            else:
+                run = 1 if width >= min_width else 0
+            previous = width
+            if run >= min_rows:
+                return True
+        return False
+
+    def tapering(self, hexcolor: str, min_rows: int = 3) -> bool:
+        """True when the color's rows form a strictly shrinking sequence.
+
+        That is the drawn arrow: one pixel wide at the point, widest at the base, no two rows
+        alike.  ``sorted(reverse)`` plus uniqueness is what a filled box cannot satisfy.
+        """
+        widths = [value for value in self.row_widths(hexcolor) if value]
+        if len(widths) < min_rows:
+            return False
+        return widths == sorted(widths, reverse=True) and len(set(widths)) == len(widths)
+
+    def summary(self, *hexcolors) -> str:
+        return "probe %dx%d %s" % (
+            self.width, self.height,
+            " ".join("%s=%d" % (color, self.count(color)) for color in hexcolors))
+
+
+def _dock_button(widget, name: str):
+    """One of a dock's two internal title bar buttons, by Qt's own object name."""
+    for button in widget.findChildren(QAbstractButton):
+        if str(button.objectName()) == name:
+            return button
+    return None
+
+
+def _pixmap_ink(pixmap) -> int:
+    """Opaque pure-black pixels in an icon pixmap: the drawn glyph's signature.
+
+    Compared against the factory rather than against a constant, so the assertion says "this
+    is the program's glyph" instead of hard coding a shape nobody is changing by hand.
+    """
+    image = pixmap.toImage()
+    total = 0
+    for y in range(image.height()):
+        for x in range(image.width()):
+            color = image.pixelColor(x, y)
+            if color.alpha() > 200 and (color.rgb() & 0xFFFFFF) == 0x000000:
+                total += 1
+    return total
+
+
+class TestThemedIcons(unittest.TestCase):
+    """CONTRACT.md 10.32: the two icons QSS cannot produce are painted by the program.
+
+    Every case here is a pixel measurement of a widget that was never shown on a real screen,
+    and each of the two defects carries its own revert control: the transparent-border rule
+    re-applied for the combo arrow, and for the dock corner an un-armed ``QDockWidget`` under the
+    ``titlebar-*-icon: none`` properties, which is the state :func:`atreeviewer.ui.icons.arm_titlebar`
+    replaces.  Those two cases are the RED half of the pair the ruling asks for, and they restore
+    the sheet through ``addCleanup`` so no other case can inherit them.
+    """
+
+    #: The rule the theme used to carry, verbatim, for the negative control only.
+    OLD_DOWN_ARROW = (
+        "QComboBox::down-arrow { width: 0px; height: 0px;"
+        " border-left: 4px solid transparent; border-right: 4px solid transparent;"
+        " border-top: 5px solid %s; }" % theme_module.PALETTE["fg"])
+    #: The two properties the theme used to carry, verbatim, for the negative control only.
+    OLD_TITLEBAR = ("QDockWidget { titlebar-close-icon: none;"
+                    " titlebar-normal-icon: none; }")
+
+    def setUp(self):
+        self.app = _app()
+        self.window = QWidget()
+        self.window.resize(420, 260)
+        self.window.show()
+        _pump(3)
+        self.addCleanup(_destroy, self.window)
+
+    def _sheet(self, extra: str) -> None:
+        """Install the theme sheet plus ``extra``, restored on cleanup.
+
+        Used only by the two revert controls.  ``apply_theme`` compares text before setting,
+        and these cases leave it different, so the cleanup really does put the committed sheet
+        back -- which the re-measure at the end of each case then proves.
+        """
+        committed = theme_module.build_qss()
+        self.app.setStyleSheet(committed + extra)
+        self.addCleanup(theme_module.apply_theme, self.app)
+
+    def _combo(self, widget_class=None):
+        combo = (widget_class or icons.make_combo)(self.window)
+        combo.addItems(["alpha", "beta"])
+        combo.resize(240, 26)
+        combo.show()
+        _pump(3)
+        return combo
+
+    # -- the sheet -----------------------------------------------------------
+    def test_the_sheet_no_longer_asks_qt_for_the_two_glyphs(self):
+        """Both tricks are gone from the text, and the boxes that held them stayed.
+
+        Deleting the arrow rule is not the fix on its own -- the strip still has to be
+        reserved, or the combo text runs under whatever is drawn.  Asserting both halves keeps
+        the sheet from being "fixed" by dropping the whole subcontrol.
+        """
+        qss = theme_module.build_qss()
+        for absent in ("down-arrow", "titlebar-close-icon", "titlebar-normal-icon"):
+            self.assertNotIn(absent, qss)
+        # The triangle used to be built out of three borders, two of them transparent.  The
+        # dock button box still carries an honest "border: 1px solid transparent", so the
+        # signature has to be the side border with a width, not the word transparent.
+        self.assertIsNone(re.search(r"border-[a-z-]+: \d+px solid transparent", qss),
+                          "a border-triangle rule is back in the sheet")
+        self.assertIn("QComboBox::drop-down", qss)
+        self.assertIn("QDockWidget::close-button, QDockWidget::float-button", qss)
+        self.assertIn(icons.ACCENT, qss)
+
+    def test_the_theme_does_not_wrap_the_application_style(self):
+        """The glyphs are armed onto the buttons, and ``app.style()`` stays Qt's own object.
+
+        An earlier shape of this fix installed a ``QProxyStyle`` so ``standardIcon`` answered the
+        drawn glyphs.  That puts a Python override under every style query the whole ui makes, and
+        a paired run measured it at +52 ms on 1.3 s of widget-heavy cases (``cache/p16_paired.log``)
+        inside a file that has no 0.3 s of slack against its own budget.  Two corner buttons are
+        not worth that, so the theme writes the icons on the buttons and leaves the style alone --
+        which is what this checks from both sides, including that arming is idempotent, because the
+        dock calls it on every polish.
+        """
+        style = self.app.style()
+        self.assertIs(style, self.app.style(), "the application style is not a stable object")
+        self.assertNotIn("atreeviewer", type(style).__module__,
+                         "the ui wrapped the application style again: %s" % type(style))
+        for gone in ("install_style", "style_installed", "ThemedStyle"):
+            self.assertFalse(hasattr(icons, gone),
+                             "icons still exports %s, which nothing can call now" % gone)
+        panel = self._panel()
+        self.assertEqual(icons.arm_titlebar(panel), 2)
+        for button in icons.titlebar_buttons(panel):
+            name = str(button.objectName())
+            self.assertTrue(icons.is_armed(button), name)
+            self.assertEqual(button.property(icons.ARMED_ATTRIBUTE), True,
+                             "%s takes another guard filter on every arm" % name)
+        self.assertEqual(icons.arm_titlebar(panel), 2, "a second arm stopped arming")
+        self.assertEqual(icons.titlebar_icon("no-such-button"), None)
+        first = icons.titlebar_icon(icons.CLOSE_BUTTON_NAME)
+        self.assertIs(first, icons.titlebar_icon(icons.CLOSE_BUTTON_NAME),
+                      "the glyph is rebuilt per call, so identity checks cannot work")
+
+    def test_the_factory_icons_are_theme_colors_and_nothing_else(self):
+        """Each drawn glyph is one theme color on a transparent field, at every size.
+
+        The multi-size pixmap is not decoration: ``QIcon`` resamples a lone pixmap smoothly,
+        and a resampled edge keeps no exact theme color, which is what every gate below counts
+        (``cache/p16_probe4.log`` measured a 14px pixmap at icon size 16 losing all of them).
+        """
+        ink = theme_module.PALETTE["fg"]
+        cases = ((icons.close_pixmap, ink), (icons.float_pixmap, ink),
+                 (icons.arrow_pixmap, icons.ACCENT))
+        # The per-pixel walk runs on the smallest and the largest size only: 12px is where a
+        # drawn cross can vanish, 24px is where it can grow out of its box.  Every size still
+        # has to come back at the requested width, which is the resampling guarantee.
+        walked = (icons.ICON_SIZES[0], icons.ICON_SIZES[-1])
+        for factory, color in cases:
+            name = factory.__name__
+            for size in icons.ICON_SIZES:
+                pixmap = factory(size)
+                self.assertEqual(pixmap.width(), size, name)
+                if size not in walked:
+                    continue
+                probe = _GrabProbe.from_pixmap(pixmap)
+                painted = probe.count(color)
+                self.assertGreaterEqual(painted, 8, "%s %d: %s" % (name, size, probe.summary(color)))
+                self.assertLess(painted, probe.width * probe.height,
+                                "%s %d fills its box: %s" % (name, size, probe.summary(color)))
+                corner = (probe.value(0, 0), probe.value(probe.width - 1, probe.height - 1))
+                self.assertIn("clear", corner, "%s %d has no transparent corner: %r"
+                              % (name, size, corner))
+            icon = icons.close_icon() if color == ink else icons.arrow_icon(color)
+            self.assertFalse(icon.isNull(), name)
+            self.assertGreater(_pixmap_ink(icon.pixmap(14, 14)) if color == ink
+                               else 1, 0, name)
+
+    # -- the combo arrow -----------------------------------------------------
+    def test_the_combo_arrow_tapers_and_carries_the_accent(self):
+        """The arrow the user saw as a black square is now a themed triangle.
+
+        Two independent properties, both measured on the style's own arrow rectangle: the
+        accent is present (the old rule painted none of it), and its rows shrink by one width
+        each (a box cannot).  The rectangle comes from ``SC_ComboBoxArrow`` so the shape is
+        judged where Qt puts the affordance, not where the test guesses it.
+        """
+        combo = self._combo()
+        rect = icons.combo_arrow_rect(combo)
+        self.assertTrue(rect.isValid(), combo.size())
+        self.assertGreaterEqual(rect.width(), 5, rect)
+        probe = _GrabProbe(combo, rect)
+        self.assertGreaterEqual(probe.count(icons.ACCENT), 12, probe.summary(icons.ACCENT))
+        self.assertTrue(probe.tapering(icons.ACCENT),
+                        "%s rows=%s" % (probe.summary(icons.ACCENT),
+                                        probe.row_widths(icons.ACCENT)))
+        self.assertFalse(probe.filled_block(icons.ACCENT), probe.summary(icons.ACCENT))
+        widths = [value for value in probe.row_widths(icons.ACCENT) if value]
+        self.assertLess(max(widths), rect.width(),
+                        "the arrow spans the whole strip: %s" % probe.summary(icons.ACCENT))
+
+    def test_the_transparent_border_rule_is_what_made_a_black_square(self):
+        """The revert control: put the old rule back and the same probe reports a block.
+
+        This is the RED half of the pair, on the shape the bug had: a plain combo under the
+        border-triangle rule draws several rows of one identical width in the theme's ink and
+        not one accent pixel.  The themed combo is measured again after the sheet is restored,
+        so the case cannot pass on a fixture that quietly kept the fix.
+        """
+        self._sheet(self.OLD_DOWN_ARROW)
+        plain = self._combo(widget_class=QComboBox)
+        rect = icons.combo_arrow_rect(plain)
+        probe = _GrabProbe(plain, rect)
+        self.assertEqual(probe.count(icons.ACCENT), 0, probe.summary(icons.ACCENT))
+        ink = theme_module.PALETTE["fg"]
+        self.assertTrue(probe.filled_block(ink),
+                        "old rule did not reproduce the block: %s rows=%s"
+                        % (probe.summary(ink), probe.row_widths(ink)))
+        self.assertFalse(probe.tapering(ink), probe.summary(ink))
+        # A themed combo in the same sheet still tapers: the widget is the last word, which is
+        # the whole reason the fix cannot be undone by a stylesheet edit alone.
+        themed = self._combo()
+        themed_probe = _GrabProbe(themed, icons.combo_arrow_rect(themed))
+        self.assertTrue(themed_probe.tapering(icons.ACCENT), themed_probe.summary(icons.ACCENT))
+        theme_module.apply_theme(self.app)
+        self.assertEqual(self.app.styleSheet(), theme_module.build_qss())
+        restored = _GrabProbe(themed, icons.combo_arrow_rect(themed))
+        self.assertTrue(restored.tapering(icons.ACCENT), restored.summary(icons.ACCENT))
+        self.assertFalse(restored.filled_block(ink), restored.summary(ink))
+
+    def test_no_plain_combo_box_is_left_in_the_product(self):
+        """Every combo the ui builds draws its own arrow, or its arrow is simply gone.
+
+        ``QStyleSheetStyle`` does not delegate the combo arrow, so a plain ``QComboBox`` under
+        the committed sheet shows nothing at all (measured: no accent pixel, no block, only the
+        1px drop-down border).  That makes this a real gate rather than a style preference: one
+        missed site is one invisible affordance.
+        """
+        surfaces = []
+        tab = ViewportTab(controller=_SessionStateFacade(asset="a.atree"))
+        self.addCleanup(_destroy, tab)
+        surfaces.append(("viewport tab", tab))
+        picker = RepresentationPicker(controller=None)
+        self.addCleanup(_destroy, picker)
+        surfaces.append(("representation picker", picker))
+        editor = MaterialEditorTab()
+        self.addCleanup(_destroy, editor)
+        surfaces.append(("material editor", editor))
+        overlay = StatusOverlay()
+        self.addCleanup(_destroy, overlay)
+        surfaces.append(("status overlay", overlay))
+        popup = RepresentationPopup()
+        self.addCleanup(_destroy, popup)
+        surfaces.append(("representation popup", popup))
+        found = 0
+        for label, surface in surfaces:
+            for combo in surface.findChildren(QComboBox):
+                found += 1
+                self.assertIsInstance(combo, icons.ThemedComboBox,
+                                      "%s builds a plain %s named %r" % (
+                                          label, type(combo).__name__, combo.objectName()))
+        self.assertGreaterEqual(found, 5, "the walk found %d combos: %r"
+                                % (found, [label for label, _ in surfaces]))
+
+    # -- the dock title bar corner ------------------------------------------
+    def _panel(self):
+        panel = TabPanel("viewport", "Viewport", QLabel("content"), self.window)
+        panel.resize(420, 260)
+        panel.adjustSize()
+        _pump(3)
+        return panel
+
+    def test_the_dock_corner_carries_a_visible_drawn_glyph(self):
+        """The invisible tab corner: a real 14px button, holding the program's glyph.
+
+        Three things are asserted because the defect had three parts: the button had a
+        collapsed height, no pixels of its own, and whatever Qt drew was not the theme's.  The
+        provenance check is the theme glyph twice over -- by pixels, comparing the button's own
+        icon against the factory's pixmap, and by :func:`atreeviewer.ui.icons.is_armed`, which is
+        the cache-key comparison the production guard itself makes.  A platform glyph has 0 pure
+        ink pixels at 14px (``cache/p16_arm9.log``), so it fails both.
+        """
+        panel = self._panel()
+        for name, factory in ((icons.CLOSE_BUTTON_NAME, icons.close_pixmap),
+                              (icons.FLOAT_BUTTON_NAME, icons.float_pixmap)):
+            button = _dock_button(panel, name)
+            self.assertIsNotNone(button, "%s has no title button" % name)
+            self.assertGreaterEqual(button.height(), 10,
+                                    "%s collapsed to %dx%d" % (name, button.width(),
+                                                               button.height()))
+            ink = theme_module.PALETTE["fg"]
+            probe = _GrabProbe(button)
+            drawn = probe.count(ink)
+            self.assertGreaterEqual(drawn, 8, "%s paints nothing: %s" % (name, probe.summary(ink)))
+            self.assertLess(drawn, probe.width * probe.height,
+                            "%s is a filled box: %s" % (name, probe.summary(ink)))
+            self.assertEqual(_pixmap_ink(button.icon().pixmap(14, 14)),
+                             _pixmap_ink(factory(14)),
+                             "%s is not the drawn glyph" % name)
+            self.assertTrue(icons.is_armed(button), "%s holds another icon" % name)
+
+    def test_a_panel_carries_the_glyph_from_the_moment_it_is_built(self):
+        """The corner is themed before the panel has been shown once, which is what a restore reads.
+
+        ``TabPanel`` can be built and queried without ever being shown -- a saved layout restore,
+        a grab, a state dump -- and the reported glyph must be the theme's in that state, not
+        Qt's.  Nothing is dispatched by this fixture: the panel is parented to a widget that stays
+        hidden, so the icon and the guard that is installed with it can only have come from the
+        arming at construction.  That is a weaker claim than it looks, and it is measured: Qt
+        delivers a ``Polish`` to a hidden dock during its own construction (``cache/p16_arm11.log``
+        records events QChildEvent, Polish, FontChange, PaletteChange on a never-shown panel), so
+        the dock-level hook in :mod:`atreeviewer.ui.dock_manager` reaches the same state and either
+        site alone turns the paired source revert green.  The revert that discriminates the corner
+        is the mechanism itself (``cache/p16_revert3.log``: the arming mechanism off leaves five RED
+        cases), and the resting state asserted here is what the product guarantees.
+        """
+        host = QWidget()
+        host.resize(420, 260)
+        self.addCleanup(_destroy, host)
+        panel = TabPanel("viewport", "Viewport", QLabel("content"), host)
+        panel.resize(420, 260)
+        panel.adjustSize()
+        self.assertFalse(panel.isVisible(), "the fixture showed the panel: no event is excluded")
+        buttons = icons.titlebar_buttons(panel)
+        self.assertEqual(len(buttons), 2, "Qt has not built the two title buttons yet")
+        for name, factory in ((icons.CLOSE_BUTTON_NAME, icons.close_pixmap),
+                              (icons.FLOAT_BUTTON_NAME, icons.float_pixmap)):
+            button = _dock_button(panel, name)
+            self.assertIsNotNone(button, "%s has no title button" % name)
+            self.assertIs(button.property(icons.ARMED_ATTRIBUTE), True,
+                          "%s has no guard installed: the guard travels with the arming" % name)
+            self.assertTrue(icons.is_armed(button),
+                            "%s does not rest on the theme glyph before it is shown" % name)
+            self.assertEqual(_pixmap_ink(button.icon().pixmap(14, 14)),
+                             _pixmap_ink(factory(14)),
+                             "%s rests on another icon before it is shown" % name)
+
+    def test_the_platform_answer_is_not_a_theme_glyph(self):
+        """Arming is load bearing: a dock nobody arms draws Qt's own pixmaps, in no theme color.
+
+        Under the committed sheet an ordinary ``QDockWidget`` still shows *something* in the
+        corner, but it is the platform glyph -- 92 anti-aliased pixels whose top colors are
+        ``#2b2a29`` and ``#161515``, none of them in the palette, and 0 of them theme ink
+        (``cache/p16_arm9.log``).  The sheet cannot name an image file (CONTRACT.md 7.1), which is
+        the whole reason :func:`atreeviewer.ui.icons.arm_titlebar` exists, so the gate is measured
+        on an un-armed dock and on the style answer it gets.
+        """
+        dock = QDockWidget("plain", self.window)
+        dock.setWidget(QLabel("content"))
+        dock.setFeatures(QDockWidget.DockWidgetClosable | QDockWidget.DockWidgetFloatable)
+        dock.resize(420, 260)
+        dock.show()
+        _pump(3)
+        self.addCleanup(_destroy, dock)
+        ink = theme_module.PALETTE["fg"]
+        self.assertEqual(len(icons.titlebar_buttons(dock)), 2,
+                         "Qt did not build the two title buttons")
+        for button in icons.titlebar_buttons(dock):
+            name = str(button.objectName())
+            self.assertFalse(button.icon().isNull(),
+                             "%s is null without the old properties: the sheet is wrong again" % name)
+            self.assertEqual(_pixmap_ink(button.icon().pixmap(14, 14)), 0,
+                             "%s holds a theme glyph nobody armed" % name)
+            self.assertEqual(_GrabProbe(button).count(ink), 0,
+                             "%s drew theme ink unarmed: %s"
+                             % (name, _GrabProbe(button).summary(ink)))
+            self.assertFalse(icons.is_armed(button), name)
+        style = self.app.style()
+        self.assertNotIn("atreeviewer", type(style).__module__, type(style))
+        for standard in (QStyle.StandardPixmap.SP_TitleBarCloseButton,
+                         QStyle.StandardPixmap.SP_TitleBarNormalButton):
+            self.assertEqual(_pixmap_ink(style.standardIcon(standard).pixmap(14, 14)), 0,
+                             "the style started answering a theme glyph: %s" % standard)
+
+    def test_an_unarmed_dock_under_the_old_properties_loses_the_corner(self):
+        """The revert control: put the trick back where the fix does not reach, and it is invisible.
+
+        A dock the ui does not arm, under the two ``none`` properties the theme used to carry, is
+        exactly the reported defect: ``QStyleSheetStyle`` answers the properties itself and never
+        asks the style below it, so both buttons hold a null icon, their size hint collapses to
+        18x4 and the corner paints nothing but the title bar (``cache/p16_probe3.log``).  Arming
+        that same dock under that same sheet is the GREEN half, which is the half a stylesheet edit
+        on its own never delivered -- and it is why the committed ``TabPanel`` keeps its glyph even
+        with these properties re-applied (``cache/p16_arm9.log``).
+        """
+        self._sheet(self.OLD_TITLEBAR)
+        dock = QDockWidget("unarmed", self.window)
+        dock.setWidget(QLabel("content"))
+        dock.setFeatures(QDockWidget.DockWidgetClosable | QDockWidget.DockWidgetFloatable)
+        dock.resize(420, 260)
+        dock.show()
+        _pump(3)
+        self.addCleanup(_destroy, dock)
+        ink = theme_module.PALETTE["fg"]
+        self.assertEqual([str(button.objectName()) for button in icons.titlebar_buttons(dock)],
+                         [icons.CLOSE_BUTTON_NAME, icons.FLOAT_BUTTON_NAME])
+        for button in icons.titlebar_buttons(dock):
+            name = str(button.objectName())
+            self.assertTrue(button.icon().isNull(), "%s kept an icon under : none" % name)
+            self.assertLess(button.height(), 10,
+                            "%s stayed %dx%d" % (name, button.width(), button.height()))
+            self.assertEqual(_GrabProbe(button).count(ink), 0,
+                             "%s still drew: %s" % (name, _GrabProbe(button).summary(ink)))
+        self.assertEqual(icons.arm_titlebar(dock), 2)
+        _pump(2)
+        for button in icons.titlebar_buttons(dock):
+            name = str(button.objectName())
+            self.assertFalse(button.icon().isNull(),
+                             "%s stayed empty after arming" % name)
+            self.assertTrue(icons.is_armed(button), name)
+            self.assertGreaterEqual(button.height(), 10,
+                                    "%s stayed %dx%d after arming"
+                                    % (name, button.width(), button.height()))
+            probe = _GrabProbe(button)
+            self.assertGreaterEqual(probe.count(ink), 8,
+                                    "%s stayed invisible after arming: %s"
+                                    % (name, probe.summary(ink)))
+
+    def test_the_glyph_survives_a_float(self):
+        """Floating is the state that wipes a one-time icon, and the guard is what keeps it.
+
+        ``QDockWidget`` re-reads its style's title pixmaps inside ``setFloating``, after the last
+        event the dock itself is handed, so arming from ``TabPanel.event()`` loses that race: a
+        dock armed once and floated came back with 0 ink pixels on both buttons (row C of
+        ``cache/p16_arm5.log``; widening the dock-level event list to ParentChange and
+        LayoutRequest changed nothing, row A).  :func:`arm_titlebar` therefore leaves a filter on
+        each button that re-puts the glyph before it paints.  That filter has to be able to say
+        "already armed" cheaply, because ``setIcon`` posts an ``update``: the test is on
+        ``QIcon.cacheKey()``, since PySide6 compares a ``QIcon`` by wrapper identity, which is true
+        of nothing and would turn the paint hook into a repaint loop.
+
+        The gate is therefore the painted corner, which is what the user sees, and not the resting
+        ``icon()``: after a float the button can still hold the pixmap Qt wrote while the button has
+        not been drawn since, and the first draw is where the guard puts the theme's glyph back.
+        """
+        panel = self._panel()
+        ink = theme_module.PALETTE["fg"]
+        panel.setFloating(True)
+        _pump(3)
+        for name in (icons.CLOSE_BUTTON_NAME, icons.FLOAT_BUTTON_NAME):
+            button = _dock_button(panel, name)
+            self.assertIsNotNone(button, "%s vanished with the float" % name)
+            probe = _GrabProbe(button)
+            self.assertGreaterEqual(probe.count(ink), 8,
+                                    "%s painted the platform glyph: %s" % (name, probe.summary(ink)))
+            self.assertLess(probe.count(ink), probe.width * probe.height,
+                            "%s painted a filled box: %s" % (name, probe.summary(ink)))
+        panel.setFloating(False)
+        _pump(3)
+        back = _dock_button(panel, icons.CLOSE_BUTTON_NAME)
+        self.assertIsNotNone(back, "the dock came back without its title button")
+        self.assertGreaterEqual(_GrabProbe(back).count(ink), 8,
+                                "un-floating lost the glyph: %s" % back.size())
+        self.assertTrue(icons.is_armed(back), "the docked corner is not the armed glyph")
+
+    def test_the_drawn_glyph_survives_a_repolish_and_the_old_trick(self):
+        """The corner is armed, not asked for: re-polishing cannot take it back.
+
+        An icon set on a button once used to be wiped by the next polish, which is what the sheet
+        re-asking its style on every theme change did to the corner (``cache/p16_probe3.log``:
+        ``null=True``, geometry back to 18x4).  Arming after the event is what the fix is built on,
+        and the second half of this case is the proof it works through the *reason* the corner went
+        missing: the two ``none`` properties are re-applied to the live app, and the panel keeps the
+        theme's glyph, because the dock re-puts it there instead of asking the sheet (measured in
+        the ``: none applied`` row of ``cache/p16_arm9.log``).
+        """
+        panel = self._panel()
+        before = _dock_button(panel, icons.CLOSE_BUTTON_NAME)
+        self.assertIsNotNone(before)
+        ink = theme_module.PALETTE["fg"]
+        baseline = _GrabProbe(before).count(ink)
+        self.assertGreaterEqual(baseline, 8, before.size())
+        self.app.setStyleSheet(theme_module.build_qss() + " QWidget { margin: 0px; }")
+        _pump(4)
+        after = _dock_button(panel, icons.CLOSE_BUTTON_NAME)
+        self.assertIsNotNone(after, "the re-polish destroyed the title button")
+        self.assertIs(after, before, "Qt rebuilt the button, so the comparison moved")
+        self.assertGreaterEqual(_GrabProbe(after).count(ink), baseline,
+                                "the glyph shrank across the polish")
+        self.assertTrue(icons.is_armed(after), "the re-polish moved the icon")
+        self._sheet(self.OLD_TITLEBAR)
+        _pump(4)
+        self.assertTrue(icons.is_armed(after), "the old properties took the glyph back")
+        self.assertGreaterEqual(_GrabProbe(after).count(ink), baseline,
+                                "the old properties hid the corner again")
+        self.assertGreaterEqual(after.height(), 10, "%dx%d" % (after.width(), after.height()))
+
+
+class _EvidenceFacade(object):
+    """A frame door that declares CONTRACT.md 10.32's ``pixel_evidence`` keyword.
+
+    Every call is recorded as ``(door, width, height, evidence)``, which is what lets a case
+    count frames, name the route the tab chose and read whether evidence was asked for -- the
+    three claims the ruling makes about the pump.  The reply deliberately carries no ``pixels``
+    block when evidence is off: that is the shape dev4's controller answers with, and it is the
+    shape that used to send the tab chasing ``stats()`` on every tick.
+    """
+
+    def __init__(self, *, ms: float = 3.5) -> None:
+        self.ms = float(ms)
+        self.calls: List[tuple] = []
+        self.stats_calls = 0
+
+    def render_to_target(self, width: int, height: int, *,
+                         pixel_evidence: bool = True) -> dict:
+        self.calls.append(("render_to_target", int(width), int(height),
+                           bool(pixel_evidence)))
+        return self._reply(width, height, pixel_evidence)
+
+    def render(self, width: int, height: int) -> dict:
+        self.calls.append(("render", int(width), int(height), None))
+        return self._reply(width, height, True)
+
+    def _reply(self, width: int, height: int, evidence: bool) -> dict:
+        payload = {"ms": self.ms, "width": int(width), "height": int(height),
+                   "asset": "C:/data/a.atree", "pixels": {}}
+        if evidence:
+            payload["pixels"] = {"width": int(width), "height": int(height),
+                                 "covered_pixels": 42, "coverage": 0.5}
+        return payload
+
+    def stats(self) -> dict:
+        self.stats_calls += 1
+        return {"pixels": {"covered_pixels": 99, "coverage": 0.9}}
+
+
+class _KwargsFacade(_EvidenceFacade):
+    """The same keyword reached through ``**extra`` instead of a named parameter."""
+
+    def render_to_target(self, width: int, height: int, **extra) -> dict:
+        self.calls.append(("render_to_target", int(width), int(height),
+                           bool(extra.get("pixel_evidence", True))))
+        return self._reply(width, height, "pixel_evidence" not in extra
+                           or bool(extra["pixel_evidence"]))
+
+
+class _BlindFacade(_EvidenceFacade):
+    """A frame door that does not know the keyword yet: today's merged controller.
+
+    The capability probe exists for this shape.  :func:`facade_attempt` swallows the
+    ``TypeError`` an unknown keyword raises, so passing it blindly would move the tab from
+    ``render_to_target`` onto ``render`` -- a different frame path, chosen because of a keyword
+    nobody honored.  The doubles the rest of this file uses have this same signature.
+    """
+
+    def render_to_target(self, width: int, height: int) -> dict:
+        self.calls.append(("render_to_target", int(width), int(height), None))
+        return self._reply(width, height, True)
+
+
+class TestInteractiveFrameEvidence(unittest.TestCase):
+    """CONTRACT.md 10.32: an interactive frame is presented, not measured.
+
+    The pump is the frame path a user feels, so it asks the controller's documented door once
+    per frame and says "no evidence" while it does.  Pixel evidence has exactly one entry point
+    left, :meth:`ViewportTab.last_pixels`, and a door that has not declared the keyword must
+    keep the route it has.  Fake doors only: no window, no GPU, no asset file.
+    """
+
+    def setUp(self):
+        self.app = _app()
+
+    def _tab(self, facade) -> ViewportTab:
+        tab = ViewportTab(controller=facade)
+        self.addCleanup(_destroy, tab)
+        tab.resize(320, 240)
+        return tab
+
+    def _frames(self, tab: ViewportTab, count: int) -> int:
+        """Drive ``count`` pump ticks, one interaction each.
+
+        :meth:`ViewportTab.step` runs the tick body directly, and the tick body is the idle
+        gate: one pending request is one frame.  Marking dirty per tick is what a drag does
+        from the outside, so this asks for ``count`` frames instead of counting the one the
+        tab was already owed.
+        """
+        for _ in range(int(count)):
+            tab.mark_dirty()
+            tab.step(1)
+        return tab._frame_count
+
+    def test_the_pump_asks_once_per_frame_without_evidence(self):
+        facade = _EvidenceFacade()
+        tab = self._tab(facade)
+        self.assertEqual(self._frames(tab, 3), 3, facade.calls)
+        doors = [call for call in facade.calls if call[0] != "render"]
+        self.assertEqual(len(facade.calls), 3, facade.calls)
+        self.assertEqual(len(doors), 3, facade.calls)
+        self.assertTrue(all(call[0] == "render_to_target" for call in facade.calls),
+                        "the pump left the documented door: %r" % (facade.calls,))
+        self.assertTrue(all(call[3] is False for call in facade.calls),
+                        "an interactive frame asked for evidence: %r" % (facade.calls,))
+        self.assertEqual(tab.frame_source(), "render_to_target", tab.snapshot())
+        self.assertEqual(tab.snapshot()["frames"], 3, tab.snapshot())
+
+    def test_no_stats_call_lands_on_the_frame_path(self):
+        """A reply that says "no evidence" must not send the tab asking for any.
+
+        ``stats()`` is a full controller status report -- backends, camera, metrics, counters.
+        It is the right answer for a canvas draw that returns a bare number and has no block by
+        contract, and it is the wrong thing to chase on every tick because a dict came back
+        without one.
+        """
+        facade = _EvidenceFacade()
+        tab = self._tab(facade)
+        self.assertEqual(self._frames(tab, 4), 4, facade.calls)
+        self.assertEqual(facade.stats_calls, 0, facade.calls)
+        self.assertEqual(tab.last_pixels().get("covered_pixels"), 42, tab.snapshot())
+
+    def test_last_pixels_is_the_only_forced_evidence_entry(self):
+        facade = _EvidenceFacade()
+        tab = self._tab(facade)
+        self.assertEqual(self._frames(tab, 2), 2, facade.calls)
+        self.assertEqual(len(facade.calls), 2, facade.calls)
+        pixels = tab.last_pixels()
+        self.assertEqual(len(facade.calls), 3, facade.calls)
+        self.assertEqual(facade.calls[-1][0], "render_to_target", facade.calls)
+        self.assertTrue(facade.calls[-1][3], "the forced entry did not ask for evidence")
+        self.assertEqual(pixels.get("covered_pixels"), 42, pixels)
+        # Held afterwards: a second reader of the same frame costs no second GPU submit.
+        again = tab.last_pixels()
+        self.assertEqual(len(facade.calls), 3, facade.calls)
+        self.assertEqual(again.get("covered_pixels"), 42, again)
+
+    def test_a_door_without_the_keyword_keeps_the_documented_route(self):
+        """The capability gate, in both shapes of the same answer.
+
+        A door with a fixed signature is called exactly as before -- no keyword, same door --
+        and a door that takes ``**extra`` is told evidence is off.  Neither one ever falls
+        through to ``render``, which is the route change the blind call would have caused.
+        """
+        for factory in (_BlindFacade, _KwargsFacade):
+            facade = factory()
+            tab = self._tab(facade)
+            self.assertEqual(self._frames(tab, 2), 2, facade.calls)
+            self.assertEqual([call[0] for call in facade.calls],
+                             ["render_to_target", "render_to_target"],
+                             "%s moved the tab off the door" % factory.__name__)
+            if factory is _BlindFacade:
+                self.assertTrue(all(call[3] is None for call in facade.calls), facade.calls)
+            else:
+                self.assertTrue(all(call[3] is False for call in facade.calls), facade.calls)
+            self.assertEqual(tab.frame_source(), "render_to_target", factory.__name__)
+
+    def test_one_frame_is_read_back_from_the_gpu_once(self):
+        """The bitmap route's readback is memoized per frame, and not reused across draws.
+
+        ``_blit_bitmap`` already refuses to push the same frame twice; what it could not
+        prevent was two *different* readers in one tick each downloading the same texture.  The
+        export path is the one caller that must not accept a held array -- it has just drawn a
+        frame this tab does not count -- so ``reuse=False`` is asserted as a second read.
+        Nothing is shown here, so no canvas is mounted and the pump itself never reads: every
+        count below belongs to an explicit caller, which is what makes the delta meaningful.
+        """
+        renderer = _PixelRenderer()
+        tab = self._tab(_EvidenceFacade())
+        tab._renderer = renderer
+        self.assertEqual(self._frames(tab, 1), 1, renderer.read_count)
+        self.assertEqual(renderer.read_count, 0, renderer.read_count)
+        first = tab._readback_array()
+        self.assertIsNotNone(first, tab.snapshot())
+        self.assertEqual(renderer.read_count, 1, renderer.read_count)
+        self.assertIs(tab._readback_array(), first, "the second reader re-downloaded the frame")
+        self.assertEqual(renderer.read_count, 1, renderer.read_count)
+        self.assertEqual(self._frames(tab, 1), 2, renderer.read_count)
+        second = tab._readback_array()
+        self.assertIsNot(second, first, "a new frame reused the held array")
+        self.assertEqual(renderer.read_count, 2, renderer.read_count)
+        self.assertIsNot(tab._readback_array(reuse=False), first,
+                         "an export accepted the held array")
+        self.assertEqual(renderer.read_count, 3, renderer.read_count)
+        tab.dispose()
+        self.assertIsNone(tab._readback_memo, "a disposed tab still holds a frame")
 
 
 class _TimedResult(unittest.TextTestResult):
