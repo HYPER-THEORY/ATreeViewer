@@ -1861,7 +1861,13 @@ class TestRealAssetLaunch(unittest.TestCase):
         # The reply itself is the source of the sentence above: ``asset`` is the session
         # state dev4 publishes, and ``None`` is the only value that means "nothing loaded".
         self.assertIsNone(snap["frame"].get("asset"), snap)
-        assert_gradient_rows(self, snap["pixels"], "untouched window")
+        # 10.32: the pump presents, it does not measure, so the snapshot's pixel tail is empty for
+        # an interactive frame.  The gate below still wants the bytes, so it asks for them through
+        # the one door that gets them: ``last_pixels`` is the reporter's ask (``pixel_evidence``
+        # True on the frame door), which is the same route a real pixel report takes.  The frame
+        # count and the presentation above are what say a frame landed; this is what says what
+        # landed was requirement 4.3's gradient and not a flat fill.
+        assert_gradient_rows(self, tab.last_pixels(), "untouched window")
         messages = list(window.status_messages())
         joined = " | ".join(messages)
         self.assertNotIn(status_text.RENDER_FAILED, joined, messages)
@@ -3174,6 +3180,54 @@ class TestCanvasPresentation(unittest.TestCase):
         self.assertIn("no uint8 pixel readback", tab.canvas_note(),
                       tab.canvas_note())
 
+    def test_the_pump_enters_the_blit_once_per_frame(self):
+        """No frame is handed to the presentation path twice (CONTRACT.md 10.32).
+
+        ``_apply_frame`` feeds the bitmap context on the way out of every draw, and ``_draw`` used
+        to call the same method again on the way back.  Nothing was *pushed* twice: the second entry
+        returned on the already-blitted guard inside :meth:`_blit_bitmap`, which is what the gate
+        above keeps honest, so the live drag's 252 entries over 126 frames were 126 real pushes and
+        126 early returns (measured: ``cache/r2_blit_cost.log`` -- 400 ticks cost the same with the
+        guard and without it).  This case still counts entries rather than pushes, because the
+        counters are what the phase-16 evidence story reads and a pump that asks twice per frame
+        makes them mean less than they say.  Re-installing the unconditional second call is the
+        control that turns it red (``cache/r2_controls.log``: ``[1, 1, 2, 2, 3, 3, 4, 4] !=
+        [1, 2, 3, 4]``), and the push count asserted below is what shows no presentation semantic
+        moved with it.
+        """
+        import numpy as np
+        context = _FakeBitmapContext()
+        canvas = _FakeCanvas(bitmap_context=context)
+        renderer = _CanvasRenderer(pixels=np.zeros((6, 8, 4), dtype="uint8"))
+        tab = ViewportTab()
+        self.tab = tab
+        tab.set_renderer(renderer)
+        tab.attach_canvas(canvas)
+        self.assertEqual(tab.canvas_route(), "bitmap", tab.canvas_note())
+        entries: list = []
+        original = tab._blit_bitmap
+
+        def counted():
+            entries.append(int(tab.frame_count()))
+            return original()
+
+        tab._blit_bitmap = counted
+        for _ in range(4):
+            tab.mark_dirty()
+            tab.step(1)
+        frames = tab.frame_count()
+        presented = tab.presented_frames()
+        self.assertGreaterEqual(frames, 4, tab.snapshot())
+        # The semantics this case must not disturb: one push per frame, one presentation per frame.
+        self.assertEqual(len(context.bitmaps), frames, context.bitmaps)
+        self.assertEqual(presented, frames, tab.snapshot())
+        # And the economy: no frame is entered twice, and the entries never outrun the frames by
+        # more than the single route-deciding frame the pump can produce.  A per-frame double blit
+        # sits at 2 * frames, which fails both assertions below.
+        self.assertEqual(sorted(entries), list(range(1, frames + 1)), entries)
+        self.assertLessEqual(len(entries), presented + 1,
+                             "blit entries %r against %r presentations" % (len(entries), presented))
+
     def test_a_context_that_refuses_the_image_is_reported_not_retried(self):
         import numpy as np
         context = _FakeBitmapContext()
@@ -3867,7 +3921,11 @@ def child_loaded_session(asset: str = "") -> int:
     print("empty_note", (tab.idle_note() or "none") if tab is not None else "no tab")
     if tab is not None:
         early = tab.snapshot()
-        early_pixels = early.get("pixels") or {}
+        # CONTRACT.md 10.32: an interactive frame carries no pixel block, so the snapshot tail
+        # below is {} on a healthy build.  The empty-session gradient is still the evidence the
+        # parent gates, so it is *asked* for here through the reporter's door rather than read
+        # off the pump; the frame itself is reported by ``empty_frames``/``empty_presented``.
+        early_pixels = tab.last_pixels() or {}
         print("empty_asset", _asset_text(early.get("frame")))
         print("empty_pixels_top", _row_text(early_pixels.get("top_row_rgb")))
         print("empty_pixels_bottom", _row_text(early_pixels.get("bottom_row_rgb")))
@@ -3942,7 +4000,11 @@ def child_loaded_session(asset: str = "") -> int:
         print("target_frames_total", int(totals.get("frames") or 0))
         print("target_idle_note", (tab.idle_note() or "none").replace("\n", " ")[:80])
         print("target_asset", _asset_text(totals.get("frame")))
-        block = totals.get("pixels") or {}
+        # The 10.22 picture, asked for through the reporter's door: with the pump no longer
+        # measuring its frames (CONTRACT.md 10.32) ``totals["pixels"]`` would be {} here and the
+        # parent's gradient gate would be reading a switch instead of a picture.  This ask costs
+        # one entry into the frame door and changes nothing the counters above record.
+        block = tab.last_pixels() or {}
         print("target_pixels_top", _row_text(block.get("top_row_rgb")))
         print("target_pixels_bottom", _row_text(block.get("bottom_row_rgb")))
         physical = tab.physical_size()
@@ -4015,7 +4077,11 @@ def child_loaded_session(asset: str = "") -> int:
         print("presented_shape",
               "x".join(str(int(d)) for d in snap["presented_shape"]) or "none")
         print("size", "%ix%i" % tuple(int(d) for d in snap["size"]))
-        print("pixels", _clean_pixels(snap["pixels"]))
+        # The loaded frame's bytes, through the reporter's door rather than off the pump: 10.32
+        # took the pixel block out of an interactive frame, and this is the one line of this
+        # probe that is *about* pixels.  ``_clean_pixels`` keeps the block printable, so the
+        # parent's content gate sees the same shape it saw before the switch existed.
+        print("pixels", _clean_pixels(tab.last_pixels()))
         # The residue gate: this is the same tab that had to say "no asset loaded" while the
         # session was empty, and the frame below is drawn from a loaded asset with geometry in
         # it, so the sentence has to be gone.  It is printed here rather than inferred from the
