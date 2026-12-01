@@ -135,7 +135,7 @@ always carries a non empty `err`, diagnostics go to stderr and never into stdout
 | `pick` | `[node] [index-or-label]` | choose the representation drawn for a node, no argument restores the default one |
 | `channel` | `[name]` | read or set the visualization channel |
 | `vertex_color` | `<raw\|semantic>` | how the vertex color channel is interpreted |
-| `voxel_backend` | `<boxes\|compute>` | how voxel clusters are drawn |
+| `voxel_backend` | `<hardware\|compute>` | how voxel clusters are drawn |
 | `debug` | `<layer\|all\|none> [on\|off]` | toggle a debug overlay layer |
 | `camera` | `fit\|orbit <dx> <dy>\|pan <dx> <dy>\|zoom <delta>` | drive the orbit camera |
 | `render` | `<width> <height> [png_path]` | draw one frame offscreen and measure the pixels; answers with nothing loaded, and the frame is the background gradient |
@@ -175,7 +175,7 @@ refuses the table for a frame: the reply says `the renderer refused the material
 it was assigned stays silent, because that table itself is fine.
 `vertex_color` picks `raw` or `semantic`
 (`rgb*(0.6, 0.6, 0.15)` with blue carrying the stored alpha), `voxel_backend`
-picks `boxes` or `compute` and `debug` toggles the six overlay layers named in
+picks `hardware` or `compute` and `debug` toggles the six overlay layers named in
 contract section 9.2. Every one of them answers `applied: false` when the active
 renderer cannot honour the request instead of pretending it did, and each reply
 carries the evidence for that answer: `pending` says the request is stored until
@@ -273,13 +273,13 @@ describe 0
 pick
 {"ok": true, "cmd": "pick", "data": {"changed": false, "cluster": 8, "kind": "voxel", "label": "node 1 voxel LOD 0 (0.8000)", "lod_error": 0.8, "node": 1, "selected": [0, 1], "space": "assembly"}, "ms": 0.06, "err": ""}
 channel
-{"ok": true, "cmd": "channel", "data": {"all": ["shade", ...], "available": ["shade", ...], "catalog": [{"available": true, "code": 0, "name": "shade", "reason": "", ...}], "channel": "shade", "debug_layers": ["bvh_box", ...], "exclusive": true, "vertex_color_modes": ["raw", "semantic"], "voxel_backends": ["boxes", "compute"]}, "ms": 0.78, "err": ""}
+{"ok": true, "cmd": "channel", "data": {"all": ["shade", ...], "available": ["shade", ...], "catalog": [{"available": true, "code": 0, "name": "shade", "reason": "", ...}], "channel": "shade", "debug_layers": ["bvh_box", ...], "exclusive": true, "vertex_color_modes": ["raw", "semantic"], "voxel_backends": ["hardware", "compute"]}, "ms": 0.78, "err": ""}
 render 48 48 frame.png
-{"ok": true, "cmd": "render", "data": {"backend": "wgpu", "channel": "shade", "gpu_ms": 77.518, "ms": 77.54, "pixels": {"coverage": 0.10981, "signature": "09417ea9b60a3262", ...}, "renderer": "ViewerRenderer", "voxel_backend": "boxes", ...}, "ms": 2128.04, "err": ""}
+{"ok": true, "cmd": "render", "data": {"backend": "wgpu", "channel": "shade", "gpu_ms": 77.518, "ms": 77.54, "pixels": {"coverage": 0.10981, "signature": "09417ea9b60a3262", ...}, "renderer": "ViewerRenderer", "voxel_backend": "hardware", ...}, "ms": 2128.04, "err": ""}
 vertex_color semantic
 {"ok": true, "cmd": "vertex_color", "data": {"applied": true, "pending": false, "renderer": "ViewerRenderer", "semantic_encoding": "rgb*(0.6,0.6,0.15), blue=stored alpha", "vertex_color": "semantic"}, "ms": 0.24, "err": ""}
 voxel_backend compute
-{"ok": true, "cmd": "voxel_backend", "data": {"applied": true, "default": "boxes", "offered": ["boxes", "compute"], "pending": false, "renderer": "ViewerRenderer", "voxel_backend": "compute"}, "ms": 21.31, "err": ""}
+{"ok": true, "cmd": "voxel_backend", "data": {"applied": true, "default": "hardware", "offered": ["hardware", "compute"], "pending": false, "renderer": "ViewerRenderer", "voxel_backend": "compute"}, "ms": 21.31, "err": ""}
 debug all on
 {"ok": true, "cmd": "debug", "data": {"applied": true, "enabled": true, "layers": {"bvh_box": {"applied": true, ...}, ...}, "pending": false, "renderer": "ViewerRenderer", "state": {"bvh_box": true, ...}, "target": "all", "wired": {"selection": true, "source": true}}, "ms": 0.09, "err": ""}
 stats
@@ -332,7 +332,7 @@ number against the API that answers it.
 | 4.4 | frame cost is visible to the user and rendering stops when the view is static; no minimum frame rate is set | `stats` `render` `camera` | `SyntheticSessionTest.test_documented_acceptance_chain`, `ControllerBehaviourTest.test_frame_surface_reports_measured_numbers`, `ControllerBehaviourTest.test_camera_state_is_composed_from_public_attributes` | delivered | `05_default_channel_hud` `08_idle_stopped` | proven |
 | 4.5 | the full debug overlay set exists and every layer changes the drawn frame | `debug` `render` `select` | `NewVerbTest.test_debug_layer_grammar`, `PixelEvidenceTest.test_debug_layers_change_pixels` | delivered | no frame (reason below) | no frame |
 | 5.1 | material map sampling reaches the drawn channels, so a bound base colour or normal map changes pixels | `material` `channel` `render` | `NewVerbTest.test_material_maps_round_trip`, `PixelEvidenceTest.test_material_maps_sample_into_the_colour_channels` | delivered | `09_material_editor` `09_materials_window` | proven |
-| 5.2 | the visualization channel is switchable, availability follows the asset, and both voxel backends show the same set | `channel` `voxel_backend` `render` | `SyntheticSessionTest.test_channel_availability_follows_the_asset`, `PixelEvidenceTest.test_channels_are_mutually_exclusive`, `PixelEvidenceTest.test_boxes_and_compute_silhouettes_agree` | delivered | `06_channel_*` | proven |
+| 5.2 | the visualization channel is switchable, availability follows the asset, and both voxel backends show the same set | `channel` `voxel_backend` `render` | `SyntheticSessionTest.test_channel_availability_follows_the_asset`, `PixelEvidenceTest.test_channels_are_mutually_exclusive`, `PixelEvidenceTest.test_hardware_and_compute_silhouettes_agree` | delivered | `06_channel_*` | proven |
 | 5.3 | the vertex colour channel can be read raw or as a semantic id | `vertex_color` `channel` `render` | `NewVerbTest.test_vertex_color_modes`, `PixelEvidenceTest.test_vertex_color_modes_are_visible_on_screen` | delivered | `06_channel_vertex_color` | proven |
 | 5.4 | alpha clip and double sided are user state, 0.333 by default, and 0.0 is a value rather than a sentinel | `material` `render` `select` | `NewVerbTest.test_material_double_sided_switch`, `PixelEvidenceTest.test_alpha_clip_discards_fragments` | delivered | `09_material_editor` | proven |
 | 6 | one JSON object per line over stdin and stdout, a documented grammar, and an error reply instead of a traceback | `ping` `help` `quit` `load` `render` | `EnvelopeTest.test_ping_and_preload`, `test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope`, `NewVerbTest.test_grammar_lists_the_new_verbs`, `GrammarErrorTest.test_each_error_path`, `test_cli_empty_session.EmptySessionPostureTest.test_a_machine_without_an_adapter_refuses_the_frame_in_one_line`, `ControllerBehaviourTest.test_command_surface_is_complete` | delivered | no frame (reason below) | no frame |
@@ -1753,7 +1753,7 @@ blocked assertions. What is left is outside files dev4 owns.
 * Everything contract 10 froze on the render side has landed and is measured rather
   than skipped: `set_voxel_backend`, `set_debug_layers` with its source and
   selection, `attach_target` and `detach_target`, and the iterable `MaterialTable`
-  inversion. The boxes and compute silhouettes agree, each of the six overlay layers
+  inversion. The hardware and compute silhouettes agree, each of the six overlay layers
   changes the frame, and `render_to_target` reports measured coverage, so none of
   those verbs is grammar-only coverage any more.
 * Selecting every node of tier A (2361 nodes over 1237 clusters) is still refused by the

@@ -451,10 +451,11 @@ DEBUG_LAYER_NAMES = (
     "voxel_grid_hint",
 )
 
-#: Voxel backends that exist in this build. ``boxes`` is the CPU box expansion
-#: in ``render/voxel.py``; ``compute`` is the screen cell software rasterizer in
+#: Voxel backends that exist in this build. ``hardware`` is the CPU box expansion
+#: in ``render/voxel.py``, drawn by the hardware rasterizer through the standard
+#: triangle pipeline; ``compute`` is the screen cell software rasterizer in
 #: ``render/voxel_compute.py`` and is only listed once that module imports.
-VOXEL_BACKEND_NAMES = ("boxes", "compute")
+VOXEL_BACKEND_NAMES = ("hardware", "compute")
 
 #: The accent colour contract 9.2 gives the selected node labels, as 0..1 floats
 #: so the shader and the overlay can share one value. ``#00E5A0``.
@@ -475,7 +476,7 @@ def voxel_backends() -> list:
     storage write, so a backend that exists in source but cannot run on the
     active adapter is left out rather than offered and failing later.
     """
-    ready = ["boxes"]
+    ready = ["hardware"]
     try:
         from atreeviewer.render import voxel_compute  # noqa: F401
     except Exception:

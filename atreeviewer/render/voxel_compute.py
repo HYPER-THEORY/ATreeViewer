@@ -4,7 +4,7 @@ Contract 9.2 asks for a GPU per pixel voxel raster with one screen cell per
 pixel, a cell buffer that is only rebuilt on resize, basic cluster level culling
 and an indirect draw. This module owns all four, and it is the whole of the
 "compute" backend: ``render/voxel.py`` keeps producing the box mesh for the
-default path and nothing in the box path changes when this one is selected.
+hardware path and nothing in the hardware path changes when this one is selected.
 
 Structure of one frame, with the resolve drawn inside the render pass the
 renderer already begins so voxels share the mesh depth buffer:
@@ -14,7 +14,7 @@ renderer already begins so voxels share the mesh depth buffer:
    atomicMax wins and a freshly zeroed buffer loses to everything. That is what
    lets the per frame reset be a clear instead of an upload.
 2. one compute dispatch per visible (cluster, material range), each reusing the
-   ``DrawParams`` bind group and the material bind group the box path already
+   ``DrawParams`` bind group and the material bind group the hardware path already
    built for the same range. That reuse is the consistency guarantee: identical
    transform, identical material, identical channel dispatch source.
 3. a one thread compute pass that publishes the indirect draw arguments from the
@@ -40,8 +40,8 @@ from .voxel import INDICES_PER_VOXEL  # noqa: F401  (single source, see below)
 
 # ``INDICES_PER_VOXEL`` is re-exported from ``render/voxel.py``, where it is derived
 # from the box template. It used to be restated here as a literal 36, so editing the
-# box mesh could leave this backend counting a different element size than the box
-# path produces. A material range is expressed in indices, and
+# box mesh could leave this backend counting a different element size than the
+# hardware path produces. A material range is expressed in indices, and
 # :meth:`VoxelComputeRaster.job_for` divides by that count to find the voxels in it.
 
 #: Workgroup size of the raster dispatch, matching ``@workgroup_size`` in
@@ -426,9 +426,9 @@ class VoxelComputeRaster:
     # -- jobs ---------------------------------------------------------------
 
     def job_for(self, draw: Any) -> Optional[VoxelJob]:
-        """Build and cache the raster job that mirrors one box ``_Draw``.
+        """Build and cache the raster job that mirrors one hardware path ``_Draw``.
 
-        ``draw`` carries the params and material bind groups the box path built for
+        ``draw`` carries the params and material bind groups the hardware path built for
         the same range, so the compute pass shades with the identical ``DrawParams``
         and ``Material`` records. The job is stored on the draw itself, not in a dict
         keyed by ``id(draw)``: the renderer releases those bind groups whenever the

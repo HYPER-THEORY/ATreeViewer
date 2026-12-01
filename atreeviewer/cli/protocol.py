@@ -30,7 +30,7 @@ COMMANDS: Tuple[Tuple[str, str, str], ...] = (
     ("pick", "[node] [index-or-label]", "choose the representation drawn for a node, no argument restores the default one"),
     ("channel", "[name]", "read or set the visualization channel"),
     ("vertex_color", "<raw|semantic>", "how the vertex color channel is interpreted"),
-    ("voxel_backend", "<boxes|compute>", "how voxel clusters are drawn"),
+    ("voxel_backend", "<hardware|compute>", "how voxel clusters are drawn"),
     ("debug", "<layer|all|none> [on|off]", "toggle a debug overlay layer"),
     ("camera", "fit|orbit <dx> <dy>|pan <dx> <dy>|zoom <delta>", "drive the orbit camera"),
     ("render", "<width> <height> [png_path]", "draw one frame offscreen and measure the pixels; answers with nothing loaded, and the frame is the background gradient"),
@@ -52,7 +52,7 @@ KINDS = ("mesh", "voxel")
 
 # Contract section 9.2: three independent toggles that the renderer must honour.
 COLOR_MODES = ("raw", "semantic")
-VOXEL_BACKENDS = ("boxes", "compute")
+VOXEL_BACKENDS = ("hardware", "compute")
 DEBUG_LAYERS = ("bvh_box", "lod_sphere", "cluster_bounds", "mip_label", "selection_hull", "voxel_grid_hint")
 
 CHANNELS = (

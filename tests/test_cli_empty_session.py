@@ -97,7 +97,7 @@ DATA_LINES = (
     "pick 0",
     "channel shade",
     "vertex_color raw",
-    "voxel_backend boxes",
+    "voxel_backend hardware",
     "debug all on",
     "camera fit",
     "material list",

@@ -553,7 +553,7 @@ class OverlayGeometryTest(unittest.TestCase):
                 source=self.table,
                 channel="shade",
                 mip=1,
-                backend="boxes",
+                backend="hardware",
                 world_aabb=renderer_module.world_aabb,
             )
             # A layer may only complain about itself, and only selection_hull has a
@@ -749,7 +749,7 @@ class OverlayGeometryTest(unittest.TestCase):
         self.assertLessEqual(len(text), 255)
         self.assertIn("ch base_color mip 3 vox compute", text.splitlines()[0])
         self.assertIn("debug bvh_box,mip_label", text.splitlines()[1])
-        none = status_text("shade", 0, "boxes", {name: False for name in LAYER_NAMES})
+        none = status_text("shade", 0, "hardware", {name: False for name in LAYER_NAMES})
         self.assertIn("debug none", none)
 
     def test_shader_and_abi_constants(self):
@@ -789,7 +789,7 @@ class DebugOverlayPixelTest(unittest.TestCase):
         renderer.set_debug_selection([])
         renderer.set_debug_source(_STATE["node_table"])
         renderer.set_channel("shade")
-        renderer.set_voxel_backend("boxes")
+        renderer.set_voxel_backend("hardware")
         renderer.set_background_enabled(False)
         renderer.resize(WIDTH, HEIGHT)
         renderer.set_camera(*_STATE["camera"])
@@ -996,17 +996,17 @@ class DebugOverlayPixelTest(unittest.TestCase):
     def test_voxel_backend_does_not_move_the_overlay(self):
         renderer = self.renderer
         renderer.set_debug_layers(LAYER_NAMES)
-        renderer.set_voxel_backend("boxes")
+        renderer.set_voxel_backend("hardware")
         renderer.render()
-        boxes = renderer.read_pixels()
+        hardware = renderer.read_pixels()
         renderer.set_voxel_backend("compute")
         renderer.render()
         compute = renderer.read_pixels()
-        first = _overlay_mask(boxes, self.plain)
+        first = _overlay_mask(hardware, self.plain)
         second = _overlay_mask(compute, self.plain)
         ratio = _iou(first, second)
         print(
-            "overlay backend independence: boxes %d px, compute %d px, iou %.4f"
+            "overlay backend independence: hardware %d px, compute %d px, iou %.4f"
             % (int(np.count_nonzero(first)), int(np.count_nonzero(second)), ratio)
         )
         self.assertGreater(ratio, 0.95, "the overlay moved with the voxel backend")

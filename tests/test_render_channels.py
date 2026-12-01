@@ -918,12 +918,12 @@ class RenderChannelTest(unittest.TestCase):
         """The UI builds its toggles from these, so they must be honest lists."""
         backends = channels.voxel_backends()
         self.assertIsInstance(backends, list)
-        self.assertIn("boxes", backends)
-        self.assertEqual(backends[0], "boxes", "boxes must stay the advertised default")
+        self.assertIn("hardware", backends)
+        self.assertEqual(backends[0], "hardware", "hardware must stay the advertised default")
         for name in backends:
             self.assertTrue(name.isascii() and name, "backend name is not usable")
         for name in backends:
-            if name == "boxes":
+            if name == "hardware":
                 continue
             self.assertTrue(
                 os.path.isfile(
@@ -2635,7 +2635,7 @@ class FirstFrameStateTest(unittest.TestCase):
         state = renderer.stats()
         self.assertEqual(state["channel"], "shade")
         self.assertEqual(state["vertex_color_mode"], "raw")
-        self.assertEqual(state["voxel_backend"], "boxes")
+        self.assertEqual(state["voxel_backend"], "hardware")
         self.assertTrue(state["frame_pending"])
 
 
@@ -2740,20 +2740,20 @@ class BackgroundRecordCostTest(unittest.TestCase):
     noise is the half-split floor of the same run; 1280x800 then 800x500)::
 
         scene  backend  channel       on      off    delta    noise
-        empty  boxes    shade       0.135   0.123  +0.011   0.022
-        empty  boxes    base_color  0.130   0.109  +0.021   0.006
+        empty  hardware shade       0.135   0.123  +0.011   0.022
+        empty  hardware base_color  0.130   0.109  +0.021   0.006
         empty  compute  shade       0.148   0.120  +0.028   0.035
         empty  compute  base_color  0.132   0.121  +0.011   0.012
-        asset  boxes    shade       0.611   0.574  +0.037   0.182
-        asset  boxes    base_color  0.424   0.408  +0.016   0.127
+        asset  hardware shade       0.611   0.574  +0.037   0.182
+        asset  hardware base_color  0.424   0.408  +0.016   0.127
         asset  compute  shade       2.412   2.217  +0.195   0.373
         asset  compute  base_color  2.273   2.261  +0.012   0.282
-        empty  boxes    shade       0.124   0.106  +0.018   0.013
-        empty  boxes    base_color  0.130   0.116  +0.014   0.013
+        empty  hardware shade       0.124   0.106  +0.018   0.013
+        empty  hardware base_color  0.130   0.116  +0.014   0.013
         empty  compute  shade       0.128   0.118  +0.010   0.010
         empty  compute  base_color  0.139   0.122  +0.017   0.014
-        asset  boxes    shade       0.416   0.412  +0.004   0.009
-        asset  boxes    base_color  0.431   0.503  -0.072   0.387
+        asset  hardware shade       0.416   0.412  +0.004   0.009
+        asset  hardware base_color  0.431   0.503  -0.072   0.387
         asset  compute  shade       2.460   3.003  -0.544   1.211
         asset  compute  base_color  2.057   2.070  -0.013   0.134
 
@@ -3577,7 +3577,7 @@ class RenderTargetLifecycleTest(unittest.TestCase):
         renderer.set_channel("shade")
         renderer.set_camera(*_STATE["cube_camera"])
         renderer.set_materials(_STATE["default_materials"])
-        renderer.set_voxel_backend("boxes")
+        renderer.set_voxel_backend("hardware")
         renderer.set_items([_STATE["cube_item"]])
 
     def _detach(self):
@@ -3599,7 +3599,7 @@ class RenderTargetLifecycleTest(unittest.TestCase):
         renderer.set_channel("shade")
         renderer.set_camera(*_STATE["cube_camera"])
         renderer.set_materials(_STATE["default_materials"])
-        renderer.set_voxel_backend("boxes")
+        renderer.set_voxel_backend("hardware")
         renderer.set_items([])
         self.assertEqual(
             renderer.stats()["draws"], 0, "the empty session still queued draw records")
