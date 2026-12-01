@@ -42,9 +42,9 @@ from PySide6.QtWidgets import (
 from .dock_manager import DockManager, LAYOUT_MODES, ascii_slug
 from .facade import (
     FakeController, assets_dir, async_load_pending, await_async_load,
-    boundary_shape_note, controller_target, facade_call, representation_items,
-    reset_boundary_shape_note, start_async_load, supports_async_load,
-    wrap_controller,
+    boundary_shape_note, controller_target, facade_call, facade_value,
+    representation_items, reset_boundary_shape_note, start_async_load,
+    supports_async_load, wrap_controller,
 )
 from .hierarchy_graph import HierarchyGraphTab
 from .material_editor import MaterialEditorTab
@@ -352,14 +352,24 @@ class MainWindow(QMainWindow):
             self.action_continuous.blockSignals(False)
 
     def _render_options(self, key: str, tab: Any):
-        """(names, current, layer_state) for one submenu, all controller-fed."""
+        """(names, current, layer_state) for one submenu, all controller-fed.
+
+        The vertex-color sub-mode used to come out of ``tab.controls``; that
+        dropdown is off the corner now (:meth:`ViewportTab._force_semantic_color_mode`
+        pins it to ``semantic``), so this menu reads it straight from the
+        facade.  A user who still wants the raw lane gets it here, not from
+        the HUD.
+        """
         values = tab.controls.values()
         if key == "channel":
             return tab.available_channels(), tab.channel(), {}
         if key == "backend":
             return _menu_items(values.get("backends")), values.get("backend"), {}
         if key == "color":
-            return _menu_items(values.get("color_modes")), values.get("color_mode"), {}
+            facade = self._controller
+            modes = facade_value(facade, ("color_modes", "vertex_color_modes")) or []
+            current = facade_value(facade, ("color_mode", "vertex_color_mode")) or ""
+            return _menu_items(modes), str(current), {}
         return values.get("layer_names") or [], "", values.get("layers") or {}
 
     def render_menu_state(self) -> Dict[str, Any]:

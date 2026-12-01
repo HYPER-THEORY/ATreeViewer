@@ -1,9 +1,10 @@
 """Corner overlay widget for the viewport.
 
-The brief requires the render time and the active visualization channel to sit in
-the top right corner.  Drawing them with Qt widgets instead of GPU text keeps the
-rectangular minimalist look, avoids a font atlas in the renderer, and makes the
-text assertable from tests.
+The brief requires the render time to sit in the top right corner; the channel
+dropdown, the voxel backend switch and the debug-layers popup share the card so
+the user picks everything from one place.  Drawing the labels with Qt widgets
+instead of GPU text keeps the rectangular minimalist look, avoids a font atlas
+in the renderer, and makes the text assertable from tests.
 
 :class:`StatusOverlay` parents itself into a host widget and floats above it,
 following every resize.
@@ -19,10 +20,10 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, List, Optional, Sequence
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QTimer, Qt
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QTimer, Qt
+from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QLabel, QMenu, QSizePolicy, QToolButton,
+    QComboBox, QLabel, QMenu, QSizePolicy, QToolButton,
     QVBoxLayout, QWidget,
 )
 
@@ -45,6 +46,21 @@ _BOX_INSET = 4
 
 #: Width of the strip reserved on the right of a control for its drop-down indicator.
 ARROW_RESERVE = 16
+
+#: Minimum pixel height every row of the control stack shares.  The channel,
+#: backend and debug-layers widgets sit side by side in the same column, so a
+#: pixel-per-row mismatch is what makes the corner look uneven.  22 px is the
+#: sizeHint of a Consolas-9 combo plus the 1 px border the sheet adds, pinned
+#: here so a change to the font fallback cannot silently reflow the stack.
+CONTROL_HEIGHT = 22
+
+#: Widget-relative column where every row of the control stack starts its
+#: label.  ``QStyleSheetStyle`` does not delegate ``QToolButton`` icon spacing,
+#: so a native tool button parks its text near column 32 while the combo's
+#: ``CE_ComboBoxLabel`` puts the dropdown's text near column 5.  The
+#: :class:`_HudMenuButton` below paints its own label at this column, which is
+#: the same column the two combos already use, so the three rows line up.
+CONTROL_TEXT_COLUMN = 5
 
 #: How far left of the card the frame-time row's exclusion band reaches, in
 #: :meth:`StatusOverlay.readout_geometry`.  The card hangs off the host's right edge at
@@ -83,12 +99,15 @@ class StatusOverlay(QWidget):
         mono.setPointSize(9)
 
         self.time_label = _make_label("RENDER   0.00 ms", mono, self)
-        self.channel_label = _make_label("CHANNEL  shade", mono, self)
-        self.state_label = _make_label("IDLE", mono, self)
+        # The old card also printed a ``CHANNEL  shade`` label and an
+        # ``IDLE``/``ACTIVE`` state label.  Both rows are gone: the channel
+        # dropdown below already names the current channel, and the pump
+        # halting is an implementation detail the user does not read.  The
+        # internal ``_channel``/``_idle``/``_items`` still update so
+        # ``status_text`` and ``values`` keep reporting them to the CLI
+        # stats output and the existing HUD assertions.
 
         layout.addWidget(self.time_label)
-        layout.addWidget(self.channel_label)
-        layout.addWidget(self.state_label)
 
         self.setStyleSheet(
             "StatusOverlay {{ background: {dark}; border: 1px solid {accent};"
@@ -138,8 +157,12 @@ class StatusOverlay(QWidget):
 
     def set_channel(self, name: str) -> None:
         self._channel = str(name)
-        self.channel_label.setText(
-            "CHANNEL {0}".format(_clip(self._channel, CHANNEL_TEXT_WIDTH)))
+        # No visible label any more: the channel dropdown in OverlayControls
+        # already reads back the current name, so a duplicate CHANNEL row on
+        # the card is redundant.  ``status_text`` still prints it for the CLI
+        # and the existing HUD assertions, and the width re-fit stays armed so
+        # a card that was measured against a previous name grows or shrinks
+        # with the next frame's ms readout.
         self._refit()
 
     def channel(self) -> str:
@@ -147,27 +170,31 @@ class StatusOverlay(QWidget):
 
     def set_idle(self, idle: bool) -> None:
         self._idle = bool(idle)
-        self.state_label.setText("IDLE" if self._idle else "ACTIVE")
-        color = theme.PALETTE["fg_dim"] if self._idle else theme.ACCENT
-        self.state_label.setStyleSheet("color: {0}; background: transparent;"
-                                       "border: none;".format(color))
-        self._refit()
+        # The IDLE/ACTIVE row is gone from the card; the state stays on the
+        # overlay so ``values()["idle"]`` and the pump tests still see it.
 
     def is_idle(self) -> bool:
         return self._idle
 
     def set_item_count(self, count: int) -> None:
         self._items = int(count)
-        self.state_label.setText(("IDLE" if self._idle else "ACTIVE")
-                                 + " {0}".format(self._items))
-        self._refit()
 
     def status_text(self) -> str:
-        """Single line, ASCII, used by tests and the CLI stats output."""
-        return "{0}|{1}|{2}".format(
+        """Single line, ASCII, used by tests and the CLI stats output.
+
+        The card only prints the frame-time readout, but the CLI stats and the
+        HUD tests still want a single string that names the active channel and
+        the pump state, so this synthesises what the old three labels used to
+        spell.  Same shape as the pre-cleanup line: ``RENDER ... ms|CHANNEL xxx|IDLE[ n]``.
+        """
+        state = "IDLE" if self._idle else "ACTIVE"
+        if self._items:
+            state = "%s %d" % (state, self._items)
+        return "%s|CHANNEL %s|%s" % (
             self.time_label.text().strip(),
-            self.channel_label.text().strip(),
-            self.state_label.text().strip())
+            _clip(self._channel, CHANNEL_TEXT_WIDTH),
+            state,
+        )
 
     def values(self) -> Dict[str, Any]:
         return {
@@ -235,8 +262,7 @@ class StatusOverlay(QWidget):
         if layout is not None:
             margins = layout.contentsMargins()
             inset += margins.left() + margins.right()
-        rows = [getattr(self, name, None) for name in
-                ("time_label", "channel_label", "state_label")]
+        rows = [getattr(self, name, None) for name in ("time_label",)]
         wanted = max([int(row.sizeHint().width()) for row in rows
                       if row is not None] + [0])
         layout_width = int(layout.sizeHint().width()) if layout is not None else 0
@@ -280,11 +306,11 @@ class StatusOverlay(QWidget):
         """Where the frame-time readout is, measured in another widget's pixels.
 
         :meth:`overlay_geometry` reports the whole card, and the card is exactly the wrong
-        answer for a pixel comparison: four of its rows are fields a run has to keep honest
-        about -- the channel name, the idle line, the two drop-downs, the debug layer button and
-        the stop-when-still box -- and only the top row prints a measurement of the machine,
-        which is the one line two runs of one build cannot be expected to agree on.  So this
-        reports the band that one row occupies.
+        answer for a pixel comparison: the rows below the top one are controls a run has to
+        keep honest about -- the backend dropdown, the channel dropdown and the debug-layers
+        button -- and only the top row prints a measurement of the machine, which is the one
+        line two runs of one build cannot be expected to agree on.  So this reports the band
+        that one row occupies.
 
         The band is derived from the live layout rather than remembered: it is the readout
         label's own rectangle, grown vertically by half the layout spacing (that half is the
@@ -361,12 +387,19 @@ class StatusOverlay(QWidget):
 
 
 class OverlayControls(QWidget):
-    """Voxel backend, vertex color sub mode, debug layers and the idle switch.
+    """Voxel backend, channel dropdown and the debug-layers menu.
 
     The panel holds no policy: it only lists what the controller reported and
     forwards the user's choice.  Every setter is idempotent and blocks its own
     signal while refreshing, so a programmatic refresh never looks like a user
     change and never re-enters the controller.
+
+    Three rows share the corner: ``boxes``/``compute``, the channel dropdown
+    and the debug-layers button.  The raw/semantic vertex-color sub-mode and
+    the ``stop when still`` checkbox are gone: the viewer always draws the
+    alpha lane of ``vertex_color`` separately from its RGB (see
+    :meth:`ViewportTab._force_semantic_color_mode`), and the idle halt is an
+    internal pump policy the user never asks about.
     """
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
@@ -382,24 +415,28 @@ class OverlayControls(QWidget):
         mono.setStyleHint(QFont.Monospace)
         mono.setPointSize(9)
 
+        # Order matches the visual stack: the backend switch (which the user
+        # reads as ``boxes``/``compute``), then the channel picker, then the
+        # debug-layers popup.  ``channel_combo`` used to live on the viewport
+        # tab as a detached widget next to the card; putting it here is what
+        # lets the three rows share a style, a width and a height.
         self.backend_combo = _make_combo("backend", self)
-        self.mode_combo = _make_combo("color mode", self)
+        self.channel_combo = _make_combo("visualization channel", self)
         self._on_layer = None
-        self.layers_button = QToolButton(self)
+        self.layers_button = _HudMenuButton(self)
         self.layers_button.setText("debug layers")
         self.layers_button.setFont(mono)
         self.layers_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.layers_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.layers_menu = QMenu(self.layers_button)
         self.layers_button.setMenu(self.layers_menu)
-        self.idle_check = QCheckBox("stop when still", self)
-        self.idle_check.setChecked(True)
-        self.idle_check.setFont(mono)
-        self.idle_check.setStyleSheet(
-            "QCheckBox { color: %s; background: transparent; border: none;"
-            " border-radius: 0; }" % theme.ACCENT)
 
-        for widget in (self.backend_combo, self.mode_combo,
-                       self.layers_button, self.idle_check):
+        # One height so the three rows line up. ``_make_combo`` already pins
+        # the combo minimum height; the tool button needs the same number or
+        # it reads two pixels shorter next to its neighbours.
+        for widget in (self.backend_combo, self.channel_combo,
+                       self.layers_button):
+            widget.setMinimumHeight(CONTROL_HEIGHT)
             row.addWidget(widget)
 
         # The drop-down strip is styled on purpose.  With only the outer rules Qt paints
@@ -438,9 +475,10 @@ class OverlayControls(QWidget):
         self._fill(self.backend_combo, names, current,
                    "voxel backend (controller has none)")
 
-    def set_color_modes(self, names: Sequence[str], current: str = "") -> None:
-        self._fill(self.mode_combo, names, current,
-                   "vertex color mode (controller has none)")
+    def set_channels(self, names: Sequence[str], current: str = "") -> None:
+        """Populate the channel dropdown from the tab's ``available_channels``."""
+        self._fill(self.channel_combo, names, current,
+                   "visualization channel (controller has none)")
 
     def _fill(self, combo: QComboBox, names: Sequence[str], current: str,
               empty_tip: str) -> None:
@@ -500,8 +538,8 @@ class OverlayControls(QWidget):
     def backend(self) -> str:
         return self.backend_combo.currentText() if self.backend_combo.isEnabled() else ""
 
-    def color_mode(self) -> str:
-        return self.mode_combo.currentText() if self.mode_combo.isEnabled() else ""
+    def channel(self) -> str:
+        return self.channel_combo.currentText() if self.channel_combo.isEnabled() else ""
 
     def layer_names(self) -> List[str]:
         return list(self._layers)
@@ -512,25 +550,16 @@ class OverlayControls(QWidget):
             out[str(action.text())] = bool(action.isChecked())
         return out
 
-    def idle_stop_enabled(self) -> bool:
-        return self.idle_check.isChecked()
-
-    def set_idle_stop_enabled(self, enabled: bool) -> None:
-        self.idle_check.blockSignals(True)
-        self.idle_check.setChecked(bool(enabled))
-        self.idle_check.blockSignals(False)
-
     def values(self) -> Dict[str, Any]:
         return {
             "backend": self.backend(),
             "backends": [self.backend_combo.itemText(i)
                          for i in range(self.backend_combo.count())],
-            "color_mode": self.color_mode(),
-            "color_modes": [self.mode_combo.itemText(i)
-                            for i in range(self.mode_combo.count())],
+            "channel": self.channel(),
+            "channels": [self.channel_combo.itemText(i)
+                         for i in range(self.channel_combo.count())],
             "layers": self.layer_state(),
             "layer_names": self.layer_names(),
-            "idle_stop": self.idle_stop_enabled(),
         }
 
 
@@ -544,6 +573,72 @@ def _make_combo(tip: str, parent: QWidget) -> QComboBox:
     mono.setPointSize(9)
     combo.setFont(mono)
     return combo
+
+
+class _HudMenuButton(QToolButton):
+    """Corner-HUD tool button that paints its own label.
+
+    The default style reserves an icon slot on the left of every ``QToolButton``
+    and QSS cannot reach it: measured on this desktop, ``text-align: left``,
+    ``padding-left: 0px``, ``qproperty-iconSize: 0px 0px`` and
+    ``setToolButtonStyle(Qt.ToolButtonTextOnly)`` all leave the label at column
+    ~32 while the neighbouring combos sit at column 5.  Drawing the button here
+    fixes the alignment by construction: the border, the background, the label
+    at :data:`CONTROL_TEXT_COLUMN` (the exact column the two combos already
+    use), and the drop-down arrow are all painted by the widget itself so
+    nothing the platform style adds can shift the row out of line.
+
+    The rest of ``QToolButton`` -- the popup mode, the menu, ``setText`` /
+    ``setMenu`` -- is untouched, so :class:`OverlayControls` still owns the
+    layer list and the caller still forwards clicks through
+    :meth:`OverlayControls.on_layer`.
+    """
+
+    def paintEvent(self, event):  # noqa: N802 - Qt naming
+        painter = QPainter(self)
+        palette = theme.PALETTE
+        enabled = self.isEnabled()
+        accent = QColor(theme.ACCENT if enabled else palette["disable"])
+        background = QColor(palette["bg_dark"])
+        width = self.width()
+        height = self.height()
+        painter.fillRect(self.rect(), background)
+        painter.setPen(accent)
+        painter.drawRect(0, 0, width - 1, height - 1)
+        painter.setFont(self.font())
+        metrics = painter.fontMetrics()
+        baseline = (height - metrics.height()) // 2 + metrics.ascent()
+        # Two corrections on the pen origin so this row's first ink pixel
+        # shares a column with the combo rows above it.
+        #
+        # ``leftBearing(text[0])`` is where the first glyph's ink starts
+        # relative to the pen.  Subtracting it means a change of label --
+        # ``debug layers`` for the button, ``auto`` / ``opengl`` / ``wgpu``
+        # for whichever combo the controller last filled -- cannot drag this
+        # row's first pixel one column left or right.
+        #
+        # ``+2`` is the residual gap between ``QPainter.drawText`` and the
+        # combo's ``CE_ComboBoxLabel`` paint in this font.  Measured on the
+        # corner: with only the bearing subtracted the button's ink lands at
+        # column 7 while the combo's sits at column 5, which is small but
+        # visible as a broken left edge on the card.
+        text = self.text()
+        bearing = (metrics.leftBearing(text[0]) if text else 0) + 2
+        painter.drawText(CONTROL_TEXT_COLUMN - bearing, baseline, text)
+        # Reserve the same strip the combo's drop-down uses and separate it
+        # with a 1 px rule, so the arrow has a box to sit in and never touches
+        # the label even when the button is narrow.
+        strip_left = width - ARROW_RESERVE
+        painter.drawLine(strip_left, 1, strip_left, height - 2)
+        painter.end()
+        # ``icons.paint_arrow`` opens its own painter, so end the one above
+        # first.  The strip is the widget-relative box between the vertical
+        # rule and the border on the right.
+        arrow_box = QRect(strip_left + 1, 1, ARROW_RESERVE - 2, height - 2)
+        icons.paint_arrow(
+            self, arrow_box,
+            theme.ACCENT if enabled else palette["disable"],
+        )
 
 
 def _make_label(text: str, font: QFont, parent: QWidget) -> QLabel:
