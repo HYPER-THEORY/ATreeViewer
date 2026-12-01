@@ -54,6 +54,40 @@ for, and they are the **only** supported way to start this GUI unattended:
 
 A caller still needs its own subprocess timeout (CONTRACT.md section 10.7 caps it at
 15 s): this switch shortens the child's life, it does not replace the timeout.
+
+The first frame costs seconds, and only a person should wait for it
+------------------------------------------------------------------
+
+Producing a frame means owning a ``wgpu`` device, and the backend charges that once per
+process: it parses its own native header lazily and then asks the driver for an adapter
+and a device.  Measured on the development machine that is a couple of seconds of
+unbroken Python CPU, no part of it inside this repository, and it cannot be tuned away.
+Paid on the UI thread -- which is what drawing it on the first pump tick does -- it is a
+window that appears and then answers nothing for the length of the parse.
+
+:func:`warm_renderer` hands that work to the controller's own worker thread, and the
+viewport parks its pump while the controller reports the build running (see
+``ViewportTab._hold_for_renderer``).  The wait is the same length and lands on a thread
+nobody is trying to interact with.
+
+:func:`release_warmup` is the second half, and it exists because of a measurement.  The
+backend's cost is mostly an *import*, and a window's own startup is one too
+(``rendercanvas`` arrives lazily from inside the viewport, the asset reader arrives from
+a worker thread).  Two threads importing thousands of modules at once serialise on the
+interpreter, so a warm-up started in the middle of window construction does not remove
+the freeze, it moves it: the same two seconds reappear inside ``show()``, which is worse,
+because then the window has not even been drawn.  The launch therefore *arms* the warm-up
+before the window exists -- that is what lets the pump park from its very first tick --
+and releases it once ``show()`` has returned and the UI thread is only waiting for events.
+
+An **automated** launch deliberately does not warm up: a child that was given
+``--exit-after`` is a few hundred milliseconds old, is nobody's window, and is measured by
+the self test against timings recorded for the inline path.  Delegating its renderer would
+move the wait off the thread the test watches and onto one it does not, which is how a
+timing assertion starts describing a state the shipped GUI never reaches.  So the decision
+is one comparison -- ``delay > 0`` means a script owns this session's lifetime -- and only
+:func:`run_gui` makes it; :func:`launch_once` has never entered an event loop and keeps
+building its renderer inline.
 """
 
 from __future__ import annotations
@@ -262,6 +296,57 @@ def make_window(controller: Any, width: int = DEFAULT_WIDTH,
     return window
 
 
+def warm_renderer(controller: Any, delay_ms: int = 0) -> Dict[str, Any]:
+    """Arm the controller's renderer build; ``{}`` if it did not start.
+
+    Two doors have to be there before this does anything (the module docstring gives the
+    reason for each): the launch has to be one a person will be looking at, and the
+    controller has to be able to report a background build it was asked to start.  A
+    controller that answers neither -- :class:`atreeviewer.ui.facade.FakeController`, a
+    bridge over an older session, anything without the warm-up names -- keeps drawing the
+    way it always did, because the gate on the pump side reads the same report and stays
+    open when no report says otherwise.
+
+    With a session that can also be *released*, the build is armed rather than started:
+    it waits for :func:`release_warmup` instead of competing with window construction.
+    A session that can only start immediately is started immediately, since an arm
+    nobody can release is a first frame that waits for a timeout.
+
+    Nothing here raises.  A warm-up that cannot be started is the ordinary startup path,
+    not a reason a window fails to open, and the error stays the controller's to report
+    when the frame door is finally asked for a frame.
+    """
+    if int(delay_ms) > 0:
+        return {}
+    try:
+        from .ui.facade import arm_renderer_warmup, renderer_warmup_supported
+
+        if not renderer_warmup_supported(controller):
+            return {}
+        return arm_renderer_warmup(controller)
+    except Exception:
+        return {}
+
+
+def release_warmup(controller: Any, delay_ms: int = 0) -> Dict[str, Any]:
+    """Tell an armed warm-up that the window is up; ``{}`` if there was nothing to say.
+
+    Paired with :func:`warm_renderer` and gated on the same ``delay_ms``, so a scripted
+    launch neither arms nor releases.  Safe to call when the session built immediately
+    (the release door is simply absent) and when the build is already done.
+    """
+    if int(delay_ms) > 0:
+        return {}
+    try:
+        from .ui.facade import release_renderer_warmup, warmup_release_supported
+
+        if not warmup_release_supported(controller):
+            return {}
+        return release_renderer_warmup(controller)
+    except Exception:
+        return {}
+
+
 # ---------------------------------------------------------------------------
 # teardown
 # ---------------------------------------------------------------------------
@@ -316,6 +401,11 @@ def run_gui(argv: Optional[Sequence[str]] = None) -> int:
     section 5, the decode itself runs on the controller's worker thread while the
     event loop below is already turning, so ``--load`` cannot freeze the very
     window it is meant to fill.
+
+    The renderer is given the same treatment for the same reason: building it is the
+    GPU backend's one-time, multi-second setup, so a launch nobody scheduled to close
+    hands it to a worker thread before the window exists.  See :func:`warm_renderer`
+    and the module docstring.
     """
     parser = build_parser()
     args, unknown = parser.parse_known_args(list(argv) if argv is not None else None)
@@ -332,6 +422,11 @@ def run_gui(argv: Optional[Sequence[str]] = None) -> int:
         sys.stderr.write("atreeviewer.app: %s\n" % error)
         return EXIT_NO_CONTROLLER
 
+    delay = _exit_after_ms(args)
+    # Ahead of the window, so the viewport can park its pump before it has asked for a
+    # single frame.  The build itself waits for the release below.
+    warm_renderer(controller, delay)
+
     window = make_window(controller, args.width, args.height)
     if args.load:
         # Entry point 3 of 3 (command line start).  The load is started here and
@@ -345,9 +440,15 @@ def run_gui(argv: Optional[Sequence[str]] = None) -> int:
     if args.layout:
         window.set_layout_mode(args.layout)
     window.show()
+    # The window is on screen now and the UI thread has nothing left to import, so the
+    # warm-up can have the interpreter.  See the module docstring for why this is not
+    # simply done before the window is built.
+    release_warmup(controller, delay)
 
-    delay = _exit_after_ms(args)
     if delay > 0:
+        # The auto-close a script asked for, scheduled after the window exists so the
+        # session at least got built.  An offscreen launch that asked for nothing lands
+        # here too, through UNATTENDED_EXIT_MS.
         QTimer.singleShot(int(delay), window.close)
 
     try:
@@ -429,5 +530,7 @@ __all__ = [
     "main",
     "make_window",
     "run_gui",
+    "release_warmup",
     "shutdown",
+    "warm_renderer",
 ]
