@@ -2706,6 +2706,82 @@ class EmptyViewportFrameTest(unittest.TestCase):
         )
 
 
+class BackgroundAnchoredToCameraTest(unittest.TestCase):
+    """The gradient follows the view orientation, not the window edges.
+
+    Contract 4.3 fixes the sky and ground colors; it never says the ramp is welded
+    to the top and bottom of the image. A background that stands for the world has
+    to swing round when the view rolls. ``background.wgsl`` now drives the ramp
+    along the screen direction of the world up axis, the second column of the view
+    matrix. A look at or orbit camera keeps that column on the screen's vertical
+    axis, which is why every gradient case above still holds byte for byte; these
+    cases feed in a rolled view -- the one orientation the orbit camera cannot
+    reach -- and show sky move to the direction it actually points.
+    """
+
+    def setUp(self):
+        if not _runnable(None):
+            self.skipTest(_STATE.get("skip", "no device"))
+
+    def _render_view(self, view):
+        """Draw an empty scene through ``view`` on a throwaway renderer."""
+        renderer = ViewerRenderer(_STATE["device"], "rgba8unorm", WIDTH, HEIGHT)
+        try:
+            renderer.set_background_enabled(True)
+            renderer.set_channel("shade")
+            renderer.set_camera(
+                view, np.eye(4, dtype=np.float32), np.zeros(3, np.float32)
+            )
+            renderer.set_items([])
+            return offscreen.render_to_array(renderer)
+        finally:
+            renderer.dispose()
+
+    def test_a_level_view_still_reads_as_the_vertical_gradient(self):
+        """Anchoring must not move the image for the cameras the viewer uses.
+
+        The identity view is what a fresh renderer starts with, so this is the
+        contract's startup frame drawn back through the anchored shader.
+        """
+        pixels = self._render_view(np.eye(4, dtype=np.float32))
+        assert_gradient_frame(self, pixels, "anchored level view")
+
+    def test_a_rolled_view_swings_the_gradient_to_horizontal(self):
+        """Roll the view 90 degrees and the band has to rotate with it.
+
+        Rotating the view about its own axis puts the world up axis toward the
+        left of the screen, so the ramp goes sideways -- sky on the left edge,
+        ground on the right -- instead of top to bottom.
+        """
+        rolled = np.asarray(camera_util.rotate_z(90.0), np.float32)
+        pixels = self._render_view(rolled)
+        mid_row = HEIGHT // 2
+        left = pixels[mid_row, 2, :3].astype(np.int16)
+        right = pixels[mid_row, WIDTH - 3, :3].astype(np.int16)
+        self.assertLessEqual(
+            int(np.max(np.abs(left - SKY_TOP))), LSB_TOLERANCE + 2,
+            "a 90 degree roll should put sky on the left edge, got %s" % left.tolist(),
+        )
+        self.assertLessEqual(
+            int(np.max(np.abs(right - GROUND_BOTTOM))), LSB_TOLERANCE + 2,
+            "a 90 degree roll should put ground on the right edge, got %s"
+            % right.tolist(),
+        )
+        # The vertical ramp must be gone: the centre column now sits mid-gradient
+        # from top to bottom, so it barely changes down the image, while the same
+        # midpoint row swings across nearly the whole range from left to right.
+        centre = pixels[:, WIDTH // 2, 0].astype(np.int16)
+        self.assertLess(
+            abs(int(centre[0]) - int(centre[-1])), 8,
+            "the ramp did not rotate: the centre column still runs top to bottom",
+        )
+        row = pixels[mid_row, :, 0].astype(np.int16)
+        self.assertGreater(
+            abs(int(row[2]) - int(row[WIDTH - 3])), 120,
+            "the rotated ramp does not span the gradient across the width",
+        )
+
+
 class _CallForwarder:
     """Forwards every attribute to ``target`` so one renderer can be watched.
 

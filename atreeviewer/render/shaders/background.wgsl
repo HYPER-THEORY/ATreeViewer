@@ -1,4 +1,5 @@
-// Background pass: one fullscreen triangle, vertical gradient.
+// Background pass: one fullscreen triangle, a sky/ground gradient anchored to the
+// camera orientation (see the gradient spec below).
 //
 // Prefixed by common.wgsl at load time (see renderer._read_shader). Only the
 // frame uniform is bound, because the srgb_target flag is needed to keep the
@@ -6,12 +7,16 @@
 // this pass therefore declares group 0 only.
 //
 // Gradient spec (contract 4.3):
-//   top of the image    #bdc3c7 = (189, 195, 199) / 255
-//   bottom of the image #2c3e50 = ( 44,  62,  80) / 255
-// Interpolation is linear in normalized device y, t = (ndc_y + 1) / 2, which for
-// a pixel centre at row r of H rows gives t = 1 - (2r + 1) / (2H). Written to a
-// non srgb 8 bit attachment this rounds back to the literal bytes, which is what
-// the pixel assertions in tests/test_render_channels.py rely on.
+//   sky    #bdc3c7 = (189, 195, 199) / 255 toward the world up axis
+//   ground #2c3e50 = ( 44,  62,  80) / 255 away from it
+// The ramp is anchored to the screen direction of world up (see vs_main), so the
+// background turns with the camera instead of staying glued to the window. For a
+// look at or orbit camera that direction is (0, 1), so t reduces to the linear
+// device y ramp t = (ndc_y + 1) / 2, which for a pixel centre at row r of H rows
+// gives t = 1 - (2r + 1) / (2H). Written to a non srgb 8 bit attachment this
+// rounds back to the literal bytes, which is what the pixel assertions in
+// tests/test_render_channels.py rely on. A rolled view moves the direction off
+// (0, 1) and tilts the ramp by the same angle, which is the whole point.
 
 @group(0) @binding(0) var<uniform> Frame: FrameUniform;
 
@@ -38,7 +43,20 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> BgVaryings {
     // same vertex and produce a zero area triangle that covers nothing.
     let ndc = corners[vertex_index];
     out.position = vec4<f32>(ndc, 0.0, 1.0);
-    out.t = 0.5 * (ndc.y + 1.0);
+    // The view matrix maps world to camera space, so its second column is the
+    // world up axis expressed in camera axes; the (x, y) pair is where sky points
+    // on the screen. Anchoring the ramp to it makes sky/ground follow the view's
+    // orientation rather than the window's top and bottom edges.
+    var up = vec2<f32>(Frame.view[1].x, Frame.view[1].y);
+    let up_len = length(up);
+    if (up_len < 1.0e-6) {
+        // Aimed straight along world up there is no screen direction to lean on,
+        // so keep the ramp vertical instead of dividing by a near zero length.
+        up = vec2<f32>(0.0, 1.0);
+    } else {
+        up = up / up_len;
+    }
+    out.t = 0.5 + 0.5 * dot(up, ndc);
     return out;
 }
 
