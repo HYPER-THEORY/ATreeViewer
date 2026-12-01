@@ -285,8 +285,14 @@ renderer.py
       cluster: int
 ```
 
-Background is a linear vertical gradient, `#bdc3c7` at the top to `#2c3e50` at
-the bottom.
+Background is a sky/ground ramp anchored to the world rather than to the screen: the
+colour far above the horizon is `#bdc3c7` and far below it is `#2c3e50`. A level
+camera (world up straight up the screen, no pitch) reads as the historical vertical
+gradient, `#bdc3c7` on the top row to `#2c3e50` on the bottom; pitching the camera
+slides that band up or down the frame and rolling it tilts the band, so looking far
+enough down fills the view with ground and looking up with sky. The exact bytes are
+pinned at the documented level pose; section 10.35 records the as-built band model
+and its formula.
 
 Channel semantics that are fixed by the decisions round:
 - Channels are mutually exclusive, `shade` is the default; no channel stacking.
@@ -978,10 +984,12 @@ they do not rebase a branch that was already merged.
 
 ### 10.20 An empty viewport is a rendered frame, not a black rectangle
 
-Requirement 4.3 fixes the background as a gradient from `#bdc3c7` at the top to
-`#2c3e50` at the bottom, and requirement 1 says the application starts as an
-empty 1280x800 window. Those two combine: the gradient must be visible before any
-asset is loaded. The phase 6 acceptance shot `02_01_empty_viewport.png` is black
+Requirement 4.3 fixes the background as a world-anchored sky/ground ramp whose
+endpoints are `#bdc3c7` above the horizon and `#2c3e50` below it, read at the default
+level camera pose as `#bdc3c7` at the top to `#2c3e50` at the bottom (section 10.35
+records the model and where the exact bytes live), and requirement 1 says the
+application starts as an empty 1280x800 window. Those two combine: the gradient must
+be visible before any asset is loaded. The phase 6 acceptance shot `02_01_empty_viewport.png` is black
 with `RENDER 0.00 ms`, while `06_02_viewport_after_load.png` shows the gradient,
 so the background pass is currently tied to having something to draw. Rule: the
 renderer produces the gradient frame when the draw list is empty, and the ui
@@ -1080,8 +1088,10 @@ suite twice instead of once:
   with `BASELINE_MAX_MEAN_ABS` 0.5. The archived pixels froze the defect into a red
   line that would fail the fix. Rule: a baseline records a state that satisfies a
   requirement; where the state is known defective the shot is recorded and
-  annotated, not gated, and the requirement itself is asserted by pixel shape
-  (top row `#bdc3c7`, bottom row `#2c3e50`, monotonic down the column). Owner dev3.
+  annotated, not gated, and the requirement itself is asserted by pixel shape at the
+  documented level pose (top row `#bdc3c7`, bottom row `#2c3e50`, monotonic down the
+  column); section 10.35 keeps that exact-byte evidence and adds the pitched-pose
+  horizon-slide gate. Owner dev3.
 
 ### 10.24 A statement that lived on a refusal must survive the refusal being fixed
 
@@ -1851,5 +1861,66 @@ acceptance frames) has not been built at all and goes next as one atomic change;
 redesign, the `02_hierarchy_tab` baseline retirement and the hidden-means-not-pickable rule are wave B;
 and the drag rate is proven only for the viewport - the Hierarchy tab's lag is answered by replacing
 that view, not by tuning it, so no number for it is claimed here.
+
+## 10.35 Ruling 1 lands: the horizon follows the view, and the band model supersedes the ray.y formula
+
+Ruling 1 (10.32) -- make the background a world-anchored sky/ground ramp so the
+horizon moves with the camera -- has now been built, as one atomic change: the shader,
+its consumers, the tests and this contract moved together. Two facts about the delivery
+that differ from 10.33's plan, both recorded here rather than back-edited into it:
+
+- it landed on `dev/1`, not on dev2's wave A2 branch. The gradient and its consumers
+  are one change and dev1 owned the tree it touched; the ownership note in 10.33 is
+  superseded by the fact of the commit.
+- the model is a straight **band** in device space, not the per-pixel world ray
+  elevation `t = 0.5 + 0.5 * ray.y` that 10.33 froze. The frozen formula was never
+  built (10.33 itself says "the gradient is entirely unbuilt"), and it did not survive
+  contact with the two constraints it had to satisfy at once: 10.32 Ruling 1 requires
+  the ramp to still evaluate to the literal `#bdc3c7` / `#2c3e50` bytes on the top and
+  bottom rows at the documented pose, while 10.33 states that at a horizontal pose the
+  viewport shows only the middle of the ramp. Those two cannot both be true of a ray
+  dome at a normal field of view. The band resolves the contradiction in favour of
+  Ruling 1: it keeps the exact bytes at the documented level pose, keeps the ramp
+  constant across the screen width for every zero-roll view the tests use, and still
+  moves the horizon. The as-built formula, frozen here so both ends code against it:
+
+  * `dir = normalize(view[1].x, view[1].y)`, the screen direction of world up (column
+    1 of the view matrix, which is a rotation); it is `(0, 1)` for any zero-roll view
+    and tilts with roll.
+  * `horizon = view[1].z * proj[1][1] / view[1].y`, the device y of the horizontal
+    ray; zero at level, positive looking down, negative looking up, so pitch slides
+    the whole band while keeping its slope.
+  * `t = clamp(0.5 + 0.5 * (dot(dir, ndc.xy) - horizon), 0, 1)` and
+    `colour = mix(GROUND_BOTTOM, SKY_TOP, t)`, the two endpoint constants unchanged.
+
+  A level view has `view[1].x == 0` (dir vertical) and `view[1].z == 0` (horizon zero),
+  so `t = 0.5 + 0.5 * ndc_y`, the historical screen-locked ramp byte for byte.
+
+Ruling 1's behaviours are all met and gated: a level/default camera reproduces the
+screen gradient exactly; pitching slides the horizon up or down the frame; a known
+rotation moves the ramp (`test_render_channels.BackgroundAnchoredToCameraTest.test_a_pitched_view_slides_the_horizon`,
+which asserts the top row leaves `#bdc3c7` by more than 40 LSB under the default pitch);
+roll tilts the band; looking far enough down or up clamps the frame toward ground or
+sky. The endpoints stay `#bdc3c7` sky and `#2c3e50` ground, unchanged from 4.3.
+
+The documented pose and its byte table (level, identity view) are the exact evidence
+10.32 moved here: top row `[189, 195, 199]`, bottom row `[44, 62, 80]`, and the screen
+mid row `[116, 128, 139]`, the arithmetic midpoint of the two spec colours, which is
+what confirms the band is linear across the full height at that pose. README's 4.3
+example `render` reply and the `01_empty_viewport` / `02_viewport_after_load` acceptance
+baselines are read at this pose and are unchanged; no baseline needed re-cutting because
+the level case is byte-identical to the old screen ramp.
+
+`atreeviewer/render/background.py` is the single CPU model (`band_params` /
+`expected_t` / `expected_rows`) and is the one reference every gate reads: it drives
+`cli/controller.py::_frame_stats` (which now publishes `background_top` /
+`background_bottom` and the raw `view` / `proj` in the reply), `tests/harness.py::expected_gradient_rows`,
+and the render, cli and ui suites. `atreeviewer/render/shaders/background.wgsl` is the
+pixel side of the same formula and agrees with the model within the LSB tolerance even
+on the pitched cases. The frame uniform already carried view and proj, so 10.33's plan
+to smuggle the viewport size through the `pad1`/`pad2` slots and a `transpose(mat3x3(view))`
+was dome-only and is not used; the 224-byte uniform layout did not move.
+
+
 
 

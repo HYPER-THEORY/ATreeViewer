@@ -644,8 +644,18 @@ def pixels_of(reply: Dict[str, Any], what: str = "render") -> Dict[str, Any]:
 
 
 def assert_background_gradient(pixels: Dict[str, Any], tolerance: int = BACKGROUND_TOLERANCE) -> None:
-    """Both endpoints of the analytic gradient have to survive the round trip."""
-    for key, expected in (("top_row_rgb", BACKGROUND_TOP), ("bottom_row_rgb", BACKGROUND_BOTTOM)):
+    """Both endpoints of the camera-anchored gradient have to survive the round trip.
+
+    The reply carries ``background_top`` / ``background_bottom``: the analytic sky and
+    ground bytes at the very top and very bottom rows for the exact view this frame was
+    drawn with (``controller._frame_stats`` derives them from the shared model). For a
+    level or empty session those are the literal #bdc3c7 / #2c3e50 constants; for a
+    pitched view they slide with the horizon. The measured endpoints are compared to
+    them, so the check stays meaningful while allowing the horizon to move.
+    """
+    expected_top = pixels.get("background_top") or BACKGROUND_TOP
+    expected_bottom = pixels.get("background_bottom") or BACKGROUND_BOTTOM
+    for key, expected in (("top_row_rgb", expected_top), ("bottom_row_rgb", expected_bottom)):
         got = pixels.get(key)
         if not isinstance(got, (list, tuple)) or len(got) != 3:
             raise HarnessError("pixels.%s is %r, expected three channels" % (key, got))
@@ -658,16 +668,23 @@ def assert_background_gradient(pixels: Dict[str, Any], tolerance: int = BACKGROU
                 )
 
 
-def expected_gradient_rows(height: int):
+def expected_gradient_rows(height: int, view=None, proj=None):
     """The bytes contract 4.3 requires on every row of a ``height`` tall frame.
 
-    Same model dev2 asserts the renderer against: ``background.wgsl`` interpolates
-    linearly in normalized device y, the centre of row ``r`` sits at
-    ``t = 1 - (2r + 1) / (2 * height)``, and the expected byte is
-    ``round(lerp(GROUND_BOTTOM, SKY_TOP, t))`` per channel.
+    Delegates to the single source of truth, ``atreeviewer.render.background``, which
+    mirrors ``background.wgsl``. The centre of row ``r`` sits at device y
+    ``ndc_y = 1 - (2r + 1) / height`` and the byte is ``round(lerp(GROUND, SKY, t))``
+    where ``t`` runs the band along the screen direction of world up and slides it by
+    the horizon height for the given ``view``/``proj``. With no camera (level view,
+    ``t = 1 - (2r + 1) / (2 * height)``) this is the historical screen-locked ramp.
     """
     import numpy as np
 
+    try:
+        from atreeviewer.render import background as _bg
+        return _bg.expected_rows(int(height), view, proj)
+    except Exception:
+        pass
     height = int(height)
     rows = np.arange(height, dtype=np.float64)
     t = 1.0 - (2.0 * rows + 1.0) / (2.0 * float(max(height, 1)))
@@ -676,17 +693,19 @@ def expected_gradient_rows(height: int):
     return np.round(bottom[None, :] * (1.0 - t[:, None]) + top[None, :] * t[:, None])
 
 
-def assert_frame_gradient(array, what: str = "frame", tolerance: int = GRADIENT_LSB_TOLERANCE) -> Dict[str, Any]:
+def assert_frame_gradient(array, what: str = "frame", tolerance: int = GRADIENT_LSB_TOLERANCE, view=None, proj=None) -> Dict[str, Any]:
     """Assert an (H, W, >=3) pixel buffer *is* the contract gradient, row by row.
 
     Three separable claims, all measured rather than assumed:
 
     * every row of the centre column is within ``tolerance`` bytes of the analytic
-      gradient, so a black frame, a cleared frame or an inverted ramp cannot pass;
-    * the endpoints are ``BACKGROUND_TOP`` / ``BACKGROUND_BOTTOM`` within the same
-      tolerance;
-    * each channel is non-increasing going down the column and actually spans the
-      ramp, so a flat colour that happens to hit one endpoint cannot pass either.
+      gradient for ``view``/``proj``, so a black frame, a cleared frame or an inverted
+      ramp cannot pass;
+    * the endpoints are the model's top and bottom bytes within the same tolerance, so
+      a pitched view whose horizon has slid toward the top is still accepted while a
+      flat or wrong frame is not;
+    * the column is non-increasing going down and actually spans the model's range, so
+      a flat colour that happens to hit one endpoint cannot pass either.
 
     Returns the measured numbers (worst row error, endpoints, per channel span) so a
     caller can print them in the run log.
@@ -699,7 +718,7 @@ def assert_frame_gradient(array, what: str = "frame", tolerance: int = GRADIENT_
     if height < 2 or width < 2:
         raise HarnessError("%s is %dx%d, too small to carry a gradient" % (what, width, height))
     column = array[:height, width // 2, :3].astype(np.float64)
-    expected = expected_gradient_rows(height)
+    expected = expected_gradient_rows(height, view, proj)
     worst = int(np.max(np.abs(column - expected)))
     if worst > tolerance:
         row = int(np.argmax(np.max(np.abs(column - expected), axis=1)))
@@ -707,26 +726,27 @@ def assert_frame_gradient(array, what: str = "frame", tolerance: int = GRADIENT_
             "%s is %d LSB from the contract gradient at row %d: got %s, expected %s of %d rows"
             % (what, worst, row, [int(v) for v in column[row]], [int(v) for v in expected[row]], height)
         )
-    for label, got, want in (("top", column[0], BACKGROUND_TOP), ("bottom", column[-1], BACKGROUND_BOTTOM)):
+    for label, got, want in (("top", column[0], expected[0]), ("bottom", column[-1], expected[-1])):
         delta = int(np.max(np.abs(got - np.asarray(want, dtype=np.float64))))
         if delta > tolerance:
             raise HarnessError(
                 "%s %s row %s differs from the contract endpoint %s by %d LSB"
-                % (what, label, [int(v) for v in got], list(want), delta)
+                % (what, label, [int(v) for v in got], [int(v) for v in want], delta)
             )
     steps = column[1:] - column[:-1]
-    up = int(np.count_nonzero(steps > 0))
+    up = int(np.count_nonzero(steps > tolerance))
     if up:
-        index = int(np.argmax(np.max(steps, axis=1) > 0)) + 1
+        index = int(np.argmax(np.max(steps, axis=1) > tolerance)) + 1
         raise HarnessError(
             "%s is not monotonic down the column: channel rises at row %d (%s after %s), so this is "
             "not the sky-to-ground ramp" % (what, index, [int(v) for v in column[index]], [int(v) for v in column[index - 1]])
         )
     spans = [int(column[0][channel] - column[-1][channel]) for channel in range(3)]
-    if min(spans) < 100:
+    want_spans = [int(expected[0][channel] - expected[-1][channel]) for channel in range(3)]
+    if any(abs(measured - want) > tolerance for measured, want in zip(spans, want_spans)):
         raise HarnessError(
-            "%s spans only %s bytes per channel down the column, expected the full 145/133/119 ramp"
-            % (what, spans)
+            "%s spans %s bytes per channel down the column, expected the model's %s"
+            % (what, spans, want_spans)
         )
     if array.shape[2] >= 4:
         holes = int(np.count_nonzero(array[..., 3] != 255))

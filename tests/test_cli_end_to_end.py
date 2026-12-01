@@ -1376,8 +1376,16 @@ class PixelEvidenceTest(unittest.TestCase):
         self.assertEqual(self.frame["backend"], "wgpu", "the readback is only real on the GPU")
         self.assertEqual(pixels["format"], "64x64x4", "the readback is an RGBA byte block")
         self.assertEqual((pixels["width"], pixels["height"]), (64, 64))
-        self.assertEqual(pixels["background_top"], list(harness.BACKGROUND_TOP))
-        self.assertEqual(pixels["background_bottom"], list(harness.BACKGROUND_BOTTOM))
+        # The reply's reported band must agree with the analytic model for this
+        # frame's camera (a level view gives #bdc3c7 / #2c3e50; a pitched default
+        # slides the horizon). This cross-checks controller._frame_stats against the
+        # harness model so neither can drift from background.wgsl unnoticed.
+        band = harness.expected_gradient_rows(pixels["height"], pixels["view"], pixels["proj"])
+        for key, want in (("background_top", band[0]), ("background_bottom", band[-1])):
+            self.assertTrue(
+                all(abs(int(pixels[key][i]) - int(want[i])) <= harness.GRADIENT_LSB_TOLERANCE for i in range(3)),
+                "%s %s is not the analytic band %s for this camera" % (key, pixels[key], [int(v) for v in want]),
+            )
 
     def test_repeated_frames_are_deterministic(self):
         first, _path = self.measure(channel="shade")
