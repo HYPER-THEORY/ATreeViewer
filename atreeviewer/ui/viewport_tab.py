@@ -1133,7 +1133,16 @@ class ViewportTab(QWidget):
             # time is what lets an untouched window show the tree instead of staying
             # black while the frame counter climbs.
             self._ensure_canvas_route()
-        if self._canvas_present == "bitmap":
+        if self._canvas_present == "bitmap" and self._blit_frame != self._frame_count:
+            # :meth:`_apply_frame` already fed this frame to the context on the way out of the
+            # draw, so this call only re-entered a method whose own guard returned it: nothing was
+            # ever pushed twice, and the live drag's 252 entries across 126 frames were 126 pushes
+            # and 126 early returns.  What this branch *is* for is the frame whose route was only
+            # decided just above -- there ``_apply_frame`` declined to blit because no route was
+            # settled yet, and this is the one ask that presents that frame.  The test is
+            # :meth:`_blit_bitmap`'s own, lifted to the call site so the pump stops asking twice per
+            # frame and the counters say what they mean (CONTRACT.md 10.32; gated in
+            # ``tests/test_ui_app.py`` against ``presented``).
             self._blit_bitmap()
 
     def _present_now(self) -> bool:
@@ -2214,6 +2223,13 @@ class ViewportTab(QWidget):
             "frame_source": self._frame_source,
             "frame_error": self._frame_error,
             "frame": dict(self._last_frame),
+            # The readback block of the last frame that *reported* one.  An interactive frame is
+            # presented rather than measured (CONTRACT.md 10.32), so on a pump-driven session this
+            # tail is {} while ``frames``, ``presented`` and ``frame`` all say a frame landed: an
+            # empty block here is the evidence switch, not a dropped frame and not a black canvas.
+            # :meth:`last_pixels` is the one door that fills it on demand, and the field shape is
+            # whatever the frame source published -- nothing is reshaped here, because the CLI
+            # reply format and tools/visual_acceptance.py read this block as delivered.
             "pixels": dict(self._last_pixels),
             "captured": dict(self._captured),
             "released": list(self._released),
