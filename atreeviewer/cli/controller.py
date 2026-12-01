@@ -1960,12 +1960,35 @@ class HeadlessController(object):
 
     # -- rendering ----------------------------------------------------------------------
 
-    def render(self, width: int, height: int, png_path: Optional[str] = None) -> Dict[str, Any]:
+    def render(
+        self,
+        width: int,
+        height: int,
+        png_path: Optional[str] = None,
+        pixel_evidence: bool = True,
+    ) -> Dict[str, Any]:
+        """Draw one frame and report it (contract 10.2, ruling 10.32 interface 3).
+
+        ``pixel_evidence`` decides whether the frame is *measured* as well as drawn.  A
+        measured frame downloads its pixels and runs the whole frame statistics, which is what
+        every pixel assertion in the CLI suites and both acceptance doors read, so measuring is
+        the default and the ``render`` verb, the PNG write and ``tools/visual_acceptance.py`` all
+        keep it.  An interactive frame only has to reach the screen: the pump asks with
+        ``False``, and then no download and no full-frame numpy pass happens at all.  The reply
+        always states which of the two it is with an explicit ``"pixel_evidence"`` key, so an
+        absent ``pixels`` block is a request that was never made and never a measurement that
+        went missing.  A ``png_path`` always downloads the frame, because a file cannot be written
+        from a buffer this method was asked not to read.
+        """
         self.require_frame_session()
         width = int(width)
         height = int(height)
         if not (1 <= width <= 8192 and 1 <= height <= 8192):
             raise CommandError("render size %dx%d is out of range 1..8192" % (width, height))
+        #: Ruling 10.32: the frame clock starts here, so ``ms`` is the wall clock of the whole
+        #: frame this session produced - draw list, upload, camera and material push, submit,
+        #: and the download and statistics when the frame asked for them.
+        started = time.perf_counter()
         items = self.render_items()
         # Contract 10.20: an empty draw list is a rendered frame, not an error. The
         # renderer owns the background pass, so the CLI has to be able to ask for the
@@ -1977,17 +2000,31 @@ class HeadlessController(object):
         # user sees before loading anything: tests/test_cli_empty_session.py.
         renderer = self._ensure_renderer(width, height)
         self._push_to_renderer(renderer, items, width, height)
-        started = time.perf_counter()
+        submitted = time.perf_counter()
         try:
             reported = renderer.render()
         except Exception as exc:
             raise CommandError("render failed: %s: %s" % (type(exc).__name__, self._one_line(exc)))
-        total_ms = (time.perf_counter() - started) * 1000.0
+        submit_ms = (time.perf_counter() - submitted) * 1000.0
         gpu_ms = float(reported) if isinstance(reported, (int, float)) else 0.0
         self._renders += 1
-        self._stats["last_render_ms"] = round(max(total_ms, gpu_ms), 3)
+        #: An unmeasured frame has no download and no statistics, so those two stages report
+        #: ``None`` (contract 9.5: an unmeasured value is never dressed up as a zero).
+        readback_ms: Optional[float] = None
+        stats_ms: Optional[float] = None
+        pixels: Optional[Dict[str, Any]] = None
+        frame: Optional[np.ndarray] = None
+        if pixel_evidence or png_path:
+            marked = time.perf_counter()
+            frame = self._read_frame(renderer)
+            readback_ms = round((time.perf_counter() - marked) * 1000.0, 3)
+        if pixel_evidence:
+            marked = time.perf_counter()
+            pixels = self._frame_pixels(frame, width, height)
+            stats_ms = round((time.perf_counter() - marked) * 1000.0, 3)
+        total_ms = (time.perf_counter() - started) * 1000.0
+        self._stats["last_render_ms"] = round(total_ms, 3)
         self._last_frame_ms = round(total_ms, 3)
-        frame = self._read_frame(renderer)
         payload: Dict[str, Any] = {
             "width": width,
             "height": height,
@@ -2000,6 +2037,12 @@ class HeadlessController(object):
             "items": len(items),
             "gpu_ms": round(gpu_ms, 3),
             "ms": round(total_ms, 3),
+            #: The three stages ``ms`` is made of, so a slow frame can be attributed without
+            #: a second run: the submit bracket, the pixel download, the frame statistics.
+            "submit_ms": round(submit_ms, 3),
+            "readback_ms": readback_ms,
+            "stats_ms": stats_ms,
+            "pixel_evidence": bool(pixel_evidence),
             "channel": self._channel,
             "vertex_color_mode": self._vertex_color_mode,
             "voxel_backend": self._reported_voxel_backend(renderer),
@@ -2008,7 +2051,8 @@ class HeadlessController(object):
             "indices": self._uploaded.get("indices"),
             "geometry_notes": self._uploaded.get("notes", []),
         }
-        payload["pixels"] = self._frame_pixels(frame, width, height)
+        if pixels is not None:
+            payload["pixels"] = pixels
         if png_path:
             try:
                 payload["png"] = self._write_png(frame, png_path, width, height)
@@ -2302,6 +2346,7 @@ class HeadlessController(object):
         height: int,
         view: Optional[Any] = None,
         pixel_format: str = "",
+        pixel_evidence: bool = True,
     ) -> Dict[str, Any]:
         """Draw one frame and return the measured reply (``ms``, ``width``,
         ``height``, ``pixels.coverage``).
@@ -2312,13 +2357,23 @@ class HeadlessController(object):
         through dev2's ``attach_target`` and detached again on every exit path: a
         swapchain the caller destroys afterwards can then never be submitted to a
         second time.  Because only the internal target is readable, an attached
-        request draws the canvas frame and then the same scene offscreen, so the
-        pixel evidence in the reply is never a stale backbuffer.
+        request that wants its pixels measured draws the canvas frame and then the
+        same scene offscreen, so the pixel evidence in the reply is never a stale
+        backbuffer.
+
+        ``pixel_evidence`` (ruling 10.32, interface 3) decides whether that second,
+        measurement-only draw happens at all: an unmeasured attached request draws the
+        canvas frame and nothing else, and the reply carries ``"pixel_evidence": false``
+        with one draw counted.  Every readback submit this door makes belongs to the one
+        frame whose pixels the caller asked for, which is what dev2's renderer memo counts
+        as one download per presented frame.
 
         This is the door the UI paints through: ``ui/viewport_tab.py`` asks the facade for
         ``render_to_target`` on resize and on the frame debt, so the startup gradient the
         user sees is produced by this method, with no asset in hand, through the same code
-        the ``render`` verb uses (requirement 1 plus 4.3).
+        the ``render`` verb uses (requirement 1 plus 4.3).  The pump side of that pair is
+        dev3's call to pass ``pixel_evidence=False``; the default keeps every existing
+        caller, including contract 10.2's ``pixels.coverage``, answering exactly as before.
         """
         self.require_frame_session()
         width = int(width)
@@ -2337,10 +2392,12 @@ class HeadlessController(object):
                 self.last_error = "attach_target is missing on %s, drawing offscreen" % self._bound_renderer_name()
         draws = 0
         try:
-            if attached:
-                payload = self.render(width, height)
+            if attached and pixel_evidence:
+                # The canvas frame is what the user sees; its numbers are overwritten by the
+                # offscreen reply, so measuring it would buy a download nobody reads.
+                self.render(width, height, pixel_evidence=False)
                 draws += 1
-            payload = self.render(width, height)
+            payload = self.render(width, height, pixel_evidence=bool(pixel_evidence))
             draws += 1
         finally:
             if attached:
@@ -2355,7 +2412,15 @@ class HeadlessController(object):
         return payload
 
     def last_frame_ms(self) -> Optional[float]:
-        """CPU wall clock ms of the last frame this session really drew."""
+        """CPU wall clock ms of the last frame this session really drew.
+
+        Ruling 10.32: the number is the whole frame, not the submit bracket.  It covers the
+        draw list, the geometry and material push, the camera set, ``renderer.render()`` and -
+        for a frame that asked for pixel evidence - the pixel download and the frame
+        statistics.  What it cannot cover is the work of putting the picture on the screen:
+        the Qt paint event and the bitmap blit belong to ``atreeviewer/ui`` (the bitmap route
+        ruling 10.32 keeps), and the command transport and JSON write belong to the caller.
+        """
         return None if self._last_frame_ms is None else float(self._last_frame_ms)
 
     # -- describe -----------------------------------------------------------------------
@@ -2836,6 +2901,24 @@ def _row_int(row: Any, key: str) -> Optional[int]:
 
 
 def _json_safe(value: Any) -> Any:
+    """Pin a value to what one ASCII JSON reply line can carry (ruling 10.32, wave A).
+
+    The shape is the sanitizing pattern ``atreeviewer/cli/_fallback.py`` uses for the
+    degraded reader's own text: rebuild the containers, flatten the array, turn the numpy
+    scalar wrappers into Python scalars, decode bytes without ever raising, and only then
+    fall back to ``str``.  Branch *order* is part of that rule rather than an implementation
+    detail: a numpy integer, float or bool wrapper is not a Python ``int``/``float``/``bool``,
+    so the same three branches moved below the passthrough would print ``np.int64(3)`` on the
+    wire, and ``bytes`` moved below it would print ``b'..'`` instead of the text.  ``replace``
+    on the decode is the choice the fallback header fields make too - one bad byte costs a
+    U+FFFD, it never costs the reply - and it stays safe because ``protocol.dumps`` writes the
+    envelope with ``ensure_ascii``, which escapes that U+FFFD back into ASCII.
+
+    No byte source in this wave reaches the ``bytes`` branch: asset text that could carry one
+    is refused or normalized by dev1's reader before the controller sees it (see
+    ``_fallback._material_name`` and ``_decode_cstring``).  The wave therefore pins the shape
+    and the order in ``tests/test_static_rules.py`` and changes no behaviour here.
+    """
     if isinstance(value, dict):
         return {str(key): _json_safe(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):

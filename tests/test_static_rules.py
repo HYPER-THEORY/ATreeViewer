@@ -28,6 +28,15 @@ a wgpu device before a frame has been asked for.
 The data is read with ``ast`` rather than by importing, so a map row that stops being a
 literal is a failure, and so this suite cannot be dragged into a sibling module's
 import side effects.
+
+``FrameEvidenceGateTest`` is phase 16's ruling 10.32 gate, and it is the one part of this file
+that runs code instead of reading it: it drives ``HeadlessController`` through a frame source
+that counts, on a machine with no GPU and no asset in hand, and asserts call counts -- zero frame
+statistics on an unmeasured frame, at most one pixel download per drawn frame, none of the
+full-frame numpy entry points without a request -- never milliseconds.  The same counters then
+measure a frame that does ask for evidence, so a counter that could not have noticed is itself a
+failure.  Its last rule pins ``_json_safe``'s branch order, which is the shape the single ASCII
+reply line depends on.
 """
 
 from __future__ import annotations
@@ -36,6 +45,7 @@ import ast
 import os
 import re
 import sys
+import threading
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1683,6 +1693,294 @@ class Phase15CostRuleTest(unittest.TestCase):
 
 
 
+class FrameEvidenceGateTest(unittest.TestCase):
+    """Ruling 10.32 interface 3: pixel evidence is on demand, and the gates are counts.
+
+    The window paints through :meth:`HeadlessController.render_to_target`, and measuring that
+    door is most of a frame.  A warm 1280x800 empty-session frame on a quiet machine (load
+    witness 1.03x) reported ``ms 55.85`` out of ``submit_ms 0.28`` plus ``readback_ms 1.295``
+    plus ``stats_ms 53.85``, and the same frame asked for with ``pixel_evidence=False`` reported
+    ``ms 0.344`` (``cache/tmp/p16_probe.txt``; the loaded asset's version of the same pair is
+    ``cache/tmp/p16_probe2.txt``).  Re-measuring every interactive frame is what the user
+    counted as under ten frames a second, so the measurement became a per-frame request.
+
+    What keeps that request honest is a count and never a millisecond, because a millisecond on
+    this machine only evidences what the machine was doing at the time:
+
+    * an unmeasured frame calls the frame statistics zero times;
+    * no drawn frame submits more than one pixel download;
+    * an unmeasured frame reaches none of the numpy operations the full-frame ramp math is built
+      from, not even through an inlined copy of it.
+
+    Every gate drives the real door against a counting frame source and then drives it again
+    asking for evidence, with the same counters, so a counter that could never have noticed is
+    itself a failure.  No GPU, no Qt and no shipped asset is needed, which is what keeps the
+    suite runnable in the quick tier.
+    """
+
+    CONTROLLER = os.path.join(CLI_DIR, "controller.py")
+    CLASS = "HeadlessController"
+    SIZE = 64
+    #: The numpy entry points the frame statistics reach for, measured on an evidenced 64x64
+    #: frame in ``cache/tmp/p16_probe.txt``: one ``abs``, one ``unique``, two ``median``, one
+    #: ``argsort``, one ``arange``, two ``empty``, one ``stack``, and zero of every one of them
+    #: for the same frame drawn without evidence.  ``asarray`` is deliberately absent: the
+    #: camera path uses it on an evidenced and an unevidenced frame alike, so it discriminates
+    #: nothing and would only add a way for the gate to lie.
+    STATISTICS_CALLS = ("abs", "unique", "median", "argsort", "arange", "empty", "stack",
+                        "repeat", "linspace")
+    #: The subset the ramp deviation and the colour histogram always use, which is what the
+    #: positive control has to see fire.
+    CORE_STATISTICS_CALLS = ("abs", "unique", "median", "argsort", "arange", "empty", "stack")
+    MEASURED_SITES = ("_frame_stats", "_frame_pixels", "_read_frame", "_validated_frame")
+    DIGEST_SITES = ("_digest", "_unique_row_counts")
+
+    def _door(self, view=None, method="render", png_path=None, **kwargs):
+        """One frame through the real door, with every counter armed, as a measured triple."""
+        from atreeviewer.cli import controller as controller_module
+
+        import numpy as np
+
+        renderer = _CountingRenderer(self.SIZE)
+        session = controller_module.HeadlessController(renderer=renderer)
+        tally = _Tally()
+        tally.watch(controller_module.HeadlessController, self.MEASURED_SITES, "cls.")
+        tally.watch(controller_module, self.DIGEST_SITES, "mod.")
+        tally.watch(np, self.STATISTICS_CALLS, "np.")
+        try:
+            if method == "render":
+                payload = session.render(self.SIZE, self.SIZE, png_path, **kwargs)
+            else:
+                payload = session.render_to_target(self.SIZE, self.SIZE, view, **kwargs)
+        finally:
+            tally.release()
+            session.dispose()
+        return payload, renderer, tally
+
+    def test_an_unmeasured_frame_never_runs_the_frame_statistics(self):
+        """The pump's cost has to be zero calls, not a smaller number of them."""
+        payload, renderer, tally = self._door(method="render_to_target", pixel_evidence=False)
+        # The counted calls come first so a break names the call that moved, not the reply
+        # shape that followed from it (cache/tmp/p16_negprobe.txt, n12).
+        for name in self.MEASURED_SITES + self.DIGEST_SITES:
+            self.assertEqual(
+                tally.counts.get("cls." + name, 0) + tally.counts.get("mod." + name, 0), 0,
+                "an evidence-free frame still calls %s, which is the cost ruling 10.32 takes "
+                "off the interactive path" % name,
+            )
+        self.assertIs(
+            payload.get("pixel_evidence"), False,
+            "the reply does not say it skipped the measurement, so a reader cannot tell a frame "
+            "that was never measured from a measurement that went missing",
+        )
+        self.assertNotIn(
+            "pixels", payload,
+            "a frame reporting pixel_evidence false still carries a pixels block",
+        )
+        self.assertEqual(renderer.reads, 0, "an evidence-free frame still submitted a pixel readback")
+        self.assertEqual(
+            renderer.renders, 1,
+            "the frame still has to be drawn, or the window shows a picture nobody produced",
+        )
+        # The positive control: the same door, asked for evidence, has to light the same
+        # counters up, or every zero above is an empty assertion.
+        evidenced, _second, control = self._door(method="render_to_target")
+        self.assertIs(evidenced.get("pixel_evidence"), True, "the door's default stopped measuring")
+        for name in self.MEASURED_SITES + self.DIGEST_SITES:
+            self.assertGreater(
+                control.counts.get("cls." + name, 0) + control.counts.get("mod." + name, 0), 0,
+                "the counter for %s never fires even on a measured frame, so the zero above "
+                "proves nothing" % name,
+            )
+
+    def test_no_drawn_frame_submits_more_than_one_pixel_download(self):
+        """Dev2's renderer memo as a count: one download per frame this door presents.
+
+        The four routes the door can take, measured rather than asserted: offscreen with
+        evidence draws once and downloads once; offscreen without evidence draws once and
+        downloads zero times, which leaves the viewport tab's own blit readback the single
+        download of that frame; attached with evidence draws the canvas frame and the offscreen
+        copy but downloads once, because the attached draw's numbers are overwritten by the
+        offscreen reply; attached without evidence draws once and downloads zero times.
+        """
+        for label, view, kwargs, draws, reads in (
+            ("offscreen, evidence", None, {}, 1, 1),
+            ("offscreen, no evidence", None, {"pixel_evidence": False}, 1, 0),
+            ("attached, evidence", object(), {}, 2, 1),
+            ("attached, no evidence", object(), {"pixel_evidence": False}, 1, 0),
+        ):
+            payload, renderer, _tally = self._door(method="render_to_target", view=view, **kwargs)
+            self.assertEqual(
+                payload["draws"], draws,
+                "%s: the door counted %d draws, expected %d" % (label, payload["draws"], draws),
+            )
+            self.assertLessEqual(
+                renderer.reads, 1,
+                "%s: %d readback submits for %d drawn frames, so the interactive path pays for a "
+                "download whose numbers nobody reads" % (label, renderer.reads, payload["draws"]),
+            )
+            self.assertEqual(
+                renderer.reads, reads,
+                "%s: the readback count moved off the measured one, so the evidence route "
+                "changed shape without saying so" % label,
+            )
+            self.assertEqual(
+                renderer.renders, payload["draws"],
+                "%s: the door's draw count is not the number of frames that were rendered" % label,
+            )
+            self.assertLessEqual(
+                renderer.reads, payload["draws"],
+                "%s: more downloads than drawn frames is not one per presented frame" % label,
+            )
+            self.assertEqual(
+                renderer.attachments, renderer.detaching,
+                "%s: a target was attached and never released, so a swapchain the caller "
+                "destroys could be submitted to a second time" % label,
+            )
+
+    def test_an_unmeasured_frame_does_no_full_frame_numpy_work(self):
+        """No int32 upcast, float64 ramp, deviation, hash or histogram without a request."""
+        _payload, _renderer, tally = self._door(method="render_to_target", pixel_evidence=False)
+        silent = {
+            name: tally.counts["np." + name]
+            for name in self.STATISTICS_CALLS
+            if tally.counts["np." + name]
+        }
+        self.assertEqual(
+            silent, {},
+            "an evidence-free frame ran full-frame numpy: %s. Ruling 10.32 keeps the statistics "
+            "off the interactive path, and an inlined copy of the math counts as on it" % silent,
+        )
+        _evidenced, _second, control = self._door(method="render_to_target")
+        blind = [name for name in self.CORE_STATISTICS_CALLS if not control.counts["np." + name]]
+        self.assertEqual(
+            blind, [],
+            "these numpy entry points never fire even on a measured frame, so the zero above "
+            "proves nothing: %s" % blind,
+        )
+
+    def test_the_reply_names_the_evidence_it_owes(self):
+        """The key is always there, never a stand-in, and the stages account for the frame time."""
+        measured, _renderer, _tally = self._door(method="render_to_target")
+        unmeasured, _second, _control = self._door(method="render_to_target", pixel_evidence=False)
+        for label, payload, present in (("measured", measured, True), ("unmeasured", unmeasured, False)):
+            self.assertIn("pixel_evidence", payload, "%s: the reply omits the evidence key" % label)
+            self.assertIsInstance(payload["pixel_evidence"], bool, "%s: the evidence key is not a bool" % label)
+            self.assertIs(payload["pixel_evidence"], present, "%s: the evidence key and the frame disagree" % label)
+            self.assertIs("pixels" in payload, present, "%s: the pixels block and the key disagree" % label)
+            self.assertIs(payload["readback_ms"] is None, not present, "%s: a readback was reported that did not happen" % label)
+            self.assertIs(payload["stats_ms"] is None, not present, "%s: a statistics time was reported that did not happen" % label)
+            self.assertIsInstance(payload["ms"], float, "%s: the frame left the reply without a time" % label)
+            self.assertGreaterEqual(payload["ms"], payload["submit_ms"], "%s: ms no longer contains the submit" % label)
+        # The reported stages are the frame, within the reply's own 3 decimal rounding: three
+        # stages rounded up can overrun their sum by less than a microsecond each.
+        stages = measured["submit_ms"] + measured["readback_ms"] + measured["stats_ms"]
+        self.assertLessEqual(stages, measured["ms"] + 0.002, "the measured stages overrun the frame time")
+        self.assertGreaterEqual(measured["ms"] + 0.002, stages, "ms contains work the reply never names")
+        self.assertEqual(
+            unmeasured["readback_ms"], None,
+            "an unmeasured frame reports a zero readback instead of no reading (contract 9.5)",
+        )
+        self.assertIs(unmeasured["attached"], False, "no view was handed in, so nothing was attached")
+        self.assertEqual(unmeasured["items"], 0, "a session with no asset draws no geometry")
+
+    def test_a_png_still_downloads_the_frame_it_writes(self):
+        """A frame that has to be saved reads its pixels, and still skips the statistics."""
+        path = os.path.join(ROOT, "cache", "tmp", "p16_gate_frame.png").replace("\\", "/")
+        payload, renderer, tally = self._door(png_path=path, pixel_evidence=False)
+        self.assertIs(payload["pixel_evidence"], False, "a png request silently turned evidence on")
+        self.assertEqual(renderer.reads, 1, "the png was written without downloading a frame")
+        self.assertNotIn("pixels", payload, "the png request also invented a statistics block")
+        self.assertEqual(
+            tally.counts["cls._frame_stats"] + tally.counts["mod._digest"], 0,
+            "saving a png ran the full-frame statistics, which is the cost 10.32 takes off the "
+            "interactive path",
+        )
+        self.assertTrue(os.path.isfile(path), "the reply names a png that was not written: %s" % payload.get("png"))
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    def test_the_cli_render_verb_still_always_measures(self):
+        """Contract 10.2 and both acceptance doors: the wire's frame keeps its pixels.
+
+        The default is pinned twice over, because either half can be moved alone: the keyword
+        default on both frame doors, and the ``render`` verb's own call site, which must not
+        start passing an evidence argument.  A flipped default would turn every pixel assertion
+        in the CLI suites into a refusal that looks like a missing feature rather than a
+        withdrawn request.
+        """
+        for name in ("render", "render_to_target"):
+            method = _class_method(self.CONTROLLER, self.CLASS, name)
+            labels = [arg.arg for arg in method.args.args]
+            self.assertIn("pixel_evidence", labels, "%s lost the on-demand evidence keyword" % name)
+            tail = len(labels) - len(method.args.defaults)
+            index = labels.index("pixel_evidence") - tail
+            default = method.args.defaults[index] if 0 <= index < len(method.args.defaults) else None
+            self.assertTrue(
+                isinstance(default, ast.Constant) and default.value is True,
+                "%s no longer defaults to measuring pixels, so contract 10.2's pixels.coverage "
+                "disappears for every caller that does not name the keyword" % name,
+            )
+        dispatch = _class_method(self.CONTROLLER, self.CLASS, "_dispatch")
+        calls = [
+            call
+            for call in _calls_any(dispatch, "render")
+            if isinstance(call.func, ast.Attribute) and call.func.attr == "render"
+        ]
+        self.assertTrue(calls, "the render verb no longer calls the frame door")
+        for call in calls:
+            self.assertEqual(
+                [keyword.arg for keyword in call.keywords], [],
+                "the wire's render verb now passes %s, so a CLI frame could stop measuring "
+                "pixels without saying so" % [keyword.arg for keyword in call.keywords],
+            )
+
+    def test_json_safe_keeps_the_branch_order_the_reply_line_depends_on(self):
+        """Ruling 10.32 wave A pins the shape of ``_json_safe``, and pins no behaviour.
+
+        The gate is the narrowing *order*, because that is the part a reader cannot see kept: a
+        numpy integer, float or bool wrapper is not a Python ``int``/``float``/``bool`` and
+        ``bytes`` is not ``str``, so either group of branches moved below the JSON passthrough
+        prints ``np.int64(3)`` or ``b'x'`` on the one ASCII line instead of the value.  Dropping
+        the bytes branch, stopping a container branch from recursing, or decoding without
+        ``replace`` all read as a change here, and the comment above the function is what names
+        the order load bearing.
+        """
+        function = _module_function(self.CONTROLLER, "_json_safe")
+        branches = _sanitizer_branches(function)
+        self.assertEqual(
+            [label for label, _node in branches],
+            list(_SANITIZER_ORDER),
+            "_json_safe no longer narrows in the order the reply line depends on: %s"
+            % ([label for label, _node in branches],),
+        )
+        flat = [
+            label
+            for label, node in branches
+            if label in ("dict", "list", "ndarray") and not _calls_any(node, "_json_safe")
+        ]
+        self.assertEqual(
+            flat, [],
+            "these container branches stopped sanitizing what they hold: %s" % flat,
+        )
+        literals = {
+            node.value
+            for node in ast.walk(function)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        }
+        self.assertIn("ascii", literals, "_json_safe no longer decodes bytes as ascii")
+        self.assertIn("replace", literals, "_json_safe no longer replaces an undecodable byte instead of losing the reply")
+        doc = ast.get_docstring(function) or ""
+        for token in ("_fallback", "order", "10.32"):
+            self.assertIn(token, doc, "the comment that makes the branch order load bearing lost %r" % token)
+        self.assertEqual(
+            _source(self.CONTROLLER).count("def _json_safe("), 1,
+            "a second _json_safe means one of them is not the reply sanitizer this rule pins",
+        )
+
+
 _CLASS_NODE_CACHE: dict = {}
 _FUNCTION_CACHE: dict = {}
 
@@ -1791,6 +2089,139 @@ def _first_call_any(node, name: str):
     """The earliest such call by source line, which is the order the rules compare."""
     found = _calls_any(node, name)
     return min(found, key=lambda call: call.lineno) if found else None
+
+
+#: The shape each branch of ``_json_safe`` narrows, keyed by the type its test names.  Ordered
+#: by the source, because the order is the rule: the numpy wrappers are not Python scalars and
+#: ``bytes`` is not ``str``, so a branch that falls past the passthrough prints a repr.
+_SANITIZER_SHAPES = (
+    ("dict", ("dict",)),
+    ("list", ("list", "tuple")),
+    ("ndarray", ("ndarray",)),
+    ("integer", ("integer",)),
+    ("floating", ("floating",)),
+    ("np_bool", ("bool_",)),
+    ("bytes", ("bytes",)),
+    ("plain", ("bool", "int", "float", "str")),
+)
+_SANITIZER_ORDER = ("dict", "list", "ndarray", "integer", "floating", "np_bool", "bytes", "plain", "str")
+
+
+def _sanitizer_branches(function) -> list:
+    """``_json_safe`` as ``(shape, statement)`` pairs, in the order the function tries them.
+
+    A chain of ifs that each return, plus the last-resort ``return str(value)``.  Read off the
+    type each test mentions rather than off the line numbers, so a deleted or reordered branch
+    fails the rule instead of shifting it.
+    """
+    branches = []
+    for statement in function.body:
+        if isinstance(statement, ast.If):
+            names = _names_in(statement.test)
+            for label, members in _SANITIZER_SHAPES:
+                if names.intersection(members):
+                    branches.append((label, statement))
+                    break
+            continue
+        if isinstance(statement, ast.Return) and "str" in _names_in(statement.value):
+            branches.append(("str", statement))
+    return branches
+
+
+class _Tally(object):
+    """Count the calls that reach a name, then put the original back.
+
+    A structural gate has to be able to notice, so it watches the call instead of the source:
+    the only honest statement that an unmeasured frame does no statistics is that nothing was
+    called.  Only calls made on the thread that armed the counter are counted, so a decode still
+    running in a loader thread from another suite cannot be mistaken for frame work.  ``release``
+    restores whatever was there, staticmethod object included, whether the body passed or not.
+    """
+
+    def __init__(self):
+        self.counts = {}
+        self._saved = []
+        self._ident = threading.get_ident()
+
+    def watch(self, owner, names, prefix=""):
+        for name in names:
+            original = owner.__dict__.get(name)
+            if original is None:
+                raise AssertionError("%s has no %s to count" % (getattr(owner, "__name__", owner), name))
+            bare = original.__func__ if isinstance(original, staticmethod) else original
+            key = prefix + name
+            self.counts[key] = 0
+            self._saved.append((owner, name, original))
+
+            def wrap(bare=bare, key=key):
+                def counter(*args, **kwargs):
+                    if threading.get_ident() == self._ident:
+                        self.counts[key] += 1
+                    return bare(*args, **kwargs)
+                return counter
+
+            replacement = wrap()
+            setattr(owner, name, staticmethod(replacement) if isinstance(original, staticmethod) else replacement)
+
+    def release(self):
+        for owner, name, original in reversed(self._saved):
+            setattr(owner, name, original)
+        del self._saved[:]
+
+
+class _CountingRenderer(object):
+    """A frame source that only counts, so the evidence gates need no GPU, no Qt and no asset.
+
+    It answers the contract section 4 surface the controller uses, hands back a fixed uint8
+    buffer of the size it was last given, and records every download and every draw.  Nothing in
+    it is a second opinion about pixels: the gate counts calls, and the buffer exists only so the
+    evidenced path has something to measure.
+    """
+
+    def __init__(self, size: int = 64) -> None:
+        self.size = (int(size), int(size))
+        self.reads = 0
+        self.renders = 0
+        self.attachments = 0
+        self.detaching = 0
+        self.buffer = None
+
+    def set_camera(self, view, proj, eye):
+        pass
+
+    def set_items(self, items):
+        pass
+
+    def resize(self, width, height):
+        self.size = (int(height), int(width))
+        self.buffer = None
+
+    def render(self):
+        self.renders += 1
+        return 0.5
+
+    def read_pixels(self):
+        self.reads += 1
+        if self.buffer is None:
+            import numpy as np
+
+            height, width = self.size
+            array = np.zeros((height, width, 4), np.uint8)
+            array[..., 3] = 255
+            self.buffer = array
+        return self.buffer
+
+    def attach_target(self, view, width, height, pixel_format):
+        self.attachments += 1
+
+    def detach_target(self):
+        self.detaching += 1
+
+    def stats(self):
+        return {"frames": self.renders}
+
+    def dispose(self):
+        pass
 
 
 if __name__ == "__main__":  # pragma: no cover

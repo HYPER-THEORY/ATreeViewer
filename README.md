@@ -450,6 +450,131 @@ The recipe, in words:
   the entry point must not duplicate them), while `--exit-after MS` is forwarded **only
   when it was given**, so an interactive launch never picks up an auto exit.
 
+### Pixel evidence on demand
+
+Contract 10.32 interface 3. Both frame doors, the `render` verb and the facade method the viewport
+tab calls, run through one body, `HeadlessController.render` (`atreeviewer/cli/controller.py:1963`),
+and that body now takes `pixel_evidence`. The keyword decides whether a frame is only *drawn* or
+drawn *and measured*:
+
+| route | draws | pixel downloads | `pixels` block | `readback_ms`, `stats_ms` |
+|-------|-------|-----------------|----------------|---------------------------|
+| `pixel_evidence=True`, the default: the `render` verb, an offscreen png, `tools/visual_acceptance.py`, every CLI assertion | 1 (2 when attached) | 1 | present | measured |
+| `pixel_evidence=False`: the interactive pump, once dev3 names it | 1 | 0 | absent | `null`, `null` |
+
+The default is `True` on purpose, so nothing that asks for a frame today has to change: the wire,
+the empty-session suite, the VRAM suite and the acceptance tool still receive the same `pixels`
+block with the same keys. A caller opts out by naming the keyword, and the reply then carries an
+explicit `"pixel_evidence": false` (`controller.py:2045`) with the two stages it did not run set to
+`null` -- contract 9.5's rule that an unmeasured stage is never dressed up as a zero -- and no
+`pixels` key at all (`controller.py:2055`). The `rendered` notification still strips the block
+(`controller.py:2064`), so the event shape does not change either way.
+`FrameEvidenceGateTest` in `tests/test_static_rules.py` is the red-on-break half of this: the reply
+has to name the evidence it owes, and a `0` standing in for `false` fails.
+
+For the attached route the door draws the canvas frame first and, only when evidence was asked for,
+the offscreen copy second: `draws: 2, attached: true, readback submits: 1` with evidence and
+`draws: 1, readback submits: 0` without it, because the attached draw's numbers were going to be
+overwritten by the offscreen reply anyway. That is dev2's "one readback per presented frame" note
+expressed as a count.
+
+What the keyword buys, on a loaded asset (`default_lz4.atree`, 6654 bytes) at 1280x800 on an
+NVIDIA GeForce RTX 4060 Laptop GPU via Vulkan, six interleaved rounds, load witness pair 1.01x and
+1.04x stall -- both inside the 1.60 quiet band [cache/tmp/p16_probe2.txt]:
+
+| frame | submit | readback | frame statistics | total (median) | min to max |
+|-------|--------|----------|------------------|----------------|------------|
+| measured, phase 15's only route | 0.16 ms | 1.05 ms | 54.50 ms | 56.03 ms | 54.89 to 58.15 ms |
+| drawn only, the pump's route | 0.23 ms | none | none | 0.73 ms | 0.70 to 0.98 ms |
+
+98.7% of the frame the viewport used to pay (55.30 ms of 56.03 ms) is what the keyword removes,
+and 54.50 ms of it -- 97.3% -- is the statistics pass rather than the download. The GPU side did
+not move: `submit_ms`, which is `renderer.render()`, is 0.14 to 0.25 ms on both routes, which is
+the same conclusion dev2's renderer memo reaches from the device side. These milliseconds are a
+report, not a gate; ruling 10.32 says the self test may only gate structure, and the three
+structural gates are counts taken with a live probe (`_frame_stats` zero calls on an unmeasured
+frame, at most one readback submit per drawn frame, no full-frame numpy entry point inside an
+evidence-free frame). Twelve deliberate breaks -- forcing the download back on, claiming the key
+always true, putting a `0` in it, reporting a zero `readback_ms`, re-measuring the attached draw,
+drawing twice, inlining an `np.median` into `render()`, flipping the default off, letting the
+`render` verb opt out, turning the statistics back on for a png, reordering `_json_safe`, running
+the statistics on an unasked frame -- each turn at least one rule of `FrameEvidenceGateTest` red, by
+name, in cache/tmp/p16_negprobe.txt, and restoring the file turns the class green again with the bytes
+verified identical. The empty-session counts a stub renderer sees are in cache/tmp/p16_probe.txt.
+The seventh rule of that class is not a frame gate:
+`test_json_safe_keeps_the_branch_order_the_reply_line_depends_on` pins the sanitizer every reply line
+passes through -- the order it narrows in, that each container branch still recurses, that bytes still
+decode as `ascii` with `replace`, and that the docstring which calls the order load bearing is still
+there. It pins shape and comment, not new behaviour: this wave adds no reachable byte source, so the
+rule's job is to fail the reorder that would one day print `b'x'` on the single ASCII reply line, which
+is probe n11 of that log.
+
+Not yet wired, and not this file's to wire: `atreeviewer/ui/facade.py` and the viewport tab belong
+to dev3, and the live window only gets the second row of that table once dev3's pump call names
+`pixel_evidence=False`. Until then the interactive path still asks for evidence and pays the first
+row. The UI keeps the bitmap delivery route: the viewport tab reads the frame back and blits it
+itself, which is what keeps a presented frame capturable for the pixel assertions and the CLI
+screenshot contract, so the saving here is the statistics pass, not the blit.
+
+### What the HUD reports now
+
+`stats.metrics.last_render_ms`, `HeadlessController.last_frame_ms()`
+(`atreeviewer/cli/controller.py:2414`) and the reply's own `ms` used to be one short clock: the
+baseline started its timer immediately before `renderer.render()` and stopped it immediately after
+(`7471529`, `controller.py:1980`, `1985` and `1988`), so the number was the CPU wall clock of the submit
+alone
+-- 0.14 to 0.25 ms on a warm device, agreeing with the renderer's own `gpu_ms` to a hundredth -- and
+`render_items()`, the pixel download and the whole statistics pass fell outside it. `last_render_ms`
+then took `max()` of that and the renderer's figure. That is why a HUD reading "0.2 ms" sat over a
+window that moved at a walk: the reading was true of the draw call and false of the frame.
+
+All three now carry one number: the end to end wall clock of the frame this controller produced, timed
+from the moment the frame is asked for (`controller.py:2026`, `controller.py:2027`).
+`tests/test_cli_end_to_end.py:2544` still pins `last_frame_ms() == payload["ms"]`, so the HUD and the
+wire cannot drift apart, and `test_cli_empty_session.py:393` still pins it above zero for a presented
+frame.
+
+Included in that number:
+
+- `render_items()`: the visible set for the current selection, its cluster and geometry lookups and the
+  transform each item carries;
+- the renderer resize and target attach/detach bookkeeping, and `set_camera`;
+- `renderer.render()` itself, still broken out on its own as `submit_ms` (this controller's wall clock
+  around that call, which is what `ms` used to be in full) and as `gpu_ms` (the renderer's own figure for
+  it, the number the HUD used to show); on the frames measured above the two agree to within 0.02 ms,
+  which is the point -- the draw is not where the frame goes;
+- on a measured frame only, the pixel download (`readback_ms`) and the statistics pass
+  (`stats_ms`), each timed separately so a reader can see which stage the frame spent.
+
+Excluded, by ownership rather than by oversight:
+
+- the Qt paint and the bitmap blit the ui layer does *after* this returns, and the readback that
+  call performs -- `atreeviewer/ui/viewport_tab.py` is dev3's, and it owns the presented frame;
+- the transport: reading the command, building the reply envelope and writing the JSON line
+  (`atreeviewer/cli/protocol.py`), which is why the envelope's outer `ms` is a different, larger
+  clock than the frame's;
+- anything the window server does after the blit.
+
+So the HUD number is "what this controller needed to produce one frame", not "what the screen
+showed per frame". A frame Qt repaints without asking the controller never enters it, and a frame
+this controller draws without a window is still measured in full. Note that
+`stats.metrics.last_frame_ms` is a different key from the facade method of the same name: the metrics
+field is the renderer's own reading, carried through `ViewerRenderer.stats()` from dev2's side, which
+is why it tracks `gpu_ms` rather than `ms`; the facade's `last_frame_ms()` and
+`metrics.last_render_ms` are the controller's end to end number. The line format of the HUD
+readout is unchanged; only its value moved, and the `05` acceptance state still asserts it is
+non-zero rather than a particular size. As with every other figure here, a frame time is stated
+with the load witness of the run that measured it.
+
+Two consequences a reader of this page has to hold at once. The reply transcripts quoted further up
+are transcripts of the runs they cite, recorded before the clock moved, so their `ms` still shows the
+old submit-only width and sits equal to `gpu_ms`; a frame drawn on this tree answers with the wider
+number instead [cache/tmp/p16_probe2.txt]. And `docs/CONTRACT.md:371`, the bullet in dev3's section 5
+that says the overlay shows `last_frame_ms`, "which is CPU wall clock around submit", was true of the
+controller when it was written and is not true of it now -- ruling 10.32 is what moved the clock, the
+contract is not dev4's to edit in this wave, and the sentence is flagged here rather than quietly
+re-based.
+
 ## Self test
 
 ```
@@ -518,19 +643,21 @@ distinguishable without re-running anything; the subsection
 
 | invocation | items | wall clock | condition the seconds were measured under |
 |------------|-------|------------|-------------------------------------------|
-| `python -m tests.selftest` (delivered) | 786 pass, 7 skip (0 blocked), 0 fail, 0 error | 41.26 s and exit 0, of the 45 s budget, which is the `2026-11-30T16:40:41Z` record this page quotes; ten default-tier runs were taken for this page and the paragraph below reports all ten as measured, not averaged. The phase 14 record this row replaces was 775 pass / 0 fail / 0 error / 7 skip with 42.80 s recorded from six runs (two finished at 41.73 and 42.80 s, three stopped at 45.26, 45.86 and 46.46 s and one wide `--budget 180` probe finished at 156.40 s with 3 fail and 1 error, all four of them child-process cost cases in `test_cli_end_to_end`); that record took one witness sample per run and eleven fewer cases, so it stays history and is not this row's number. Contract 10.29 records four quiet runs of the pre-witness tree at 37.07 to 39.02 s and contract 10.30 records the leader's loaded run of it at 45.77 s | The pair, start -> end, printed by the runs it describes: **41.26 s at 1.19x -> 1.02x**, 41.42 s at 1.07x -> 1.03x, 42.52 s at 1.08x -> 1.76x, 43.56 s at 1.03x -> 1.02x, 43.74 s at 1.04x -> 1.03x and the 46.39 s stop at 1.32x -> 1.67x. Every start reading is inside the 1.60 quiet band (1.03x to 1.32x); four end readings agree with their start (1.02x to 1.03x) and two cross the band after a quiet start, 1.76x on a run that finished and 1.67x on the run the guard stopped -- which is the phase 14 hole of [The load witness](#the-load-witness) closing in the run's own output rather than in a model of the machine. The four before-tree runs read 1.03x, 1.04x, 1.19x and 1.41x at the start and recorded no end sample at all, because that code took none. Same desktop as phase 14, the team's own tool calls running and nothing else heavy; contract 10.30's six-competitor 1.75x and sixteen-competitor 6.22x probes stay in that subsection as the loaded reference points, together with the 51.03x/58.55x reading this phase caught by accident |
+| `python -m tests.selftest` (delivered, phase 16 wave A) | 806 pass, 7 skip (0 blocked), 0 fail, 0 error | 41.60 s and exit 0, of the 45 s budget, which is the `2026-11-30T17:57:02Z` record this page's per-suite table and its wave A paragraphs quote. Four default-tier runs were taken on the wave A tree and one on the same tree with the baseline controller and static rules restored, and the paragraph under the phase 15 report lists all five as measured, not averaged [cache/tmp/p16_tier1.txt] [cache/tmp/p16_tier_after1.txt] [cache/tmp/p16_tier_after2.txt] [cache/tmp/p16_tier_final.txt] [cache/tmp/p16_tier_before1.txt] | The pair, start -> end, of the four delivered-tree runs: **41.60 s at 1.04x -> 1.52x**, 41.23 s at 1.03x -> 1.34x, 43.15 s at 1.07x -> 1.57x and 41.85 s at 1.90x -> 1.34x -- the last one's start sample above the 1.60 band, so its seconds describe a machine that got quieter while it ran, which is why the 41.60 s pair is the quoted one. The before side of the A/B read 42.38 s at 1.04x -> 1.37x on the same desktop with the `7471529` controller. All five inside the band at the start, none stopped by the guard, nothing else heavy on the desktop but the team's own tool calls |
+| `python -m tests.selftest` (delivered, phase 15) | 786 pass, 7 skip (0 blocked), 0 fail, 0 error | 41.26 s and exit 0, of the 45 s budget, which is the `2026-11-30T16:40:41Z` record the phase 15 page quotes and the history the row above replaces; ten default-tier runs were taken for that page and its paragraph reports all ten as measured, not averaged. The phase 14 record this row replaces was 775 pass / 0 fail / 0 error / 7 skip with 42.80 s recorded from six runs (two finished at 41.73 and 42.80 s, three stopped at 45.26, 45.86 and 46.46 s and one wide `--budget 180` probe finished at 156.40 s with 3 fail and 1 error, all four of them child-process cost cases in `test_cli_end_to_end`); that record took one witness sample per run and eleven fewer cases, so it stays history and is not this row's number. Contract 10.29 records four quiet runs of the pre-witness tree at 37.07 to 39.02 s and contract 10.30 records the leader's loaded run of it at 45.77 s | The pair, start -> end, printed by the runs it describes: **41.26 s at 1.19x -> 1.02x**, 41.42 s at 1.07x -> 1.03x, 42.52 s at 1.08x -> 1.76x, 43.56 s at 1.03x -> 1.02x, 43.74 s at 1.04x -> 1.03x and the 46.39 s stop at 1.32x -> 1.67x. Every start reading is inside the 1.60 quiet band (1.03x to 1.32x); four end readings agree with their start (1.02x to 1.03x) and two cross the band after a quiet start, 1.76x on a run that finished and 1.67x on the run the guard stopped -- which is the phase 14 hole of [The load witness](#the-load-witness) closing in the run's own output rather than in a model of the machine. The four before-tree runs read 1.03x, 1.04x, 1.19x and 1.41x at the start and recorded no end sample at all, because that code took none. Same desktop as phase 14, the team's own tool calls running and nothing else heavy; contract 10.30's six-competitor 1.75x and sixteen-competitor 6.22x probes stay in that subsection as the loaded reference points, together with the 51.03x/58.55x reading this phase caught by accident |
 | `python -m tests.selftest --quick` | 768 pass, 13 skip (0 blocked), 0 fail, 0 error | 33.07 s recorded, exit 0, of the 45 s budget, the `2026-11-30T16:41:55Z` row. The shipped assets are absent by construction here and the run says so, which is what exit 4 would be for on a run that did not opt out | start 1.45x, end 1.06x, both inside the 1.60 quiet band, median 1.809/1.915 ms, same desktop as the runs above |
 | `python -m tests.selftest --full` | 793 pass, 0 skip (0 blocked), 0 fail, 0 error | 62.95 s recorded, exit 0, of the 120 s budget, the `2026-11-30T16:43:01Z` row | start 1.51x, end 1.02x, both inside the 1.60 quiet band, median 1.776/1.748 ms, same desktop |
 
-Ten default-tier runs were taken for this page and they are reported as measured, not averaged. The six
+The phase 15 batch took ten default-tier runs for this page and they are reported as measured, not averaged. The six
 on the delivered tree are 41.26, 41.42, 42.52, 43.56 and 43.74 s, each printing 786 pass / 0 fail /
 0 error / 7 skip (0 blocked) and exiting 0, and one 46.39 s run stopped at the 45 s guard, printing `the
 budget was exceeded, this run fails` with `tiers: default not recorded` and exiting 3 with no case
 failed. The four on the `9f178e9` tree this branch was cut from -- the before side of the cli trim, taken
 with the same driver and the same shipped guard -- are 44.23 and 45.00 s finished (775 pass, exit 0) and
 45.36 and 47.29 s stopped (exit 3; the 45.36 s one measured all 775 cases before the clock ran out). No
-case failed or errored in any of the ten. The recorded run the table above quotes is the 41.26 s one,
-named by its `2026-11-30T16:40:41Z` ledger timestamp, and the ledger order across the batches is worth
+case failed or errored in any of the ten. The recorded run that batch's table quoted is the 41.26 s one,
+named by its `2026-11-30T16:40:41Z` ledger timestamp; on the wave A tree the ledger's `default` entry is
+the `2026-11-30T17:57:02Z` run, and that is the record this page's per-suite table quotes. The ledger order across the batches is worth
 stating because it is the mechanic the block below documents: a stop drops the tier, so the 46.39 s stop
 printed `default  unmeasured (no recorded run of this tier in .../tier_ledger.json)` until the 41.42 s run
 put a record back, and the last writer wins -- both before-tree runs recorded their own 44.23 and 45.00 s
@@ -549,6 +676,24 @@ no static-suite saving: the static group reads 2.54 to 3.09 s across the five fi
 against its 3 s slice and went over it in the 43.74 s run (3.09 s), the same way the before tree's 44.23 s
 run went over it at 3.40 s. Section by section, the trims are
 itemised against their own timers below.
+
+Phase 16 wave A takes five more default-tier runs on this branch, reported the same way and not
+averaged. Four are the delivered tree: 41.23 s (pair 1.03x -> 1.34x), 41.85 s (1.90x -> 1.34x, the one
+run whose start sample was above the band, so its seconds describe a machine that got quieter while it
+ran), 43.15 s (1.07x -> 1.57x) and the recorded 41.60 s (1.04x -> 1.52x); every one printed `806 pass,
+0 fail, 0 error, 7 skip (0 blocked)` and exited 0, and none stopped at the guard
+[cache/tmp/p16_tier1.txt] [cache/tmp/p16_tier_after1.txt] [cache/tmp/p16_tier_after2.txt]
+[cache/tmp/p16_tier_final.txt]. The fifth is the A/B: the same tree with `atreeviewer/cli/controller.py`
+and `tests/test_static_rules.py` checked back out at `7471529`, printing `799 pass, 0 fail, 0 error,
+7 skip in 42.38s` at 1.04x -> 1.37x [cache/tmp/p16_tier_before1.txt]. The case count therefore moved
+786 -> 799 -> 806 on this page, and both steps are attributable: the thirteen are dev1's
+`test_core_format` 129 to 139 and dev3's `test_ui_app` 75 to 78 carried in from the merged baseline
+`7471529`, and the seven are `FrameEvidenceGateTest`. Those seven cost 5 ms of suite timer between the
+two sides of the A/B (566 ms against 571 ms, 46 rules against 53), which is inside the spread this
+paragraph already reports for that suite, so this page claims no static cost either way. What wave A
+changed about the seconds is the per-frame number in [Pixel evidence on demand](#pixel-evidence-on-demand),
+not the tier: the four delivered runs span 41.23 to 43.15 s against the baseline run's 42.38 s, which is
+the same spread the phase 15 batch showed across its own five finished runs.
 
 The clock did not reproduce the quiet figure of contract 10.29, and this page states the
 condition rather than arguing about it: the five finished runs of the delivered tree read 1.03x to 1.19x
@@ -859,10 +1004,15 @@ witness prints `load witness not recorded with this run (it predates contract 10
 ratio it did not measure, and a record that carries only the start reading prints `end sample unmeasured
 (it predates contract 10.31)`. The last two clauses are asserted by `LoadWitnessTest.test_the_tier_line_prints_the_witness_with_the_seconds`;
 no run of this tree prints them, because dev4's local ledger was rebuilt on the 10.31 code and every row
-in it now carries both sides. The three rows this page's runs recorded, as the runs themselves printed
+in it now carries the start and end sides of each pair. The rows the ledger holds, as the runs themselves printed
 them: `quick 33.07 s, 768 cases, load witness 1.45x at the start and 1.06x when the run ended`
-(`2026-11-30T16:41:55Z`), `default 41.26 s, 786 cases, 1.19x -> 1.02x` (`16:40:41Z`) and `full 62.95 s,
-793 cases, 1.51x -> 1.02x` (`16:43:01Z`), all three inside the 1.60 band at both ends:
+(`2026-11-30T16:41:55Z`), `default 41.60 s, 806 cases, 1.04x -> 1.52x` (`2026-11-30T17:57:02Z`, the wave
+A run; the `41.26 s, 786 cases, 1.19x -> 1.02x` entry at `16:40:41Z` was the phase 15 default row this
+file held before it) and `full 62.95 s,
+793 cases, 1.51x -> 1.02x` (`16:43:01Z`). The quick and full rows are the phase 15 entries verbatim: wave
+A re-ran neither tier, so their case counts belong to the 786-case tree and are labelled as that log rather
+than carried over as this branch's number. All three sit inside the 1.60 band at both ends, printed by
+the wave A run's own `tiers` block [cache/tmp/p16_tier_final.txt]:
 
 * `--full` over the delivered run: **7 extra cases, 17.98 s of case time, 21.69 s of wall clock**, printed
   by the `--full` run's own tier block (`cache/tmp/p15_full.txt`), and its case table gives the seven as
@@ -926,10 +1076,18 @@ exits **4** with `NOT GREEN: no shipped asset evidence in this run (exit code 4)
 negative case `AssetGateTest` proves from the outside. [cache/tmp/p15_static_gate.txt] The same pair of
 files, run with the shipped assets present as the ordinary static gate of acceptance item 4, printed
 `TOTAL 69 pass, 0 fail, 0 error, 0 skip (0 blocked) in 4.17s of the 45s budget` and exited 0.
-[cache/tmp/p15_static_pair.txt]
+[cache/tmp/p15_static_pair.txt] The wave A tree, that same ordinary static gate re-taken with the
+shipped assets present, prints `suite test_static_checks 2102 ms 18 pass 0 fail 0 error 0 skip`,
+`suite test_static_rules 515 ms 53 pass 0 fail 0 error 0 skip` and
+`TOTAL 76 pass, 0 fail, 0 error, 0 skip (0 blocked) in 4.22s of the 45s budget` beside `start (1.06x
+stall ...), end (1.27x stall ...) -- both inside the 1.60 quiet band`, and exits 0: 71 rules across the
+two files, 76 rows with the five step rows, the seven extra rules being `FrameEvidenceGateTest`.
+[cache/tmp/p16_static_pair.txt] The empty-assets negative case one paragraph above belongs to the phase
+15 tree's log; dev4 did not re-take it here and says so rather than carrying its 4.33 s forward.
 
-Per suite, from the recorded 41.26 s delivered run (the ledger's `default` entry timestamped
-`2026-11-30T16:40:41Z`, witness 1.19x at the start and 1.02x when the run ended), beside the same suite
+Per suite, from the recorded 41.60 s delivered run (the ledger's `default` entry timestamped
+`2026-11-30T17:57:02Z`, witness 1.04x at the start and 1.52x when the run ended, both inside the
+1.60 quiet band but drifting up as the run went on), beside the same suite
 timers from the 156.40 s sixteen-competitor probe -- which is contract 10.30's phase 14 log at a 6.22x
 single sample, because dev4 did not re-run a sixteen-competitor probe on this tree and says so rather than
 carrying the column silently -- against
@@ -938,31 +1096,55 @@ ratifies (core 4 s, render 4 s, ui 11 s, cli 20 s, static 3 s, steps 3 s):
 
 | suite | items | ms, recorded run | ms, phase 14 loaded probe | slice |
 |-------|-------|----------------|--------------------------|-------|
-| `test_cli_end_to_end` (dev4) | 98 pass, 2 skip | 17404 | 128733 | cli 20 s |
-| `test_cli_empty_session` (dev4) | 20 pass | 2369 | 2863 | cli 20 s |
-| `test_cli_vram_pressure` (dev4) | 7 pass, 5 skip | 1572 | 1701 | cli 20 s |
-| **the cli trio, summed** | 132 rows measured | **21344 (21.34 s)** | 133297 (133.30 s) | **cli 20 s** |
-| `test_static_rules` (dev4) | 46 pass | 424 | 434 | static 3 s |
-| `test_static_checks` (dev4) | 18 pass | 2117 | 2290 | static 3 s |
-| `test_format_synthetic` (dev4) | 31 pass | 75 | 85 | core 4 s |
-| `test_core_format` (dev1) | 129 pass | 2187 | 2386 | core 4 s |
-| `test_material_columns` (dev1) | 8 pass | 1129 | 1140 | core 4 s |
-| `test_channels_synthetic` (dev1) | 27 pass | 110 | 309 | core 4 s |
-| `test_render_channels` (dev2) | 81 pass | 1396 | 1517 | render 4 s |
-| `test_render_debug` (dev2) | 45 pass | 1241 | 1380 | render 4 s |
-| `test_render_voxel` (dev2) | 29 pass | 305 | 344 | render 4 s |
-| `test_ui_app` (dev3) | 75 pass | 5825 | 6246 | ui 11 s |
-| `test_ui_docks` (dev3) | 167 pass | 3234 | 3681 | ui 11 s |
-| steps, the four assets and the JSON demo | 5 pass | 1558 | 1752 | steps 3 s |
+| `test_cli_end_to_end` (dev4) | 98 pass, 2 skip | 14889 | 128733 | cli 20 s |
+| `test_cli_empty_session` (dev4) | 20 pass | 2301 | 2863 | cli 20 s |
+| `test_cli_vram_pressure` (dev4) | 7 pass, 5 skip | 1551 | 1701 | cli 20 s |
+| **the cli trio, summed** | 132 rows measured | **18741 (18.74 s)** | 133297 (133.30 s) | **cli 20 s** |
+| `test_static_rules` (dev4) | 53 pass | 571 | 434 | static 3 s |
+| `test_static_checks` (dev4) | 18 pass | 2528 | 2290 | static 3 s |
+| `test_format_synthetic` (dev4) | 31 pass | 97 | 85 | core 4 s |
+| `test_core_format` (dev1) | 139 pass | 2342 | 2386 | core 4 s |
+| `test_material_columns` (dev1) | 8 pass | 1621 | 1140 | core 4 s |
+| `test_channels_synthetic` (dev1) | 27 pass | 124 | 309 | core 4 s |
+| `test_render_channels` (dev2) | 81 pass | 1433 | 1517 | render 4 s |
+| `test_render_debug` (dev2) | 45 pass | 1424 | 1380 | render 4 s |
+| `test_render_voxel` (dev2) | 29 pass | 332 | 344 | render 4 s |
+| `test_ui_app` (dev3) | 78 pass | 6571 | 6246 | ui 11 s |
+| `test_ui_docks` (dev3) | 167 pass | 4029 | 3681 | ui 11 s |
+| steps, the four assets and the JSON demo | 5 pass | 1545 | 1752 | steps 3 s |
 
-Two item counts moved since this table last ran, and both are dev4's own phase 15 cases rather than
-measurement noise: `test_cli_end_to_end` 96 to 98 pass is the two new `LoadWitnessTest` cases and
-`test_static_rules` 37 to 46 is the five new `LoadWitnessWiringTest` rules plus the four
-`Phase15CostRuleTest` rules. The loaded column's 128733 and 434 ms belong to the 96-case and 37-case
+Three item counts moved since this table last ran. One is dev4's own phase 16 wave A work:
+`test_static_rules` 46 to 53 pass is the seven `FrameEvidenceGateTest` rules ruling 10.32 interface 3
+asked for. Two belong to the merged baseline `7471529` this branch started from rather than to
+measurement noise: `test_core_format` 129 to 139 is dev1's and `test_ui_app` 75 to 78 is dev3's, both
+carried in from main. The loaded column's 128733 and 434 ms belong to the 96-case and 37-case
 shapes of the phase 14 tree, which is one reason that column is labelled as a log rather than a
-comparison. No sibling suite changed count on this tree, and the seconds every sibling row reports moved by 0 to 5% between the two
+comparison. No sibling suite changed count on this tree beyond those two, and the seconds every sibling row reports moved by 0 to 24% between the two
 columns above while `test_cli_end_to_end` moved by 7.4x, because the loaded column is the column
 where the Qt and CLI child processes stop getting a core.
+
+The same machine, the same command, the two sides of interface 3 side by side, because "what did this
+change buy the suite" is a question only a tier can answer: with the baseline `atreeviewer/cli/
+controller.py` and `tests/test_static_rules.py` checked back out (46 static rules, no `pixel_evidence`
+keyword anywhere) the tier prints `TOTAL 799 pass, 0 fail, 0 error, 7 skip (0 blocked) in 42.38s of the
+45s budget` beside `start (1.04x stall ...), end (1.37x stall ...) -- both inside the 1.60 quiet band`,
+with the trio at 15052 + 2344 + 1522 = 18918 ms. The delivered tree then ran four times: `TOTAL 806
+pass, 0 fail, 0 error, 7 skip in 41.23s` (trio 18622 ms, pair 1.03x and 1.34x), `41.85s` (trio 18606 ms,
+pair 1.90x and 1.34x, so the machine was busy when that one started and got quieter), `43.15s` (trio
+19508 ms, pair 1.07x and 1.57x) and the recorded run of the table above, `41.60s` with the trio at
+14889 + 2301 + 1551 = 18741 ms, pair 1.04x and 1.52x.
+[cache/tmp/p16_tier1.txt] [cache/tmp/p16_tier_before1.txt] [cache/tmp/p16_tier_after1.txt]
+[cache/tmp/p16_tier_after2.txt] [cache/tmp/p16_tier_final.txt]
+Four runs of one tree put the trio between 18.61 s and 19.51 s and the single before-run sits inside
+that range at 18.92 s. So interface 3 does not measurably shorten the cli trio, and it does not lengthen
+it either; the 0.90 s spread between runs of the identical tree is larger than any gap the before-run
+shows, which is exactly what the pair that straddled the band warns a reader about. That is the expected
+shape, not a missed saving: the CLI is the one consumer that always asks for evidence, because every
+frame the trio draws is a frame an assertion reads, so the work interface 3 takes off the table was never
+inside the trio's 20 s. Against the 20.83 s the leader measured on the merged tree, this branch's trio
+measures 18.61 to 19.51 s, and none of that movement is attributable to interface 3; what interface 3
+buys is the interactive frame of the table above, 55.30 ms of its 56.03 ms, which is not in the cli
+slice at all.
 
 Three of the ten default runs whose numbers are quoted on this page stopped at the guard, so their suite rows
 are a prefix of the tier and not the tier, and the prefix is where the negative finding lives. The phase 14
@@ -1397,7 +1579,12 @@ seven, the adapter probe remembers only a positive answer, the trims removed no 
 and the forwarded-arguments case forwards a suite filter rather than a full listing. `--suite static` on
 this tree prints `test_static_checks 2132 ms 18 pass`, `test_static_rules 480 ms 46 pass` and `TOTAL 69
 pass, 0 fail, 0 error, 0 skip (0 blocked) in 4.33s of the 45s budget` -- 64 rules plus the five `steps`
-rows, and filtered runs are refused a tier row out loud [cache/tmp/p15_static_gate.txt].
+rows, and filtered runs are refused a tier row out loud [cache/tmp/p15_static_gate.txt]. Re-taken on the
+wave A tree with the shipped assets present, the same filter prints `test_static_checks 2102 ms 18 pass`,
+`test_static_rules 515 ms 53 pass` and `TOTAL 76 pass, 0 fail, 0 error, 0 skip (0 blocked) in 4.22s of the
+45s budget` -- 71 rules plus the five `steps` rows [cache/tmp/p16_static_pair.txt]; the seven extra rules
+are `FrameEvidenceGateTest`, and cache/tmp/p16_negprobe.txt is the break-and-restore record that shows
+each of them notices its own defect.
 
 ## Known limitations
 
@@ -1531,7 +1718,22 @@ blocked assertions. What is left is outside files dev4 owns.
   22.47 s in the other four finished delivered runs, 23.79 s in the run the guard stopped, against 22.81 to
   23.97 s on the before tree and 133.30 s at the 6.22x witness), where the phase 8
   record was over on two of them (ui
-  17.39 s of 16, cli 17.54 to 17.96 s of 16). The history still matters: the nine phase 8 default
+  17.39 s of 16, cli 17.54 to 17.96 s of 16). The wave A recorded run of this branch,
+  `2026-11-30T17:57:02Z` at 41.60 s with the pair 1.04x -> 1.52x, reads differently and has to be
+  stated as measured rather than folded into the sentence above: the cli trio fits its slice on this
+  tree, 14889 + 2301 + 1551 = 18741 ms of 20 s, and the group that does not is now static at
+  2528 + 571 = 3099 ms of 3 s. That overage is `test_static_checks` at 2528 ms, not the seven new
+  rules: the same run's `test_static_rules` row reads 571 ms where the before-tree run of the same
+  tier read 566 ms, and the two files alone print 2090 + 515 = 2569 ms inside the slice
+  [cache/tmp/p16_static_pair.txt]. The other groups of the recorded run are core
+  97 + 2342 + 1621 + 124 = 4184 ms of 4 s, render 1433 + 1424 + 332 = 3189 ms of 4 s, ui
+  6571 + 4029 = 10600 ms of 11 s and steps 1545 ms of 3 s [cache/tmp/p16_tier_final.txt]. Four runs
+  of the wave A tree put the trio at 18.61, 18.62, 18.74 and 19.51 s and the one run of the baseline
+  controller in the same tree at 18.92 s, so two things are true at once and neither is a saving this
+  branch may claim: interface 3 did not move the cli trio, and the trio's distance from the 20.83 s
+  the leader measured on the merged tree belongs to the desktop and the merged baseline, not to
+  anything dev4 changed here. What interface 3 does move is the interactive frame, and that is a
+  number the cli trio never spends [cache/tmp/p16_probe2.txt]. The history still matters: the nine phase 8 default
   runs measured 43.05, 44.31, 44.67, 44.95, 44.99, 45.08, 45.20, 45.51 and 45.66 s, four of them
   over the guard, and all four were honest -- the 45.08 s run printed
   `BUDGET EXCEEDED: selftest budget 45.0s exceeded while running suite test_ui_docks`, never ran
