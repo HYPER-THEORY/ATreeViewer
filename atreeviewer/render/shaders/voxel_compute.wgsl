@@ -308,12 +308,12 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     vary.uv1 = v.uv01.zw;
     vary.uv2 = v.uv23.xy;
     vary.uv3 = v.uv23.zw;
-    // Only the two map channels read a texel: shade_fragment() gates map_alpha on
-    // is_map_channel and uses nm in CH_DETAILED_NORMAL alone, so everywhere else the
-    // samples cannot change the result and their latency is pure cost.
+    // Only the material channels read a texel: shade_fragment() samples bc and nm in
+    // material_eval() alone, which the group test below selects, so on a vertex channel
+    // the samples cannot change the result and their latency is pure cost.
     var bc = vec4<f32>(0.5);
     var nm = vec4<f32>(0.5);
-    if (is_map_channel(Frame.channel)) {
+    if (is_material_channel(Frame.channel)) {
         let level = f32(Frame.mip);
         bc = textureSampleLevel(BaseColorMap, MapSampler, vary.uv0, level);
         nm = textureSampleLevel(NormalMap, MapSampler, vary.uv0, level);
