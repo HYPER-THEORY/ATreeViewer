@@ -394,7 +394,7 @@ class OverlayControls(QWidget):
     signal while refreshing, so a programmatic refresh never looks like a user
     change and never re-enters the controller.
 
-    Three rows share the corner: ``boxes``/``compute``, the channel dropdown
+    Three rows share the corner: ``hardware``/``compute``, the channel dropdown
     and the debug-layers button.  The raw/semantic vertex-color sub-mode and
     the ``stop when still`` checkbox are gone: the viewer always draws the
     alpha lane of ``vertex_color`` separately from its RGB (see
@@ -416,7 +416,7 @@ class OverlayControls(QWidget):
         mono.setPointSize(9)
 
         # Order matches the visual stack: the backend switch (which the user
-        # reads as ``boxes``/``compute``), then the channel picker, then the
+        # reads as ``hardware``/``compute``), then the channel picker, then the
         # debug-layers popup.  ``channel_combo`` used to live on the viewport
         # tab as a detached widget next to the card; putting it here is what
         # lets the three rows share a style, a width and a height.

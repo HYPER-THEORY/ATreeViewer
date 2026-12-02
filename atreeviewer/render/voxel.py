@@ -2,9 +2,11 @@
 
 This module is the deliberate abstraction boundary between "voxels" and the
 rasterizer. Today a voxel cluster becomes a normal indexed triangle mesh: one
-axis aligned box per occupied voxel, drawn through the standard pipeline. That
-is a stand-in for a Nanite style software rasterizer, so the *interface* is what
-matters:
+axis aligned box per occupied voxel, drawn through the standard pipeline. That is
+the ``hardware`` voxel backend of ``set_voxel_backend`` (``compute`` is the screen
+cell rasterizer in ``render/voxel_compute.py``; both draw boxes, the two names say
+which rasterizer does the coverage). It is also a stand-in for a Nanite style
+software rasterizer, so the *interface* is what matters:
 
     voxel_boxes(geo) -> (positions, indices)
 

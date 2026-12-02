@@ -381,9 +381,9 @@ class ViewerRenderer:
         self._two_sided_default = 0
         self._mip = 0
         self._color_mode = 0
-        #: "boxes" (default, CPU expanded triangle boxes) or "compute" (the screen
-        #: cell rasterizer in render/voxel_compute.py).
-        self._voxel_backend = "boxes"
+        #: "hardware" (default, the CPU expanded triangle boxes drawn by the hardware
+        #: rasterizer) or "compute" (the screen cell rasterizer in render/voxel_compute.py).
+        self._voxel_backend = "hardware"
         self._raster: Any = None
         self._last_jobs: List[Any] = []
         self._debug_layers = {name: False for name in channels_module.DEBUG_LAYER_NAMES}
@@ -440,8 +440,8 @@ class ViewerRenderer:
         )
 
         # VERTEX | FRAGMENT | COMPUTE: the frame uniform is read by the raster
-        # stage too, and one bind group has to serve the mesh, box, voxel compute
-        # and resolve passes.
+        # stage too, and one bind group has to serve the mesh, hardware voxel
+        # expansion, voxel compute and resolve passes.
         _all_stages = int(
             wgpu.ShaderStage.VERTEX | wgpu.ShaderStage.FRAGMENT | wgpu.ShaderStage.COMPUTE
         )
@@ -1482,7 +1482,7 @@ class ViewerRenderer:
     # -- voxel backend -------------------------------------------------------
 
     def set_voxel_backend(self, backend: str) -> None:
-        """Select "boxes" or "compute" for voxel clusters.
+        """Select "hardware" or "compute" for voxel clusters.
 
         The compute raster is created on first use at the current target size and
         follows every later ``resize``. A device that cannot build it keeps the
@@ -1547,7 +1547,7 @@ class ViewerRenderer:
         ``select`` is what records the per frame counts, so it always runs, even
         when the camera is degenerate; ``planes`` is ``None`` in that case and
         nothing is dropped. A job is one material range of one cluster, mirroring
-        the box path record for record.
+        the hardware path record for record.
         """
         raster = self._raster
         if raster is None:
@@ -1571,15 +1571,15 @@ class ViewerRenderer:
         Returns the jobs that survived culling, or ``None`` when this frame has no
         voxel pass at all: no voxel cluster, or no raster could be built. The
         caller must not draw the resolve in that case, and must fall back to the
-        box pipeline, because the cell buffers then hold an older frame.
+        hardware pipeline, because the cell buffers then hold an older frame.
         """
         if not any(bool(d.voxel) for d in self._draws):
             return None
         try:
             raster = self._ensure_raster()
         except Exception as exc:
-            self._note("compute raster unavailable (%s), drawing boxes" % sanitize(str(exc)))
-            self._voxel_backend = "boxes"
+            self._note("compute raster unavailable (%s), drawing hardware" % sanitize(str(exc)))
+            self._voxel_backend = "hardware"
             return None
         if (raster.width, raster.height) != (int(width), int(height)):
             raster.resize(int(width), int(height))
@@ -1715,7 +1715,7 @@ class ViewerRenderer:
             # The compute passes are recorded before the render pass so the cell
             # buffers are complete when the resolve reads them, and the finalize
             # pass is what publishes the indirect arguments. A ``None`` result means
-            # there is no voxel pass this frame, so the box pipeline stays in use.
+            # there is no voxel pass this frame, so the hardware pipeline stays in use.
             jobs = self._encode_voxel_compute(encoder, width, height)
         resolve = jobs is not None
         # The load op is always clear. Skipping render() entirely is what keeps

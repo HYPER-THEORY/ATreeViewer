@@ -4,7 +4,7 @@
 // Prefixed by common.wgsl at load time (see renderer.read_shader), so
 // FrameUniform, DrawParams, Material, Varyings, shade_fragment and finalize are
 // already declared. Nothing in this file is a second shading implementation: the
-// channel dispatch is literally the function the mesh and box passes call, which
+// channel dispatch is literally the function the mesh and hardware passes call, which
 // is why "both backends show the same channels" holds by construction rather than
 // by test.
 //
@@ -37,7 +37,7 @@
 //   3 Shade the hit with shade_fragment() from the voxel's own attributes. Every
 //     per voxel attribute is constant across the cluster, which is what the CPU
 //     box expansion produces by repeating each attribute over eight corners, so a
-//     covered pixel comes out bit identical to the boxes backend. Only the
+//     covered pixel comes out bit identical to the hardware backend. Only the
 //     silhouette can differ, and only where the two coverage rules disagree.
 //   4 Publish with atomicMax on an inverted depth key, so the nearest voxel wins
 //     without a lock and a cell buffer cleared to zero means "nothing here". That
@@ -198,7 +198,7 @@ fn cs_raster(@builtin(global_invocation_id) gid: vec3<u32>) {
         near_depth = min(near_depth, clip.z / clip.w);
     }
     // A box that straddles the near plane is not worth the clipping a proper
-    // polygon rasterizer would need; the box path draws those today, so this
+    // polygon rasterizer would need; the hardware path draws those today, so this
     // backend reports them through the coverage difference instead of guessing.
     if (behind > 0u || near_depth > 1.0) {
         return;
@@ -239,8 +239,8 @@ fn cs_raster(@builtin(global_invocation_id) gid: vec3<u32>) {
                 continue;
             }
             // The depth comes from the same view projection the vertex stages use, so
-            // what lands in the cell is directly comparable with the box path in the
-            // shared depth buffer.
+            // what lands in the cell is directly comparable with the hardware path in
+            // the shared depth buffer.
             let hit = eye + dir * t;
             let clip = view_proj * vec4<f32>(hit, 1.0);
             if (clip.w <= 1.0e-6) {

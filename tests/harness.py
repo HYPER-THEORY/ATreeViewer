@@ -914,7 +914,7 @@ def compare_frames(left_path: str, right_path: str, centre_fraction: float = 0.5
 
     Returns the coverage of each frame, how far apart the silhouettes are and the
     mean absolute channel difference measured inside the central region, which is
-    what the boxes and compute voxel backends are required to agree on.
+    what the hardware and compute voxel backends are required to agree on.
     """
     import numpy as np
 

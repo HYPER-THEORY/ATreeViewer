@@ -6,7 +6,7 @@ amended where an answer changes a public API.
 
 | # | Topic | Decision | Consequence |
 |---|-------|----------|-------------|
-| 1 | Voxel render path | Implement **both** backends, switchable: box expansion through the triangle pipeline, and a GPU compute voxel rasterizer | `render/voxel.py` (boxes) and `render/voxel_compute.py` (compute) behind one `voxel_backend` switch; default `boxes` |
+| 1 | Voxel render path | Implement **both** backends, switchable: box expansion through the triangle pipeline, and a GPU compute voxel rasterizer | `render/voxel.py` (hardware) and `render/voxel_compute.py` (compute) behind one `voxel_backend` switch; default `hardware` (the name was `boxes` until decision 29) |
 | 2 | Compute rasterizer fidelity | Middle tier: per-screen-cell voxel writes in compute, plus basic cluster and node culling, indirect draw. No 4-layer depth buffer, no HZB occlusion, no UE stencil tricks | Needs `render/shaders/voxel_compute.wgsl`, a color/depth cell buffer, and an indirect draw argument buffer |
 | 3 | LOD selection | Fully manual. What the dropdown picks is what is drawn. No screen-space error culling | Renderer must not drop clusters by `lodError`; keep the field in the uniform for future use |
 | 4 | Hierarchy graph content | BVH node tree (`PackedNode` order, node 0 root), leaf vs internal, `mipLevel`, `lodError`, instance/part id, representation count | dev1 must expose children/mip/lodError per node; no USD part-tree view |
@@ -34,6 +34,7 @@ amended where an answer changes a public API.
 | 26 | Files per window | One `.atree` at a time; loading a new file replaces the current one and keeps the layout | No multi-file mixing |
 | 27 | Loading strategy | Background thread for read and inflate, UI never blocks, graph appears first from nodes only, cluster geometry decoded lazily and cached | dev1 lazy cache, dev3 worker thread and progress state |
 | 28 | Debug overlays | Full layer set in the viewport: BVH box wireframe, LOD sphere, per-cluster bounds, mip level labels, voxel grid hint, selectable-node highlight, each independently toggleable | New renderer line/point pass in dev2, toggle UI in dev3, `debug` command in dev4 |
+| 29 | Voxel backend name (user ruling, after the first round) | `boxes` becomes `hardware`: both backends draw boxes, so the pair must be named by the rasterizer, not the shape. `compute` keeps its name. No `boxes` alias | `channels.VOXEL_BACKEND_NAMES` is `("hardware", "compute")`, protocol grammar and CLI refusal follow it, docs and tests follow; see CONTRACT.md 10.37 |
 
 ## Environment facts that changed after the briefs were issued
 

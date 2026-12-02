@@ -26,7 +26,7 @@ earlier integration. ``tests/test_static_checks.py::MemberProbeTest`` fails the
 build when a ``skip_blocked`` detail is literal only, and ``selftest.pending_rows``
 has to agree with the same live probe, so a stale blocked reason cannot survive a
 merge. A verb whose member has become RESOLVED runs here as a pixel assertion: the
-boxes and compute silhouettes are compared, each of the six overlay layers has to
+hardware and compute silhouettes are compared, each of the six overlay layers has to
 change the frame, and ``render_to_target`` has to report measured coverage.
 """
 
@@ -293,7 +293,7 @@ REQUIREMENT_MAP: tuple = (
         "tests": (
             "SyntheticSessionTest.test_channel_availability_follows_the_asset",
             "PixelEvidenceTest.test_channels_are_mutually_exclusive",
-            "PixelEvidenceTest.test_boxes_and_compute_silhouettes_agree",
+            "PixelEvidenceTest.test_hardware_and_compute_silhouettes_agree",
         ),
         "basis": "docs/CONTRACT.md 10.9 carries 5.1 to 5.4 across both voxel backends",
     },
@@ -712,7 +712,7 @@ class CliSessionCase(unittest.TestCase):
     RESET_LINES = (
         "channel shade",
         "vertex_color raw",
-        "voxel_backend boxes",
+        "voxel_backend hardware",
         "debug none",
         "material 0 clear_map bc",
         "material 0 clear_map normal",
@@ -1127,7 +1127,7 @@ class NewVerbTest(CliSessionCase):
             self.assertIn(verb, names, "the grammar must advertise %s" % verb)
         usage = dict((name, text) for name, text, _doc in protocol.COMMANDS)
         self.assertIn("raw|semantic", usage["vertex_color"])
-        self.assertIn("boxes|compute", usage["voxel_backend"])
+        self.assertIn("hardware|compute", usage["voxel_backend"])
         self.assertIn("layer|all|none", usage["debug"])
         self.assertIn("clear_map", usage["material"])
         self.assertIn("timeout", usage["wait"])
@@ -1186,31 +1186,31 @@ class NewVerbTest(CliSessionCase):
     def test_voxel_backend_grammar(self):
         self.fresh()
         self.ok("select 0 1", "the voxel backend claim needs voxel backed nodes in the frame")
-        boxes = harness.assert_ok(self.send("voxel_backend boxes"), "boxes")
-        self.assertEqual(boxes["voxel_backend"], "boxes")
-        self.assertEqual(boxes["default"], "boxes")
-        self.assertIn("boxes", boxes["offered"])
-        harness.assert_failed(self.send("voxel_backend warp"), "boxes or compute", "bogus backend")
-        if "compute" not in boxes["offered"]:
+        hardware = harness.assert_ok(self.send("voxel_backend hardware"), "hardware")
+        self.assertEqual(hardware["voxel_backend"], "hardware")
+        self.assertEqual(hardware["default"], "hardware")
+        self.assertIn("hardware", hardware["offered"])
+        harness.assert_failed(self.send("voxel_backend warp"), "hardware or compute", "bogus backend")
+        if "compute" not in hardware["offered"]:
             gap = harness.member_gap("atreeviewer.render.channels", ["VOXEL_BACKEND_NAMES", "voxel_backends"])
             harness.skip_blocked(
                 "dev2",
                 "9.2",
                 "atreeviewer.render.channels reports voxel backends %r to the %s session (live member gap: %s), "
-                "so the compute choice and its silhouette agreement with boxes cannot be exercised"
-                % (list(boxes["offered"]), boxes["renderer"], ", ".join(gap) or "none"),
+                "so the compute choice and its silhouette agreement with hardware cannot be exercised"
+                % (list(hardware["offered"]), hardware["renderer"], ", ".join(gap) or "none"),
             )
         probe = require_renderer_support(
-            boxes,
+            hardware,
             ("set_voxel_backend",),
-            "even the boxes choice stays CLI state only and no frame can be attributed to a backend switch",
+            "even the hardware choice stays CLI state only and no frame can be attributed to a backend switch",
         )
-        self.assertTrue(boxes["applied"], "the bound %s has the setter but the reply says it was not applied" % probe["bound"])
+        self.assertTrue(hardware["applied"], "the bound %s has the setter but the reply says it was not applied" % probe["bound"])
         warm = harness.assert_ok(self.send("render 64 64 %s" % png("vb_warm.png")), "build the renderer")
         self.assertEqual(warm["renderer"], probe["bound"], "the frame was drawn by another renderer")
         paths = {}
         reported = {}
-        for name in ("boxes", "compute"):
+        for name in ("hardware", "compute"):
             switched = harness.assert_ok(self.send("voxel_backend %s" % name), name)
             self.assertTrue(switched["applied"], "%s was not applied to %s" % (name, switched["renderer"]))
             self.assertFalse(switched["pending"], "%s: a renderer instance exists, so nothing may still be queued" % name)
@@ -1221,12 +1221,12 @@ class NewVerbTest(CliSessionCase):
             harness.assert_background_gradient(frame["pixels"])
             paths[name] = frame_path
             reported[name] = frame["voxel_backend"]
-        harness.assert_failed(self.send("voxel_backend spheres"), "boxes or compute", "unknown backend")
-        self.assertTrue(harness.assert_ok(self.send("voxel_backend boxes"), "restore")["applied"])
+        harness.assert_failed(self.send("voxel_backend spheres"), "hardware or compute", "unknown backend")
+        self.assertTrue(harness.assert_ok(self.send("voxel_backend hardware"), "restore")["applied"])
         #: the value comes back from the renderer, so both names prove the switch reached it
-        self.assertEqual(sorted(reported.values()), ["boxes", "compute"], "the renderer never reported both backends")
+        self.assertEqual(sorted(reported.values()), ["compute", "hardware"], "the renderer never reported both backends")
         harness.assert_silhouette_close(
-            harness.compare_frames(paths["boxes"], paths["compute"]), "cli boxes vs compute"
+            harness.compare_frames(paths["hardware"], paths["compute"]), "cli hardware vs compute"
         )
 
     def test_debug_layer_grammar(self):
@@ -1618,18 +1618,18 @@ class PixelEvidenceTest(unittest.TestCase):
         harness.assert_geometry_drawn(semantic, self.coverage_floor, "semantic vertex colour")
         self.controller.set_vertex_color_mode("raw")
 
-    def test_boxes_backend_draws_real_pixels(self):
-        """The default backend is boxes, and its frame is the silhouette reference."""
-        pixels, left = self.measure(channel="shade", size=96, name="voxel_boxes.png")
-        harness.assert_geometry_drawn(pixels, self.coverage_floor, "boxes frame")
+    def test_hardware_backend_draws_real_pixels(self):
+        """The default backend is hardware, and its frame is the silhouette reference."""
+        pixels, left = self.measure(channel="shade", size=96, name="voxel_hardware.png")
+        harness.assert_geometry_drawn(pixels, self.coverage_floor, "hardware frame")
         harness.assert_background_gradient(pixels)
-        again, right = self.measure(channel="shade", size=96, name="voxel_boxes_again.png")
+        again, right = self.measure(channel="shade", size=96, name="voxel_hardware_again.png")
         measured = harness.compare_frames(left, right)
-        harness.assert_silhouette_close(measured, "boxes rendered twice")
+        harness.assert_silhouette_close(measured, "hardware rendered twice")
         self.assertEqual(measured["coverage_left"], measured["coverage_right"], "the same backend must not drift")
         self.assertEqual(again["signature"], pixels["signature"], "nothing changed, the frame may not either")
 
-    def test_boxes_and_compute_silhouettes_agree(self):
+    def test_hardware_and_compute_silhouettes_agree(self):
         """Contract 9.2/10.9: both voxel backends draw the same shape, measured here."""
         bound = self.controller.renderer_binding()
         gaps = self.controller.renderer_gaps(("set_voxel_backend", "voxel_backend"))
@@ -1638,7 +1638,7 @@ class PixelEvidenceTest(unittest.TestCase):
             harness.skip_blocked(
                 "dev2",
                 "9.2",
-                "%s, the renderer this session is bound to, is missing %s, so the boxes/compute silhouette "
+                "%s, the renderer this session is bound to, is missing %s, so the hardware/compute silhouette "
                 "agreement (coverage within 0.05, central half within 12 LSB) cannot be measured"
                 % (bound, ", ".join(gaps + ["channels does not offer " + name for name in missing])),
             )
@@ -1649,8 +1649,8 @@ class PixelEvidenceTest(unittest.TestCase):
         try:
             self.controller.set_selection(selection)
             self.controller.drive_camera("fit", [])
-            reference, left = self.measure(channel="shade", size=96, name="silhouette_boxes.png")
-            harness.assert_geometry_drawn(reference, self.coverage_floor, "boxes silhouette frame")
+            reference, left = self.measure(channel="shade", size=96, name="silhouette_hardware.png")
+            harness.assert_geometry_drawn(reference, self.coverage_floor, "hardware silhouette frame")
             switched = self.controller.set_voxel_backend("compute")
             self.assertTrue(switched["applied"], "the bound %s refused the compute backend" % bound)
             self.assertEqual(switched["renderer"], bound, "the reply names another renderer than the one bound")
@@ -1661,10 +1661,10 @@ class PixelEvidenceTest(unittest.TestCase):
                 "the frame must come from the backend the reply says was applied",
             )
             measured = harness.compare_frames(left, right)
-            harness.assert_silhouette_close(measured, "boxes vs compute")
+            harness.assert_silhouette_close(measured, "hardware vs compute")
             harness.assert_background_gradient(_again)
         finally:
-            self.controller.set_voxel_backend("boxes")
+            self.controller.set_voxel_backend("hardware")
             self.controller.set_selection(previous)
             self.controller.drive_camera("fit", [])
 
@@ -2571,7 +2571,7 @@ class ControllerBehaviourTest(unittest.TestCase):
             self.assertEqual(absent, [], "the section 10.2 accessors %s are missing" % ", ".join(absent))
             # the accessors have to answer, not just exist: the UI reads them for menus
             self.assertEqual(quiet.channel(), "shade", "the session starts on the shade channel")
-            self.assertEqual(quiet.voxel_backend(), "boxes", "boxes is the contract default backend")
+            self.assertEqual(quiet.voxel_backend(), "hardware", "hardware is the contract default backend")
             self.assertEqual(sorted(quiet.color_modes()), sorted(protocol.COLOR_MODES))
             self.assertEqual(sorted(quiet.debug_layers()), sorted(protocol.DEBUG_LAYERS))
             self.assertEqual(sorted(quiet.debug_state()), sorted(protocol.DEBUG_LAYERS))
@@ -2630,7 +2630,7 @@ class ControllerBehaviourTest(unittest.TestCase):
         self.assertEqual((payload["width"], payload["height"]), (64, 64))
         self.assertEqual(self.controller.last_frame_ms(), payload["ms"], "last_frame_ms is this frame's clock")
         self.assertGreaterEqual(float(self.controller.last_frame_ms()), 0.0)
-        applied = self.controller.set_voxel_backend("boxes")
+        applied = self.controller.set_voxel_backend("hardware")
         self.assertFalse(applied["pending"], "a renderer instance exists now, so nothing may stay queued")
         self.assertTrue(applied["applied"])
         pixels = harness.pixels_of(render_reply(payload), "render_to_target")

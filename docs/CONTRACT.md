@@ -250,7 +250,7 @@ VisChannel: str constants in channels.py
   "shade", "vertex_normal", "vertex_tangent", "vertex_color",
   "uv0", "uv1", "uv2", "uv3", "base_color", "detailed_normal"
 available_channels(res: AtreeResource) -> list[str]   # hides what the asset lacks
-voxel_backends() -> list[str]      # ["boxes", "compute"]
+voxel_backends() -> list[str]      # ["hardware", "compute"]
 debug_layers() -> list[str]        # ["bvh_box", "lod_sphere", "cluster_bounds",
                                    #  "mip_label", "selection_hull"]
 
@@ -270,7 +270,7 @@ renderer.py
       def set_camera(self, view: np.ndarray, proj: np.ndarray, eye: np.ndarray) -> None
       def set_channel(self, name: str) -> None
       def set_vertex_color_mode(self, mode: str) -> None   # "raw" | "semantic"
-      def set_voxel_backend(self, backend: str) -> None    # "boxes" | "compute"
+      def set_voxel_backend(self, backend: str) -> None    # "hardware" | "compute"
       def voxel_backend(self) -> str
       def set_debug_layers(self, layers: dict) -> None     # {layer_name: bool}
       def set_materials(self, table: MaterialTable) -> None
@@ -311,8 +311,10 @@ Channel semantics that are fixed by the decisions round:
   renderer must not cull by `lod_error`; the field stays in the uniform only for
   a future automatic pass.
 
-Voxel rendering has two switchable backends behind `set_voxel_backend`:
-- `boxes`, the default: box expansion per occupied voxel through the standard
+Voxel rendering has two switchable backends behind `set_voxel_backend`. The name
+of the first one is the rasterizer that runs it, not the shape it draws: both
+backends draw boxes, so calling one of them `boxes` said nothing.
+- `hardware`, the default: box expansion per occupied voxel through the standard
   triangle pipeline, one instanced draw per cluster, isolated in
   `voxel_boxes(geo) -> positions, indices` in `render/voxel.py`.
 - `compute`: the middle tier Nanite analogue in `render/voxel_compute.py`, a
@@ -416,7 +418,7 @@ unselect <node...>
 pick <representation-label-or-index>
 channel <name>
 vertex_color <raw|semantic>
-voxel_backend <boxes|compute>
+voxel_backend <hardware|compute>
 debug <layer|all|none> <on|off>
 camera fit|focus <x0> <y0> <z0> <x1> <y1> <z1>|orbit <dx> <dy>|pan <dx> <dy>|zoom <delta>
 render <width> <height> [png_path]
@@ -561,9 +563,9 @@ ViewerRenderer.detach_target() -> None      # render_to_view stays as an alias
   bool at construction time, true when the material name contains `twosided`
   case insensitively. dev2 keeps reading a resolved bool per entry and keeps
   `set_two_sided` only as the global fallback.
-- Voxel backends: `boxes` stays default. `compute` writes one screen cell per
+- Voxel backends: `hardware` stays default. `compute` writes one screen cell per
   pixel, the cell buffer may be rebuilt on resize but not per frame, and it must
-  support basic cluster level culling plus an indirect draw. `boxes` and
+  support basic cluster level culling plus an indirect draw. `hardware` and
   `compute` must agree on the visible channel set and on the silhouette, defined
   as non background coverage within 5 percent and mean absolute color difference
   at most 12 LSB in the central half of the image. Pixel exact agreement is not
@@ -874,7 +876,7 @@ same reason. `test_material_double_sided_switch` is genuinely blocked on dev1
   from a remembered string, and it must name the renderer actually bound in the
   session;
 - once the member is RESOLVED the same test has to run as a real assertion, so
-  `voxel_backend <boxes|compute>`, `debug <layer> on|off` and
+  `voxel_backend <hardware|compute>`, `debug <layer> on|off` and
   `material <i> double_sided <on|off>` end up covered by pixels, not grammar only.
   These three verbs carry user requirements 4.4, 4.5, 5.1 to 5.4 and the phase 1
   decisions on both voxel backends and the full debug layer set, so grammar only
@@ -2093,5 +2095,48 @@ delegate draws only what Qt hands it). The frontier-granularity behaviour above 
 chosen trade, not as a bug found later: a level keeps the draw set coherent at one LOD, a count would
 not. And `01_empty_viewport`, `02_viewport_after_load` and `09_material_editor` keep their pre-10.36
 archives, so this ruling's pixel evidence is the new frame plus the checks named above.
+
+## 10.37 The `boxes` backend is named `hardware`, at the user's request, with no alias left behind
+
+The user's complaint was about the name, not about the code: "the `boxes` in
+`boxes`/`compute` does not say anything". That is true. Both backends draw boxes.
+The triangle pipeline path expands each occupied voxel into twelve triangles and
+lets the hardware rasterizer cover them; the compute path walks screen cells and
+picks the nearest voxel per pixel with `slab_hit`. Naming one of them `boxes` and
+the other `compute` contrasts a shape with an algorithm, which is not a
+contrast anyone can read.
+
+Ruling: the first backend is `hardware`, for the rasterizer that does the work,
+and it stays the default. `compute` keeps its name because it is already the
+accurate half of the pair.
+
+What changed, in full, because the name is public in four places at once:
+
+- `channels.VOXEL_BACKEND_NAMES`, the single source, is `("hardware", "compute")`,
+  and `channels.voxel_backends()` reports `hardware` first;
+- `protocol.VOXEL_BACKENDS` and the `voxel_backend` grammar string follow it, so
+  the CLI verb is `voxel_backend <hardware|compute>` and the refusal text is
+  "voxel backend must be hardware or compute";
+- the renderer's default, `stats()["voxel_backend"]`, the controller's `default`
+  field and the UI dropdown entry all read `hardware` (the UI lists whatever the
+  controller offers, so it needed no change of its own);
+- prose that said "the box path", "the box pipeline" or "the boxes backend" while
+  meaning the backend now says "hardware"; the same applies to the test method
+  names, the png names and the print labels that carry the backend name.
+
+What deliberately kept the word `box`, because there it says the shape and the
+shape is what is meant: `voxel_boxes()`, `make_box_mesh()`, `VOXEL_BOX_MODE`,
+`_BOX_TRIANGLES` and the box template in `render/voxel.py`, `VOXELS_PER_BOX`,
+`box_center` and the corner projection in `render/shaders/voxel_compute.wgsl`, the
+`boxes` argument of `VoxelComputeRaster.select` (a list of world AABBs), the BVH
+`bvh_box` debug layer, and every UI group box. Renaming those would have traded
+one ambiguity for another.
+
+No compatibility alias. `voxel_backend boxes` is now an error, not a synonym. The
+reason is the complaint itself: leaving `boxes` working keeps the unreadable name
+alive in scripts and in the next screenshot someone sends. The rename is confined
+to `dev/7`, and every sibling branch that carries the old name in a script or a
+test is expected to pick this up at the next merge rather than merge a tree that
+offers two names for one backend.
 
 

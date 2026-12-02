@@ -6,8 +6,9 @@ Runnable three ways, no pytest:
     python tests/test_render_voxel.py -v
     python -m unittest tests.test_render_voxel
 
-Contract 9.2 gives the voxel path two interchangeable backends: ``boxes``, the CPU
-expansion rendered by ``voxel.wgsl``, and ``compute``, the screen cell rasterizer
+Contract 9.2 gives the voxel path two interchangeable backends: ``hardware``, the CPU
+box expansion rendered by ``voxel.wgsl`` through the triangle pipeline, and
+``compute``, the screen cell rasterizer
 in ``render/voxel_compute.py``. The acceptance rule for the pair is explicit: the
 same set of visible channels, a non background coverage difference of at most five
 percent and a centre half MAD of at most twelve LSB. Every measured number this
@@ -61,7 +62,7 @@ from atreeviewer.render.voxel_compute import (  # noqa: E402
     frustum_planes,
 )
 
-#: Contract 9.2 acceptance limits for the compute versus boxes pair.
+#: Contract 9.2 acceptance limits for the compute versus hardware pair.
 MAX_COVERAGE_RATIO = 0.05
 MAX_CENTRE_MAD_LSB = 12
 #: The channels the consistency matrix walks. ``vertex_tangent`` and
@@ -147,7 +148,7 @@ def shoot(channel, backend, items=None, camera=None, background=False, materials
     renderer.set_items(list(items if items is not None else [_STATE["voxel_item"]]))
     pixels = offscreen.render_to_array(renderer)
     elapsed = (time.perf_counter() - started) * 1000.0
-    renderer.set_voxel_backend("boxes")
+    renderer.set_voxel_backend("hardware")
     return pixels, elapsed
 
 
@@ -305,7 +306,7 @@ class VoxelComputeLogicTest(unittest.TestCase):
     def test_backend_table_stays_importable_without_a_device(self):
         """channels.voxel_backends() may not need wgpu, so it must not import it."""
         names = channels.voxel_backends()
-        self.assertEqual(names[:1], ["boxes"])
+        self.assertEqual(names[:1], ["hardware"])
         self.assertIn("compute", names, "the compute module exists but is not offered")
         self.assertTrue(hasattr(VoxelComputeRaster, "encode_raster"))
 
@@ -314,28 +315,28 @@ class VoxelComputePixelTest(unittest.TestCase):
     """Contract 9.2 consistency between the two voxel backends."""
 
     @gpu
-    def test_compute_matches_boxes_on_every_channel(self):
+    def test_compute_matches_hardware_on_every_channel(self):
         """Same channels, silhouette within tolerance, colours within tolerance.
 
         The two backends share ``shade_fragment``, so the expectation is stronger
         than the contract asks for: an interior pixel of a voxel is painted from the
         same record the box expansion repeated over its eight corners, which makes
-        the colours bit identical. Only the silhouette may differ, because the box
-        path rasterizes triangles while this one walks exact rays.
+        the colours bit identical. Only the silhouette may differ, because the
+        hardware path rasterizes triangles while this one walks exact rays.
         """
         out = os.path.join(_ROOT, "cache", "shots")
         os.makedirs(out, exist_ok=True)
         rows = []
         for channel in CONSISTENCY_CHANNELS:
-            boxes, _ms_a = shoot(channel, "boxes")
+            hardware, _ms_a = shoot(channel, "hardware")
             compute, ms_b = shoot(channel, "compute")
-            self.assertEqual(boxes.shape, compute.shape)
-            a = coverage(boxes)
+            self.assertEqual(hardware.shape, compute.shape)
+            a = coverage(hardware)
             b = coverage(compute)
             # Contract 9.2 asks for the same *visible* channel set, which for a
             # backend means "a channel that paints here paints there too".
             self.assertGreater(
-                int(a.sum()), 400, "%s painted nothing with boxes" % channel
+                int(a.sum()), 400, "%s painted nothing with hardware" % channel
             )
             self.assertGreater(
                 int(b.sum()), 400,
@@ -344,7 +345,7 @@ class VoxelComputePixelTest(unittest.TestCase):
             union = int(np.count_nonzero(a | b))
             xor = int(np.count_nonzero(a ^ b))
             ratio = xor / float(max(1, union))
-            mad, samples = centre_half_mad(boxes, compute, a & b)
+            mad, samples = centre_half_mad(hardware, compute, a & b)
             rows.append((channel, int(a.sum()), int(b.sum()), xor, ratio, mad, ms_b))
             self.assertLessEqual(
                 ratio, MAX_COVERAGE_RATIO,
@@ -358,15 +359,15 @@ class VoxelComputePixelTest(unittest.TestCase):
         self.assertEqual(len(rows), len(CONSISTENCY_CHANNELS), rows)
         for name, want, got, xor, ratio, mad, ms in rows:
             print(
-                "  consistency %-14s boxes=%6d compute=%6d xor=%5d "
+                "  consistency %-14s hardware=%6d compute=%6d xor=%5d "
                 "coverage=%.2f%% mad=%.2f LSB frame=%.1f ms"
                 % (name, want, got, xor, ratio * 100.0, mad, ms)
             )
         # The two acceptance images the handoff has to name.
-        boxes, _ms = shoot("shade", "boxes")
+        hardware, _ms = shoot("shade", "hardware")
         compute, _ms = shoot("shade", "compute")
         paths = []
-        for name, pixels in (("voxel_backend_boxes", boxes),
+        for name, pixels in (("voxel_backend_hardware", hardware),
                              ("voxel_backend_compute", compute)):
             path = offscreen.save_png(pixels, os.path.join(out, "%s.png" % name))
             self.assertTrue(os.path.isfile(path), "no image written for %s" % name)
@@ -410,7 +411,7 @@ class VoxelComputePixelTest(unittest.TestCase):
             self.assertGreater(int(coverage(small).sum()), 100)
         finally:
             renderer.resize(WIDTH, HEIGHT)
-            renderer.set_voxel_backend("boxes")
+            renderer.set_voxel_backend("hardware")
 
     @gpu
     def test_off_axis_cluster_is_culled_and_the_draw_stays_empty(self):
@@ -438,54 +439,54 @@ class VoxelComputePixelTest(unittest.TestCase):
         counters = raster.read_counters()
         self.assertGreater(counters["draws"], 0, str(counters))
         self.assertEqual(counters["args"][:1], [3], "vertex count is not the triangle")
-        renderer.set_voxel_backend("boxes")
+        renderer.set_voxel_backend("hardware")
 
     @gpu
     def test_mesh_items_are_unaffected_by_the_backend(self):
         """The switch may only change how voxels are drawn, never mesh."""
-        boxes, _ms = shoot("shade", "boxes", items=[_STATE["cube_item"]])
+        hardware, _ms = shoot("shade", "hardware", items=[_STATE["cube_item"]])
         compute, _ms = shoot("shade", "compute", items=[_STATE["cube_item"]])
         self.assertTrue(
-            np.array_equal(boxes, compute),
+            np.array_equal(hardware, compute),
             "a mesh cluster changed when the voxel backend moved",
         )
-        self.assertGreater(int(coverage(boxes).sum()), 1000)
+        self.assertGreater(int(coverage(hardware).sum()), 1000)
 
     @gpu
     def test_mixed_scene_keeps_the_mesh_depth_correct(self):
         """Voxels resolved after the mesh must still be occluded by it."""
         items = [_STATE["cube_item"], _STATE["voxel_item"]]
-        boxes, _ms = shoot("shade", "boxes", items=items)
+        hardware, _ms = shoot("shade", "hardware", items=items)
         compute, _ms = shoot("shade", "compute", items=items)
-        a = coverage(boxes)
+        a = coverage(hardware)
         b = coverage(compute)
         ratio = int(np.count_nonzero(a ^ b)) / float(max(1, int(np.count_nonzero(a | b))))
-        mad, _n = centre_half_mad(boxes, compute, a & b)
+        mad, _n = centre_half_mad(hardware, compute, a & b)
         print("  mixed scene coverage=%.2f%% mad=%.2f LSB" % (ratio * 100.0, mad))
         self.assertLessEqual(ratio, MAX_COVERAGE_RATIO)
         self.assertLessEqual(mad, MAX_CENTRE_MAD_LSB)
         # Half the frame is the cube, which the backend switch must not touch.
         column = WIDTH // 8
         self.assertTrue(
-            np.array_equal(boxes[:, column], compute[:, column]),
+            np.array_equal(hardware[:, column], compute[:, column]),
             "the cube changed colour where no voxel can reach",
         )
 
     def test_backend_switch_validation(self):
         """An unknown backend is an error, and the getter follows the setter."""
-        self.assertEqual(tuple(channels.voxel_backends()), ("boxes", "compute"))
+        self.assertEqual(tuple(channels.voxel_backends()), ("hardware", "compute"))
         renderer = _STATE.get("renderer")
         if renderer is None:
             self.skipTest(_STATE.get("skip") or "no renderer")
-        self.assertEqual(renderer.voxel_backend(), "boxes", "boxes is the default")
+        self.assertEqual(renderer.voxel_backend(), "hardware", "hardware is the default")
         with self.assertRaises(ValueError):
             renderer.set_voxel_backend("nanite")
-        self.assertEqual(renderer.voxel_backend(), "boxes")
+        self.assertEqual(renderer.voxel_backend(), "hardware")
         renderer.set_voxel_backend("compute")
         self.assertEqual(renderer.voxel_backend(), "compute")
-        renderer.set_voxel_backend("boxes")
-        self.assertEqual(renderer.voxel_backend(), "boxes")
-        self.assertEqual(renderer.stats()["voxel_backend"], "boxes")
+        renderer.set_voxel_backend("hardware")
+        self.assertEqual(renderer.voxel_backend(), "hardware")
+        self.assertEqual(renderer.stats()["voxel_backend"], "hardware")
 
 
 #: Reference asset for the material split evidence, and the voxel cluster in it the
@@ -723,7 +724,7 @@ class VoxelMaterialSplitTest(unittest.TestCase):
         materials = _fake.material_table(colors=SPLIT_COLORS, alpha_clip=0.0)
         wanted = [tuple(int(round(c * 255.0)) for c in color[:3]) for color in SPLIT_COLORS]
         rows = []
-        for backend in ("boxes", "compute"):
+        for backend in ("hardware", "compute"):
             pixels, _ms = shoot(
                 "base_color", backend, items=[item], camera=camera,
                 materials=materials,
@@ -986,7 +987,7 @@ class VoxelSpaceRuleTest(unittest.TestCase):
                 )
 
     def test_indices_per_voxel_is_defined_once(self):
-        """One constant, so the box and compute paths cannot drift apart."""
+        """One constant, so the hardware and compute paths cannot drift apart."""
         self.assertEqual(INDICES_PER_VOXEL, TRIS_PER_VOXEL * 3)
         self.assertIs(voxel_compute_module.INDICES_PER_VOXEL,
                       voxel_module.INDICES_PER_VOXEL)

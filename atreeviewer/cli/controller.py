@@ -288,7 +288,7 @@ class HeadlessController(object):
         self._parent_of: Optional[List[int]] = None
         self._channel: str = "shade"
         self._vertex_color_mode: str = "raw"
-        self._voxel_backend: str = "boxes"
+        self._voxel_backend: str = "hardware"
         self._debug_layers: Dict[str, bool] = {}
         self.tabs: List[Dict[str, Any]] = []
         self.layout: str = "tabs"
@@ -1728,12 +1728,12 @@ class HeadlessController(object):
 
     def set_voxel_backend(self, backend: str) -> Dict[str, Any]:
         if backend not in protocol.VOXEL_BACKENDS:
-            raise CommandError("voxel backend must be boxes or compute, got '%s'" % backend)
+            raise CommandError("voxel backend must be hardware or compute, got '%s'" % backend)
         offered = self.voxel_backends()
         if backend not in offered:
             reason = self._voxel_backend_reason(backend, _optional("channels"))
             raise CommandError("voxel backend '%s' is not available: %s" % (backend, reason))
-        if not self._renderer_has("set_voxel_backend") and backend != "boxes":
+        if not self._renderer_has("set_voxel_backend") and backend != "hardware":
             raise CommandError(
                 "voxel backend '%s' is not available: %s has no set_voxel_backend "
                 "(owner dev2, contract 9.2)" % (backend, self._bound_renderer_name())
@@ -1747,7 +1747,7 @@ class HeadlessController(object):
             "pending": state["pending"],
             "renderer": self._bound_renderer_name(),
             "offered": offered,
-            "default": "boxes",
+            "default": "hardware",
         }
 
     def _voxel_backend_reason(self, backend: str, module: Any) -> str:
