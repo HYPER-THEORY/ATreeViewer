@@ -2523,4 +2523,4 @@ any preset method, and captures a real `.T3D` load into the row when the asset t
 This work is confined to `dev/3`. It is not merged into `main`, and no other branch was
 touched: the four pixel baselines under `tools/pixel_baseline/` are re-archived from this
 tree, with `09_material_editor.png` showing the model dropdown and the parameter rows of
-an authored material rather than two preset buttons.
+an authored material rather than two preset buttons.
