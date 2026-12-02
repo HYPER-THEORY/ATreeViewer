@@ -156,10 +156,23 @@ class VramChildCase(unittest.TestCase):
             return int(listed["count"])
         raise harness.HarnessError("no node count found in the info reply, keys were %s" % sorted(data))
 
-    def select(self, count: int) -> int:
-        data = harness.assert_ok(self.proc.send("select " + " ".join(str(i) for i in range(count))), "select")
+    def show(self, count: int) -> int:
+        """Put the first ``count`` nodes on the frame, which ruling 10.42 makes two asks.
+
+        The pressure this module measures comes from buffers that are really uploaded, so a
+        case that only selects would prove nothing: selecting moves a cursor, drawing is what
+        costs memory.  Both lines run, because the UI runs both.
+        """
+        nodes = " ".join(str(i) for i in range(count))
+        data = harness.assert_ok(self.proc.send("select " + nodes), "select")
         self.assertEqual(int(data.get("count") or 0), count, "the session kept a different number of nodes")
+        drawn = harness.assert_ok(self.proc.send("node draw " + nodes), "draw")
+        self.assertEqual(int(drawn.get("drawn_count") or 0), count, "the frame kept a different number of nodes")
         return count
+
+    def clear(self) -> None:
+        """Take everything off the frame, which is the only way back under ruling 10.42."""
+        harness.assert_ok(self.proc.send("node draw none"), "clear the frame")
 
 
 class GeometryBudgetContractTest(unittest.TestCase):
@@ -220,7 +233,7 @@ class TightBudgetPressureTest(VramChildCase):
     ASSET = "D"
 
     def test_the_budget_in_force_is_the_one_the_environment_asked_for(self):
-        self.select(8)
+        self.show(8)
         pixels = frame(self.proc, 96, 96, "tight budget frame")
         coverage = harness.assert_geometry_drawn(pixels, what="tight budget frame")
         after = geometry_counters(self.proc)
@@ -232,7 +245,7 @@ class TightBudgetPressureTest(VramChildCase):
         )
 
     def test_crossing_the_budget_evicts_and_reports_it(self):
-        self.select(8)
+        self.show(8)
         frame(self.proc, 96, 96, "first eviction frame")
         mid = geometry_counters(self.proc)
         frame(self.proc, 96, 96, "second eviction frame")
@@ -259,7 +272,7 @@ class TightBudgetPressureTest(VramChildCase):
         )
 
     def test_eviction_does_not_cost_the_frame(self):
-        self.select(8)
+        self.show(8)
         shots = [frame(self.proc, 96, 96, "repeat frame %d" % (index + 1)) for index in range(3)]
         first = float(shots[0]["coverage"])
         for index, pixels in enumerate(shots[1:], start=2):
@@ -274,16 +287,19 @@ class TightBudgetPressureTest(VramChildCase):
         )
 
     def test_the_session_still_answers_after_the_pressure(self):
-        self.select(8)
+        self.show(8)
         frame(self.proc, 96, 96, "pressure frame")
         harness.assert_ok(self.proc.send("select"), "clear the selection")
+        # Ruling 10.42: an empty selection is not an empty frame.  The gradient these lines
+        # then measure only comes back once the draw set is cleared by name.
+        self.clear()
         empty = self.proc.send("render 96 96")
         data = harness.assert_ok(empty, "render with an empty draw list")
         self.assertEqual(int(data["items"]), 0, "the CLI reported a non empty draw list after clearing: %r" % (data.get("items"),))
         gradient = harness.pixels_of(empty, "gradient after the pressure")
         harness.assert_background_gradient(gradient)
         self.assertAlmostEqual(float(gradient["coverage"]), 0.0, places=6, msg="something was still drawn after the selection was cleared")
-        self.select(3)
+        self.show(3)
         pixels = frame(self.proc, 256, 256, "recovery frame")
         coverage = harness.assert_geometry_drawn(pixels, what="recovery frame")
         ping = harness.assert_ok(self.proc.send("ping"), "ping after pressure")
@@ -322,7 +338,12 @@ class EvictionChurnSurvivalTest(VramChildCase):
         refusals = 0
         for index in range(self.FRAMES):
             window = [(index * 7 + k) % total for k in range(24)]
-            harness.assert_ok(self.proc.send("select " + " ".join(str(n) for n in window)), "select window %d" % (index + 1))
+            nodes = " ".join(str(n) for n in window)
+            harness.assert_ok(self.proc.send("select " + nodes), "select window %d" % (index + 1))
+            # Ruling 10.42 makes the draw set cumulative, so the churn has to be written rather
+            # than assumed: thirteen windows left on the frame would cache, not rotate.
+            harness.assert_ok(self.proc.send("node draw none"), "empty the frame %d" % (index + 1))
+            harness.assert_ok(self.proc.send("node draw " + nodes), "draw window %d" % (index + 1))
             reply = self.proc.send("render 384 384")
             if not reply.get("ok"):
                 refusals += 1
@@ -338,6 +359,9 @@ class EvictionChurnSurvivalTest(VramChildCase):
         self.assertGreaterEqual(counters["geometry_evictions"], self.FRAMES, "twelve frames of rotating selections retired less than one entry per frame: %s" % _counter_summary(counters))
         self.assertGreater(counters["geometry_evicted_bytes"], 0, "evictions were counted but no byte retired: %s" % _counter_summary(counters))
         harness.assert_ok(self.proc.send("select"), "clear the selection")
+        # Ruling 10.42: an empty selection is not an empty frame.  The gradient these lines
+        # then measure only comes back once the draw set is cleared by name.
+        self.clear()
         gradient = harness.pixels_of(self.proc.send("render 128 128"), "gradient after churn")
         harness.assert_background_gradient(gradient)
         self.assertAlmostEqual(float(gradient["coverage"]), 0.0, places=6, msg="the churn left pixels behind")
@@ -378,7 +402,7 @@ class FullSelectionEvictionTest(VramChildCase):
         total = self.node_total()
         self.assertGreater(total, 100, "tier D should carry enough nodes to cross a 2 MiB ceiling")
         started = time.perf_counter()
-        self.select(total)
+        self.show(total)
         select_s = time.perf_counter() - started
 
         started = time.perf_counter()
@@ -412,6 +436,9 @@ class FullSelectionEvictionTest(VramChildCase):
             drew = "refused loudly: %s" % err[:80]
 
         harness.assert_ok(self.proc.send("select"), "clear the selection")
+        # Ruling 10.42: an empty selection is not an empty frame.  The gradient these lines
+        # then measure only comes back once the draw set is cleared by name.
+        self.clear()
         empty = self.proc.send("render 128 128")
         data = harness.assert_ok(empty, "render the emptied scene")
         self.assertEqual(int(data["items"]), 0, "the emptied scene still reports a draw list: %r" % (data.get("items"),))
@@ -450,7 +477,7 @@ class FullSelectionPressureTest(VramChildCase):
         total = self.node_total()
         self.assertGreater(total, 1000, "asset A is supposed to be the large tier, it reported %d nodes" % total)
         started = time.perf_counter()
-        self.select(total)
+        self.show(total)
         select_s = time.perf_counter() - started
 
         started = time.perf_counter()
@@ -486,7 +513,10 @@ class FullSelectionPressureTest(VramChildCase):
             )
 
         harness.assert_ok(self.proc.send("select"), "clear the selection")
-        self.select(3)
+        # Ruling 10.42: an empty selection is not an empty frame.  The gradient these lines
+        # then measure only comes back once the draw set is cleared by name.
+        self.clear()
+        self.show(3)
         reply = self.proc.send("render 256 256")
         recovered = harness.pixels_of(reply, "frame after the full selection")
         coverage = harness.assert_geometry_drawn(recovered, what="frame after the full selection")
@@ -520,7 +550,7 @@ class UnboundedCacheControlTest(VramChildCase):
     ASSET = "D"
 
     def test_an_unbounded_budget_grows_and_retires_nothing(self):
-        self.select(8)
+        self.show(8)
         pixels = frame(self.proc, 96, 96, "unbounded frame")
         coverage = harness.assert_geometry_drawn(pixels, what="unbounded frame")
         counters = geometry_counters(self.proc)
@@ -547,7 +577,7 @@ class UnboundedCacheControlTest(VramChildCase):
         even though several entries are resident at the end of a frame, and that difference
         is the part only the cache owner can explain, so it is printed rather than asserted.
         """
-        self.select(8)
+        self.show(8)
         shots = [frame(self.proc, 96, 96, "unbounded repeat %d" % (index + 1)) for index in range(3)]
         counters = geometry_counters(self.proc)
         self.assertGreater(

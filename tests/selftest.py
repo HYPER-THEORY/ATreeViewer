@@ -110,10 +110,14 @@ ASSET_ASSERTION_SITES: Tuple[Tuple[str, str], ...] = (
     ("test_cli_end_to_end.TierSweepTest", "all four tiers loaded, counted and framed through the CLI (--full tier)"),
 )
 
-#: The acceptance demo. {asset} and {png} are substituted at run time.
+#: The acceptance demo. {asset} and {png} are substituted at run time.  Ruling 10.42 keeps
+#: the frame empty until someone writes it, so the demo asks for node 0 by name: a ``select``
+#: alone would leave the two pixel frames below blank, and a blank frame is not the evidence
+#: this step exists to give.
 DEMO_LINES: Tuple[str, ...] = (
     "load {asset}",
     "select 0",
+    "node draw 0",
     "representations 0",
     "pick",
     "channel vertex_normal",

@@ -46,7 +46,7 @@ from .facade import (
     render_triples, reset_boundary_shape_note, start_async_load,
     supports_async_load, wrap_controller,
 )
-from .hierarchy_outline import HierarchyOutlineTab
+from .hierarchy_outline import EXPAND_DEPTH, HierarchyOutlineTab
 from .material_editor import MaterialEditorTab
 from . import status_text
 from .viewport_tab import ViewportTab
@@ -139,6 +139,7 @@ class MainWindow(QMainWindow):
 
         self._build_actions()
         self._build_menus()
+        self._sync_outline_actions()
         self._build_status()
         # The viewport exists from the first frame, not only after a load: the
         # contract (section 9.2) makes the canvas lifetime a startup concern, and
@@ -191,6 +192,61 @@ class MainWindow(QMainWindow):
         self.action_reset_layout = QAction("Reset layout", self)
         self.action_reset_layout.triggered.connect(self._on_reset_layout)
 
+        # Outliner commands (ruling 10.42).  Every one of these is the same method the panel's
+        # own button calls, so a command reached from the menu, from the shortcut and from the
+        # toolbar cannot drift into three slightly different behaviours.  The shortcuts are all
+        # Ctrl-modified: a bare letter is what a person types into the search field, and a
+        # window-wide shortcut would be the one thing standing between them and the letter F.
+        self.action_outline_find = QAction("Find in the outliner", self)
+        self.action_outline_find.setShortcut(QKeySequence("Ctrl+F"))
+        self.action_outline_find.triggered.connect(self._on_outline_find)
+
+        self.action_outline_focus = QAction("Focus the outliner", self)
+        self.action_outline_focus.setShortcut(QKeySequence("Ctrl+Alt+H"))
+        self.action_outline_focus.triggered.connect(lambda: self.focus_outline())
+
+        self.action_outline_draw = QAction("Draw the selection", self)
+        self.action_outline_draw.setShortcut(QKeySequence("Ctrl+D"))
+        self.action_outline_draw.setToolTip(
+            "put the selected rows on the frame (Space on the current row does the same)")
+        self.action_outline_draw.triggered.connect(
+            lambda: self._outline_command("draw_selection"))
+
+        self.action_outline_undraw = QAction("Undraw the selection", self)
+        self.action_outline_undraw.setShortcut(QKeySequence("Ctrl+Shift+D"))
+        self.action_outline_undraw.triggered.connect(
+            lambda: self._outline_command("undraw_selection"))
+
+        self.action_outline_all = QAction("Draw every root", self)
+        self.action_outline_all.setShortcut(QKeySequence("Ctrl+Alt+D"))
+        self.action_outline_all.setToolTip(
+            "one row per root: the session picks the level, the whole asset is on the frame")
+        self.action_outline_all.triggered.connect(
+            lambda: self._outline_command("draw_everything"))
+
+        self.action_outline_clear = QAction("Clear the frame", self)
+        self.action_outline_clear.setShortcut(QKeySequence("Ctrl+Alt+X"))
+        self.action_outline_clear.setToolTip("draw nothing; the selection stays where it is")
+        self.action_outline_clear.triggered.connect(
+            lambda: self._outline_command("clear_frame"))
+
+        self.action_outline_locate = QAction("Fly to the selection", self)
+        self.action_outline_locate.setShortcut(QKeySequence("Ctrl+Alt+F"))
+        self.action_outline_locate.triggered.connect(
+            lambda: self._outline_command("locate_selection"))
+
+        self.action_outline_open = QAction("Open every branch", self)
+        self.action_outline_open.triggered.connect(
+            lambda: self._outline_command("open_every_branch"))
+
+        self.action_outline_close = QAction("Close every branch", self)
+        self.action_outline_close.triggered.connect(
+            lambda: self._outline_command("close_every_branch"))
+
+        self.action_outline_default = QAction("Fold to %d deep" % EXPAND_DEPTH, self)
+        self.action_outline_default.triggered.connect(
+            lambda: self._outline_command("expand_default"))
+
     def _build_menus(self) -> None:
         bar = self.menuBar()
         file_menu = bar.addMenu("File")
@@ -209,6 +265,25 @@ class MainWindow(QMainWindow):
         self.view_menu.addAction(self.action_reset_layout)
         self.docks.tab_added.connect(self._sync_view_actions)
         self.docks.tab_closed.connect(self._sync_view_actions)
+        self.docks.tab_hidden.connect(self._sync_view_actions)
+
+        # The outliner's commands, in the order a person reaches for them: find something,
+        # put it on the frame, get rid of it, then look at it.  Nothing here duplicates a
+        # toolbar button's behaviour -- each item calls the panel's own method.
+        outline_menu = bar.addMenu("Hierarchy")
+        outline_menu.addAction(self.action_outline_find)
+        outline_menu.addAction(self.action_outline_focus)
+        outline_menu.addSeparator()
+        outline_menu.addAction(self.action_outline_draw)
+        outline_menu.addAction(self.action_outline_undraw)
+        outline_menu.addAction(self.action_outline_all)
+        outline_menu.addAction(self.action_outline_clear)
+        outline_menu.addSeparator()
+        outline_menu.addAction(self.action_outline_locate)
+        outline_menu.addAction(self.action_outline_open)
+        outline_menu.addAction(self.action_outline_close)
+        outline_menu.addAction(self.action_outline_default)
+        self.outline_menu = outline_menu
 
         layout_menu = bar.addMenu("Layout")
         for mode in LAYOUT_MODES:
@@ -284,6 +359,58 @@ class MainWindow(QMainWindow):
             panel = self.docks.panel(tab_id)
             if panel is not None:
                 action.setChecked(panel.isVisible())
+
+    # ------------------------------------------------------------- outliner
+    def focus_outline(self) -> bool:
+        """Show the outliner, raise it, and hand it the keyboard (ruling 10.42).
+
+        A panel put away by its title bar button is still mounted, so this brings the *same*
+        widget back -- search text, folds and selection included -- which is the reason that
+        button hides instead of closing.
+        """
+        if self._outline is None:
+            self.add_tab("hierarchy", TAB_KINDS["hierarchy"][1])
+        tab = self._outline
+        if tab is None:
+            self.report_status("hierarchy: no outliner to focus")
+            return False
+        tab_id = self._tabs.get("hierarchy")
+        if tab_id is not None:
+            self.docks.set_tab_visible(tab_id, True)
+            self.docks.raise_tab(tab_id)
+        self._sync_view_actions()
+        return tab.focus_tree()
+
+    def _on_outline_find(self) -> bool:
+        """Ctrl+F: reach the tree and get into its search field in one keystroke."""
+        self.focus_outline()
+        return bool(self._outline.focus_search()) if self._outline is not None else False
+
+    def _outline_command(self, name: str) -> Dict[str, Any]:
+        """Run one outliner command by name, for a menu item or a shortcut.
+
+        A command with no panel answers in words rather than doing nothing: the outliner only
+        exists once something is loaded, and a dead key is indistinguishable from a broken one.
+        """
+        tab = self._outline
+        if tab is None:
+            self.report_status("hierarchy: no outliner yet, load an asset first")
+            return {}
+        call = getattr(tab, name, None)
+        if not callable(call):
+            self.report_status("hierarchy: no such command {0}".format(name))
+            return {}
+        return call() or {}
+
+    def _sync_outline_actions(self) -> None:
+        """Gray the Hierarchy menu out when there is no tree to run a command on."""
+        available = self._outline is not None
+        for action in (self.action_outline_focus, self.action_outline_draw,
+                       self.action_outline_undraw, self.action_outline_all,
+                       self.action_outline_clear, self.action_outline_locate,
+                       self.action_outline_open, self.action_outline_close,
+                       self.action_outline_default):
+            action.setEnabled(available)
 
     # ---------------------------------------------------------- render menu
     def refresh_render_menu(self) -> None:
@@ -505,13 +632,13 @@ class MainWindow(QMainWindow):
         tab = HierarchyOutlineTab(controller=self._controller)
         tab.selection_changed.connect(self._on_outline_selection)
         tab.focus_requested.connect(self._on_outline_focus)
-        tab.visibility_changed.connect(self._on_outline_draw_list)
-        tab.draw_list_changed.connect(self._on_outline_draw_list)
+        tab.draw_changed.connect(self._on_outline_draw)
         tab.node_activated.connect(self._on_node_activated)
         # Every refusal, degraded bundle and capped subtree is reported here rather than
         # silently shrinking the tree, which is what the ruling asked for.
         tab.status_message.connect(self.report_status)
         self._outline = tab
+        self._sync_outline_actions()
         # The tab built its rows inside its own constructor, before the slot above existed.
         tab.reannounce()
         return tab
@@ -888,7 +1015,14 @@ class MainWindow(QMainWindow):
         return self.load_state()
 
     def _ensure_default_tabs(self) -> None:
-        """Hierarchy plus viewport exist after a load; materials too if present."""
+        """Hierarchy plus viewport exist after a load; materials too if present.
+
+        The order below is the arrangement, not a detail: :class:`DockManager` groups by dock
+        area and tabifies inside each group, so the viewport (left, built at startup) stands
+        alone while the outliner and the material editor (right) share one tabbed group with
+        the outliner as its head -- which is what ruling 10.42 asks a fresh window to look
+        like: a frame you can see and the tree that describes it, both on screen.
+        """
         self.add_tab("hierarchy", TAB_KINDS["hierarchy"][1])
         self.add_tab("viewport", TAB_KINDS["viewport"][1])
         if self._materials is None and self._has_materials():
@@ -896,6 +1030,15 @@ class MainWindow(QMainWindow):
         if self._restore_layout and not self._layout_restored:
             self._layout_restored = True
             self.docks.restore()
+        # ``add_tab`` raises what it adds and a restored arrangement carries the tab the last
+        # session left up, so both of those put something other than the tree on top of the
+        # right hand group.  A load is the moment the outliner is asked for -- it is the panel
+        # that says what just arrived -- so the raise is said last, after the restore, and the
+        # restored tab order is what loses.  Ruling 10.42 keeps the user's own tab choice for
+        # every other moment.
+        outline_id = self._tabs.get("hierarchy")
+        if outline_id is not None:
+            self.docks.raise_tab(outline_id)
 
     def _material_table_for_flags(self):
         """The controller's material table, or ``None`` when there is nothing to read.
@@ -943,16 +1086,23 @@ class MainWindow(QMainWindow):
         if self._materials is not None:
             self._materials.refresh()
         self._select_root_by_default()
+        # The tree is where the next command comes from, so a load leaves the keyboard there --
+        # but only when the panel is on screen.  A person who put the outliner away asked for it
+        # to stay away, and stealing focus back is not what "hidden" means.
+        if self._outline is not None and self._outline.isVisible():
+            self._outline.focus_tree()
         self._update_status()
         self._push_selection()
         self.refresh_render_menu()
 
     def _select_root_by_default(self) -> None:
-        """Select the first node of a fresh asset so it renders without a click.
+        """Put the cursor on the first node of a fresh asset, and draw nothing.
 
-        The representation itself is never decided here: the session answers for its
-        default (CONTRACT.md section 9.5) and the outliner row badge is the only place
-        a user changes it, so this supplies the node id and nothing else.
+        Ruling 10.42 splits these two: a load leaves the frame empty, so this exists to give
+        the outliner somewhere to start reading from -- Space or Ctrl+D then puts that row on
+        the frame.  The representation is still nobody's business here: the session answers for
+        its default (CONTRACT.md section 9.5) and the row's context menu is the only place a
+        user changes it.
         """
         if self._outline is None or self.selected_nodes:
             return
@@ -1023,15 +1173,15 @@ class MainWindow(QMainWindow):
         return self._outline.set_selected_nodes(nodes)
 
     def _on_outline_selection(self, nodes: List[int]) -> None:
-        """Forward the selection and re-read what the viewport should draw.
+        """Announce a selection change, and nothing to the frame.
 
-        The outliner has already written the selection to the session before this signal
-        arrives (:meth:`HierarchyOutline._push_to_session`), and the session answers for the
-        draw list of the *selected* nodes, so a click changes the frame -- which is the same
-        chain the retired picker produced from its own copy of the rule.
+        The outliner has already written the selection to the session
+        (:meth:`HierarchyOutline._push_to_session`).  Ruling 10.42 separates that from the
+        draw set: selecting a row marks where you are in the tree, it does not put geometry
+        on the screen, so this path re-reports status and leaves the viewport alone.  Only
+        :meth:`_on_outline_draw` re-reads the render list.
         """
         self.selection_changed.emit(list(nodes))
-        self._push_selection()
         self._update_status()
 
     def _on_outline_focus(self, payload: Dict[str, Any]) -> None:
@@ -1050,8 +1200,14 @@ class MainWindow(QMainWindow):
             note = str(tab.flight_state().get("note") or "")
             self.report_status(note or "the viewport refused the camera flight")
 
-    def _on_outline_draw_list(self, _payload: Any = None) -> None:
-        """Re-read the draw list after a visibility toggle or a representation choice."""
+    def _on_outline_draw(self, payload: Any = None) -> None:
+        """Re-read the frame after the draw set moved, however it moved (ruling 10.42).
+
+        The payload is the outliner's own report -- which rows, whether a branch went with
+        them, and whether the session refused -- and the camera asks no part in it.  The
+        triples are read back from the session rather than assembled here so the viewport
+        cannot end up holding a list the controller does not agree with.
+        """
         self._push_selection()
         self._update_status()
 
@@ -1064,8 +1220,8 @@ class MainWindow(QMainWindow):
 
         The retired picker assembled this list from its own copy of the representation
         rule, which section 10.2 forbids in the UI: the draw list is read back from the
-        session, so it also works with the outliner tab closed and hiding a node needs no
-        filter here because the controller already left it out.
+        session, so it also works with the outliner tab closed and undrawn nodes need no
+        filter here because the controller never put them in the list.
         """
         if self._viewport is None:
             return
@@ -1307,10 +1463,10 @@ class MainWindow(QMainWindow):
     def _release_closed_tab(self, tab_id: str, content: Any) -> None:
         """Release one panel the dock manager is about to unmount.
 
-        Reached from both close paths (``close_tab`` and the title bar button), which is
-        the point: the canvas release order in CONTRACT.md section 9.2 has to run
-        whether the tab was closed by the menu, by ``Ctrl+W``, or by the button Qt draws
-        itself.
+        Reached by :meth:`close_tab`, which is the only path that unmounts a panel now that
+        the title bar button hides instead (ruling 10.42): the canvas release order in
+        CONTRACT.md section 9.2 has to run whether the tab was closed by the menu or by
+        ``Ctrl+W``.
 
         The cached panel reference goes first.  ``deleteLater`` really does take the
         C++ side away, so a shell that kept pointing at a closed viewport would hand
@@ -1323,6 +1479,7 @@ class MainWindow(QMainWindow):
                   "material": "_materials"}.get(kind)
         if cached is not None and getattr(self, cached, None) is content:
             setattr(self, cached, None)
+            self._sync_outline_actions()
         self._dispose_widget(content)
         # CONTRACT.md section 10.20: a close changes what the surviving viewport shows --
         # the dock geometry is redistributed, and closing the last side panel leaves it

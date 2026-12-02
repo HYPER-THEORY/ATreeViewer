@@ -40,7 +40,7 @@ from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QAbstractButton, QApplication, QCheckBox, QComboBox, QDockWidget, QGraphicsItem, QGroupBox,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QPushButton,
-    QRadioButton, QSizeGrip, QSizePolicy, QSpinBox, QStyle, QToolButton, QTreeView, QWidget,
+    QRadioButton, QSizeGrip, QSizePolicy, QSpinBox, QStyle, QTabBar, QToolButton, QTreeView, QWidget,
 )
 import shiboken6  # noqa: E402
 
@@ -48,19 +48,21 @@ from atreeviewer.ui import icons  # noqa: E402
 from atreeviewer.ui import status_text  # noqa: E402
 from atreeviewer.ui import theme as theme_module  # noqa: E402
 from atreeviewer.ui.dock_manager import (  # noqa: E402
-    DockManager, LAYOUT_MODES, TabPanel, ascii_slug,
+    DockManager, LAYOUT_MODES, LAYOUT_VERSION, MIN_COLUMN_W, SETTLE_MS, TabPanel, ascii_slug,
 )
 from atreeviewer.ui.facade import (  # noqa: E402
     FallbackOrbitCamera, FakeController, FakeRenderer, HIERARCHY_BUNDLE_KEYS,
-    box_numbers, channel_reason, controller_target, default_available_channels,
-    describe_available_channels, facade_attempt, facade_probe, facade_value,
-    render_triples, visibility_report, wrap_controller,
+    box_numbers, can_control_draw, channel_reason, clear_drawn_nodes,
+    controller_target, draw_all_nodes, draw_nodes, draw_state, drawn_node_ids,
+    default_available_channels, describe_available_channels, facade_attempt, facade_probe,
+    facade_value, render_triples, toggle_drawn_nodes, undraw_nodes, wrap_controller,
 )
 from atreeviewer.ui.hierarchy_outline import (  # noqa: E402
-    BADGE_ROLE, DEPTH_ROLE, DETAIL_ROLE, EXPAND_DEPTH, FONT_MAX_PX, FONT_MIN_PX, HIDDEN_ROLE,
-    INDENT_W, MATERIAL_ROLE, MAX_SELECT_DEFAULT, MODE_FILTER, MODE_LOCATE, NAME_MIN_W,
-    NODE_ROLE, ROW_ROLE, ZONE_GAP, HierarchyOutline, HierarchyOutlineDelegate,
-    HierarchyOutlineModel, HierarchyOutlineTab, row_height, row_zones,
+    BRANCH_W, CAP_PRESETS, COUNT_ROLE, COUNT_W, DEPTH_ROLE, DRAWN_ROLE, EYE_W, EXPAND_DEPTH,
+    FONT_MAX_PX, FONT_MIN_PX, GLYPH_GAP, INDENT_W, MAX_SELECT_DEFAULT, MODE_FILTER,
+    MODE_LOCATE, NAME_MIN_W, NODE_ROLE, REPRESENTATION_MENU_TITLE, ROW_ROLE, ZONE_GAP,
+    HierarchyOutline, HierarchyOutlineDelegate, HierarchyOutlineModel, HierarchyOutlineTab,
+    row_height, row_minimum, row_zones,
 )
 from atreeviewer.ui.main_window import MainWindow, _first_supported_file  # noqa: E402
 import atreeviewer.ui.main_window as ui_main  # noqa: E402  (for the dialog seams)
@@ -558,6 +560,74 @@ class TestDockManager(unittest.TestCase):
             self.assertTrue(_is_ascii(key), key)
         self.assertTrue(self.docks.restore())
 
+    def test_persist_stamps_the_layout_version(self):
+        """CONTRACT.md 10.44: a saved arrangement says which default built it.
+
+        An old state is a picture of geometry the product no longer opens with.  Stamping it is
+        what lets a shipped default move -- here, the frame taking a square of the window instead
+        of half of it -- without the change being invisible to everyone who has run the app once.
+        """
+        self._add()
+        self.docks.persist()
+        keys = self.settings.allKeys()
+        self.assertIn("dock/version", keys, keys)
+        self.assertEqual(self.settings.value("dock/version"), str(LAYOUT_VERSION))
+        self.assertEqual(LAYOUT_VERSION, 2,
+                         "bump only with a ruling that moves a shipped default, then re-archive")
+        self.docks.clear_persisted()
+        self.assertNotIn("dock/version", self.settings.allKeys())
+
+    def test_a_state_from_an_older_version_is_dropped_and_the_mode_kept(self):
+        """The gate, both halves: the geometry goes, the instruction the user gave stays.
+
+        A chosen layout mode is not a picture of a window, it is a request, so it survives.  What
+        must not survive is the mode *reporting* one arrangement while the docks show another, so
+        the dropped state is followed by a build of the kept mode: three panels split instead of
+        one tab strip.
+        """
+        self._add()
+        self.docks.set_layout_mode("grid")
+        self.docks.persist()
+        self.settings.setValue("dock/version", str(LAYOUT_VERSION - 1))
+        self.settings.sync()
+        self.docks.apply_layout_mode("tabs", persist=False)
+        _pump(8)
+        self.assertFalse(self.docks.restore(), "a pre-bump geometry was applied")
+        self.assertNotIn("dock/state", self.settings.allKeys(), "the stale state was left behind")
+        self.assertEqual(self.docks.layout_mode(), "grid", "the mode the user chose was discarded")
+        laid_out = [p.geometry().getRect() for p in self.docks.panels()]
+        self.assertGreater(len([r for r in laid_out if r[0] >= 0 and r[1] >= 0]), 1, laid_out)
+
+    def test_the_frame_share_is_a_square_and_the_column_keeps_its_floor(self):
+        """CONTRACT.md 10.44: the viewport asks for its own height, not for half the window.
+
+        Arithmetic on :meth:`DockManager._frame_shares` rather than on live geometry, because the
+        promise is about the shape of the pair at any window size: at the shipped 1280 the frame
+        takes a square of the height it has, a narrower window still leaves the panel column
+        :data:`MIN_COLUMN_W`, and a window too small for either falls back to the equal split
+        rather than starving one side.
+        """
+        self.docks.add_tab("viewport", "3D viewport", _content("frame"), tab_id="viewport:1")
+        self.docks.add_tab("hierarchy", "Hierarchy outliner", _content("column"),
+                           tab_id="hierarchy:2")
+        _pump()
+        frame = self.docks.panel("viewport:1")
+        column = self.docks.panel("hierarchy:2")
+        frame.resize(758, 758)
+        self.assertEqual(frame.height(), 758, frame.size())
+        self.assertEqual(self.docks._frame_shares([frame, column], 1280), [758, 522])
+        # Which head is the frame is read from the pair, not assumed from its position.
+        self.assertEqual(self.docks._frame_shares([column, frame], 1280), [522, 758])
+        # The square shrinks before the column's floor does.
+        self.assertEqual(self.docks._frame_shares([frame, column], 1058), [698, MIN_COLUMN_W])
+        # Below the floor the old equal split comes back: a frame wider than the window has is
+        # not what the panel deserves for being a panel.
+        self.assertEqual(self.docks._frame_shares([frame, column], 600), [300, 300])
+        # No frame in the pair, no preference; and a group of three is nobody's square.
+        self.assertEqual(self.docks._frame_shares([column, column], 1280), [640, 640])
+        self.assertEqual(self.docks._frame_shares([frame, column, column], 1280),
+                         [426, 426, 426])
+
     def test_floating_and_area_moves(self):
         self._add(("A", "B"))
         self.assertTrue(self.docks.set_floating("A", True))
@@ -723,8 +793,10 @@ class TestMainWindow(unittest.TestCase):
     def test_menus_exist_and_are_triggerable(self):
         bar = self.window.menuBar()
         titles = [a.text() for a in bar.actions()]
+        # Ruling 10.42 adds "Hierarchy": an outliner whose every command is a small glyph
+        # cannot be driven from a keyboard, and a menu is where a user looks for the verbs.
         self.assertEqual(titles,
-                         ["File", "View", "Layout", "Render", "Tabs", "Help"])
+                         ["File", "View", "Hierarchy", "Layout", "Render", "Tabs", "Help"])
         file_menu = self._menu("File")
         self.assertIn("Load atree...", [a.text().replace("&", "")
                                         for a in file_menu.actions()])
@@ -754,6 +826,79 @@ class TestMainWindow(unittest.TestCase):
         _pump()
         self.assertEqual(self.window.layout_mode(), "split_v")
         self.assertTrue(self.window.action_load.isEnabled())
+
+    def test_the_hierarchy_menu_runs_the_same_commands_as_the_toolbar(self):
+        """Ruling 10.42: no outliner verb is reachable only by finding an 18 px glyph.
+
+        The menu items call the tab methods the buttons call, so what is pinned here is the
+        wiring and the keystrokes -- a second implementation would be the defect.
+        """
+        _load(self.window, "C:/data/Tree_D.atree")
+        menu = self._menu("Hierarchy")
+        self.assertEqual([a.text().replace("&", "") or "--" for a in menu.actions()],
+                         ["Find in the outliner", "Focus the outliner", "--",
+                          "Draw the selection", "Undraw the selection", "Draw every root",
+                          "Clear the frame", "--", "Fly to the selection",
+                          "Open every branch", "Close every branch",
+                          "Fold to %d deep" % EXPAND_DEPTH])
+        self.assertTrue(all(a.isEnabled() for a in menu.actions()),
+                        [a.text() for a in menu.actions() if not a.isEnabled()])
+        for action, keys in ((self.window.action_outline_find, "Ctrl+F"),
+                             (self.window.action_outline_focus, "Ctrl+Alt+H"),
+                             (self.window.action_outline_draw, "Ctrl+D"),
+                             (self.window.action_outline_undraw, "Ctrl+Shift+D"),
+                             (self.window.action_outline_all, "Ctrl+Alt+D"),
+                             (self.window.action_outline_clear, "Ctrl+Alt+X"),
+                             (self.window.action_outline_locate, "Ctrl+Alt+F")):
+            self.assertEqual(action.shortcut().toString(), keys, action.text())
+        outline = self.window.hierarchy_tab()
+        self.window.viewport_tab()
+        outline.set_selected_nodes([8])
+        _pump()
+        self.assertEqual(self.window.viewport_tab().render_items(), [],
+                         "the menu would still be drawing on selection")
+        self.window.action_outline_draw.trigger()
+        _pump()
+        self.assertEqual([node for node, _c, _k in
+                          self.window.viewport_tab().render_items()], [8])
+        self.window.action_outline_undraw.trigger()
+        _pump()
+        self.assertEqual(self.window.viewport_tab().render_items(), [])
+        self.window.action_outline_all.trigger()
+        _pump()
+        # "Draw every root" is the whole asset at the level the asset chose for itself, which
+        # is one item here rather than the 21 uploads the old ceiling was written to stop.
+        self.assertEqual([node for node, _c, _k in
+                          self.window.viewport_tab().render_items()], [0])
+        self.window.action_outline_clear.trigger()
+        _pump()
+        self.assertEqual(self.window.viewport_tab().render_items(), [])
+        self.window.action_outline_open.trigger()
+        _pump()
+        every = len(outline.view.open_nodes())
+        self.assertGreater(every, 3)
+        self.window.action_outline_default.trigger()
+        _pump()
+        self.assertLess(len(outline.view.open_nodes()), every,
+                        "fold to %d deep left the tree wide open" % EXPAND_DEPTH)
+        self.window.action_outline_close.trigger()
+        _pump()
+        self.assertEqual(outline.view.open_nodes(), [])
+        # Focus: the keyboard reaches the tree, then the search field, from the menu alone.
+        self.assertTrue(self.window.focus_outline())
+        self.assertTrue(outline.view.hasFocus())
+        self.window.action_outline_find.trigger()
+        _pump()
+        self.assertTrue(outline.search.hasFocus())
+        # And a menu with no tree outliner says so instead of eating the key.
+        self.window._outline = None
+        self.window._sync_outline_actions()
+        dead = [a for a in self._menu("Hierarchy").actions() if a.text()]
+        # With no tree mounted, every command that acts on one is greyed -- except the find
+        # key, whose first job is to bring the panel back.
+        self.assertEqual([a.text() for a in dead if not a.isEnabled()],
+                         [a.text() for a in dead
+                          if a is not self.window.action_outline_find])
 
     def test_view_menu_toggles_tab_visibility(self):
         _load(self.window, "C:/data/Tree_D.atree")
@@ -1107,12 +1252,14 @@ class TestTabDisposal(unittest.TestCase):
         self.assertIsNotNone(canvas, content.canvas_error())
         self.assertEqual(self.window.dispose_errors(), [], self.window.snapshot())
 
-    def test_the_title_bar_close_releases_the_same_way(self):
-        """Qt's own close button has to reach the same handler as ``close_tab``.
+    def test_the_title_bar_close_hides_and_close_tab_releases(self):
+        """Ruling 10.42 splits the two: an X is a window gesture, not a teardown.
 
-        The button emits ``QDockWidget.closed``, which the manager turns into a
-        ``close_tab`` call; a release step hung only on the shell's method would leak
-        for every user who clicks the X on the tab.
+        The X used to run the same release path as ``close_tab``, so the ordinary act of tidying
+        the desk threw away the tree the user was reading -- search text, folds and selection
+        included -- and getting it back cost a fresh hierarchy sweep and a new renderer.
+        ``close_tab``, which is what ``Ctrl+W`` calls, still owns the release CONTRACT 9.2 asks
+        for, because that is the gesture that means "I am done with this panel".
         """
         panel_widget = _ReleasePanel(self.log)
         tab_id = self.window.docks.add_tab("probe", "Panel X", panel_widget,
@@ -1121,12 +1268,23 @@ class TestTabDisposal(unittest.TestCase):
         panel = self.window.docks.panel(tab_id)
         self.log.clear()
 
+        hidden = []
+        self.window.docks.tab_hidden.connect(hidden.append)
         panel.close()
         _pump(8)
 
+        self.assertIn(tab_id, self.window.docks.tab_ids(),
+                      "the title bar X destroyed the panel instead of putting it away")
+        self.assertFalse(panel.isVisible())
+        self.assertEqual(hidden, [tab_id], hidden)
+        self.assertEqual(self.log, [], "the title bar X ran the panel's release step")
+        self.assertFalse(panel_widget.released)
+
+        self.window.docks.close_tab(tab_id)
+        _pump(8)
         self.assertNotIn(tab_id, self.window.docks.tab_ids())
         self.assertEqual(self.log, ["dispose"],
-                         "the title bar close skipped the panel's release step")
+                         "close_tab skipped the panel's release step")
         self.assertTrue(panel_widget.released)
 
     def test_a_release_that_raises_is_recorded_not_swallowed(self):
@@ -1997,24 +2155,25 @@ class TestEmptySessionWording(unittest.TestCase):
 # hierarchy outliner (CONTRACT.md 10.32 ruling 4, ruled further by 10.36)
 # ---------------------------------------------------------------------------
 
-class _NoVisibilityDoor:
-    """A session that still has a hierarchy but no way to hide a node.
+class _NoDrawDoor:
+    """A session that still has a hierarchy but no way to say what is drawn.
 
-    This is the shape every facade had before ruling 10.36 gave the controller the column, so
+    This is the shape every facade had before ruling 10.42 gave the controller the draw set, so
     it is the shape the outline has to degrade on.  ``__getattr__`` refuses only the names
-    :func:`atreeviewer.ui.facade._visibility_door` looks a door up under, which makes the
-    helper see an absent attribute and report a refusal rather than an exception; everything
-    else, including ``node_info`` and ``set_selection``, still answers.
+    :func:`atreeviewer.ui.facade.can_control_draw` and :func:`atreeviewer.ui.facade._session_door`
+    look a door up under, which makes the helper see an absent attribute and report a refusal
+    rather than an exception; everything else, including ``node_info`` and ``set_selection``,
+    still answers.
     """
 
-    _BLIND = ("hidden_nodes", "hidden_ids", "effective_hidden", "hide_nodes", "show_nodes",
-              "show_all_nodes", "clear_hidden_nodes", "visibility", "visibility_state")
+    _BLIND = ("drawn_nodes", "draw_state", "draw_nodes", "undraw_nodes", "toggle_drawn",
+              "draw_all", "clear_drawn", "is_drawn", "hidden_nodes", "hide_nodes")
 
     def __init__(self, inner):
         self.inner = inner
 
     def __getattr__(self, name):
-        if name in _NoVisibilityDoor._BLIND:
+        if name in _NoDrawDoor._BLIND:
             raise AttributeError(name)
         return getattr(self.inner, name)
 
@@ -2022,10 +2181,10 @@ class _NoVisibilityDoor:
 class _ZoneClickEvent:
     """Just enough of a press event for the zone router: a point and the modifiers.
 
-    ``QTest.mouseClick`` cannot be used for the badge zone because that zone's answer is a
-    modal ``QMenu.exec``, which never returns on the offscreen platform.  Deliberately no
-    ``position()`` so the router's Qt5 fallback path (``pos()``) is what gets exercised here
-    as well.
+    ``QTest.mouseClick`` cannot be used for a zone whose answer is a menu, and it cannot carry
+    the point and the modifier together into ``_press_zones``, which is the pure half the hit
+    map is pinned on.  Deliberately no ``position()`` so the router's Qt5 fallback path
+    (``pos()``) is what gets exercised here as well.
     """
 
     def __init__(self, point, modifiers=Qt.NoModifier, button=Qt.LeftButton):
@@ -2043,19 +2202,50 @@ class _ZoneClickEvent:
         return self._button
 
 
+def _menu_texts(menu) -> list:
+    """Every readable label in ``menu``, its submenus included, separators skipped.
+
+    A submenu action's own text is what the row's menu shows as the entry that opens it, and
+    ``menu.actions()`` alone never looks inside -- which is how an untitled representation submenu
+    sat in the middle of the user's right-click menu as a blank line (CONTRACT.md 10.44).
+    """
+    texts = []
+    for action in menu.actions():
+        if action.isSeparator():
+            continue
+        texts.append(str(action.text() or "").strip())
+        if action.menu():
+            texts.extend(_menu_texts(action.menu()))
+    return texts
+
+
+def _live_tab_bar(window) -> QTabBar:
+    """The tab strip Qt is actually showing for the window's tabified dock group.
+
+    ``QMainWindow.restoreState`` builds a replacement group and leaves the strip it replaced alive
+    but hidden in the object tree, and ``findChild`` walks children in creation order -- so after a
+    restored load the first strip answers with the tab the *previous* session left raised.  Only a
+    visible strip is the product's answer.
+    """
+    bars = [bar for bar in window.findChildren(QTabBar) if bar.isVisible()]
+    if len(bars) != 1:
+        raise AssertionError("expected one live tab strip, got %d" % len(bars))
+    return bars[0]
+
+
 class TestHierarchyOutline(unittest.TestCase):
     """The tab is a ``QTreeView`` outliner, not a scene of boxes.
 
     Ruling 10.32/4 retires ``HierarchyGraph`` instead of hiding it behind a switch, so
     everything the graph used to be checked for has to be re-earned here on the new shape:
-    one bulk bundle read instead of ~95 ``node_info`` calls, one row per node that Qt
-    virtualizes, the row carrying fold triangle, visibility toggle, name, representation
-    badge, material tag and detail counts, and the toolbar the ruling lists in full.
+    one bulk bundle read instead of ~95 ``node_info`` calls, and one row per node that Qt
+    virtualizes.
 
-    Ruling 10.36 adds the guard rails this class is mostly about: the ceiling on how many
-    rows one subtree pick may hold, the camera flying only on an explicit ask, visibility
-    owned by the controller so a hidden node is unpainted *and* unpickable, and the retired
-    picker's representation choice living on the row badge.
+    Ruling 10.36 adds the guard rails this class is partly about: the ceiling on how many rows
+    one subtree pick may hold, and the camera flying only on an explicit ask.  Ruling 10.42
+    takes the rest of it: the row carries fold triangle, draw toggle, name and subtree count and
+    nothing else, the draw set is owned by the controller and starts empty, selecting never
+    draws, double click is expansion again, and the toolbar is two rows instead of three.
     """
 
     def setUp(self):
@@ -2123,7 +2313,10 @@ class TestHierarchyOutline(unittest.TestCase):
                              -1 if parent is None else self._row(parent), node)
             self.assertEqual(self.model.subtree_size_of(row),
                              len(self.controller.subtree_of(node)), node)
-            self.assertEqual(self.model.is_hidden_here(row), False, node)
+            # Ruling 10.42: a freshly loaded asset draws nothing, so no row starts lit.  This is
+            # the assertion that keeps "click a row, the viewport changes" from coming back.
+            self.assertFalse(self.model.is_drawn(row), node)
+        self.assertEqual(self.model.drawn_rows(), [])
         # Pre-order, so a parent always precedes its children and the walks are one pass.
         for node in self._internal():
             self.assertLess(self._row(node), min(self._row(c) for c in
@@ -2148,7 +2341,14 @@ class TestHierarchyOutline(unittest.TestCase):
             self.assertEqual(self.model.row_of_index(built), child)
 
     # -- the rows --------------------------------------------------------
-    def test_a_row_names_itself_and_carries_its_columns(self):
+    def test_a_row_names_itself_and_carries_one_number(self):
+        """Ruling 10.42: the row is a name and the subtree count, and the glyph says the rest.
+
+        The old row printed four texts per node -- name, material tag, representation badge and
+        a compacted ``n/t/v`` column whose ``t`` meant this node's own triangles in one place and
+        the whole branch's in another.  Two of them were the same two numbers (own and subtree)
+        and none of them could be read at a dock width the window could actually hand out.
+        """
         leaf = self._row(19)
         self.assertEqual(self.model.name(leaf), "#19 leaf")
         self.assertEqual(self.model.name(self._row(0)), "#0 root")
@@ -2158,16 +2358,131 @@ class TestHierarchyOutline(unittest.TestCase):
         self.assertIn("node 19", self.model.data(index, Qt.ToolTipRole))
         self.assertIn("depth 4", self.model.data(index, Qt.ToolTipRole))
         self.assertEqual(self.model.data(index, DEPTH_ROLE), 4)
-        self.assertFalse(self.model.data(index, HIDDEN_ROLE))
+        self.assertFalse(self.model.data(index, DRAWN_ROLE))
+        self.assertEqual(self.model.data(index, COUNT_ROLE), "n1")
+        self.assertEqual(self.model.data(index, NODE_ROLE), 19)
+        self.assertEqual(self.model.data(index, ROW_ROLE), leaf)
+        # The row's only number is the size of what hangs underneath it.
+        self.assertEqual(self.model.count(leaf), "n1")
+        self.assertEqual(self.model.count(self._row(1)),
+                         "n%d" % len(self.controller.subtree_of(1)))
         # The stand-in reports no material index per node, so the tag says so rather than
         # inventing one; the named-material form is asserted on a synthetic bundle below.
-        self.assertEqual(self.model.text(leaf, MATERIAL_ROLE), "no mat")
-        badge = self.model.text(leaf, BADGE_ROLE)
+        self.assertEqual(self.model.material_tag(leaf), "no mat")
+        self.assertIn("material ", self.model.tooltip(leaf))
+        self.assertIn("triangles ", self.model.tooltip(leaf))
+        self.assertIn("voxels ", self.model.tooltip(leaf))
+        badge = self.model.badge(leaf)
         self.assertTrue(badge.startswith("vox ") or badge.startswith("mesh "), badge)
-        self.assertTrue(self.model.text(leaf, DETAIL_ROLE).startswith("n1"),
-                        self.model.text(leaf, DETAIL_ROLE))
+        # The tooltip writes the same choice out instead of abbreviating it, and it says so
+        # when the session reported no material slot rather than printing an index of -1.
+        kind, cluster = badge.split(" ", 1)
+        self.assertIn("representation {0}  cluster {1}".format(
+            "voxel" if kind == "vox" else "mesh", cluster), self.model.tooltip(leaf))
+        self.assertIn("material not reported", self.model.tooltip(leaf))
+        self.assertNotIn("-1", self.model.tooltip(leaf).splitlines()[3])
+        # No readable text was invented for a node the format cannot name: the name is the
+        # node id and its role in the tree, nothing else (docs/FORMAT.md section 2).
+        self.assertEqual(self.model.name(leaf).split(), ["#19", "leaf"])
 
-    def test_the_projection_shaped_bundle_paints_every_column(self):
+    def test_the_row_glyph_changes_when_the_frame_changes(self):
+        """One glyph carries the whole draw state, so it has to follow the session exactly.
+
+        Dimming undrawn rows was the old panel's way of saying "not on the frame", and it made
+        a freshly loaded asset read as a tree of disabled rows.  The glyph is the only signal.
+        """
+        row = self._row(4)
+        index = self.model.index_for_row(row)
+        self.assertFalse(self.model.data(index, DRAWN_ROLE))
+        before = self.view.visualRect(index)
+        changed = []
+        self.model.dataChanged.connect(lambda *_a: changed.append(True))
+        self.view.set_draw([row], True)
+        _pump()
+        self.assertTrue(self.model.data(index, DRAWN_ROLE))
+        self.assertEqual(self.model.drawn_rows(), [row])
+        self.assertTrue(changed, "the toggle repainted by a model reset, not a data change")
+        self.assertEqual(self.view.visualRect(index), before,
+                         "a draw change moved the rows the user was reading")
+        # Selection never greys a row, and never unselects one the frame holds either.
+        self.assertTrue(bool(self.model.flags(index) & Qt.ItemIsSelectable))
+        self.view.set_draw([row], False)
+        _pump()
+        self.assertFalse(self.model.data(index, DRAWN_ROLE))
+        self.assertTrue(bool(self.model.flags(index) & Qt.ItemIsSelectable))
+
+    def test_the_row_paints_one_fold_mark_in_two_orientations(self):
+        """CONTRACT.md 10.44 on the surface the user reads: open and closed are the same size.
+
+        The zone grab is the honest place for this claim because the delegate chooses the box, the
+        inset and the color, so a change to any of them lands here rather than only in the pure
+        pixel case that pins the shape.  A leaf painting nothing is the other half: the gutter is
+        empty, not a placeholder mark that reads as a branch with nothing under it.
+        """
+        ink = theme_module.PALETTE["fg_dim"]
+        limit = self.view.viewport().height()
+        counts = {}
+        for node in self._internal():
+            row = self._row(node)
+            box = self._zones(node)["branch"]
+            if box.height() <= 0 or box.bottom() >= limit:
+                continue
+            state = "open" if self.view.is_row_open(row) else "closed"
+            counts.setdefault(state, []).append(
+                (node, _GrabProbe(self.view.viewport(), box).count(ink)))
+        self.assertIn("open", counts, sorted(self.view.open_nodes()))
+        self.assertIn("closed", counts, sorted(self.view.open_nodes()))
+        seen = {value for state in counts.values() for _node, value in state}
+        self.assertEqual(len(seen), 1, counts)
+        self.assertGreater(seen.pop(), 20, counts)
+        leaf = self._zones(19)["branch"]
+        self.assertEqual(_GrabProbe(self.view.viewport(), leaf).count(ink), 0,
+                         "a leaf carries a fold mark")
+
+    def test_the_eye_mark_follows_the_frame_and_not_the_selection(self):
+        """The one control 10.42 rules, in the two shapes 10.44 draws, on the live row.
+
+        Selection must not change the mark -- a selection is not a frame -- and drawing it must put
+        ink where an undrawn row has none: above the seam, and in the 3x3 the pupil fills.  Both
+        are counted inside the eye zone alone, so the name and the count cannot stand in for a
+        glyph that stopped painting.
+        """
+        ink = theme_module.PALETTE["fg"]
+        row = self._row(1)
+        box = self._zones(1)["eye"]
+        self.assertGreater(box.bottom(), 0, box)
+        self.assertLess(box.bottom(), self.view.viewport().height(), box)
+
+        def local(rect):
+            return rect.translated(-box.left(), -box.top())
+
+        center = box.center()
+        above = local(QRect(box.left(), box.top(), box.width(), center.y() - box.top()))
+        pupil = local(QRect(center.x() - 1, center.y() - 1, 3, 3))
+        self.assertFalse(self.model.drawn_rows(), "the fixture started with a filled frame")
+        undrawn = _GrabProbe(self.view.viewport(), box)
+        self.assertEqual(undrawn.count_in(ink, above), 0,
+                         "an undrawn eye painted an upper lid: %r" % undrawn.row_widths(ink))
+        self.assertGreaterEqual(undrawn.count(ink), 16, undrawn.summary(ink))
+        self.view.set_selected_rows([row])
+        _pump()
+        self.assertEqual(self.view.selected_rows(), [row])
+        picked = _GrabProbe(self.view.viewport(), box)
+        self.assertEqual(picked.count_in(ink, above), 0,
+                         "selection alone opened the eye: %r" % picked.row_widths(ink))
+        self.view.set_draw([row], True)
+        _pump(2)
+        drawn = _GrabProbe(self.view.viewport(), box)
+        self.assertGreaterEqual(drawn.count_in(ink, above), 8,
+                                "a drawn eye has no upper lid: %r" % drawn.row_widths(ink))
+        self.assertEqual(drawn.count_in(ink, pupil), 9,
+                         "a drawn eye has no pupil: %r" % drawn.row_widths(ink))
+        self.view.set_draw([row], False)
+        _pump(2)
+        self.assertEqual(_GrabProbe(self.view.viewport(), box).count_in(ink, above), 0,
+                         "undrawing left the lid painted")
+
+    def test_the_projection_shaped_bundle_paints_what_the_row_has(self):
         """The text composer, on a bundle that carries what dev1's projection carries."""
         model = HierarchyOutlineModel()
         self.addCleanup(model.deleteLater)
@@ -2188,41 +2503,45 @@ class TestHierarchyOutline(unittest.TestCase):
             "bounds_min": [[-1.0, -1.0, -1.0], [-0.5, -0.5, -0.5], [-0.25, 0, 0]],
             "bounds_max": [[1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.25, 0.4, 0.6]],
         })
-        self.assertEqual(model.set_bundle(bundle, hidden=[9], effective=[8, 9]), 3)
+        self.assertEqual(model.set_bundle(bundle, drawn=[9]), 3)
         self.assertEqual(model.stats()["source"], "projection")
         self.assertEqual(model.stats()["note"], "")
+        self.assertEqual(model.stats()["drawn"], 1)
+        self.assertEqual(model.drawn_rows(), [2])
         self.assertEqual(model.name(0), "#7 root")
-        # The material slot names the material; 10.32 allows three colors, so it cannot
-        # tint for it, and a second range reads as a "+1" rather than as a second chip.
-        self.assertEqual(model.text(0, MATERIAL_ROLE), "M1 Foliage_CA")
-        self.assertEqual(model.text(1, MATERIAL_ROLE), "M1+1 Foliage_CA")
-        self.assertEqual(model.text(2, MATERIAL_ROLE), "M0 Bark_C")
-        self.assertEqual(model.text(0, BADGE_ROLE), "vox 11")
-        self.assertEqual(model.text(1, BADGE_ROLE), "mesh 12")
-        # Counts are compacted so the detail column can hold them, and the subtree rollup
-        # is the bundle's number rather than one this file recomputed.
-        self.assertEqual(model.text(0, DETAIL_ROLE), "n3 t12.8k v4.2k")
-        self.assertEqual(model.text(2, DETAIL_ROLE), "n1 v9")
+        # The row's one number is the subtree count.  The old detail column packed n, t and v
+        # with ``t`` meaning this node's mesh in one place and the whole branch in another; that
+        # number cannot be read without a legend, so it is the tooltip's now.
+        self.assertEqual(model.count(0), "n3")
+        self.assertEqual(model.count(2), "n1")
+        # The material slot and the representation are still composed, because the tooltip and
+        # the search box both read them; 10.32 allows three colors, so a tag was never a chip.
+        self.assertEqual(model.material_tag(0), "M1 Foliage_CA")
+        self.assertEqual(model.material_tag(1), "M1+1 Foliage_CA")
+        self.assertEqual(model.material_tag(2), "M0 Bark_C")
+        self.assertEqual(model.badge(0), "vox 11")
+        self.assertEqual(model.badge(1), "mesh 12")
+        self.assertIn("material Tree_Yoshino_Cherry_01_Foliage_CA", model.tooltip(0))
+        self.assertIn("triangles 0 own, 12800 in subtree  voxels 4200 own", model.tooltip(0))
+        self.assertIn("material /Tree_Fake/Materials/Bark_C", model.tooltip(2))
         self.assertIn("(0.250, 0.400, 0.600)", model.tooltip(2))
-        # Node 9 was hidden and node 8 is hidden by the cascade, so both are grey and
-        # neither may be picked, while the visible one stays selectable.
-        self.assertTrue(model.is_dim(1))
-        self.assertTrue(model.is_dim(2))
-        self.assertFalse(model.is_hidden_here(1))
-        self.assertTrue(model.is_hidden_here(2))
-        self.assertEqual(model.hidden_rows(), [1, 2])
-        self.assertEqual(model.selectable_rows([0, 1, 2]), [0])
-        # The flags are the pickable answer, and they are read off the row, not off
-        # ``model.index(r, c)``: that hook indexes into the *children of the invisible root*,
-        # which for this bundle is the single row 0, so it hands back an invalid index for
-        # anything else and the assertion would be about Qt's default flags instead.
-        self.assertTrue(bool(model.flags(model.index_for_row(0)) & Qt.ItemIsSelectable))
-        for probe in (1, 2):
-            self.assertFalse(bool(model.flags(model.index_for_row(probe)) & Qt.ItemIsSelectable),
-                             probe)
-            self.assertTrue(bool(model.flags(model.index_for_row(probe)) & Qt.ItemIsEnabled),
-                            "a greyed row still has to take the fold and eye click")
+        # Undrawn is the default state, not a penalty: a row the frame does not hold is still
+        # readable, still foldable and still selectable, because greying the whole tree on load
+        # would leave nothing the user could act on (ruling 10.42).
+        for row in (0, 1, 2):
+            index = model.index_for_row(row)
+            self.assertTrue(bool(model.flags(index) & Qt.ItemIsSelectable), row)
+            self.assertTrue(bool(model.flags(index) & Qt.ItemIsEnabled), row)
+        self.assertTrue(model.is_drawn(2))
+        self.assertFalse(model.is_drawn(0))
         self.assertEqual(model.representation_ref(0), 11)
+        # What left the row is still searchable, or the box would have forgotten materials.
+        self.assertEqual(model.set_filter("bark"), [2])
+        self.assertEqual(model.set_filter("foliage"), [0, 1])
+        self.assertEqual(model.set_filter("voxel"), [0, 2])
+        # Clearing the box leaves no match list but keeps every row reachable.
+        self.assertEqual(model.set_filter(""), [])
+        self.assertEqual(model.visible_rows(), [0, 1, 2])
 
     def test_row_zones_never_land_on_each_other(self):
         """One source for the painted rectangles and for the hit test, and no overlap.
@@ -2237,7 +2556,7 @@ class TestHierarchyOutline(unittest.TestCase):
             laid = sorted(((key, zone) for key, zone in zones.items() if zone.width()),
                           key=lambda item: item[1].left())
             self.assertEqual([key for key, _z in laid],
-                             ["branch", "eye", "name", "material", "badge", "details"],
+                             ["branch", "eye", "name", "count"],
                              depth)
             for (first, a), (second, b) in zip(laid, laid[1:]):
                 self.assertLess(a.right(), b.left(),
@@ -2247,16 +2566,24 @@ class TestHierarchyOutline(unittest.TestCase):
                 self.assertEqual(zone.height(), 20)
             # The indent is what makes a tree readable, so it has to move the glyph column.
             self.assertEqual(zones["branch"].left(), 4 + depth * INDENT_W, depth)
-        # A narrow dock gives up the material tag first, then the detail counts, never the
-        # badge (see ``row_zones``: the tag is the widest label, the badge is a control).
+            # The two glyphs are the two things a stray click must never reach, so they are
+            # separated by a real gap rather than sitting shoulder to shoulder as before.
+            self.assertEqual(zones["eye"].left(),
+                             zones["branch"].right() + 1 + GLYPH_GAP, depth)
+            self.assertGreaterEqual(zones["eye"].width(), BRANCH_W + 2, depth)
+        # A narrow dock gives up the count before it gives up the name (see ``row_zones``: the
+        # name is the identity, the count is a number the tooltip also carries).
         mid = row_zones(QRect(0, 0, 300, 20), 2)
-        self.assertEqual(mid["details"].width(), 0)
-        self.assertEqual(mid["material"].width(), 0)
-        self.assertGreater(mid["badge"].width(), 0)
-        self.assertGreaterEqual(mid["name"].width(), 0)
+        self.assertEqual(mid["count"].width(), COUNT_W)
+        self.assertGreaterEqual(mid["name"].width(), NAME_MIN_W)
+        cramped = row_zones(QRect(0, 0, row_minimum(2) - 10, 20), 2)
+        self.assertEqual(cramped["count"].width(), 0, "the count survived where the name died")
+        self.assertGreaterEqual(cramped["name"].width(), NAME_MIN_W)
+        self.assertEqual(cramped["eye"].width(), EYE_W)
+        self.assertEqual(cramped["branch"].width(), BRANCH_W)
         for width in (696, 420, 300, 220, 150):
             zones = row_zones(QRect(0, 0, width, 20), 2)
-            kept = sorted(((key, zones[key]) for key in ("details", "material", "badge")
+            kept = sorted(((key, zones[key]) for key in ("branch", "eye", "name", "count")
                            if zones[key].width()), key=lambda item: item[1].left())
             for (first, a), (second, b) in zip(kept, kept[1:]):
                 self.assertLess(a.right(), b.left(), (width, [k for k, _z in kept]))
@@ -2264,8 +2591,26 @@ class TestHierarchyOutline(unittest.TestCase):
         # the depth 2 row the 700 px dock shows without scrolling (cache/tmp/_why3.log).
         zones = self._zones(3)
         self.assertEqual(self.model.depth_at(self._row(3)), 2)
-        self.assertEqual(zones["name"].width(), 429 - 64 + 1, zones)
-        self.assertEqual(zones["name"].right(), zones["material"].left() - ZONE_GAP - 1)
+        self.assertGreaterEqual(zones["name"].width(), NAME_MIN_W, zones)
+        self.assertEqual(zones["name"].right(), zones["count"].left() - ZONE_GAP - 1, zones)
+        self.assertEqual(zones["count"].width(), COUNT_W, zones)
+
+    def test_the_row_minimum_is_below_the_toolbar_floor(self):
+        """The tree's own floor, so the toolbar is not silently the only constraint.
+
+        The old dock took its minimum width from three button rows, which is how a 507 px
+        floor ended up wider than the tree it sat above could use.
+        """
+        self.assertEqual(row_minimum(0), 178)
+        self.assertEqual(row_minimum(4), 226)
+        # At the floor both glyphs, the name and the count are whole; that is the promise.
+        whole = row_zones(QRect(0, 0, row_minimum(4), 20), 4)
+        self.assertEqual(whole["count"].width(), COUNT_W)
+        self.assertGreaterEqual(whole["name"].width(), NAME_MIN_W)
+        # Depth costs indent, and indent has to be inside the floor rather than paid by the name.
+        self.assertEqual(row_minimum(8) - row_minimum(4), 4 * INDENT_W)
+        self.assertLess(row_minimum(4), 300,
+                        "the tree asks for less than any dock the window hands out")
 
     def test_text_size_moves_the_rows_and_the_glyphs(self):
         """Ctrl+wheel sizes the row text, and the row geometry follows it.
@@ -2335,12 +2680,13 @@ class TestHierarchyOutline(unittest.TestCase):
         self.assertEqual(self.view.open_nodes(), [0, 1, 2])
 
     # -- selection -------------------------------------------------------
-    def test_selecting_a_row_reaches_the_session_and_the_draw_list(self):
-        """The contract the retired graph fed the CLI, kept under the new shape.
+    def test_selecting_a_row_reaches_the_session_and_not_the_frame(self):
+        """Ruling 10.42 splits what 10.36 joined: the selection is a selection.
 
-        ``render_items`` answers for the *selected* nodes on the real controller and on the
-        stand-in alike, so an outline that never wrote its selection back left the viewport
-        drawing nothing at all (measured in cache/tmp/_win_probe.py's first run).
+        ``render_items`` used to answer for the *selected* nodes, which is what made one
+        stray click on empty space empty the viewport.  The selection still reaches the
+        session -- ``describe``, the material editor and the CLI all read it -- but the frame
+        now follows the draw set, and the two only move together when the user says so.
         """
         self.assertEqual(self.controller.render_items(), [])
         self.tab.set_selected_nodes([8, 9, 10, 1])
@@ -2349,27 +2695,54 @@ class TestHierarchyOutline(unittest.TestCase):
         self.assertEqual(self.controller.selected_nodes(), [1, 8, 9, 10])
         items, note = render_triples(self.controller)
         self.assertEqual(note, "", "the stand-in has a render_items door")
-        self.assertEqual(sorted(node for node, _c, _k in items), [1, 8, 9, 10])
-        self.assertEqual(sorted(node for node, _c, _k in self.tab.render_items()),
-                         [1, 8, 9, 10])
-        # An empty selection is an answer, not a no-op: the draw list has to go empty too.
+        self.assertEqual(items, [], "selecting a row put geometry on the frame")
+        self.assertEqual(self.tab.render_items(), [])
+        self.assertEqual(self.controller.drawn_nodes(), [])
+        # An empty selection is still an answer to the session.
         self.view.set_selected_rows([])
         _pump()
         self.assertEqual(self.controller.selected_nodes(), [])
         self.assertEqual(self.tab.render_items(), [])
 
-    def test_rebuild_keeps_the_selection_and_the_session_agrees(self):
+    def test_drawing_a_node_is_the_only_way_geometry_appears(self):
+        """The allow-list: what the viewport holds is exactly the nodes the user drew."""
+        self.tab.set_selected_nodes([8, 9])
+        _pump()
+        self.assertEqual(self.tab.render_items(), [])
+        self.tab.draw_selection()
+        _pump()
+        self.assertEqual(self.controller.drawn_nodes(), [8, 9])
+        self.assertEqual(sorted(node for node, _c, _k in self.tab.render_items()), [8, 9])
+        # The selection moving away does not move the frame.
+        self.view.set_selected_rows([])
+        _pump()
+        self.assertEqual(self.controller.drawn_nodes(), [8, 9])
+        self.assertEqual(sorted(node for node, _c, _k in self.tab.render_items()), [8, 9])
+        self.tab.set_selected_nodes([8, 9])
+        _pump()
+        self.tab.undraw_selection()
+        _pump()
+        self.assertEqual(self.controller.drawn_nodes(), [])
+        self.assertEqual(self.tab.render_items(), [])
+        self.assertEqual(self.tab.selected_nodes(), [8, 9],
+                         "undrawing took the user's place in the tree with it")
+
+    def test_rebuild_keeps_the_selection_and_the_frame_agrees(self):
         self.tab.set_selected_nodes([4, 5])
         _pump()
         before = self.tab.selected_nodes()
         self.assertEqual(before, [4, 5])
+        self.tab.draw_selection()
+        _pump()
+        self.assertEqual(self.controller.drawn_nodes(), [4, 5])
         stats = self.tab.refresh()
         _pump()
         self.assertEqual(stats["rows"], 20)
         self.assertEqual(self.tab.selected_nodes(), before)
         self.assertEqual(self.controller.selected_nodes(), before)
-        self.assertEqual(sorted(node for node, _c, _k in self.tab.render_items()),
-                         [4, 5])
+        self.assertEqual(self.controller.drawn_nodes(), [4, 5],
+                         "a rebuild forgot what the frame was holding")
+        self.assertEqual(sorted(node for node, _c, _k in self.tab.render_items()), [4, 5])
 
     def test_a_selection_listener_on_the_session_does_not_loop_back(self):
         """The outline pushes; it deliberately does not also listen.
@@ -2386,55 +2759,184 @@ class TestHierarchyOutline(unittest.TestCase):
         self.assertEqual(self.tab.selected_nodes(), [6])
 
     # -- the subtree guard rail -----------------------------------------
-    def test_subtree_pick_takes_the_deepest_level_under_the_ceiling(self):
+    def test_subtree_pick_takes_the_finest_band_under_the_ceiling(self):
         self.assertEqual(self.view.max_select(), MAX_SELECT_DEFAULT)
-        profile = self.model.subtree_levels(self._row(1), MAX_SELECT_DEFAULT)
-        # Node 1's subtree: 3,4 then 7,8,9,10 then 15,16,17,18,19 -- node 10 has no children,
-        # so the walk keeps counting rather than stopping at the first short level.
-        self.assertEqual(profile, [(0, 1), (1, 2), (2, 4), (3, 5)])
+        profile = self.model.subtree_mips(self._row(1))
+        # Node 1's subtree, by distance to the leaves: six leaves, three nodes above them, two
+        # above those, and itself.  Node 9 has a single child and node 10 sits at mip 0 beside
+        # node 19, which is exactly the unevenness a level-by-level walk used to answer with a
+        # different set depending on where the click landed.
+        self.assertEqual(profile, [(0, 6), (1, 3), (2, 2), (3, 1)])
         result = self.view.select_subtree(self._row(1))
-        self.assertEqual(result["level"], 3)
-        self.assertEqual(result["nodes"], [15, 16, 17, 18, 19])
+        self.assertEqual(result["mip"], 0)
+        self.assertEqual(result["nodes"], [15, 16, 17, 18, 19, 10])
         self.assertEqual(result["total"], len(self.controller.subtree_of(1)))
-        self.assertEqual(self.view.selected_nodes(), [15, 16, 17, 18, 19])
-        # Ask for a level by number and you get exactly that level.
-        result = self.view.select_subtree(self._row(1), 1)
-        self.assertEqual(result["nodes"], [3, 4])
-        self.assertEqual(self.view.select_subtree(self._row(1), 0)["nodes"], [1])
-        self.assertEqual(self.view.select_subtree(999), {"level": 0, "rows": 0, "nodes": []})
+        self.assertEqual(self.view.selected_nodes(), [15, 16, 17, 18, 19, 10])
+        # Ask for a band by number and you get exactly that band.
+        self.assertEqual(self.view.select_subtree(self._row(1), 1)["nodes"], [7, 8, 9])
+        self.assertEqual(self.view.select_subtree(self._row(1), 2)["nodes"], [3, 4])
+        self.assertEqual(self.view.select_subtree(self._row(1), 3)["nodes"], [1])
+        self.assertEqual(self.view.select_subtree(999),
+                         {"mip": -1, "rows": 0, "total": 0, "nodes": []})
+
+    def test_the_mip_band_is_the_distance_to_the_leaves(self):
+        """Ruling 10.43: a row's mip is how far it sits above the leaves, not below the root.
+
+        The stand-in reports its ``mip_level`` as a depth, so the outline reads the tree rather
+        than the row.  These are the two definitions side by side: node 0 is the root, at depth
+        0 and mip 4, and only one of them is what a band means.
+        """
+        height = {0: 4, 1: 3, 2: 2, 3: 2, 4: 2, 5: 1, 6: 1, 7: 1, 8: 1, 9: 1}
+        for node in range(20):
+            row = self._row(node)
+            self.assertEqual(self.model.mip_at(row), height.get(node, 0), node)
+            kids = self.controller.node_info(node)["children"]
+            if kids:
+                self.assertEqual(
+                    self.model.mip_at(row),
+                    1 + max(self.model.mip_at(self._row(c)) for c in kids), node)
+            else:
+                self.assertEqual(self.model.mip_at(row), 0, node)
+        leaves = sorted(self.model.node_at(r) for r in range(self.model.rows)
+                        if self.model.mip_at(r) == 0)
+        self.assertEqual(leaves, sorted(n for n in range(20)
+                                        if not self.controller.node_info(n)["children"]))
+        self.assertEqual(self.model.mip_at(self._row(0)), 4)
+        self.assertEqual(self.controller.node_info(0)["mip_level"], 0)
+
+    def test_a_mip_column_is_trusted_only_when_it_describes_the_tree(self):
+        """The bundle's column wins where it is a height map; the tree wins where it is not.
+
+        A reader whose dtype declares ``mip_level`` without filling it answers 0 for every node.
+        Taken at face value that is one band containing the whole asset, so the counts the menu
+        shows would be invented and Alt+click would select the world.
+        """
+        self.assertEqual(self.model.stats()["mip_source"], "tree")
+        shape = {
+            "source": "projection", "note": "", "rows": 3,
+            "node": [7, 8, 9], "row_of": [-1] * 7 + [0, 1, 2],
+            "parent": [-1, 0, 0], "depth": [0, 1, 1],
+            "children": [[1, 2], [], []], "leaf": [False, True, True],
+            "subtree_size": [3, 1, 1], "mip": [1, 0, 0],
+        }
+        bundle = {key: [] for key in HIERARCHY_BUNDLE_KEYS}
+        bundle.update(shape)
+        model = HierarchyOutlineModel()
+        self.addCleanup(model.deleteLater)
+        model.set_bundle(bundle)
+        self.assertEqual(model.stats()["mip_source"], "column")
+        self.assertEqual(model.subtree_mips(0), [(0, 2), (1, 1)])
+        self.assertEqual(model.mip_band(0, 0), [1, 2])
+        self.assertEqual(model.best_subtree_mip(0, 1), (1, [0]))
+
+        broken = dict(bundle)
+        broken["mip"] = [0, 0, 0]
+        other = HierarchyOutlineModel()
+        self.addCleanup(other.deleteLater)
+        other.set_bundle(broken)
+        self.assertEqual(other.stats()["mip_source"], "tree")
+        self.assertEqual([other.mip_at(r) for r in range(3)], [1, 0, 0])
 
     def test_the_ceiling_is_a_choice_the_user_can_see(self):
         self.assertEqual(self.view.set_max_select(2), 2)
         self.assertEqual(self.view.set_max_select(-5), 1)
         self.view.set_max_select(2)
-        profile = self.model.subtree_levels(self._row(1), 2)
-        self.assertEqual(profile, [(0, 1), (1, 2), (2, 4)],
-                         "the walk must show one level past the overshoot")
+        profile = self.model.subtree_mips(self._row(1))
+        self.assertEqual(profile, [(0, 6), (1, 3), (2, 2), (3, 1)],
+                         "every band is listed, including the ones that cannot fit")
         result = self.view.select_subtree(self._row(1))
-        self.assertEqual(result["level"], 1)
+        self.assertEqual(result["mip"], 2)
         self.assertEqual(result["nodes"], [3, 4])
         statuses = []
         self.tab.status_message.connect(statuses.append)
         self.view.set_max_select(MAX_SELECT_DEFAULT)
         self.view.select_subtree(self._row(1))
         self.assertTrue(any("ceiling 256" in line for line in statuses), statuses)
-        # The spin box is the same control, not a second copy of the number.
-        self.tab.ceiling.setValue(3)
+        # The cap is one number with three ways to ask for it, not a copy per control.
+        self.tab.set_cap(3)
         _pump()
         self.assertEqual(self.view.max_select(), 3)
+        self.assertEqual(self.tab.cap(), 3)
         self.assertEqual(self.tab.scene_stats()["max_select"], 3)
+        # The overflow menu is where the choice is visible, and its tick follows the number.
+        caps = [a for a in self.tab.more_button.menu().actions() if a.isCheckable()]
+        self.assertEqual([a.text() for a in caps],
+                         ["cap: %d rows" % value for value in CAP_PRESETS])
+        self.assertEqual([a for a in caps if a.isChecked()], [], "3 is not a preset")
+        caps[CAP_PRESETS.index(MAX_SELECT_DEFAULT)].trigger()
+        _pump()
+        self.assertEqual(self.view.max_select(), MAX_SELECT_DEFAULT)
+        self.assertEqual([a.text() for a in caps if a.isChecked()],
+                         ["cap: %d rows" % MAX_SELECT_DEFAULT])
+        self.tab.set_cap(MAX_SELECT_DEFAULT)
 
-    def test_alt_click_and_double_click_pick_a_subtree(self):
+    def test_the_ceiling_gates_the_selection_only(self):
+        """The user's ruling: the cap stays on selection, so a big draw set is not blocked.
+
+        Moving the ceiling to the draw set would make "draw all" refuse on a tree of 2361
+        nodes; drawing is bounded by what a person can afford to upload, which is a different
+        question from how many rows one click may hold.
+        """
+        self.view.set_max_select(2)
+        # A band is taken whole, so the pick lands under the ceiling rather than exactly on it:
+        # of the root's bands, 10 leaves and 5 and 3 rows do not fit two, and its own one-row
+        # band does.
+        self.assertEqual(self.view.select_all(), 1)
+        self.assertEqual(len(self.view.selected_nodes()), 1)
+        # One row is what the ceiling allows, and that row can still put a whole branch on the
+        # frame: the cap was ruled onto selection, never onto the draw set.
+        payload = self.view.set_draw([self._row(1)], True, subtree=True)
+        self.assertFalse(payload["refusal"], payload)
+        self.assertEqual(sorted(self.controller.drawn_nodes()),
+                         sorted(self.controller.subtree_of(1)))
+        self.assertEqual(len(self.controller.drawn_nodes()) > 2, True,
+                         "the ceiling leaked into the draw path")
+        self.tab.set_cap(MAX_SELECT_DEFAULT)
+        self.assertFalse(self.view.draw_everything()["refusal"])
+        self.view.clear_frame()
+        self.assertEqual(self.controller.drawn_nodes(), [])
+        self.assertEqual(self.view.max_select(), MAX_SELECT_DEFAULT)
+
+    def test_alt_click_picks_a_subtree_and_double_click_folds(self):
+        """Ruling 10.42 gives the double click back to expansion.
+
+        It used to select a subtree, which is the one gesture a user cannot undo by clicking
+        again and cannot discover without a manual -- and every other tree in this app folds on
+        a double click, so the outliner was the odd one out as well.
+        """
         self.view.expand_all()
         _pump(2)
         self._click(Qt.LeftButton, Qt.AltModifier,
                     self._zones(1)["name"].center())
-        self.assertEqual(self.view.selected_nodes(), [15, 16, 17, 18, 19])
+        self.assertEqual(self.view.selected_nodes(), [15, 16, 17, 18, 19, 10])
         self.view.set_selected_rows([])
-        QTest.mouseDClick(self.view.viewport(), Qt.LeftButton, Qt.NoModifier,
-                          self._zones(1)["name"].center())
+        self.assertTrue(self.view.is_row_open(self._row(1)))
+        # A real double click is press, release, dbl-click: the press is what selects the row,
+        # and QTest.mouseDClick on its own skips that half, which is not what a hand does.
+        spot = self._zones(1)["name"].center()
+        QTest.mouseClick(self.view.viewport(), Qt.LeftButton, Qt.NoModifier, spot)
         _pump()
-        self.assertEqual(self.view.selected_nodes(), [15, 16, 17, 18, 19])
+        self.assertEqual(self.view.selected_nodes(), [1])
+        QTest.mouseDClick(self.view.viewport(), Qt.LeftButton, Qt.NoModifier, spot)
+        _pump()
+        self.assertFalse(self.view.is_row_open(self._row(1)),
+                         "double click no longer folds the row it landed on")
+        self.assertEqual(self.view.selected_nodes(), [1],
+                         "a fold took the user's selection with it")
+        self.assertEqual(self.controller.drawn_nodes(), [],
+                         "double click drew, which is the gesture the ruling took back")
+        QTest.mouseDClick(self.view.viewport(), Qt.LeftButton, Qt.NoModifier, spot)
+        _pump()
+        self.assertTrue(self.view.is_row_open(self._row(1)),
+                        "the gesture is not reversible by doing it again")
+        # A leaf paints no triangle, so the gesture stays Qt's own there.
+        leaf = self._zones(19)["name"].center()
+        QTest.mouseClick(self.view.viewport(), Qt.LeftButton, Qt.NoModifier, leaf)
+        _pump()
+        QTest.mouseDClick(self.view.viewport(), Qt.LeftButton, Qt.NoModifier, leaf)
+        _pump()
+        self.assertEqual(self.view.selected_nodes(), [19])
+        self.assertEqual(self.controller.drawn_nodes(), [])
         # Plain, Ctrl and Shift stay Qt's own, because that is what muscle memory expects.
         self._click(Qt.LeftButton, Qt.NoModifier, self._zones(0)["name"].center())
         self.assertEqual(self.view.selected_nodes(), [0])
@@ -2445,8 +2947,8 @@ class TestHierarchyOutline(unittest.TestCase):
         self.assertEqual(self.view.select_all(), 20)
         self.assertEqual(sorted(self.view.selected_nodes()), list(range(20)))
         self.view.set_max_select(4)
-        self.assertEqual(self.view.select_all(), 4)
-        self.assertEqual(len(self.view.selected_nodes()), 4)
+        self.assertEqual(self.view.select_all(), 3)
+        self.assertEqual(sorted(self.view.selected_nodes()), [2, 3, 4])
 
     def test_keyboard_shortcuts_are_the_mouse_actions_under_other_keys(self):
         self.view.set_selected_nodes([1])
@@ -2456,7 +2958,7 @@ class TestHierarchyOutline(unittest.TestCase):
         self.view.set_selected_nodes([1])
         QTest.keyClick(self.view, Qt.Key_Insert, Qt.ControlModifier)
         _pump()
-        self.assertEqual(self.view.selected_nodes(), [15, 16, 17, 18, 19])
+        self.assertEqual(self.view.selected_nodes(), [15, 16, 17, 18, 19, 10])
         asked = []
         self.view.search_requested.connect(lambda: asked.append(True))
         QTest.keyClick(self.view, Qt.Key_F, Qt.ControlModifier)
@@ -2538,99 +3040,127 @@ class TestHierarchyOutline(unittest.TestCase):
         self.assertIsNone(payload["bounds"])
         self.assertEqual(len(got), 1)
 
-    # -- visibility ------------------------------------------------------
-    def test_hiding_a_node_removes_it_from_the_rows_and_the_draw_list(self):
+    # -- the draw set ----------------------------------------------------
+    def test_drawing_a_subtree_leaves_the_rows_alone(self):
+        """The cascade is a draw cascade, not a row filter: nothing disappears or greys out.
+
+        Hiding used to remove a node from the tree the user was reading, which is how a
+        mistake cost the user their place as well as their frame.
+        """
         self.tab.set_selected_nodes([8, 9])
         _pump()
-        self.assertEqual(len(self.tab.render_items()), 2)
-        payload = self.view.toggle_visibility([self._row(8)], subtree=True)
+        self.assertEqual(self.tab.render_items(), [])
+        payload = self.view.toggle_draw([self._row(8)], subtree=True)
         _pump()
         self.assertFalse(payload["refusal"], payload)
-        self.assertEqual(payload["subtree"], True)
-        self.assertEqual(sorted(self.controller.hidden_nodes()), [8, 17, 18])
-        self.assertEqual(self.model.hidden_rows(),
-                         sorted(self._row(n) for n in (8, 17, 18)))
-        # The cascade greys the children even though only the parent was named.  This session
-        # records the whole subtree explicitly, so both children read as explicit hides here;
-        # the dim-without-explicit case is pinned on the synthetic bundle above.
-        self.assertTrue(self.model.is_dim(self._row(17)))
-        self.assertTrue(self.model.is_hidden_here(self._row(17)))
-        # Unpickable, and dropped from the selection the session was told about.  The raw walk
-        # has to agree with the report here: Qt's ``selectedRows()`` had already forgotten row 6
-        # while ``selection()`` still held its rectangle, which is how a hidden node came back
-        # after show all before :meth:`held_rows` existed (cache/tmp/_why6.log, _why7.log).
-        self.assertEqual(self.view.held_rows(), [self._row(9)])
-        self.assertEqual(self.view.selected_rows(), [self._row(9)])
-        self.assertEqual(self.tab.selected_nodes(), [9])
-        self.assertEqual(self.controller.selected_nodes(), [9])
-        self.assertEqual([node for node, _c, _k in self.tab.render_items()], [9])
-        self.assertEqual(self.tab.scene_stats()["dim"], 3)
-        # And the toolbar's own answer is the controller's, not a second copy.
-        self.assertEqual(visibility_report(self.controller)["hidden_count"], 3)
-        self.assertEqual(visibility_report(self.controller)["effective_count"], 3)
-        self.assertTrue(self.view.show_everything()["refusal"] in (None, ""))
-        self.assertEqual(self.controller.hidden_nodes(), [])
-        self.assertEqual(self.tab.scene_stats()["dim"], 0)
-        self.assertEqual(self.tab.selected_nodes(), [9],
-                         "showing a neighbour reselected what the hide had dropped")
+        self.assertTrue(payload["subtree"])
+        self.assertEqual(sorted(self.controller.drawn_nodes()), [8, 17, 18])
+        self.assertEqual(self.model.drawn_rows(), sorted(self._row(n) for n in (8, 17, 18)))
+        # The selection is untouched: drawing is not a selection command, in either direction.
+        self.assertEqual(self.view.selected_rows(), [self._row(8), self._row(9)])
+        self.assertEqual(self.tab.selected_nodes(), [8, 9])
+        self.assertEqual(self.controller.selected_nodes(), [8, 9])
+        self.assertEqual(self.tab.scene_stats()["visible"], 20)
+        self.assertEqual(self.tab.scene_stats()["drawn"], 3)
+        self.assertEqual(sorted(node for node, _c, _k in self.tab.render_items()), [8, 17, 18])
+        # Flipping the same row again takes the branch back off, and nothing else moves.
+        again = self.view.toggle_draw([self._row(8)], subtree=True)
+        _pump()
+        self.assertFalse(again["refusal"], again)
+        self.assertEqual(self.controller.drawn_nodes(), [])
+        self.assertEqual(self.tab.scene_stats()["drawn"], 0)
+        self.assertEqual(self.tab.selected_nodes(), [8, 9])
 
     def test_the_eye_toggle_is_a_click_target_of_its_own(self):
         row = self._row(4)
         self._click(Qt.LeftButton, Qt.NoModifier, self._zones(4)["eye"].center())
-        self.assertEqual(self.controller.hidden_nodes(), [4])
-        # The row is still enabled so its triangle and toggle keep taking the click, but a
-        # click on the same glyph now shows it again.
+        self.assertEqual(self.controller.drawn_nodes(), [4])
+        # The row is still enabled so its glyph and fold keep taking the click, but a
+        # click on the same glyph now takes it off again.
         self._click(Qt.LeftButton, Qt.NoModifier, self._zones(4)["eye"].center())
-        self.assertEqual(self.controller.hidden_nodes(), [])
-        self.assertEqual(self.tab.selected_nodes(), [])
+        self.assertEqual(self.controller.drawn_nodes(), [])
+        self.assertEqual(self.tab.selected_nodes(), [],
+                         "the toggle took the click and moved the selection as well")
         # Alt turns the same glyph into a subtree toggle.
         self._click(Qt.LeftButton, Qt.AltModifier, self._zones(4)["eye"].center())
-        self.assertEqual(sorted(self.controller.hidden_nodes()),
+        self.assertEqual(sorted(self.controller.drawn_nodes()),
                          sorted(self.controller.subtree_of(4)))
         # The triangle is its own target: the same row, a different rectangle, folds instead
-        # of hiding.  Node 4 is closed by the default two-level view, so the first hit opens it.
+        # of drawing.  Node 4 is closed by the default two-level view, so the first hit opens it.
         self.assertNotIn(4, self.view.open_nodes())
+        drawn = list(self.controller.drawn_nodes())
         self._click(Qt.LeftButton, Qt.NoModifier, self._zones(4)["branch"].center())
         self.assertIn(4, self.view.open_nodes())
-        self.assertEqual(self.controller.hidden_nodes(), sorted(self.controller.subtree_of(4)))
+        self.assertEqual(self.controller.drawn_nodes(), drawn,
+                         "the fold triangle reached the draw set")
         self._click(Qt.LeftButton, Qt.NoModifier, self._zones(4)["branch"].center())
         self.assertNotIn(4, self.view.open_nodes())
-
-    def test_a_hidden_row_cannot_be_selected_from_either_direction(self):
-        self.view.toggle_visibility([self._row(4)], subtree=True)
+        self.assertEqual(self.controller.drawn_nodes(), drawn)
+        # Space is the keyboard form of the same glyph, Shift+Space the subtree form.
+        self.view.clear_frame()
+        self.view.set_selected_nodes([4])
+        QTest.keyClick(self.view, Qt.Key_Space)
         _pump()
-        self.assertEqual(self.tab.set_selected_nodes([4]), [],
-                         "the outline selected a row the session refuses")
-        self.assertEqual(self.tab.selected_nodes(), [])
-        self.assertEqual(self.controller.selected_nodes(), [])
-        # The bulk buttons follow the same answer, and the ceiling is not a licence to
-        # select what is hidden.
-        self.view.set_max_select(MAX_SELECT_DEFAULT)
-        picked = self.view.select_all()
-        self.assertEqual(picked, 20 - len(self.controller.subtree_of(4)))
-        self.assertNotIn(4, self.view.selected_nodes())
+        self.assertEqual(self.controller.drawn_nodes(), [4])
+        QTest.keyClick(self.view, Qt.Key_Space, Qt.ShiftModifier)
+        _pump()
+        self.assertEqual(sorted(self.controller.drawn_nodes()),
+                         sorted(set(self.controller.subtree_of(4)) - {4}))
 
-    def test_a_session_without_a_visibility_door_says_so_instead_of_ignoring_clicks(self):
-        blind = _NoVisibilityDoor(FakeController(20))
+    def test_clicking_empty_space_clears_the_selection_and_not_the_frame(self):
+        """The P0 defect, pinned: a click that hits no row must undraw nothing.
+
+        Selection used to *be* the draw list, so the ordinary Qt gesture of clicking the
+        background emptied the viewport.  The two are separate state now, and only the
+        explicit verbs move the frame.
+        """
+        self.tab.set_selected_nodes([1])
+        self.tab.draw_selection()
+        _pump()
+        self.assertEqual(self.controller.drawn_nodes(), [1])
+        blank = QPoint(30, max(0, self.view.viewport().height() - 6))
+        self._click(Qt.LeftButton, Qt.NoModifier, blank)
+        self.assertEqual(self.controller.drawn_nodes(), [1],
+                         "a click off the rows emptied the viewport")
+        self.assertEqual(self.tab.selected_nodes(), [])
+        # Folding a branch, filtering and refreshing all leave the frame alone too.
+        self.view.toggle_row(self._row(1))
+        self.tab.search.setText("leaf")
+        _pump()
+        self.tab.refresh()
+        _pump()
+        self.assertEqual(self.controller.drawn_nodes(), [1])
+        self.tab.search.clear()
+        _pump()
+        # Only the button that says so empties it.
+        self.tab.clear_button.click()
+        _pump()
+        self.assertEqual(self.controller.drawn_nodes(), [])
+
+    def test_a_session_without_a_draw_door_says_so_instead_of_ignoring_clicks(self):
+        blind = _NoDrawDoor(FakeController(20))
         tab = HierarchyOutlineTab(controller=blind)
         self.addCleanup(_destroy, tab)
         tab.resize(700, 420)
         tab.show()
         _pump(2)
-        note = tab.view.visibility_note()
+        note = tab.view.draw_note()
         lines = []
         tab.status_message.connect(lines.append)
         self.assertTrue(note, "the door is missing and nothing said so")
         self.assertEqual(tab.view.model.rows, 20, "the session still hands over a tree")
-        self.assertFalse(tab.hide_button.isEnabled())
-        self.assertFalse(tab.show_all_button.isEnabled())
-        self.assertIn("visibility", tab.hide_button.toolTip())
-        payload = tab.view.toggle_visibility([tab.view.model.row_of_node(8)])
+        for button in (tab.draw_button, tab.undraw_button, tab.all_button, tab.clear_button):
+            self.assertFalse(button.isEnabled(), button.text())
+            self.assertIn("no draw-set door", button.toolTip(), button.text())
+        payload = tab.view.toggle_draw([tab.view.model.row_of_node(8)])
         self.assertTrue(payload["refusal"], payload)
-        self.assertIn("no node visibility door", payload["refusal"])
-        self.assertEqual(blind.inner.hidden_nodes(), [])
-        self.assertEqual(tab.view.model.hidden_rows(), [])
-        self.assertTrue(any("no node visibility door" in line for line in lines), lines)
+        self.assertIn("no draw-set door", payload["refusal"])
+        self.assertEqual(blind.inner.drawn_nodes(), [])
+        self.assertEqual(tab.view.model.drawn_rows(), [])
+        self.assertTrue(any("no draw-set door" in line for line in lines), lines)
+        # The readout tells the user the frame is not theirs to change, rather than showing a
+        # permanent "draw 0" that looks like a broken toggle.
+        self.assertIn(note, tab.view.draw_note())
 
     def test_the_degraded_bundle_note_reaches_the_shell_exactly_once(self):
         """The tab builds its rows before the window can connect, so it re-announces.
@@ -2647,20 +3177,26 @@ class TestHierarchyOutline(unittest.TestCase):
         self.tab.refresh()
         self.tab.set_selected_nodes([1])
         _pump()
-        self.tab.view.toggle_visibility([self._row(2)])
+        self.tab.view.toggle_draw([self._row(2)])
         _pump()
         self.tab.refresh()
         self.assertEqual(sum(1 for line in lines if "node_info" in line), 1, lines)
         self.assertTrue(any(line.startswith("hierarchy: ") for line in lines), lines)
 
     # -- representation, the retired picker's job ------------------------
-    def test_the_row_badge_is_the_representation_control(self):
+    def test_the_representation_menu_is_a_submenu_not_a_glyph(self):
+        """The chooser survives; its 18 px target does not.
+
+        It used to hang off the row's badge, which meant a click that missed the badge by a
+        pixel opened a modal loop on top of the tree -- and a modal loop swallows the press
+        that would have moved the cursor, so the row you meant to read refused to select.
+        """
         row = self._row(0)
         reps = self.controller.representations(0)
         self.assertEqual(len(reps), 3)
         self.assertEqual([int(r["cluster"]) for r in reps],
                          [rep["cluster"] for rep in self.view.representations_of(row)])
-        menu = self.view.build_badge_menu(row)
+        menu = self.view.build_representation_menu(row)
         self.assertIsInstance(menu, QMenu)
         # Built and not shown: QMenu.exec opens a modal loop, which is why the builder and
         # the interactive wrapper are two methods.
@@ -2673,58 +3209,85 @@ class TestHierarchyOutline(unittest.TestCase):
                          "the tick must sit on the cluster the session shows")
         self.assertEqual(checkable[-1].data(), self.model.representation_ref(row))
         self.assertIn("controller default", [a.text() for a in menu.actions()])
+        # It is reachable from the row: the context menu carries exactly one submenu.
+        subs = [a for a in self.view.build_context_menu(row).actions() if a.menu()]
+        self.assertEqual(len(subs), 1, [a.text() for a in subs])
+        self.assertEqual(subs[0].menu().objectName(), "outlineRepMenu")
+        # And the entry that opens it is named (CONTRACT.md 10.44).  A ``QMenu`` built without a
+        # title leaves its own menu action blank, so the chooser arrived in the user's menu as a
+        # line of nothing at all -- the "one entry is empty" they reported.
+        self.assertEqual(subs[0].text(), REPRESENTATION_MENU_TITLE)
+        self.assertEqual(self.view.build_representation_menu(row).menuAction().text(),
+                         REPRESENTATION_MENU_TITLE)
+        self.assertTrue(REPRESENTATION_MENU_TITLE.isascii())
+        # The chooser appears once in the row's menu, and nowhere as a glyph or a badge.
+        self.assertEqual(
+            _menu_texts(self.view.build_context_menu(row)).count(REPRESENTATION_MENU_TITLE), 1)
+        # And there is no badge zone left to miss.
+        zones = self._zones(0)
+        self.assertEqual(sorted(zones), ["branch", "count", "eye", "name"])
 
-    def test_choosing_from_the_badge_moves_the_draw_list(self):
+    def test_choosing_a_representation_never_draws_the_row(self):
         self.tab.set_selected_nodes([0])
         _pump()
         row = self._row(0)
         reps = self.controller.representations(0)
-        drawn = []
-        self.tab.draw_list_changed.connect(drawn.append)
+        changed = []
+        self.tab.draw_changed.connect(changed.append)
         target = int(reps[0]["cluster"])
         self.assertNotEqual(target, self.controller.chosen_cluster(0))
         result = self.view.choose_representation(row, target)
         _pump()
         self.assertFalse(result["refusal"], result)
         self.assertEqual(self.controller.chosen_cluster(0), target)
-        self.assertEqual(len(drawn), 1, drawn)
-        self.assertEqual(drawn[0]["node"], 0)
+        self.assertEqual(len(changed), 1, changed)
+        self.assertEqual(changed[0]["action"], "representation")
         self.assertEqual(self.model.representation_ref(row), target)
-        self.assertEqual(self.model.text(row, BADGE_ROLE), "vox %d" % target)
+        self.assertEqual(self.model.badge(row), "vox %d" % target)
+        # The row was only selected, never drawn, so the frame is still empty.
+        self.assertEqual(self.controller.drawn_nodes(), [])
+        self.assertEqual(self.tab.render_items(), [])
+        # Draw it and the chosen cluster is what arrives.
+        self.tab.draw_selection()
+        _pump()
         self.assertEqual([item for item in self.tab.render_items() if item[0] == 0][0][1],
                          target)
         # A reference the session does not know is a refusal, not an exception.
-        drawn.clear()
+        changed.clear()
         refused = self.view.choose_representation(row, "no such representation")
         _pump()
         self.assertTrue(refused["refusal"], refused)
-        self.assertEqual(drawn, [], "a refused choice announced a new draw list")
+        self.assertEqual(changed, [], "a refused choice announced a new frame")
 
-    def test_a_badge_click_opens_the_menu_rather_than_selecting_the_row(self):
-        """The hit map, pinned on the pure half: ``exec`` is modal and never returns."""
+    def test_the_two_glyphs_own_their_own_clicks(self):
+        """The hit map, pinned on the pure half: a menu ``exec`` is modal and never returns."""
         row = self._row(1)
         zones = self._zones(1)
-        self.assertEqual(self.view.zone_at(row, zones["badge"].center()), "badge")
         self.assertEqual(self.view.zone_at(row, zones["eye"].center()), "eye")
         self.assertEqual(self.view.zone_at(row, zones["branch"].center()), "branch")
         self.assertEqual(self.view.zone_at(row, zones["name"].center()), "")
-        self.assertEqual(self.view.zone_at(row, zones["details"].center()), "")
+        self.assertEqual(self.view.zone_at(row, zones["count"].center()), "")
         # A leaf paints no triangle, so its empty gutter must not swallow the click.
         leaf_zones = self._zones(19)
         self.assertEqual(self.view.zone_at(self._row(19), leaf_zones["branch"].center()), "")
         # Off the row entirely: no visual rectangle, therefore no zone.
         self.assertEqual(self.view.zone_at(9999, QPoint(10, 10)), "")
-        opened = []
-        self.view.badge_menu = lambda target, at: opened.append(target)
-        before = self.view.selected_nodes()
-        self.assertTrue(self.view._press_zones(row, _ZoneClickEvent(zones["badge"].center())),
-                        "the badge zone let the click fall through to the selection")
-        self.assertEqual(opened, [row])
-        self.assertEqual(self.view.selected_nodes(), before,
-                         "a badge click moved the selection as well as the menu")
+        # The eye consumes the press and moves the frame; the fold consumes it and does not.
+        self.assertTrue(self.view._press_zones(row, _ZoneClickEvent(zones["eye"].center())))
+        self.assertEqual(self.controller.drawn_nodes(), [1])
+        opened = 1 in self.view.open_nodes()
         self.assertTrue(self.view._press_zones(row, _ZoneClickEvent(zones["branch"].center())))
-        self.assertEqual(opened, [row], "the triangle opened the representation menu")
+        self.assertEqual(self.controller.drawn_nodes(), [1], "the triangle reached the frame")
+        self.assertNotEqual(1 in self.view.open_nodes(), opened)
+        # The name body falls through to Qt, which is what makes a row selectable at all.
         self.assertFalse(self.view._press_zones(row, _ZoneClickEvent(zones["name"].center())))
+        self.assertFalse(self.view._press_zones(row, _ZoneClickEvent(zones["count"].center())))
+        # The gap between the two glyphs belongs to neither, so a click that lands there is a
+        # selection rather than a misfired toggle: the old row had no gap to fall into.
+        gap = QPoint(zones["branch"].right() + 1 + GLYPH_GAP // 2, zones["eye"].center().y())
+        self.assertEqual(self.view.zone_at(row, gap), "")
+        self.assertFalse(self.view._press_zones(row, _ZoneClickEvent(gap)))
+        self.assertEqual(self.controller.drawn_nodes(), [1])
 
     # -- search ----------------------------------------------------------
     def test_search_filters_by_default_and_locate_keeps_the_tree(self):
@@ -2797,55 +3360,87 @@ class TestHierarchyOutline(unittest.TestCase):
         self.assertEqual(self.tab.scene_stats()["matches"], 0)
 
     # -- menus -----------------------------------------------------------
-    def test_the_row_menu_lists_the_levels_and_the_camera_ask(self):
+    def test_the_row_menu_lists_the_draw_verbs_and_the_bands(self):
         menu = self.view.build_context_menu(self._row(1))
         self.assertIsInstance(menu, QMenu)
         self.assertFalse(menu.isVisible())
-        texts = [a.text() for a in menu.actions() if a.text() and a.text() != "-"]
-        for wanted in ("hide this node", "hide this subtree", "fly to this node",
-                       "locate this row", "select subtree (best level)",
-                       "copy node id", "select level 1 (2 nodes)",
-                       "select level 2 (4 nodes)"):
+        texts = _menu_texts(menu)
+        for wanted in ("draw this node", "flip this node", "draw this branch",
+                       "clear the frame", "fly to this node",
+                       "locate this row", "select subtree (best mip)",
+                       "copy node id", "select mip 0 (6 nodes)",
+                       "select mip 1 (3 nodes)", "select mip 2 (2 nodes)",
+                       "select mip 3 (1 node)"):
             self.assertIn(wanted, texts, texts)
         self.assertTrue(all(text.isascii() for text in texts), texts)
-        # The ceiling is named where it bites, so an over-cap level is not a dead item.
+        # Every entry the user sees says something, submenus included: the representation chooser
+        # was the blank line in the middle of this menu, and filtering on ``a.text()`` is what let
+        # the suite keep passing while it was there (CONTRACT.md 10.44).
+        self.assertNotIn("", texts, texts)
+        self.assertIn(REPRESENTATION_MENU_TITLE, texts, texts)
+        # Nothing that hides, greys or "shows" is offered: those words described the retired
+        # deny-list, and a menu item whose verb does not match the row's real action lies.
+        self.assertEqual([t for t in texts if "hide" in t or "show" in t], [], texts)
+        # The ceiling is named where it bites, and a band that cannot fit is offered disabled:
+        # taking its first rows in row order would be a truncation nobody asked for.
         self.view.set_max_select(2)
         over = [a for a in self.view.build_context_menu(self._row(1)).actions()
-                if a.text().startswith("select level 2")]
-        self.assertEqual(len(over), 1)
-        self.assertIn("over the ceiling of 2", over[0].text(), over[0].text())
+                if (a.text() or "").startswith("select mip")]
+        self.assertEqual([a.text() for a in over],
+                         ["select mip 0 (6 nodes) - over the ceiling of 2",
+                          "select mip 1 (3 nodes) - over the ceiling of 2",
+                          "select mip 2 (2 nodes)",
+                          "select mip 3 (1 node)"], over)
+        self.assertEqual([a.text() for a in over if not a.isEnabled()],
+                         ["select mip 0 (6 nodes) - over the ceiling of 2",
+                          "select mip 1 (3 nodes) - over the ceiling of 2"], over)
         self.view.set_max_select(MAX_SELECT_DEFAULT)
 
-    def test_a_hidden_row_menu_offers_the_way_back(self):
+    def test_a_drawn_row_menu_offers_the_way_back(self):
         row = self._row(4)
-        self.view.toggle_visibility([row], subtree=True)
+        self.view.set_draw([row], True, subtree=True)
         _pump()
         texts = [a.text() for a in self.view.build_context_menu(row).actions() if a.text()]
-        self.assertIn("show this node", texts, texts)
-        self.assertIn("show everything", texts, texts)
-        self.assertNotIn("hide this node", texts, texts)
+        self.assertIn("undraw this node", texts, texts)
+        self.assertIn("undraw this branch", texts, texts)
+        self.assertNotIn("draw this node", texts, texts)
+        # The same menu on a neighbour still offers the draw verb: the state is read per row,
+        # not guessed from whatever the last click did.
+        near = [a.text() for a in self.view.build_context_menu(self._row(3)).actions()
+                if a.text()]
+        self.assertIn("draw this node", near, near)
+        self.view.clear_frame()
 
     # -- the doors the shell uses ---------------------------------------
     def test_the_tab_exposes_the_names_the_shell_calls(self):
-        """Ruling 10.32 asks for the graph's CLI contract to be kept, not renamed away.
+        """Ruling 10.42 renames the *state*, not the doors: the shell's verbs stay one set.
 
         ``selected_nodes`` / ``set_selected_nodes`` / ``scene_stats`` / ``rebuild`` /
         ``render_items`` / ``dispose`` are the names ``MainWindow`` and the acceptance tool
-        already call, so the outliner answers all of them.
+        already call, so the outliner answers all of them, and every command the toolbar,
+        the menu and the keyboard offer lands on the same method.
         """
         for name in ("selected_nodes", "set_selected_nodes", "scene_stats", "refresh",
                      "rebuild", "render_items", "last_bounds", "reannounce", "dispose",
                      "set_controller", "selection_changed", "focus_requested",
-                     "visibility_changed", "draw_list_changed", "node_activated",
-                     "status_message"):
+                     "draw_changed", "node_activated", "status_message",
+                     "draw_selection", "undraw_selection", "draw_everything", "clear_frame",
+                     "locate_selection", "open_every_branch", "close_every_branch",
+                     "expand_default", "focus_tree", "focus_search", "set_cap", "cap"):
             self.assertTrue(hasattr(self.tab, name), name)
+        # The deny-list names are gone rather than aliased, so nothing can ask for the old
+        # semantics and get the new ones by accident.
+        for gone in ("visibility_changed", "draw_list_changed", "hide_button", "show_button",
+                     "show_all_button", "hide_sub_button", "ceiling", "expand_button",
+                     "collapse_button", "depth_button", "locate_button"):
+            self.assertFalse(hasattr(self.tab, gone), gone)
         self.tab.rebuild()
         _pump()
         self.assertEqual(self.tab.scene_stats()["rows"], 20)
         stats = self.tab.scene_stats()
-        for key in ("rows", "visible", "dim", "selected", "max_depth", "source", "note",
-                    "max_select", "font_px", "open_nodes", "filter", "mode", "matches",
-                    "visibility_note"):
+        for key in ("rows", "roots", "visible", "drawn", "shown", "selected",
+                    "selected_count", "max_depth", "source", "note", "max_select",
+                    "font_px", "open_nodes", "filter", "mode", "matches", "draw_note"):
             self.assertIn(key, stats)
         self.tab.set_selected_nodes([3])
         self.tab.dispose()
@@ -2853,75 +3448,188 @@ class TestHierarchyOutline(unittest.TestCase):
         self.assertEqual(self.tab.scene_stats()["rows"], 0)
         self.assertEqual(self.model.row_of_node(3), -1)
 
-    def test_the_toolbar_holds_every_action_the_ruling_asks_for(self):
-        """Search, expand, collapse, locate, bulk visibility, node count: all present."""
+    def test_the_toolbar_holds_every_command_the_ruling_asks_for(self):
+        """Two rows, not three: the search row and the frame row, plus the readout.
+
+        The retired row of hide/show buttons existed because hiding was the only way to change
+        the frame, and four verbs plus a readout on one line is what set the dock's 507 px
+        floor -- wider than the tree it was above could use.
+        """
         named = {"hierarchyToolbar": QWidget, "hierarchySearch": QLineEdit,
                  "hierarchyMode": QPushButton, "hierarchyNext": QPushButton,
-                 "hierarchyCeiling": QSpinBox, "hierarchyCounts": QLabel,
+                 "hierarchyCounts": QLabel, "hierarchyMore": QToolButton,
                  "hierarchyOutline": QTreeView}
         for name, kind in named.items():
             widget = self.tab.findChild(kind, name)
             self.assertIsInstance(widget, kind, name)
-        for button, label in ((self.tab.expand_button, "open"),
-                              (self.tab.collapse_button, "close"),
-                              (self.tab.depth_button, "%d deep" % EXPAND_DEPTH),
-                              (self.tab.locate_button, "locate"),
-                              (self.tab.hide_button, "hide"),
-                              (self.tab.hide_sub_button, "sub hide"),
-                              (self.tab.show_button, "show"),
-                              (self.tab.show_all_button, "show all")):
+        self.assertIsNone(self.tab.findChild(QSpinBox, "hierarchyCeiling"),
+                          "the cap is a menu choice, not a fourth number on the line")
+        for button, label in ((self.tab.draw_button, "draw"),
+                              (self.tab.undraw_button, "undraw"),
+                              (self.tab.all_button, "all"),
+                              (self.tab.clear_button, "clear"),
+                              (self.tab.more_button, "...")):
             self.assertEqual(button.text(), label)
             self.assertTrue(button.toolTip(), label)
             self.assertTrue(button.toolTip().isascii())
+        texts = [a.text() for a in self.tab.more_button.menu().actions() if a.text()]
+        self.assertEqual(texts,
+                         ["open every branch", "close every branch",
+                          "%d deep (default)" % EXPAND_DEPTH, "locate the selection"]
+                         + ["cap: %d rows" % value for value in CAP_PRESETS])
+        self.assertTrue(all(text.isascii() for text in texts), texts)
         self.assertEqual(self.tab.counts.sizePolicy().horizontalPolicy(),
                          QSizePolicy.Ignored,
                          "the readout is the one thing a narrow dock may squeeze")
         self.assertIn("20 rows", self.tab.counts.text())
+        self.assertIn("draw 0", self.tab.counts.text(), self.tab.counts.text())
+        # The line is about the frame and the cursor, and only the frame answers for the frame.
         self.tab.set_selected_nodes([1])
         _pump()
         self.assertIn("sel 1", self.tab.counts.text(), self.tab.counts.text())
+        self.assertIn("draw 0", self.tab.counts.text(), self.tab.counts.text())
         self.assertIn("rows 20", self.tab.counts.toolTip())
+        self.tab.draw_selection()
+        _pump()
+        self.assertIn("draw 1", self.tab.counts.text(), self.tab.counts.text())
+        self.tab.set_selected_nodes([1, 2])
+        _pump()
+        self.assertIn("draw 1", self.tab.counts.text(), self.tab.counts.text())
+        self.tab.clear_frame()
 
     def test_the_buttons_do_what_their_labels_claim(self):
         internal = self._internal()
         lines = []
         self.tab.status_message.connect(lines.append)
-        self.tab.collapse_button.click()
+        self.tab.close_every_branch()
         _pump()
         self.assertEqual(self.view.open_nodes(), [])
         self.assertTrue(any("0 branches open" in line for line in lines), lines)
-        self.tab.expand_button.click()
+        self.tab.open_every_branch()
         _pump()
         self.assertEqual(self.view.open_nodes(), sorted(internal))
-        self.tab.depth_button.click()
+        self.tab.expand_default()
         _pump()
         self.assertEqual(self.view.open_nodes(), [0, 1, 2])
-        self.tab.locate_button.click()
+        self.tab.locate_selection()
         _pump()
         self.assertTrue(any("nothing is selected" in line for line in lines), lines)
         foci = []
         self.tab.focus_requested.connect(foci.append)
         self.tab.set_selected_nodes([2])
         _pump()
-        self.tab.locate_button.click()
+        self.tab.locate_selection()
         _pump()
         self.assertEqual(len(foci), 1, foci)
         self.assertEqual(foci[0]["reason"], "locate")
-        self.tab.hide_button.click()
+        # The frame verbs, and each one costs exactly what its word says.
+        self.assertEqual(self.controller.drawn_nodes(), [])
+        self.tab.draw_button.click()
         _pump()
-        self.assertEqual(self.controller.hidden_nodes(), [2])
-        self.tab.show_button.click()
-        _pump()
-        self.assertEqual(self.controller.hidden_nodes(), [])
+        self.assertEqual(self.controller.drawn_nodes(), [2])
         self.tab.set_selected_nodes([5])
-        self.tab.hide_sub_button.click()
         _pump()
-        self.assertEqual(sorted(self.controller.hidden_nodes()),
-                         sorted(self.controller.subtree_of(5)))
-        self.tab.show_all_button.click()
+        self.tab.draw_button.click()
         _pump()
-        self.assertEqual(self.controller.hidden_nodes(), [])
-        self.assertEqual(self.tab.scene_stats()["dim"], 0)
+        self.assertEqual(self.controller.drawn_nodes(), [2, 5])
+        self.tab.undraw_button.click()
+        _pump()
+        self.assertEqual(self.controller.drawn_nodes(), [2])
+        self.tab.set_selected_nodes([2])
+        _pump()
+        self.tab.undraw_button.click()
+        _pump()
+        self.assertEqual(self.controller.drawn_nodes(), [])
+        # "all" is every root, which is the whole asset at the level the asset chose for
+        # itself -- not all 2361 rows, which is the upload the ceiling was ever about.
+        self.tab.all_button.click()
+        _pump()
+        self.assertEqual(self.controller.drawn_nodes(), self.controller.root_nodes())
+        self.tab.clear_button.click()
+        _pump()
+        self.assertEqual(self.controller.drawn_nodes(), [])
+        self.assertEqual(self.tab.scene_stats()["drawn"], 0)
+        self.assertIn("clear:", lines[-1], lines[-1])
+        self.assertIn("on the frame", lines[-1], lines[-1])
+
+    def test_the_frame_verbs_have_one_implementation(self):
+        """Button, menu item, keyboard shortcut and method all reach the same answer.
+
+        Four ways to "draw" that each kept their own state is how the old panel came to
+        disagree with the viewport, so the count of calls is pinned rather than the effect.
+        """
+        calls = []
+        self.tab.draw_changed.connect(calls.append)
+        self.tab.set_selected_nodes([1])
+        _pump()
+        before = len(calls)
+        self.tab.draw_button.click()
+        _pump()
+        after_click = len(calls)
+        self.assertEqual(after_click - before, 1, calls)
+        self.tab.clear_frame()
+        _pump()
+        self.assertEqual(len(calls) - after_click, 1, calls)
+        # The subtree form is the same door with the subtree flag, not a second verb.
+        payload = self.tab.draw_selection(subtree=True)
+        _pump()
+        self.assertTrue(payload["subtree"], payload)
+        self.assertEqual(sorted(self.controller.drawn_nodes()),
+                         sorted(self.controller.subtree_of(1)))
+        self.tab.clear_frame()
+
+    def test_one_band_selected_and_drawn_stays_one_band(self):
+        """The gesture the subtree pick exists for: pick mip N, press draw, get mip N.
+
+        Two ways this used to be able to go wrong and both are pinned here rather than left
+        to reading: the frame can take the descendants with the band (a cascade the draw set is
+        ruled not to have), and ``clicked`` carries the button's checked state into the first
+        parameter of ``draw_selection``, which is ``subtree``.  The second is why the buttons
+        are pressed as checkable widgets too -- a checkable draw button whose press lands
+        ``True`` in ``subtree`` would draw the whole branch from one click.
+        """
+        lines = []
+        self.view.status_message.connect(lines.append)
+        band = [3, 4, 2]           # the root's mip 2, in row order; the frame reports it sorted
+        picked = self.view.select_subtree(self._row(0), 2)
+        _pump()
+        self.assertEqual(picked["mip"], 2, picked)
+        self.assertEqual(picked["nodes"], band, picked)
+        self.assertIn("mip 2", lines[-1], lines[-1])
+
+        self.tab.draw_button.click()
+        _pump()
+        self.assertEqual(self.controller.drawn_nodes(), sorted(band), lines[-1])
+        self.assertIn(", 3 on the frame", lines[-1], lines[-1])
+        # Nothing below the band moved, and nothing above it did either.
+        for node in range(5, 20):
+            self.assertFalse(self.controller.is_drawn(node), node)
+        for node in (0, 1):
+            self.assertFalse(self.controller.is_drawn(node), node)
+        for node in band:
+            self.assertTrue(self.model.is_drawn(self._row(node)), node)
+        self.assertFalse(self.model.is_drawn(self._row(7)))
+
+        # The trap, sprung on purpose: a checked press must still not mean "subtree".
+        self.tab.clear_frame()
+        _pump()
+        self.tab.draw_button.setCheckable(True)
+        try:
+            self.tab.draw_button.click()
+            _pump()
+            self.assertTrue(self.tab.draw_button.isChecked())
+            self.assertEqual(self.controller.drawn_nodes(), sorted(band),
+                             "the button's checked state reached the subtree flag")
+            self.tab.draw_button.click()
+            _pump()
+            self.assertFalse(self.tab.draw_button.isChecked())
+            self.assertEqual(self.controller.drawn_nodes(), sorted(band))
+        finally:
+            self.tab.draw_button.setCheckable(False)
+
+        self.tab.undraw_button.click()
+        _pump()
+        self.assertEqual(self.controller.drawn_nodes(), [])
 
     def test_the_rows_are_painted_and_the_selection_reads_back(self):
         """Pixel evidence rather than a flag flip: 10.32 asks for the glyph on the surface."""
@@ -4923,11 +5631,13 @@ def _outline_row_words(model) -> List[str]:
     on the only source they can be checked against.  The duplicate rule is limited to what the
     row actually draws, because the tooltip is a paragraph and repeats its own unit words by
     design ("triangles 0 own, 0 in subtree  voxels 0 own").
+
+    Ruling 10.42 left the row two texts: the name and the subtree count.  A third would be the
+    same defect this helper was written to catch.
     """
     findings: List[str] = []
     for row in range(model.rows):
-        drawn = " ".join((model.name(row), model.text(row, BADGE_ROLE),
-                          model.text(row, MATERIAL_ROLE), model.text(row, DETAIL_ROLE)))
+        drawn = " ".join((model.name(row), model.count(row)))
         words: List[str] = []
         for chunk in drawn.replace("(", " ").replace(")", " ").split():
             word = "".join(ch for ch in chunk.lower() if ch.isalnum())
@@ -5122,7 +5832,7 @@ class TestControlTextHygiene(unittest.TestCase):
         sweeps above cannot see a row at all: the strings have to come from the model, which is
         the only place they are made.  Rule one is the word count -- a row that says ``branch``
         twice has a label and a value sharing one word.  Rule two is the state word: the eye
-        glyph already carries visible/hidden, so no column and no tooltip may spell it out.
+        glyph already carries drawn/undrawn, so no column and no tooltip may spell it out.
         """
         tab = self._hierarchy_panel()
         model = tab.view.model
@@ -5135,11 +5845,14 @@ class TestControlTextHygiene(unittest.TestCase):
         self.assertTrue([item for item in doubled if "repeats" in item], doubled)
         model._name[3] = "#3 branch"
         self.assertEqual(_outline_row_words(model), [])
-        keep = model.text(4, BADGE_ROLE)
-        model._badge[4] = "visible"
+        # Rule two on the text the row actually draws.  The badge and the material tag left the
+        # row with ruling 10.42, so injecting into them would no longer be a real violation --
+        # the count column is what a state word could come back in.
+        keep = model._detail[4]
+        model._detail[4] = "n1 visible"
         self.assertTrue([item for item in _outline_row_words(model) if "toggle state" in item],
                         _outline_row_words(model))
-        model._badge[4] = keep
+        model._detail[4] = keep
         self.assertEqual(_outline_row_words(model), [])
 
     def test_the_row_sweep_fires_on_the_shape_it_is_written_for(self):
@@ -5251,19 +5964,189 @@ class TestWindowWiring(unittest.TestCase):
         _pump()
         _destroy(self.window)
 
-    def test_outline_selection_drives_the_viewport(self):
+    def test_the_default_arrangement_puts_the_tree_beside_the_viewport(self):
+        """Ruling 10.42: viewport left, outliner and materials tabified right, tree raised.
+
+        A fresh window used to build the hierarchy on the same side as the viewport and behind
+        the material editor, so the panel a user is told to read was neither visible nor one
+        click away -- the presentation complaint at the level of the window itself.
+        """
+        docks = self.window.docks
+        tabs = self.window._tabs
+        for kind in ("viewport", "hierarchy", "material"):
+            self.assertIn(kind, tabs, list(tabs))
+            panel = docks.panel(tabs[kind])
+            self.assertIsNotNone(panel, kind)
+            self.assertTrue(panel.isVisibleTo(self.window), kind)
+        for kind, area in (("viewport", Qt.LeftDockWidgetArea),
+                           ("hierarchy", Qt.RightDockWidgetArea),
+                           ("material", Qt.RightDockWidgetArea)):
+            self.assertEqual(self.window.dockWidgetArea(docks.panel(tabs[kind])), area, kind)
+        right = [p for p in docks.panels()
+                 if self.window.dockWidgetArea(p) == Qt.RightDockWidgetArea]
+        self.assertEqual(len(right), 2, [p.title_text() for p in right])
+        bar = self.window.findChild(QTabBar)
+        self.assertIsNotNone(bar, "tabified docks built no tab strip")
+        self.assertEqual(bar.count(), 2, bar.count())
+        self.assertEqual(sorted(bar.tabText(i) for i in range(bar.count())),
+                         ["Hierarchy Outliner", "Material Editor"])
+        self.assertEqual(bar.tabText(bar.currentIndex()), "Hierarchy Outliner",
+                         "a fresh load showed the texture table, not the tree")
+        self.window.resize(1280, 800)
+        # Wall clock, not a pump: the share the frame asks for is only read once Qt has laid the
+        # docks out, which is what ``SETTLE_MS`` exists for.  Without that pass this fixture (it
+        # loads into a window that is not on screen yet) stays on the equal split.
+        _settle(SETTLE_MS + 40, 6)
+        self.assertLess(docks.panel(tabs["viewport"]).geometry().right(),
+                        docks.panel(tabs["hierarchy"]).geometry().left(),
+                        "the viewport is not on the left of the tree")
+        # The tree gets the width the arrangement promises it, not a strip.
+        outline = self.window.hierarchy_tab()
+        self.assertGreaterEqual(outline.view.width(), row_minimum(4),
+                                "the outliner is too narrow to read at the default layout")
+        # And the frame gets a square of the window rather than half of it (CONTRACT.md 10.44).
+        # Qt treats what it is given as a weight, so the width only travels toward the ask; the
+        # request is what is pinned exactly, and the surface only that it left the equal split.
+        frame = docks.panel(tabs["viewport"])
+        column = docks.panel(tabs["hierarchy"])
+        wanted = docks._frame_shares([frame, column], self.window.width())
+        self.assertEqual(wanted[0], frame.height(), (wanted, frame.size()))
+        self.assertGreater(wanted[0], wanted[1], wanted)
+        self.assertGreater(frame.width(), column.width(),
+                           "%dx%d beside %dx%d" % (frame.width(), frame.height(),
+                                                   column.width(), column.height()))
+        self.assertGreaterEqual(column.width(), MIN_COLUMN_W, column.size())
+        # Raising the materials instead keeps the tree mounted behind the tab bar.
+        docks.raise_tab(tabs["material"])
+        _pump(4)
+        self.assertEqual(bar.tabText(bar.currentIndex()), "Material Editor")
+        self.assertIn(tabs["hierarchy"], docks.tab_ids())
+
+    @staticmethod
+    def _drop(window) -> None:
+        window.dispose()
+        _pump()
+        _destroy(window)
+
+    def test_a_restored_session_still_opens_on_the_outliner(self):
+        """CONTRACT.md 10.44: a load shows the tree, whatever the last session left raised.
+
+        The persisted arrangement is applied after the panels are mounted, so it carried the tab the
+        previous window closed on as well: the texture table sat in front of the tree the user had
+        just loaded an asset to read.  The raise belongs at the end of the load, and everything the
+        state is *for* -- three panels, two of them tabified on the right, the frame on the left --
+        has to come back untouched.
+        """
+        docks = self.window.docks
+        docks.raise_tab(self.window._tabs["material"])
+        _pump(6)
+        raised = _live_tab_bar(self.window)
+        self.assertEqual(raised.tabText(raised.currentIndex()), "Material Editor")
+        docks.persist()
+        self.assertIn("dock/state", self.settings.allKeys())
+        second = MainWindow(controller=FakeController(21), settings=self.settings,
+                            restore_layout=True)
+        self.addCleanup(self._drop, second)
+        second.set_renderer(FakeRenderer())
+        second.resize(1280, 800)
+        second.show()
+        _load(second, "C:/data/Tree_Yoshino_Cherry_01_D.atree")
+        _settle(60, 8)
+        bar = _live_tab_bar(second)
+        self.assertEqual(bar.tabText(bar.currentIndex()), "Hierarchy Outliner",
+                         [bar.tabText(i) for i in range(bar.count())])
+        self.assertEqual(second.docks.active_tab(), second._tabs["hierarchy"])
+        mounted = [p.tab_id for p in second.docks.panels() if p.geometry().x() >= 0]
+        self.assertIn(second._tabs["hierarchy"], mounted, mounted)
+        self.assertNotIn(second._tabs["material"], mounted, mounted)
+        # The restored arrangement itself.
+        for kind in ("viewport", "hierarchy", "material"):
+            self.assertIn(kind, second._tabs, kind)
+            self.assertTrue(second.docks.panel(second._tabs[kind]).isVisibleTo(second), kind)
+        right = [p for p in second.docks.panels()
+                 if second.dockWidgetArea(p) == Qt.RightDockWidgetArea]
+        self.assertEqual(len(right), 2, [p.tab_id for p in right])
+        self.assertEqual(second.dockWidgetArea(second.docks.panel(second._tabs["viewport"])),
+                         Qt.LeftDockWidgetArea)
+
+    def test_the_title_bar_button_puts_the_outliner_away_without_losing_it(self):
+        """Hiding is a window gesture, so the tree keeps its folds, its text and its cursor.
+
+        The renderer release CONTRACT 9.2 asks for belongs to ``close_tab`` (and Ctrl+W), which
+        :class:`TestTabDisposal` pins; this is the other half of that split.
+        """
+        docks = self.window.docks
+        tab_id = self.window._tabs["hierarchy"]
+        outline = self.window.hierarchy_tab()
+        outline.view.expand_all()
+        outline.view.set_selected_nodes([4])
+        outline.search.setText("leaf")
+        _pump(4)
+        opened = list(outline.view.open_nodes())
+        picked = list(outline.selected_nodes())
+        self.assertTrue(opened and picked)
+
+        hidden = []
+        docks.tab_hidden.connect(hidden.append)
+        docks.panel(tab_id).close()
+        _pump(6)
+        self.assertEqual(hidden, [tab_id], hidden)
+        self.assertIn(tab_id, docks.tab_ids(), "the X destroyed the panel")
+        self.assertFalse(docks.panel(tab_id).isVisible())
+        # Asking for the outliner returns the same widget, not a rebuilt one.
+        self.assertTrue(self.window.focus_outline())
+        _pump(6)
+        self.assertIs(self.window.hierarchy_tab(), outline)
+        self.assertTrue(docks.panel(tab_id).isVisible())
+        self.assertEqual(outline.view.open_nodes(), opened, "putting the panel away folded it")
+        self.assertEqual(outline.selected_nodes(), picked, "or lost the selection")
+        self.assertEqual(outline.search.text(), "leaf", "or the search text")
+        # A load after the hide still finds the tree it is supposed to describe.
+        _load(self.window, "C:/data/Tree_Yoshino_Cherry_01_D.atree")
+        _pump(8)
+        self.assertTrue(docks.panel(tab_id).isVisible(),
+                        "a load left the hierarchy hidden behind a panel nobody raised")
+
+    def test_the_frame_is_empty_and_stays_empty_after_a_load(self):
+        """The user's ruling, at window level: a loaded asset draws nothing until asked.
+
+        No hint line takes the space either -- an empty viewport with a sentence in it is still
+        a viewport that is not showing the thing the user loaded.
+        """
+        self.assertEqual(self.window.viewport_tab().render_items(), [])
+        self.assertEqual(self.controller.drawn_nodes(), [])
+        self.assertEqual(self.window.hierarchy_tab().scene_stats()["drawn"], 0)
+        _pump(6)
+        self.assertEqual(self.window.viewport_tab().render_items(), [],
+                         "the window drew something on its own after the load")
+        # And the keyboard of a loaded asset belongs to the tree, so the next keystroke is a
+        # row command.  This is a real second load, not a hand-called refresh: the focus only
+        # moves along the path a user takes, and ``show`` after a load hands it to the viewport.
+        _load(self.window, "C:/data/Tree_Yoshino_Cherry_01_B.atree")
+        _pump(6)
+        self.assertTrue(self.window.hierarchy_tab().view.hasFocus(),
+                        "after a load the keyboard still belonged to nothing")
+
+    def test_the_outliner_frame_follows_the_draw_set(self):
+        """The window-level half of ruling 10.42: selecting is not drawing.
+
+        Raise the viewport first: the idle pump is gated on visibility, so a frame is only
+        produced for a view somebody can see.  Raising the panel is what the user does, and it
+        is the documented way (``add_tab`` of an open kind).
+        """
         outline = self.window.hierarchy_tab().view
-        # Raise the viewport: the idle pump is gated on visibility, so a frame is only
-        # produced for a view somebody can see.  Raising the panel is what the user
-        # does, and it is the documented way (``add_tab`` of an open kind).
         self.window.add_tab("viewport")
         outline.set_selected_nodes([8])
         _pump()
         self.assertEqual(self.window.selected_nodes, [8])
+        self.assertEqual(self.window.viewport_tab().render_items(), [],
+                         "a click put geometry on the frame")
+        self.window.hierarchy_tab().draw_selection()
+        _pump()
         items = self.window.viewport_tab().render_items()
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0][0], 8)
-        # The renderer saw a frame request after the selection.  Frames come from the
+        # The renderer saw a frame request after the draw.  Frames come from the
         # idle pump, so this waits one real pump interval rather than pretending
         # processEvents is a clock: a hidden viewport is not handed GPU time, and a
         # visible one only draws once the interval has actually expired.
@@ -5271,23 +6154,33 @@ class TestWindowWiring(unittest.TestCase):
         self.assertGreater(self.renderer.render_count, 0,
                            self.window.viewport_tab().snapshot())
 
-    def test_multi_selection_yields_one_item_per_node(self):
+    def test_drawing_several_nodes_yields_one_item_per_node(self):
         outline = self.window.hierarchy_tab().view
+        self.window.add_tab("viewport")
         outline.set_selected_nodes([8, 9, 10, 1])
         _pump()
-        nodes = sorted(node for node, _c, _k in
-                       self.window.viewport_tab().render_items())
+        self.window.hierarchy_tab().draw_selection()
+        _pump()
+        nodes = sorted(node for node, _c, _k in self.window.viewport_tab().render_items())
         self.assertEqual(nodes, [1, 8, 9, 10])
+        # The cursor moving on does not empty the frame the user just filled.
+        outline.set_selected_nodes([1])
+        _pump()
+        self.assertEqual(sorted(node for node, _c, _k in
+                                self.window.viewport_tab().render_items()), [1, 8, 9, 10])
 
-    def test_the_row_badge_choice_updates_render_items(self):
-        """The representation switch moved onto the row and still reaches the draw list.
+    def test_a_drawn_rows_representation_reaches_the_frame(self):
+        """The representation switch is a submenu now and still answers for what is drawn.
 
-        The retired panel was a second widget holding a second copy of the rule; the badge menu
-        asks the session through the same facade door, so the observable is unchanged: the node
-        keeps its row, the cluster and the kind both move.
+        The retired panel was a second widget holding a second copy of the rule; the menu asks
+        the session through the same facade door, so the observable is unchanged: the node keeps
+        its row, the cluster and the kind both move.
         """
         outline = self.window.hierarchy_tab().view
+        self.window.add_tab("viewport")
         outline.set_selected_nodes([8])
+        _pump()
+        self.window.hierarchy_tab().draw_selection()
         _pump()
         row = outline.model.row_of_node(8)
         self.assertGreaterEqual(row, 0)
@@ -5303,22 +6196,26 @@ class TestWindowWiring(unittest.TestCase):
         self.assertNotEqual(after[1], before[1])
         self.assertEqual(after[2], other[0]["kind"])
 
-    def test_hiding_a_node_removes_its_item(self):
-        """The pair switch went with the picker; the node door reaches the same list.
+    def test_undrawing_a_node_removes_its_item(self):
+        """The pair switch went with the picker; the draw door reaches the same list.
 
-        What the contract keeps is the shape, not the control: one item per selected node, and
-        a hidden node leaves the draw list instead of being drawn transparently (10.32).
+        What the contract keeps is the shape, not the control: one item per drawn node, and an
+        undrawn node leaves the frame instead of being drawn transparently (10.42).
         """
         outline = self.window.hierarchy_tab().view
+        self.window.add_tab("viewport")
         outline.set_selected_nodes([8, 9])
         _pump()
+        self.window.hierarchy_tab().draw_selection()
+        _pump()
         self.assertEqual(len(self.window.viewport_tab().render_items()), 2)
-        reply = outline.toggle_visibility([outline.model.row_of_node(8)])
+        reply = outline.set_draw([outline.model.row_of_node(8)], False)
         self.assertFalse(reply["refusal"], reply)
         _pump()
         remaining = self.window.viewport_tab().render_items()
         self.assertEqual([node for node, _c, _k in remaining], [9])
-        self.assertEqual(self.window.selected_nodes, [9])
+        self.assertEqual(self.window.selected_nodes, [8, 9],
+                         "undrawing moved the user's place in the tree")
 
     def test_the_outliner_is_the_only_hierarchy_host(self):
         tab = self.window.hierarchy_tab()
@@ -5666,15 +6563,16 @@ class _GrabProbe(object):
 
     @classmethod
     def from_pixmap(cls, pixmap):
-        """The same probe over an icon pixmap, which has no widget to grab."""
+        """The same probe over an icon pixmap, or a bare canvas, which has no widget to grab."""
         probe = cls.__new__(cls)
         probe._set(pixmap)
         return probe
 
     def _set(self, pixmap) -> None:
-        self.image = pixmap.toImage()
-        self.width = self.image.width()
-        self.height = self.image.height()
+        image = pixmap if isinstance(pixmap, QImage) else pixmap.toImage()
+        self.image = image
+        self.width = image.width()
+        self.height = image.height()
 
     def value(self, x: int, y: int) -> str:
         color = self.image.pixelColor(int(x), int(y))
@@ -5691,6 +6589,41 @@ class _GrabProbe(object):
         target = str(hexcolor).lower()
         return [sum(1 for x in range(self.width) if self.value(x, y) == target)
                 for y in range(self.height)]
+
+    def col_widths(self, hexcolor: str) -> list:
+        """The same walk turned through a quarter: pixels of ``hexcolor`` per column.
+
+        A glyph drawn twice with its axes swapped -- the outline's expanded and collapsed fold
+        marks -- has one series as rows and the other as columns, so this is what lets a case say
+        "congruent" instead of trusting that both look triangular.
+        """
+        target = str(hexcolor).lower()
+        return [sum(1 for y in range(self.height) if self.value(x, y) == target)
+                for x in range(self.width)]
+
+    def count_in(self, hexcolor: str, box: QRect) -> int:
+        """Pixels of ``hexcolor`` inside ``box``, for a feature at a known place.
+
+        "There is ink above the middle row" is a claim about a half of the glyph, and a total
+        count cannot make it: the closed eye and the open one differ by where their pixels sit
+        as much as by how many there are.
+        """
+        target = str(hexcolor).lower()
+        return sum(1 for y in range(max(0, box.top()), min(self.height, box.bottom() + 1))
+                   for x in range(max(0, box.left()), min(self.width, box.right() + 1))
+                   if self.value(x, y) == target)
+
+    def only_colors(self) -> set:
+        """Every distinct color on the surface, ``clear`` included.
+
+        10.32 lets these glyphs carry one color, so a set larger than ``{clear, ink}`` means
+        something blended, shaded or anti-aliased its way onto the mark.
+        """
+        seen = set()
+        for y in range(self.height):
+            for x in range(self.width):
+                seen.add(self.value(x, y))
+        return seen
 
     def filled_block(self, hexcolor: str, min_width: int = 5,
                      min_rows: int = 3) -> bool:
@@ -5711,16 +6644,28 @@ class _GrabProbe(object):
                 return True
         return False
 
-    def tapering(self, hexcolor: str, min_rows: int = 3) -> bool:
-        """True when the color's rows form a strictly shrinking sequence.
+    def tapering(self, hexcolor: str, min_rows: int = 3,
+                 max_repeat: Optional[int] = None) -> bool:
+        """True when the color's rows shrink from base to point and never grow back.
 
-        That is the drawn arrow: one pixel wide at the point, widest at the base, no two rows
-        alike.  ``sorted(reverse)`` plus uniqueness is what a filled box cannot satisfy.
+        That is the drawn arrow: widest at one edge, one pixel wide at the other.  The step is
+        bounded rather than fixed at one row, because ``icons.FOLD_STEP`` gives the fold triangle
+        two rows per step so the mark is as tall as it is wide; a filled box repeats one width
+        for far longer than that, and so does the border-triangle rule the theme used to carry,
+        which is what the two negative controls in this class measure.
         """
+        repeat = icons.FOLD_STEP if max_repeat is None else max_repeat
         widths = [value for value in self.row_widths(hexcolor) if value]
         if len(widths) < min_rows:
             return False
-        return widths == sorted(widths, reverse=True) and len(set(widths)) == len(widths)
+        if widths != sorted(widths, reverse=True) or widths[0] <= widths[-1]:
+            return False
+        run = 1
+        for first, second in zip(widths, widths[1:]):
+            run = run + 1 if second == first else 1
+            if run > repeat:
+                return False
+        return True
 
     def bbox(self, hexcolor: str):
         """Tight ``(x0, y0, x1, y1)`` around ``hexcolor``, or ``None`` when there is none.
@@ -5910,9 +6855,10 @@ class TestThemedIcons(unittest.TestCase):
         """The arrow the user saw as a black square is now a themed triangle.
 
         Two independent properties, both measured on the style's own arrow rectangle: the
-        accent is present (the old rule painted none of it), and its rows shrink by one width
-        each (a box cannot).  The rectangle comes from ``SC_ComboBoxArrow`` so the shape is
-        judged where Qt puts the affordance, not where the test guesses it.
+        accent is present (the old rule painted none of it), and its widths fall from the base to
+        the point without ever returning (a box cannot).  The rectangle comes from
+        ``SC_ComboBoxArrow`` so the shape is judged where Qt puts the affordance, not where the
+        test guesses it.
         """
         combo = self._combo()
         rect = icons.combo_arrow_rect(combo)
@@ -5927,6 +6873,11 @@ class TestThemedIcons(unittest.TestCase):
         widths = [value for value in probe.row_widths(icons.ACCENT) if value]
         self.assertLess(max(widths), rect.width(),
                         "the arrow spans the whole strip: %s" % probe.summary(icons.ACCENT))
+        # The point is one pixel wide and the mark is as tall as it is wide, which is what lets the
+        # outline turn the same triangle sideways for a collapsed branch instead of drawing a flat
+        # wedge twice (10.44).
+        self.assertEqual(widths[-1], 1, widths)
+        self.assertEqual(len(widths), max(widths), widths)
 
     def test_the_transparent_border_rule_is_what_made_a_black_square(self):
         """The revert control: put the old rule back and the same probe reports a block.
@@ -6221,6 +7172,90 @@ class TestThemedIcons(unittest.TestCase):
         self.assertGreaterEqual(_GrabProbe(after).count(ink), baseline,
                                 "the old properties hid the corner again")
         self.assertGreaterEqual(after.height(), 10, "%dx%d" % (after.width(), after.height()))
+
+    # -- the row's two marks ---------------------------------------------
+    def _canvas_probe(self, draw, box: QRect, color: str, **kwargs) -> _GrabProbe:
+        """One ``paint_*`` call alone on a transparent field, so nothing else can be counted.
+
+        The canvas is the box's own extent from the origin, which keeps the inset the delegate
+        applies to the fold rectangle -- a glyph is judged where it is actually painted, and the
+        marks are anchored to their box's centre.
+        """
+        canvas = QImage(box.right() + 1, box.bottom() + 1, QImage.Format_ARGB32_Premultiplied)
+        canvas.fill(Qt.transparent)
+        draw(canvas, box, color, **kwargs)
+        return _GrabProbe.from_pixmap(canvas)
+
+    def test_the_fold_marks_are_one_triangle_turned_a_quarter(self):
+        """CONTRACT.md 10.44: the two fold states carry the same mark at the same size.
+
+        The outline used to taper one pixel per row, which makes a triangle twice as wide as it is
+        tall: the open branch read as a smudge and the closed one as a different, smaller shape, so
+        folding changed the bulk of the control.  A two-row step gives ``2 * span + 1`` on both
+        axes, and that is measurable as congruence -- the down form's rows are the right form's
+        columns, pixel for pixel, on the delegate's own rectangle.
+        """
+        ink = theme_module.PALETTE["fg_dim"]
+        box = QRect(0, 0, BRANCH_W, row_height(theme_module.FONT_SIZE)).adjusted(2, 3, -2, -3)
+        self.assertGreaterEqual(box.width(), 5, box)
+        down = self._canvas_probe(icons.paint_arrow, box, ink)
+        right = self._canvas_probe(icons.paint_right_arrow, box, ink)
+        down_rows = [value for value in down.row_widths(ink) if value]
+        right_cols = [value for value in right.col_widths(ink) if value]
+        self.assertEqual(down_rows, right_cols,
+                         "%r vs %r" % (down.row_widths(ink), right.col_widths(ink)))
+        self.assertEqual(down.count(ink), right.count(ink), down.summary(ink))
+        self.assertGreaterEqual(down.count(ink), 20, down.summary(ink))
+        # Square extent: as many rows as the base is wide, one pixel at the point.
+        self.assertEqual(len(down_rows), max(down_rows), down_rows)
+        self.assertEqual(down_rows[0], max(down_rows))
+        self.assertEqual(down_rows[-1], 1, down_rows)
+        self.assertTrue(down.tapering(ink), down.summary(ink))
+        self.assertFalse(down.filled_block(ink), down.summary(ink))
+        self.assertFalse(right.filled_block(ink), right.summary(ink))
+        # One color, and the box's corners left clear: no blend, no frame (10.32).
+        for probe in (down, right):
+            self.assertEqual(probe.only_colors(), set(["clear", ink.lower()]),
+                             probe.summary(ink))
+            self.assertEqual(probe.value(0, 0), "clear")
+
+    def test_the_two_eye_states_are_two_shapes_not_one_fill(self):
+        """CONTRACT.md 10.44: undrawn inks nothing above its seam, drawn carries a pupil.
+
+        The old mark was a lid with a square inside it, and the square was the only difference
+        between the states, so the toggle that says what is on the frame looked the same either
+        way.  The closed form is the seam across the middle with the lower arc under it; the open
+        form is the almond with a 3x3 pupil, which is the heavier mark because "drawn" is the state
+        worth seeing at the end of a long row.  Where the pixels sit is the claim, so the case
+        counts halves of the box rather than totals, and mirrors the columns because an
+        asymmetric arc is the way this shape breaks.
+        """
+        ink = theme_module.PALETTE["fg"]
+        box = QRect(0, 0, EYE_W, row_height(theme_module.FONT_SIZE))
+        center = box.center()
+        opened = self._canvas_probe(icons.paint_eye, box, ink, open=True)
+        closed = self._canvas_probe(icons.paint_eye, box, ink, open=False)
+        above = QRect(0, 0, box.width(), center.y())
+        pupil = QRect(center.x() - 1, center.y() - 1, 3, 3)
+        self.assertEqual(closed.count_in(ink, above), 0,
+                         "a closed eye painted an upper lid: %r" % closed.row_widths(ink))
+        self.assertGreaterEqual(opened.count_in(ink, above), 8,
+                         "an open eye painted no upper lid: %r" % opened.row_widths(ink))
+        self.assertEqual(opened.count_in(ink, pupil), 9,
+                         "the pupil is missing: %r" % opened.row_widths(ink))
+        self.assertLess(closed.count_in(ink, pupil), 9,
+                        "a closed eye holds a pupil: %r" % closed.row_widths(ink))
+        self.assertGreater(opened.count(ink), closed.count(ink),
+                           "%s / %s" % (opened.summary(ink), closed.summary(ink)))
+        self.assertGreater(closed.count(ink), 8, closed.summary(ink))
+        for probe in (opened, closed):
+            columns = [value for value in probe.col_widths(ink) if value]
+            self.assertEqual(columns, columns[::-1],
+                             "the almond is lopsided: %r" % probe.col_widths(ink))
+            widths = [value for value in probe.row_widths(ink) if value]
+            self.assertLess(max(widths), box.width(), "the glyph spans its whole zone")
+            self.assertEqual(probe.only_colors(), set(["clear", ink.lower()]),
+                             probe.summary(ink))
 
 
 class TestMenuCheckBoxInset(unittest.TestCase):

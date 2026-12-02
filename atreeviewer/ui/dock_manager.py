@@ -8,7 +8,8 @@ pure dock arrangements.  That keeps one drag/reorder mechanism (native dock
 dragging, including dragging to the outer edges and floating) instead of two.
 
 Layout modes
-    tabs     every panel tabified into one group
+    tabs     panels tabified inside their own dock area -- ruling 10.42: a viewport on
+             the left, the panels you read beside it tabified on the right
     split_h  panels side by side (horizontal split chain)
     split_v  panels stacked (vertical split chain)
     grid     two columns, panels split vertically inside each column
@@ -20,7 +21,7 @@ Panel ids are ASCII slugs; titles are free text but also sanitized to ASCII so
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from PySide6.QtCore import QByteArray, QEvent, QObject, QSettings, Qt, QTimer, Signal
 from PySide6.QtWidgets import QDockWidget, QMainWindow, QWidget
@@ -34,12 +35,52 @@ _TITLEBAR_EVENTS = (QEvent.Polish, QEvent.Show, QEvent.StyleChange)
 #: Supported layout modes, in menu order.
 LAYOUT_MODES: Sequence[str] = ("tabs", "split_h", "split_v", "grid")
 
+#: Where each kind of tab starts out (ruling 10.42).  The viewport is the thing being looked
+#: at, so it owns the left half; the outliner and the material editor are read while looking at
+#: it, so they share the right half as one tabbed group.  Before this, every kind defaulted to
+#: the left area and ``tabs`` collapsed all three into a single group, which is why a fresh
+#: load showed a tree with no frame or a frame with no tree, never both.
+DEFAULT_AREAS: Dict[str, Qt.DockWidgetArea] = {
+    "viewport": Qt.LeftDockWidgetArea,
+    "hierarchy": Qt.RightDockWidgetArea,
+    "material": Qt.RightDockWidgetArea,
+}
+
+
+def default_area(tab_id: str) -> Qt.DockWidgetArea:
+    """The starting dock area for a panel id, whose prefix is its kind.
+
+    An id this table does not know joins the viewport on the left: the kinds in
+    :data:`DEFAULT_AREAS` are the product's three, and anything else is a caller's own panel
+    that has no opinion about where it belongs.
+    """
+    kind = str(tab_id or "").split(":", 1)[0]
+    return DEFAULT_AREAS.get(kind, Qt.LeftDockWidgetArea)
+
 _ORG = "ATreeViewer"
 _APP = "ATreeViewer"
 _KEY_STATE = "dock/state"
 _KEY_MODE = "dock/layout_mode"
 _KEY_VISIBLE = "dock/visible"
 _KEY_ORDER = "dock/order"
+_KEY_VERSION = "dock/version"
+
+#: What the persisted arrangement in :data:`_KEY_STATE` describes.  Bump this when a shipped
+#: default changes the geometry a saved state was written against: a state from before the bump
+#: would put the user back on the arrangement they reported as wrong, and the new default could
+#: never be seen.  The stored version is replaced on the next persist, so only the one launch
+#: after a bump is rebuilt from defaults, which is what View > Reset layout does by hand.
+LAYOUT_VERSION = 2
+
+#: Least room the panel column keeps when the frame asks for a square (``_frame_shares``).  The
+#: outliner's row zones need 178px unfolded at depth 0 and 274px at depth 8, and its toolbar
+#: holds eight buttons, so this floor is what keeps a wide frame from starving the panel.
+MIN_COLUMN_W = 360
+
+#: How long :meth:`DockManager._balance` waits for its last pass.  Qt activates a changed dock
+#: arrangement after the pass that asked for it, so a zero timer can still read the pre-layout
+#: geometry; this is the pass that reads what the window really ended up with.
+SETTLE_MS = 40
 
 _SLUG_RE = re.compile(r"[^A-Za-z0-9_]+")
 
@@ -53,6 +94,9 @@ def ascii_slug(text: str, fallback: str = "panel") -> str:
 class TabPanel(QDockWidget):
     """One closable, floatable, draggable tab wrapping a content widget."""
 
+    #: Fires when the user presses the panel's own close button.  The manager answers by
+    #: hiding the panel (ruling 10.42): the content widget keeps its state, and the View menu
+    #: or :meth:`DockManager.show_index` puts it back.
     closed = Signal(str)
 
     def __init__(self, tab_id: str, title: str, content: QWidget,
@@ -76,9 +120,9 @@ class TabPanel(QDockWidget):
         # layout restore, a grab, a state dump all ask about a panel that was never shown.
         icons.arm_titlebar(self)
         self.closed.connect(self._on_closed)
-        # Closing through the title bar button must run the same bookkeeping as
-        # close_tab(); QDockWidget hides itself instead of emitting anything.
-        self._internal_close = False
+        # The title bar button hides the panel; :meth:`DockManager.close_tab` is the only path
+        # that unmounts one.  Qt hides the dock itself as part of the close, so the bookkeeping
+        # has to happen here rather than in a slot that runs after the widget is already gone.
 
     def title_text(self) -> str:
         return self._title
@@ -117,6 +161,7 @@ class DockManager(QObject):
 
     tab_added = Signal(str)
     tab_closed = Signal(str)
+    tab_hidden = Signal(str)
     tab_raised = Signal(str)
     order_changed = Signal()
     layout_mode_changed = Signal(str)
@@ -177,6 +222,22 @@ class DockManager(QObject):
         return self._mode
 
     def active_tab(self) -> Optional[str]:
+        """The panel a command should act on: the one holding the keyboard, else the first shown.
+
+        Ruling 10.42 puts the frame and the panels beside it in two tabbed groups, and a tabbed
+        group has no current-tab answer that Qt will give the window: a dock sitting behind its
+        tab is still visible to Qt, only pushed off screen.  So "active" follows the focus,
+        which is the one signal that says which half of the window the user is working in, and
+        ``Ctrl+W`` closes the panel they are looking at instead of always the first one built.
+        """
+        focused = self._window.focusWidget()
+        if focused is not None:
+            for tab_id in self._order:
+                panel = self._panels.get(tab_id)
+                if panel is None or not panel.isVisible() or panel.isFloating():
+                    continue
+                if panel is focused or panel.isAncestorOf(focused):
+                    return tab_id
         for tab_id in self._order:
             panel = self._panels.get(tab_id)
             if panel is not None and panel.isVisible() and not panel.isFloating():
@@ -204,10 +265,10 @@ class DockManager(QObject):
         # Deliberately NOT tracking visibilityChanged here: tabifying and raising
         # a panel hide its group siblings, so that signal cannot tell a user hide
         # apart from ordinary tab churn.  _hidden is maintained only by the
-        # explicit set_tab_visible()/close_tab() paths.
+        # explicit set_tab_visible()/dismiss paths.
         self._panels[tab_id] = panel
         self._order.append(tab_id)
-        self._areas.setdefault(tab_id, Qt.LeftDockWidgetArea)
+        self._areas.setdefault(tab_id, default_area(tab_id))
         self._window.addDockWidget(self._areas[tab_id], panel)
         self.apply_layout_mode(self._mode, persist=False)
         panel.show()
@@ -256,10 +317,10 @@ class DockManager(QObject):
     def set_close_handler(self, handler: Optional[Any]) -> None:
         """Install ``handler(tab_id, content_widget)``, called before a panel is unmounted.
 
-        Both ways of closing a tab come through here: the shell's ``close_tab`` and the
-        title bar's own close button, whose ``closeEvent`` is turned into a
-        :meth:`close_tab` call by :meth:`_handle_panel_closed`.  A release step that only
-        hung on one of the two would leave the other one leaking.
+        :meth:`close_tab` is the only way to unmount a panel now: the title bar's own button
+        hides instead (see :meth:`_handle_panel_closed`), so a shell with a GPU resource to
+        release hears about it from the shell's own action and the CLI, not from a click that
+        means "get this out of my way".
         """
         self._on_closing = handler
 
@@ -281,7 +342,18 @@ class DockManager(QObject):
             # released content widget is worse than a recorded failure.
 
     def _handle_panel_closed(self, tab_id: str) -> None:
-        self.close_tab(tab_id)
+        """The title bar's close button hides the panel instead of unmounting it.
+
+        Ruling 10.42.  The button used to run :meth:`close_tab`, which deleted the content
+        widget, so the X on the outliner cost the user their search text, their folded
+        branches and their place in the tree -- and the only way back was Tabs > New, which
+        builds a different widget and shows it empty.  A control that puts a panel away has to
+        be a control that can bring it back, which is what :meth:`set_tab_visible` and the View
+        menu are for.  Releasing a render canvas stays on :meth:`close_tab` (CONTRACT.md
+        section 9.2), reached by Ctrl+W and by the CLI.
+        """
+        self.set_tab_visible(tab_id, False)
+        self.tab_hidden.emit(tab_id)
 
     def set_tab_visible(self, tab_id: str, visible: bool) -> None:
         panel = self._panels.get(tab_id)
@@ -387,7 +459,7 @@ class DockManager(QObject):
             # the right/top/bottom edge keeps that edge.
             groups: Dict[Qt.DockWidgetArea, List[TabPanel]] = {}
             for panel in panels:
-                area = self._areas.setdefault(panel.tab_id, Qt.LeftDockWidgetArea)
+                area = self._areas.setdefault(panel.tab_id, default_area(panel.tab_id))
                 self._window.addDockWidget(area, panel)
                 groups.setdefault(area, []).append(panel)
             for group in groups.values():
@@ -395,9 +467,19 @@ class DockManager(QObject):
             for panel in panels:
                 if panel.tab_id not in self._hidden:
                     panel.setVisible(True)
-            visible = [p for p in panels if p.tab_id not in self._hidden]
-            if visible:
-                visible[0].raise_()
+            # Raise one head per area, not one head per window: the right group has to come
+            # up showing the outliner while the left group keeps showing the frame.  Raising
+            # a single panel across all areas is what made the old default look like the
+            # outliner had been closed.
+            heads: List[TabPanel] = []
+            for group in groups.values():
+                visible = [p for p in group if p.tab_id not in self._hidden]
+                if visible:
+                    visible[0].raise_()
+                    heads.append(visible[0])
+            if len(heads) > 1:
+                # The frame is the wider half of the pair, not one of two equal strips.
+                self._balance(heads, Qt.Horizontal, sizes=self._frame_shares)
         if persist:
             self.persist()
         return self._mode
@@ -448,14 +530,16 @@ class DockManager(QObject):
         for column in (left, right):
             self._balance(column, Qt.Vertical)
 
-    def _balance(self, panels: List[TabPanel],
-                 orientation: Qt.Orientation) -> None:
-        """Ask for equal shares.
+    def _balance(self, panels: List[TabPanel], orientation: Qt.Orientation,
+                 sizes: Optional[Callable] = None) -> None:
+        """Ask for shares, with ``sizes(panels, side)`` overriding the equal split.
 
         ``resizeDocks`` is applied against the *current* layout, so calling it in
         the same pass as the splits lands on the pre-split geometry.  It is run
-        once immediately and once more from a zero timer, after Qt has activated
-        the new arrangement.
+        once immediately, once from a zero timer and once more after
+        :data:`SETTLE_MS`, which is how it reaches the geometry the arrangement
+        actually ends up with -- which is why ``sizes`` is a callable rather than a
+        list: the geometry it describes is only true in the pass that reads it.
         """
         if len(panels) < 2:
             return
@@ -465,14 +549,40 @@ class DockManager(QObject):
                 return
             side = (self._window.width() if orientation == Qt.Horizontal
                     else self._window.height())
-            share = max(120, int(side / len(panels)))
+            wanted = list(sizes(panels, side)) if callable(sizes) else []
+            if len(wanted) != len(panels):
+                wanted = [max(120, int(side / len(panels)))] * len(panels)
             try:
-                self._window.resizeDocks(panels, [share] * len(panels), orientation)
+                self._window.resizeDocks(panels, wanted, orientation)
             except Exception:  # pragma: no cover - deleted dock or odd signature
                 pass
 
         apply_sizes()
         QTimer.singleShot(0, apply_sizes)
+        QTimer.singleShot(SETTLE_MS, apply_sizes)
+
+    def _frame_shares(self, panels: List[TabPanel], side: int) -> List[int]:
+        """The frame asks for a square: its width is the height it already has.
+
+        An equal split made the viewport exactly as wide as the tabbed column beside it, which
+        is the wrong trade at the shipped window size: the frame is the thing being looked at,
+        and a 638px square of it cost the same room as a panel that only needs its name column.
+        Asking for the frame's own height (758px at a 1280x800 window) leaves the column
+        :data:`MIN_COLUMN_W`, still wider than the outliner's row zones.  The frame never gets
+        less than the equal share, so a window too narrow for the square keeps the old split.
+        """
+        equal = max(120, int(side / len(panels)))
+        if len(panels) != 2:
+            return [equal] * len(panels)
+        frame = next((panel for panel in panels
+                      if str(panel.tab_id).split(":", 1)[0] == "viewport"), None)
+        if frame is None or frame.height() <= 0:
+            return [equal] * len(panels)
+        wanted = max(equal, int(frame.height()))
+        room = side - MIN_COLUMN_W
+        if wanted > room:
+            wanted = max(equal, room)
+        return [wanted, side - wanted] if panels[0] is frame else [side - wanted, wanted]
 
     # ---- persistence ------------------------------------------------------
     def _window_alive(self) -> bool:
@@ -493,6 +603,7 @@ class DockManager(QObject):
             return
         state = self._window.saveState()
         self._settings.setValue(_KEY_STATE, state)
+        self._settings.setValue(_KEY_VERSION, str(LAYOUT_VERSION))
         self._settings.setValue(_KEY_MODE, self._mode)
         self._settings.setValue(_KEY_ORDER, self._order)
         self._settings.setValue(
@@ -502,10 +613,25 @@ class DockManager(QObject):
         self._settings.sync()
 
     def restore(self) -> bool:
-        """Re-apply a persisted arrangement; safe to call with nothing stored."""
+        """Re-apply a persisted arrangement; safe to call with nothing stored.
+
+        An arrangement saved by an earlier :data:`LAYOUT_VERSION` is dropped rather than
+        applied: it is a picture of geometry the product no longer opens with, and keeping it
+        would hide the default the user is about to judge.  The mode is read first, because a
+        mode the user chose (grid, split) is an instruction, not a geometry.
+        """
         mode = self._settings.value(_KEY_MODE, self._mode)
         if isinstance(mode, str) and mode in LAYOUT_MODES:
             self._mode = mode
+        stored = self._settings.value(_KEY_VERSION, "")
+        if str(stored) != str(LAYOUT_VERSION):
+            self._settings.remove(_KEY_STATE)
+            self._settings.sync()
+            # The mode above is kept and has to be built: a window that reports "grid" while
+            # showing the tabbed group it was assembled with would be the arrangement lying
+            # about itself, which is the class of bug ruling 10.42 was written against.
+            self.apply_layout_mode(self._mode, persist=False)
+            return False
         raw = self._settings.value(_KEY_STATE)
         restored = False
         if isinstance(raw, QByteArray):
@@ -519,6 +645,7 @@ class DockManager(QObject):
 
     def clear_persisted(self) -> None:
         self._settings.remove(_KEY_STATE)
+        self._settings.remove(_KEY_VERSION)
         self._settings.remove(_KEY_MODE)
         self._settings.remove(_KEY_VISIBLE)
         self._settings.remove(_KEY_ORDER)

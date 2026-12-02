@@ -63,7 +63,6 @@ from atreeviewer.ui.facade import (  # noqa: E402
     missing_representation_keys, representation_items, representation_space,
     render_triples, reset_boundary_shape_note, satisfies_facade, supports_async_load,
 )
-from atreeviewer.ui.hierarchy_outline import BADGE_ROLE  # noqa: E402
 from atreeviewer.ui.main_window import (  # noqa: E402
     DEFAULT_HEIGHT, DEFAULT_WIDTH, LOAD_AWAIT_MS, MainWindow,
 )
@@ -1405,17 +1404,26 @@ class TestRealAssetLaunch(unittest.TestCase):
 
     def test_open_path_populates_the_panels(self):
         info = self.launch(["--load", _ASSET])
-        snap = info["window"].snapshot()
+        window = info["window"]
+        snap = window.snapshot()
         self.assertEqual(snap["path"].replace("\\", "/"), _ASSET.replace("\\", "/"))
-        self.assertGreater(len(snap["render_items"]), 0, snap["status"])
+        # Ruling 10.42: a load populates the tree, it does not decide what is on the frame.
+        self.assertEqual(list(snap["render_items"]), [], snap["status"])
         self.assertTrue(snap["selected_nodes"], snap["status"])
         outline = self.window.hierarchy_tab()
         self.assertIsNotNone(outline)
         self.assertGreater(int(outline.scene_stats()["rows"]), 1)
         self.assertEqual(self.window.last_error(), "")
         self.assertEqual(info["error"], "")
-        self.assertEqual(snap["viewport"]["items"], len(snap["render_items"]))
-        self.assertGreaterEqual(snap["viewport"]["items"], 1)
+        self.assertEqual(snap["viewport"]["items"], 0, snap["viewport"])
+        # An empty start is a rule rather than a broken path: asking for the frame fills it,
+        # and the viewport's own item count follows the same list.
+        outline.draw_everything()
+        _pump(4)
+        drawn = window.snapshot()["render_items"]
+        self.assertTrue(drawn, window.snapshot()["status"])
+        self.assertEqual(window.snapshot()["viewport"]["items"], len(drawn))
+        self.assertGreaterEqual(len(drawn), 1, drawn)
 
     def test_bad_path_is_reported_and_the_window_still_works(self):
         info = self.launch(["--load", "Z:/missing.atree"])
@@ -1476,6 +1484,9 @@ class TestRealAssetLaunch(unittest.TestCase):
         if len(picked) < 2:
             picked = [node for node, _cluster, _kind in chosen[:2]]
         window.set_selected_nodes(picked)
+        # Ruling 10.42 keeps selecting and drawing apart, so the accumulation this case is
+        # about has to be asked for; the frame the next lines read is the drawn set.
+        window.hierarchy_tab().draw_selection()
         _pump(4)
         items = window.viewport_tab().render_items()
         self.assertEqual([int(item[0]) for item in items], picked, items)
@@ -1569,10 +1580,12 @@ class TestRealAssetLaunch(unittest.TestCase):
 
         Ruling 10.36 moved the draw list behind the session's own ``render_items`` door, so
         the outliner no longer consults the representation boundary to decide what to draw;
-        the read that does consult it is the row's representation list, reached from the
-        badge menu.  The case therefore drives both routes and expects different answers on
-        each: a violation is reported where the UI asks, and only the degraded per node
-        rebuild -- a session with no draw list door -- is allowed to come back empty.
+        the read that does consult it is the row's representation list, reached from the row's
+        context menu (ruling 10.42 took the badge out of the row).  Selection is not drawing
+        either, so this case has to ask for the frame explicitly.  The case therefore drives
+        both routes and expects different answers on each: a violation is reported where the UI
+        asks, and only the degraded per node rebuild -- a session with no draw list door -- is
+        allowed to come back empty.
         """
         info = self.launch(["--load", _ASSET])
         session = controller_target(info["window"].controller)
@@ -1591,13 +1604,14 @@ class TestRealAssetLaunch(unittest.TestCase):
         try:
             self.assertGreaterEqual(len(nodes), 3, nodes)
             window.set_selected_nodes(nodes[:2])
+            window.hierarchy_tab().draw_selection()
             _pump(3)
             # Survived first, because that is the phase 2 symptom: no exception escaped
             # the selection path, and the window is still there to be read.
             self.assertFalse(window.is_disposed())
             # A tuple cannot corrupt the draw list, because the UI no longer assembles it
-            # from representation replies: the selected nodes still draw, with the cluster
-            # the controller chose for them rather than one the UI worked out.
+            # from representation replies: the drawn nodes still reach the frame, with the
+            # cluster the controller chose for them rather than one the UI worked out.
             drawn = window.viewport_tab().render_items()
             self.assertEqual(sorted(int(item[0]) for item in drawn),
                              sorted(nodes[:2]), drawn)
@@ -1610,7 +1624,7 @@ class TestRealAssetLaunch(unittest.TestCase):
             self.assertTrue(target, nodes[:1])
             row = int(target[0])
             asked = int(view.model.node_at(row))
-            menu = view.build_badge_menu(row)
+            menu = view.build_representation_menu(row)
             note = boundary_shape_note()
             self.assertIn("CONTRACT 10.1", note, window.snapshot().get("boundary"))
             self.assertIn("tuple", note, note)
@@ -2399,7 +2413,7 @@ class TestAsyncLoad(unittest.TestCase):
         badge = ""
         reps: list = []
         if view is not None and focused >= 0:
-            badge = str(view.model.text(focused, BADGE_ROLE) or "")
+            badge = view.model.badge(focused)
             reps = [[str(rep.get("kind") or ""), int(rep.get("cluster", -1))]
                     for rep in view.representations_of(focused)]
         draw = [] if outline is None else outline.render_items()
@@ -2419,7 +2433,7 @@ class TestAsyncLoad(unittest.TestCase):
             "draw_list": [list(item) for item in draw],
             "bundle_source": str(stats.get("source") or ""),
             "bundle_note": str(stats.get("note") or ""),
-            "hidden_rows": int(stats.get("hidden", 0)),
+            "drawn_rows": int(stats.get("drawn", -1)),
             "visible_rows": int(stats.get("visible", -1)),
             "material_rows": len(rows),
             "material_names": sorted(str(row.get("name", "")) for row in rows

@@ -97,8 +97,8 @@ DATA_LINES = (
     "describe",
     "describe 0",
     "nodes",
-    "node hidden",
-    "node hide 0",
+    "node drawn",
+    "node draw 0",
     "representations 0",
     "select 0",
     "unselect 0",
@@ -522,6 +522,9 @@ class EmptySessionWireTest(unittest.TestCase):
                 "render %d %d %s" % (STARTUP_WIDTH, STARTUP_HEIGHT, cls.png_b),
                 "load %s" % synthetic(),
                 "select 0",
+                # Ruling 10.42: the selection alone leaves the frame empty, so the geometry
+                # claim below has to ask for the node by name.
+                "node draw 0",
                 "render 96 64 %s" % cls.png_c,
                 "info",
                 "nodes 2",
