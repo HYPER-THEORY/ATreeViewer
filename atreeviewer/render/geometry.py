@@ -831,7 +831,9 @@ class GeometryCache:
                 voxel_buffer = device.create_buffer(
                     label="atree-voxels-%s" % getattr(geo, "cluster", -1),
                     size=max(16, int(records.nbytes)),
-                    usage=wgpu_buffer_usage("STORAGE", "COPY_DST"),
+                    # COPY_SRC because the compute backend copies these records into the
+                    # per texture set block its single dispatch reads.
+                    usage=wgpu_buffer_usage("STORAGE", "COPY_DST", "COPY_SRC"),
                 )
                 device.queue.write_buffer(voxel_buffer, 0, records.tobytes())
                 self._stats["voxel_bytes"] = (

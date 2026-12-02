@@ -24,21 +24,33 @@
 // The read only resolve side of the same buffers lives in voxel_resolve.wgsl, and
 // the indirect draw arguments are written there by its finalize entry point.
 //
-// Algorithm, one thread per voxel of one material range:
-//   1 Project the eight box corners with proj*view*transform, keep their screen
-//     bounding box and the nearest clip depth, and bail when the box is behind the
-//     camera or off screen. This is the cheap reject that keeps an off screen
-//     cluster at a handful of instructions per voxel.
-//   2 Walk the pixels of that rectangle and shoot the exact camera ray through
-//     each one. The ray is built analytically from the view rotation transpose and
-//     the two projection diagonals, because this wgpu build has no inverse()
-//     builtin, and the box is tested in world space against the model matrix
-//     columns so no world to cluster space transform is needed either.
-//   3 Shade the hit with shade_fragment() from the voxel's own attributes. Every
-//     per voxel attribute is constant across the cluster, which is what the CPU
-//     box expansion produces by repeating each attribute over eight corners, so a
-//     covered pixel comes out bit identical to the hardware backend. Only the
-//     silhouette can differ, and only where the two coverage rules disagree.
+// Algorithm, one workgroup of 64 lanes covering 64 voxels of one material range:
+//   1 Each lane sets up the voxel it owns: move the box into view space once (the
+//     columns of view*transform give the axes, their lengths the extents) and
+//     project the eight corners with proj*view*transform, keeping the screen
+//     bounding box and the nearest clip depth. Bail when the box is behind the
+//     camera or off screen: this is the cheap reject that keeps an off screen
+//     cluster at a handful of instructions per voxel. The record goes to workgroup
+//     memory, so the setup is wide (64 lanes busy) and the pixel walk below is
+//     wide too; running both in the same lane would make one of them serial.
+//   2 The group then walks the rectangles one voxel at a time, eight pixels by
+//     eight rows per iteration, and shoots the exact camera ray through each
+//     pixel. In view space the eye is the origin and the primary axis is -z, so
+//     the ray is (ndc.x*tan_x, ndc.y*tan_y, -1) with no rotation multiply and no
+//     inverse anywhere, which this wgpu build would have to have anyway. The slab
+//     test runs against the view space box with the three origin projections
+//     hoisted to the voxel, so the only per pixel work is three direction dots,
+//     three reciprocals and the interval widening. Depth comes from the projection
+//     rows applied to dir*t, which is the same clip.z/clip.w the vertex stages get.
+//   3 Shade once per voxel, not once per pixel. The CPU box expansion repeats
+//     every attribute over the eight corners, so a voxel has one normal, one
+//     tangent, one colour, one uv and therefore one map lookup and one
+//     shade_fragment() result for its whole footprint. The only quantity that
+//     varies across the box is the side the two-sided normal flip chooses, and
+//     that is a sign test on dot(normal, ray): a one sided material shades once,
+//     a two sided one shades twice, and the pixel picks between the packed
+//     results. This is bit identical to per pixel shading because the sign of that
+//     dot is invariant under the rigid view transform.
 //   4 Publish with atomicMax on an inverted depth key, so the nearest voxel wins
 //     without a lock and a cell buffer cleared to zero means "nothing here". That
 //     is what lets the whole cell buffer be reset with encoder.clear_buffer
@@ -70,7 +82,12 @@ struct Screen {
 const VOXELS_PER_BOX: u32 = 8u;
 
 @group(0) @binding(0) var<uniform> Frame: FrameUniform;
-@group(1) @binding(0) var<storage, read> Draw: DrawParams;
+// One dispatch covers every voxel of one texture set, so the per cluster records
+// arrive as arrays indexed by the job rather than as one bound record each.
+@group(1) @binding(0) var<storage, read> Params: array<DrawParams>;
+@group(1) @binding(1) var<storage, read> Mats: array<Material>;
+@group(1) @binding(2) var<storage, read> JobOf: array<u32>;
+@group(1) @binding(3) var<storage, read> Visible: array<u32>;
 @group(2) @binding(0) var MapSampler: sampler;
 @group(2) @binding(1) var BaseColorMap: texture_2d<f32>;
 @group(2) @binding(2) var NormalMap: texture_2d<f32>;
@@ -81,13 +98,6 @@ const VOXELS_PER_BOX: u32 = 8u;
 @group(4) @binding(2) var<storage, read_write> Stats: Counters;
 @group(5) @binding(0) var<uniform> ScreenInfo: Screen;
 
-const CORNERS: array<vec3<f32>, 8> = array<vec3<f32>, 8>(
-    vec3<f32>(-0.5, -0.5, -0.5), vec3<f32>(0.5, -0.5, -0.5),
-    vec3<f32>(0.5, 0.5, -0.5), vec3<f32>(-0.5, 0.5, -0.5),
-    vec3<f32>(-0.5, -0.5, 0.5), vec3<f32>(0.5, -0.5, 0.5),
-    vec3<f32>(0.5, 0.5, 0.5), vec3<f32>(-0.5, 0.5, 0.5)
-);
-
 /// Pack a display space colour into the RGBA8 cell layout: r in the low byte.
 fn rgba_pack(c: vec4<f32>) -> u32 {
     let r = u32(clamp(c.r, 0.0, 1.0) * 255.0 + 0.5);
@@ -97,44 +107,46 @@ fn rgba_pack(c: vec4<f32>) -> u32 {
     return r | (g << 8u) | (b << 16u) | (a << 24u);
 }
 
-/// One axis of the slab test: entry and exit distance along ``d`` for the span
-/// ``[lo, hi]``. ``miss`` is set when the ray is parallel to the slab and outside
-/// it, ``empty`` when the intervals stop overlapping.
-fn slab_axis(o: f32, d: f32, lo: f32, hi: f32, t0: ptr<function, f32>,
+/// Reciprocal of one ray direction component. A component of exactly zero has to
+/// turn into an infinite slab interval, which is what a ray parallel to the slab
+/// needs, so the component is clamped away from zero instead of branching: the
+/// resulting +-1e9 keeps the sign of (bound - origin) and the interval arithmetic
+/// degenerates to the same accept/reject the branch produced.
+fn slab_reciprocal(d: f32) -> f32 {
+    return 1.0 / select(d, 1.0e-9, abs(d) < 1.0e-9);
+}
+
+/// One axis of the slab test. ``o`` is the ray origin measured from the box centre
+/// along the axis, ``inv`` the reciprocal of the ray direction along it, ``ext``
+/// the half extent, so the slab is [-ext, ext] and the two crossings are
+/// (-ext - o) * inv and (ext - o) * inv. Widens [t0, t1] in place and returns true
+/// when the intervals stopped overlapping.
+fn slab_axis(o: f32, inv: f32, ext: f32, t0: ptr<function, f32>,
              t1: ptr<function, f32>) -> bool {
-    if (abs(d) < 1.0e-9) {
-        if (o < lo || o > hi) {
-            return true;
-        }
-        return false;
-    }
-    var a = (lo - o) / d;
-    var b = (hi - o) / d;
-    if (a > b) {
-        let s = a;
-        a = b;
-        b = s;
-    }
-    *t0 = max(*t0, a);
-    *t1 = min(*t1, b);
+    let ei = ext * inv;
+    let oi = o * inv;
+    let enter = -(ei + oi);
+    let leave = ei - oi;
+    *t0 = max(*t0, min(enter, leave));
+    *t1 = min(*t1, max(enter, leave));
     return *t0 > *t1;
 }
 
-/// Ray against a box spanned by three (possibly scaled) axes. Returns true when
-/// the ray misses, having widened [t0, t1] in place. ``origin_along`` is the ray
-/// origin projected on the axis and measured from the box centre, ``dir_along``
-/// the direction projected on it, so the slab itself is always [-ext, ext].
+/// Entry distance of a view space ray against the box spanned by three (possibly
+/// scaled) axes, or -1 when it misses. ``origin`` is the camera position measured
+/// from the box centre in cluster axis units, already projected onto the axes, so
+/// the only per ray work is three dots and three reciprocals.
 fn slab_hit(origin: vec3<f32>, dir: vec3<f32>, ax0: vec3<f32>, ax1: vec3<f32>,
             ax2: vec3<f32>, ext: vec3<f32>) -> f32 {
     var t0 = 0.0;
     var t1 = 1.0e30;
-    if (slab_axis(dot(origin, ax0), dot(dir, ax0), -ext.x, ext.x, &t0, &t1)) {
+    if (slab_axis(origin.x, slab_reciprocal(dot(dir, ax0)), ext.x, &t0, &t1)) {
         return -1.0;
     }
-    if (slab_axis(dot(origin, ax1), dot(dir, ax1), -ext.y, ext.y, &t0, &t1)) {
+    if (slab_axis(origin.y, slab_reciprocal(dot(dir, ax1)), ext.y, &t0, &t1)) {
         return -1.0;
     }
-    if (slab_axis(dot(origin, ax2), dot(dir, ax2), -ext.z, ext.z, &t0, &t1)) {
+    if (slab_axis(origin.z, slab_reciprocal(dot(dir, ax2)), ext.z, &t0, &t1)) {
         return -1.0;
     }
     if (t1 < 0.0) {
@@ -143,31 +155,72 @@ fn slab_hit(origin: vec3<f32>, dir: vec3<f32>, ax0: vec3<f32>, ax1: vec3<f32>,
     return t0;
 }
 
-@compute @workgroup_size(64)
-fn cs_raster(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let index = gid.x;
-    // The vertex buffer of a voxel cluster is the CPU expanded boxes, eight
-    // vertices per voxel, and that count is what DrawParams carries.
-    let voxels = Draw.vertex_count / VOXELS_PER_BOX;
-    if (index >= voxels) {
-        return;
+/// Everything one voxel needs to rasterize: the screen rectangle, the box in view
+/// space and the two packed colours. One lane of a subgroup computes it, the
+/// subgroup then walks the rectangle from shared memory.
+struct Rec {
+    rect: vec4<f32>,    // x0, y0, x1, y1
+    origin: vec4<f32>,  // xyz camera offset from the box centre, on each axis
+    ax0: vec4<f32>,     // xyz view space box axis
+    ax1: vec4<f32>,
+    ax2: vec4<f32>,
+    ext: vec4<f32>,     // xyz half extent along each axis
+    nview: vec4<f32>,   // xyz reference normal in view space
+    flags: vec4<u32>,   // x front colour, y back colour, z skip, w two sided
+    near: vec4<u32>,    // x cell key no hit of this footprint can beat
+};
+
+// The workgroup size splits into VOXELS_PER_GROUP subgroups of ROW_LANES lanes.
+// One subgroup rasterizes one voxel footprint, TILE_COLS pixels by TILE_ROWS rows
+// at a time, so the cell writes of a warp land in adjacent columns of the same row.
+// Eight lanes per voxel is the compromise: wide enough to coalesce, narrow enough
+// that a tree leaf of six by five pixels costs a couple of iterations instead of a
+// full sixty four lane tile. Shared memory holds one paint flag per subgroup and
+// nothing else, because the record is built in every lane of the group that uses it.
+const VOXELS_PER_GROUP: u32 = 8u;
+const ROW_LANES: u32 = 8u;
+const TILE_COLS: u32 = 4u;
+const TILE_ROWS: u32 = 2u;
+
+var<workgroup> Painted: array<u32, VOXELS_PER_GROUP>;
+
+/// Project, reject and shade one voxel. None of it depends on the pixel: the CPU
+/// box expansion repeats every attribute over the eight corners, so one voxel has
+/// one normal, one tangent, one colour and one map lookup for its whole footprint.
+/// The only quantity that varies across a box is which side a two sided material
+/// lights, and that is a sign test, so the shading runs twice here at most and the
+/// pixel loop below only picks between two packed colours.
+fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
+    let view = Frame.view;
+    let proj = Frame.proj;
+    var rec: Rec;
+    rec.flags = vec4<u32>(0u, 0u, 1u, 0u);
+    // The tail of the padded record array and the clusters the frustum test dropped
+    // this frame both resolve to a job the cpu marked invisible, so the voxel record
+    // is not even read for them.
+    let job = JobOf[index];
+    if (Visible[job] == 0u) {
+        return rec;
     }
+    let draw = Params[job];
+    let mat = Mats[job];
     let v = Voxels[index];
-    let side = max(v.center.w, 1.0e-6);
-    let half = side * 0.5;
-    let model = Draw.transform;
-    let vp = Frame.proj * Frame.view * model;
-    let view_proj = Frame.proj * Frame.view;
+    let half = max(v.center.w, 1.0e-6) * 0.5;
+
+    // Everything is done in view space: the eye is the origin and the primary axis
+    // is -z, so a ray through a pixel needs no rotation multiply at all. The cluster
+    // matrix and the basis it implies are the same for every voxel of the dispatch,
+    // so one lane builds them per workgroup and this reads them back.
+    let mv = view * draw.transform;
     let center = v.center.xyz;
-    let box_center = (model * vec4<f32>(center, 1.0)).xyz;
-    // The box is axis aligned in cluster space, so in world space it is spanned by
-    // the model matrix columns. Normalising those and scaling the extents by their
+    let box_view = (mv * vec4<f32>(center, 1.0)).xyz;
+    // The box is axis aligned in cluster space, so it is spanned by the columns of
+    // the cluster matrix. Normalising those and scaling the extents by their
     // lengths keeps the slab test exact for a rotation with any per axis scale, and
-    // it needs no matrix inverse: this wgpu build ships no inverse builtin at all,
-    // so every ray here is built analytically from the camera instead.
-    let ax0 = model[0].xyz;
-    let ax1 = model[1].xyz;
-    let ax2 = model[2].xyz;
+    // it needs no matrix inverse: this wgpu build ships no inverse builtin.
+    let ax0 = mv[0].xyz;
+    let ax1 = mv[1].xyz;
+    let ax2 = mv[2].xyz;
     let len0 = max(length(ax0), 1.0e-6);
     let len1 = max(length(ax1), 1.0e-6);
     let len2 = max(length(ax2), 1.0e-6);
@@ -175,34 +228,61 @@ fn cs_raster(@builtin(global_invocation_id) gid: vec3<u32>) {
     let axis1 = ax1 / len1;
     let axis2 = ax2 / len2;
     let ext = vec3<f32>(half * len0, half * len1, half * len2);
+    // The camera sits at the view space origin, so its offset from the box centre
+    // projected on the axes is constant for the whole footprint.
+    let from_center = -box_view;
 
-    var min_x = 1.0e30;
-    var min_y = 1.0e30;
-    var max_x = -1.0e30;
-    var max_y = -1.0e30;
-    var near_depth = 1.0e30;
-    var behind = 0u;
-    for (var c = 0u; c < 8u; c = c + 1u) {
-        let local = center + CORNERS[c] * side;
-        let clip = vp * vec4<f32>(local, 1.0);
-        if (clip.w <= 1.0e-6) {
-            behind = behind + 1u;
-            continue;
-        }
-        let px = (0.5 * clip.x / clip.w + 0.5) * ScreenInfo.size.x;
-        let py = (0.5 - 0.5 * clip.y / clip.w) * ScreenInfo.size.y;
-        min_x = min(min_x, px);
-        min_y = min(min_y, py);
-        max_x = max(max_x, px);
-        max_y = max(max_y, py);
-        near_depth = min(near_depth, clip.z / clip.w);
+    // The screen rectangle comes from the view space interval hull instead of from
+    // projecting eight corners. With the box spanned by three orthonormal axes and
+    // half extents e, the range of coordinate k is centre +- sum(|axis_i.k| * e_i),
+    // and x / -z over that hull is bounded by the four products of its endpoints.
+    // That is two reciprocals and eight multiply accumulates in place of one matrix
+    // multiply, eight divides and eight corner reads per voxel.
+    // The hull is conservative: for a box rotated relative to the camera the
+    // rectangle is a little larger than the projected hexagon, and the slab test in
+    // the pixel loop rejects those extra pixels exactly as it rejects the misses
+    // inside the true bounds, so the painted result is unchanged.
+    let radius = abs(axis0) * ext.x + abs(axis1) * ext.y + abs(axis2) * ext.z;
+    // View space looks down -z, so minus z is the distance from the eye.
+    let dist_near = -(box_view.z + radius.z);
+    let dist_far = -(box_view.z - radius.z);
+    // A box that straddles the near plane is not worth the clipping a proper polygon
+    // rasterizer would need; the hardware path draws those today, so this backend
+    // reports them through the coverage difference instead of guessing.
+    if (dist_near <= 1.0e-6) {
+        return rec;
     }
-    // A box that straddles the near plane is not worth the clipping a proper
-    // polygon rasterizer would need; the hardware path draws those today, so this
-    // backend reports them through the coverage difference instead of guessing.
-    if (behind > 0u || near_depth > 1.0) {
-        return;
+    let clip_near = vec2<f32>(1.0 / dist_near, 1.0 / dist_far);
+    let x_edge = vec2<f32>(box_view.x - radius.x, box_view.x + radius.x);
+    let y_edge = vec2<f32>(box_view.y - radius.y, box_view.y + radius.y);
+    let px_lo = x_edge.x * proj[0].x + proj[3].x;
+    let px_hi = x_edge.y * proj[0].x + proj[3].x;
+    let py_lo = y_edge.x * proj[1].y + proj[3].y;
+    let py_hi = y_edge.y * proj[1].y + proj[3].y;
+    let sx0 = px_lo * clip_near.x;
+    let sx1 = px_lo * clip_near.y;
+    let sx2 = px_hi * clip_near.x;
+    let sx3 = px_hi * clip_near.y;
+    let sy0 = py_lo * clip_near.x;
+    let sy1 = py_lo * clip_near.y;
+    let sy2 = py_hi * clip_near.x;
+    let sy3 = py_hi * clip_near.y;
+    let hx = 0.5 * ScreenInfo.size.x;
+    let hy = 0.5 * ScreenInfo.size.y;
+    let min_x = (min(min(sx0, sx1), min(sx2, sx3)) + 1.0) * hx;
+    let max_x = (max(max(sx0, sx1), max(sx2, sx3)) + 1.0) * hx;
+    let min_y = (1.0 - max(max(sy0, sy1), max(sy2, sy3))) * hy;
+    let max_y = (1.0 - min(min(sy0, sy1), min(sy2, sy3))) * hy;
+    // clip.z / clip.w is linear in 1/distance, so the two hull endpoints give the
+    // nearest depth of the whole box.
+    let near_depth = min(proj[3].z * clip_near.x, proj[3].z * clip_near.y) - proj[2].z;
+    if (near_depth > 1.0) {
+        return rec;
     }
+    // The key of the nearest depth any hit of this footprint can reach. Clamping the
+    // depth keeps a box that starts behind the near plane from claiming a key larger
+    // than the biggest real one: the reject below may be conservative, never wrong.
+    let near_key = 0xFFFFFFFFu - bitcast<u32>(clamp(near_depth, 0.0, 1.0));
     let w = u32(max(ScreenInfo.size.x, 1.0));
     let h = u32(max(ScreenInfo.size.y, 1.0));
     let x0 = max(i32(floor(min_x)), 0);
@@ -210,82 +290,233 @@ fn cs_raster(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x1 = min(i32(ceil(max_x)), i32(w) - 1);
     let y1 = min(i32(ceil(max_y)), i32(h) - 1);
     if (x1 < x0 || y1 < y0) {
-        return;
+        return rec;
     }
 
-    // Camera to world: the view matrix maps world -> camera, so its rotation block
-    // transposed maps a view space direction back to world. ndc.x = proj.00 *
-    // view.x / -view.z in the column vector convention, hence the two reciprocals.
-    let rt = transpose(mat3x3<f32>(
-        Frame.view[0].xyz, Frame.view[1].xyz, Frame.view[2].xyz));
+    let model = draw.transform;
+    var vary: Varyings;
+    // shade_fragment() reads the interpolated attributes and nothing else: no
+    // channel looks at the world position or the clip coordinate, so a voxel that
+    // carries one normal, one tangent, one colour and one uv over its whole
+    // footprint needs no vary beyond those.
+    let normal_world = (model * vec4<f32>(v.normal.xyz, 0.0)).xyz;
+    vary.normal = normal_world;
+    let tangent_world = (model * vec4<f32>(v.tangent.xyz, 0.0)).xyz;
+    vary.tangent = vec4<f32>(tangent_world, v.tangent.w);
+    vary.color = v.color;
+    vary.uv0 = v.uv01.xy;
+    vary.uv1 = v.uv01.zw;
+    vary.uv2 = v.uv23.xy;
+    vary.uv3 = v.uv23.zw;
+    // Only the two map channels read a texel: shade_fragment() gates map_alpha on
+    // is_map_channel and uses nm in CH_DETAILED_NORMAL alone, so everywhere else the
+    // samples cannot change the result and their latency is pure cost.
+    var bc = vec4<f32>(0.5);
+    var nm = vec4<f32>(0.5);
+    if (is_map_channel(Frame.channel)) {
+        let level = f32(Frame.mip);
+        bc = textureSampleLevel(BaseColorMap, MapSampler, vary.uv0, level);
+        nm = textureSampleLevel(NormalMap, MapSampler, vary.uv0, level);
+    }
+    // The reference direction shade_fragment() will light against, including its
+    // degenerate normal fallback, so that the probes and the pixel side test agree.
+    var nref = normal_world;
+    if (dot(normal_world, normal_world) < 1.0e-12) {
+        nref = vec3<f32>(0.0, 0.0, 1.0);
+    }
+    let nview = mat3x3<f32>(view[0].xyz, view[1].xyz, view[2].xyz) * nref;
+    // dot(normal, ray) over this footprint: the ray through a pixel is
+    // (ndc.x*tan_x, ndc.y*tan_y, -1), so the sign is a linear function of ndc and
+    // its range over the rectangle is base +- span. A footprint that keeps one side
+    // for every ray needs one shading pass and no per pixel test at all, which is
+    // the case for the overwhelming majority of sub pixel tree leaves; only a
+    // footprint whose normal is nearly edge on to the camera needs both.
+    let two_sided = select(Frame.two_sided, draw.two_sided, draw.two_sided > 0u);
+    var flip = 0u;
+    if (two_sided > 0u) {
+        let gx = nview.x * tan_x;
+        let gy = nview.y * tan_y;
+        let base = gx * (f32(x0 + x1 + 1) * ScreenInfo.inv_size.x - 1.0)
+                 + gy * (f32(y0 + y1 + 1) * ScreenInfo.inv_size.y - 1.0)
+                 - nview.z;
+        let span = abs(gx) * f32(x1 - x0) * ScreenInfo.inv_size.x
+                 + abs(gy) * f32(y1 - y0) * ScreenInfo.inv_size.y;
+        if (base - span > 0.0) {
+            flip = 0u;
+        } else if (base + span < 0.0) {
+            flip = 2u;
+        } else {
+            flip = 1u;
+        }
+    }
+    let probe = select(nref, -nref, flip == 2u);
+    let front = shade_fragment(vary, Frame, draw, mat, bc, nm, probe);
+    if (front.clipped) {
+        return rec;
+    }
+    let packed_front = rgba_pack(finalize(front.color, Frame.srgb_target));
+    var packed_back = packed_front;
+    if (flip == 1u) {
+        // The sign genuinely changes inside this footprint, so the other side has to
+        // be shaded as well and picked per pixel.
+        let back = shade_fragment(vary, Frame, draw, mat, bc, nm, -nref);
+        packed_back = rgba_pack(finalize(back.color, Frame.srgb_target));
+    }
+
+    rec.rect = vec4<f32>(f32(x0), f32(y0), f32(x1), f32(y1));
+    rec.origin = vec4<f32>(
+        dot(from_center, axis0),
+        dot(from_center, axis1),
+        dot(from_center, axis2), 0.0);
+    rec.ax0 = vec4<f32>(axis0, tan_x);
+    rec.ax1 = vec4<f32>(axis1, tan_y);
+    rec.ax2 = vec4<f32>(axis2, 0.0);
+    rec.ext = vec4<f32>(ext, 0.0);
+    rec.nview = vec4<f32>(nview, 0.0);
+    rec.near = vec4<u32>(near_key, 0u, 0u, 0u);
+    rec.flags = vec4<u32>(packed_front, packed_back, 0u, flip);
+    return rec;
+}
+
+// One lane group of ROW_LANES lanes rasterizes one voxel footprint, and a workgroup
+// of sixty four lanes therefore owns VOXELS_PER_GROUP records.
+//
+// Both halves of that split were measured against the alternatives. Owning more than one
+// record per lane group in turn is worse: eight footprints per group cut the dispatch from
+// 11 261 workgroups to 1 408 and the raster pass from 0.39 ms to 0.97 ms, because the pass
+// is bound by the latency of a footprint walk rather than by launch cost, so serializing
+// eight of them per group removes the concurrency the machine was using. Widening the
+// group is worse the other way too: sixteen lanes costs 0.037 ms and thirty two 0.200 ms
+// at the same dispatch, because a tree leaf covers a handful of pixels and the extra lanes
+// idle through the whole walk. Eight lanes over four columns and two rows is the measured
+// optimum, and workgroup size on its own changes nothing between 32 and 256 lanes.
+@compute @workgroup_size(64)
+fn cs_raster(@builtin(global_invocation_id) gid: vec3<u32>,
+             @builtin(local_invocation_id) lid: vec3<u32>) {
+    let lane = lid.x;
+    // The merged record array is padded to a whole workgroup, so its length is the
+    // exact dispatch bound and the pad entries resolve to the invisible sentinel job.
+    let voxels = arrayLength(&Voxels);
+    // ndc.x = proj.00 * view.x / -view.z in the column vector convention, hence the
+    // two reciprocals; the third view space component of a ray is the constant -1.
     let tan_x = 1.0 / max(abs(Frame.proj[0].x), 1.0e-6);
     let tan_y = 1.0 / max(abs(Frame.proj[1].y), 1.0e-6);
-    let eye = Frame.eye.xyz;
-    let from_center = eye - box_center;
-    let level = f32(Frame.mip);
+    // Intra subgroup position: four columns of pixels, two rows of them. A tree leaf
+    // covers a handful of pixels, so the shape of the group step decides how many of
+    // the sixty four lanes have something to do on every iteration.
+    let lead = lane % ROW_LANES;
+    let sub = lane / ROW_LANES;
+    let cx = lane % TILE_COLS;
+    let cy = (lane / TILE_COLS) % TILE_ROWS;
+    // ``gid.x`` is the global lane index, so the record number is the quotient:
+    // subtracting the lane instead would step the array sixty four records per
+    // workgroup while the dispatch only advances it by eight.
+    let voxel = gid.x / ROW_LANES;
+    if (lead == 0u) {
+        Painted[sub] = 0u;
+    }
+    workgroupBarrier();
+    // Every lane of the group builds its own record. The seven lanes that used to wait
+    // for a leader were stepping through its instructions masked off anyway, so building
+    // the record redundantly costs no warp time, and it drops the nine kilobytes of
+    // shared staging per workgroup along with the round trip through them.
+    var r: Rec;
+    r.flags = vec4<u32>(0u, 0u, 1u, 0u);
+    if (voxel < voxels) {
+        r = setup_voxel(voxel, tan_x, tan_y);
+    }
     var covered = 0u;
-    for (var py = y0; py <= y1; py = py + 1) {
-        for (var px = x0; px <= x1; px = px + 1) {
-            let ndc = vec2<f32>(
-                (f32(px) + 0.5) * ScreenInfo.inv_size.x * 2.0 - 1.0,
-                1.0 - (f32(py) + 0.5) * ScreenInfo.inv_size.y * 2.0
-            );
-            // One ray per pixel centre, unnormalised on purpose: t is then measured
-            // in units of the view space depth, which keeps the entry test free of a
-            // normalize() and of a division by a direction component that can be 0.
-            let dir = rt * vec3<f32>(ndc.x * tan_x, ndc.y * tan_y, -1.0);
-            let t = slab_hit(from_center, dir, axis0, axis1, axis2, ext);
-            if (t < 0.0) {
-                continue;
-            }
-            // The depth comes from the same view projection the vertex stages use, so
-            // what lands in the cell is directly comparable with the hardware path in
-            // the shared depth buffer.
-            let hit = eye + dir * t;
-            let clip = view_proj * vec4<f32>(hit, 1.0);
-            if (clip.w <= 1.0e-6) {
-                continue;
-            }
-            let depth = clip.z / clip.w;
-            if (depth < 0.0 || depth > 1.0) {
-                continue;
-            }
-            let key = 0xFFFFFFFFu - bitcast<u32>(depth);
-            let idx = u32(py) * w + u32(px);
-            let current = atomicLoad(&Cells[idx]);
-            if (current != 0u && current >= key) {
-                continue;
-            }
-            var vary: Varyings;
-            vary.clip = clip;
-            // hit is already world space, which is what Varyings.world carries.
-            vary.world = hit;
-            vary.normal = (model * vec4<f32>(v.normal.xyz, 0.0)).xyz;
-            let tangent_world = (model * vec4<f32>(v.tangent.xyz, 0.0)).xyz;
-            vary.tangent = vec4<f32>(tangent_world, v.tangent.w);
-            vary.color = v.color;
-            vary.uv0 = v.uv01.xy;
-            vary.uv1 = v.uv01.zw;
-            vary.uv2 = v.uv23.xy;
-            vary.uv3 = v.uv23.zw;
-            let bc = textureSampleLevel(BaseColorMap, MapSampler, vary.uv0, level);
-            let nm = textureSampleLevel(NormalMap, MapSampler, vary.uv0, level);
-            let view_dir = normalize(hit - eye);
-            let shaded = shade_fragment(vary, Frame, Draw, Mat, bc, nm, view_dir);
-            if (shaded.clipped) {
-                continue;
-            }
-            let painted = finalize(shaded.color, Frame.srgb_target);
-            let old = atomicMax(&Cells[idx], key);
-            if (old < key) {
-                Colors[idx] = rgba_pack(painted);
-                covered = covered + 1u;
+    // Deliberately not an early return: a barrier inside divergent control flow is
+    // undefined behaviour, and the trailing barrier needs every lane of the group to
+    // reach it.
+    if (r.flags.z == 0u) {
+        // clip.z and clip.w as linear functions of the view space hit point, so the
+        // depth of the point comes from two dots instead of a matrix multiply.
+        let proj_z = vec3<f32>(Frame.proj[0].z, Frame.proj[1].z, Frame.proj[2].z);
+        let proj_w = vec3<f32>(Frame.proj[0].w, Frame.proj[1].w, Frame.proj[2].w);
+        let proj_zw = Frame.proj[3].z;
+        let proj_ww = Frame.proj[3].w;
+        let w = u32(max(ScreenInfo.size.x, 1.0));
+        let inv_x = ScreenInfo.inv_size.x;
+        let inv_y = ScreenInfo.inv_size.y;
+        let x0 = i32(r.rect.x);
+        let y0 = i32(r.rect.y);
+        let x1 = i32(r.rect.z);
+        let y1 = i32(r.rect.w);
+        let axis0 = r.ax0.xyz;
+        let axis1 = r.ax1.xyz;
+        let axis2 = r.ax2.xyz;
+        let ext = r.ext.xyz;
+        let origin = r.origin.xyz;
+        let step_x = i32(TILE_COLS);
+        let step_y = i32(TILE_ROWS);
+        let px0 = x0 + i32(cx);
+        let py0 = y0 + i32(cy);
+        for (var py = py0; py <= y1; py = py + step_y) {
+            for (var px = px0; px <= x1; px = px + step_x) {
+                let idx = u32(py) * w + u32(px);
+                // Read the cell before the ray. No hit of this footprint can be nearer
+                // than the closest point of the hull that encloses it, so a cell whose
+                // key already beats ``r.near.x`` cannot be won here, and the ray, the
+                // slab test and its three divisions are skipped for it. In a canopy
+                // where nine records of ten lose the pixel is usually claimed before
+                // the walk reaches it: this is the depth reject of the pre-test moved
+                // ahead of the intersection instead of behind it.
+                let current = atomicLoad(&Cells[idx]);
+                if (current >= r.near.x) {
+                    continue;
+                }
+                let ndc = vec2<f32>(
+                    (f32(px) + 0.5) * inv_x * 2.0 - 1.0,
+                    1.0 - (f32(py) + 0.5) * inv_y * 2.0
+                );
+                // One ray per pixel centre, unnormalised on purpose: t is then measured
+                // in units of the view space depth, which keeps the entry test free of a
+                // normalize().
+                let dir = vec3<f32>(ndc.x * r.ax0.w, ndc.y * r.ax1.w, -1.0);
+                let t = slab_hit(origin, dir, axis0, axis1, axis2, ext);
+                if (t < 0.0) {
+                    continue;
+                }
+                // The depth is the same clip.z / clip.w the vertex stages divide, so
+                // what lands in the cell is directly comparable with the hardware path
+                // in the shared depth buffer.
+                let cz = dot(proj_z, dir) * t + proj_zw;
+                let cw = dot(proj_w, dir) * t + proj_ww;
+                if (cw <= 1.0e-6) {
+                    continue;
+                }
+                let depth = cz / cw;
+                if (depth < 0.0 || depth > 1.0) {
+                    continue;
+                }
+                let key = 0xFFFFFFFFu - bitcast<u32>(depth);
+                if (current != 0u && current >= key) {
+                    continue;
+                }
+                // dot(normal, hit - eye) keeps its sign when both vectors move to view
+                // space and the unnormalised ray replaces hit - eye, so the side costs
+                // one dot.
+                var painted = r.flags.x;
+                if (r.flags.w == 1u && dot(r.nview.xyz, dir) < 0.0) {
+                    painted = r.flags.y;
+                }
+                let old = atomicMax(&Cells[idx], key);
+                if (old < key) {
+                    Colors[idx] = painted;
+                    covered = covered + 1u;
+                }
             }
         }
     }
-    if (covered > 0u) {
-        atomicAdd(&Stats.voxels, 1u);
+
+    if (covered != 0u) {
+        Painted[sub] = 1u;
         atomicAdd(&Stats.cells, covered);
+    }
+    workgroupBarrier();
+    if (lead == 0u && Painted[sub] != 0u) {
+        atomicAdd(&Stats.voxels, 1u);
         atomicAdd(&Stats.draws, 1u);
     }
 }

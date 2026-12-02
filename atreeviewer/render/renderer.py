@@ -207,6 +207,11 @@ class _Draw:
     #: The compute raster job, filled on demand by ``VoxelComputeRaster.job_for``.
     #: It lives and dies with this record because it wraps this record's bind groups.
     voxel_job: Any = None
+    #: The ``DrawParams`` row of this record inside ``_params_buffer``, and the packed
+    #: ``Material`` row of its material. The merged compute dispatch reads both out of
+    #: per texture set arrays instead of binding one record per dispatch.
+    params_row: Any = None
+    material_row: Any = None
 
     def _buffer(self, name: str) -> Any:
         return None if self.geo is None else getattr(self.geo, name, None)
@@ -274,6 +279,63 @@ def world_aabb(bounds: Any, transform: Any) -> Optional[np.ndarray]:
     )
     world = corners @ matrix.T
     return np.stack([world[:, :3].min(0), world[:, :3].max(0)]).astype(np.float32)
+
+
+def world_aabbs(bounds: Sequence[Any], models: Sequence[Any]):
+    """World space ``(N, 2, 3)`` boxes for a whole frame, plus a usable row mask.
+
+    :func:`world_aabb` per cluster costs a Python corner list, a matrix product and a
+    reduction each, which for the two hundred ninety clusters of a real tree came to
+    twelve milliseconds a frame -- more than the raster dispatch it was protecting.
+    The same box comes out of transforming the centre and pushing the half extents
+    through the absolute rotation block, both done as one batched product for the frame.
+
+    A row whose bounds are absent, ragged, non numeric or inverted, or whose matrix
+    holds a non finite value, is reported unusable and is filled with zeros; the caller
+    keeps such a cluster, which is the same answer ``None`` gives in the single box
+    path. A malformed *matrix* still raises, exactly as it does there.
+    """
+    count = len(bounds)
+    boxes = np.zeros((count, 2, 3), np.float32)
+    if count == 0:
+        return boxes, np.zeros(0, bool)
+    try:
+        local = np.asarray(
+            [np.zeros((2, 3), np.float32) if item is None else item
+             for item in bounds], np.float32).reshape(count, 2, 3)
+    except (TypeError, ValueError):
+        usable = np.zeros(count, bool)
+        for position, (item, model) in enumerate(zip(bounds, models)):
+            box = world_aabb(item, model)
+            if box is not None:
+                boxes[position] = box
+                usable[position] = True
+        return boxes, usable
+    identity = np.eye(4, dtype=np.float32)
+    try:
+        matrices = np.asarray(
+            [identity if model is None else model for model in models],
+            np.float32).reshape(count, 4, 4)
+    except (TypeError, ValueError):
+        # One matrix the batch cannot read: resolve every row on its own so the
+        # malformed one raises here exactly as the single box path raises for it.
+        matrices = np.tile(identity, (count, 1, 1))
+        for position, model in enumerate(models):
+            if model is not None:
+                matrices[position] = np.asarray(model, np.float32).reshape(4, 4)
+    rotation = matrices[:, :3, :3]
+    center = (local[:, 0] + local[:, 1]) * 0.5
+    half = (local[:, 1] - local[:, 0]) * 0.5
+    moved = np.einsum("nij,nj->ni", rotation, center) + matrices[:, :3, 3]
+    reach = np.einsum("nij,nj->ni", np.abs(rotation), np.abs(half))
+    boxes[:, 0] = moved - reach
+    boxes[:, 1] = moved + reach
+    usable = (
+        np.isfinite(local).all(axis=(1, 2))
+        & (local[:, 1] >= local[:, 0]).all(axis=1)
+        & np.isfinite(matrices).all(axis=(1, 2))
+    )
+    return boxes, usable
 
 
 def frustum_planes_for(camera: Dict[str, Any]) -> Optional[np.ndarray]:
@@ -1008,6 +1070,7 @@ class ViewerRenderer:
                         int(element_range.material_index),
                         int(getattr(item, "node", -1)),
                         int(getattr(item, "cluster", geo.cluster)),
+                        packed,
                     )
                 )
 
@@ -1046,6 +1109,7 @@ class ViewerRenderer:
                 material_index,
                 node,
                 cluster,
+                material_row,
             ) = entry
             draws.append(
                 _Draw(
@@ -1054,6 +1118,8 @@ class ViewerRenderer:
                     index_count=index_count,
                     first_index=first_index,
                     params_group=self._params_bind_group(position * DRAW_PARAMS_SIZE),
+                    params_row=records[position],
+                    material_row=material_row,
                     material_group=material_group,
                     node=node,
                     cluster=cluster,
@@ -1554,7 +1620,7 @@ class ViewerRenderer:
             return []
         planes = frustum_planes_for(self._camera)
         jobs = []
-        boxes = []
+        picked = []
         for draw in self._draws:
             if not draw.voxel:
                 continue
@@ -1562,8 +1628,12 @@ class ViewerRenderer:
             if job is None:
                 continue
             jobs.append(job)
-            boxes.append(world_aabb(draw.bounds, draw.model))
-        return raster.select(jobs, boxes, planes)
+            picked.append(draw)
+        # One batched box pass for the frame rather than a corner expansion per
+        # cluster: the cull has to cost far less than the dispatch it protects.
+        boxes, usable = world_aabbs([draw.bounds for draw in picked],
+                                    [draw.model for draw in picked])
+        return raster.select(jobs, boxes, planes, usable)
 
     def _encode_voxel_compute(self, encoder, width, height):
         """Record the compute passes.

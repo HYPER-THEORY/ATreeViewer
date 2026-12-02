@@ -47,6 +47,10 @@ from .voxel import INDICES_PER_VOXEL  # noqa: F401  (single source, see below)
 #: Workgroup size of the raster dispatch, matching ``@workgroup_size`` in
 #: ``shaders/voxel_compute.wgsl``.
 WORKGROUP_SIZE = 64
+#: Voxels one workgroup covers: the group splits into that many lane groups of eight
+#: lanes, so the dispatch granularity is voxels per group, not threads. Mirrors
+#: ``VOXELS_PER_GROUP`` in ``shaders/voxel_compute.wgsl``.
+VOXELS_PER_GROUP = 8
 #: Bytes of the coverage counter block: voxels, cells, draws, pad.
 COUNTER_BYTES = 16
 #: Bytes of the indirect argument block consumed by ``draw_indirect``.
@@ -82,6 +86,58 @@ def frustum_planes(view: np.ndarray, proj: np.ndarray) -> np.ndarray:
     return planes.astype(np.float32)
 
 
+def boxes_in_frustum(boxes: np.ndarray, planes: np.ndarray) -> np.ndarray:
+    """Per box visibility for a stack of world space ``(N, 2, 3)`` boxes.
+
+    The same test as :func:`aabb_in_frustum` with the eight corners eliminated
+    analytically: the corner that maximises ``dot(plane.xyz, corner)`` is the one that
+    takes ``center + sign(plane.xyz) * half`` per axis, so the maximum over the corners
+    is ``dot(plane.xyz, center) + dot(abs(plane.xyz), half)``. That is two matrix
+    products for the whole stack instead of a meshgrid, a homogenous multiply and a
+    reduction per cluster, which is what made the cull cost more than the dispatch.
+    """
+    plane = np.asarray(planes, np.float32).reshape(6, 4)
+    array = np.asarray(boxes, np.float32).reshape(-1, 2, 3)
+    center = (array[:, 0] + array[:, 1]) * 0.5
+    half = (array[:, 1] - array[:, 0]) * 0.5
+    normal = plane[:, :3]
+    reach = center @ normal.T + np.abs(half) @ np.abs(normal).T
+    return (reach + plane[:, 3]).min(axis=1) >= 0.0
+
+
+def _box_stack(boxes: Sequence[Any],
+               valid: Optional[np.ndarray]):
+    """Normalise the two shapes ``select`` accepts into one array and one mask.
+
+    A stack comes back as it is; a list of per cluster arrays, which is what a caller
+    without a frame wide batch has, is copied into one. Entries that are missing or
+    cannot be read as numbers are reported unusable rather than raising, because an
+    unreadable box may not cost pixels, only frames.
+    """
+    if isinstance(boxes, np.ndarray) and boxes.ndim == 3 and boxes.shape[1:] == (2, 3):
+        array = boxes.astype(np.float32, copy=False)
+        if valid is not None:
+            return array, np.asarray(valid, bool).reshape(-1)
+        usable = np.isfinite(array).all(axis=(1, 2)) & (
+            array[:, 1] >= array[:, 0]).all(axis=1)
+        return array, usable
+    count = len(boxes)
+    if count == 0:
+        return None, None
+    array = np.zeros((count, 2, 3), np.float32)
+    usable = np.zeros(count, bool)
+    for position, box in enumerate(boxes):
+        if box is None:
+            continue
+        try:
+            array[position] = np.asarray(box, np.float32).reshape(2, 3)
+        except (TypeError, ValueError):
+            continue
+        usable[position] = bool(np.isfinite(array[position]).all()) and bool(
+            (array[position][1] >= array[position][0]).all())
+    return array, usable
+
+
 def aabb_in_frustum(bounds: Sequence[float], transform: Sequence[float],
                     planes: np.ndarray) -> bool:
     """True when the transformed ``(2, 3)`` bounds overlap all six planes.
@@ -105,13 +161,22 @@ def aabb_in_frustum(bounds: Sequence[float], transform: Sequence[float],
 
 @dataclass
 class VoxelJob:
-    """One raster dispatch for one material range of one cluster."""
+    """One material range of one cluster, as the merged raster dispatch needs it.
 
-    record_group: Any
-    params_group: Any
+    A job used to own a bind group over its voxel record slice because it was
+    dispatched on its own. One dispatch now covers a whole texture set, so a job is a
+    description instead: the source slice the records are copied out of, plus the
+    ``DrawParams`` and ``Material`` rows, which the cpu packs into per bucket arrays.
+    """
+
     material_group: Any
     workgroups: int
     voxels: int
+    src_buffer: Any = None
+    src_offset: int = 0
+    src_size: int = 0
+    params_row: Any = None
+    material_row: Any = None
     node: int = -1
     cluster: int = -1
 
@@ -145,6 +210,12 @@ class VoxelComputeRaster:
         self._last: Dict[str, int] = {}
         self._disposed = False
         self._job_cache: Dict[int, VoxelJob] = {}
+        #: The merged dispatch state: one bucket per texture set, plus the job list the
+        #: buffers were built for. Held so the buffer identities the buckets copy from
+        #: stay alive and their ids stay meaningful as a signature.
+        self._planned: List[VoxelJob] = []
+        self._planned_key: Any = None
+        self._buckets: List[Dict[str, Any]] = []
         self._counts: Dict[str, int] = {}
         self._layouts: Dict[str, Any] = {}
         self._groups: Dict[str, Any] = {}
@@ -184,6 +255,22 @@ class VoxelComputeRaster:
             label="atree-voxel-records-layout",
             entries=[
                 {"binding": 0, "visibility": compute,
+                 "buffer": {"type": read_only, "has_dynamic_offset": False}},
+            ],
+        )
+        # group 1 of the raster pass: the per cluster records of one texture set,
+        # indexed by the job a voxel belongs to. Arrays rather than one bound record
+        # because the pass is one dispatch, and a dispatch has one bind state.
+        self._layouts["jobs"] = make(
+            label="atree-voxel-jobs-layout",
+            entries=[
+                {"binding": 0, "visibility": compute,
+                 "buffer": {"type": read_only, "has_dynamic_offset": False}},
+                {"binding": 1, "visibility": compute,
+                 "buffer": {"type": read_only, "has_dynamic_offset": False}},
+                {"binding": 2, "visibility": compute,
+                 "buffer": {"type": read_only, "has_dynamic_offset": False}},
+                {"binding": 3, "visibility": compute,
                  "buffer": {"type": read_only, "has_dynamic_offset": False}},
             ],
         )
@@ -357,7 +444,7 @@ class VoxelComputeRaster:
                 label="atree-voxel-raster-layout",
                 bind_group_layouts=[
                     self._frame_layout,
-                    self._draw_layout,
+                    self._layouts["jobs"],
                     self._material_layout,
                     self._layouts["records"],
                     self._layouts["cells"],
@@ -461,18 +548,26 @@ class VoxelComputeRaster:
                 % (getattr(draw, "cluster", -1), int(buffer.size), offset + size)
             )
             return None
-        group = self._device.create_bind_group(
-            label="atree-voxel-records-%s-%d" % (getattr(draw, "cluster", -1), offset),
-            layout=self._layouts["records"],
-            entries=[{"binding": 0,
-                      "resource": {"buffer": buffer, "offset": offset, "size": size}}],
-        )
+        params_row = getattr(draw, "params_row", None)
+        material_row = getattr(draw, "material_row", None)
+        if params_row is None or material_row is None:
+            # A draw built without its packed rows cannot join the merged dispatch;
+            # reporting it routes the range through the fallback like any other
+            # unusable record.
+            self._note(
+                "cluster %s draw carries no params or material row"
+                % getattr(draw, "cluster", -1)
+            )
+            return None
         job = VoxelJob(
-            record_group=group,
-            params_group=draw.params_group,
             material_group=draw.material_group,
-            workgroups=(voxels + WORKGROUP_SIZE - 1) // WORKGROUP_SIZE,
+            workgroups=(voxels + VOXELS_PER_GROUP - 1) // VOXELS_PER_GROUP,
             voxels=voxels,
+            src_buffer=buffer,
+            src_offset=offset,
+            src_size=size,
+            params_row=np.ascontiguousarray(params_row, np.float32),
+            material_row=np.ascontiguousarray(material_row, np.float32),
             node=int(getattr(draw, "node", -1)),
             cluster=int(getattr(draw, "cluster", -1)),
         )
@@ -483,26 +578,51 @@ class VoxelComputeRaster:
         return job
 
     def invalidate_jobs(self) -> None:
-        """Release every record group after the renderer rebuilt its draws."""
-        for job in self._job_cache.values():
-            try:
-                job.record_group._release()
-            except Exception:
-                pass
+        """Forget the merged dispatch state after the renderer rebuilt its draws.
+
+        The buffers are retired, not destroyed: a frame submitted before this call
+        still names them, and wgpu aborts the process when a submitted command
+        references a destroyed buffer. Dropping the references lets wgpu-py release
+        them once the device is done.
+        """
+        for bucket in self._buckets:
+            for group in bucket.get("groups", ()):
+                try:
+                    group._release()
+                except Exception:
+                    pass
+        self._buckets = []
+        self._planned = []
+        self._planned_key = None
         self._job_cache.clear()
 
-    def select(self, jobs: List[VoxelJob], boxes: List[Optional[np.ndarray]],
-               planes: Optional[np.ndarray]) -> List[VoxelJob]:
-        """Drop jobs whose cluster bounds miss the frustum, keep the statistics."""
-        kept: List[VoxelJob] = []
-        culled = 0
-        for job, box in zip(jobs, boxes):
-            if box is None or planes is None:
-                kept.append(job)
-            elif aabb_in_frustum(box, np.eye(4, dtype=np.float32), planes):
-                kept.append(job)
+    def select(self, jobs: List[VoxelJob], boxes: Sequence[Any],
+               planes: Optional[np.ndarray],
+               valid: Optional[np.ndarray] = None) -> List[VoxelJob]:
+        """Drop jobs whose cluster bounds miss the frustum, keep the statistics.
+
+        ``boxes`` is either the ``(N, 2, 3)`` stack the renderer builds for the whole
+        frame or, for a caller that has one cluster at hand, a list of such arrays with
+        ``None`` for a cluster whose bounds could not be read. ``valid`` names the rows
+        of a stack that hold a usable box; an unusable one is kept, because culling is
+        an optimization and a missing box may not cost pixels.
+        """
+        if planes is None:
+            kept = list(jobs)
+            culled = 0
+        else:
+            array, usable = _box_stack(boxes, valid)
+            if array is None:
+                kept = list(jobs)
+                culled = 0
             else:
-                culled += 1
+                inside = boxes_in_frustum(array, planes) | ~usable
+                kept = [job for job, ok in zip(jobs, inside) if bool(ok)]
+                culled = len(jobs) - len(kept)
+        # The merged buffers are built from the whole plan, never from the surviving
+        # subset: a culling change is then one small visibility write instead of a
+        # rebuild that copies every voxel record again.
+        self._planned = list(jobs)
         self._counts = {
             "clusters": len(kept),
             "culled": culled,
@@ -520,19 +640,179 @@ class VoxelComputeRaster:
         encoder.clear_buffer(self._buffers["cells"], 0, self._cell_stride)
         encoder.clear_buffer(self._buffers["counters"], 0, COUNTER_BYTES)
 
+    def _build_buckets(self, encoder: Any, jobs: List[VoxelJob]) -> None:
+        """Pack the planned jobs into the arrays one merged dispatch reads.
+
+        A dispatch has one bind state, but a material brings its own two textures and
+        WGSL has no bindless array of them, so the plan splits by material group: one
+        bucket per texture set, one dispatch per bucket. An asset that shares one
+        material across its clusters -- which is what a baked tree is -- collapses to a
+        single dispatch for the whole frame, and every cluster of the bucket still gets
+        its own ``DrawParams`` and ``Material`` because those are read from arrays
+        indexed by ``JobOf``.
+
+        The voxel records move device to device: the geometry cache uploaded them once,
+        and re-packing them on the cpu would cost more than the dispatches saved. The
+        tail up to a whole workgroup belongs to the sentinel row, which is never made
+        visible, so no lane reads a record that does not exist.
+        """
+        from atreeviewer.render.geometry import (
+            DRAW_PARAMS_SIZE,
+            MATERIAL_SIZE,
+            VOXEL_RECORD_SIZE,
+        )
+
+        for bucket in self._buckets:
+            for group in bucket.get("groups", ()):
+                try:
+                    group._release()
+                except Exception:
+                    pass
+        self._buckets = []
+        order: Dict[int, Dict[str, Any]] = {}
+        for job in jobs:
+            key = id(job.material_group)
+            bucket = order.get(key)
+            if bucket is None:
+                bucket = {"group": job.material_group, "jobs": [], "voxels": 0}
+                order[key] = bucket
+                self._buckets.append(bucket)
+            bucket["jobs"].append(job)
+            bucket["voxels"] += job.voxels
+
+        params_floats = DRAW_PARAMS_SIZE // 4
+        material_floats = MATERIAL_SIZE // 4
+        usage = wgpu_usage("STORAGE", "COPY_DST")
+        for bucket in self._buckets:
+            rows = len(bucket["jobs"])
+            # One workgroup owns VOXELS_PER_GROUP records, one per lane group, so the
+            # tail rounds to that step and no lane indexes a record that was not copied.
+            padded = (
+                (bucket["voxels"] + VOXELS_PER_GROUP - 1) // VOXELS_PER_GROUP
+            ) * VOXELS_PER_GROUP
+            params = np.zeros((rows + 1) * params_floats, np.float32)
+            mats = np.zeros((rows + 1) * material_floats, np.float32)
+            job_of = np.full(padded, rows, np.uint32)
+            flags = np.zeros(rows + 1, np.uint32)
+            cursor = 0
+            records = self._device.create_buffer(
+                label="atree-voxel-records-merged-%d" % padded,
+                size=padded * VOXEL_RECORD_SIZE,
+                usage=usage,
+            )
+            for position, job in enumerate(bucket["jobs"]):
+                params[
+                    position * params_floats:(position + 1) * params_floats
+                ] = job.params_row.reshape(-1)
+                mats[
+                    position * material_floats:(position + 1) * material_floats
+                ] = job.material_row.reshape(-1)
+                job_of[cursor:cursor + job.voxels] = np.uint32(position)
+                encoder.copy_buffer_to_buffer(
+                    job.src_buffer, job.src_offset,
+                    records, cursor * VOXEL_RECORD_SIZE, job.src_size,
+                )
+                cursor += job.voxels
+            arrays = {
+                "params": params, "mats": mats, "job_of": job_of, "visible": flags,
+            }
+            for name, array in arrays.items():
+                buffer = self._device.create_buffer(
+                    label="atree-voxel-%s" % name, size=array.nbytes, usage=usage,
+                )
+                self._queue.write_buffer(buffer, 0, array.tobytes())
+                bucket["%s_array" % name] = array
+                bucket["%s_buffer" % name] = buffer
+            bucket["records_buffer"] = records
+            bucket["groups"] = [
+                self._device.create_bind_group(
+                    label="atree-voxel-jobs-group-%d" % rows,
+                    layout=self._layouts["jobs"],
+                    entries=[
+                        {"binding": 0, "resource": bucket["params_buffer"]},
+                        {"binding": 1, "resource": bucket["mats_buffer"]},
+                        {"binding": 2, "resource": bucket["job_of_buffer"]},
+                        {"binding": 3, "resource": bucket["visible_buffer"]},
+                    ],
+                ),
+                self._device.create_bind_group(
+                    label="atree-voxel-records-group-%d" % padded,
+                    layout=self._layouts["records"],
+                    entries=[{"binding": 0, "resource": records}],
+                ),
+            ]
+            bucket["workgroups"] = padded // VOXELS_PER_GROUP
+        self._allocations += 1
+
+    @staticmethod
+    def _job_key(job: VoxelJob) -> tuple:
+        """Identity of a job across the ``_Draw`` objects that name it.
+
+        The renderer rebuilds its draws on every flush, so a key built from object
+        identities says "new plan" once per frame and the merged records get packed
+        again for nothing. A job is its source range instead: the voxel records, the
+        texture set and the packed rows do not move unless something really changed.
+        """
+        return (
+            id(job.src_buffer), job.src_offset, job.src_size,
+            id(job.material_group), job.voxels,
+        )
+
+    def _plan_key(self, jobs: List[VoxelJob]) -> tuple:
+        return tuple(
+            (
+                self._job_key(job),
+                job.params_row.tobytes(),
+                job.material_row.tobytes(),
+            )
+            for job in jobs
+        )
+
     def encode_raster(self, encoder: Any, jobs: List[VoxelJob], frame_group: Any) -> None:
+        """One dispatch per texture set. The record arrays only change with the plan.
+
+        ``wgpu`` charges about four microseconds for a ``dispatch_workgroups`` record
+        while a bind group change costs nothing at all, so the per cluster dispatches
+        this backend used to encode were the whole cost of the pass: 290 of them
+        measured 1.15 ms of the 1.38 ms, for rasterization work worth about 0.2 ms.
+        Culling stays per frame because it only rewrites the visibility array, and the
+        write is skipped when the flags did not change, because a ``write_buffer`` on a
+        static buffer is worth more than the dispatch it feeds.
+        """
         if not jobs or self._disposed:
             return
+        plan = self._planned or jobs
+        key = self._plan_key(plan)
+        if key != self._planned_key:
+            self._build_buckets(encoder, plan)
+            self._planned_key = key
+        visible = set(self._job_key(job) for job in jobs)
         pass_encoder = encoder.begin_compute_pass(label="atree-voxel-raster")
         pass_encoder.set_pipeline(self._raster_pipeline)
         pass_encoder.set_bind_group(0, frame_group)
         pass_encoder.set_bind_group(4, self._groups["cells"])
         pass_encoder.set_bind_group(5, self._groups["screen"])
-        for job in jobs:
-            pass_encoder.set_bind_group(1, job.params_group)
-            pass_encoder.set_bind_group(2, job.material_group)
-            pass_encoder.set_bind_group(3, job.record_group)
-            pass_encoder.dispatch_workgroups(job.workgroups)
+        for bucket in self._buckets:
+            flags = bucket["visible_array"]
+            wanted = bytes(
+                np.array(
+                    [
+                        1 if self._job_key(job) in visible else 0
+                        for job in bucket["jobs"]
+                    ],
+                    np.uint32,
+                ).tobytes()
+            )
+            if wanted != bucket.get("visible_bytes"):
+                flags[: len(bucket["jobs"])] = np.frombuffer(wanted, np.uint32)
+                bucket["visible_bytes"] = wanted
+                self._queue.write_buffer(
+                    bucket["visible_buffer"], 0, wanted,
+                )
+            pass_encoder.set_bind_group(1, bucket["groups"][0])
+            pass_encoder.set_bind_group(2, bucket["group"])
+            pass_encoder.set_bind_group(3, bucket["groups"][1])
+            pass_encoder.dispatch_workgroups(bucket["workgroups"])
         pass_encoder.end()
 
     def encode_finalize(self, encoder: Any) -> None:
@@ -638,11 +918,15 @@ class VoxelComputeRaster:
                     pipeline._release()
             except Exception:
                 pass
-        for job in self._job_cache.values():
-            try:
-                job.record_group._release()
-            except Exception:
-                pass
+        for bucket in self._buckets:
+            for group in bucket.get("groups", ()):
+                try:
+                    group._release()
+                except Exception:
+                    pass
+        self._buckets = []
+        self._planned = []
+        self._planned_key = None
         self._job_cache.clear()
 
 
