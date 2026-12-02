@@ -60,10 +60,14 @@ compared baseline entry and a ruled frame.  The ``QWidget.grab()`` of the host i
 compared like any other subset shot, and :meth:`Capture.empty_gradient_pair` additionally takes
 the frame from the tab's own pixel readback at the startup size and again after each resize in
 :data:`Capture.EMPTY_RESIZE_SIZES`, because a widget grab is not frame evidence on its own.  Each
-of those is graded row by row against requirement 4.3's endpoints (:data:`GRADIENT_TOP` over
-:data:`GRADIENT_BOTTOM`), the way ``tests/test_render_devices.py`` asserts a gradient frame: a
-gradient passes, a uniform frame fails, and a frame the product did not publish fails with its own
-refusal line in the detail.  There is deliberately no ``blocked`` state in that rule any more -- it
+of those is graded row by row against :mod:`atreeviewer.render.background`, the camera-anchored
+band model CONTRACT.md 10.35 makes the single truth for requirement 4.3's ramp, the way
+``tests/test_render_channels.py`` and ``tests/harness.py`` assert a gradient frame: a gradient
+passes, a uniform frame fails, and a frame the product did not publish fails with its own refusal
+line in the detail.  The two colours the requirement quotes stay in the rule as the level-pose
+answer (:data:`GRADIENT_TOP` over :data:`GRADIENT_BOTTOM`), not as what every pose must show: the
+shipped startup camera looks down, so the band slides and the top row reads darker than
+``#bdc3c7``.  There is deliberately no ``blocked`` state in that rule any more -- it
 was the shape this file accepted from a build whose empty session had no frame source, 10.22 ruled
 that build out, and a gate that reports a defect as a footnote is a dead gate (10.23).
 
@@ -346,6 +350,24 @@ def row_profile(path: str) -> dict:
     span = float(sum(abs(means[0][c] - means[2][c]) for c in range(3)) / 3.0)
     return {"size": [width, height], "top": list(means[0]), "middle": list(means[1]),
             "bottom": list(means[2]), "span": round(span, 2), "method": method}
+
+
+def level_band_rows(height: int) -> list:
+    """Requirement 4.3's ramp for a *level* view, row by row, top row first.
+
+    The pure-Python twin of ``atreeviewer.render.background.expected_rows(height)`` with no
+    camera, used when the render layer cannot be imported.  It is the byte table the
+    requirement quotes -- ``#bdc3c7`` over ``#2c3e50`` -- and CONTRACT.md 10.35 keeps it as
+    the level-view answer of the world-up band model.
+    """
+    height = max(1, int(height))
+    rows = []
+    for index in range(height):
+        value = 0.5 + 0.5 * (1.0 - (2.0 * index + 1.0) / float(height))
+        rows.append([int(round(GRADIENT_BOTTOM[channel]
+                               + (GRADIENT_TOP[channel] - GRADIENT_BOTTOM[channel]) * value))
+                     for channel in range(3)])
+    return rows
 
 
 def hud_readout_geometry(widget) -> dict:
@@ -947,6 +969,32 @@ def _label_elision(widget, texts, width: int = 0) -> dict:
     return out
 
 
+def hud_channel_namer(tab):
+    """The corner widget that spells the active channel id out loud.
+
+    CONTRACT.md 10.36's HUD rebuild moved the channel picker into
+    :class:`OverlayControls` and dropped the overlay's own CHANNEL line, so
+    ``tab.channel_combo`` -- the alias onto that row -- is the widget a person reads
+    the channel from.  The retired label stays the fallback: a tree that still has it
+    is measured against it, and a tree with neither answers ``None`` so the gate says
+    so instead of passing on nothing.
+    """
+    combo = getattr(tab, "channel_combo", None)
+    if combo is not None:
+        return combo
+    return getattr(getattr(tab, "overlay", None), "channel_label", None)
+
+
+def hud_shown_text(widget) -> str:
+    """Whatever a combo or a label currently prints, without guessing at the class."""
+    if widget is None:
+        return ""
+    reader = getattr(widget, "currentText", None)
+    if not callable(reader):
+        reader = getattr(widget, "text", None)
+    return "" if not callable(reader) else str(reader() or "")
+
+
 def _overlay_clips_text(overlay) -> dict:
     """Whether the HUD box is wide enough for the strings it just painted.
 
@@ -1052,7 +1100,10 @@ class Capture:
             "withdrawn_shots": [], "withdrawn_refused": [],
             "gradient_rule": {"top": list(GRADIENT_TOP), "bottom": list(GRADIENT_BOTTOM),
                               "channel_tolerance": GRADIENT_CHANNEL_TOLERANCE,
-                              "min_span": GRADIENT_MIN_SPAN},
+                              "min_span": GRADIENT_MIN_SPAN,
+                              "endpoints_at": "the level pose (CONTRACT.md 10.35); a captured "
+                                              "frame is graded row by row against "
+                                              "atreeviewer.render.background for its own camera"},
             "seen": [], "archived": 0, "compared": 0, "failed": 0, "missing": 0,
             "masked": 0, "results": {}, "shots": [],
         }
@@ -1825,37 +1876,105 @@ class Capture:
     #: size cannot show whether a *size change* re-arms the frame ask.
     EMPTY_RESIZE_SIZES = ((760, 520), (1040, 700))
 
-    def gradient_verdict(self, path: str) -> dict:
-        """Judge one captured frame against requirement 4.3's endpoints.
+    def band_expectation(self, height: int, width: int = 0) -> dict:
+        """The rows the product's own band model predicts for the camera in play.
 
-        Returns ``{ok, state, detail, profile}``.  ``state`` is ``gradient`` when the frame is
-        the background the requirement names, ``flat`` when top and bottom are the same colour
-        (the black rectangle CONTRACT.md 10.20 was written against, whatever colour it is), and
-        ``wrong`` when the frame varies but does not run between the two named endpoints.  This
-        is the rule, not a photograph: an archive of a broken build cannot satisfy it.
+        ``atreeviewer.render.background`` is the single CPU truth for requirement 4.3's ramp
+        and CONTRACT.md 10.35 anchors it to world up, so the answer depends on the pose: the
+        shipped startup camera looks down ``core.camera.DEFAULT_PITCH`` (0.45 rad) and the band
+        slides until the ground colour fills the lower half of the frame.  The matrices are the
+        ones the session renders with -- the camera's own ``view_matrix()`` and dev2's
+        ``camera_util.perspective()`` for the frustum the controller reports -- so nothing here
+        re-derives camera math.  ``tests/harness.py`` and ``tests/test_render_channels.py``
+        grade rendered frames the same way.
+
+        Returns ``{rows, source, pose}``; ``rows`` is the level ramp when the render layer, the
+        camera or a matrix cannot be reached, and ``source`` says which happened.
+        """
+        height = max(1, int(height))
+        pose = _plain(self.camera_state()) or {}
+        fallback = {"rows": level_band_rows(height), "source": "level view", "pose": pose}
+        try:
+            from atreeviewer.render import background
+            from atreeviewer.render import camera_util
+            import numpy as np
+        except Exception as exc:
+            fallback["source"] = "level view: no render layer (%s)" % type(exc).__name__
+            return fallback
+        camera = getattr(self.session(), "camera", None)
+        builder = getattr(camera, "view_matrix", None)
+        if not callable(builder):
+            fallback["source"] = ("level view: the session camera answers no view_matrix() (%s)"
+                                  % type(camera).__name__)
+            return fallback
+        try:
+            aspect = (float(width) / float(height) if int(width) > 0
+                      else float(pose.get("aspect") or 1.0))
+            view = np.asarray(builder(), np.float64)
+            proj = np.asarray(camera_util.perspective(
+                float(pose.get("fov_deg", 50.0)), aspect,
+                float(pose.get("near", 0.01)), float(pose.get("far", 1000.0))), np.float64)
+            rows = background.expected_rows(height, view, proj)
+            rows = [[int(value) for value in row] for row in rows]
+        except Exception as exc:
+            fallback["source"] = "level view: band model said %s: %s" % (
+                type(exc).__name__, _ascii(str(exc))[:80])
+            return fallback
+        return {"rows": rows, "source": "session camera", "pose": pose}
+
+    def gradient_verdict(self, path: str) -> dict:
+        """Judge one captured frame against requirement 4.3, at the pose it was drawn from.
+
+        Returns ``{ok, state, detail, profile, band}``.  ``state`` is ``gradient`` when the frame
+        is the background the requirement names for this camera, ``flat`` when top and bottom are
+        the same colour (the black rectangle CONTRACT.md 10.20 was written against, whatever
+        colour it is), and ``wrong`` when the frame varies but does not follow the band.  The
+        wanted rows come from :meth:`band_expectation`, the product's own model, because 10.35
+        anchored the ramp to world up: at the shipped pitched pose the top row is not 4.3's
+        ``#bdc3c7``, and a rule that demanded it would fail a correct build.  What the rule keeps
+        holding is the byte table itself -- the model must still answer 4.3's two colours at the
+        level pose -- so repainting the endpoints is a failure here and not only in the render
+        tests.  This is the rule, not a photograph: an archive of a broken build cannot satisfy
+        it.
         """
         profile = row_profile(path)
         if profile.get("error"):
             return {"ok": False, "state": "unreadable", "detail": profile["error"]}
+        width, height = (int(profile["size"][0]), int(profile["size"][1]))
+        band = self.band_expectation(height, width)
+        rows = band["rows"]
+        sample = (1, max(1, height // 2), max(1, height - 2))
 
-        def near(row, want) -> bool:
-            return all(abs(int(row[index]) - int(want[index]))
-                       <= GRADIENT_CHANNEL_TOLERANCE for index in range(3))
+        def worst(row, want) -> int:
+            return max(abs(int(row[index]) - int(want[index])) for index in range(3))
 
-        top_ok = near(profile["top"], GRADIENT_TOP)
-        bottom_ok = near(profile["bottom"], GRADIENT_BOTTOM)
+        deltas = [worst(profile[key], rows[row])
+                  for key, row in (("top", sample[0]), ("middle", sample[1]),
+                                   ("bottom", sample[2]))]
+        rows_ok = bool(max(deltas) <= GRADIENT_CHANNEL_TOLERANCE)
         apart = float(profile["span"]) >= GRADIENT_MIN_SPAN
-        ok = bool(top_ok and bottom_ok and apart)
-        detail = ("top %r want %r, middle %r, bottom %r want %r, rows %.1f levels apart "
-                  "(min %.1f), %s, %s"
-                  % (profile["top"], list(GRADIENT_TOP), profile["middle"],
-                     profile["bottom"], list(GRADIENT_BOTTOM), profile["span"],
-                     GRADIENT_MIN_SPAN, profile["method"], _fwd(path)))
+        level = level_band_rows(height)
+        endpoints_ok = bool(level[0] == list(GRADIENT_TOP)
+                            and level[-1] == list(GRADIENT_BOTTOM))
+        ok = bool(rows_ok and apart and endpoints_ok)
+        detail = ("band from %s (pitch %s, yaw %s, fov %s): row %d got %r want %r, row %d got "
+                  "%r want %r, row %d got %r want %r (worst %d LSB, tol %d), rows %.1f levels "
+                  "apart (min %.1f), level pose %r over %r = 4.3 %r over %r, %s, %s"
+                  % (band["source"], band["pose"].get("pitch"), band["pose"].get("yaw"),
+                     band["pose"].get("fov_deg"), sample[0], profile["top"], rows[sample[0]],
+                     sample[1], profile["middle"], rows[sample[1]], sample[2],
+                     profile["bottom"], rows[sample[2]], max(deltas), GRADIENT_CHANNEL_TOLERANCE,
+                     profile["span"], GRADIENT_MIN_SPAN, level[0], level[-1],
+                     list(GRADIENT_TOP), list(GRADIENT_BOTTOM), profile["method"], _fwd(path)))
         state = ("gradient" if ok
                  else "flat" if not apart
                  else "wrong")
-        return {"ok": ok, "state": state, "top_ok": top_ok, "bottom_ok": bottom_ok,
-                "apart": apart, "profile": profile, "detail": detail}
+        return {"ok": ok, "state": state, "rows_ok": rows_ok, "apart": apart,
+                "endpoints_ok": endpoints_ok, "profile": profile, "band": {
+                    "source": band["source"], "pitch": band["pose"].get("pitch"),
+                    "worst_lsb": int(max(deltas)), "wanted": [rows[row] for row in sample],
+                    "level_top": level[0], "level_bottom": level[-1]},
+                "detail": detail}
 
     def empty_gradient_pair(self, tab) -> dict:
         """Capture the empty viewport from its own readback and rule on the gradient.
@@ -1864,10 +1983,16 @@ class Capture:
         operator asked for, then each entry of :data:`EMPTY_RESIZE_SIZES` after a programmatic
         ``resize()``.  CONTRACT.md 10.20 is about the *frame*, so the pixels come from the tab's own
         readback door (``capture_png``, the route step 11 uses for the exported image) rather than
-        from a photograph of the widget: the host grab on this desktop does reproduce the same rows
-        (measured: 2240x1206, top (189, 195, 199), bottom (44, 62, 80)), but a grab of a widget
-        holding a GPU surface is not something to build a requirement on.  The resize pair is what
-        proves the ask re-arms; the startup frame is what proves the ruling itself.
+        from a photograph of the widget: the host grab on this desktop does reproduce the same rows,
+        but a grab of a widget holding a GPU surface is not something to build a requirement on.
+        The resize pair is what proves the ask re-arms; the startup frame is what proves the ruling
+        itself.
+
+        The frame is taken from the pose the product starts a session in, and
+        :meth:`gradient_verdict` grades it against the band model for that pose, because since
+        10.35 the pose is what decides where requirement 4.3's two colours land.  Step 01 does
+        not move the camera: an empty session has no asset to drive a camera against, so a rule
+        that needed a levelled pose would be a rule about this tool rather than about the product.
 
         The verdict is one of three states, and they mean different things.  A graded frame is
         checked: a gradient passes, a uniform one fails, and a wrong one fails, because a fixed
@@ -1881,7 +2006,8 @@ class Capture:
         """
         original = [int(self.window.width()), int(self.window.height())]
         facts = {"sizes": [], "restored_to": original,
-                 "window_size_before": original}
+                 "window_size_before": original,
+                 "pose": _plain(self.camera_state())}
         shots = [("startup", original[0], original[1])]
         shots += [("resize", width, height) for width, height in self.EMPTY_RESIZE_SIZES]
         try:
@@ -1958,10 +2084,13 @@ class Capture:
                 "here as a blocked gate are compared against the archive in BASELINE_SUBSET.")
         self.data("empty_viewport_gradient", {
             "state": facts["gradient_state"],
+            "pose": {key: (facts.get("pose") or {}).get(key)
+                     for key in ("source", "pitch", "yaw", "distance", "fov_deg")},
             "frames": [{"kind": one["kind"], "size": one["window_size"],
                         "exists": bool(one.get("exists")),
                         "state": (one.get("gradient") or {}).get("state", "no frame"),
                         "ok": bool((one.get("gradient") or {}).get("ok")),
+                        "band": (one.get("gradient") or {}).get("band", {}),
                         "presented": one.get("presented_frames"),
                         "requests": one.get("frame_requests")}
                        for one in facts["sizes"]],
@@ -2870,6 +2999,7 @@ class Capture:
             delta = max(0, self.frames() - before) or self.ensure_frame()
             action = self.channel_action(name)
             hud = self.hud()
+            namer = hud_channel_namer(tab)
             entry = {"state": {
                 "channel": name, "via_menu": via_menu,
                 "menu_checked": bool(action.isChecked()) if action is not None else False,
@@ -2878,11 +3008,9 @@ class Capture:
                 "frame_ms": (hud.get("overlay") or {}).get("frame_ms"),
                 "presented": hud.get("presented"),
                 "overlay_text": hud.get("overlay_text"),
-                "overlay_channel_label": _label_elision(
-                    getattr(tab.overlay, "channel_label", None), [name]),
-                "overlay_shows_name": bool(name in str(
-                    getattr(getattr(tab.overlay, "channel_label", None),
-                            "text", lambda: "")())),
+                "hud_namer": _ascii(type(namer).__name__) if namer is not None else "none",
+                "overlay_channel_label": _label_elision(namer, [name]),
+                "overlay_shows_name": bool(name in hud_shown_text(namer)),
                 "switch_error": _ascii(tab.switch_error())}}
             self.shot("06_channel_%s" % name, self.host(), "widget",
                       "channel %s" % name, entry["state"], record=entry)
@@ -2927,8 +3055,9 @@ class Capture:
                    "too narrow for the box: %r; printed in full by neither the box "
                    "nor the label: %r (the overlay abbreviates an id longer than "
                    "StatusOverlay.CHANNEL_TEXT_WIDTH, so the shot cannot be read "
-                   "back from the HUD)"
-                   % (elided, shortened))
+                   "back from the HUD); namer door %r"
+                   % (elided, shortened,
+                      results[0].get("hud_namer") if results else "no frames"))
         self.check("06 the HUD budget covers the longest channel id",
                    bool(hud_limit.get("fits")),
                    "source %s, CHANNEL_TEXT_WIDTH %s, longest id %r (%s characters)"
