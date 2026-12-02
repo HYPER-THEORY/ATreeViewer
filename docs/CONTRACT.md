@@ -2190,7 +2190,8 @@ produces, which keeps the fragment free of divisions. `atreeviewer/render/backgr
 is the CPU twin of those three lines and its surface changed with the formula:
 `band_params` is gone, and `device_rows`, `device_columns`, `ray_basis`,
 `horizon_ndc_y`, `expected_t`, `expected_pixels` and `expected_rows` are what a gate
-reads now.
+reads now. 10.40 adds `dither_offsets` and `expected_bytes`, which is the byte map the
+picture actually holds and what a whole frame comparison should read.
 
 ### The reference's own defect, and why this tree does not copy it
 
@@ -2225,8 +2226,8 @@ The ramp is no longer constant across a row, so anything that graded one column 
 broadcast it across the width was wrong in a new direction:
 
 - `cli/controller.py::_frame_stats` compares the readback against
-  `background.expected_pixels` for the whole frame and publishes `background_top` /
-  `background_bottom` as **row medians**, the same statistic the measured `top_row_rgb` /
+  `background.expected_bytes` for the whole frame (10.40) and publishes `background_top`
+  /   `background_bottom` as **row medians**, the same statistic the measured `top_row_rgb` /
   `bottom_row_rgb` beside them use. Before this it built a centre column and compared it
   to every pixel, which on this build reported 9.6 per cent phantom foreground coverage
   and a 10 LSB background deviation on a frame that is nothing but background.
@@ -2322,3 +2323,85 @@ box -- keeps working, and a controller that refuses once is re-asked rather than
 forever.
 
 
+## 10.40 The ramp is dithered: fifty bytes cannot hold a sky honestly
+
+The user's third report: "the background has visible colour bands, remove them with
+dithering". 10.38 is what made them obvious. A per-pixel elevation ramp is correct
+geometry, and correct geometry spread over an 8 bit target is a picture that changes
+value in steps: the sky-to-ground span is 145 red bytes, and a column of a 800 row
+viewport only crosses about fifty of them, so each boundary is a line drawn straight
+across the window.
+
+Measured on the empty frame before this ruling, at the 1280x800 startup size and the
+identity pose the fresh renderer draws: **14 rows hold one flat colour across all 1280
+columns**, the worst row's modal share is 1.000, a single byte survives **19 rows** going
+down a column, and the whole frame contains **276 distinct colours**. On a real dragged
+camera the same statistics are worse still -- max run 22 to 27 rows, mean run 14.3, 39 to
+56 distinct values in a column, 154 distinct colours, 6 pairs of adjacent rows byte
+identical across the full width. The CPU model reproduced the painted numbers exactly, so
+this was the ramp quantising, not a shader bug and not a compression artefact.
+
+Ruling: `background.wgsl` adds an **interleaved gradient noise** offset to the mixed
+colour, and `atreeviewer/render/background.py` carries the identical recipe as
+`dither_offsets()` and `expected_bytes()`, which is now what every consumer grades
+against -- the CLI's `_frame_stats`, `tests/harness.py`'s row medians and foreground
+mask, `tools/visual_acceptance.py`'s band expectation, `cli/_stub_renderer.py`'s
+placeholder ramp, and `_expected_gradient_frame`. The single-source-of-truth rule from
+10.35 holds: the shader and the model are twins, and
+`RenderChannelTest.test_the_dither_constants_match_the_shader_source` pins `IGN_A`,
+`IGN_B`, `IGN_SCALE` and `DITHER_STEP` in both directions so they cannot drift apart.
+
+Four parts of that choice are the ruling, not an implementation detail:
+
+- **Amplitude is exactly one 8 bit step** (`DITHER_STEP = 1.0`, offset in `[-0.5, 0.5)`
+  bytes) and the same offset goes on all three channels. Two steps would break the claim
+  in `test_background_gradient_endpoints` that the centre column is monotonic to +1 per
+  row, which still passes unmodified; per-channel noise would shimmer in hue instead of
+  luminance.
+- **The offset is added in display referred space, before `finalize`.** `finalize(c,
+  srgb_target)` linearises only when the attachment is sRGB, so an offset added after it
+  would be scaled by the transfer function and stop being one byte near the dark end.
+- **The noise is a function of the pixel alone.** No frame counter, no seed, no time
+  uniform, and the structural gate asserts the shader's only call site passes
+  `in.position.xy`. Temporal dithering would look better on a still image and destroy
+  every frame comparison, signature and baseline in this contract. IGN was chosen over a
+  blue noise texture for the same reason plus the cost rule in 10.20: the background pass
+  binds nothing new and writes nothing per frame.
+- **It is unbiased, so the published numbers did not move.** Row medians, endpoints and
+  `mean_rgb` are byte identical to the pre dither values (`top_row_rgb [115, 128, 139]`,
+  `bottom_row_rgb [63, 80, 96]`, `mean_rgb [88, 102, 116]`, `coverage 0.0`). What changed
+  is the frame signature -- `42d84fb247750389` to `a69f61e1ea53226d` -- and
+  `max_background_deviation`, which went from 0 to 1.
+
+The twin is not bit exact, and the tolerance stays as it is: over the 3,072,000 channel
+samples of a 1280x800 frame, 96.9 per cent are exact, 96,672 (3.1 per cent) are one step
+away and a single sample is two -- the f32 rounding inside `fract` plus the sRGB round
+trip. At 800x500 the distribution is the same, 96.9 / 3.1 / one sample at two. `LSB_TOLERANCE = 2` already covered that before the
+dither and covers it after, so no gate was loosened to accommodate the noise. The one
+assertion that did have to change is `test_the_empty_frame_measures_nothing_drawn`, which
+claimed `max_background_deviation == 0`; it now compares against `DITHER_DEVIATION = 1` in
+`tests/test_cli_empty_session.py`, named so the residual reads as the dither's own step
+rather than as a slipped tolerance.
+
+`EmptyViewportFrameTest.test_the_empty_ramp_is_dithered_and_repeats` is the gate. It
+renders the startup frame twice, requires the two reads to be **byte identical** (the
+determinism claim), requires the whole frame to sit within `LSB_TOLERANCE` of the
+model's dithered map, and then requires **no solid row**, a worst row modal share under
+0.99 and a flat run no longer than the model's plus one. `_banding_stats` is the helper
+that says so, and it histograms each row with `np.unique` rather than a 24 bit
+`bincount`: the first version of it cost the quick tier 20 s and tripped the 50 s guard. It carries its own proof of teeth, the way
+10.35 requires: the undithered model of the same frame is measured in the same case and
+must still show banding, or the numbers would mean nothing. After: 0 solid rows, worst
+modal share 0.905, longest run 10 rows, 320 distinct colours -- 14 to 0, 19 to 10, 276 to
+320.
+
+`tools/visual_acceptance.py --allow-offscreen --only 01` grades the same window from the other
+side and still passes at all three sizes: worst 1 LSB against the dithered map at tolerance
+12, sampled row means [115, 127, 138], [87, 102, 115] and [64, 80, 96] with the rows 46.7
+levels apart against `GRADIENT_MIN_SPAN = 24`. The span moved from 47.33 to 46.7 because the
+sampled row mean is now taken over a noisy map; that is one tenth of a level, and it is the
+only acceptance number the dither changed.
+
+The pixel archive owes this ruling the same thing it owes 10.38 and 10.39: `01_empty_viewport.png`
+and `02_viewport_after_load.png` still hold superseded bytes and need a desktop
+`--update-baseline --baseline-subset 01,02` run, which 10.23 forbids signing off offscreen.

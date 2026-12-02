@@ -707,7 +707,8 @@ def expected_gradient_medians(height: int, width: int, view=None, proj=None):
     median byte of the first and last row, because an elevation ramp dips toward the frame
     corners and a single column would not describe the image a user sees. A test that
     cross-checks those two keys has to rebuild them the same way, not read the centre
-    column out of :func:`expected_gradient_rows`.
+    column out of :func:`expected_gradient_rows`. The dither is part of the map
+    (contract 10.40); its median is the analytic row to within a rounding step either way.
     """
     import numpy as np
 
@@ -715,12 +716,7 @@ def expected_gradient_medians(height: int, width: int, view=None, proj=None):
         from atreeviewer.render import background as _bg
     except Exception as exc:  # pragma: no cover - the model ships with the package
         raise HarnessError("the background model is unavailable to grade %dx%d: %s" % (width, height, exc))
-    ramp = _bg.expected_pixels(int(height), int(width), view, proj)
-    top = np.asarray(BACKGROUND_TOP, dtype=np.float64)
-    bottom = np.asarray(BACKGROUND_BOTTOM, dtype=np.float64)
-    expected = np.empty((int(height), int(width), 3), np.float64)
-    for channel in range(3):
-        expected[:, :, channel] = bottom[channel] + (top[channel] - bottom[channel]) * ramp
+    expected = _bg.expected_bytes(int(height), int(width), view, proj)
     medians = np.median(expected, axis=1)
     return np.stack([np.round(medians[:, channel]) for channel in range(3)], axis=1)
 
@@ -953,15 +949,15 @@ def _foreground_mask(array, view=None, proj=None) -> "Any":
     try:
         from atreeviewer.render import background as _bg
 
-        t = _bg.expected_pixels(height, width, view, proj)
+        gradient = _bg.expected_bytes(height, width, view, proj)
     except Exception:
         ndc_y = 1.0 - (2.0 * np.arange(height, dtype=np.float64) + 1.0) / float(max(height, 1))
         t = np.clip(0.5 + 0.5 * ndc_y / np.sqrt(1.0 + ndc_y * ndc_y), 0.0, 1.0)[:, None]
-    gradient = np.empty((height, width, 3), np.float64)
-    for channel in range(3):
-        top = float(BACKGROUND_TOP[channel])
-        bottom = float(BACKGROUND_BOTTOM[channel])
-        gradient[:, :, channel] = bottom + (top - bottom) * t
+        gradient = np.empty((height, width, 3), np.float64)
+        for channel in range(3):
+            top = float(BACKGROUND_TOP[channel])
+            bottom = float(BACKGROUND_BOTTOM[channel])
+            gradient[:, :, channel] = bottom + (top - bottom) * t
     return np.abs(rgb - np.round(gradient).astype(np.int32)).max(axis=2) > BACKGROUND_TOLERANCE
 
 

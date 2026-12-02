@@ -43,19 +43,20 @@ def _gradient(height: int, width: int, view: Any = None, proj: Any = None) -> np
     """The contract 4.3 background of one camera, as ``(H, W, 4)`` float32.
 
     Taken from the shared CPU model rather than a screen locked ramp, so the
-    placeholder agrees with what ``background.wgsl`` paints for the same view. With no
-    camera yet it draws the identity pose, which is what a renderer that was never
-    handed one draws too.
+    placeholder agrees with what ``background.wgsl`` paints for the same view, dither
+    included (contract 10.40). With no camera yet it draws the identity pose, which is
+    what a renderer that was never handed one draws too.
     """
     try:
         from atreeviewer.render import background as _bgmodel
 
-        t = _bgmodel.expected_pixels(height, width, view, proj)[:, :, None]
+        rgb = _bgmodel.expected_bytes(height, width, view, proj)
     except Exception:
         rows = np.linspace(1.0, 0.0, num=max(1, int(height)), dtype=np.float64)
         t = np.repeat(rows[:, None, None], max(1, int(width)), axis=1)
-    rgb = BACKGROUND_BOTTOM[None, None, :] * (1.0 - t) + BACKGROUND_TOP[None, None, :] * t
-    frame = rgb.astype(np.float32)
+        rgb = (BACKGROUND_BOTTOM[None, None, :] * (1.0 - t)
+               + BACKGROUND_TOP[None, None, :] * t)
+    frame = np.asarray(rgb, dtype=np.float32)
     alpha = np.full((int(height), int(width), 1), 255.0, dtype=np.float32)
     return np.concatenate([frame, alpha], axis=2)
 

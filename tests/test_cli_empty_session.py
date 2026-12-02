@@ -80,6 +80,12 @@ STARTUP_HEIGHT = 800
 SKY_TOP = (189, 195, 199)
 GROUND_BOTTOM = (44, 62, 80)
 
+#: Contract 10.40 gives the ramp an interleaved-gradient-noise dither one byte peak to
+#: peak, and the shader agrees with the CPU model only to that step, so the dither itself
+#: is the largest deviation a clean background can honestly show.  Anything past it means
+#: geometry, a channel or a stale camera leaked into a background row.
+DITHER_DEVIATION = 1
+
 #: The honest refusal the data verbs keep, verbatim from the phase 7 wording.
 NO_ASSET = "no asset loaded, run 'load <path>' first"
 
@@ -416,7 +422,11 @@ class EmptySessionFrameTest(_EmptySessionCase):
         harness.assert_undrawn(pixels, "the empty session frame")
         self.assertEqual(pixels["coverage"], 0.0, "an empty draw list covers no pixel")
         self.assertEqual(pixels["background_rows"], STARTUP_HEIGHT, "some row is not background")
-        self.assertEqual(pixels["max_background_deviation"], 0, "something deviated from the gradient")
+        self.assertLessEqual(
+            pixels["max_background_deviation"],
+            DITHER_DEVIATION,
+            "a background row left the gradient by more than the contract 10.40 dither step",
+        )
         self.assertEqual(pixels["foreground_histogram"], {}, "there is a foreground to count")
         self.assertEqual(
             pixels["foreground_signature"],

@@ -245,7 +245,7 @@ REQUIREMENT_MAP: tuple = (
     },
     {
         "req": "4.3",
-        "statement": "the viewport background is the elevation ramp from #bdc3c7 to #2c3e50 mixed per pixel ray and geometry is what leaves it",
+        "statement": "the viewport background is the dithered elevation ramp from #bdc3c7 to #2c3e50 mixed per pixel ray and geometry is what leaves it",
         "commands": ("render",),
         "tests": (
             "PixelEvidenceTest.test_background_gradient_and_geometry",
@@ -253,9 +253,10 @@ REQUIREMENT_MAP: tuple = (
             "test_cli_empty_session.EmptySessionWireTest.test_the_wire_png_is_the_gradient",
             "test_cli_vram_pressure.TightBudgetPressureTest.test_the_session_still_answers_after_the_pressure",
             "test_render_channels.RenderChannelTest.test_background_gradient_endpoints",
+            "test_render_channels.EmptyViewportFrameTest.test_the_empty_ramp_is_dithered_and_repeats",
             "test_ui_app.TestEmptySessionCameraDrag.test_a_drag_of_an_empty_viewport_moves_the_session_camera",
         ),
-        "basis": "docs/CONTRACT.md 10.20 quotes requirement 4.3 for the gradient, 10.38 fixes its math and 10.39 its camera door",
+        "basis": "docs/CONTRACT.md 10.20 quotes requirement 4.3 for the gradient, 10.38 fixes its math, 10.39 its camera door and 10.40 its banding",
     },
     {
         "req": "4.4",

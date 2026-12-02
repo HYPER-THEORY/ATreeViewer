@@ -36,6 +36,16 @@ the centre column: ``[168, 175, 182]`` at the top row, the arithmetic midpoint
 elevation model differs from the band model it replaces: no finite field of view puts
 the frame edge at the zenith, so the literal ``#bdc3c7`` and ``#2c3e50`` endpoints are
 the constants of the mix rather than bytes a level pose reaches.
+
+That picture spans 145 red bytes, and a viewport column only crosses about fifty of
+them, so the analytic ramp posterises into bands: rows that hold one flat colour across
+the whole width, with a hard edge where the next byte begins. ``expected_bytes`` is the
+map the shader actually paints, which is that ramp plus one step of interleaved gradient
+noise (contract 10.40). The noise depends on the pixel alone -- no time, no seed -- so the
+frame stays reproducible and a signature still identifies a picture, and it is symmetric,
+so row medians, endpoints and frame means are the analytic numbers. Compare a readback byte
+for byte against ``expected_bytes``; use ``expected_pixels`` only where the ramp itself,
+rather than the store, is the thing under test.
 """
 
 from __future__ import annotations
@@ -44,6 +54,56 @@ import numpy as np
 
 SKY_TOP = (189, 195, 199)
 GROUND_BOTTOM = (44, 62, 80)
+
+#: The dither's amplitude, in 8 bit display steps. One step peak to peak means a pixel
+#: sits half a step above or half a step below the analytic ramp, which is exactly the
+#: amount an 8 bit store needs to be able to land on either of the two bytes the banding
+#: alternated between. More than this and the noise itself becomes the picture.
+DITHER_STEP = 1.0
+
+#: Interleaved gradient noise (Jorge Jimenez's ``IGN``), the two coefficients
+#: ``background.wgsl`` multiplies the pixel position by. The model carries them so the
+#: noise the CPU predicts is the noise the GPU paints; a gate compares both ends.
+IGN_A = 0.06711056
+IGN_B = 0.00583715
+IGN_SCALE = 52.9829189
+
+
+def dither_offsets(height, width):
+    """The ``(height, width)`` offset the shader adds, in byte units, ``[-0.5, 0.5)``.
+
+    Interleaved gradient noise, evaluated in float32 because that is what the fragment
+    stage runs, and anchored to the pixel centre the rasteriser reports -- ``(column +
+    0.5, row + 0.5)`` counted from the top left, which is the same corner the device
+    ``y`` of :func:`device_rows` counts down from. The noise is a function of position
+    only: no time, no seed, so two renders of one camera are byte identical and a
+    comparison of two frames stays meaningful.
+    """
+    columns = (np.arange(int(width), dtype=np.float32) + np.float32(0.5))[None, :]
+    rows = (np.arange(int(height), dtype=np.float32) + np.float32(0.5))[:, None]
+    dot = columns * np.float32(IGN_A) + rows * np.float32(IGN_B)
+    dot = dot - np.floor(dot)
+    value = dot * np.float32(IGN_SCALE)
+    value = value - np.floor(value)
+    return (np.asarray(value, dtype=np.float64) - 0.5) * DITHER_STEP
+
+
+def expected_bytes(height, width, view=None, proj=None, dither=True):
+    """The ``(height, width, 3)`` display referred byte values of a whole frame.
+
+    The mix of the two contract 4.3 colours at the ramp's ``t``, plus the dither, before
+    the rounding the 8 bit store does. This is what a byte comparison against a readback
+    has to use: ``expected_pixels`` alone is the analytic ramp, and the picture the
+    shader paints is that ramp with one step of noise on it.
+    """
+    t = expected_pixels(height, width, view, proj)
+    sky = np.asarray(SKY_TOP, dtype=np.float64)
+    ground = np.asarray(GROUND_BOTTOM, dtype=np.float64)
+    rgb = ground[None, None, :] + (sky - ground)[None, None, :] * t[..., None]
+    if dither:
+        rgb = rgb + dither_offsets(height, width)[..., None]
+    return rgb
+
 
 def device_rows(height):
     """The ``(height,)`` device y of every row centre, top row first."""

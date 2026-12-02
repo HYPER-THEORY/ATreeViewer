@@ -29,6 +29,25 @@
 const SKY_TOP: vec3<f32> = vec3<f32>(189.0 / 255.0, 195.0 / 255.0, 199.0 / 255.0);
 const GROUND_BOTTOM: vec3<f32> = vec3<f32>(44.0 / 255.0, 62.0 / 255.0, 80.0 / 255.0);
 
+// Dither (contract 10.40). An 8 bit target holds about fifty of these ramp's levels per
+// column, so the analytic ramp posterises into bands one byte tall and twenty rows wide.
+// Interleaved gradient noise, one step peak to peak, moves each pixel half a step off the
+// analytic value, which is what the store needs in order to alternate between the two
+// bytes a band boundary used to pick for a whole run of rows. The coefficients are the
+// same three numbers atreeviewer/render/background.py carries; that module is the CPU
+// twin of this function, byte for byte, and a gate compares them.
+const IGN_A: f32 = 0.06711056;
+const IGN_B: f32 = 0.00583715;
+const IGN_SCALE: f32 = 52.9829189;
+const DITHER_STEP: f32 = 1.0;
+
+fn ign_noise(pixel: vec2<f32>) -> f32 {
+    // Position only: no frame counter and no seed, so two renders of one camera are
+    // byte identical and a frame comparison still means something.
+    let s = fract(dot(pixel, vec2<f32>(IGN_A, IGN_B)));
+    return fract(IGN_SCALE * s);
+}
+
 struct BgVaryings {
     @builtin(position) position: vec4<f32>,
     @location(0) ndc: vec2<f32>,
@@ -78,5 +97,8 @@ fn fs_main(in: BgVaryings) -> @location(0) vec4<f32> {
     let elev = dot(ray, up_cam) / max(length(ray), 1.0e-6);
     let t = clamp(0.5 + 0.5 * elev, 0.0, 1.0);
     let rgb = mix(GROUND_BOTTOM, SKY_TOP, t);
-    return finalize(vec4<f32>(rgb, 1.0), Frame.srgb_target);
+    // Added in display referred space, before finalize's linear conversion, so one step
+    // here is one step of the byte the user sees on either kind of attachment.
+    let dither = (ign_noise(in.position.xy) - 0.5) / 255.0 * DITHER_STEP;
+    return finalize(vec4<f32>(rgb + vec3<f32>(dither), 1.0), Frame.srgb_target);
 }

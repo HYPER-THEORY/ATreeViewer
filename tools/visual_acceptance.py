@@ -1943,12 +1943,11 @@ class Capture:
             proj = np.asarray(camera_util.perspective(
                 float(pose.get("fov_deg", 50.0)), aspect,
                 float(pose.get("near", 0.01)), float(pose.get("far", 1000.0))), np.float64)
-            ramp = background.expected_pixels(height, sample_width, view, proj)
-            sky = np.asarray(background.SKY_TOP, np.float64)
-            ground = np.asarray(background.GROUND_BOTTOM, np.float64)
-            block = np.empty((ramp.shape[0], ramp.shape[1], 3), np.float64)
-            for channel in range(3):
-                block[:, :, channel] = ground[channel] + (sky[channel] - ground[channel]) * ramp
+            # The model's own byte map, dither included (contract 10.40). The noise is
+            # zero mean across a row, so this is the same table the analytic ramp gives
+            # -- it is here so the tool compares against the picture the shader paints
+            # rather than a one step approximation of it.
+            block = background.expected_bytes(height, sample_width, view, proj)
             rows = [[int(value) for value in row] for row in np.round(block.mean(axis=1))]
         except Exception as exc:
             fallback["source"] = "identity pose: background model said %s: %s" % (

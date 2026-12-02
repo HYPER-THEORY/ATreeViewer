@@ -2816,7 +2816,10 @@ class HeadlessController(object):
         (``atreeviewer.render.background``) for this frame's view/projection, not
         from a screen locked constant. The model is the per pixel elevation of the view
         ray, which dips toward the corners, so the expectation is a whole frame rather
-        than one value per row. A pixel that leaves it by more than
+        than one value per row. It carries the shader's dither too (contract 10.40), which
+        is one byte peak to peak and well inside the tolerance either way; modelling it
+        keeps ``max_background_deviation`` a statement about the picture rather than about
+        the noise. A pixel that leaves it by more than
         BACKGROUND_TOLERANCE is geometry. The hashes make two frames comparable without
         shipping the buffer in the reply.
         """
@@ -2824,17 +2827,17 @@ class HeadlessController(object):
         rgb = array[:, :, :3].astype(np.int32)
         try:
             from atreeviewer.render import background as _bgmodel
-            ramp = _bgmodel.expected_pixels(height, width, view, proj)
+            expected = _bgmodel.expected_bytes(height, width, view, proj)
         except Exception:
-            ramp = None
-        if ramp is None:
+            expected = None
+        if expected is None:
             rows = np.arange(height, dtype=np.float64)
             ramp = np.repeat((1.0 - rows / max(height - 1, 1))[:, None], width, axis=1)
-        expected = np.empty((height, width, 3), np.float64)
-        for channel in range(3):
-            top = float(BACKGROUND_TOP[channel])
-            bottom = float(BACKGROUND_BOTTOM[channel])
-            expected[:, :, channel] = bottom + (top - bottom) * ramp
+            expected = np.empty((height, width, 3), np.float64)
+            for channel in range(3):
+                top = float(BACKGROUND_TOP[channel])
+                bottom = float(BACKGROUND_BOTTOM[channel])
+                expected[:, :, channel] = bottom + (top - bottom) * ramp
         deviation = np.abs(rgb - expected)
         mask = deviation.max(axis=2) > BACKGROUND_TOLERANCE
         covered = mask.reshape(height, -1)

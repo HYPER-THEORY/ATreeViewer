@@ -241,15 +241,14 @@ def _expected_gradient_frame(pixels, view=None, proj=None) -> np.ndarray:
     An elevation ramp varies across the width as well as down it -- a corner ray is
     longer in the horizontal plane than the centre ray at the same row, so it sits
     lower in the sky -- which is why a case that grades off the centre column needs
-    the full map instead of one column broadcast across the frame.
+    the full map instead of one column broadcast across the frame. The map carries the
+    shader's dither too (contract 10.40), so a case that asks whether the picture is the
+    model byte for byte gets the picture, not a ramp one step away from it.
     """
     from atreeviewer.render import background as _bgmodel
 
     height, width = int(pixels.shape[0]), int(pixels.shape[1])
-    t = _bgmodel.expected_pixels(height, width, view, proj)
-    sky = SKY_TOP.astype(np.float64)
-    ground = GROUND_BOTTOM.astype(np.float64)
-    return np.round(ground[None, None, :] * (1.0 - t[..., None]) + sky[None, None, :] * t[..., None])
+    return np.round(_bgmodel.expected_bytes(height, width, view, proj))
 
 
 def _gradient_worst_error(pixels: np.ndarray, view=None, proj=None) -> int:
@@ -295,6 +294,43 @@ def assert_gradient_frame(case, pixels, label, view=None, proj=None):
            pixels.shape[0] * pixels.shape[1]),
     )
     return worst
+
+
+def _banding_stats(pixels: np.ndarray) -> dict:
+    """How posterised a frame looks: solid rows, modal row, longest flat run.
+
+    A band is a block of the picture that holds one byte where the ramp wanted a fraction.
+    ``solid_rows`` counts rows whose every pixel is one colour, ``worst_modal_share`` is the
+    largest share of any row given by a single colour, and ``max_run`` is the longest stretch
+    one byte survives going down a column. All three are high on an undithered ramp and low
+    on a dithered one; they are stated per frame rather than as absolute brightness, so the
+    window size and the camera do not change the verdict.
+    """
+    height, width = int(pixels.shape[0]), int(pixels.shape[1])
+    rgb = np.rint(np.asarray(pixels[..., :3], dtype=np.float64)).astype(np.int32)
+    packed = (rgb[:, :, 0] << 16) | (rgb[:, :, 1] << 8) | rgb[:, :, 2]
+    solid_rows = 0
+    worst_modal_share = 0.0
+    for row in packed:
+        # ``unique`` rather than ``bincount``: a row is a thousand values, and a 24 bit
+        # colour space is not worth an eight megabyte histogram per row.
+        counts = np.unique(row, return_counts=True)[1]
+        share = float(counts.max()) / float(row.size)
+        worst_modal_share = max(worst_modal_share, share)
+        if share >= 0.999:
+            solid_rows += 1
+    max_run = 0
+    for column in (width // 2, width // 4, min(6, width - 1)):
+        for channel in range(3):
+            steps = np.nonzero(np.diff(rgb[:, column, channel]))[0] + 1
+            edges = np.concatenate(([0], steps, [height]))
+            max_run = max(max_run, int(np.diff(edges).max()))
+    return {
+        "solid_rows": solid_rows,
+        "worst_modal_share": worst_modal_share,
+        "max_run": max_run,
+        "distinct_colors": int(np.unique(packed).size),
+    }
 
 
 class RenderChannelTest(unittest.TestCase):
@@ -965,6 +1001,42 @@ class RenderChannelTest(unittest.TestCase):
             "the semantic encoding from 9.2 must stay in the shader",
         )
         self.assertEqual(channels.VERTEX_COLOR_SEMANTIC_SCALE, (0.6, 0.6, 0.15))
+
+    def test_the_dither_constants_match_the_shader_source(self):
+        """Contract 10.40: one noise recipe in Python and in WGSL, and no clock in it.
+
+        Every background gate grades against ``atreeviewer.render.background``, so a
+        constant that drifted out of ``background.wgsl`` would make the tests agree with
+        a picture nobody draws. The second half is the determinism claim: the offset is a
+        function of the pixel alone, so a frame signature still means the same frame.
+        """
+        from atreeviewer.render import background as _bgmodel
+
+        source = renderer_module.read_source_file("background")
+        for want, name in (
+            (_bgmodel.IGN_A, "IGN_A"),
+            (_bgmodel.IGN_B, "IGN_B"),
+            (_bgmodel.IGN_SCALE, "IGN_SCALE"),
+            (_bgmodel.DITHER_STEP, "DITHER_STEP"),
+        ):
+            match = re.search(
+                r"^const\s+%s:\s*f32\s*=\s*([0-9.]+)\s*;" % name, source, re.MULTILINE
+            )
+            self.assertIsNotNone(match, "%s is missing from background.wgsl" % name)
+            self.assertAlmostEqual(
+                float(match.group(1)), float(want), places=6,
+                msg="%s differs between Python (%s) and WGSL (%s)"
+                    % (name, want, match.group(1)),
+            )
+        self.assertEqual(
+            _bgmodel.DITHER_STEP, 1.0,
+            "the amplitude is one 8 bit step; more is visible speckle, less is no dither",
+        )
+        self.assertEqual(
+            re.findall(r"ign_noise\(\s*([A-Za-z0-9_.]+)\s*\)", source),
+            ["in.position.xy"],
+            "the shader must feed the noise pixel coordinates and nothing else",
+        )
 
     def test_backend_and_overlay_capability_tables(self):
         """The UI builds its toggles from these, so they must be honest lists."""
@@ -2733,6 +2805,78 @@ class EmptyViewportFrameTest(unittest.TestCase):
             % (STARTUP_WIDTH, STARTUP_HEIGHT, worst,
                pixels[0, STARTUP_WIDTH // 2, :3].tolist(),
                pixels[-1, STARTUP_WIDTH // 2, :3].tolist(), took_ms)
+        )
+
+    def test_the_empty_ramp_is_dithered_and_repeats(self):
+        """Contract 10.40: the ramp must not posterise, and the noise must be stable.
+
+        An 8 bit target fits only about fifty of this gradient's levels in a column, so the
+        analytic ramp rounds into bands: at this size and pose the undithered model lays down
+        fourteen rows that are one flat colour across the whole width and holds a byte for
+        nineteen rows. The shader adds an interleaved-gradient-noise offset of one byte peak
+        to peak, which spreads each boundary over the rows around it. The offset is a function
+        of the pixel alone, so the picture is still reproducible and the frame signature in
+        the CLI keeps meaning one frame.
+        """
+        from atreeviewer.render import background as _bgmodel
+
+        renderer = ViewerRenderer(
+            _STATE["device"], "rgba8unorm", STARTUP_WIDTH, STARTUP_HEIGHT
+        )
+        self.addCleanup(renderer.dispose)
+        renderer.render()
+        pixels = renderer.read_pixels()
+        renderer.render()
+        again = renderer.read_pixels()
+        self.assertTrue(
+            np.array_equal(pixels, again),
+            "the background changed between two renders of one camera, so the noise is not "
+            "a function of the pixel alone",
+        )
+        painted = _banding_stats(pixels)
+        map_pixels = np.round(_expected_gradient_frame(pixels))
+        off = np.abs(pixels[..., :3].astype(np.int16) - map_pixels.astype(np.int16))
+        twin = _banding_stats(map_pixels)
+        banded = _banding_stats(
+            np.round(_bgmodel.expected_bytes(
+                STARTUP_HEIGHT, STARTUP_WIDTH, dither=False)).astype(np.uint8)
+        )
+        self.assertLessEqual(
+            int(off.max()), LSB_TOLERANCE,
+            "the painted background is %d LSB from the model's dithered map over %d pixels"
+            % (int(off.max()), int(np.count_nonzero(off.max(axis=-1)))),
+        )
+        self.assertEqual(
+            painted["solid_rows"], 0,
+            "%d rows of the painted background are one flat colour, which is the banding "
+            "10.40 retires (worst row share %.3f, longest run %d rows)"
+            % (painted["solid_rows"], painted["worst_modal_share"], painted["max_run"]),
+        )
+        self.assertLess(
+            painted["worst_modal_share"], 0.99,
+            "a row is %.3f one colour, so the ramp still has a hard edge"
+            % painted["worst_modal_share"],
+        )
+        self.assertLessEqual(
+            painted["max_run"], twin["max_run"] + 1,
+            "a byte holds for %d rows in the picture but %d in the dithered model"
+            % (painted["max_run"], twin["max_run"]),
+        )
+        # The gate has to be able to fail: this is what the same frame looked like before.
+        self.assertGreater(
+            banded["solid_rows"], 0,
+            "the undithered model shows no banding here, so these numbers prove nothing",
+        )
+        self.assertGreater(
+            banded["max_run"], painted["max_run"],
+            "the dither did not shorten the flat runs (model %d, picture %d)"
+            % (banded["max_run"], painted["max_run"]),
+        )
+        print(
+            "dither at %dx%d: solid rows %d -> %d, longest run %d -> %d, colors %d -> %d"
+            % (STARTUP_WIDTH, STARTUP_HEIGHT, banded["solid_rows"], painted["solid_rows"],
+               banded["max_run"], painted["max_run"], banded["distinct_colors"],
+               painted["distinct_colors"])
         )
 
     def test_the_frame_after_the_last_geometry_is_pure_gradient(self):
