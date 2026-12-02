@@ -86,6 +86,12 @@ QToolTip {
 }
 """,
     # ---- menus ------------------------------------------------------------
+    # ``margin-left`` on QMenu::indicator is the one rule here that is not decoration.  Qt
+    # answers the box's position from the menu edge and ignores QMenu::item's horizontal
+    # padding for it, so a checkable row used to park the box on the menu's own 1px frame
+    # (measured on an offscreen grab of a one-item menu: 0 px left, 5 px above, 5 px below).
+    # {inset} is SPACING less the box's own border pixel, which is that same 5, so the box
+    # sits as far from the menu edge as from the top and bottom of its row.
     """
 QMenuBar {
     background: {bg};
@@ -114,6 +120,7 @@ QMenu::indicator {
     border: 1px solid {border};
     background: {bg};
     border-radius: 0;
+    margin-left: {inset}px;
 }
 QMenu::indicator:checked { background: {accent}; }
 """,
@@ -410,6 +417,10 @@ def build_qss(accent: Optional[str] = None) -> str:
         "ff": FONT_FAMILY, "mono": MONO_FAMILY, "fs": FONT_SIZE,
         "s": SPACING, "sp2": SPACING * 2, "sp3": SPACING * 3,
         "mt": SPACING * 3, "h": CONTROL_H, "sw": SCROLL_W,
+        # SPACING less the 1px border a check box draws around itself, which is the white
+        # that box already gets above and below in a row padded by SPACING. See the menus
+        # block for the measurement this comes from.
+        "inset": SPACING - 1,
     }
     parts = [UNIVERSAL]
     for block in _BLOCKS:
