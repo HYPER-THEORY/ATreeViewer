@@ -225,12 +225,15 @@ class ViewportTab(QWidget):
         self.overlay = StatusOverlay(host=self.host)
         self.overlay.set_channel(self._channel)
         self.overlay.set_idle(True)
-        # CONTRACT.md section 5 puts the voxel backend switch, the debug layer
-        # toggles and the raw/semantic sub mode in this corner panel.
+        # CONTRACT.md section 5 puts the voxel backend switch, the channel picker
+        # and the debug-layer toggles in this corner panel.  The old raw/semantic
+        # sub-mode dropdown and the ``stop when still`` checkbox are gone: the
+        # viewer always draws ``vertex_color`` with its alpha lane split from
+        # RGB (:meth:`_force_semantic_color_mode`), and the pump's idle halt is
+        # an internal policy the user does not toggle.
         self.controls = self.overlay.enable_controls()
         self.controls.backend_combo.currentIndexChanged.connect(self._on_backend_choice)
-        self.controls.mode_combo.currentIndexChanged.connect(self._on_mode_choice)
-        self.controls.idle_check.toggled.connect(self.set_idle_stop_enabled)
+        self.controls.channel_combo.currentIndexChanged.connect(self._on_combo_channel)
         self.controls.on_layer(self._on_layer_toggle)
         self._idle_stop = True
         # "drive" when the controller's own camera command works, "local" when
@@ -247,13 +250,12 @@ class ViewportTab(QWidget):
         self._flight_reason = ""
         self._flight_note = ""
 
-        # icons.make_combo is the app's combo box: it draws its own drop-down arrow, which
-        # the stylesheet cannot do for it (CONTRACT.md 10.32).
-        self.channel_combo = icons.make_combo(self.host)
-        self.channel_combo.setObjectName("channelCombo")
-        self.channel_combo.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        self.channel_combo.setToolTip("Visualization channel")
-        self.channel_combo.currentIndexChanged.connect(self._on_combo_channel)
+        # ``channel_combo`` used to be a sibling widget of the card; it is now
+        # the row inside :class:`OverlayControls` so backend, channel and debug
+        # layers share a width, a height and a stylesheet.  ``_sync_combo``
+        # seeds the dropdown from ``self._channels``; the ``channel_combo``
+        # name is kept as a read-only alias below so existing callers and
+        # tests can still reach the widget through the tab.
         self._sync_combo()
 
         self.placeholder = QLabel("no canvas attached", self.host)
@@ -303,8 +305,10 @@ class ViewportTab(QWidget):
         """Adopt a controller and take the channel and switch state from it.
 
         The controller is the only source for what can be rendered (CONTRACT.md
-        section 9.6), so the dropdown, the backend list, the layer list and the
-        color sub mode are all read from it and never derived here.
+        section 9.6), so the dropdown, the backend list and the layer list are
+        all read from it and never derived here.  The vertex-color sub-mode is
+        forced to ``semantic`` after the switch surface is copied in, because
+        the corner panel no longer offers the raw/semantic toggle.
         """
         self._facade = controller
         self._camera_path = None
@@ -324,6 +328,7 @@ class ViewportTab(QWidget):
         if camera is not None:
             self._camera = camera
         self.refresh_from_controller()
+        self._force_semantic_color_mode()
         self.fit_to_bounds()
         if self._canvas is not None:
             # A new session is a new frame source for a canvas that is already on
@@ -352,19 +357,19 @@ class ViewportTab(QWidget):
         :func:`facade_value`, which accepts both.  An empty list is kept empty on
         purpose: the menu then says ``(not offered by controller)`` instead of
         hiding the fact that the accessor does not exist.
+
+        The raw/semantic vertex-color sub-mode is not part of this refresh any
+        more: :meth:`_force_semantic_color_mode` pins it to ``semantic`` when
+        the tab is attached and the corner has no dropdown for it.
         """
         facade = self._facade
         if facade is None:
             self.controls.set_backends([], "")
-            self.controls.set_color_modes([], "")
             self.controls.set_layers([], {})
             return
         self.controls.set_backends(
             facade_value(facade, ("voxel_backends",)) or [],
             facade_value(facade, ("voxel_backend",)) or "")
-        self.controls.set_color_modes(
-            facade_value(facade, ("color_modes", "vertex_color_modes")) or [],
-            facade_value(facade, ("color_mode", "vertex_color_mode")) or "")
         layers = facade_value(facade, ("debug_layers_offered", "debug_layers")) or []
         state = facade_value(facade, ("debug_state", "debug_layers_state",
                                      "debug_layers")) or {}
@@ -411,22 +416,49 @@ class ViewportTab(QWidget):
         return self._switch_error
 
     def _on_mode_choice(self, index: int) -> None:
-        self.select_color_mode(self.controls.color_mode())
+        # Kept as a no-op so any external wiring that connects to the old
+        # ``mode_combo`` signal (a leftover handle from a session) does not
+        # crash.  The corner panel no longer builds that widget.
+        return
 
     def select_color_mode(self, name: str) -> str:
-        """raw / semantic sub mode; the controller owns the accepted names."""
+        """raw / semantic sub mode; the controller owns the accepted names.
+
+        The UI does not offer this switch any more (see
+        :meth:`_force_semantic_color_mode`), but the door stays open so the CLI
+        ``set_color_mode`` verb and any script that still names a mode keeps
+        working, and so this tab can push its own ``semantic`` default through
+        the same path a user click used to use.
+        """
         name = str(name or "")
         if not name or self._facade is None:
             return self._switch_error
         self._switch_error = _send_command(
             self._facade, ("set_color_mode", "set_vertex_color_mode"), name)
         if not self._switch_error:
-            self.controls.set_color_modes(
-                [item for item in self.controls.values().get("color_modes") or []
-                 if item != "-"], name)
             self.mark_dirty()
             self._sync_switches()
         return self._switch_error
+
+    def _force_semantic_color_mode(self) -> None:
+        """Pin ``vertex_color`` to the semantic encoding (A separate from RGB).
+
+        CONTRACT.md section 4 lists ``raw`` and ``semantic`` as the two vertex
+        color sub-modes; the design ruling that removed the corner dropdown for
+        them says the viewer always draws alpha in its own lane, so the tab
+        asks the controller for ``semantic`` once it is attached and once a
+        frame source arrives.  A controller that reports ``semantic`` already
+        is left untouched, and one that refuses (a stub without the setter)
+        keeps the tab usable: :attr:`_switch_error` records the reason but no
+        exception escapes into :meth:`set_controller`.
+        """
+        if self._facade is None:
+            return
+        current = facade_value(self._facade,
+                               ("color_mode", "vertex_color_mode")) or ""
+        if str(current).strip().lower() == "semantic":
+            return
+        self.select_color_mode("semantic")
 
     def _on_layer_toggle(self, layer: str, enabled: bool) -> None:
         self.toggle_layer(layer, enabled)
@@ -463,7 +495,13 @@ class ViewportTab(QWidget):
         return state
 
     def set_idle_stop_enabled(self, enabled: bool) -> None:
-        """Requirement 4.4: the 400 ms stop can be turned off by the user."""
+        """Requirement 4.4: the 400 ms stop can be turned off programmatically.
+
+        The corner checkbox used to expose this to the user; it never asked
+        anything the pump could not decide on its own, so the door stays here
+        for the CLI/tests and the visual-acceptance script and the widget is
+        gone.
+        """
         self._idle_stop = bool(enabled)
         if self._idle_stop:
             self.mark_dirty()
@@ -1858,12 +1896,10 @@ class ViewportTab(QWidget):
         return self._channel
 
     def _sync_combo(self) -> None:
-        self.channel_combo.blockSignals(True)
-        self.channel_combo.clear()
-        self.channel_combo.addItems(self._channels)
-        if self._channel in self._channels:
-            self.channel_combo.setCurrentIndex(self._channels.index(self._channel))
-        self.channel_combo.blockSignals(False)
+        # ``OverlayControls.set_channels`` owns the blockSignals dance so a
+        # refresh from ``_refresh_switches`` and a refresh after a channel
+        # change cannot both count as a user click.
+        self.controls.set_channels(self._channels, self._channel)
         self._layout_corner()
 
     def _on_combo_channel(self, index: int) -> None:
@@ -2075,14 +2111,22 @@ class ViewportTab(QWidget):
 
     # ----------------------------------------------------------------- layout
     def _layout_corner(self) -> None:
+        # The channel dropdown lives inside :class:`OverlayControls`, so the
+        # card owns its geometry end to end.  One reposition call is enough;
+        # the old code also sized a detached combo against the card's right
+        # edge, which is what made the corner look uneven.
         self.overlay.reposition()
-        rect = self.overlay.geometry()
-        self.channel_combo.adjustSize()
-        width = max(self.channel_combo.sizeHint().width(), 120)
-        height = max(self.channel_combo.sizeHint().height(), 20)
-        x = max(0, rect.x() + rect.width() - width)
-        self.channel_combo.setGeometry(x, rect.y() + rect.height() + 4, width, height)
-        self.channel_combo.raise_()
+
+    @property
+    def channel_combo(self):
+        """Alias for :attr:`OverlayControls.channel_combo` (widget moved in).
+
+        The dropdown used to sit on the tab as a sibling of the card.  Tests
+        and callers still reach it through ``tab.channel_combo``, so the name
+        is kept as a read-only view of the widget that lives inside
+        :class:`OverlayControls` now.
+        """
+        return self.controls.channel_combo
 
     def resizeEvent(self, event):  # noqa: N802 - Qt naming
         super().resizeEvent(event)

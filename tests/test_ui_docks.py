@@ -3917,9 +3917,9 @@ class TestHudReadoutMask(unittest.TestCase):
         overlay.set_item_count(291)
         controls = overlay.enable_controls()
         controls.set_backends(["auto", "opengl", "wgpu"], "auto")
-        controls.set_color_modes(["object", "vertex"], "object")
+        controls.set_channels(["shade", "vertex_normal", "detailed_normal"],
+                              "detailed_normal")
         controls.set_layers(["lod", "cluster"], {"lod": True})
-        controls.idle_check.setChecked(True)
         host.show()
         _pump(pumps)
         return host, overlay, controls
@@ -4017,12 +4017,9 @@ class TestHudReadoutMask(unittest.TestCase):
             image_w, image_h = 2240, 1141
             band = readout_device_rect(geometry, image_w, image_h)
             self.assertTrue(band, geometry)
-            fields = {"channel": overlay.channel_label,
-                      "idle": overlay.state_label,
-                      "backend": controls.backend_combo,
-                      "color mode": controls.mode_combo,
-                      "debug layers": controls.layers_button,
-                      "stop when still": controls.idle_check}
+            fields = {"backend": controls.backend_combo,
+                      "channel": controls.channel_combo,
+                      "debug layers": controls.layers_button}
             for name, widget in fields.items():
                 rect = self._rect_of(widget, host)
                 vertical_overlap = not (rect["y"] + rect["height"] <= row["y"]
@@ -4082,9 +4079,14 @@ class TestHudReadoutMask(unittest.TestCase):
                 return self._device(geometry, rect, image.width(), image.height())
 
             readout = to_device(self._rect_of(overlay.time_label, host))
-            channel = to_device(self._rect_of(overlay.channel_label, host))
+            # The card used to print a ``CHANNEL  shade`` label right under the
+            # readout; that row is gone now that the dropdown in OverlayControls
+            # already names the current channel.  ``channel_combo`` is what sits
+            # below the readout today, and it carries the same accent ink the
+            # old label painted, so the mask contract is unchanged.
+            channel = to_device(self._rect_of(controls.channel_combo, host))
             self.assertTrue(readout, (geometry, self._rect_of(overlay.time_label, host)))
-            self.assertTrue(channel, (geometry, self._rect_of(overlay.channel_label, host)))
+            self.assertTrue(channel, (geometry, self._rect_of(controls.channel_combo, host)))
             self.assertGreater(accent_pixels(readout), 40,
                                "nothing was printed where the readout should be")
             self.assertGreater(accent_pixels(channel), 40,
@@ -4144,7 +4146,7 @@ class TestHudReadoutMask(unittest.TestCase):
         overlay.set_idle(False)
         controls = overlay.enable_controls()
         controls.set_backends(["auto", "opengl"], "auto")
-        controls.set_color_modes(["object", "vertex"], "object")
+        controls.set_channels(["shade", "detailed_normal"], "detailed_normal")
         controls.set_layers(["lod"], {})
         host.show()
         _pump(6)
@@ -4172,7 +4174,7 @@ class TestHudReadoutMask(unittest.TestCase):
                 self.assertLess(band["y1"] - band["y0"],
                                 int(geometry["card"]["height"] * 1.75) // 2,
                                 (width, band, geometry))
-                channel = self._device(geometry, self._rect_of(overlay.channel_label, host),
+                channel = self._device(geometry, self._rect_of(controls.channel_combo, host),
                                        image_w, image_h)
                 self.assertTrue(channel["y1"] <= band["y0"] or channel["y0"] >= band["y1"],
                                 (width, band, channel))
@@ -4200,6 +4202,86 @@ class TestHudReadoutMask(unittest.TestCase):
                                                       "height": 10},
                                               "widget": [0, 0]}, 2240, 1141), {})
         self.assertEqual(READOUT_SLACK, 6)
+
+
+# ---------------------------------------------------------------------------
+# the corner's three control rows share one left column
+# ---------------------------------------------------------------------------
+
+class TestHudControlAlignment(unittest.TestCase):
+    """Every row of the corner HUD starts its label on the same pixel column.
+
+    The card carries three controls -- the voxel backend combo, the channel
+    combo, and the debug-layers popup button.  The corner only reads as a
+    stack when their labels line up; the shipped bug was the tool button
+    parking its label ~27 px further right than the two combos above it,
+    because the native style reserves an icon slot on the left of every
+    ``QToolButton`` and QSS does not reach it.  The card is painted once and
+    the first ink column of each row is measured from the pixels, not from a
+    rectangle, so a future stylesheet edit that reintroduces the slot is
+    caught here rather than in the visual acceptance pass.
+    """
+
+    def setUp(self):
+        self.app = _app()
+
+    def _hud(self):
+        host = QWidget()
+        host.resize(420, 320)
+        overlay = StatusOverlay(host=host)
+        overlay.set_frame_ms(12.5)
+        controls = overlay.enable_controls()
+        controls.set_backends(["auto", "opengl", "wgpu"], "auto")
+        controls.set_channels(["shade", "detailed_normal"], "detailed_normal")
+        controls.set_layers(["lod", "cluster"], {"lod": True})
+        host.show()
+        _pump(6)
+        return host, overlay, controls
+
+    @staticmethod
+    def _first_ink_column(image, host, widget, accent, band=3):
+        """Widget-relative column of the first accent pixel inside the middle rows.
+
+        The border is 1 px on every side and paints the whole left column, so
+        the walk starts at column 2.  Skipping ``band`` rows on the top and
+        bottom keeps the horizontal border out of the sample; whatever is
+        left is the label's ink.
+        """
+        origin = widget.mapTo(host, QPoint(0, 0))
+        x0, y0 = int(origin.x()), int(origin.y())
+        w, h = int(widget.width()), int(widget.height())
+        for dx in range(2, w):
+            for dy in range(band, h - band):
+                col = image.pixelColor(x0 + dx, y0 + dy)
+                if (abs(col.red() - accent.red()) <= 24
+                        and abs(col.green() - accent.green()) <= 24
+                        and abs(col.blue() - accent.blue()) <= 24):
+                    return dx
+        return -1
+
+    def test_the_three_control_rows_share_one_label_column(self):
+        host, overlay, controls = self._hud()
+        try:
+            image = QImage(host.width(), host.height(), QImage.Format_RGB888)
+            QWidget.render(host, image)
+            accent = QColor(theme_module.ACCENT)
+            columns = {
+                "backend_combo": self._first_ink_column(
+                    image, host, controls.backend_combo, accent),
+                "channel_combo": self._first_ink_column(
+                    image, host, controls.channel_combo, accent),
+                "layers_button": self._first_ink_column(
+                    image, host, controls.layers_button, accent),
+            }
+            for name, column in columns.items():
+                self.assertGreaterEqual(column, 0,
+                                        "%s paints no label at all: %r" % (name, columns))
+            self.assertEqual(
+                len(set(columns.values())), 1,
+                "the three control rows start on different columns: %r" % (columns,))
+        finally:
+            _destroy(overlay)
+            _destroy(host)
 
 
 # ---------------------------------------------------------------------------
@@ -4744,7 +4826,7 @@ class TestControlTextHygiene(unittest.TestCase):
         tab.show()
         _pump(2)
         tab.controls.set_backends(["wgpu", "cpu"], "wgpu")
-        tab.controls.set_color_modes(["linear", "srgb"], "linear")
+        tab.controls.set_channels(["shade", "vertex_normal"], "shade")
         tab.controls.set_layers(["normals", "voxels"], {"normals": True})
         tab.overlay.set_channel("shade")
         tab.overlay.set_frame_ms(1.5)
@@ -5716,6 +5798,10 @@ class TestThemedIcons(unittest.TestCase):
         surfaces.append(("material editor", editor))
         overlay = StatusOverlay()
         self.addCleanup(_destroy, overlay)
+        # ``enable_controls`` is what builds the HUD dropdowns; without it the
+        # card has no combos and the walk would only ever see the ones the
+        # viewport tab happens to have already wired up.
+        overlay.enable_controls()
         surfaces.append(("status overlay", overlay))
         found = 0
         for label, surface in surfaces:
