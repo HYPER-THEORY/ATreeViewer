@@ -40,7 +40,7 @@ from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QAbstractButton, QApplication, QCheckBox, QComboBox, QDockWidget, QGraphicsItem, QGroupBox,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QPushButton,
-    QRadioButton, QSizePolicy, QSpinBox, QStyle, QToolButton, QTreeView, QWidget,
+    QRadioButton, QSizeGrip, QSizePolicy, QSpinBox, QStyle, QToolButton, QTreeView, QWidget,
 )
 import shiboken6  # noqa: E402
 
@@ -379,6 +379,80 @@ class TestTheme(unittest.TestCase):
         qss = theme_module.apply_theme(app)
         self.assertEqual(app.styleSheet(), qss)
         self.assertTrue(qss.strip().startswith("* { border-radius: 0; }"))
+
+
+# ---------------------------------------------------------------------------
+# the window's bottom-right corner
+# ---------------------------------------------------------------------------
+
+class TestStatusBarSizeGrip(unittest.TestCase):
+    """``QStatusBar``'s corner grip must not draw a white square on a black bar.
+
+    The bar adds a ``QSizeGrip`` child, and the theme's global ``QWidget { background: ... }``
+    rule paints every child it does not name, so the shipped window carried a white block in the
+    bottom-right corner of the black status bar.  The gate is the shape CONTRACT.md 10.32 set for
+    the two icon defects: a pixel count of a real widget under the committed sheet
+    (:class:`_GrabProbe`, defined beside the icon cases), plus the control that withdraws the rule
+    and proves the count can go red.
+    """
+
+    def _bar(self, sheet: str):
+        """A shown window whose status bar is drawn under ``sheet``."""
+        app = _app()
+        # ``apply_theme`` compares text before setting, so a stripped sheet has to be undone.
+        self.addCleanup(theme_module.apply_theme, app)
+        app.setStyleSheet(sheet)
+        window = QMainWindow()
+        window.resize(640, 240)
+        window.statusBar().showMessage("corner")
+        window.show()
+        _pump(4)
+        self.addCleanup(_destroy, window)
+        return window
+
+    def test_the_sheet_names_the_grip_and_the_grip_stays_live(self):
+        """Styled, not deleted.
+
+        ``setSizeGripEnabled(False)`` would also make the white square disappear, and would take
+        the corner resize with it, so the rule and a visible live grip are asserted together.
+        """
+        qss = theme_module.build_qss()
+        self.assertIn("QStatusBar QSizeGrip { background: transparent; }", qss)
+        window = self._bar(qss)
+        self.assertTrue(window.statusBar().isSizeGripEnabled())
+        grips = window.findChildren(QSizeGrip)
+        self.assertEqual(len(grips), 1, "Qt handed the status bar no corner grip to style")
+        self.assertTrue(grips[0].isVisible(), "an invisible grip is the deleted one by another name")
+
+    def test_the_shipped_corner_paints_no_white_square(self):
+        window = self._bar(theme_module.build_qss())
+        white = theme_module.PALETTE["bg"]
+        probe = _GrabProbe(window.statusBar())
+        self.assertEqual(probe.count(white), 0,
+                         "the corner paints %s pixels of %s: %s" % (
+                             probe.count(white), white, probe.summary(white)))
+        self.assertGreater(probe.count(theme_module.PALETTE["bg_dark"]), 0,
+                           "the bar itself stopped being the theme's black: %s" % probe.summary(white))
+
+    def test_withdrawing_the_rule_brings_the_square_back(self):
+        """The control: the committed sheet minus only the grip line, which is the old build.
+
+        Without this the green case could be counting a widget that never painted anything.
+        """
+        committed = theme_module.build_qss()
+        stripped = "\n".join(line for line in committed.splitlines()
+                             if "QStatusBar QSizeGrip" not in line)
+        self.assertNotIn("QStatusBar QSizeGrip", stripped)
+        window = self._bar(stripped)
+        grip = window.findChildren(QSizeGrip)[0]
+        white = theme_module.PALETTE["bg"]
+        probe = _GrabProbe(window.statusBar())
+        self.assertGreaterEqual(probe.count(white), grip.width() * grip.height(),
+                                "the withdrawn rule no longer reproduces the reported block: %s"
+                                % probe.summary(white))
+        self.assertTrue(probe.filled_block(white),
+                        "a square the size of the grip is what the user saw, not this: %s"
+                        % probe.summary(white))
 
 
 # ---------------------------------------------------------------------------
