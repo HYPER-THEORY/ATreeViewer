@@ -85,7 +85,8 @@ python -m atreeviewer.cli --load assets/yoshino_cherry_01/Tree_Yoshino_Cherry_01
 python -m atreeviewer.cli --command "load path/to/tree.atree" --command info
 python -m tests.selftest                   # the whole self test, 41.26 s against a 45 s guard
                                            # on a desktop measuring load witness 1.19x stall at the
-                                           # start and 1.02x when the run ended
+                                           # start and 1.02x when the run ended (the guard that run
+                                           # answered to is 45 s; contract 10.8 sets it to 50 s now)
 ```
 
 Paths may be quoted (`load "C:/some path/tree.atree"`) and several commands may
@@ -301,7 +302,7 @@ decorator on the case it describes, a row that cites no case running in the deli
 tier, a grammar verb nobody maps, or a README row
 that drifts from the data fails the build. The table below is generated from that data.
 
-The delivered run is the default tier: `python tests/selftest.py` inside the 45 s budget
+The delivered run is the default tier: `python tests/selftest.py` inside the 50 s budget
 is the number this repository reports green, `--quick` is the same suite with the shipped
 assets taken away and `--full` is the same suite with the extra asset tier added back, and
 the summary prints exactly which cases the default excludes and what each of them costs.
@@ -588,7 +589,7 @@ suite, the cross process CLI suite, the static repository checks, the sibling
 suites present in the checkout and the end to end JSON demo. Output is a per item
 timing table, a per suite summary, the subsystem table (which member the default
 path really uses), the contract members still owed by each owner and the blocked
-assertion list, plus the total against the default 45 second budget of contract 10.8
+assertion list, plus the total against the default 50 second budget of contract 10.8
 (60 s hard cap, `--budget` raises only the guard) and the tier block that says which cases
 this run did not measure. Above its first case the run also prints the machine condition its seconds
 are being measured under -- the start load witness of contract 10.30 -- and after its last suite it prints

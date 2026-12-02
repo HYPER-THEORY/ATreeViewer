@@ -10,7 +10,7 @@ Run it from the worktree root::
     python tests/selftest.py --quiet      # per suite summary only, no per item table
     python tests/selftest.py --assets-check  # only the shipped asset verdict
 
-The default time budget is 45 seconds (contract section 9.4), measured from the first
+The default time budget is 50 seconds (contract section 10.8), measured from the first
 step to the last. Exceeding it is a failure, not a warning. --full is a wider case set
 than the delivered run, so its guard is 120 seconds unless --budget names another, and a
 run that stops at its budget measured a prefix of its tier rather than the tier, so it is
@@ -42,7 +42,7 @@ Every one of those seconds arrives with the machine condition that produced it (
 and reports the slowest burst against the median: a CPU speed scales both the same way and
 cancels out of the ratio, so the number describes scheduling irregularity rather than which
 machine ran. It is stored in the ledger beside ``total_s`` and printed on every tier line.
-The witness explains a measurement and never changes one -- the 45 s guard, the exit codes
+The witness explains a measurement and never changes one -- the 50 s guard, the exit codes
 and the case bodies are untouched -- and a run that could not measure one records no tier,
 because a missing witness silently read as 1.0 would be a claim that the machine was quiet.
 
@@ -75,7 +75,7 @@ EXIT_HARNESS = 2
 EXIT_BUDGET = 3
 EXIT_ASSETS = 4
 
-#: Contract 10.8 budgets the delivered (default) tier at 45 s of a 60 s hard cap. The
+#: Contract 10.8 budgets the delivered (default) tier at 50 s of a 60 s hard cap. The
 #: full tier runs strictly more cases (assets A, B and C plus the select all eviction
 #: pressure), so it gets its own guard instead of failing a budget it was never given.
 #: ``--budget`` overrides either number.
@@ -333,7 +333,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--budget",
         type=float,
         default=None,
-        help="wall clock limit in seconds (default 45 for the delivered default and quick "
+        help="wall clock limit in seconds (default 50 for the delivered default and quick "
         "tiers, %.0f for --full, which is a wider case set and not the delivered number)"
         % FULL_BUDGET_S,
     )
@@ -579,14 +579,19 @@ def witness_note(entry: Dict[str, Any]) -> str:
 
 
 def guard_note(entry: Dict[str, Any], tier: str) -> str:
-    """Name it when a recorded run finished under a raised guard rather than its tier default."""
+    """Name it when a recorded run finished under a guard other than its tier default."""
     recorded = entry.get("budget_s")
     if recorded is None:
         return ""
     natural = FULL_BUDGET_S if tier == "full" else harness.DEFAULT_BUDGET_S
-    if abs(float(recorded) - natural) < 0.01:
+    measured = float(recorded)
+    if abs(measured - natural) < 0.01:
         return ""
-    return ", under a raised --budget %.2f rather than the tier guard %.0f" % (float(recorded), natural)
+    #: A record taken before contract 10.8 moved the guard sits below the current number.
+    #: Calling that "raised" would report the re-cut as someone buying time, so the
+    #: direction is stated from the two figures rather than assumed from one word.
+    word = "raised" if measured > natural else "lower"
+    return ", under a %s --budget %.2f rather than the tier guard %.0f" % (word, measured, natural)
 
 
 def tier_report(tier: str, ledger: Dict[str, Any], rows: Sequence[Sequence[Any]], stream, recorded: bool = True) -> None:
@@ -941,7 +946,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.full:
         os.environ["ATREEVIEWER_FULL"] = "1"
 
-    #: The guard follows the tier unless the caller named one: 45 s is the contract 10.8
+    #: The guard follows the tier unless the caller named one: 50 s is the contract 10.8
     #: allocation for the delivered default run (and quick is that run minus the assets),
     #: while --full adds cases and needs the wider number to be a measurement at all.
     budget_limit = args.budget

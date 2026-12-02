@@ -646,7 +646,7 @@ def _acquire_session(args, timeout: float):
     Every fresh ``python -m atreeviewer.cli`` child costs about 0.25s and its first
     frame pays the adapter and shader set-up again (1.4s, measured). Reusing one
     warm child across the session suites is what keeps the whole self test inside
-    the 45s wall clock of contract 9.4 without dropping a single assertion. The
+    the 50s wall clock of contract 10.8 without dropping a single assertion. The
     child is closed when the last pooled class finishes, and an atexit hook clears
     leftovers if a class never reached its teardown.
     """
@@ -3431,14 +3431,14 @@ class LoadWitnessTest(unittest.TestCase):
         stream = io.StringIO()
         stored = selftest.record_tier(
             {}, "default", 41.05, self.rows, stream,
-            witness=witness, witness_end=witness_end, budget_s=45.0
+            witness=witness, witness_end=witness_end, budget_s=50.0
         )
         self.assertTrue(stored, stream.getvalue())
         with open(path, "r", encoding="utf-8") as handle:
             ledger = json.load(handle)
         entry = ledger["default"]
         self.assertEqual(entry["total_s"], 41.05, entry)
-        self.assertEqual(entry["budget_s"], 45.0, entry)
+        self.assertEqual(entry["budget_s"], 50.0, entry)
         self.assertIsInstance(entry.get("witness"), dict, "the seconds and their condition are one record")
         self.assertEqual(entry["witness"]["stall"], witness["stall"], entry["witness"])
         self.assertGreater(float(entry["witness"]["median_ms"]), 0.0, entry["witness"])
@@ -3461,7 +3461,7 @@ class LoadWitnessTest(unittest.TestCase):
         ledger = {}
         stream = io.StringIO()
         stored = selftest.record_tier(
-            ledger, "default", 44.0, self.rows, stream, witness=None, witness_end=None, budget_s=45.0
+            ledger, "default", 44.0, self.rows, stream, witness=None, witness_end=None, budget_s=50.0
         )
         text = stream.getvalue()
         self.assertFalse(stored, "a witnessless run may not report that it stored a tier")
@@ -3487,7 +3487,7 @@ class LoadWitnessTest(unittest.TestCase):
         ledger = {}
         stream = io.StringIO()
         stored = selftest.record_tier(
-            ledger, "default", 45.26, self.rows, stream, witness=witness, witness_end=None, budget_s=45.0
+            ledger, "default", 45.26, self.rows, stream, witness=witness, witness_end=None, budget_s=50.0
         )
         text = stream.getvalue()
         self.assertFalse(stored, "a run with one sample may not report a paired tier")
@@ -3501,7 +3501,7 @@ class LoadWitnessTest(unittest.TestCase):
         stream = io.StringIO()
         self.assertFalse(
             selftest.record_tier(
-                {}, "default", 45.26, self.rows, stream, witness=None, witness_end=witness, budget_s=45.0
+                {}, "default", 45.26, self.rows, stream, witness=None, witness_end=witness, budget_s=50.0
             )
         )
         self.assertIn("no load witness at the start of the run", stream.getvalue(), stream.getvalue())
@@ -3534,7 +3534,7 @@ class LoadWitnessTest(unittest.TestCase):
         selftest = importlib.import_module("tests.selftest")
         witness, witness_end = self.pair()
         ledger = {
-            "default": {"total_s": 41.05, "when": "x", "python": "3.13.11", "budget_s": 45.0,
+            "default": {"total_s": 41.05, "when": "x", "python": "3.13.11", "budget_s": 50.0,
                         "witness": witness, "witness_end": witness_end, "cases": {}},
             "quick": {"total_s": 35.25, "when": "y", "python": "3.13.11", "cases": {}},
             #: a pre-10.31 record: it has the start reading and no end one, so its line has to
@@ -3571,7 +3571,7 @@ class LoadWitnessTest(unittest.TestCase):
         witness, witness_end = self.pair()
         raised = {"total_s": 45.77, "when": "z", "python": "3.13.11", "budget_s": 105.0,
                   "witness": witness, "witness_end": witness_end, "cases": {}}
-        natural = {"total_s": 41.05, "when": "z", "python": "3.13.11", "budget_s": 45.0,
+        natural = {"total_s": 41.05, "when": "z", "python": "3.13.11", "budget_s": 50.0,
                    "witness": witness, "witness_end": witness_end, "cases": {}}
         self.assertIn("raised --budget 105.00", selftest.guard_note(raised, "default"), raised)
         self.assertEqual(selftest.guard_note(natural, "default"), "")

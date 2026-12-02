@@ -1345,9 +1345,17 @@ class LoadWitnessWiringTest(unittest.TestCase):
             self.assertIsInstance(_constant(self.HARNESS, name), float | int, "%s has to stay numeric" % name)
 
     def test_the_guard_and_the_exit_codes_are_untouched(self):
-        """10.30 fixes the interpretability of the clock, never the clock."""
-        self.assertEqual(float(_constant(self.HARNESS, "DEFAULT_BUDGET_S")), 45.0,
-                         "the delivered guard moved; 10.30 forbids raising it")
+        """10.30 fixes the interpretability of the clock; the clock moves by contract re-cut only."""
+        self.assertEqual(float(_constant(self.HARNESS, "DEFAULT_BUDGET_S")), 50.0,
+                         "the delivered guard moved off the 50 s that contract 10.8 allocates")
+        #: The re-cut is only honest while the gate still bites: the guard stays inside the
+        #: 60 s ceiling the user set, the --full tier keeps its own number, a run that trips
+        #: the guard still exits 3, and it still refuses to record a tier it did not finish.
+        self.assertEqual(float(_constant(self.HARNESS, "HARD_BUDGET_S")), 60.0,
+                         "the 60 s ceiling the user set moved; 10.8 owns that number")
+        self.assertLess(float(_constant(self.HARNESS, "DEFAULT_BUDGET_S")),
+                        float(_constant(self.HARNESS, "HARD_BUDGET_S")),
+                        "a guard at or above the 60 s ceiling cannot be exceeded, so it stops being a gate")
         selftest_source = _source(self.SELFTEST)
         self.assertIn("FULL_BUDGET_S = 120.0", selftest_source, "the --full guard moved as well")
         for name, value in (("EXIT_OK", 0), ("EXIT_FAILURES", 1), ("EXIT_HARNESS", 2), ("EXIT_BUDGET", 3), ("EXIT_ASSETS", 4)):

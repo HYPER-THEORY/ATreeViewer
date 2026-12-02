@@ -596,8 +596,9 @@ ViewerRenderer.detach_target() -> None      # render_to_view stays as an alias
 - Real GPU offscreen rendering with pixel assertions is mandatory. An
   unavailable driver or adapter is a FAIL, never a SKIP.
 - `QT_QPA_PLATFORM=offscreen` is required for the UI suite, which must run in a
-  single process; the whole self test must stay under 45 s, budget exhaustion
-  exits with code 3 as dev4 defined.
+  single process; the whole self test must stay under the guard section 10.8
+  allocates it (50 s since the wave A re-cut, 45 s as first written here), budget
+  exhaustion exits with code 3 as dev4 defined.
 - `atreeviewer.cli` must reach the real `AtreeResource`, the real
   `ViewerRenderer` and the real UI shell once merged; the bundled
   `_fallback.py` reader and `_stub_renderer.py` remain available only behind an
@@ -824,6 +825,40 @@ prose and comment text. The slices therefore stay as cut, and the honest reading
 budget is "34-39 s on this desktop, guard at 45 s, ceiling at 60 s". Anyone who needs
 more than the observed 1.7 s on cli trims child processes first and says what they
 trimmed.
+
+Re-cut once more, on the user's instruction after wave A: **the delivered guard is now
+50 s.** `DEFAULT_BUDGET_S` in `tests/harness.py` moves from 45.0 to 50.0, `tests/selftest.py`
+prints, refuses and reports at that number, and the pin in
+`LoadWitnessWiringTest.test_the_guard_and_the_exit_codes_are_untouched` reads 50 s and now
+also pins `HARD_BUDGET_S` at 60 s and the guard strictly below it, so a moved number cannot
+leave behind a gate that can never trip. The evidence for the move is this section's own
+record rather than a model: the tier finished at 45.77 s under a raised guard while the
+unraised run of the same command on the same tree stopped at 45 s, printed `the budget was
+exceeded, this run fails`, refused its tier and exited 3 with no case failed, and dev4 has
+stops of the same class on record at 45.26, 45.86 and 46.46 s (10.30, 10.31). A guard that
+sits below the tier's own finished spread reports a clock and not a regression, which is
+exactly the defect 10.31 names as worth fixing.
+
+What the move does not buy, bounded against the 10.30 ruling that put "raising the guard,
+defaulting `--budget`, conditional skips, retry loops" out: three of those four are still out.
+The guard moved by a contract decision written in this section, not by a run granting itself
+time. `--budget` is still only an argument a caller types and nothing defaults it, the load
+witness still explains a second and never cancels one, a stopped run still exits 3 and still
+refuses its tier, the five exit codes are unchanged, and no assertion was relaxed. The slices
+are not re-cut either: core 4 s, render 4 s, ui 11 s, cli 20 s, static 3 s, steps 3 s still sum
+to 45 s, and the 5 s between that sum and the guard is slack on the clock rather than a new
+allowance - nobody may spend it on more child processes, and the group that grows past its
+figure still trims setup and child-process cost rather than assertions and says so in the
+report. The user's 60 s ceiling is untouched, so the guard now sits 10 s below the ceiling
+instead of 15 s and 5 s above the sum of its slices. The surface is dev4's five test files
+plus the prose here and in the README: no `atreeviewer/**` module, no dev2 file and no dev3
+test file moved, which is the boundary 10.30 keeps.
+
+One consequence is on the printed side rather than the gate: `guard_note` compares a ledger
+record's `budget_s` with the tier's current guard, so the runs recorded here against 45 s -
+which stay quoted as measured throughout this document and in the README - now print
+`under a lower --budget 45.00 rather than the tier guard 50` instead of being labelled
+raised. The wording follows the direction of the difference; the figures are the history.
 
 ### 10.9 Blocked reasons must be re-derived, and three of them are now stale
 
