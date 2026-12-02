@@ -2133,7 +2133,7 @@ class TestAsyncLoad(unittest.TestCase):
         """
         self.assertTrue(_has_asset(), _ASSET)
         window = self.real_window()
-        self.assertNotIn("Hierarchy outliner", window.tab_titles())
+        self.assertNotIn("Hierarchy Outliner", window.tab_titles())
         started = time.perf_counter()
         reply = window.open_path(_ASSET)
         call_ms = (time.perf_counter() - started) * 1000.0
@@ -2148,7 +2148,7 @@ class TestAsyncLoad(unittest.TestCase):
         self.assertEqual(state.get("worker"), "atreeviewer-load", state)
         self.assertTrue(state.get("polling"), state)
         # No half built state is visible: the dependent tabs arrive with the report.
-        self.assertNotIn("Hierarchy outliner", window.tab_titles())
+        self.assertNotIn("Hierarchy Outliner", window.tab_titles())
         self.assertIsNone(window.hierarchy_tab())
         self.assertEqual(window.load_state().get("rejections"), 0, state)
         line = window.statusBar().currentMessage()
@@ -2162,7 +2162,7 @@ class TestAsyncLoad(unittest.TestCase):
         self.assertEqual(os.path.basename(str(done.get("loaded_path"))),
                          os.path.basename(_ASSET), done)
         self.assertGreaterEqual(int(done.get("polls") or 0), 1, done)
-        self.assertIn("Hierarchy outliner", window.tab_titles())
+        self.assertIn("Hierarchy Outliner", window.tab_titles())
         big = window.open_path(_BIG_ASSET)
         self.assertEqual(big.get("mode"), "async", big)
         inside, after, spin_ms, done, beat = _spin_load(window, tick_ms=self.TICK_MS)
@@ -2318,12 +2318,12 @@ class TestAsyncLoad(unittest.TestCase):
         controller = controller_target(window.controller)
         self.assertEqual(controller.async_load_count, 1, controller.async_load_count)
         self.assertEqual(controller.load_count, 0, "the refusal fell back to a sync load")
-        self.assertNotIn("Hierarchy outliner", window.tab_titles())
+        self.assertNotIn("Hierarchy Outliner", window.tab_titles())
         window.wait_for_load(4000)
         done = window.load_state()
         self.assertEqual(done.get("phase"), "ready", done)
         self.assertEqual(done.get("loaded_path"), first, done)
-        self.assertIn("Hierarchy outliner", window.tab_titles())
+        self.assertIn("Hierarchy Outliner", window.tab_titles())
         # The refusal was about the overlap, not a latched lock: once the first load has
         # reported, a new one is taken.
         again = window.open_path(second, wait_ms=4000)
@@ -2572,7 +2572,7 @@ class TestAsyncLoad(unittest.TestCase):
         self.assertEqual(len(fallback), 1, new)
         self.assertTrue(fallback[0].isascii(), fallback[0])
         self.assertIn("loading synchronously", fallback[0], fallback[0])
-        self.assertIn("Hierarchy outliner", window.tab_titles())
+        self.assertIn("Hierarchy Outliner", window.tab_titles())
         self.assertGreater(int(window.hierarchy_tab().scene_stats()["rows"]), 1, state)
 
     def test_no_ui_side_decoder_is_reachable_from_a_load(self):
@@ -4315,7 +4315,7 @@ def child_loaded_session(asset: str = "") -> int:
               (window.docks.close_errors() or ["none"])[0][:120])
         # The user visible half: a closed tab has to come back as a working viewport,
         # not as a Python wrapper whose C++ side Qt already deleted.
-        fresh = window.add_tab("viewport", "3D viewport")
+        fresh = window.add_tab("viewport", "3D Viewport")
         _settle_pump(qt, 60.0)
         print("reopen_kind", type(fresh).__name__)
         print("reopen_is_new", fresh is not tab)

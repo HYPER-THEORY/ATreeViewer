@@ -58,9 +58,9 @@ DEFAULT_HEIGHT = 800
 
 #: Tab kind -> (default title, menu label).
 TAB_KINDS = {
-    "hierarchy": ("Hierarchy", "Hierarchy outliner"),
-    "viewport": ("Viewport", "3D viewport"),
-    "material": ("Materials", "Material editor"),
+    "hierarchy": ("Hierarchy", "Hierarchy Outliner"),
+    "viewport": ("Viewport", "3D Viewport"),
+    "material": ("Materials", "Material Editor"),
 }
 
 #: Milliseconds between two readiness polls of an in-flight background load.  The

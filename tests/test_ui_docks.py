@@ -645,10 +645,10 @@ class TestMainWindow(unittest.TestCase):
         # CONTRACT.md 9.2 makes the canvas a startup lifetime, not a load side
         # effect: the viewport is there from the first frame, so releasing it on
         # close is always exercised.
-        self.assertEqual(self.window.tab_titles(), ["3D viewport"])
+        self.assertEqual(self.window.tab_titles(), ["3D Viewport"])
         tab = self.window.viewport_tab()
         self.assertIsNotNone(tab)
-        self.assertIs(self.window.add_tab("viewport", "3D viewport"), tab)
+        self.assertIs(self.window.add_tab("viewport", "3D Viewport"), tab)
         self.assertEqual(tab.render_items(), [])
         self.assertEqual(tab.snapshot()["items"], 0)
         canvas = tab.ensure_render_canvas()
@@ -663,9 +663,9 @@ class TestMainWindow(unittest.TestCase):
     def test_open_path_creates_and_reuses_tabs(self):
         _load(self.window, os.path.join("assets", "Tree_D.atree"))
         titles = self.window.tab_titles()
-        self.assertIn("Hierarchy outliner", titles)
-        self.assertIn("3D viewport", titles)
-        self.assertIn("Material editor", titles)
+        self.assertIn("Hierarchy Outliner", titles)
+        self.assertIn("3D Viewport", titles)
+        self.assertIn("Material Editor", titles)
         self.assertEqual(len(self.window.tab_ids()), 3)
         # Reopening must not stack duplicates.
         _load(self.window, os.path.join("assets", "Tree_D.atree"))
@@ -677,7 +677,7 @@ class TestMainWindow(unittest.TestCase):
         _load(self.window, "C:/tmp/not_a_tree.txt")
         # The viewport exists from startup; a rejected path must not add the
         # asset driven tabs or clear the ones already open.
-        self.assertEqual(self.window.tab_titles(), ["3D viewport"])
+        self.assertEqual(self.window.tab_titles(), ["3D Viewport"])
         self.assertIn("unsupported file type", self.window.last_error())
         # Section 5: a path the window will not load may never reach the worker thread,
         # so the load report says nothing was started rather than hiding a running load.
@@ -692,7 +692,7 @@ class TestMainWindow(unittest.TestCase):
     def test_add_tab_validates_kind(self):
         with self.assertRaises(ValueError):
             self.window.add_tab("bogus", "Bogus")
-        widget = self.window.add_tab("material", "Material editor")
+        widget = self.window.add_tab("material", "Material Editor")
         self.assertIsInstance(widget, MaterialEditorTab)
 
     def test_status_bar_reports_file_and_nodes(self):
@@ -761,7 +761,7 @@ class TestMainWindow(unittest.TestCase):
         _pump()
         view_menu = self._menu("View")
         toggle = [a for a in view_menu.actions()
-                  if a.text() == "Hierarchy outliner"]
+                  if a.text() == "Hierarchy Outliner"]
         self.assertEqual(len(toggle), 1)
         self.assertTrue(toggle[0].isChecked())
         toggle[0].trigger()
@@ -1092,7 +1092,7 @@ class TestTabDisposal(unittest.TestCase):
         _pump(2)
         self.assertFalse(shiboken6.isValid(first))
 
-        content = self.window.add_tab("viewport", "3D viewport")
+        content = self.window.add_tab("viewport", "3D Viewport")
         _pump(4)
 
         self.assertIsNot(content, first)
@@ -1374,7 +1374,7 @@ class TestFirstFrameAfterClose(unittest.TestCase):
         self.assertEqual(self.window.docks.close_errors(), [])
         self.assertEqual(self.window.dispose_errors(), [], state)
 
-        rebuilt = self.window.add_tab("viewport", "3D viewport")
+        rebuilt = self.window.add_tab("viewport", "3D Viewport")
         _pump(2)
         self.assertIsNot(rebuilt, tab)
         rebuilt.ensure_render_canvas()
