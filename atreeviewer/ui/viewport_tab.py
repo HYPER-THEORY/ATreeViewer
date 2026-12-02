@@ -49,7 +49,7 @@ from __future__ import annotations
 import inspect
 import os
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from PySide6.QtCore import QEvent, QObject, QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QImage, QWheelEvent
@@ -61,7 +61,7 @@ from . import icons, status_text, theme
 from .facade import (
     FallbackOrbitCamera, box_numbers, camera_frame_box, default_available_channels,
     facade_attempt, facade_call, facade_probe, facade_value, focus_camera, frame_ms,
-    frame_pixels,
+    frame_pixels, warmup_is_running, warmup_state_reader,
 )
 from .status_overlay import StatusOverlay, MARGIN
 
@@ -166,6 +166,13 @@ class ViewportTab(QWidget):
         # ``(frame_count, array)`` for the readback this tab already holds: one frame is
         # downloaded once, however many readers ask for it in that tick.
         self._readback_memo: Optional[Tuple[int, Any]] = None
+        # ``(facade, reader)`` for the renderer warm-up report, so the optional door is
+        # resolved once per controller instead of on every tick of the pump.
+        self._warm_probe: Tuple[Any, Optional[Callable[[], Any]]] = (None, None)
+        # True while the pump is parked because the frame source is still building its
+        # renderer.  The tick that finds it there closes the hold and re-opens the
+        # CONTRACT.md 10.20 window, so the wait is never charged to the frame budget.
+        self._warm_holding = False
         # ``(facade, supported)`` for the ``pixel_evidence`` keyword, so the signature is
         # inspected once per controller and not once per frame.
         self._evidence_capability: Tuple[Any, bool] = (None, False)
@@ -1131,6 +1138,71 @@ class ViewportTab(QWidget):
         """A renderer, or a controller that can be asked for frames."""
         return self._renderer is not None or self._facade is not None
 
+    # ------------------------------------------------------- renderer warm-up
+    def _renderer_warming(self) -> bool:
+        """True while the controller is still building the renderer it draws with.
+
+        The answer is the frame source's own report, read through an optional facade
+        door (:data:`atreeviewer.ui.facade.WARMUP_STATE_METHODS`).  A tab with an
+        injected renderer never asks, because nothing is being built; a controller
+        without the door is hunted once and then costs a tick a plain ``False``, so a
+        session that cannot delegate stays on the path it has always used.
+        """
+        if self._renderer is not None or self._facade is None:
+            return False
+        cached, reader = self._warm_probe
+        if cached is not self._facade:
+            reader = warmup_state_reader(self._facade)
+            self._warm_probe = (self._facade, reader)
+        if reader is None:
+            return False
+        try:
+            return warmup_is_running(reader())
+        except Exception:  # pragma: no cover - a report that raised is no report
+            return False
+
+    def _hold_for_renderer(self) -> bool:
+        """Park one tick while asking for a frame would block this thread; True if parked.
+
+        Building a renderer is the one part of producing a frame that cannot be paid in
+        milliseconds: ``wgpu`` parses its native header lazily and then asks the driver
+        for an adapter and a device, which measures a couple of seconds of unbroken
+        Python CPU on this machine and lives entirely inside a third-party library.  A
+        window that pays it inline appears and then answers nothing for the length of the
+        parse -- the freeze this gate exists to remove.  ``atreeviewer.app`` starts the
+        work on the controller's worker thread; this is the other half of that deal, and
+        without it the pump would simply be the thread that waits on the lock instead.
+
+        Parking keeps the CONTRACT.md 10.20 obligation open but unspent, which is what the
+        gate field already records: the asks were never made, so the bounded budget of
+        :data:`FIRST_FRAME_ATTEMPTS` and :data:`FIRST_FRAME_BUDGET_MS` must not run down on
+        them.  Nothing spends the window during a park -- a parked tick returns before the
+        budget is looked at -- and the tick that finds the renderer there opens it again
+        from zero.  A slow driver therefore delays the first frame instead of settling the
+        obligation as "refused" while the UI thread was doing nothing but waiting.
+        """
+        if not self._renderer_warming():
+            if not self._warm_holding:
+                return False
+            self._warm_holding = False
+            self._idle_note = self._empty_session_note()
+            if self._frame_debt:
+                self._debt_gate = ""
+                self._debt_started = time.monotonic()
+                self._debt_attempts = 0
+            return False
+        self._warm_holding = True
+        # The wait is work and not an idle pump, so it is announced through the same door
+        # every other "ask me again" uses: the dirty flag, the idle clock and the overlay's
+        # ACTIVE line all move with the reason the tab is not drawing.
+        self.mark_dirty()
+        self._idle_note = status_text.RENDERER_WARMING
+        if self._frame_debt:
+            # Only the gate is written here.  The budget window belongs to the tick that
+            # is allowed to spend it -- the one below that finds the renderer there.
+            self._debt_gate = status_text.RENDERER_WARM_GATE
+        return True
+
     def _on_tick(self) -> None:
         if self._disposed:
             # A queued tick that lands during teardown has no pump to stop: dispose has
@@ -1148,6 +1220,11 @@ class ViewportTab(QWidget):
 
     def _tick_body(self) -> None:
         """One pump tick, with the visibility gate already passed or bypassed."""
+        if self._hold_for_renderer():
+            # Nothing is drawn while the frame source is still building its renderer, so
+            # the flight waits with the pump instead of burning keyframes into a blank
+            # target.
+            return
         if self._flight is not None:
             # Ask the camera to move first: the frame drawn below is the keyframe, and
             # drawing the pose the flight left behind would show one step late.

@@ -56,6 +56,27 @@ _FALBACK_MODULE = "atreeviewer.cli._fallback"
 #: How long ``wait`` blocks for a pending ``load_async`` when given no argument.
 DEFAULT_WAIT_S = 30.0
 
+#: Frame size the renderer warm-up builds at (see :meth:`start_renderer_warmup`).
+#: It is deliberately not the window's size: the first real frame resizes the
+#: targets, so this only has to be a size ``ViewerRenderer`` accepts, and a small
+#: one keeps the buffers it throws away cheap.
+WARMUP_WIDTH = 640
+WARMUP_HEIGHT = 480
+
+#: Seconds :meth:`HeadlessController.dispose` waits for a warm-up thread that is
+#: still building the renderer.  The work itself is the GPU backend's one-time
+#: setup, so this only bounds a hung driver; the lock the worker holds is what
+#: actually orders teardown against creation.
+WARMUP_JOIN_TIMEOUT_S = 5.0
+
+#: Seconds an :meth:`arm_renderer_warmup` worker waits for the window to be on screen
+#: before it starts building anyway.  The wait is a favour to the UI thread and not a
+#: promise to it: holding the interpreter in a two second import while Qt is still
+#: constructing and polishing the window makes the window arrive later than the freeze
+#: this warm-up exists to remove, so the thread is armed first and released once the
+#: window is up.  A release that never comes has to stop costing the first frame.
+WARMUP_ARM_TIMEOUT_S = 2.0
+
 #: Modules and the member the CLI needs from each, with the owning branch. These
 #: strings are what a missing collaborator reports, so the failure is actionable.
 _COLLABORATORS: Tuple[Tuple[str, str, str, str], ...] = (
@@ -313,6 +334,17 @@ class HeadlessController(object):
         # asynchronous loading ----------------------------------------------
         self._async_lock = threading.Lock()
         self._async: Optional[Dict[str, Any]] = None
+
+        # renderer warm-up ---------------------------------------------------
+        # ``_render_lock`` guards building the renderer, so a worker thread can do
+        # it while the UI thread is drawing (see :meth:`start_renderer_warmup`).
+        # ``_warmup_lock`` guards only the report, which the pump reads on tick.
+        self._render_lock = threading.Lock()
+        self._warmup_lock = threading.Lock()
+        self._warmup: Optional[Dict[str, Any]] = None
+        #: Set by :meth:`dispose` under ``_render_lock``: a warm-up that has not
+        #: built anything yet must not build a renderer into a closed session.
+        self._renderer_closed: bool = False
 
     # -- collaborator resolution ------------------------------------------------
 
@@ -2376,21 +2408,31 @@ class HeadlessController(object):
         return None
 
     def _ensure_renderer(self, width: int, height: int) -> Any:
-        if self.renderer is None:
-            self.renderer = self._create_renderer(width, height)
-            self._renderer_owned = True
-            self._renderer_size = (int(width), int(height))
+        """Return a renderer able to draw at ``(width, height)``, building it once.
+
+        The lock is what makes :meth:`start_renderer_warmup` safe: whoever arrives
+        second looks again instead of asking a driver for a second device, and
+        :meth:`dispose` holds the same lock when it drops the renderer, so a
+        creation cannot land behind the teardown.  An uncontended acquire is
+        nanoseconds against a frame, so the whole body runs under it rather than
+        only the creation branch.
+        """
+        with self._render_lock:
+            if self.renderer is None:
+                self.renderer = self._create_renderer(width, height)
+                self._renderer_owned = True
+                self._renderer_size = (int(width), int(height))
+                return self.renderer
+            if self._renderer_size != (int(width), int(height)):
+                resize = getattr(self.renderer, "resize", None)
+                if resize is None:
+                    raise CommandError("the injected renderer cannot be resized to %dx%d" % (width, height))
+                try:
+                    resize(width, height)
+                except Exception as exc:
+                    raise CommandError("renderer refused size %dx%d: %s" % (width, height, self._one_line(exc)))
+                self._renderer_size = (int(width), int(height))
             return self.renderer
-        if self._renderer_size != (int(width), int(height)):
-            resize = getattr(self.renderer, "resize", None)
-            if resize is None:
-                raise CommandError("the injected renderer cannot be resized to %dx%d" % (width, height))
-            try:
-                resize(width, height)
-            except Exception as exc:
-                raise CommandError("renderer refused size %dx%d: %s" % (width, height, self._one_line(exc)))
-            self._renderer_size = (int(width), int(height))
-        return self.renderer
 
     def _create_renderer(self, width: int, height: int) -> Any:
         if self.stub_renderer:
@@ -2415,6 +2457,194 @@ class HeadlessController(object):
             fmt = "rgba8unorm"
         self._pixel_format = fmt
         return renderer_module.ViewerRenderer(device, fmt, width, height)
+
+    # -- renderer warm-up -------------------------------------------------------
+
+    def start_renderer_warmup(self, width: Optional[int] = None,
+                              height: Optional[int] = None,
+                              armed: bool = False) -> Dict[str, Any]:
+        """Build the renderer on a worker thread, and report that it started.
+
+        A session pays for the GPU backend once per process: ``wgpu`` parses its
+        native header lazily and then asks the driver for an adapter and a device.
+        Measured on this machine that is a couple of seconds of pure Python CPU in
+        one unbroken block, and nothing in this repository shortens it -- which
+        means the only thing the session can still decide is *who waits for it*.
+        Asked from the UI thread, it is a window that appears and then refuses to
+        answer for two seconds.  Asked here, it is background work a responsive
+        window waits on, and the caller reads :meth:`renderer_warmup_state` until
+        the answer is ``ready``.
+
+        Nothing is drawn on the worker thread and no GPU object crosses to it
+        before the UI asks for a frame, so there is one thread using the device at
+        a time; :meth:`_ensure_renderer` holds the lock that guarantees it.
+
+        ``armed`` starts the thread but does not let it build yet: the build waits
+        for :meth:`release_renderer_warmup`, or for :data:`WARMUP_ARM_TIMEOUT_S`,
+        while still reporting ``running`` so the viewport parks either way.  See
+        :meth:`arm_renderer_warmup` for why the wait matters.
+
+        Idempotent: while a warm-up is running a second call reports the same one
+        instead of starting another thread, and a session that already has a
+        renderer (an injected one, or one the first frame built) reports ``ready``
+        without touching the driver.
+        """
+        size = (int(WARMUP_WIDTH if width is None else width),
+                int(WARMUP_HEIGHT if height is None else height))
+        with self._warmup_lock:
+            record = self._warmup
+            if record is not None and record["state"] == "running" \
+                    and record["thread"].is_alive():
+                return self._warmup_report(record)
+            if self.renderer is not None:
+                # Nothing to build: an injected renderer, or one the first frame
+                # already made.  Reported as ready with no thread behind it.
+                record = {
+                    "state": "ready",
+                    "error": "",
+                    "started": time.perf_counter(),
+                    "elapsed_ms": 0.0,
+                    "size": tuple(self._renderer_size),
+                    "thread": None,
+                    "go": None,
+                }
+                self._warmup = record
+                return self._warmup_report(record)
+            go = threading.Event() if armed else None
+            record = {
+                "state": "running",
+                "error": "",
+                "started": time.perf_counter(),
+                "elapsed_ms": None,
+                "size": size,
+                "go": go,
+                "thread": None,
+            }
+            # Built after the record exists, because the worker is handed the record it
+            # has to write its outcome into.
+            record["thread"] = threading.Thread(
+                target=self._warmup_worker,
+                args=(size[0], size[1], record, go),
+                name="atreeviewer-warmup",
+                daemon=True,
+            )
+            self._warmup = record
+            thread = record["thread"]
+        thread.start()
+        return self._warmup_report(record)
+
+    def arm_renderer_warmup(self, width: Optional[int] = None,
+                            height: Optional[int] = None) -> Dict[str, Any]:
+        """Warm up, but hold the build until the window asks for it.
+
+        The GPU backend's one-time cost is mostly an *import*: ``wgpu`` pulls its cffi
+        bindings and pycparser with it, and the widget side of a window does the same
+        kind of work (``rendercanvas`` arrives lazily from inside the viewport).  Run
+        both at once and they serialise on the interpreter, so a warm-up started in the
+        middle of window construction delivers a window that appears later than the
+        freeze it was meant to avoid -- measured here as the same two seconds, moved
+        from after ``show()`` into ``show()``.
+
+        So the launch arms the warm-up before the window exists, which is what lets the
+        viewport park its pump from the very first tick, and releases it once the window
+        is on screen and the UI thread is only waiting for events.  That is CONTRACT.md
+        section 5's rule for the decode -- work off the UI thread, a state reported
+        instead of a blocked window -- applied to the GPU backend, together with the
+        section 10.20 obligation that the first frame is still requested and presented
+        once the renderer exists.
+        """
+        return self.start_renderer_warmup(width, height, armed=True)
+
+    def release_renderer_warmup(self) -> Dict[str, Any]:
+        """Let an armed warm-up start building, and report what it is doing.
+
+        Cheap, idempotent and safe to call when nothing is armed: the answer is always
+        the same report :meth:`renderer_warmup_state` gives, so a caller that releases
+        can immediately look at the same record it just started.
+        """
+        with self._warmup_lock:
+            record = self._warmup
+            go = record.get("go") if isinstance(record, dict) else None
+        if go is not None:
+            go.set()
+        return self.renderer_warmup_state()
+
+    def _warmup_worker(self, width: int, height: int, record: Dict[str, Any],
+                       go: Optional[Any] = None) -> None:
+        """Build the renderer off the UI thread, or record why it could not be built.
+
+        A failure is a report and never an exception escaping into a thread the UI
+        does not supervise: the frame door stays available, and the next draw simply
+        goes down the synchronous path this session used before.
+        """
+        if go is not None:
+            # Parked, not working: waiting on an Event costs no interpreter time, which
+            # is the entire point of arming.  The timeout is what keeps a warm-up that
+            # nobody released from also being a first frame that never arrives.
+            go.wait(WARMUP_ARM_TIMEOUT_S)
+        if self._renderer_closed:
+            record["state"] = "skipped"
+            return
+        try:
+            self._ensure_renderer(width, height)
+        except Exception as exc:
+            record["error"] = "%s: %s" % (type(exc).__name__, self._one_line(exc))
+            record["state"] = "failed"
+            return
+        record["state"] = "ready"
+
+    def renderer_warmup_state(self) -> Dict[str, Any]:
+        """``{state, running, armed, ready, error, elapsed_ms, size, thread}`` for the warm-up.
+
+        ``state`` is ``""`` when no warm-up was ever asked for, then ``running``,
+        ``ready``, ``failed`` or ``skipped``.  The call is cheap and takes no lock the
+        worker holds, because the viewport pump reads it on every tick to decide
+        whether asking for a frame would block the UI thread.
+        """
+        with self._warmup_lock:
+            record = self._warmup
+            if record is None:
+                return {
+                    "state": "",
+                    "running": False,
+                    "armed": False,
+                    "ready": self.renderer is not None,
+                    "error": "",
+                    "elapsed_ms": None,
+                    "size": [int(self._renderer_size[0]), int(self._renderer_size[1])],
+                    "thread": "",
+                }
+            if record["state"] == "running" and not record["thread"].is_alive():
+                # A thread that went away without saying so (a driver that killed it,
+                # an interpreter shutting down under it) is a warm-up that produced
+                # nothing, and reporting it as still running would hold the viewport
+                # parked forever.
+                record["state"] = "ready" if self.renderer is not None else "failed"
+                if record["state"] == "failed":
+                    record["error"] = record["error"] or "the warm-up thread ended without a renderer"
+            if record["elapsed_ms"] is None and record["state"] != "running":
+                record["elapsed_ms"] = round((time.perf_counter() - record["started"]) * 1000.0, 3)
+            return self._warmup_report(record)
+
+    @staticmethod
+    def _warmup_report(record: Dict[str, Any]) -> Dict[str, Any]:
+        """One JSON-safe, ASCII view of a warm-up record (``renderer_warmup_state``)."""
+        thread = record.get("thread")
+        go = record.get("go")
+        size = record.get("size") or (0, 0)
+        state = str(record.get("state") or "")
+        running = bool(state == "running" and thread is not None and thread.is_alive())
+        return {
+            "state": state,
+            "running": running,
+            # Parked before it started: the UI thread is the one that has to say go.
+            "armed": bool(running and go is not None and not go.is_set()),
+            "ready": state == "ready",
+            "error": str(record.get("error") or ""),
+            "elapsed_ms": record.get("elapsed_ms"),
+            "size": [int(size[0]), int(size[1])],
+            "thread": str(getattr(thread, "name", "") or ""),
+        }
 
     def _push_to_renderer(self, renderer: Any, items: List[Dict[str, Any]], width: int, height: int) -> None:
         geometry_module = _optional("geometry")
@@ -2946,14 +3176,43 @@ class HeadlessController(object):
             record["thread"].join(timeout=1.0)
         with self._async_lock:
             self._async = None
-        if self.renderer is not None:
-            closer = getattr(self.renderer, "dispose", None)
+        # The warm-up thread is joined before the renderer it may be building is dropped,
+        # and the session is marked closed before any of that waiting starts: CONTRACT.md
+        # section 9.2 orders the canvas teardown for the same reason -- a thread still
+        # inside wgpu while the interpreter unwinds is how a clean exit turns into 139.
+        # The flag is set without the builder's lock on purpose, so that a worker which
+        # has not reached the driver yet can read a closed session and leave.
+        self._renderer_closed = True
+        with self._warmup_lock:
+            warm = self._warmup
+            self._warmup = None
+        warm_thread = warm["thread"] if isinstance(warm, dict) else None
+        warm_go = warm.get("go") if isinstance(warm, dict) else None
+        if warm_go is not None and not warm_go.is_set():
+            # An armed worker is parked on the event, not on the driver: waking it lets
+            # it read the closed session and leave, instead of spending the join on a
+            # wait that is already over.
+            warm_go.set()
+        if warm_thread is not None and warm_thread.is_alive():
+            warm_thread.join(timeout=WARMUP_JOIN_TIMEOUT_S)
+        # Then the renderer is dropped under the builder's own lock, so a creation cannot
+        # land behind the teardown.  The bounded acquire covers the case the join above
+        # timed out on: a hung driver is not worth an exit that never finishes, so the
+        # renderer goes anyway and a leaked device becomes the smaller failure.
+        handed = self._render_lock.acquire(timeout=WARMUP_JOIN_TIMEOUT_S)
+        try:
+            renderer = self.renderer
+            self.renderer = None
+        finally:
+            if handed:
+                self._render_lock.release()
+        if renderer is not None:
+            closer = getattr(renderer, "dispose", None)
             if callable(closer):
                 try:
                     closer()
                 except Exception:
                     pass
-            self.renderer = None
         self._last_frame_ms = None
         self._materials = None
         self._hidden = set()

@@ -423,6 +423,139 @@ def await_async_load(target: Any, timeout_s: float) -> Dict[str, Any]:
     return dict(reply) if isinstance(reply, dict) else {}
 
 
+# ---------------------------------------------------------------------------
+# renderer warm-up (CONTRACT.md section 5's rule, applied to the GPU backend)
+# ---------------------------------------------------------------------------
+#: Names a controller may build its renderer in the background with, and the names
+#: it reports that work under.  Also deliberately **not** part of
+#: :data:`FACADE_METHODS`: a session that can only make its renderer inline still
+#: satisfies the facade, and the window has to draw exactly the way it used to
+#: rather than refuse to open.  What the two names buy when they do exist is a UI
+#: thread that never waits on a driver: the first frame of a process costs a couple
+#: of seconds inside ``wgpu``, and that cost belongs to a worker thread the window
+#: polls instead of a frozen window the user waits behind.
+WARMUP_START_METHODS = ("start_renderer_warmup", "warm_renderer", "prepare_renderer")
+WARMUP_STATE_METHODS = ("renderer_warmup_state", "warmup_state", "renderer_warm_state")
+#: The armed form of the same request: start the build, but hold it until the window is
+#: on screen.  Falls back to the plain start names, so a session that can only build
+#: immediately is still warmed up -- it just shares the interpreter with window
+#: construction, which is slower for both.
+WARMUP_ARM_METHODS = ("arm_renderer_warmup", "start_renderer_warmup",
+                      "warm_renderer", "prepare_renderer")
+WARMUP_RELEASE_METHODS = ("release_renderer_warmup", "resume_renderer_warmup",
+                          "release_warmup")
+
+
+def warmup_state_reader(target: Any) -> Optional[Callable[[], Any]]:
+    """The controller's own warm-up report call, ``None`` when it publishes none.
+
+    Handed back as a callable instead of being called here because the viewport pump
+    asks on every tick: resolving the name once keeps a tick a single dict read
+    rather than a signature hunt.
+
+    A plain attribute counts as a report too (CONTRACT.md section 10.2 accepts both
+    shapes, and :func:`renderer_warmup_state` reads either), so the returned closure
+    re-reads the name on every call rather than capturing the value it found.  A pump
+    that cached a snapshot would hold itself parked on a state that has long changed.
+    """
+    if target is None:
+        return None
+    for name in WARMUP_STATE_METHODS:
+        member = getattr(target, name, None)
+        if callable(member):
+            return member
+        if member is not None:
+            def read(obj: Any = target, attr: str = name) -> Any:
+                return getattr(obj, attr, None)
+            return read
+    return None
+
+
+def renderer_warmup_supported(target: Any) -> bool:
+    """True only when a warm-up can be started **and** observed.
+
+    Both halves are required, for the same reason :func:`supports_async_load`
+    requires them: an unobservable background build is worse than none, because the
+    UI thread would still be the one to sit inside the driver waiting for the
+    renderer while believing it had delegated the work.
+    """
+    if target is None:
+        return False
+    if not any(callable(getattr(target, name, None)) for name in WARMUP_START_METHODS):
+        return False
+    return warmup_state_reader(target) is not None
+
+
+def start_renderer_warmup(target: Any) -> Dict[str, Any]:
+    """Ask the controller to build its renderer on its own worker thread.
+
+    Returns the controller's own report (``{"state": "running", ...}`` for the real
+    session), ``{}`` for a controller without the door.  Refusals are not swallowed:
+    a session that cannot build a renderer in the background has to say so to
+    whoever started the launch.
+    """
+    reply = facade_call(target, WARMUP_START_METHODS)
+    return dict(reply) if isinstance(reply, dict) else {}
+
+
+def renderer_warmup_state(target: Any) -> Dict[str, Any]:
+    """The controller's warm-up report, ``{}`` when it publishes nothing.
+
+    Read through :func:`facade_value`, so a controller that reports it as a plain
+    attribute instead of a method is still understood.
+    """
+    raw = facade_value(target, WARMUP_STATE_METHODS)
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def arm_renderer_warmup(target: Any) -> Dict[str, Any]:
+    """Ask the controller to warm up when the window says so; its report back.
+
+    Falls through to :data:`WARMUP_START_METHODS` semantics on a session without the
+    armed door (see :data:`WARMUP_ARM_METHODS`), so this is the one call a launch makes
+    either way and never has to know which shape it hit.
+    """
+    reply = facade_call(target, WARMUP_ARM_METHODS)
+    return dict(reply) if isinstance(reply, dict) else {}
+
+
+def warmup_release_supported(target: Any) -> bool:
+    """True when an armed warm-up can actually be released.
+
+    Only the launch needs to know: a session that arms but cannot be released would
+    wait out the arm timeout before building, and that is slower than never arming.
+    """
+    if target is None:
+        return False
+    return any(callable(getattr(target, name, None)) for name in WARMUP_RELEASE_METHODS)
+
+
+def release_renderer_warmup(target: Any) -> Dict[str, Any]:
+    """Tell a warm-up that the window is up and the build can have the interpreter.
+
+    Returns the controller's report, ``{}`` when it has no release door at all.
+    """
+    reply = facade_call(target, WARMUP_RELEASE_METHODS)
+    return dict(reply) if isinstance(reply, dict) else {}
+
+
+def warmup_is_running(state: Any) -> bool:
+    """True when one warm-up report says the renderer is still being built.
+
+    The single reading of that answer, shared by the pump's gate and by the tests:
+    ``running`` is what the worker sets last, and the boolean is what a controller
+    that has no distinct states publishes, so both count.
+    """
+    if not isinstance(state, dict):
+        return False
+    return bool(state.get("running")) or str(state.get("state") or "") == "running"
+
+
+def renderer_is_warming(target: Any) -> bool:
+    """True while ``target`` is still building the renderer it will draw with."""
+    return warmup_is_running(renderer_warmup_state(target))
+
+
 def frame_ms(result: Any, default: float = -1.0) -> float:
     """CPU wall clock milliseconds out of any documented frame reply.
 

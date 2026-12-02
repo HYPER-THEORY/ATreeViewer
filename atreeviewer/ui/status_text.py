@@ -32,6 +32,16 @@ NO_ASSET_HINT = "no asset loaded - use File > Load atree, or drop an .atree file
 #: wrong as telling them the renderer failed.
 ASSET_LOADING = "asset load in progress - the viewport draws as soon as the asset is ready"
 
+#: A GPU backend the controller has not finished building.  ``atreeviewer.app`` hands the
+#: one-time wgpu setup to a worker thread and the viewport waits on it instead of freezing,
+#: so the wait has to read as a wait: not a failed renderer, and not an empty session.
+RENDERER_WARMING = "renderer starting - the first frame lands as soon as it is ready"
+
+#: The same wait, worded for the gate field of ``ViewportTab.base_frame_state``.  There it
+#: answers "why was the frame never asked for", so it names the blocker rather than offering
+#: the user anything to do.
+RENDERER_WARM_GATE = "the renderer is still being built"
+
 #: The frame source exists but cannot produce a frame from it.  With an asset loaded that is
 #: a defect and stays a failure; alone in an empty session it means the same as ``NO_ASSET``.
 NO_RENDER_PATH = "controller offers no render path"
@@ -256,6 +266,8 @@ def fallback_strings() -> Dict[str, str]:
         "no_asset": NO_ASSET,
         "no_asset_hint": NO_ASSET_HINT,
         "asset_loading": ASSET_LOADING,
+        "renderer_warming": RENDERER_WARMING,
+        "renderer_warm_gate": RENDERER_WARM_GATE,
         "no_render_path": NO_RENDER_PATH,
         "render_failed": RENDER_FAILED,
         "load_failed": LOAD_FAILED,

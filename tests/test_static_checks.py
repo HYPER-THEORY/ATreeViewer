@@ -188,6 +188,10 @@ class StaticCheckTest(unittest.TestCase):
         # The ui tests have to import a binding to drive those widgets offscreen.
         "tests/test_ui_app.py": "dev3: drives the real shell and window, so it needs the binding",
         "tests/test_ui_docks.py": "dev3: drives the dock layout widgets, so it needs the binding",
+        # dev6's launch warm-up.  The gate being tested lives in the pump of a widget, so the
+        # case has to host a real tab offscreen: the binding is how it reaches that tab's
+        # show/step doors, and nothing in the suite imports Qt for convenience.
+        "tests/test_ui_warmup.py": "dev6: drives the viewport tab's warm-up gate, so it needs the binding",
         # dev3's real desktop acceptance capture.  A tool, not a test: see the two
         # assertions that follow, which are what make this entry safe to keep.
         "tools/visual_acceptance.py": "dev3: one-shot visible-window capture, ruled into section 7 by PM",
