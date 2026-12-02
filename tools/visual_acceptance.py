@@ -229,20 +229,22 @@ READOUT_MASK_POLICY = (
     "was written at); the channel name, the idle line and the four controls in the same card "
     "stay compared")
 #: Requirement 4.3's background, which CONTRACT.md 10.20 turns into a startup requirement: the
-#: top row of the viewport is ``#bdc3c7`` and the bottom row is ``#2c3e50``, before anything is
-#: loaded.  These are the integers of the hex pair, not a rounding of a photograph.
+#: sky and the ground colours of the viewport gradient, before anything is loaded.  These are
+#: the integers of the hex pair and they are the two *constants of the mix*: the ramp itself is
+#: the elevation of each pixel's world ray (CONTRACT.md 10.38), so no pose a normal viewer sits
+#: in shows either literal at a frame edge.
 GRADIENT_TOP = (189, 195, 199)
 GRADIENT_BOTTOM = (44, 62, 80)
-#: How far a captured row mean may sit from the endpoint it is supposed to be.  The archived
-#: ``02_viewport_after_load.png`` measures (189, 195, 199) at the top and (44, 62, 80) at the
-#: bottom of a real desktop frame, so the endpoints survive the capture almost exactly; twelve
-#: levels covers a driver that rounds the vertex colours differently or a HUD row that shares
-#: the top band, and a flat frame is still ~145 levels away from passing.
+#: How far a captured row mean may sit from the row the model predicts for this camera.  The
+#: elevation ramp is analytic and the readback is byte exact, so the agreement is measured at
+#: 1 LSB in the render tests; twelve levels is kept here because a window grab adds driver
+#: rounding and a HUD row can share the top band.
 GRADIENT_CHANNEL_TOLERANCE = 12
-#: The minimum distance, in levels, between the top and the bottom row of a gradient.  The
-#: requirement's own endpoints are 145 levels apart on the red channel; a black, white or
-#: otherwise uniform canvas measures 0.
-GRADIENT_MIN_SPAN = 60.0
+#: The minimum distance, in levels, between the top and the bottom row of a gradient.  The span
+#: is pose dependent now -- the identity pose runs 103 levels on red, the shipped startup pitch
+#: 55 -- so this is only the flat-frame tripwire, which measures 0. :meth:`gradient_verdict`
+#: additionally requires the measured rows to be the model's rows.
+GRADIENT_MIN_SPAN = 24.0
 #: Why the whole-window shot (``10_layout_tabs``) is deliberately not in the subset, even
 #: though it is the only picture that shows every panel at once: it is not reproducible on
 #: a real desktop, for two reasons that are both honest and both measured.  The grab
@@ -353,21 +355,45 @@ def row_profile(path: str) -> dict:
 
 
 def level_band_rows(height: int) -> list:
-    """Requirement 4.3's ramp for a *level* view, row by row, top row first.
+    """Requirement 4.3's ramp for an *identity pose* camera, row by row, top row first.
 
     The pure-Python twin of ``atreeviewer.render.background.expected_rows(height)`` with no
-    camera, used when the render layer cannot be imported.  It is the byte table the
-    requirement quotes -- ``#bdc3c7`` over ``#2c3e50`` -- and CONTRACT.md 10.35 keeps it as
-    the level-view answer of the world-up band model.
+    camera, used when the render layer cannot be imported.  The ramp is an elevation, so the
+    centre column of a 90 by 90 degree frustum reads ``0.5 + 0.5 * ndc_y / sqrt(1 + ndc_y *
+    ndc_y)``: [168, 175, 182] at the top row, [116, 128, 139] on the horizon, [65, 82, 97]
+    at the bottom.  It no longer lands on 4.3's two literals, and CONTRACT.md 10.38 records
+    that as the cost of an angle based ramp; the literals are checked where they are still
+    fixed, as the constants of the mix, by :func:`gradient_constants`.
     """
     height = max(1, int(height))
     rows = []
     for index in range(height):
-        value = 0.5 + 0.5 * (1.0 - (2.0 * index + 1.0) / float(height))
+        ndc_y = 1.0 - (2.0 * index + 1.0) / float(height)
+        value = 0.5 + 0.5 * ndc_y / (1.0 + ndc_y * ndc_y) ** 0.5
         rows.append([int(round(GRADIENT_BOTTOM[channel]
                                + (GRADIENT_TOP[channel] - GRADIENT_BOTTOM[channel]) * value))
                      for channel in range(3)])
     return rows
+
+
+def gradient_constants() -> dict:
+    """4.3's two colours as this tool names them and as the product's model names them.
+
+    An elevation ramp puts neither literal at a frame edge of any pose the viewer sits in, so
+    the colour requirement can only be graded on the pair the mix runs between.  That is still
+    a real cross-check rather than a tautology: the tool keeps its own copy of the hex pair and
+    the shader, the CPU model and this file have to agree on it.
+    """
+    out = {"tool": [list(GRADIENT_TOP), list(GRADIENT_BOTTOM)], "source": "tool constants"}
+    try:
+        from atreeviewer.render import background
+        out["model"] = [list(background.SKY_TOP), list(background.GROUND_BOTTOM)]
+        out["source"] = "atreeviewer.render.background"
+    except Exception as exc:
+        out["model"] = list(out["tool"])
+        out["source"] = "tool constants: no render layer (%s)" % type(exc).__name__
+    out["ok"] = bool(out["model"] == out["tool"])
+    return out
 
 
 def hud_readout_geometry(widget) -> dict:
@@ -1877,47 +1903,55 @@ class Capture:
     EMPTY_RESIZE_SIZES = ((760, 520), (1040, 700))
 
     def band_expectation(self, height: int, width: int = 0) -> dict:
-        """The rows the product's own band model predicts for the camera in play.
+        """The rows the product's own background model predicts for the camera in play.
 
         ``atreeviewer.render.background`` is the single CPU truth for requirement 4.3's ramp
-        and CONTRACT.md 10.35 anchors it to world up, so the answer depends on the pose: the
-        shipped startup camera looks down ``core.camera.DEFAULT_PITCH`` (0.45 rad) and the band
-        slides until the ground colour fills the lower half of the frame.  The matrices are the
+        and CONTRACT.md 10.38 makes it the elevation of each pixel's world ray, so the answer
+        depends on the pose and on the *width*: the shipped startup camera looks down
+        ``core.camera.DEFAULT_PITCH`` (0.45 rad), and within one row the corner rays sit lower
+        in the sky than the centre ray does.  Since :func:`row_profile` measures a row mean,
+        these rows are row means of the same map, not the centre column.  The matrices are the
         ones the session renders with -- the camera's own ``view_matrix()`` and dev2's
         ``camera_util.perspective()`` for the frustum the controller reports -- so nothing here
         re-derives camera math.  ``tests/harness.py`` and ``tests/test_render_channels.py``
         grade rendered frames the same way.
 
-        Returns ``{rows, source, pose}``; ``rows`` is the level ramp when the render layer, the
-        camera or a matrix cannot be reached, and ``source`` says which happened.
+        Returns ``{rows, source, pose}``; ``rows`` is the identity pose ramp when the render
+        layer, the camera or a matrix cannot be reached, and ``source`` says which happened.
         """
         height = max(1, int(height))
         pose = _plain(self.camera_state()) or {}
-        fallback = {"rows": level_band_rows(height), "source": "level view", "pose": pose}
+        fallback = {"rows": level_band_rows(height), "source": "identity pose", "pose": pose}
         try:
             from atreeviewer.render import background
             from atreeviewer.render import camera_util
             import numpy as np
         except Exception as exc:
-            fallback["source"] = "level view: no render layer (%s)" % type(exc).__name__
+            fallback["source"] = "identity pose: no render layer (%s)" % type(exc).__name__
             return fallback
         camera = getattr(self.session(), "camera", None)
         builder = getattr(camera, "view_matrix", None)
         if not callable(builder):
-            fallback["source"] = ("level view: the session camera answers no view_matrix() (%s)"
+            fallback["source"] = ("identity pose: the session camera answers no view_matrix() (%s)"
                                   % type(camera).__name__)
             return fallback
         try:
+            sample_width = int(width) if int(width) > 0 else height
             aspect = (float(width) / float(height) if int(width) > 0
                       else float(pose.get("aspect") or 1.0))
             view = np.asarray(builder(), np.float64)
             proj = np.asarray(camera_util.perspective(
                 float(pose.get("fov_deg", 50.0)), aspect,
                 float(pose.get("near", 0.01)), float(pose.get("far", 1000.0))), np.float64)
-            rows = background.expected_rows(height, view, proj)
-            rows = [[int(value) for value in row] for row in rows]
+            ramp = background.expected_pixels(height, sample_width, view, proj)
+            sky = np.asarray(background.SKY_TOP, np.float64)
+            ground = np.asarray(background.GROUND_BOTTOM, np.float64)
+            block = np.empty((ramp.shape[0], ramp.shape[1], 3), np.float64)
+            for channel in range(3):
+                block[:, :, channel] = ground[channel] + (sky[channel] - ground[channel]) * ramp
+            rows = [[int(value) for value in row] for row in np.round(block.mean(axis=1))]
         except Exception as exc:
-            fallback["source"] = "level view: band model said %s: %s" % (
+            fallback["source"] = "identity pose: background model said %s: %s" % (
                 type(exc).__name__, _ascii(str(exc))[:80])
             return fallback
         return {"rows": rows, "source": "session camera", "pose": pose}
@@ -1928,14 +1962,14 @@ class Capture:
         Returns ``{ok, state, detail, profile, band}``.  ``state`` is ``gradient`` when the frame
         is the background the requirement names for this camera, ``flat`` when top and bottom are
         the same colour (the black rectangle CONTRACT.md 10.20 was written against, whatever
-        colour it is), and ``wrong`` when the frame varies but does not follow the band.  The
-        wanted rows come from :meth:`band_expectation`, the product's own model, because 10.35
-        anchored the ramp to world up: at the shipped pitched pose the top row is not 4.3's
+        colour it is), and ``wrong`` when the frame varies but does not follow the ramp.  The
+        wanted rows come from :meth:`band_expectation`, the product's own model, because 10.38
+        makes the ramp an elevation: at the shipped pitched pose the top row is not 4.3's
         ``#bdc3c7``, and a rule that demanded it would fail a correct build.  What the rule keeps
-        holding is the byte table itself -- the model must still answer 4.3's two colours at the
-        level pose -- so repainting the endpoints is a failure here and not only in the render
-        tests.  This is the rule, not a photograph: an archive of a broken build cannot satisfy
-        it.
+        holding is the pair of colours themselves -- :func:`gradient_constants` requires the
+        model and this tool to name the same two -- so repainting the endpoints is a failure here
+        and not only in the render tests.  This is the rule, not a photograph: an archive of a
+        broken build cannot satisfy it.
         """
         profile = row_profile(path)
         if profile.get("error"):
@@ -1953,19 +1987,21 @@ class Capture:
                                    ("bottom", sample[2]))]
         rows_ok = bool(max(deltas) <= GRADIENT_CHANNEL_TOLERANCE)
         apart = float(profile["span"]) >= GRADIENT_MIN_SPAN
-        level = level_band_rows(height)
-        endpoints_ok = bool(level[0] == list(GRADIENT_TOP)
-                            and level[-1] == list(GRADIENT_BOTTOM))
+        identity = level_band_rows(height)
+        constants = gradient_constants()
+        endpoints_ok = bool(constants["ok"])
         ok = bool(rows_ok and apart and endpoints_ok)
-        detail = ("band from %s (pitch %s, yaw %s, fov %s): row %d got %r want %r, row %d got "
+        detail = ("ramp from %s (pitch %s, yaw %s, fov %s): row %d got %r want %r, row %d got "
                   "%r want %r, row %d got %r want %r (worst %d LSB, tol %d), rows %.1f levels "
-                  "apart (min %.1f), level pose %r over %r = 4.3 %r over %r, %s, %s"
+                  "apart (min %.1f), identity pose %r over %r, 4.3 constants %r over %r from %s"
+                  " = %s, %s"
                   % (band["source"], band["pose"].get("pitch"), band["pose"].get("yaw"),
                      band["pose"].get("fov_deg"), sample[0], profile["top"], rows[sample[0]],
                      sample[1], profile["middle"], rows[sample[1]], sample[2],
                      profile["bottom"], rows[sample[2]], max(deltas), GRADIENT_CHANNEL_TOLERANCE,
-                     profile["span"], GRADIENT_MIN_SPAN, level[0], level[-1],
-                     list(GRADIENT_TOP), list(GRADIENT_BOTTOM), profile["method"], _fwd(path)))
+                     profile["span"], GRADIENT_MIN_SPAN, identity[0], identity[-1],
+                     constants["tool"][0], constants["tool"][1], constants["source"],
+                     profile["method"], _fwd(path)))
         state = ("gradient" if ok
                  else "flat" if not apart
                  else "wrong")
@@ -1973,7 +2009,8 @@ class Capture:
                 "endpoints_ok": endpoints_ok, "profile": profile, "band": {
                     "source": band["source"], "pitch": band["pose"].get("pitch"),
                     "worst_lsb": int(max(deltas)), "wanted": [rows[row] for row in sample],
-                    "level_top": level[0], "level_bottom": level[-1]},
+                    "identity_top": identity[0], "identity_bottom": identity[-1],
+                    "constants": constants["tool"], "constants_source": constants["source"]},
                 "detail": detail}
 
     def empty_gradient_pair(self, tab) -> dict:

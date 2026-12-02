@@ -1,6 +1,5 @@
-// Background pass: one fullscreen triangle, a sky/ground gradient whose horizon
-// tracks the camera instead of staying welded to the top and bottom of the
-// window.
+// Background pass: one fullscreen triangle, a sky/ground gradient whose value at a
+// pixel is the elevation of that pixel's world space view ray above the world horizon.
 //
 // Prefixed by common.wgsl at load time (see renderer._read_shader). Only the
 // frame uniform is bound, because the srgb_target flag is needed to keep the
@@ -8,23 +7,22 @@
 // this pass therefore declares group 0 only.
 //
 // Gradient spec (contract 4.3):
-//   sky    #bdc3c7 = (189, 195, 199) / 255 above the world horizon
-//   ground #2c3e50 = ( 44,  62,  80) / 255 below it
-// The ramp is a linear band anchored to the world: it runs along the screen
-// direction of the world up axis and slides up or down as the camera pitches, so
-// looking up fills the frame with sky and looking down fills it with ground. See
-// fs_main for the derivation. The two quantities that place the band, the screen
-// direction of world up and the height of the world horizon, come from column 1
-// of the view matrix (world up in camera axes) and the projection.
+//   sky    #bdc3c7 = (189, 195, 199) / 255 toward the zenith
+//   ground #2c3e50 = ( 44,  62,  80) / 255 toward the nadir
+// This is the ramp ImprovedAOBaker's preview draws: t = 0.5 + 0.5 * dot(normalize(ray), up),
+// an angle rather than a screen position, so orbiting swings the gradient around the
+// horizon, looking down pushes the frame toward the ground colour, looking up toward the
+// sky colour, roll swings it sideways, and the field of view sets how far apart the rows
+// are. atreeviewer/render/background.py is the CPU twin of every number here.
 //
-// For a look at camera that keeps world up inside the screen's vertical plane the
-// direction is exactly (0, 1), and for a level view the horizon sits at screen
-// height zero, so the band collapses to the old ramp: t = (ndc_y + 1) / 2, which
-// for a pixel centre at row r of H rows gives t = 1 - (2r + 1) / (2H), constant
-// across the width. Written to a non srgb 8 bit attachment that rounds back to the
-// literal bytes, which is why the level and empty viewport pixel assertions in
-// tests/test_render_channels.py still hold byte for byte. A pitched view moves the
-// horizon; a rolled view also tilts the band.
+// What that costs against the device-space band this replaces: no finite frustum puts a
+// frame edge at the zenith, so the two endpoint colours are the constants of the mix
+// rather than bytes a level view shows. At the identity pose of a renderer that was never
+// given a camera, a 90 by 90 degree frustum, the centre column reads (168, 175, 182) at the
+// top row, the arithmetic midpoint (116, 128, 139) where the ray is horizontal, and
+// (65, 82, 97) at the bottom. The ramp also runs across the width now, dipping toward the
+// corners, because a corner ray is longer in the horizontal plane and so lower in the sky
+// than the centre ray at the same row.
 
 @group(0) @binding(0) var<uniform> Frame: FrameUniform;
 
@@ -61,35 +59,24 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> BgVaryings {
 
 @fragment
 fn fs_main(in: BgVaryings) -> @location(0) vec4<f32> {
-    // Column 1 of the view matrix maps the world up axis (0, 1, 0) into camera
-    // space: (x, y) is where sky points on the screen, z is how far world up has
-    // tilted toward or away from the view axis (the pitch that lifts the horizon).
-    let up_cam = Frame.view[1];
+    // Column 1 of the view matrix is the world up axis (0, 1, 0) in camera space. The
+    // view rotation is orthonormal, so an angle to world up can be measured in camera
+    // space directly and no inverse is needed (this naga build refuses inverse() anyway).
+    let up_cam = Frame.view[1].xyz;
 
-    // Screen direction of world up. Normalising only the on screen pair keeps the
-    // band a straight line across the viewport, so a level or look at view (zero
-    // roll) reads as a purely vertical gradient, and a roll tilts it.
-    var dir = vec2<f32>(up_cam.x, up_cam.y);
-    let dir_len = length(dir);
-    if (dir_len < 1.0e-6) {
-        dir = vec2<f32>(0.0, 1.0);
-    } else {
-        dir = dir / dir_len;
-    }
+    // The camera space ray through device (x, y). clip_x = proj[0][0] * cam_x with
+    // clip_w = 1 puts cam_x at x / proj[0][0], and clip_w = -cam_z means the ray runs to
+    // depth -1, so the direction is (x / px, y / py, -1). Multiplying through by the
+    // positive px * py gives the same normalised ray without a division.
+    let px = Frame.proj[0][0];
+    let py = Frame.proj[1][1];
+    let ray = vec3<f32>(in.ndc.x * py, in.ndc.y * px, -px * py);
 
-    // Height of the world horizon in device y. The ray through device (0, h) is
-    // horizontal when dot(ray, up_cam) = 0, i.e. h = up_cam.z * ky / up_cam.y with
-    // ky = proj[1][1] the vertical clip scale (1 / tan(half fov)). A level view has
-    // up_cam.z = 0, so h = 0 and the band keeps its centre at screen height zero.
-    let ky = Frame.proj[1][1];
-    var horizon = 0.0;
-    if (ky > 1.0e-6 && abs(up_cam.y) > 1.0e-6) {
-        horizon = up_cam.z * ky / up_cam.y;
-    }
-
-    // One screen unit of band runs the full sky to ground ramp, matching the level
-    // ramp t = (ndc_y + 1) / 2 exactly; shifting by the horizon slides it with pitch.
-    let t = clamp(0.5 + 0.5 * (dot(dir, in.ndc) - horizon), 0.0, 1.0);
+    // cos of the angle between the ray and world up, which is the ray's sine of
+    // elevation: 1 at the zenith, 0 on the horizon, -1 at the nadir. The max keeps a
+    // degenerate projection off undefined behaviour instead of painting NaN.
+    let elev = dot(ray, up_cam) / max(length(ray), 1.0e-6);
+    let t = clamp(0.5 + 0.5 * elev, 0.0, 1.0);
     let rgb = mix(GROUND_BOTTOM, SKY_TOP, t);
     return finalize(vec4<f32>(rgb, 1.0), Frame.srgb_target);
 }

@@ -245,15 +245,17 @@ REQUIREMENT_MAP: tuple = (
     },
     {
         "req": "4.3",
-        "statement": "the viewport background is the gradient from #bdc3c7 to #2c3e50 and geometry is what leaves it",
+        "statement": "the viewport background is the elevation ramp from #bdc3c7 to #2c3e50 mixed per pixel ray and geometry is what leaves it",
         "commands": ("render",),
         "tests": (
             "PixelEvidenceTest.test_background_gradient_and_geometry",
             "test_cli_empty_session.EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row",
             "test_cli_empty_session.EmptySessionWireTest.test_the_wire_png_is_the_gradient",
             "test_cli_vram_pressure.TightBudgetPressureTest.test_the_session_still_answers_after_the_pressure",
+            "test_render_channels.RenderChannelTest.test_background_gradient_endpoints",
+            "test_ui_app.TestEmptySessionCameraDrag.test_a_drag_of_an_empty_viewport_moves_the_session_camera",
         ),
-        "basis": "docs/CONTRACT.md 10.20 quotes requirement 4.3 for the gradient",
+        "basis": "docs/CONTRACT.md 10.20 quotes requirement 4.3 for the gradient, 10.38 fixes its math and 10.39 its camera door",
     },
     {
         "req": "4.4",
@@ -1209,6 +1211,7 @@ class NewVerbTest(CliSessionCase):
         warm = harness.assert_ok(self.send("render 64 64 %s" % png("vb_warm.png")), "build the renderer")
         self.assertEqual(warm["renderer"], probe["bound"], "the frame was drawn by another renderer")
         paths = {}
+        evidence = {}
         reported = {}
         for name in ("hardware", "compute"):
             switched = harness.assert_ok(self.send("voxel_backend %s" % name), name)
@@ -1220,13 +1223,18 @@ class NewVerbTest(CliSessionCase):
             harness.assert_geometry_drawn(frame["pixels"], 0.002, "%s frame" % name)
             harness.assert_background_gradient(frame["pixels"])
             paths[name] = frame_path
+            evidence[name] = frame["pixels"]
             reported[name] = frame["voxel_backend"]
         harness.assert_failed(self.send("voxel_backend spheres"), "hardware or compute", "unknown backend")
         self.assertTrue(harness.assert_ok(self.send("voxel_backend hardware"), "restore")["applied"])
         #: the value comes back from the renderer, so both names prove the switch reached it
         self.assertEqual(sorted(reported.values()), ["compute", "hardware"], "the renderer never reported both backends")
         harness.assert_silhouette_close(
-            harness.compare_frames(paths["hardware"], paths["compute"]), "cli hardware vs compute"
+            harness.compare_frames(
+                paths["hardware"], paths["compute"],
+                left_camera=evidence["hardware"], right_camera=evidence["compute"],
+            ),
+            "cli hardware vs compute",
         )
 
     def test_debug_layer_grammar(self):
@@ -1455,11 +1463,13 @@ class PixelEvidenceTest(unittest.TestCase):
         self.assertEqual(self.frame["backend"], "wgpu", "the readback is only real on the GPU")
         self.assertEqual(pixels["format"], "64x64x4", "the readback is an RGBA byte block")
         self.assertEqual((pixels["width"], pixels["height"]), (64, 64))
-        # The reply's reported band must agree with the analytic model for this
-        # frame's camera (a level view gives #bdc3c7 / #2c3e50; a pitched default
-        # slides the horizon). This cross-checks controller._frame_stats against the
+        # The reply's reported endpoints must agree with the analytic ramp for this
+        # frame's camera. The ramp is an elevation, so the bytes are the camera's: any
+        # finite field of view leaves the top row below #bdc3c7, and pitching the view
+        # slides the whole thing. This cross-checks controller._frame_stats against the
         # harness model so neither can drift from background.wgsl unnoticed.
-        band = harness.expected_gradient_rows(pixels["height"], pixels["view"], pixels["proj"])
+        band = harness.expected_gradient_medians(
+            pixels["height"], pixels["width"], pixels["view"], pixels["proj"])
         for key, want in (("background_top", band[0]), ("background_bottom", band[-1])):
             self.assertTrue(
                 all(abs(int(pixels[key][i]) - int(want[i])) <= harness.GRADIENT_LSB_TOLERANCE for i in range(3)),
@@ -1624,7 +1634,7 @@ class PixelEvidenceTest(unittest.TestCase):
         harness.assert_geometry_drawn(pixels, self.coverage_floor, "hardware frame")
         harness.assert_background_gradient(pixels)
         again, right = self.measure(channel="shade", size=96, name="voxel_hardware_again.png")
-        measured = harness.compare_frames(left, right)
+        measured = harness.compare_frames(left, right, left_camera=pixels, right_camera=again)
         harness.assert_silhouette_close(measured, "hardware rendered twice")
         self.assertEqual(measured["coverage_left"], measured["coverage_right"], "the same backend must not drift")
         self.assertEqual(again["signature"], pixels["signature"], "nothing changed, the frame may not either")
@@ -1660,7 +1670,7 @@ class PixelEvidenceTest(unittest.TestCase):
                 "compute",
                 "the frame must come from the backend the reply says was applied",
             )
-            measured = harness.compare_frames(left, right)
+            measured = harness.compare_frames(left, right, left_camera=reference, right_camera=_again)
             harness.assert_silhouette_close(measured, "hardware vs compute")
             harness.assert_background_gradient(_again)
         finally:

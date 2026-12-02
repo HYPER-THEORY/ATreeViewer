@@ -652,10 +652,12 @@ def assert_background_gradient(pixels: Dict[str, Any], tolerance: int = BACKGROU
 
     The reply carries ``background_top`` / ``background_bottom``: the analytic sky and
     ground bytes at the very top and very bottom rows for the exact view this frame was
-    drawn with (``controller._frame_stats`` derives them from the shared model). For a
-    level or empty session those are the literal #bdc3c7 / #2c3e50 constants; for a
-    pitched view they slide with the horizon. The measured endpoints are compared to
-    them, so the check stays meaningful while allowing the horizon to move.
+    drawn with (``controller._frame_stats`` derives them from the shared model). Contract
+    4.3's ramp is an *elevation*, so those bytes are the mix endpoints of the camera rather
+    than the literal #bdc3c7 / #2c3e50 constants: only a camera pointed at the zenith
+    reaches the sky constant, and a 90 degree frustum at the identity pose reads about
+    [168, 175, 182] at the top row. The measured endpoints are compared to the model's, so
+    the check stays meaningful while allowing the horizon to move.
     """
     expected_top = pixels.get("background_top") or BACKGROUND_TOP
     expected_bottom = pixels.get("background_bottom") or BACKGROUND_BOTTOM
@@ -677,10 +679,10 @@ def expected_gradient_rows(height: int, view=None, proj=None):
 
     Delegates to the single source of truth, ``atreeviewer.render.background``, which
     mirrors ``background.wgsl``. The centre of row ``r`` sits at device y
-    ``ndc_y = 1 - (2r + 1) / height`` and the byte is ``round(lerp(GROUND, SKY, t))``
-    where ``t`` runs the band along the screen direction of world up and slides it by
-    the horizon height for the given ``view``/``proj``. With no camera (level view,
-    ``t = 1 - (2r + 1) / (2 * height)``) this is the historical screen-locked ramp.
+    ``ndc_y = 1 - (2r + 1) / height``, the ray through it is ``(0, ndc_y / proj[1][1], -1)``
+    and the byte is ``round(lerp(GROUND, SKY, t))`` with ``t = 0.5 + 0.5 *`` that ray's
+    elevation above world up. With no camera the model is the identity pose, a 90 by 90
+    degree frustum, so its own formula is reproduced here rather than a screen-locked ramp.
     """
     import numpy as np
 
@@ -691,10 +693,36 @@ def expected_gradient_rows(height: int, view=None, proj=None):
         pass
     height = int(height)
     rows = np.arange(height, dtype=np.float64)
-    t = 1.0 - (2.0 * rows + 1.0) / (2.0 * float(max(height, 1)))
+    ndc_y = 1.0 - (2.0 * rows + 1.0) / float(max(height, 1))
+    t = np.clip(0.5 + 0.5 * ndc_y / np.sqrt(1.0 + ndc_y * ndc_y), 0.0, 1.0)
     top = np.asarray(BACKGROUND_TOP, dtype=np.float64)
     bottom = np.asarray(BACKGROUND_BOTTOM, dtype=np.float64)
     return np.round(bottom[None, :] * (1.0 - t[:, None]) + top[None, :] * t[:, None])
+
+
+def expected_gradient_medians(height: int, width: int, view=None, proj=None):
+    """The ``(height, 3)`` row medians of the model, which is what a reply reports.
+
+    ``controller._frame_stats`` publishes ``background_top`` / ``background_bottom`` as the
+    median byte of the first and last row, because an elevation ramp dips toward the frame
+    corners and a single column would not describe the image a user sees. A test that
+    cross-checks those two keys has to rebuild them the same way, not read the centre
+    column out of :func:`expected_gradient_rows`.
+    """
+    import numpy as np
+
+    try:
+        from atreeviewer.render import background as _bg
+    except Exception as exc:  # pragma: no cover - the model ships with the package
+        raise HarnessError("the background model is unavailable to grade %dx%d: %s" % (width, height, exc))
+    ramp = _bg.expected_pixels(int(height), int(width), view, proj)
+    top = np.asarray(BACKGROUND_TOP, dtype=np.float64)
+    bottom = np.asarray(BACKGROUND_BOTTOM, dtype=np.float64)
+    expected = np.empty((int(height), int(width), 3), np.float64)
+    for channel in range(3):
+        expected[:, :, channel] = bottom[channel] + (top[channel] - bottom[channel]) * ramp
+    medians = np.median(expected, axis=1)
+    return np.stack([np.round(medians[:, channel]) for channel in range(3)], axis=1)
 
 
 def assert_frame_gradient(array, what: str = "frame", tolerance: int = GRADIENT_LSB_TOLERANCE, view=None, proj=None) -> Dict[str, Any]:
@@ -894,27 +922,57 @@ def load_png(path: str):
     return array
 
 
-def _foreground_mask(array) -> "Any":
+def _camera_pair(camera):
+    """``(view, proj)`` out of a camera pair, a pixel evidence block or ``None``.
+
+    Render replies carry the exact matrices the frame was drawn with, so a caller that
+    measured a PNG can hand the whole dict over instead of remembering two keys.
+    """
+    if camera is None:
+        return None, None
+    if isinstance(camera, dict):
+        return camera.get("view"), camera.get("proj")
+    pair = tuple(camera)
+    if len(pair) < 2:
+        raise HarnessError("a camera is a (view, proj) pair, got %r" % (camera,))
+    return pair[0], pair[1]
+
+
+def _foreground_mask(array, view=None, proj=None) -> "Any":
+    """Pixels that are not the contract background, measured against the model.
+
+    The ramp is an elevation field now, so it curves down the frame and dips toward the
+    corners; a flat two endpoint lerp mislabels the whole sky as foreground once the
+    camera is pitched. The caller's ``view``/``proj`` therefore select the ramp, with the
+    identity pose (what a renderer never handed a camera draws) as the default.
+    """
     import numpy as np
 
     height, width = int(array.shape[0]), int(array.shape[1])
     rgb = array[:, :, :3].astype(np.int32)
-    rows = np.arange(height, dtype=np.float64)
-    span = max(height - 1, 1)
-    gradient = np.empty((height, 1, 3), np.float64)
+    try:
+        from atreeviewer.render import background as _bg
+
+        t = _bg.expected_pixels(height, width, view, proj)
+    except Exception:
+        ndc_y = 1.0 - (2.0 * np.arange(height, dtype=np.float64) + 1.0) / float(max(height, 1))
+        t = np.clip(0.5 + 0.5 * ndc_y / np.sqrt(1.0 + ndc_y * ndc_y), 0.0, 1.0)[:, None]
+    gradient = np.empty((height, width, 3), np.float64)
     for channel in range(3):
         top = float(BACKGROUND_TOP[channel])
         bottom = float(BACKGROUND_BOTTOM[channel])
-        gradient[:, 0, channel] = top + (bottom - top) * (rows / span)
-    return np.abs(rgb - gradient).max(axis=2) > BACKGROUND_TOLERANCE
+        gradient[:, :, channel] = bottom + (top - bottom) * t
+    return np.abs(rgb - np.round(gradient).astype(np.int32)).max(axis=2) > BACKGROUND_TOLERANCE
 
 
-def compare_frames(left_path: str, right_path: str, centre_fraction: float = 0.5) -> Dict[str, Any]:
+def compare_frames(left_path: str, right_path: str, centre_fraction: float = 0.5,
+                   left_camera=None, right_camera=None) -> Dict[str, Any]:
     """Silhouette agreement between two rendered frames, contract section 9.2.
 
     Returns the coverage of each frame, how far apart the silhouettes are and the
     mean absolute channel difference measured inside the central region, which is
-    what the hardware and compute voxel backends are required to agree on.
+    what the hardware and compute voxel backends are required to agree on. A camera
+    pair is ``(view, proj)`` for that PNG; without it the identity pose is assumed.
     """
     import numpy as np
 
@@ -922,8 +980,10 @@ def compare_frames(left_path: str, right_path: str, centre_fraction: float = 0.5
     right = load_png(right_path)
     if left.shape != right.shape:
         raise HarnessError("frames differ in shape: %s vs %s" % (left.shape, right.shape))
-    left_mask = _foreground_mask(left)
-    right_mask = _foreground_mask(right)
+    left_view, left_proj = _camera_pair(left_camera)
+    right_view, right_proj = _camera_pair(right_camera)
+    left_mask = _foreground_mask(left, left_view, left_proj)
+    right_mask = _foreground_mask(right, right_view, right_proj)
     height, width = left_mask.shape
     margin_y = int(round(height * (1.0 - centre_fraction) / 2.0))
     margin_x = int(round(width * (1.0 - centre_fraction) / 2.0))

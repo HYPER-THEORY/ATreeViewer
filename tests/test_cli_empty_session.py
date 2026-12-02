@@ -171,6 +171,18 @@ def endpoint_delta(row, expected) -> int:
     return max(abs(int(row[index]) - int(expected[index])) for index in range(3))
 
 
+def row_median(array, row) -> list:
+    """The median byte triple of one image row, which is how a reply summarises it.
+
+    Contract 4.3's ramp is an elevation, so within one row the corner rays sit lower in the
+    sky than the centre ray does: a row is a profile, not a colour. ``_frame_stats`` reports
+    its measured and expected endpoints as row medians, so a PNG has to be read the same way.
+    """
+    import numpy as np
+
+    return [int(value) for value in np.median(array[row, :, :3], axis=0)]
+
+
 _SHARED: dict = {}
 
 
@@ -428,11 +440,11 @@ class EmptySessionFrameTest(_EmptySessionCase):
         )
         self.assertLessEqual(measured["worst_lsb"], harness.GRADIENT_LSB_TOLERANCE)
         self.assertLessEqual(
-            endpoint_delta(array[0, STARTUP_WIDTH // 2], cam["background_top"]),
+            endpoint_delta(row_median(array, 0), cam["background_top"]),
             harness.GRADIENT_LSB_TOLERANCE,
         )
         self.assertLessEqual(
-            endpoint_delta(array[STARTUP_HEIGHT - 1, STARTUP_WIDTH // 2], cam["background_bottom"]),
+            endpoint_delta(row_median(array, STARTUP_HEIGHT - 1), cam["background_bottom"]),
             harness.GRADIENT_LSB_TOLERANCE,
         )
 
@@ -440,9 +452,10 @@ class EmptySessionFrameTest(_EmptySessionCase):
         pixels = self.session["frame"]["pixels"]
         array = self.session["array"]
         for key, row in (("top_row_rgb", 0), ("bottom_row_rgb", STARTUP_HEIGHT - 1)):
+            centre = row_median(array, row)
             for index in range(3):
                 self.assertLessEqual(
-                    abs(int(pixels[key][index]) - int(array[row, STARTUP_WIDTH // 2, index])),
+                    abs(int(pixels[key][index]) - int(centre[index])),
                     harness.GRADIENT_LSB_TOLERANCE,
                     "pixels.%s disagrees with the png it describes on channel %d" % (key, index),
                 )

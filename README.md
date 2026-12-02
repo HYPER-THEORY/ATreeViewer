@@ -194,8 +194,8 @@ protocol and the UI consume dicts. `describe` forwards `node_summary` and
 set instead of a remembered list.
 
 `render` measures the frame it drew: the reply carries the RGBA block statistics
-(coverage, per row endpoints of the `#bdc3c7` to `#2c3e50` background gradient,
-foreground histogram) so a black or empty draw fails rather than passing. The
+(coverage, per row endpoints of the `#bdc3c7` to `#2c3e50` sky/ground ramp read at the session's
+own camera, foreground histogram) so a black or empty draw fails rather than passing. The
 first frame in a process also pays the adapter and shader set-up. Re-probed on the final tree with
 `--json-stdio` children, that first `render` command measures 1.95 s at 96x64 and 2.14 to 3.08 s at
 1280x800 with a cold driver cache, and the same command measured 1.13 to 1.15 s in the earlier
@@ -220,7 +220,8 @@ the 10.20 ownership split, and this is the only place the CLI distinguishes a se
 from one without; the split is by verb, not by convenience. `render` answers with nothing loaded and
 draws the gradient at the size you asked for; on a fresh `--json-stdio` session `render 1280 800
 empty.png` returns `ok: true` with `"asset": null`, `"items": 0`, `"format": "1280x800x4"` and a
-`pixels` block whose top row is (189, 195, 199) and bottom row (44, 62, 80), which is what
+`pixels` block whose rows sit on the contract 10.38 ramp for the session's startup camera, top row
+[115, 128, 139] and bottom row [63, 80, 96], which is what
 `test_cli_empty_session.EmptySessionWireTest` reads back off the wire. The facade method the
 viewport tab calls, `render_to_target`, answers the same frame and is not a REPL verb, so the
 REPL still answers `unknown command 'render_to_target'` exactly as it did before; the pair is
@@ -237,7 +238,8 @@ adapter is a failure, not a skip): RuntimeError: ...`) with no traceback, no png
 which the same class proves by replacing `atreeviewer.render.device.get_device` with a refuser.
 
 The empty session, from this checkout over the same transport, with nothing loaded. Verbatim except
-that the `debug_layers` map, a few trailing keys and the png directory are elided the way the block
+that the `debug_layers` map, the `view` and `proj` matrices the frame now publishes, the
+submit/readback/stats split, a few trailing keys and the png directory are elided the way the block
 below elides them:
 
 ```
@@ -245,7 +247,7 @@ $ python -m atreeviewer.cli --json-stdio
 stats
 {"ok": true, "cmd": "stats", "data": {"backends": {"resource": "none", "camera": "none", "renderer": "wgpu", "channels": "atreeviewer.render.channels", "materials": "core", "python": "3.13.11"}, "loaded": "", "tabs": 0, "selected": [], "loads": 0, "renders": 0, "errors": 0, "metrics": {"frames": null, "last_frame_ms": null, "adapter": null, "geometry_uploads": null, ...}, "session_s": 0.006, ...}, "ms": 5.5088, "err": ""}
 render 1280 800 empty.png
-{"ok": true, "cmd": "render", "data": {"width": 1280, "height": 800, "renderer": "ViewerRenderer", "backend": "wgpu", "asset": null, "items": 0, "gpu_ms": 71.11, "ms": 71.155, "channel": "shade", "vertices": 0, "indices": 0, "geometry_notes": [], "pixels": {"width": 1280, "height": 800, "coverage": 0.0, "covered_pixels": 0, "signature": "47358a2c5d48486d", "foreground_signature": "da39a3ee5e6b4b0d", "foreground_histogram": {}, "top_row_rgb": [189, 195, 199], "bottom_row_rgb": [44, 62, 80], "background_top": [189, 195, 199], "background_bottom": [44, 62, 80], "max_background_deviation": 0, "background_rows": 800, "mean_rgb": [116, 128, 139], "format": "1280x800x4", "source": "renderer"}, "png": ".../empty.png"}, "ms": 3090.5592, "err": ""}
+{"ok": true, "cmd": "render", "data": {"width": 1280, "height": 800, "renderer": "ViewerRenderer", "backend": "wgpu", "asset": null, "items": 0, "gpu_ms": 87.571, "ms": 1410.07, "channel": "shade", "vertices": 0, "indices": 0, "geometry_notes": [], "pixels": {"width": 1280, "height": 800, "coverage": 0.0, "covered_pixels": 0, "signature": "42d84fb247750389", "foreground_signature": "da39a3ee5e6b4b0d", "foreground_histogram": {}, "top_row_rgb": [115, 128, 139], "bottom_row_rgb": [63, 80, 96], "background_top": [116, 128, 139], "background_bottom": [63, 80, 96], "max_background_deviation": 0, "background_rows": 800, "mean_rgb": [88, 102, 116], "format": "1280x800x4", "source": "renderer"}, "png": ".../empty.png"}, "ms": 1458.7856, "err": ""}
 describe 0
 {"ok": false, "cmd": "describe", "data": {}, "ms": 0.0099, "err": "no asset loaded, run 'load <path>' first"}
 nodes 2
@@ -256,10 +258,14 @@ quit
 
 `stats` proves the posture from the other side: the session answers with `resource: none`, zero
 loads and `frames: null`, and no device has been touched. The `render` line is the first frame the
-process ever draws, so its 3090 ms envelope is the cold device and renderer while the draw itself is
-the 71 ms inside `data`. `47358a2c5d48486d` is the frame signature the suite pins row by row,
-`da39a3ee5e6b4b0d` is `sha1(b"")[:16]`, the hash of no foreground pixel at all, and
+process ever draws, so its 1458.79 ms envelope is the cold device and renderer while the draw itself
+is the 87.57 ms of `gpu_ms` inside `data`. `42d84fb247750389` is the frame signature the suite pins
+row by row, `da39a3ee5e6b4b0d` is `sha1(b"")[:16]`, the hash of no foreground pixel at all, and
 `max_background_deviation: 0` says every one of the 800 rows sits exactly on the contract ramp.
+Those rows are no longer the endpoint literals: contract 10.38 makes a pixel's colour the elevation
+of the world ray behind it, so the same session camera pointed level reads [168, 175, 181] over
+[65, 82, 98], and (189, 195, 199) and (44, 62, 80) are the two mix constants the zenith and nadir
+rays reach.
 
 A complete session, with the real replies from this checkout (data truncated):
 
@@ -329,7 +335,7 @@ number against the API that answers it.
 | 3.2 | exactly one representation per node is chosen for drawing, and the choice can be changed and cleared | `pick` `select` `unselect` | `SyntheticSessionTest.test_selection_and_representation_rules`, `SyntheticSessionTest.test_pick_defaults_to_the_selected_node` | delivered | `04_representation_list` `04_representation_switched` | proven |
 | 4.1 | the hierarchy is browsable outside the GUI: counts, bounds, instances and per node detail | `nodes` `describe` `info` | `RealAssetTest.test_hierarchy_semantics`, `SyntheticSessionTest.test_full_chain`, `PristineSessionTest.test_describe_reports_null_for_an_unmeasured_metric` | delivered | `02_hierarchy_outliner` `02b_outline_row_text` | proven |
 | 4.2 | selecting nodes draws them, and a selection that overflows device memory is stated and survived, not crashed | `select` `node` `render` `stats` | `RealAssetTest.test_selection_of_real_nodes_renders`, `NodeVisibilityTest.test_a_hidden_node_leaves_the_frame_and_cannot_be_picked`, `test_cli_vram_pressure.TightBudgetPressureTest.test_crossing_the_budget_evicts_and_reports_it`, `test_cli_vram_pressure.TightBudgetPressureTest.test_the_session_still_answers_after_the_pressure`, `test_cli_vram_pressure.FullSelectionPressureTest.test_selecting_every_node_states_its_limit_and_the_session_recovers`, `test_cli_vram_pressure.FullSelectionEvictionTest.test_every_node_of_the_asset_evicts_and_the_scene_still_clears_to_the_gradient`, `test_cli_vram_pressure.EvictionChurnSurvivalTest.test_rotating_selections_under_a_256_kib_ceiling_keep_the_child_alive` | delivered + full (3 cited cases run in --full only) | `03_selection_single` `03_selection_multi` `03_outline_hidden` | proven |
-| 4.3 | the viewport background is the gradient from #bdc3c7 to #2c3e50 and geometry is what leaves it | `render` | `PixelEvidenceTest.test_background_gradient_and_geometry`, `test_cli_empty_session.EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row`, `test_cli_empty_session.EmptySessionWireTest.test_the_wire_png_is_the_gradient`, `test_cli_vram_pressure.TightBudgetPressureTest.test_the_session_still_answers_after_the_pressure` | delivered | `01_empty_viewport` `01_empty_viewport_gradient_*` | proven |
+| 4.3 | the viewport background is the elevation ramp from #bdc3c7 to #2c3e50 mixed per pixel ray and geometry is what leaves it | `render` | `PixelEvidenceTest.test_background_gradient_and_geometry`, `test_cli_empty_session.EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row`, `test_cli_empty_session.EmptySessionWireTest.test_the_wire_png_is_the_gradient`, `test_cli_vram_pressure.TightBudgetPressureTest.test_the_session_still_answers_after_the_pressure`, `test_render_channels.RenderChannelTest.test_background_gradient_endpoints`, `test_ui_app.TestEmptySessionCameraDrag.test_a_drag_of_an_empty_viewport_moves_the_session_camera` | delivered | `01_empty_viewport` `01_empty_viewport_gradient_*` | proven |
 | 4.4 | frame cost is visible to the user and rendering stops when the view is static; no minimum frame rate is set | `stats` `render` `camera` | `SyntheticSessionTest.test_documented_acceptance_chain`, `ControllerBehaviourTest.test_frame_surface_reports_measured_numbers`, `ControllerBehaviourTest.test_camera_state_is_composed_from_public_attributes` | delivered | `05_default_channel_hud` `08_idle_stopped` | proven |
 | 4.5 | the full debug overlay set exists and every layer changes the drawn frame | `debug` `render` `select` | `NewVerbTest.test_debug_layer_grammar`, `PixelEvidenceTest.test_debug_layers_change_pixels` | delivered | no frame (reason below) | no frame |
 | 5.1 | material map sampling reaches the drawn channels, so a bound base colour or normal map changes pixels | `material` `channel` `render` | `NewVerbTest.test_material_maps_round_trip`, `PixelEvidenceTest.test_material_maps_sample_into_the_colour_channels` | delivered | `09_material_editor` `09_materials_window` | proven |
@@ -386,15 +392,24 @@ empty session at three sizes:
 `01_empty_window` records the status bar `no asset loaded - use File > Load atree, or drop an
 .atree file here` on a 1280x800 window at dpr 1.75, and the `01_empty_viewport_gradient_*` family
 writes one readback per size through the tab's own `capture_png` door rather than a photograph of a
-widget holding a GPU surface. Reading those pngs back gives the requirement 4.3 ramp: top
-(189, 195, 199), middle (116, 128, 139), bottom (44, 62, 80), monotonic per channel, and the
-manifest reports `empty_viewport_gradient.state == "gradient"` with presented/requests of 1/1, 2/2
-and 3/3 and empty `waiting_on` and `reason` -- the frame debt is met at every size, which is what
-contract 10.22 demands of an empty session. The earlier narrative on this page -- a 1280x701 widget
-grab, a run that exited 6, and an archived `01_empty_viewport.png` that was uniform `#0a0a0a` --
-described the tree before phase 9. The baseline has since been re-recorded against the gradient
-frame, so the size check and the content check agree instead of one of them freezing the defect the
-fix removes, and `--allow-offscreen` is no longer how either row is evidenced (Known limitations).
+widget holding a GPU surface. Reading those pngs back gives the requirement 4.3 ramp at the camera
+the window actually has: contract 10.38 made each pixel the elevation of its own world ray, so the
+gradient is no longer three fixed rows but a pose-relative map, and the tool grades a captured frame
+against `atreeviewer.render.background.expected_pixels` for the `view` and `proj` published with it
+(worst 1 LSB on a real 1280x800 frame, whose row means run [115, 127, 139] through [87, 101, 115]
+to [63, 80, 96] and span 47.33 levels). The manifest reports `empty_viewport_gradient.state ==
+"gradient"` with presented/requests of 1/1, 2/2 and 3/3 and empty `waiting_on` and `reason` -- the
+frame debt is met at every size, which is what contract 10.22 demands of an empty session. The
+earlier narrative on this page -- a 1280x701 widget grab, a run that exited 6, and an archived
+`01_empty_viewport.png` that was uniform `#0a0a0a` -- described the tree before phase 9. The
+baseline has since been re-recorded against the gradient frame, so the size check and the content
+check agree instead of one of them freezing the defect the fix removes, and `--allow-offscreen` is
+no longer how either row is evidenced (Known limitations). What has not been re-recorded is the
+pixel archive: `tools/pixel_baseline/01_empty_viewport.png` and `02_viewport_after_load.png` still
+hold the superseded 10.35 band bytes, and 10.23 will not let an offscreen session sign a baseline
+off (it captures at dpr 1.0 against the archive's 1.75), so both shots owe one real-desktop run of
+`tools/visual_acceptance.py --update-baseline --baseline-subset 01_empty_viewport,02_viewport_after_load`
+before they gate anything again.
 
 `stats` also carries the geometry cache block that requirement 4.2 is asserted on:
 `geometry_uploads`, `geometry_cache_hits`, `geometry_cache_stale`,
@@ -1663,9 +1678,11 @@ blocked assertions. What is left is outside files dev4 owns.
   `self.probe_ok` attribute error that turned tolerated rendercanvas exit noise into three `--full`
   errors is replaced by a pure `_exit_noise_findings` helper that `TestExitNoiseClassifier` feeds
   with child output on purpose -- the shape contract 10.23 requires of a branch that tolerates.
-  `tests/test_ui_docks.py` asserts the same gradient endpoints (the renderer's top colour on row 0
-  and its bottom colour on the last row) rather than describing an undrawn viewport, so the
-  stale-prose note this page carried is retired with it.
+  `tests/test_ui_docks.py` asserts the same gradient shape (its own double paints a top colour on
+  row 0 and a bottom colour on the last row and the tab is checked against that) rather than
+  describing an undrawn viewport, so the stale-prose note this page carried is retired with it.
+  The bytes of a real frame are not asserted there; `test_render_channels` and 10.38's model own
+  that.
 * `tools/visual_acceptance.py` no longer gates a defect. Contract 10.25 excludes the HUD frame-time
   row from the pixel comparison, and `tools/pixel_baseline/01_empty_viewport.png` has been
   re-recorded against the gradient frame. `python tools/visual_acceptance.py --out cache/va_dev4_main`
