@@ -33,14 +33,14 @@ if _PKG_ROOT not in sys.path:
 _TMP_DIR = os.path.join(_PKG_ROOT, "cache", "ui_selftest")
 
 from PySide6.QtCore import (  # noqa: E402
-    QEvent, QMimeData, QPoint, QPointF, QSettings, Qt, QUrl,
+    QEvent, QMimeData, QPoint, QPointF, QRect, QSettings, Qt, QUrl,
 )
 from PySide6.QtGui import QColor, QImage, QWheelEvent  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QAbstractButton, QApplication, QCheckBox, QComboBox, QDockWidget, QGraphicsItem, QGroupBox,
-    QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMainWindow, QPushButton,
-    QRadioButton, QStyle, QToolButton, QWidget,
+    QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QPushButton,
+    QRadioButton, QSizePolicy, QSpinBox, QStyle, QToolButton, QTreeView, QWidget,
 )
 import shiboken6  # noqa: E402
 
@@ -51,27 +51,28 @@ from atreeviewer.ui.dock_manager import (  # noqa: E402
     DockManager, LAYOUT_MODES, TabPanel, ascii_slug,
 )
 from atreeviewer.ui.facade import (  # noqa: E402
-    FallbackOrbitCamera, FakeController, FakeRenderer,
-    channel_reason, controller_target, default_available_channels,
+    FallbackOrbitCamera, FakeController, FakeRenderer, HIERARCHY_BUNDLE_KEYS,
+    box_numbers, channel_reason, controller_target, default_available_channels,
     describe_available_channels, facade_attempt, facade_probe, facade_value,
-    wrap_controller,
+    render_triples, visibility_report, wrap_controller,
 )
-from atreeviewer.ui.hierarchy_graph import (  # noqa: E402
-    LABEL_MIN_BOX_PX, LABEL_ZOOM, MAX_ZOOM, MIN_ZOOM, NODE_W, ZOOM_STEP,
-    HierarchyGraph, HierarchyGraphTab,
+from atreeviewer.ui.hierarchy_outline import (  # noqa: E402
+    BADGE_ROLE, DEPTH_ROLE, DETAIL_ROLE, EXPAND_DEPTH, FONT_MAX_PX, FONT_MIN_PX, HIDDEN_ROLE,
+    INDENT_W, MATERIAL_ROLE, MAX_SELECT_DEFAULT, MODE_FILTER, MODE_LOCATE, NAME_MIN_W,
+    NODE_ROLE, ROW_ROLE, ZONE_GAP, HierarchyOutline, HierarchyOutlineDelegate,
+    HierarchyOutlineModel, HierarchyOutlineTab, row_height, row_zones,
 )
 from atreeviewer.ui.main_window import MainWindow, _first_supported_file  # noqa: E402
 import atreeviewer.ui.main_window as ui_main  # noqa: E402  (for the dialog seams)
 from atreeviewer.ui.material_editor import (  # noqa: E402
     DEFAULT_ALPHA_CLIP, MaterialEditorTab, normalize_kind, sanitize_path,
 )
-from atreeviewer.ui.representation_picker import (  # noqa: E402
-    RepresentationPicker, RepresentationPopup, default_choice,
-)
 from atreeviewer.ui.status_overlay import (  # noqa: E402
     READOUT_SLACK, StatusOverlay, readout_device_rect,
 )
-from atreeviewer.ui.viewport_tab import FIRST_FRAME_ATTEMPTS, ViewportTab  # noqa: E402
+from atreeviewer.ui.viewport_tab import (  # noqa: E402
+    FIRST_FRAME_ATTEMPTS, FLY_STEPS, ViewportTab,
+)
 
 _TEST_ORG = "ATreeViewerSelfTest"
 _SETTINGS_SEQ = [0]
@@ -588,7 +589,7 @@ class TestMainWindow(unittest.TestCase):
     def test_open_path_creates_and_reuses_tabs(self):
         _load(self.window, os.path.join("assets", "Tree_D.atree"))
         titles = self.window.tab_titles()
-        self.assertIn("Hierarchy graph", titles)
+        self.assertIn("Hierarchy outliner", titles)
         self.assertIn("3D viewport", titles)
         self.assertIn("Material editor", titles)
         self.assertEqual(len(self.window.tab_ids()), 3)
@@ -686,7 +687,7 @@ class TestMainWindow(unittest.TestCase):
         _pump()
         view_menu = self._menu("View")
         toggle = [a for a in view_menu.actions()
-                  if a.text() == "Hierarchy graph"]
+                  if a.text() == "Hierarchy outliner"]
         self.assertEqual(len(toggle), 1)
         self.assertTrue(toggle[0].isChecked())
         toggle[0].trigger()
@@ -1919,274 +1920,78 @@ class TestEmptySessionWording(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# hierarchy graph
+# hierarchy outliner (CONTRACT.md 10.32 ruling 4, ruled further by 10.36)
 # ---------------------------------------------------------------------------
 
-class TestHierarchyGraph(unittest.TestCase):
-    def setUp(self):
-        self.app = _app()
-        self.controller = FakeController(20)
-        self.tab = HierarchyGraphTab(controller=self.controller)
-        self.tab.resize(1000, 700)
-        self.graph = self.tab.graph
-        self.tab.show()
-        _pump()
+class _NoVisibilityDoor:
+    """A session that still has a hierarchy but no way to hide a node.
 
-    def tearDown(self):
-        _pump()
-        _destroy(self.tab)
+    This is the shape every facade had before ruling 10.36 gave the controller the column, so
+    it is the shape the outline has to degrade on.  ``__getattr__`` refuses only the names
+    :func:`atreeviewer.ui.facade._visibility_door` looks a door up under, which makes the
+    helper see an absent attribute and report a refusal rather than an exception; everything
+    else, including ``node_info`` and ``set_selection``, still answers.
+    """
 
-    def test_constructor_controller_is_drawn_immediately(self):
-        # Regression: the scene stayed empty until someone called rebuild().
-        self.assertGreater(self.graph.scene_stats()["nodes"], 0)
-        bare = HierarchyGraph()
-        self.assertEqual(bare.scene_stats()["nodes"], 0)
-        bare.set_controller(self.controller)
-        self.assertEqual(bare.scene_stats()["nodes"], 20)
+    _BLIND = ("hidden_nodes", "hidden_ids", "effective_hidden", "hide_nodes", "show_nodes",
+              "show_all_nodes", "clear_hidden_nodes", "visibility", "visibility_state")
 
-    def test_node_and_edge_counts_match_controller(self):
-        stats = self.graph.scene_stats()
-        self.assertEqual(stats["nodes"], 20)
-        # A tree of n nodes has n-1 edges.
-        self.assertEqual(stats["edges"], 19)
-        self.assertEqual(stats["labels"], 40)
-        self.assertEqual(self.graph.node_count(), 20)
-        for node in self.controller.node_ids():
-            self.assertTrue(self.graph.has_node(node), node)
+    def __init__(self, inner):
+        self.inner = inner
 
-    def test_root_is_leftmost_and_depth_increases(self):
-        # Root at column 0, its children one column to the right.
-        root = 0
-        children = self.controller.node_info(root)["children"]
-        self.assertTrue(children)
-        for child in children:
-            self.assertLess(self.graph.node_rect(root).x(),
-                            self.graph.node_rect(child).x())
-        self.assertEqual(self.graph.scene_stats()["depth"], 4)
-
-    def test_wheel_zoom_changes_transform(self):
-        before = self.graph.transform().m11()
-        _send_wheel(self.graph.viewport(), QPoint(500, 350), 3)
-        _pump()
-        after = self.graph.transform().m11()
-        self.assertGreater(after, before)
-        self.assertGreater(self.graph.zoom_level(), 1.0)
-        _send_wheel(self.graph.viewport(), QPoint(500, 350), -3)
-        _pump()
-        self.assertAlmostEqual(self.graph.transform().m11(), before, places=4)
-
-    def test_zoom_is_clamped(self):
-        for _ in range(80):
-            self.graph.zoom_by(ZOOM_STEP)
-        self.assertEqual(self.graph.zoom_level(), MAX_ZOOM)
-        for _ in range(140):
-            self.graph.zoom_by(1.0 / ZOOM_STEP)
-        self.assertEqual(self.graph.zoom_level(), MIN_ZOOM)
-
-    def test_middle_drag_pans_scene(self):
-        origin = self.graph.mapToScene(QPoint(0, 0))
-        _send_middle_drag(self.graph.viewport(), QPoint(600, 400),
-                          QPoint(430, 260))
-        _pump()
-        moved = self.graph.mapToScene(QPoint(0, 0))
-        self.assertNotAlmostEqual(origin.x(), moved.x(), places=1)
-        self.assertNotAlmostEqual(origin.y(), moved.y(), places=1)
-
-    def test_click_select_ctrl_toggle_and_clear(self):
-        self.graph.set_selected_nodes([5])
-        self.assertEqual(self.graph.selected_nodes(), [5])
-        self.graph.toggle_node(5)
-        self.assertEqual(self.graph.selected_nodes(), [])
-        self.graph.toggle_node(7)
-        self.graph.add_nodes([2, 9])
-        self.assertEqual(self.graph.selected_nodes(), [2, 7, 9])
-        # Selection is forwarded to the controller.
-        self.assertEqual(self.controller.selected_nodes(), [2, 7, 9])
-        self.graph.clear_selection()
-        self.assertEqual(self.graph.selected_nodes(), [])
-
-    def test_rubber_band_selects_and_replaces(self):
-        node = 8
-        rect = self.graph.node_view_rect(node)
-        self.assertIsNotNone(rect)
-        # Drag a band around a single node box: replaces the selection.
-        self.graph.set_selected_nodes([1, 2, 3])
-        start = rect.topLeft() + QPoint(-12, -12)
-        end = rect.bottomRight() + QPoint(12, 12)
-        QTest.mousePress(self.graph.viewport(), Qt.LeftButton, Qt.NoModifier, start)
-        QTest.mouseMove(self.graph.viewport(), end)
-        QTest.mouseRelease(self.graph.viewport(), Qt.LeftButton, Qt.NoModifier, end)
-        _pump()
-        self.assertIn(node, self.graph.selected_nodes())
-        self.assertNotIn(1, self.graph.selected_nodes())
-        # Additive band keeps the previous members.
-        QTest.mousePress(self.graph.viewport(), Qt.LeftButton,
-                         Qt.ControlModifier, start)
-        # mouseMove's third argument is a delay, not modifiers; the release
-        # carries ControlModifier, which is what decides additive behaviour.
-        QTest.mouseMove(self.graph.viewport(), end)
-        QTest.mouseRelease(self.graph.viewport(), Qt.LeftButton,
-                           Qt.ControlModifier, end)
-        _pump()
-        self.assertIn(node, self.graph.selected_nodes())
-
-    def test_pan_moves_exactly_with_the_cursor(self):
-        # The build auto-frames the tree, so the view is usually not at 1:1.
-        # A pixel drag has to move the scene by pixel / zoom, whichever level is
-        # active; asserting against a hardcoded 1.0 here would hide a scale bug.
-        zoom = self.graph.zoom_level()
-        before = self.graph.mapToScene(QPoint(0, 0))
-        QTest.mousePress(self.graph.viewport(), Qt.MiddleButton, Qt.NoModifier,
-                         QPoint(500, 500))
-        QTest.mouseMove(self.graph.viewport(), QPoint(400, 300))
-        QTest.mouseRelease(self.graph.viewport(), Qt.MiddleButton, Qt.NoModifier,
-                           QPoint(400, 300))
-        _pump()
-        after = self.graph.mapToScene(QPoint(0, 0))
-        # Dragging up-left by (100, 200) reveals more of the scene, not less.
-        self.assertGreater(after.x(), before.x())
-        self.assertGreater(after.y(), before.y())
-        self.assertAlmostEqual((after.x() - before.x()) * zoom, 100.0, places=1)
-        self.assertAlmostEqual((after.y() - before.y()) * zoom, 200.0, places=1)
-
-    def test_build_frames_the_tree_in_the_viewport(self):
-        # Regression: the first build framed against a viewport that had not been
-        # laid out yet, so the root box sat off screen until the user panned.
-        vp = self.graph.viewport()
-        self.assertTrue(_overlaps((0, 0, vp.width(), vp.height()),
-                                  self._rect_tuple(0)))
-        for node in self.controller.node_ids():
-            rect = self._rect_tuple(node)
-            self.assertGreaterEqual(rect[0], 0, "node %d cropped left" % node)
-            self.assertGreaterEqual(rect[1], 0, "node %d cropped top" % node)
-            self.assertLessEqual(rect[0] + rect[2], vp.width(),
-                                 "node %d cropped right" % node)
-            self.assertLessEqual(rect[1] + rect[3], vp.height(),
-                                 "node %d cropped bottom" % node)
-
-    def _rect_tuple(self, node):
-        rect = self.graph.node_view_rect(node)
-        self.assertIsNotNone(rect, "node %d has no box" % node)
-        return (rect.x(), rect.y(), rect.width(), rect.height())
-
-    def test_refit_follows_a_shrinking_pane(self):
-        # Regression: fitting only at first show left the tree cropped when the
-        # dock was later narrowed by a layout change.
-        self.graph.resize(200, 200)
-        _pump()
-        vp = self.graph.viewport()
-        self.assertTrue(vp.width() <= 260, "resize did not take: %dx%d"
-                        % (vp.width(), vp.height()))
-        self.assertTrue(_overlaps((0, 0, vp.width(), vp.height()),
-                                  self._rect_tuple(0)))
-
-    def test_user_framing_survives_a_resize(self):
-        # Auto framing must stop once the user navigates, otherwise every splitter
-        # drag yanks the view back to the fit zoom.
-        before = self.graph.zoom_level()
-        self.graph.zoom_by(2.0)
-        _pump()
-        self.assertGreater(self.graph.zoom_level(), before)
-        kept = self.graph.zoom_level()
-        self.graph.resize(200, 200)
-        _pump()
-        self.assertAlmostEqual(self.graph.zoom_level(), kept, places=6)
-        # A different tree is not "a resize": framing the new content wins.
-        self.graph.set_controller(FakeController(12))
-        _pump()
-        self.assertLess(self.graph.zoom_level(), kept)
-        vp = self.graph.viewport()
-        self.assertTrue(_overlaps((0, 0, vp.width(), vp.height()),
-                                  self._rect_tuple(0)))
-
-    def test_left_click_on_background_clears(self):
-        # Regression: _node_at reports -1, and "is not None" turned every
-        # background press into a phantom node selection.
-        self.graph.set_selected_nodes([4])
-        _pump()
-        blank = QPoint(5, 5)
-        self.assertLess(self.graph._node_at(blank), 0)
-        QTest.mousePress(self.graph.viewport(), Qt.LeftButton, Qt.NoModifier, blank)
-        QTest.mouseRelease(self.graph.viewport(), Qt.LeftButton, Qt.NoModifier, blank)
-        _pump()
-        self.assertEqual(self.graph.selected_nodes(), [])
-
-    def test_left_drag_mode_pan(self):
-        self.graph.set_left_drag_mode("pan")
-        self.assertEqual(self.graph.left_drag_mode(), "pan")
-        origin = self.graph.mapToScene(QPoint(0, 0))
-        _send_middle_drag(self.graph.viewport(), QPoint(500, 300),
-                          QPoint(360, 220))
-        _pump()
-        self.assertNotAlmostEqual(origin.y(),
-                                  self.graph.mapToScene(QPoint(0, 0)).y(),
-                                  places=1)
-        with self.assertRaises(ValueError):
-            self.graph.set_left_drag_mode("magic")
-
-    def test_selection_signal_reports_sorted_nodes(self):
-        seen = []
-        self.tab.selection_changed.connect(lambda nodes: seen.append(list(nodes)))
-        self.graph.set_selected_nodes([9, 4, 4])
-        _pump()
-        self.assertEqual(seen, [[4, 9]])
-
-    def test_rebuild_is_idempotent_and_survives_no_controller(self):
-        before = self.graph.scene_stats()["nodes"]
-        self.graph.rebuild()
-        self.assertEqual(self.graph.scene_stats()["nodes"], before)
-        self.assertEqual(self.graph.scene_stats()["builds"], 2)
-        orphan = HierarchyGraph()
-        orphan.rebuild()
-        self.assertEqual(orphan.scene_stats()["nodes"], 0)
-        orphan.set_controller(FakeController(0))
-        self.assertEqual(orphan.scene_stats()["nodes"], 0)
-
-    def test_large_tree_stays_responsive(self):
-        big = FakeController(1181)
-        view = HierarchyGraph(controller=big)
-        view.resize(1280, 800)
-        view.show()
-        _pump()
-        start = time.perf_counter()
-        view.rebuild()
-        build_ms = (time.perf_counter() - start) * 1000.0
-        start = time.perf_counter()
-        for index in range(20):
-            view.set_selected_nodes([(index * 37) % 1181 + i for i in range(40)])
-        select_ms = (time.perf_counter() - start) * 1000.0
-        self.assertEqual(view.scene_stats()["nodes"], 1181)
-        self.assertEqual(view.scene_stats()["edges"], 1180)
-        # Budgets are generous on purpose; the point is "no seconds-long stalls".
-        self.assertLess(build_ms, 3000.0, "rebuild took {0:.0f} ms".format(build_ms))
-        self.assertLess(select_ms, 1500.0,
-                        "selection churn took {0:.0f} ms".format(select_ms))
+    def __getattr__(self, name):
+        if name in _NoVisibilityDoor._BLIND:
+            raise AttributeError(name)
+        return getattr(self.inner, name)
 
 
-# ---------------------------------------------------------------------------
-# label visibility criterion (ruling R9)
-# ---------------------------------------------------------------------------
+class _ZoneClickEvent:
+    """Just enough of a press event for the zone router: a point and the modifiers.
 
-class TestLabelWidthCriterion(unittest.TestCase):
-    """Ruling R9: node text follows the projected box width, and the nodes in play always keep it.
+    ``QTest.mouseClick`` cannot be used for the badge zone because that zone's answer is a
+    modal ``QMenu.exec``, which never returns on the offscreen platform.  Deliberately no
+    ``position()`` so the router's Qt5 fallback path (``pos()``) is what gets exercised here
+    as well.
+    """
 
-    ``LABEL_ZOOM`` used to be the whole rule: one comparison, every node the same answer, so a
-    graph fitted to a wide tree named nothing -- including the node that had just been
-    clicked.  The criterion is now the width a box is actually painted at in device pixels,
-    which follows the zoom, the layout and the screen density, and a selected or hovered node
-    is exempt.  Both halves are asserted on the view's own numbers and then on pixels, because
-    a flag flip in a scene item is only worth anything if the glyphs land on the surface.
+    def __init__(self, point, modifiers=Qt.NoModifier, button=Qt.LeftButton):
+        self._point = QPoint(point)
+        self._modifiers = modifiers
+        self._button = button
+
+    def pos(self):
+        return self._point
+
+    def modifiers(self):
+        return self._modifiers
+
+    def button(self):
+        return self._button
+
+
+class TestHierarchyOutline(unittest.TestCase):
+    """The tab is a ``QTreeView`` outliner, not a scene of boxes.
+
+    Ruling 10.32/4 retires ``HierarchyGraph`` instead of hiding it behind a switch, so
+    everything the graph used to be checked for has to be re-earned here on the new shape:
+    one bulk bundle read instead of ~95 ``node_info`` calls, one row per node that Qt
+    virtualizes, the row carrying fold triangle, visibility toggle, name, representation
+    badge, material tag and detail counts, and the toolbar the ruling lists in full.
+
+    Ruling 10.36 adds the guard rails this class is mostly about: the ceiling on how many
+    rows one subtree pick may hold, the camera flying only on an explicit ask, visibility
+    owned by the controller so a hidden node is unpainted *and* unpickable, and the retired
+    picker's representation choice living on the row badge.
     """
 
     def setUp(self):
         self.app = _app()
         self.controller = FakeController(20)
-        self.tab = HierarchyGraphTab(controller=self.controller)
-        self.tab.resize(460, 320)
-        self.graph = self.tab.graph
+        self.tab = HierarchyOutlineTab(controller=self.controller)
+        self.tab.resize(700, 420)
+        self.view = self.tab.view
+        self.model = self.view.model
         self.tab.show()
-        _pump()
-        self.graph.fit_to_scene()
         _pump()
 
     def tearDown(self):
@@ -2194,527 +1999,1204 @@ class TestLabelWidthCriterion(unittest.TestCase):
         _destroy(self.tab)
 
     # -- helpers ---------------------------------------------------------
-    def _zoom_below_width(self):
-        """Drive the projected box width under the threshold and hand back (left, right)."""
-        view = self.graph
-        view.set_selected_nodes([])
-        view.set_hover_node(-1)
-        view.set_labels_visible(True)
-        width = view.label_box_width_px()
-        self.assertTrue(width, view.scene_stats())
-        if width > LABEL_MIN_BOX_PX:
-            view.zoom_by(0.5 * LABEL_MIN_BOX_PX / width)
+    def _row(self, node: int) -> int:
+        row = self.model.row_of_node(node)
+        self.assertGreaterEqual(row, 0, "node %d has no row: %r" % (
+            node, self.model.stats()))
+        return row
+
+    def _internal(self):
+        return [n for n in range(20) if self.controller.node_info(n)["children"]]
+
+    def _zones(self, node: int):
+        row = self._row(node)
+        return row_zones(self.view.visualRect(self.model.index_for_row(row)),
+                         self.model.depth_at(row))
+
+    def _click(self, button, modifiers, point):
+        QTest.mouseClick(self.view.viewport(), button, modifiers, point)
         _pump()
-        built = view.built_nodes()
-        self.assertGreater(len(built), 2, built)
-        left = min(built, key=lambda node: view.node_view_rect(node).x())
-        right = max(built, key=lambda node: view.node_view_rect(node).x())
-        self.assertNotEqual(left, right, built)
-        self.assertFalse(view.label_allowed(None), view.scene_stats())
-        return left, right
 
-    def _grab(self):
-        image = self.graph.viewport().grab().toImage()
-        self.assertFalse(image.isNull())
-        return image.convertToFormat(QImage.Format_RGB32)
+    # -- the bundle ------------------------------------------------------
+    def test_the_tree_arrives_from_one_bundle_and_says_how(self):
+        stats = self.tab.scene_stats()
+        self.assertEqual(stats["rows"], 20)
+        self.assertEqual(stats["roots"], 1)
+        self.assertEqual(stats["max_depth"], 4)
+        # The stand-in has no projection, so the degraded sweep is the honest answer and
+        # it has to announce itself: a silently slow path is the defect 10.32 is about.
+        self.assertEqual(stats["source"], "rows")
+        self.assertIn("node_info", stats["note"])
+        self.assertEqual(self.model.bundle_source(), "rows")
+        bundle = self.model.bundle()
+        for key in HIERARCHY_BUNDLE_KEYS:
+            self.assertIn(key, bundle)
+        self.assertEqual(len(bundle["node"]), 20)
+        self.assertEqual(len(bundle["children"]), 20)
 
-    def _scan(self, image, area):
-        """(count, bbox) of exact theme-foreground pixels in a device rect of the viewport."""
-        target = QColor(theme_module.PALETTE["fg"]).rgb() & 0xFFFFFF
-        x0 = max(0, int(area[0]))
-        y0 = max(0, int(area[1]))
-        x1 = min(image.width(), int(area[2]))
-        y1 = min(image.height(), int(area[3]))
-        self.assertLessEqual(x0, x1, area)
-        self.assertLessEqual(y0, y1, area)
-        hits = 0
-        box = None
-        for y in range(y0, y1):
-            for x in range(x0, x1):
-                if (image.pixel(x, y) & 0xFFFFFF) == target:
-                    hits += 1
-                    if box is None:
-                        box = [x, y, x, y]
-                    else:
-                        box[0] = min(box[0], x)
-                        box[1] = min(box[1], y)
-                        box[2] = max(box[2], x)
-                        box[3] = max(box[3], y)
-        return hits, box
+    def test_tree_shape_matches_the_session(self):
+        self.assertEqual(self.model.roots(), [self._row(0)])
+        for node in range(20):
+            row = self._row(node)
+            info = self.controller.node_info(node)
+            self.assertEqual(self.model.node_at(row), node)
+            self.assertEqual(self.model.depth_at(row), info["mip_level"], node)
+            self.assertEqual([self.model.node_at(c)
+                              for c in self.model.children_of(row)],
+                             sorted(info["children"]), node)
+            parent = info["parent"]
+            self.assertEqual(self.model.parent_of(row),
+                             -1 if parent is None else self._row(parent), node)
+            self.assertEqual(self.model.subtree_size_of(row),
+                             len(self.controller.subtree_of(node)), node)
+            self.assertEqual(self.model.is_hidden_here(row), False, node)
+        # Pre-order, so a parent always precedes its children and the walks are one pass.
+        for node in self._internal():
+            self.assertLess(self._row(node), min(self._row(c) for c in
+                                                 self.controller.node_info(node)["children"]))
 
-    def _viewport_ink(self):
-        image = self._grab()
-        return self._scan(image, (0, 0, image.width(), image.height()))
+    def test_row_index_round_trips_through_qt(self):
+        for row in range(20):
+            index = self.model.index_for_row(row)
+            self.assertTrue(index.isValid(), row)
+            self.assertEqual(self.model.row_of_index(index), row)
+            self.assertEqual(self.model.data(index, ROW_ROLE), row)
+            self.assertEqual(self.model.data(index, NODE_ROLE),
+                             self.model.node_at(row))
+        self.assertFalse(self.model.index_for_row(20).isValid())
+        self.assertEqual(self.model.row_of_index(None), -1)
+        self.assertEqual(self.model.columnCount(), 1)
+        # A child index is asked for by position among siblings, which is what ``_pos`` is.
+        root = self._row(0)
+        kids = self.model.children_of(root)
+        for position, child in enumerate(kids):
+            built = self.model.index(position, 0, self.model.index_for_row(root))
+            self.assertEqual(self.model.row_of_index(built), child)
 
-    def _box_ink(self, node, inset=2):
-        """Ink inside one node box, in device pixels: a scaled label belongs on its own box.
+    # -- the rows --------------------------------------------------------
+    def test_a_row_names_itself_and_carries_its_columns(self):
+        leaf = self._row(19)
+        self.assertEqual(self.model.name(leaf), "#19 leaf")
+        self.assertEqual(self.model.name(self._row(0)), "#0 root")
+        self.assertEqual(self.model.name(self._row(1)), "#1 branch")
+        index = self.model.index_for_row(leaf)
+        self.assertEqual(self.model.data(index, Qt.DisplayRole), "#19 leaf")
+        self.assertIn("node 19", self.model.data(index, Qt.ToolTipRole))
+        self.assertIn("depth 4", self.model.data(index, Qt.ToolTipRole))
+        self.assertEqual(self.model.data(index, DEPTH_ROLE), 4)
+        self.assertFalse(self.model.data(index, HIDDEN_ROLE))
+        # The stand-in reports no material index per node, so the tag says so rather than
+        # inventing one; the named-material form is asserted on a synthetic bundle below.
+        self.assertEqual(self.model.text(leaf, MATERIAL_ROLE), "no mat")
+        badge = self.model.text(leaf, BADGE_ROLE)
+        self.assertTrue(badge.startswith("vox ") or badge.startswith("mesh "), badge)
+        self.assertTrue(self.model.text(leaf, DETAIL_ROLE).startswith("n1"),
+                        self.model.text(leaf, DETAIL_ROLE))
 
-        The interior is inset so the box border -- painted in the same theme foreground --
-        cannot be mistaken for text.
+    def test_the_projection_shaped_bundle_paints_every_column(self):
+        """The text composer, on a bundle that carries what dev1's projection carries."""
+        model = HierarchyOutlineModel()
+        self.addCleanup(model.deleteLater)
+        bundle = {key: [] for key in HIERARCHY_BUNDLE_KEYS}
+        bundle.update({
+            "source": "projection", "note": "", "rows": 3,
+            "node": [7, 8, 9], "row_of": [-1] * 7 + [0, 1, 2],
+            "parent": [-1, 0, 0], "depth": [0, 1, 1],
+            "children": [[1, 2], [], []], "leaf": [False, True, True],
+            "subtree_size": [3, 1, 1],
+            "rep_kind": ["voxel", "mesh", "voxel"], "rep_cluster": [11, 12, 13],
+            "clusters_own": [2, 1, 1], "triangles_own": [0, 12800, 0],
+            "triangles_subtree": [12800, 12800, 0], "voxels_own": [4200, 0, 9],
+            "elements_own": [0, 0, 0],
+            "material": [1, 1, 0], "material_count": [1, 2, 1],
+            "material_names": ["/Tree_Fake/Materials/Bark_C",
+                               "Tree_Yoshino_Cherry_01_Foliage_CA"],
+            "bounds_min": [[-1.0, -1.0, -1.0], [-0.5, -0.5, -0.5], [-0.25, 0, 0]],
+            "bounds_max": [[1.0, 1.0, 1.0], [0.5, 0.5, 0.5], [0.25, 0.4, 0.6]],
+        })
+        self.assertEqual(model.set_bundle(bundle, hidden=[9], effective=[8, 9]), 3)
+        self.assertEqual(model.stats()["source"], "projection")
+        self.assertEqual(model.stats()["note"], "")
+        self.assertEqual(model.name(0), "#7 root")
+        # The material slot names the material; 10.32 allows three colors, so it cannot
+        # tint for it, and a second range reads as a "+1" rather than as a second chip.
+        self.assertEqual(model.text(0, MATERIAL_ROLE), "M1 Foliage_CA")
+        self.assertEqual(model.text(1, MATERIAL_ROLE), "M1+1 Foliage_CA")
+        self.assertEqual(model.text(2, MATERIAL_ROLE), "M0 Bark_C")
+        self.assertEqual(model.text(0, BADGE_ROLE), "vox 11")
+        self.assertEqual(model.text(1, BADGE_ROLE), "mesh 12")
+        # Counts are compacted so the detail column can hold them, and the subtree rollup
+        # is the bundle's number rather than one this file recomputed.
+        self.assertEqual(model.text(0, DETAIL_ROLE), "n3 t12.8k v4.2k")
+        self.assertEqual(model.text(2, DETAIL_ROLE), "n1 v9")
+        self.assertIn("(0.250, 0.400, 0.600)", model.tooltip(2))
+        # Node 9 was hidden and node 8 is hidden by the cascade, so both are grey and
+        # neither may be picked, while the visible one stays selectable.
+        self.assertTrue(model.is_dim(1))
+        self.assertTrue(model.is_dim(2))
+        self.assertFalse(model.is_hidden_here(1))
+        self.assertTrue(model.is_hidden_here(2))
+        self.assertEqual(model.hidden_rows(), [1, 2])
+        self.assertEqual(model.selectable_rows([0, 1, 2]), [0])
+        # The flags are the pickable answer, and they are read off the row, not off
+        # ``model.index(r, c)``: that hook indexes into the *children of the invisible root*,
+        # which for this bundle is the single row 0, so it hands back an invalid index for
+        # anything else and the assertion would be about Qt's default flags instead.
+        self.assertTrue(bool(model.flags(model.index_for_row(0)) & Qt.ItemIsSelectable))
+        for probe in (1, 2):
+            self.assertFalse(bool(model.flags(model.index_for_row(probe)) & Qt.ItemIsSelectable),
+                             probe)
+            self.assertTrue(bool(model.flags(model.index_for_row(probe)) & Qt.ItemIsEnabled),
+                            "a greyed row still has to take the fold and eye click")
+        self.assertEqual(model.representation_ref(0), 11)
+
+    def test_row_zones_never_land_on_each_other(self):
+        """One source for the painted rectangles and for the hit test, and no overlap.
+
+        A name sized to the badge rather than to the first surviving right hand zone ran
+        86 px through the material tag (cache/p17_outline_width.log).  That is the exact
+        defect the user reported as "the layout is a mess", so it is pinned here at every
+        depth and at every width the dock can be resized to.
         """
-        rect = self.graph.node_view_rect(node)
-        self.assertIsNotNone(rect, node)
-        dpr = float(self.graph.devicePixelRatioF())
-        self.assertGreater(dpr, 0.0)
-        area = (rect.x() * dpr + inset, rect.y() * dpr + inset,
-                rect.right() * dpr - inset, rect.bottom() * dpr - inset)
-        hits, box = self._scan(self._grab(), area)
-        return hits, box, rect, dpr
+        for depth in (0, 1, 4):
+            zones = row_zones(QRect(0, 0, 696, 20), depth)
+            laid = sorted(((key, zone) for key, zone in zones.items() if zone.width()),
+                          key=lambda item: item[1].left())
+            self.assertEqual([key for key, _z in laid],
+                             ["branch", "eye", "name", "material", "badge", "details"],
+                             depth)
+            for (first, a), (second, b) in zip(laid, laid[1:]):
+                self.assertLess(a.right(), b.left(),
+                                "depth %d: %s %s overlaps %s %s" % (depth, first, a, second, b))
+            for _key, zone in laid:
+                self.assertIn(zone.top(), (0,))
+                self.assertEqual(zone.height(), 20)
+            # The indent is what makes a tree readable, so it has to move the glyph column.
+            self.assertEqual(zones["branch"].left(), 4 + depth * INDENT_W, depth)
+        # A narrow dock gives up the material tag first, then the detail counts, never the
+        # badge (see ``row_zones``: the tag is the widest label, the badge is a control).
+        mid = row_zones(QRect(0, 0, 300, 20), 2)
+        self.assertEqual(mid["details"].width(), 0)
+        self.assertEqual(mid["material"].width(), 0)
+        self.assertGreater(mid["badge"].width(), 0)
+        self.assertGreaterEqual(mid["name"].width(), 0)
+        for width in (696, 420, 300, 220, 150):
+            zones = row_zones(QRect(0, 0, width, 20), 2)
+            kept = sorted(((key, zones[key]) for key in ("details", "material", "badge")
+                           if zones[key].width()), key=lambda item: item[1].left())
+            for (first, a), (second, b) in zip(kept, kept[1:]):
+                self.assertLess(a.right(), b.left(), (width, [k for k, _z in kept]))
+        # And on the widget it paints on, at the rectangle Qt handed the delegate.  Node 3 is
+        # the depth 2 row the 700 px dock shows without scrolling (cache/tmp/_why3.log).
+        zones = self._zones(3)
+        self.assertEqual(self.model.depth_at(self._row(3)), 2)
+        self.assertEqual(zones["name"].width(), 429 - 64 + 1, zones)
+        self.assertEqual(zones["name"].right(), zones["material"].left() - ZONE_GAP - 1)
 
-    def _label_flags(self, node):
-        """Whether each of a node's text lines keeps its own size instead of the scene's.
+    def test_text_size_moves_the_rows_and_the_glyphs(self):
+        """Ctrl+wheel sizes the row text, and the row geometry follows it.
 
-        Reads the scene items directly: :meth:`label_allowed` is the decision, the item flag
-        is the consequence, and an exemption whose text stayed scaled to a fifth of its size
-        would be a name nobody can read -- which is the whole reason the callout mode exists.
+        The delegate is the only source of row height, because the app sheet sets
+        ``font-size`` on every widget and ``setFont`` is therefore ignored (10.32 measured
+        that).  Ink is counted so the assertion is about glyphs on the surface.
         """
-        flag = QGraphicsItem.ItemIgnoresTransformations
-        return [bool(item.flags() & flag) for item in self.graph._labels[node]]
+        row = self._row(1)
+        index = self.model.index_for_row(row)
+        base = self.view.pixel_size()
+        self.assertEqual(self.view.rowHeight(index), row_height(base))
+        ink_of = lambda: _GrabProbe(self.view.viewport(),
+                                    self.view.visualRect(index)).count(
+            str(theme_module.PALETTE["fg"]).lower())
+        before = ink_of()
+        self.assertGreater(before, 40, "the row painted no text at all")
+        self.assertEqual(self.view.set_pixel_size(FONT_MIN_PX), FONT_MIN_PX)
+        _pump(2)
+        small = self.view.rowHeight(index)
+        self.assertEqual(small, row_height(FONT_MIN_PX))
+        self.assertLess(small, row_height(base))
+        self.assertEqual(self.view.set_pixel_size(FONT_MAX_PX + 40), FONT_MAX_PX)
+        _pump(2)
+        large = self.view.rowHeight(index)
+        self.assertEqual(large, row_height(FONT_MAX_PX))
+        self.assertGreater(large, small)
+        self.assertGreater(ink_of(), before, "bigger text painted no more ink")
+        # Every row shares the height, which is what lets Qt use its uniform-row path.  Only
+        # rows Qt has laid out answer: a collapsed one reports 0 rather than a stale size,
+        # because ``visible_rows`` is filter-reachable rows, not rows on the screen.
+        laid_out = [r for r in self.model.visible_rows()
+                    if self.view.rowHeight(self.model.index_for_row(r))]
+        self.assertGreaterEqual(len(laid_out), 3)
+        self.assertEqual(len({self.view.rowHeight(self.model.index_for_row(r))
+                              for r in laid_out}), 1)
 
-    # -- the criterion ---------------------------------------------------
-    def test_the_criterion_is_the_measured_projected_box_width(self):
-        view = self.graph
-        width = view.label_box_width_px()
-        self.assertIsNotNone(width, view.scene_stats())
-        # It is the mapped box, not a constant times a zoom number: whatever the painter used
-        # for node 0, expressed in device pixels.
-        rect = view.node_view_rect(0)
-        self.assertIsNotNone(rect)
-        self.assertAlmostEqual(width, rect.width() * view.devicePixelRatioF(), places=3)
-        self.assertEqual(view.label_allowed(None), width >= LABEL_MIN_BOX_PX,
-                         view.scene_stats())
-        self.assertEqual(view.scene_stats()["labels_visible"],
-                         width >= LABEL_MIN_BOX_PX, view.scene_stats())
-        self.assertEqual(view.scene_stats()["label_box_px"], width)
+    # -- expansion -------------------------------------------------------
+    def test_the_default_view_opens_two_levels(self):
+        self.assertEqual(EXPAND_DEPTH, 2)
+        openable = [n for n in self._internal()
+                    if self.model.depth_at(self._row(n)) < EXPAND_DEPTH]
+        self.assertEqual(self.view.open_nodes(), sorted(openable))
+        for node in self._internal():
+            row = self._row(node)
+            self.assertEqual(self.view.is_row_open(row), node in openable, node)
+        # A leaf has nothing to open, and toggling a branch is remembered by node id.
+        self.assertFalse(self.view.toggle_row(self._row(19)))
+        self.assertTrue(self.view.toggle_row(self._row(4)))
+        self.assertIn(4, self.view.open_nodes())
+        self.assertFalse(self.view.toggle_row(self._row(4)))
+        self.assertNotIn(4, self.view.open_nodes())
 
-    def test_the_labels_are_painted_in_the_theme_foreground(self):
-        """The pixel scan below counts theme fg; the text items have to actually use it."""
-        fg = QColor(theme_module.PALETTE["fg"])
-        for node in self.graph.built_nodes()[:3]:
-            items = self.graph._labels[node]
-            self.assertEqual(len(items), 2, node)
-            for item in items:
-                self.assertEqual(item.brush().color().rgb() & 0xFFFFFF,
-                                 fg.rgb() & 0xFFFFFF, node)
+    def test_expand_close_and_depth_are_bounded_by_the_tree(self):
+        internal = self._internal()
+        # All three answer "how many branches are open now", which is what the toolbar prints.
+        self.assertEqual(self.view.expand_all(), len(internal))
+        self.assertEqual(self.view.open_nodes(), sorted(internal))
+        # Closing to a depth has to collapse what the user had opened past it, or the button
+        # labelled "2 deep" leaves a fully expanded tree on screen (measured pre-fix:
+        # 10 branches still open while the status line claimed 3, cache/tmp/_why.log).
+        self.assertEqual(self.view.expand_depth(EXPAND_DEPTH), 3)
+        self.assertEqual(self.view.open_nodes(), [0, 1, 2])
+        self.assertEqual(self.view.collapse_all(), 0)
+        self.assertEqual(self.view.open_nodes(), [])
+        self.assertEqual(self.view.expand_depth(EXPAND_DEPTH), 3)
+        self.assertEqual(self.view.open_nodes(), [0, 1, 2])
 
-    def test_the_threshold_measures_the_reference_box_the_labels_are_anchored_to(self):
-        """Guard on the threshold's derivation: it is a box width, not an arbitrary pixel count.
+    # -- selection -------------------------------------------------------
+    def test_selecting_a_row_reaches_the_session_and_the_draw_list(self):
+        """The contract the retired graph fed the CLI, kept under the new shape.
 
-        The number was picked as "the old zoom gate, expressed as the width a node box is
-        painted at", which is only coherent while the box the criterion measures is the box the
-        labels are anchored to.  A layout that changed the box without the threshold would move
-        the readability cutoff in silence.
+        ``render_items`` answers for the *selected* nodes on the real controller and on the
+        stand-in alike, so an outline that never wrote its selection back left the viewport
+        drawing nothing at all (measured in cache/tmp/_win_probe.py's first run).
         """
-        view = self.graph
-        rect = view.node_rect(0)
-        self.assertIsNotNone(rect)
-        self.assertAlmostEqual(rect.width(), NODE_W, places=3)
-        self.assertAlmostEqual(LABEL_MIN_BOX_PX, rect.width() * LABEL_ZOOM, delta=2.0)
+        self.assertEqual(self.controller.render_items(), [])
+        self.tab.set_selected_nodes([8, 9, 10, 1])
+        _pump()
+        self.assertEqual(self.tab.selected_nodes(), [1, 8, 9, 10])
+        self.assertEqual(self.controller.selected_nodes(), [1, 8, 9, 10])
+        items, note = render_triples(self.controller)
+        self.assertEqual(note, "", "the stand-in has a render_items door")
+        self.assertEqual(sorted(node for node, _c, _k in items), [1, 8, 9, 10])
+        self.assertEqual(sorted(node for node, _c, _k in self.tab.render_items()),
+                         [1, 8, 9, 10])
+        # An empty selection is an answer, not a no-op: the draw list has to go empty too.
+        self.view.set_selected_rows([])
+        _pump()
+        self.assertEqual(self.controller.selected_nodes(), [])
+        self.assertEqual(self.tab.render_items(), [])
 
-    def test_zooming_past_the_width_drops_every_label_and_zooming_back_restores_them(self):
-        view = self.graph
-        view.set_labels_visible(True)
-        view.set_selected_nodes([])
-        view.set_hover_node(-1)
+    def test_rebuild_keeps_the_selection_and_the_session_agrees(self):
+        self.tab.set_selected_nodes([4, 5])
         _pump()
-        self.assertTrue(view.label_allowed(None), view.scene_stats())
-        self.assertEqual(view.scene_stats()["labels_drawn"],
-                         view.scene_stats()["labels"], view.scene_stats())
-        for node in view.built_nodes():
-            self.assertTrue(view.label_visible(node), node)
-        width = view.label_box_width_px()
-        view.zoom_by(0.4 * LABEL_MIN_BOX_PX / width)
+        before = self.tab.selected_nodes()
+        self.assertEqual(before, [4, 5])
+        stats = self.tab.refresh()
         _pump()
-        self.assertLess(view.label_box_width_px(), LABEL_MIN_BOX_PX)
-        self.assertFalse(view.label_allowed(None), view.scene_stats())
-        self.assertEqual(view.scene_stats()["labels_drawn"], 0, view.scene_stats())
-        for node in view.built_nodes():
-            self.assertFalse(view.label_visible(node), node)
-        view.zoom_by(width / view.label_box_width_px())
-        _pump()
-        self.assertTrue(view.label_allowed(None), view.scene_stats())
-        self.assertEqual(view.scene_stats()["labels_drawn"],
-                         view.scene_stats()["labels"], view.scene_stats())
+        self.assertEqual(stats["rows"], 20)
+        self.assertEqual(self.tab.selected_nodes(), before)
+        self.assertEqual(self.controller.selected_nodes(), before)
+        self.assertEqual(sorted(node for node, _c, _k in self.tab.render_items()),
+                         [4, 5])
 
-    def test_the_fallback_zoom_gate_only_applies_when_no_width_can_be_measured(self):
-        """LABEL_ZOOM is the fallback, and it is reachable only when the box is unmeasurable."""
+    def test_a_selection_listener_on_the_session_does_not_loop_back(self):
+        """The outline pushes; it deliberately does not also listen.
 
-        class _BlindGraph(HierarchyGraph):
-            def label_box_width_px(self, node=None):
-                return None
-
-        view = _BlindGraph(controller=self.controller)
-        view.resize(460, 320)
-        self.addCleanup(_destroy, view)
-        view.show()
-        _pump()
-        self.assertIsNone(view.label_box_width_px())
-        self.assertIsNone(view.scene_stats()["label_box_px"], view.scene_stats())
-        view.set_labels_visible(True)
-        view._zoom = LABEL_ZOOM * 0.5
-        self.assertFalse(view.label_allowed(None), view.zoom_level())
-        view._zoom = LABEL_ZOOM * 4.0
-        self.assertTrue(view.label_allowed(None), view.zoom_level())
-        # A measurable view never consults it: the same zoom with a real width decides.
-        self.assertTrue(self.graph.label_box_width_px() > 0.0,
-                        self.graph.scene_stats())
-
-    def test_labels_turned_off_hide_the_exempt_nodes_too(self):
-        left, right = self._zoom_below_width()
-        self.graph.set_selected_nodes([left])
-        _pump()
-        self.assertTrue(self.graph.label_allowed(left))
-        self.graph.set_labels_visible(False)
-        _pump()
-        self.assertFalse(self.graph.label_allowed(None))
-        self.assertFalse(self.graph.label_allowed(left),
-                         "the user switch outranks the exemption")
-        self.assertEqual(self.graph.scene_stats()["labels_drawn"], 0,
-                         self.graph.scene_stats())
-
-    # -- the exemptions --------------------------------------------------
-    def test_a_selected_node_keeps_its_name_below_the_width(self):
-        left, right = self._zoom_below_width()
-        view = self.graph
-        self.assertFalse(view.label_allowed(left), view.scene_stats())
-        view.set_selected_nodes([left])
-        _pump()
-        self.assertTrue(view.label_allowed(left), view.scene_stats())
-        self.assertTrue(view.label_visible(left), view.scene_stats())
-        self.assertFalse(view.label_allowed(right), view.scene_stats())
-        self.assertFalse(view.label_visible(right), view.scene_stats())
-        # Exactly one node's two lines, not the whole tree.
-        self.assertEqual(view.scene_stats()["labels_drawn"], 2, view.scene_stats())
-        self.assertFalse(view.label_allowed(None), view.scene_stats())
-        view.set_selected_nodes([])
-        _pump()
-        self.assertFalse(view.label_visible(left), view.scene_stats())
-        self.assertEqual(view.scene_stats()["labels_drawn"], 0, view.scene_stats())
-
-    def test_a_hovered_node_keeps_its_name_and_the_cursor_loses_it(self):
-        left, right = self._zoom_below_width()
-        view = self.graph
-        view.center_on_node(left)
-        _pump()
-        rect = view.node_view_rect(left)
-        self.assertIsNotNone(rect)
-        QTest.mouseMove(view.viewport(), QPoint(int(rect.center().x()),
-                                                int(rect.center().y())))
-        _pump()
-        self.assertEqual(view.hover_node(), left, view.view_state())
-        self.assertTrue(view.label_allowed(left), view.scene_stats())
-        self.assertTrue(view.label_visible(left), view.scene_stats())
-        self.assertEqual(view.scene_stats()["labels_drawn"], 2, view.scene_stats())
-        QTest.mouseMove(view.viewport(), QPoint(1, 1))
-        _pump()
-        self.assertEqual(view.hover_node(), -1, view.view_state())
-        self.assertFalse(view.label_visible(left), view.scene_stats())
-        self.assertEqual(view.scene_stats()["labels_drawn"], 0, view.scene_stats())
-
-    def test_selected_and_hovered_nodes_are_both_named(self):
-        left, right = self._zoom_below_width()
-        view = self.graph
-        view.set_selected_nodes([left])
-        view.set_hover_node(right)
-        _pump()
-        self.assertTrue(view.label_visible(left), view.scene_stats())
-        self.assertTrue(view.label_visible(right), view.scene_stats())
-        self.assertEqual(view.scene_stats()["labels_drawn"], 4, view.scene_stats())
-        third = next(node for node in view.built_nodes()
-                     if node not in (left, right))
-        self.assertFalse(view.label_visible(third), view.scene_stats())
-
-    def test_a_rebuild_rejudges_the_new_items_and_keeps_the_selection(self):
-        """The exemption cache cannot survive a scene swap, and must not try to.
-
-        ``rebuild`` throws the scene away and re-frames the tree, so every text item the cache
-        described is gone with it.  The remembered *selection* is still the user's, so it has to
-        earn its label again on the new items; the *hover* pointer is not, because the node id
-        it holds belonged to a scene that no longer exists.
+        ``FakeController`` notifies its listeners from inside ``set_selection``, so a view
+        that both pushed and listened would re-enter on every click.  Pinning the count
+        keeps that a decision rather than an accident.
         """
-        view = self.graph
-        left, right = self._zoom_below_width()
-        view.set_selected_nodes([left])
-        view.set_hover_node(right)
+        calls = []
+        self.controller.add_selection_listener(lambda nodes: calls.append(list(nodes)))
+        self.tab.set_selected_nodes([6])
         _pump()
-        self.assertEqual(view.scene_stats()["labels_drawn"], 4, view.scene_stats())
-        view.rebuild()
-        _pump()
-        self.assertEqual(view.hover_node(), -1, view.scene_stats())
-        self.assertEqual(view.selected_nodes(), [left], view.scene_stats())
-        self.assertTrue(view.label_allowed(None), view.scene_stats())
-        self.assertEqual(view.scene_stats()["labels_drawn"],
-                         view.scene_stats()["labels"], view.scene_stats())
-        view.zoom_by(0.4 * LABEL_MIN_BOX_PX / view.label_box_width_px())
-        _pump()
-        self.assertFalse(view.label_allowed(None), view.scene_stats())
-        self.assertTrue(view.label_visible(left), view.scene_stats())
-        self.assertFalse(view.label_visible(right), view.scene_stats())
-        self.assertEqual(view.scene_stats()["labels_drawn"], 2, view.scene_stats())
+        self.assertEqual(calls, [[6]], calls)
+        self.assertEqual(self.tab.selected_nodes(), [6])
 
-    def test_the_view_reports_the_numbers_the_criterion_ran_on(self):
-        view = self.graph
-        for key in ("label_box_px", "labels_shown", "hover_node", "labels_visible"):
-            self.assertIn(key, view.view_state())
-        left, right = self._zoom_below_width()
-        view.set_hover_node(right)
-        state = view.view_state()
-        self.assertEqual(state["hover_node"], right)
-        self.assertFalse(state["labels_shown"], state)
-        self.assertLess(state["label_box_px"], LABEL_MIN_BOX_PX, state)
-        # The switch round-trips through a saved state; the measurements do not, because
-        # they describe what the view was doing, not what the user asked it to do.
-        view.set_labels_visible(False)
-        saved = view.view_state()
-        self.assertFalse(saved["labels_visible"], saved)
-        view.set_labels_visible(True)
-        view.set_selected_nodes([left])
-        view.set_hover_node(right)
-        view.set_view_state(saved)
+    # -- the subtree guard rail -----------------------------------------
+    def test_subtree_pick_takes_the_deepest_level_under_the_ceiling(self):
+        self.assertEqual(self.view.max_select(), MAX_SELECT_DEFAULT)
+        profile = self.model.subtree_levels(self._row(1), MAX_SELECT_DEFAULT)
+        # Node 1's subtree: 3,4 then 7,8,9,10 then 15,16,17,18,19 -- node 10 has no children,
+        # so the walk keeps counting rather than stopping at the first short level.
+        self.assertEqual(profile, [(0, 1), (1, 2), (2, 4), (3, 5)])
+        result = self.view.select_subtree(self._row(1))
+        self.assertEqual(result["level"], 3)
+        self.assertEqual(result["nodes"], [15, 16, 17, 18, 19])
+        self.assertEqual(result["total"], len(self.controller.subtree_of(1)))
+        self.assertEqual(self.view.selected_nodes(), [15, 16, 17, 18, 19])
+        # Ask for a level by number and you get exactly that level.
+        result = self.view.select_subtree(self._row(1), 1)
+        self.assertEqual(result["nodes"], [3, 4])
+        self.assertEqual(self.view.select_subtree(self._row(1), 0)["nodes"], [1])
+        self.assertEqual(self.view.select_subtree(999), {"level": 0, "rows": 0, "nodes": []})
+
+    def test_the_ceiling_is_a_choice_the_user_can_see(self):
+        self.assertEqual(self.view.set_max_select(2), 2)
+        self.assertEqual(self.view.set_max_select(-5), 1)
+        self.view.set_max_select(2)
+        profile = self.model.subtree_levels(self._row(1), 2)
+        self.assertEqual(profile, [(0, 1), (1, 2), (2, 4)],
+                         "the walk must show one level past the overshoot")
+        result = self.view.select_subtree(self._row(1))
+        self.assertEqual(result["level"], 1)
+        self.assertEqual(result["nodes"], [3, 4])
+        statuses = []
+        self.tab.status_message.connect(statuses.append)
+        self.view.set_max_select(MAX_SELECT_DEFAULT)
+        self.view.select_subtree(self._row(1))
+        self.assertTrue(any("ceiling 256" in line for line in statuses), statuses)
+        # The spin box is the same control, not a second copy of the number.
+        self.tab.ceiling.setValue(3)
         _pump()
-        self.assertFalse(view.labels_enabled(), view.scene_stats())
-        self.assertFalse(view.label_allowed(left), view.scene_stats())
-        self.assertEqual(view.scene_stats()["labels_drawn"], 0, view.scene_stats())
+        self.assertEqual(self.view.max_select(), 3)
+        self.assertEqual(self.tab.scene_stats()["max_select"], 3)
 
-    # -- pixels ----------------------------------------------------------
-    def test_the_exempt_label_is_painted_and_nothing_else_is(self):
-        """The pixel half of ruling R9: the name is on the surface, and only for the node in play.
+    def test_alt_click_and_double_click_pick_a_subtree(self):
+        self.view.expand_all()
+        _pump(2)
+        self._click(Qt.LeftButton, Qt.AltModifier,
+                    self._zones(1)["name"].center())
+        self.assertEqual(self.view.selected_nodes(), [15, 16, 17, 18, 19])
+        self.view.set_selected_rows([])
+        QTest.mouseDClick(self.view.viewport(), Qt.LeftButton, Qt.NoModifier,
+                          self._zones(1)["name"].center())
+        _pump()
+        self.assertEqual(self.view.selected_nodes(), [15, 16, 17, 18, 19])
+        # Plain, Ctrl and Shift stay Qt's own, because that is what muscle memory expects.
+        self._click(Qt.LeftButton, Qt.NoModifier, self._zones(0)["name"].center())
+        self.assertEqual(self.view.selected_nodes(), [0])
+        self._click(Qt.LeftButton, Qt.ControlModifier, self._zones(2)["name"].center())
+        self.assertEqual(sorted(self.view.selected_nodes()), [0, 2])
 
-        Counted over the whole viewport, because a constant-size callout is wider than a
-        zoomed-out box and a region test around the box alone would miss it.  With nothing
-        selected and nothing hovered the grab holds no text at all -- the "non selected have
-        none" half -- and exempting one node adds one callout, anchored on that node's box and
-        clear of it.  The theme foreground is also the box border colour, so the band has to be
-        judged by where it is, not only by how much of it there is.
+    def test_ctrl_a_takes_the_whole_view_when_it_fits_the_ceiling(self):
+        self.assertEqual(self.view.select_all(), 20)
+        self.assertEqual(sorted(self.view.selected_nodes()), list(range(20)))
+        self.view.set_max_select(4)
+        self.assertEqual(self.view.select_all(), 4)
+        self.assertEqual(len(self.view.selected_nodes()), 4)
+
+    def test_keyboard_shortcuts_are_the_mouse_actions_under_other_keys(self):
+        self.view.set_selected_nodes([1])
+        QTest.keyClick(self.view, Qt.Key_A, Qt.ControlModifier)
+        _pump()
+        self.assertEqual(len(self.view.selected_nodes()), 20)
+        self.view.set_selected_nodes([1])
+        QTest.keyClick(self.view, Qt.Key_Insert, Qt.ControlModifier)
+        _pump()
+        self.assertEqual(self.view.selected_nodes(), [15, 16, 17, 18, 19])
+        asked = []
+        self.view.search_requested.connect(lambda: asked.append(True))
+        QTest.keyClick(self.view, Qt.Key_F, Qt.ControlModifier)
+        _pump()
+        self.assertEqual(asked, [True], "Ctrl+F did not ask the shell to focus the field")
+        # Alt+Left is Qt's own Left: collapse an open branch first, walk to the parent only
+        # once there is nothing left to close.  Rewriting it as "always parent" would make the
+        # key disagree with the unmodified one on the same row.
+        row = self._row(7)
+        self.view.focus_row(row, reason="test")
+        QTest.keyClick(self.view, Qt.Key_Right, Qt.AltModifier)
+        _pump()
+        self.assertTrue(self.view.is_row_open(self._row(7)))
+        self.assertEqual(self.model.node_at(self.view.current_row()), 7)
+        QTest.keyClick(self.view, Qt.Key_Left, Qt.AltModifier)
+        _pump()
+        self.assertFalse(self.view.is_row_open(self._row(7)))
+        self.assertEqual(self.view.current_row(), self._row(7),
+                         "collapsing moved the cursor off the row the user collapsed")
+        QTest.keyClick(self.view, Qt.Key_Left, Qt.AltModifier)
+        _pump()
+        self.assertEqual(self.model.node_at(self.view.current_row()), 3)
+        # Node 3 is itself still open from the focus that walked here, so this Left closes it
+        # and only the next one walks on up to the root.
+        self.assertTrue(self.view.is_row_open(self._row(3)))
+        QTest.keyClick(self.view, Qt.Key_Left, Qt.AltModifier)
+        _pump()
+        self.assertFalse(self.view.is_row_open(self._row(3)))
+        QTest.keyClick(self.view, Qt.Key_Left, Qt.AltModifier)
+        _pump()
+        self.assertEqual(self.model.node_at(self.view.current_row()), 1)
+        # Alt+Up is the plain parent step: it does not own the collapse half.
+        QTest.keyClick(self.view, Qt.Key_Up, Qt.AltModifier)
+        _pump()
+        self.assertEqual(self.model.node_at(self.view.current_row()), 0)
+
+    # -- the camera ------------------------------------------------------
+    def test_the_camera_is_asked_for_only_when_the_user_asks(self):
+        foci = []
+        self.tab.focus_requested.connect(foci.append)
+        # Selecting, expanding, filtering and hiding must not move the viewport (10.36).
+        self.tab.set_selected_nodes([8, 9])
+        self.view.expand_all()
+        self.view.toggle_row(self._row(4))
+        _pump()
+        self.assertEqual(foci, [], "a plain click moved the camera")
+        payload = self.view.fly_selection("enter")
+        self.assertEqual(len(foci), 1, payload)
+        self.assertEqual(payload["nodes"], [8, 9])
+        self.assertEqual(payload["reason"], "enter")
+        low, high = payload["bounds"]
+        # The union of the two rows' boxes, taken from the bundle the session gave us.
+        self.assertEqual(min(low), min(self.controller._node_bounds(8)[0][0],
+                                      self.controller._node_bounds(9)[0][0]))
+        self.assertEqual(max(high), max(self.controller._node_bounds(8)[0][1] * 0 +
+                                        self.controller._node_bounds(8)[1][0],
+                                        self.controller._node_bounds(9)[1][0]))
+        self.assertEqual(sorted(self.tab.last_bounds()[0]), sorted(low))
+        self.tab.set_selected_nodes([])
+        self.assertEqual(self.view.fly_selection()["nodes"], [])
+        # An empty selection is not an ask: the camera stays where it is (10.36).
+        self.assertEqual(len(foci), 1, foci)
+
+    def test_a_bundle_without_boxes_refuses_instead_of_flying_to_the_origin(self):
+        model = HierarchyOutlineModel()
+        self.addCleanup(model.deleteLater)
+        bundle = dict(self.model.bundle())
+        bundle["bounds_min"] = [[], []]
+        bundle["bounds_max"] = [[], []]
+        model.set_bundle(bundle)
+        self.assertIsNone(model.bounds_of([0]))
+        bare = HierarchyOutline()
+        self.addCleanup(bare.deleteLater)
+        bare.setModel(model)
+        got = []
+        bare.focus_requested.connect(got.append)
+        payload = bare.request_focus([0], reason="test")
+        self.assertIn("note", payload)
+        self.assertIsNone(payload["bounds"])
+        self.assertEqual(len(got), 1)
+
+    # -- visibility ------------------------------------------------------
+    def test_hiding_a_node_removes_it_from_the_rows_and_the_draw_list(self):
+        self.tab.set_selected_nodes([8, 9])
+        _pump()
+        self.assertEqual(len(self.tab.render_items()), 2)
+        payload = self.view.toggle_visibility([self._row(8)], subtree=True)
+        _pump()
+        self.assertFalse(payload["refusal"], payload)
+        self.assertEqual(payload["subtree"], True)
+        self.assertEqual(sorted(self.controller.hidden_nodes()), [8, 17, 18])
+        self.assertEqual(self.model.hidden_rows(),
+                         sorted(self._row(n) for n in (8, 17, 18)))
+        # The cascade greys the children even though only the parent was named.  This session
+        # records the whole subtree explicitly, so both children read as explicit hides here;
+        # the dim-without-explicit case is pinned on the synthetic bundle above.
+        self.assertTrue(self.model.is_dim(self._row(17)))
+        self.assertTrue(self.model.is_hidden_here(self._row(17)))
+        # Unpickable, and dropped from the selection the session was told about.  The raw walk
+        # has to agree with the report here: Qt's ``selectedRows()`` had already forgotten row 6
+        # while ``selection()`` still held its rectangle, which is how a hidden node came back
+        # after show all before :meth:`held_rows` existed (cache/tmp/_why6.log, _why7.log).
+        self.assertEqual(self.view.held_rows(), [self._row(9)])
+        self.assertEqual(self.view.selected_rows(), [self._row(9)])
+        self.assertEqual(self.tab.selected_nodes(), [9])
+        self.assertEqual(self.controller.selected_nodes(), [9])
+        self.assertEqual([node for node, _c, _k in self.tab.render_items()], [9])
+        self.assertEqual(self.tab.scene_stats()["dim"], 3)
+        # And the toolbar's own answer is the controller's, not a second copy.
+        self.assertEqual(visibility_report(self.controller)["hidden_count"], 3)
+        self.assertEqual(visibility_report(self.controller)["effective_count"], 3)
+        self.assertTrue(self.view.show_everything()["refusal"] in (None, ""))
+        self.assertEqual(self.controller.hidden_nodes(), [])
+        self.assertEqual(self.tab.scene_stats()["dim"], 0)
+        self.assertEqual(self.tab.selected_nodes(), [9],
+                         "showing a neighbour reselected what the hide had dropped")
+
+    def test_the_eye_toggle_is_a_click_target_of_its_own(self):
+        row = self._row(4)
+        self._click(Qt.LeftButton, Qt.NoModifier, self._zones(4)["eye"].center())
+        self.assertEqual(self.controller.hidden_nodes(), [4])
+        # The row is still enabled so its triangle and toggle keep taking the click, but a
+        # click on the same glyph now shows it again.
+        self._click(Qt.LeftButton, Qt.NoModifier, self._zones(4)["eye"].center())
+        self.assertEqual(self.controller.hidden_nodes(), [])
+        self.assertEqual(self.tab.selected_nodes(), [])
+        # Alt turns the same glyph into a subtree toggle.
+        self._click(Qt.LeftButton, Qt.AltModifier, self._zones(4)["eye"].center())
+        self.assertEqual(sorted(self.controller.hidden_nodes()),
+                         sorted(self.controller.subtree_of(4)))
+        # The triangle is its own target: the same row, a different rectangle, folds instead
+        # of hiding.  Node 4 is closed by the default two-level view, so the first hit opens it.
+        self.assertNotIn(4, self.view.open_nodes())
+        self._click(Qt.LeftButton, Qt.NoModifier, self._zones(4)["branch"].center())
+        self.assertIn(4, self.view.open_nodes())
+        self.assertEqual(self.controller.hidden_nodes(), sorted(self.controller.subtree_of(4)))
+        self._click(Qt.LeftButton, Qt.NoModifier, self._zones(4)["branch"].center())
+        self.assertNotIn(4, self.view.open_nodes())
+
+    def test_a_hidden_row_cannot_be_selected_from_either_direction(self):
+        self.view.toggle_visibility([self._row(4)], subtree=True)
+        _pump()
+        self.assertEqual(self.tab.set_selected_nodes([4]), [],
+                         "the outline selected a row the session refuses")
+        self.assertEqual(self.tab.selected_nodes(), [])
+        self.assertEqual(self.controller.selected_nodes(), [])
+        # The bulk buttons follow the same answer, and the ceiling is not a licence to
+        # select what is hidden.
+        self.view.set_max_select(MAX_SELECT_DEFAULT)
+        picked = self.view.select_all()
+        self.assertEqual(picked, 20 - len(self.controller.subtree_of(4)))
+        self.assertNotIn(4, self.view.selected_nodes())
+
+    def test_a_session_without_a_visibility_door_says_so_instead_of_ignoring_clicks(self):
+        blind = _NoVisibilityDoor(FakeController(20))
+        tab = HierarchyOutlineTab(controller=blind)
+        self.addCleanup(_destroy, tab)
+        tab.resize(700, 420)
+        tab.show()
+        _pump(2)
+        note = tab.view.visibility_note()
+        lines = []
+        tab.status_message.connect(lines.append)
+        self.assertTrue(note, "the door is missing and nothing said so")
+        self.assertEqual(tab.view.model.rows, 20, "the session still hands over a tree")
+        self.assertFalse(tab.hide_button.isEnabled())
+        self.assertFalse(tab.show_all_button.isEnabled())
+        self.assertIn("visibility", tab.hide_button.toolTip())
+        payload = tab.view.toggle_visibility([tab.view.model.row_of_node(8)])
+        self.assertTrue(payload["refusal"], payload)
+        self.assertIn("no node visibility door", payload["refusal"])
+        self.assertEqual(blind.inner.hidden_nodes(), [])
+        self.assertEqual(tab.view.model.hidden_rows(), [])
+        self.assertTrue(any("no node visibility door" in line for line in lines), lines)
+
+    def test_the_degraded_bundle_note_reaches_the_shell_exactly_once(self):
+        """The tab builds its rows before the window can connect, so it re-announces.
+
+        ``refresh`` runs inside ``__init__``; without :meth:`reannounce` the one sentence
+        the outliner owes the user for a sweep-read hierarchy would be reported to nobody.
+        It must then stay quiet, or a status log fills with the same line on every click.
         """
-        left, right = self._zoom_below_width()
-        view = self.graph
-        view.center_on_node(left)
+        lines = []
+        self.tab.status_message.connect(lines.append)
+        note = self.tab.reannounce()
+        self.assertIn("node_info", note)
+        self.assertEqual(sum(1 for line in lines if "node_info" in line), 1, lines)
+        self.tab.refresh()
+        self.tab.set_selected_nodes([1])
         _pump()
-        bare, bare_box = self._viewport_ink()
-        self.assertEqual(bare, 0, "a zoomed-out graph must paint no text at all: %r"
-                         % (bare_box,))
-        self.assertIsNone(bare_box, view.scene_stats())
-        view.set_selected_nodes([left])
+        self.tab.view.toggle_visibility([self._row(2)])
         _pump()
-        hits, box = self._viewport_ink()
-        rect = view.node_view_rect(left)
-        dpr = float(view.devicePixelRatioF())
-        self.assertGreater(hits, 200, "the selected node painted no text: %r" % (box,))
-        self.assertIsNotNone(box, rect)
-        # Anchored at the box it belongs to: the label starts at its own box's left edge, and
-        # a band as wide as two boxes would mean the heap of every node's text again.
-        self.assertLessEqual(abs(box[0] - int(rect.x() * dpr) - 5), 6, (box, rect, dpr))
-        self.assertLessEqual(box[2] - box[0], NODE_W * dpr + 8.0, (box, rect, dpr))
-        # Lifted clear of the box as a callout, and tall enough to be both lines.
-        self.assertLessEqual(box[3], int(rect.y() * dpr) + 6, (box, rect, dpr))
-        self.assertGreaterEqual(box[3] - box[1], 10, (box, rect, dpr))
-        self.assertEqual(self._label_flags(left), [True, True], left)
-        # Move the exemption to another node: the first name disappears, the second appears on
-        # its own box.  A leftover band is the old heap bug back again.
-        view.set_selected_nodes([])
-        view.set_hover_node(right)
-        _pump()
-        other_hits, other_box = self._viewport_ink()
-        other_rect = view.node_view_rect(right)
-        self.assertGreater(other_hits, 200, "the hovered node painted no text")
-        self.assertLessEqual(abs(other_box[0] - int(other_rect.x() * dpr) - 5), 6,
-                             (other_box, other_rect, dpr))
-        self.assertLessEqual(other_box[3], int(other_rect.y() * dpr) + 6,
-                             (other_box, other_rect, dpr))
-        self.assertGreater(other_box[0], box[0], (other_box, box))
+        self.tab.refresh()
+        self.assertEqual(sum(1 for line in lines if "node_info" in line), 1, lines)
+        self.assertTrue(any(line.startswith("hierarchy: ") for line in lines), lines)
 
-    def test_a_normal_zoom_paints_every_label_on_its_own_box(self):
-        """The other side of the ruling: at a readable width the tree keeps its scaled names.
+    # -- representation, the retired picker's job ------------------------
+    def test_the_row_badge_is_the_representation_control(self):
+        row = self._row(0)
+        reps = self.controller.representations(0)
+        self.assertEqual(len(reps), 3)
+        self.assertEqual([int(r["cluster"]) for r in reps],
+                         [rep["cluster"] for rep in self.view.representations_of(row)])
+        menu = self.view.build_badge_menu(row)
+        self.assertIsInstance(menu, QMenu)
+        # Built and not shown: QMenu.exec opens a modal loop, which is why the builder and
+        # the interactive wrapper are two methods.
+        self.assertFalse(menu.isVisible())
+        checkable = [a for a in menu.actions() if a.isCheckable()]
+        self.assertEqual([a.text() for a in checkable], [r["label"] for r in reps])
+        self.assertEqual([a.data() for a in checkable],
+                         [int(r["cluster"]) for r in reps])
+        self.assertEqual([a for a in checkable if a.isChecked()], [checkable[-1]],
+                         "the tick must sit on the cluster the session shows")
+        self.assertEqual(checkable[-1].data(), self.model.representation_ref(row))
+        self.assertIn("controller default", [a.text() for a in menu.actions()])
 
-        The exempt callout mode must not leak into the case the old gate already allowed, and
-        the scaled label has to be painted inside its own box -- which is the part that was
-        broken before this task, because the boxes carry their layout position in item
-        coordinates, so a child at (5, 3) landed at the scene origin for every node at once.
+    def test_choosing_from_the_badge_moves_the_draw_list(self):
+        self.tab.set_selected_nodes([0])
+        _pump()
+        row = self._row(0)
+        reps = self.controller.representations(0)
+        drawn = []
+        self.tab.draw_list_changed.connect(drawn.append)
+        target = int(reps[0]["cluster"])
+        self.assertNotEqual(target, self.controller.chosen_cluster(0))
+        result = self.view.choose_representation(row, target)
+        _pump()
+        self.assertFalse(result["refusal"], result)
+        self.assertEqual(self.controller.chosen_cluster(0), target)
+        self.assertEqual(len(drawn), 1, drawn)
+        self.assertEqual(drawn[0]["node"], 0)
+        self.assertEqual(self.model.representation_ref(row), target)
+        self.assertEqual(self.model.text(row, BADGE_ROLE), "vox %d" % target)
+        self.assertEqual([item for item in self.tab.render_items() if item[0] == 0][0][1],
+                         target)
+        # A reference the session does not know is a refusal, not an exception.
+        drawn.clear()
+        refused = self.view.choose_representation(row, "no such representation")
+        _pump()
+        self.assertTrue(refused["refusal"], refused)
+        self.assertEqual(drawn, [], "a refused choice announced a new draw list")
+
+    def test_a_badge_click_opens_the_menu_rather_than_selecting_the_row(self):
+        """The hit map, pinned on the pure half: ``exec`` is modal and never returns."""
+        row = self._row(1)
+        zones = self._zones(1)
+        self.assertEqual(self.view.zone_at(row, zones["badge"].center()), "badge")
+        self.assertEqual(self.view.zone_at(row, zones["eye"].center()), "eye")
+        self.assertEqual(self.view.zone_at(row, zones["branch"].center()), "branch")
+        self.assertEqual(self.view.zone_at(row, zones["name"].center()), "")
+        self.assertEqual(self.view.zone_at(row, zones["details"].center()), "")
+        # A leaf paints no triangle, so its empty gutter must not swallow the click.
+        leaf_zones = self._zones(19)
+        self.assertEqual(self.view.zone_at(self._row(19), leaf_zones["branch"].center()), "")
+        # Off the row entirely: no visual rectangle, therefore no zone.
+        self.assertEqual(self.view.zone_at(9999, QPoint(10, 10)), "")
+        opened = []
+        self.view.badge_menu = lambda target, at: opened.append(target)
+        before = self.view.selected_nodes()
+        self.assertTrue(self.view._press_zones(row, _ZoneClickEvent(zones["badge"].center())),
+                        "the badge zone let the click fall through to the selection")
+        self.assertEqual(opened, [row])
+        self.assertEqual(self.view.selected_nodes(), before,
+                         "a badge click moved the selection as well as the menu")
+        self.assertTrue(self.view._press_zones(row, _ZoneClickEvent(zones["branch"].center())))
+        self.assertEqual(opened, [row], "the triangle opened the representation menu")
+        self.assertFalse(self.view._press_zones(row, _ZoneClickEvent(zones["name"].center())))
+
+    # -- search ----------------------------------------------------------
+    def test_search_filters_by_default_and_locate_keeps_the_tree(self):
+        self.tab.search.setText("leaf")
+        _pump()
+        stats = self.tab.scene_stats()
+        self.assertEqual(stats["mode"], MODE_FILTER)
+        self.assertEqual(sorted(self.model.node_at(r) for r in self.model.matches()),
+                         list(range(10, 20)))
+        # Every branch here has a leaf under it, so the whole tree stays: the filter keeps the
+        # context of a hit instead of showing only the hit.
+        self.assertEqual(stats["visible"], 20)
+        self.tab.search.setText("19 leaf")
+        _pump()
+        stats = self.tab.scene_stats()
+        self.assertEqual(stats["matches"], 1)
+        self.assertLess(stats["visible"], 20, "a one-hit filter still showed the whole tree")
+        self.assertIn(self._row(19), self.model.visible_rows())
+        # A branch stays while something under it matches, or the result has no context.
+        for ancestor in self.model.ancestors(self._row(19)):
+            self.assertIn(ancestor, self.model.visible_rows())
+        self.assertIn(self._row(0), self.model.visible_rows())
+        self.assertNotIn(self._row(5), self.model.visible_rows())
+        self.tab.mode_button.setChecked(True)
+        _pump()
+        self.assertEqual(self.tab.mode_button.text(), MODE_LOCATE)
+        self.assertEqual(self.tab.next_button.text(), "next")
+        self.assertEqual(self.tab.scene_stats()["visible"], 20,
+                         "locate mode hid rows, which is filter mode")
+        self.assertEqual(self.model.filter_mode(), MODE_LOCATE)
+        self.assertEqual(self.tab.scene_stats()["matches"], 1)
+        # Searching opens the branches it found, so the hits are readable.
+        self.tab.mode_button.setChecked(False)
+        _pump()
+        self.tab.search.setText("")
+        _pump()
+        self.assertEqual(self.tab.scene_stats()["filter"], "")
+        self.assertEqual(self.tab.scene_stats()["visible"], 20)
+        self.view.collapse_all()
+        _pump()
+        self.tab.search.setText("leaf")
+        _pump()
+        for node in range(10, 20):
+            self.assertIn(self.model.parent_of(self._row(node)), self.view.open_nodes(), node)
+        self.assertIn(5, self.view.open_nodes(), "the ancestor of a hit stayed closed")
+
+    def test_typing_walks_the_hits_without_moving_the_camera(self):
+        foci = []
+        self.tab.focus_requested.connect(foci.append)
+        self.tab.search.setText("root")
+        _pump()
+        self.assertEqual(self.model.matches(), [self._row(0)])
+        self.assertEqual(foci, [], "typing moved the viewport")
+        first = self.view.locate_next()
+        _pump()
+        self.assertEqual(first, self._row(0))
+        self.assertEqual(len(foci), 1, foci)
+        self.assertEqual(foci[0]["reason"], "locate")
+        # One match plus Enter is an unambiguous "go there", so it selects and flies.
+        self.tab.search.setText("root")
+        _pump()
+        self.tab.search.returnPressed.emit()
+        _pump()
+        self.assertEqual(self.tab.selected_nodes(), [0])
+        self.assertEqual(len(foci), 2, foci)
+        self.assertEqual(foci[1]["reason"], "search")
+        self.tab.search.setText("nothing matches this")
+        _pump()
+        self.assertEqual(self.view.locate_next(), -1)
+        self.assertEqual(self.tab.scene_stats()["matches"], 0)
+
+    # -- menus -----------------------------------------------------------
+    def test_the_row_menu_lists_the_levels_and_the_camera_ask(self):
+        menu = self.view.build_context_menu(self._row(1))
+        self.assertIsInstance(menu, QMenu)
+        self.assertFalse(menu.isVisible())
+        texts = [a.text() for a in menu.actions() if a.text() and a.text() != "-"]
+        for wanted in ("hide this node", "hide this subtree", "fly to this node",
+                       "locate this row", "select subtree (best level)",
+                       "copy node id", "select level 1 (2 nodes)",
+                       "select level 2 (4 nodes)"):
+            self.assertIn(wanted, texts, texts)
+        self.assertTrue(all(text.isascii() for text in texts), texts)
+        # The ceiling is named where it bites, so an over-cap level is not a dead item.
+        self.view.set_max_select(2)
+        over = [a for a in self.view.build_context_menu(self._row(1)).actions()
+                if a.text().startswith("select level 2")]
+        self.assertEqual(len(over), 1)
+        self.assertIn("over the ceiling of 2", over[0].text(), over[0].text())
+        self.view.set_max_select(MAX_SELECT_DEFAULT)
+
+    def test_a_hidden_row_menu_offers_the_way_back(self):
+        row = self._row(4)
+        self.view.toggle_visibility([row], subtree=True)
+        _pump()
+        texts = [a.text() for a in self.view.build_context_menu(row).actions() if a.text()]
+        self.assertIn("show this node", texts, texts)
+        self.assertIn("show everything", texts, texts)
+        self.assertNotIn("hide this node", texts, texts)
+
+    # -- the doors the shell uses ---------------------------------------
+    def test_the_tab_exposes_the_names_the_shell_calls(self):
+        """Ruling 10.32 asks for the graph's CLI contract to be kept, not renamed away.
+
+        ``selected_nodes`` / ``set_selected_nodes`` / ``scene_stats`` / ``rebuild`` /
+        ``render_items`` / ``dispose`` are the names ``MainWindow`` and the acceptance tool
+        already call, so the outliner answers all of them.
         """
-        view = self.graph
-        view.set_labels_visible(True)
-        view.set_selected_nodes([])
-        view.set_hover_node(-1)
-        self.assertTrue(view.label_allowed(None), view.scene_stats())
-        self.assertEqual(view.scene_stats()["labels_drawn"],
-                         view.scene_stats()["labels"], view.scene_stats())
-        node = view.built_nodes()[0]
-        other = max(view.built_nodes(), key=lambda n: view.node_view_rect(n).x())
-        self.assertNotEqual(node, other, view.built_nodes())
-        hits, box, rect, dpr = self._box_ink(node)
-        self.assertGreater(hits, 20, "no scaled text inside the box: %r %r" % (box, rect))
-        self.assertIsNotNone(box, rect)
-        other_hits, other_box, other_rect, _ = self._box_ink(other)
-        self.assertGreater(other_hits, 20, "the second box painted no text: %r" % (other_box,))
-        # Each name sits on its own box.  Before this task the boxes carried their layout
-        # position in item coordinates while the labels were offset from the parent's origin, so
-        # every node's text landed at the same scene point -- one heap instead of a labelled
-        # tree.  Two boxes holding their own ink, at different places, is the proof that ended.
-        self.assertNotEqual(box, other_box, (rect, other_rect))
-        self.assertGreater(other_box[0], box[0] + 20, (box, other_box, rect, other_rect))
-        self.assertEqual(self._label_flags(node), [False, False],
-                         "a readable box must keep the scaled label, not a callout")
-        view.set_labels_visible(False)
+        for name in ("selected_nodes", "set_selected_nodes", "scene_stats", "refresh",
+                     "rebuild", "render_items", "last_bounds", "reannounce", "dispose",
+                     "set_controller", "selection_changed", "focus_requested",
+                     "visibility_changed", "draw_list_changed", "node_activated",
+                     "status_message"):
+            self.assertTrue(hasattr(self.tab, name), name)
+        self.tab.rebuild()
         _pump()
-        off, off_box = self._box_ink(node)[:2]
-        self.assertEqual(off, 0, "switching labels off left text on the box: %r" % (off_box,))
-
-
-# ---------------------------------------------------------------------------
-# representation picker
-# ---------------------------------------------------------------------------
-
-class TestRepresentationPicker(unittest.TestCase):
-    def setUp(self):
-        self.app = _app()
-        self.controller = FakeController(21)
-        self.picker = RepresentationPicker(controller=self.controller)
-        self.picker.resize(320, 400)
-        self.picker.show()
+        self.assertEqual(self.tab.scene_stats()["rows"], 20)
+        stats = self.tab.scene_stats()
+        for key in ("rows", "visible", "dim", "selected", "max_depth", "source", "note",
+                    "max_select", "font_px", "open_nodes", "filter", "mode", "matches",
+                    "visibility_note"):
+            self.assertIn(key, stats)
+        self.tab.set_selected_nodes([3])
+        self.tab.dispose()
         _pump()
+        self.assertEqual(self.tab.scene_stats()["rows"], 0)
+        self.assertEqual(self.model.row_of_node(3), -1)
 
-    def tearDown(self):
+    def test_the_toolbar_holds_every_action_the_ruling_asks_for(self):
+        """Search, expand, collapse, locate, bulk visibility, node count: all present."""
+        named = {"hierarchyToolbar": QWidget, "hierarchySearch": QLineEdit,
+                 "hierarchyMode": QPushButton, "hierarchyNext": QPushButton,
+                 "hierarchyCeiling": QSpinBox, "hierarchyCounts": QLabel,
+                 "hierarchyOutline": QTreeView}
+        for name, kind in named.items():
+            widget = self.tab.findChild(kind, name)
+            self.assertIsInstance(widget, kind, name)
+        for button, label in ((self.tab.expand_button, "open"),
+                              (self.tab.collapse_button, "close"),
+                              (self.tab.depth_button, "%d deep" % EXPAND_DEPTH),
+                              (self.tab.locate_button, "locate"),
+                              (self.tab.hide_button, "hide"),
+                              (self.tab.hide_sub_button, "sub hide"),
+                              (self.tab.show_button, "show"),
+                              (self.tab.show_all_button, "show all")):
+            self.assertEqual(button.text(), label)
+            self.assertTrue(button.toolTip(), label)
+            self.assertTrue(button.toolTip().isascii())
+        self.assertEqual(self.tab.counts.sizePolicy().horizontalPolicy(),
+                         QSizePolicy.Ignored,
+                         "the readout is the one thing a narrow dock may squeeze")
+        self.assertIn("20 rows", self.tab.counts.text())
+        self.tab.set_selected_nodes([1])
         _pump()
-        _destroy(self.picker)
+        self.assertIn("sel 1", self.tab.counts.text(), self.tab.counts.text())
+        self.assertIn("rows 20", self.tab.counts.toolTip())
 
-    def _multi_rep_node(self, want_mesh=True):
-        """A leaf exposes voxel levels plus a mesh; an internal node only voxels."""
-        for node in self.controller.node_ids():
-            reps = self.controller.representations(node)
-            if len(reps) <= 2:
-                continue
-            kinds = [r["kind"] for r in reps]
-            if want_mesh:
-                if kinds[-1] == "mesh":
-                    return node
-            elif kinds[-1] != "mesh":
-                return node
-        self.fail("fixture has no suitable multi representation node")
-
-    def test_lists_every_representation_of_focused_node(self):
-        node = self._multi_rep_node()
-        reps = self.controller.representations(node)
-        self.picker.set_nodes([node], focus=node)
+    def test_the_buttons_do_what_their_labels_claim(self):
+        internal = self._internal()
+        lines = []
+        self.tab.status_message.connect(lines.append)
+        self.tab.collapse_button.click()
         _pump()
-        self.assertEqual(self.picker.combo.count(), len(reps))
-        labels = [self.picker.combo.itemText(i) for i in range(self.picker.combo.count())]
-        for rep in reps:
-            self.assertIn(rep["label"], labels)
-
-    def test_default_is_finest_voxel_and_mesh_last(self):
-        node = self._multi_rep_node()
-        reps = self.controller.representations(node)
-        kinds = [r["kind"] for r in reps]
-        self.assertEqual(kinds[-1], "mesh", "a leaf must expose its mesh last")
-        self.assertIn("voxel", kinds[:-1])
-        expected = max(i for i, k in enumerate(kinds) if k == "voxel")
-        self.assertEqual(default_choice(reps), expected)
-        self.picker.set_nodes([node], focus=node)
-        self.assertEqual(self.picker.combo.currentIndex(), expected)
-        self.assertEqual(self.picker.current_choice(node)["kind"], "voxel")
-
-    def test_default_mesh_when_no_voxels(self):
-        reps = [{"kind": "mesh", "cluster": 4, "label": "mesh only", "node": 1}]
-        self.assertEqual(default_choice(reps), 0)
-        self.assertEqual(default_choice([]), -1)
-
-    def test_mesh_only_node_picks_mesh(self):
-        class _MeshOnly(FakeController):
-            def representations(self, node):
-                return [{"node": node, "cluster": 900 + node, "kind": "mesh",
-                         "space": "part", "lod_error": 0.0,
-                         "label": "node {0} mesh".format(node)}]
-
-        picker = RepresentationPicker(controller=_MeshOnly(6))
-        picker.set_nodes([3], focus=3)
-        self.assertEqual(picker.current_choice(3)["kind"], "mesh")
-        self.assertEqual(picker.render_list(), [(3, 903, "mesh")])
-
-    def test_each_pair_has_independent_visibility(self):
-        nodes = [self._multi_rep_node(), 2, 4]
-        self.picker.set_nodes(nodes, focus=nodes[0])
-        pairs = self.picker.render_list()
-        self.assertEqual(len(pairs), len(nodes))
-        node, cluster, _kind = pairs[0]
-        self.picker.set_pair_visible(node, cluster, False)
-        after = self.picker.render_list()
-        self.assertEqual(len(after), len(pairs) - 1)
-        self.assertNotIn((node, cluster), [(n, c) for n, c, _ in after])
-        self.assertFalse(self.picker.is_visible(node, cluster))
-        self.picker.set_pair_visible(node, cluster, True)
-        self.assertEqual(len(self.picker.render_list()), len(pairs))
-
-    def test_multi_selection_keeps_own_choice_per_node(self):
-        nodes = [self._multi_rep_node(), self._multi_rep_node() + 1]
-        self.picker.set_nodes(nodes, focus=nodes[0])
-        first = self.picker.current_choice(nodes[0])
-        second = self.picker.current_choice(nodes[1])
-        self.picker.choose(nodes[0], 0)
-        self.assertNotEqual(self.picker.current_choice(nodes[0])["cluster"],
-                            first["cluster"])
-        self.assertEqual(self.picker.current_choice(nodes[1])["cluster"],
-                         second["cluster"], "other nodes keep their own choice")
-
-    def test_choose_cluster_and_invalid_choice(self):
-        node = self._multi_rep_node()
-        reps = self.controller.representations(node)
-        self.picker.set_nodes([node], focus=node)
-        self.assertTrue(self.picker.choose_cluster(node, reps[0]["cluster"]))
-        self.assertEqual(self.picker.current_choice(node)["cluster"],
-                         reps[0]["cluster"])
-        self.assertFalse(self.picker.choose(node, 999))
-        self.assertFalse(self.picker.choose_cluster(node, -5))
-
-    def test_changed_signal_emits_render_list(self):
-        seen = []
-        self.picker.changed.connect(lambda pairs: seen.append(list(pairs)))
-        node = self._multi_rep_node()
-        self.picker.set_nodes([node], focus=node)
-        self.picker.choose(node, 0)
-        self.assertTrue(seen)
-        self.assertEqual(seen[-1], self.picker.render_list())
-
-    def test_render_spaces_exposes_part_vs_assembly(self):
-        leaf = next(n for n in self.controller.node_ids()
-                    if self.controller.node_info(n)["is_leaf"]
-                    and len(self.controller.representations(n)) > 1)
-        internal = next(n for n in self.controller.node_ids()
-                        if not self.controller.node_info(n)["is_leaf"])
-        self.picker.set_nodes([leaf, internal])
-        spaces = self.picker.render_spaces()
-        values = sorted(spaces.values())
-        self.assertEqual(values, ["assembly", "part"])
-
-    def test_popup_lists_all_and_emits_choice(self):
-        node = self._multi_rep_node()
-        reps = self.controller.representations(node)
-        popup = RepresentationPopup(self.picker)
-        picked = []
-        popup.chosen.connect(lambda n, i: picked.append((n, i)))
-        rect = self.picker.rect()
-        shown = popup.show_for(node, reps, 1, rect, host=self.picker)
-        self.assertTrue(shown)
-        self.assertEqual(popup.count(), len(reps))
-        self.assertEqual(popup.currentIndex(), 1)
-        popup.setCurrentIndex(0)
+        self.assertEqual(self.view.open_nodes(), [])
+        self.assertTrue(any("0 branches open" in line for line in lines), lines)
+        self.tab.expand_button.click()
         _pump()
-        self.assertEqual(picked, [(node, 0)])
-        popup.hide()
-        # A single representation node needs no popup.
-        single = [{"node": 1, "cluster": 2, "kind": "mesh", "label": "m"}]
-        self.assertFalse(popup.show_for(1, single, 0, rect, host=self.picker))
+        self.assertEqual(self.view.open_nodes(), sorted(internal))
+        self.tab.depth_button.click()
+        _pump()
+        self.assertEqual(self.view.open_nodes(), [0, 1, 2])
+        self.tab.locate_button.click()
+        _pump()
+        self.assertTrue(any("nothing is selected" in line for line in lines), lines)
+        foci = []
+        self.tab.focus_requested.connect(foci.append)
+        self.tab.set_selected_nodes([2])
+        _pump()
+        self.tab.locate_button.click()
+        _pump()
+        self.assertEqual(len(foci), 1, foci)
+        self.assertEqual(foci[0]["reason"], "locate")
+        self.tab.hide_button.click()
+        _pump()
+        self.assertEqual(self.controller.hidden_nodes(), [2])
+        self.tab.show_button.click()
+        _pump()
+        self.assertEqual(self.controller.hidden_nodes(), [])
+        self.tab.set_selected_nodes([5])
+        self.tab.hide_sub_button.click()
+        _pump()
+        self.assertEqual(sorted(self.controller.hidden_nodes()),
+                         sorted(self.controller.subtree_of(5)))
+        self.tab.show_all_button.click()
+        _pump()
+        self.assertEqual(self.controller.hidden_nodes(), [])
+        self.assertEqual(self.tab.scene_stats()["dim"], 0)
 
-    def test_empty_controller_does_not_crash(self):
-        picker = RepresentationPicker(controller=FakeController(0))
-        picker.set_nodes([])
-        self.assertEqual(picker.render_list(), [])
-        self.assertEqual(picker.combo.count(), 0)
+    def test_the_rows_are_painted_and_the_selection_reads_back(self):
+        """Pixel evidence rather than a flag flip: 10.32 asks for the glyph on the surface."""
+        probe = _GrabProbe(self.view.viewport(), self.view.visualRect(
+            self.model.index_for_row(self._row(0))))
+        self.assertGreater(probe.count(str(theme_module.PALETTE["fg"]).lower()), 40,
+                           probe.summary(str(theme_module.PALETTE["fg"]).lower()))
+        self.tab.set_selected_nodes([0])
+        _pump()
+        selected = _GrabProbe(self.view.viewport(), self.view.visualRect(
+            self.model.index_for_row(self._row(0))))
+        self.assertGreater(
+            selected.count(str(theme_module.PALETTE["selection"]).lower()), 40,
+            selected.summary(str(theme_module.PALETTE["selection"]).lower()))
+
+    def test_the_tab_fits_a_dock_the_window_can_actually_hand_out(self):
+        """The toolbar is the width floor, and it has to leave room for the viewport.
+
+        507 px is the measured floor (cache/p17_outline_width.log) and the retired graph
+        asked for 200 px from a hard ``setMinimumWidth`` with no toolbar at all; the extra
+        is what the ruling's full toolbar costs.  The window-level assertion in
+        :class:`TestWindowWiring` is the one that matters, so this only keeps the tab from
+        growing a second unbounded floor of its own.
+        """
+        hint = self.tab.minimumSizeHint().width()
+        self.assertLess(hint, 640, hint)
+        self.assertGreater(hint, 300, "a dock this narrow cannot hold 8 buttons")
+        self.assertLess(self.view.minimumSizeHint().width(), 64)
 
 
 # ---------------------------------------------------------------------------
 # viewport
 # ---------------------------------------------------------------------------
+
+class _FlightCameraController(FakeController):
+    """``FakeController`` plus the two camera doors a session needs in order to be flown.
+
+    ``camera_box`` is the door :func:`atreeviewer.ui.facade.camera_frame_box` reads, and it is
+    what makes a glide possible at all: without a first keyframe the viewport frames the node in
+    one step.  ``drive_camera`` records every box the flight asked for, which is the only way the
+    motion is visible from outside the tab.  The reply shape is ``HeadlessController``'s own --
+    :func:`atreeviewer.ui.facade.focus_camera` reads ``{"action": "focus"}`` as "the session
+    moved its camera, depth range included", which is the point of routing a flight through the
+    command path instead of writing the camera object.
+    """
+
+    def __init__(self, node_count: int = 20) -> None:
+        super().__init__(node_count)
+        self.camera_box_value = [[-8.0, -8.0, -8.0], [8.0, 8.0, 8.0]]
+        self.focus_calls: List[List[float]] = []
+        self.other_calls: List[list] = []
+
+    def camera_box(self):
+        return [list(self.camera_box_value[0]), list(self.camera_box_value[1])]
+
+    def drive_camera(self, action: str, args) -> dict:
+        values = [float(v) for v in args]
+        if action == "focus":
+            self.focus_calls.append(values)
+            self.camera_box_value = [values[:3], values[3:]]
+            return {"action": "focus", "bounds": [values[:3], values[3:]]}
+        self.other_calls.append([str(action)] + values)
+        return {"action": action, "values": values}
+
+
+class TestCameraFlight(unittest.TestCase):
+    """Ruling 10.36: "locate" glides the viewport camera, it does not cut to it.
+
+    The outliner half of this rule is checked in :class:`TestHierarchyOutline` -- the ask is one
+    signal and only an explicit action emits it.  The viewport half had no gate at all before
+    these cases, so the twelve keyframes could have gone back to the single ``fit`` the graph
+    used to call and nothing would have said so.  Each case therefore reads the *boxes the
+    session was asked to frame*, in order, and judges the motion rather than a counter.
+    """
+
+    #: A twig box, well inside the ``[-8, 8]`` cube the fake camera frames at rest.
+    GOAL = [[0.0, 0.0, 0.0], [2.0, 2.0, 2.0]]
+
+    def setUp(self):
+        self.app = _app()
+        self.controller = _FlightCameraController(20)
+        self.renderer = FakeRenderer()
+        self.tab = self._make_tab(self.controller, self.renderer)
+
+    # -- fixtures --------------------------------------------------------
+    def _make_tab(self, controller, renderer=None):
+        """A viewport tab on ``controller``, destroyed with the test."""
+        tab = ViewportTab(controller=controller,
+                          renderer=FakeRenderer() if renderer is None else renderer)
+        tab.resize(640, 400)
+        self.addCleanup(self._drop, tab)
+        return tab
+
+    @staticmethod
+    def _drop(tab) -> None:
+        tab.dispose()
+        _pump()
+        _destroy(tab)
+
+    def _run_flight(self, session, goal, tab=None):
+        """Schedule one flight and walk it to the end.
+
+        Returns ``(start, boxes)``: the six numbers the session framed when the ask landed, and
+        the six numbers of every box it was asked for after that, in order.
+        """
+        target = self.tab if tab is None else tab
+        start = box_numbers(session.camera_box())
+        self.assertEqual(len(start), 6, session.camera_box())
+        first = len(session.focus_calls)
+        self.assertTrue(target.fly_to_bounds(goal, "locate"), session.focus_calls)
+        while target._advance_flight():
+            pass
+        return start, list(session.focus_calls[first:])
+
+    # -- the ask is a schedule, not a move -------------------------------
+    def test_the_ask_schedules_a_flight_and_touches_nothing(self):
+        self.assertEqual(self.controller.focus_calls, [], self.controller.other_calls)
+        self.assertTrue(self.tab.fly_to_bounds(self.GOAL, "enter"))
+        state = self.tab.flight_state()
+        self.assertEqual(state["flights"], 1, state)
+        self.assertEqual(state["reason"], "enter", state)
+        self.assertTrue(state["running"], "the ask moved the camera instead of scheduling it")
+        self.assertEqual(state["steps"], FLY_STEPS, state)
+        self.assertEqual(self.controller.focus_calls, [], state)
+        self.assertEqual(state["moves"], 0, state)
+
+    def test_the_flight_walks_every_keyframe_and_lands_on_the_asked_box(self):
+        start, boxes = self._run_flight(self.controller, self.GOAL)
+        self.assertEqual(len(boxes), FLY_STEPS, boxes)
+        goal = box_numbers(self.GOAL)
+        self.assertEqual(boxes[-1], goal, "the last keyframe is not the box that was asked for")
+        # Convergence, per number: no axis is ever further from the goal than it was.
+        near = [abs(value - goal[axis]) for axis, value in enumerate(start)]
+        for index, box in enumerate(boxes, 1):
+            self.assertEqual(len(box), 6, box)
+            for axis in range(6):
+                gap = abs(box[axis] - goal[axis])
+                self.assertLessEqual(gap, near[axis] + 1e-12,
+                                     "keyframe %d axis %d moved away from the box: %s"
+                                     % (index, axis, box))
+                near[axis] = gap
+        state = self.tab.flight_state()
+        self.assertFalse(state["running"], state)
+        self.assertEqual(state["moves"], FLY_STEPS, state)
+        self.assertEqual(state["stopped"], 0, state)
+        self.assertFalse(self.tab._advance_flight(), "the flight kept running past its steps")
+
+    # -- smoothness ------------------------------------------------------
+    def test_no_keyframe_drops_the_camera_on_the_node(self):
+        """The defect the ruling names: one ``fit`` call dressed up as a flight.
+
+        A single jump would still show twelve boxes if the interpolation were wrong only at the
+        ends, so this checks the first step is small and that no early step is already there.
+        """
+        start, boxes = self._run_flight(self.controller, self.GOAL)
+        goal = box_numbers(self.GOAL)
+        for index, box in enumerate(boxes[:-1], 1):
+            self.assertNotEqual(box, goal, "keyframe %d teleported to the node" % index)
+        step = abs(boxes[0][0] - start[0])
+        span = abs(goal[0] - start[0])
+        self.assertLess(step, span * 0.1,
+                        "the first keyframe covers %.1f%% of the way: %s" % (
+                            100.0 * step / span, boxes[0]))
+
+    def test_the_glide_eases_in_and_out_rather_than_running_at_one_speed(self):
+        start, boxes = self._run_flight(self.controller, self.GOAL)
+        travelled = [abs(box[0] - start[0]) for box in boxes]
+        deltas = [travelled[0]] + [travelled[index] - travelled[index - 1]
+                                   for index in range(1, len(travelled))]
+        self.assertEqual(len(deltas), FLY_STEPS, deltas)
+        peak = max(range(len(deltas)), key=lambda index: deltas[index])
+        slowest = min(range(len(deltas)), key=lambda index: deltas[index])
+        # A straight lerp has one delta and no shape; this has to have both a peak in the
+        # middle and ends that are clearly gentler than it.
+        self.assertGreater(deltas[peak], 3.0 * deltas[slowest], deltas)
+        self.assertTrue(2 <= peak <= FLY_STEPS - 3, "the speed peaks at %d of %d: %s"
+                        % (peak + 1, FLY_STEPS, deltas))
+        self.assertTrue(slowest <= 1 or slowest >= FLY_STEPS - 2,
+                        "the slowest keyframe is in the middle: %s" % (deltas,))
+        for index in range(1, peak + 1):
+            self.assertGreaterEqual(deltas[index], deltas[index - 1] - 1e-12, deltas)
+        for index in range(peak + 1, len(deltas)):
+            self.assertLessEqual(deltas[index], deltas[index - 1] + 1e-12, deltas)
+
+    def test_both_corners_travel_together_so_the_camera_dollies_instead_of_sliding(self):
+        """The flight interpolates the *box*, which is what makes it read as a move.
+
+        Were only the target carried, the box would keep its size and the node would slide
+        across the frame; were the corners carried by different amounts, the box would shear.
+        Both shapes are ruled out here, on a goal whose two corners move in different
+        directions on every axis.
+        """
+        goal = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+        start, boxes = self._run_flight(self.controller, goal)
+        self.assertEqual(len(boxes), FLY_STEPS, boxes)
+        flat_goal = box_numbers(goal)
+        self.assertEqual(boxes[-1], flat_goal, boxes[-1])
+        for index, box in enumerate(boxes, 1):
+            for axis in range(3):
+                span = box[axis + 3] - box[axis]
+                self.assertLess(span, start[axis + 3] - start[axis] + 1e-9,
+                                "keyframe %d axis %d grew the box: %s" % (index, axis, box))
+                self.assertGreater(span, flat_goal[axis + 3] - flat_goal[axis] - 1e-9,
+                                   "keyframe %d axis %d collapsed the box: %s" % (index, axis, box))
+                low = (box[axis] - start[axis]) / (flat_goal[axis] - start[axis])
+                high = (box[axis + 3] - start[axis + 3]) / (flat_goal[axis + 3] - start[axis + 3])
+                self.assertAlmostEqual(low, high, places=9,
+                                       msg="keyframe %d axis %d moves the corners by "
+                                           "different amounts: %s" % (index, axis, box))
+
+    # -- the flight runs on frames ---------------------------------------
+    def test_one_pump_tick_carries_one_keyframe_and_one_frame(self):
+        """The tab's own claim (:data:`FLY_STEPS`): "one camera ask and one drawn frame".
+
+        The ask has to be applied *before* the draw, or every frame shows the pose one step
+        behind and the glide reads as stutter.  ``_tick_body`` is the pump with the visibility
+        gate taken out, so the count below is the pump's, not a stand-in for it.
+        """
+        self.tab.show()
+        _pump(2)
+        self.assertTrue(self.tab.fly_to_bounds(self.GOAL, "enter"))
+        frames = self.renderer.render_count
+        for tick in range(FLY_STEPS):
+            self.tab._tick_body()
+            self.assertEqual(self.renderer.render_count, frames + tick + 1,
+                             "tick %d drew %s frames for %d keyframes" % (
+                                 tick + 1, self.renderer.render_count - frames, tick + 1))
+            self.assertEqual(len(self.controller.focus_calls), tick + 1,
+                             "tick %d asked for %r" % (tick + 1, self.controller.focus_calls))
+        state = self.tab.flight_state()
+        self.assertFalse(state["running"], state)
+        self.assertEqual(state["moves"], FLY_STEPS, state)
+
+    def test_a_second_ask_continues_from_the_picture_on_screen(self):
+        """Retargeting mid flight restarts from the camera's box, not from the old start.
+
+        The first keyframe is read when the ask lands precisely so a user who clicks a second
+        node while the camera is still travelling does not watch it snap back up the tree.
+        """
+        session = _FlightCameraController(20)
+        tab = self._make_tab(session, FakeRenderer())
+        self.assertTrue(tab.fly_to_bounds(self.GOAL, "first"))
+        tab._advance_flight()
+        tab._advance_flight()
+        was = list(session.focus_calls[-1])
+        self.assertEqual(box_numbers(session.camera_box()), was, "the session did not follow")
+        target = box_numbers([[6.0, 6.0, 6.0], [7.0, 7.0, 7.0]])
+        first = len(session.focus_calls)
+        self.assertTrue(tab.fly_to_bounds([[6.0, 6.0, 6.0], [7.0, 7.0, 7.0]], "second"))
+        self.assertEqual(tab.flight_state()["flights"], 2, tab.flight_state())
+        while tab._advance_flight():
+            pass
+        boxes = session.focus_calls[first:]
+        self.assertEqual(len(boxes), FLY_STEPS, boxes)
+        self.assertEqual(boxes[-1], target, boxes[-1])
+        # The very first ask of the new flight is a nudge away from where the camera got to.
+        self.assertLess(abs(boxes[0][0] - was[0]), abs(target[0] - was[0]) * 0.1,
+                        "the retarget jumped: from %s to %s" % (was, boxes[0]))
+        self.assertGreater(abs(boxes[0][0] - target[0]), abs(was[0] - target[0]) * 0.5,
+                           "the retarget started from the old box, not the live one: %s"
+                           % (boxes[0],))
+
+    # -- the shapes of a session -----------------------------------------
+    def test_a_session_that_cannot_frame_a_box_is_flown_to_in_one_step(self):
+        """No ``camera_box`` answer means nothing to interpolate, and the tab says so by moving.
+
+        Refusing outright would be worse: the node the user asked to see would stay off screen.
+        The box still lands on the tab's own camera, which is the camera that gets drawn.
+        """
+        renderer = FakeRenderer()
+        plain = self._make_tab(FakeController(20), renderer)
+        self.assertTrue(plain.fly_to_bounds(self.GOAL, "enter"))
+        state = plain.flight_state()
+        self.assertEqual(state["flights"], 1, state)
+        self.assertFalse(state["running"], "a flight was scheduled with no box to start from")
+        self.assertEqual(state["moves"], 1, state)
+        self.assertFalse(plain._advance_flight(), state)
+        center = [(0.0 + 2.0) * 0.5] * 3
+        self.assertEqual(plain.camera.target, center, state)
+        self.assertAlmostEqual(plain.camera.distance, 2.0 * 1.6, places=6,
+                               msg="the fallback camera did not frame the box: %s" % (state,))
+
+    def test_a_node_without_a_box_is_refused_and_the_camera_stays(self):
+        """A half read box must not be flown to -- that is the origin, not the node (10.36)."""
+        for broken in ([1.0, 2.0, 3.0], [], None, [[1.0, 2.0], [3.0, 4.0]]):
+            before = self.tab.flight_state()
+            self.assertFalse(self.tab.fly_to_bounds(broken, "locate"), broken)
+            state = self.tab.flight_state()
+            self.assertEqual(state["flights"], before["flights"],
+                             "a refused box was counted as a flight: %r" % (broken,))
+            self.assertFalse(state["running"], broken)
+            self.assertIn("no bounds box", state["note"], state)
+        self.assertEqual(self.controller.focus_calls, [], self.controller.focus_calls)
+        self.assertEqual(self.tab.flight_state()["moves"], 0, self.tab.flight_state())
+
+    def test_manual_camera_input_wins_over_a_running_flight(self):
+        self.assertTrue(self.tab.fly_to_bounds(self.GOAL, "enter"))
+        self.tab._advance_flight()
+        self.assertTrue(self.tab.flight_state()["running"], self.tab.flight_state())
+        self.tab.orbit(4.0, 4.0)
+        state = self.tab.flight_state()
+        self.assertFalse(state["running"], state)
+        self.assertEqual(state["stopped"], 1, state)
+        self.assertIn("camera input", state["note"], state)
+        self.assertFalse(self.tab._advance_flight(), "the cancelled flight kept keyframing")
+        self.assertFalse(self.tab.cancel_flight("again"), state)
+        self.assertEqual(self.tab.flight_state()["stopped"], 1,
+                         "canceling nothing counts as a stopped flight")
+
+    # -- the window ------------------------------------------------------
+    def test_the_window_hands_the_ask_to_the_viewport_and_nothing_else(self):
+        """The outliner names a box; only the window is allowed to put it on a camera.
+
+        Selection is the half that matters: a click that moved the viewport would make the tree
+        unusable on a deep asset, which is one of the reasons the graph is gone.
+        """
+        settings = _fresh_settings()
+        window = MainWindow(controller=self.controller, settings=settings,
+                            restore_layout=False)
+        self.addCleanup(self._close_window, window, settings)
+        window.set_renderer(self.renderer)
+        _load(window, "C:/data/Tree_Yoshino_Cherry_01_D.atree")
+        window.resize(1280, 800)
+        window.show()
+        _pump(10)
+        viewport = window.viewport_tab()
+        outline = window.hierarchy_tab().view
+        self.assertEqual(viewport.flight_state()["flights"], 0, viewport.snapshot()["flight"])
+        outline.set_selected_nodes([8, 9])
+        _pump(2)
+        self.assertEqual(viewport.flight_state()["flights"], 0,
+                         "selecting rows moved the camera: %s" % (viewport.flight_state(),))
+        payload = outline.fly_selection("enter")
+        self.assertIsNotNone(payload["bounds"], payload)
+        state = viewport.flight_state()
+        self.assertEqual(state["flights"], 1, state)
+        self.assertEqual(state["reason"], "enter", state)
+        self.assertTrue(state["running"], state)
+        self.assertEqual(len(self.controller.focus_calls), 0, self.controller.focus_calls)
+        window.dispose()
+
+    @staticmethod
+    def _close_window(window, settings) -> None:
+        window.dispose()
+        settings.clear()
+        settings.sync()
+        _pump()
+        _destroy(window)
+
 
 class TestViewportTab(unittest.TestCase):
     def setUp(self):
@@ -4155,10 +4637,13 @@ def _duplicated_band_texts(root) -> List[str]:
 def _repeated_item_words(list_widget) -> List[str]:
     """Item rows whose own text says the same word twice, or spells out a check state.
 
-    ``RepresentationPicker`` draws the bool column as the item's check indicator, so the row
-    text carries the name only.  A word repeated inside one item ("alpha  alpha") is the same
-    defect one level down -- the row prints its label twice -- and a state word in the text of
-    a checkable item ("visible", "hidden") restates what the indicator already says.
+    Written for the retired ``RepresentationPicker``, which drew the bool column as the item's
+    check indicator so the row text carried the name only.  A word repeated inside one item
+    ("alpha  alpha") is the same defect one level down -- the row prints its label twice -- and
+    a state word in the text of a checkable item ("visible", "hidden") restates what the
+    indicator already says.  The outliner applies the same two rules to the column strings it
+    composes, and the positive control below keeps this helper from passing because nothing is
+    ever compared.
     """
     findings: List[str] = []
     for row in range(list_widget.count()):
@@ -4185,6 +4670,36 @@ def _repeated_item_words(list_widget) -> List[str]:
 #: Words a check indicator already conveys, so a checkable row must not print them.
 _CHECK_STATE_WORDS = ("visible", "hidden", "checked", "unchecked", "enabled",
                       "disabled", "shown")
+
+
+def _outline_row_words(model) -> List[str]:
+    """Outliner rows that repeat a word across their columns, or spell out the eye state.
+
+    The outliner composes its column strings in the model and paints them through a delegate, so
+    there is no item widget for :func:`_repeated_item_words` to read -- this is the same two rules
+    on the only source they can be checked against.  The duplicate rule is limited to what the
+    row actually draws, because the tooltip is a paragraph and repeats its own unit words by
+    design ("triangles 0 own, 0 in subtree  voxels 0 own").
+    """
+    findings: List[str] = []
+    for row in range(model.rows):
+        drawn = " ".join((model.name(row), model.text(row, BADGE_ROLE),
+                          model.text(row, MATERIAL_ROLE), model.text(row, DETAIL_ROLE)))
+        words: List[str] = []
+        for chunk in drawn.replace("(", " ").replace(")", " ").split():
+            word = "".join(ch for ch in chunk.lower() if ch.isalnum())
+            if len(word) >= 3:
+                words.append(word)
+        doubled = sorted({word for word in words if words.count(word) > 1})
+        if doubled:
+            findings.append("row {0} '{1}' repeats {2}".format(row, drawn, doubled))
+        spoken = words + ["".join(ch for ch in chunk.lower() if ch.isalnum())
+                          for chunk in model.tooltip(row).split()]
+        spelled = sorted({word for word in spoken if word in _CHECK_STATE_WORDS})
+        if spelled:
+            findings.append("row {0} writes the toggle state {1} in text"
+                            .format(row, spelled))
+    return findings
 
 
 class TestControlTextHygiene(unittest.TestCase):
@@ -4237,20 +4752,8 @@ class TestControlTextHygiene(unittest.TestCase):
         _pump()
         return tab
 
-    def _picker_panel(self):
-        """A representation picker with rows built, so the row sweep has something to read."""
-        picker = RepresentationPicker(controller=FakeController(21))
-        self.widgets.append(picker)
-        picker.resize(320, 400)
-        picker.show()
-        _pump(2)
-        nodes = picker._facade.node_ids()[:6]
-        picker.set_nodes(nodes, focus=nodes[0] if nodes else None)
-        _pump(2)
-        return picker
-
     def _hierarchy_panel(self):
-        tab = HierarchyGraphTab(controller=FakeController(24))
+        tab = HierarchyOutlineTab(controller=FakeController(24))
         self.widgets.append(tab)
         tab.resize(700, 400)
         tab.show()
@@ -4331,15 +4834,15 @@ class TestControlTextHygiene(unittest.TestCase):
         :func:`_duplicated_row_texts` asks Qt which container owns each printer, and
         :func:`_duplicated_band_texts` asks where the pixels land.  A duplicate only has to
         survive one reading to be on the screen, so both have to be clean -- the form rows,
-        the button rows and the header row of the material editor, and every row of the
-        representation picker.
+        the button rows and the header row of the material editor, and the toolbar rows of the
+        outliner, which is the panel that grew a tool strip in place of the retired graph.
         """
         controller = FakeController(12, materials=2)
-        # The two panels the ruling names.  The HUD and the hierarchy sweep are already
-        # covered by :meth:`test_no_label_repeats_the_words_of_the_control_beside_it`, and
-        # building them again here would spend UI tier seconds on a second fixture set.
+        # The two panels the ruling names.  The HUD sweep is already covered by
+        # :meth:`test_no_label_repeats_the_words_of_the_control_beside_it`, and building it
+        # again here would spend UI tier seconds on a second fixture set.
         panels = (("material editor", self._material_panel(controller=controller)),
-                  ("representation picker", self._picker_panel()))
+                  ("hierarchy outliner", self._hierarchy_panel()))
         for name, panel in panels:
             with self.subTest(panel=name):
                 self.assertEqual(_duplicated_row_texts(panel)
@@ -4369,25 +4872,32 @@ class TestControlTextHygiene(unittest.TestCase):
                            "a duplicated string drawn on one band was not reported")
         self.assertTrue(any("Two sided" in item for item in after), after)
 
-    def test_the_picker_rows_print_their_words_once(self):
-        """The bool column belongs to the check indicator, never to the row text."""
-        picker = self._picker_panel()
-        self.assertGreater(picker.list.count(), 0, "the picker built no rows")
-        checkable = [row for row in range(picker.list.count())
-                     if picker.list.item(row).flags() & Qt.ItemIsUserCheckable]
-        self.assertGreater(len(checkable), 0, "no row has a check indicator")
-        self.assertEqual(_repeated_item_words(picker.list), [])
-        # The row text is the representation name, so the state has to be readable from the
-        # indicator alone -- flipping it must not change one character of the text.
-        row = checkable[0]
-        item = picker.list.item(row)
-        before = item.text()
-        item.setCheckState(Qt.Unchecked if item.checkState() == Qt.Checked
-                           else Qt.Checked)
-        _pump(2)
-        self.assertEqual(item.text(), before,
-                         "toggling the check changed the row wording")
-        self.assertEqual(_repeated_item_words(picker.list), [])
+    def test_the_outline_rows_print_their_words_once(self):
+        """The outliner's row text, on the two rules the retired picker was written for.
+
+        The delegate paints the columns, so there is no ``QListWidgetItem`` to read and the
+        sweeps above cannot see a row at all: the strings have to come from the model, which is
+        the only place they are made.  Rule one is the word count -- a row that says ``branch``
+        twice has a label and a value sharing one word.  Rule two is the state word: the eye
+        glyph already carries visible/hidden, so no column and no tooltip may spell it out.
+        """
+        tab = self._hierarchy_panel()
+        model = tab.view.model
+        self.assertGreater(model.rows, 6, "the outline built no rows")
+        self.assertEqual(_outline_row_words(model), [])
+        # The sweep has to be able to fail, or it is decoration: break one rule at a time and
+        # read the report back through the same call.
+        model._name[3] = "#3 branch branch"
+        doubled = _outline_row_words(model)
+        self.assertTrue([item for item in doubled if "repeats" in item], doubled)
+        model._name[3] = "#3 branch"
+        self.assertEqual(_outline_row_words(model), [])
+        keep = model.text(4, BADGE_ROLE)
+        model._badge[4] = "visible"
+        self.assertTrue([item for item in _outline_row_words(model) if "toggle state" in item],
+                        _outline_row_words(model))
+        model._badge[4] = keep
+        self.assertEqual(_outline_row_words(model), [])
 
     def test_the_row_sweep_fires_on_the_shape_it_is_written_for(self):
         """A positive control: a duplicated row label has to be reported.
@@ -4498,13 +5008,13 @@ class TestWindowWiring(unittest.TestCase):
         _pump()
         _destroy(self.window)
 
-    def test_graph_selection_drives_picker_and_viewport(self):
-        graph = self.window.hierarchy_tab().graph
+    def test_outline_selection_drives_the_viewport(self):
+        outline = self.window.hierarchy_tab().view
         # Raise the viewport: the idle pump is gated on visibility, so a frame is only
         # produced for a view somebody can see.  Raising the panel is what the user
         # does, and it is the documented way (``add_tab`` of an open kind).
         self.window.add_tab("viewport")
-        graph.set_selected_nodes([8])
+        outline.set_selected_nodes([8])
         _pump()
         self.assertEqual(self.window.selected_nodes, [8])
         items = self.window.viewport_tab().render_items()
@@ -4519,46 +5029,65 @@ class TestWindowWiring(unittest.TestCase):
                            self.window.viewport_tab().snapshot())
 
     def test_multi_selection_yields_one_item_per_node(self):
-        graph = self.window.hierarchy_tab().graph
-        graph.set_selected_nodes([8, 9, 10, 1])
+        outline = self.window.hierarchy_tab().view
+        outline.set_selected_nodes([8, 9, 10, 1])
         _pump()
         nodes = sorted(node for node, _c, _k in
                        self.window.viewport_tab().render_items())
         self.assertEqual(nodes, [1, 8, 9, 10])
 
-    def test_picker_choice_updates_render_items(self):
-        graph = self.window.hierarchy_tab().graph
-        graph.set_selected_nodes([8])
+    def test_the_row_badge_choice_updates_render_items(self):
+        """The representation switch moved onto the row and still reaches the draw list.
+
+        The retired panel was a second widget holding a second copy of the rule; the badge menu
+        asks the session through the same facade door, so the observable is unchanged: the node
+        keeps its row, the cluster and the kind both move.
+        """
+        outline = self.window.hierarchy_tab().view
+        outline.set_selected_nodes([8])
         _pump()
-        picker = self.window.picker()
+        row = outline.model.row_of_node(8)
+        self.assertGreaterEqual(row, 0)
         reps = self.controller.representations(8)
         before = self.window.viewport_tab().render_items()[0]
-        self.assertTrue(picker.choose(8, 0))
+        other = [rep for rep in reps if int(rep.get("cluster", -1)) != before[1]]
+        self.assertTrue(other, "the asset offers no second representation: %r" % (reps,))
+        reply = outline.choose_representation(row, other[0]["cluster"])
+        self.assertFalse(reply["refusal"], reply)
         _pump()
         after = self.window.viewport_tab().render_items()[0]
         self.assertEqual(after[0], 8)
         self.assertNotEqual(after[1], before[1])
-        self.assertEqual(after[2], reps[0]["kind"])
+        self.assertEqual(after[2], other[0]["kind"])
 
-    def test_hiding_a_pair_removes_its_item(self):
-        graph = self.window.hierarchy_tab().graph
-        graph.set_selected_nodes([8, 9])
+    def test_hiding_a_node_removes_its_item(self):
+        """The pair switch went with the picker; the node door reaches the same list.
+
+        What the contract keeps is the shape, not the control: one item per selected node, and
+        a hidden node leaves the draw list instead of being drawn transparently (10.32).
+        """
+        outline = self.window.hierarchy_tab().view
+        outline.set_selected_nodes([8, 9])
         _pump()
         self.assertEqual(len(self.window.viewport_tab().render_items()), 2)
-        node, cluster, _kind = self.window.viewport_tab().render_items()[0]
-        self.window.picker().set_pair_visible(node, cluster, False)
+        reply = outline.toggle_visibility([outline.model.row_of_node(8)])
+        self.assertFalse(reply["refusal"], reply)
         _pump()
         remaining = self.window.viewport_tab().render_items()
-        self.assertEqual(len(remaining), 1)
-        self.assertNotEqual(remaining[0][1], cluster)
+        self.assertEqual([node for node, _c, _k in remaining], [9])
+        self.assertEqual(self.window.selected_nodes, [9])
 
-    def test_picker_panel_is_hosted_in_hierarchy_tab(self):
+    def test_the_outliner_is_the_only_hierarchy_host(self):
         tab = self.window.hierarchy_tab()
-        self.assertIsNotNone(tab.picker_widget())
-        self.assertIs(tab.picker_widget(), self.window.picker())
+        self.assertIs(tab, self.window.outline_tab())
+        self.assertIs(tab.view.model, tab.view._model)
+        # Nothing of the retired pair is reachable from the shell any more.
+        self.assertFalse(hasattr(self.window, "picker"))
+        self.assertFalse(hasattr(tab, "graph"))
+        self.assertFalse(hasattr(tab, "picker_widget"))
         # Only the three contract tab kinds are registered.
         kinds = set(t.split(":", 1)[0] for t in self.window.tab_ids())
-        self.assertTrue(kinds.issubset({"hierarchy", "viewport", "material"}))
+        self.assertTrue(kinds.issubset({"hierarchy", "viewport", "material"}), kinds)
 
     def test_snapshot_is_json_friendly(self):
         import json
@@ -4575,7 +5104,7 @@ class TestWindowWiring(unittest.TestCase):
         self.window.set_controller(replacement)
         _pump()
         self.assertIs(self.window.controller, replacement)
-        self.assertEqual(self.window.hierarchy_tab().graph.scene_stats()["nodes"], 9)
+        self.assertEqual(self.window.hierarchy_tab().scene_stats()["rows"], 9)
         # The swap reloads the same path through the background route, so the report is
         # about the new session and has left the loading state, not a half one.
         state = self.window.load_state()
@@ -4686,8 +5215,7 @@ class TestModuleHygiene(unittest.TestCase):
         os.path.join(UI_DIR, "facade.py"),
         os.path.join(UI_DIR, "dock_manager.py"),
         os.path.join(UI_DIR, "main_window.py"),
-        os.path.join(UI_DIR, "hierarchy_graph.py"),
-        os.path.join(UI_DIR, "representation_picker.py"),
+        os.path.join(UI_DIR, "hierarchy_outline.py"),
         os.path.join(UI_DIR, "viewport_tab.py"),
         os.path.join(UI_DIR, "status_overlay.py"),
         os.path.join(UI_DIR, "status_text.py"),
@@ -5177,18 +5705,18 @@ class TestThemedIcons(unittest.TestCase):
         tab = ViewportTab(controller=_SessionStateFacade(asset="a.atree"))
         self.addCleanup(_destroy, tab)
         surfaces.append(("viewport tab", tab))
-        picker = RepresentationPicker(controller=None)
-        self.addCleanup(_destroy, picker)
-        surfaces.append(("representation picker", picker))
+        # The outliner carries no combo today -- the representation choice it inherited from
+        # the retired picker is a ``QMenu`` on the row badge -- but it stays in the walk so the
+        # day its toolbar grows a mode selector that selector has to be themed too.
+        outline = HierarchyOutlineTab(controller=FakeController(12))
+        self.addCleanup(_destroy, outline)
+        surfaces.append(("hierarchy outliner", outline))
         editor = MaterialEditorTab()
         self.addCleanup(_destroy, editor)
         surfaces.append(("material editor", editor))
         overlay = StatusOverlay()
         self.addCleanup(_destroy, overlay)
         surfaces.append(("status overlay", overlay))
-        popup = RepresentationPopup()
-        self.addCleanup(_destroy, popup)
-        surfaces.append(("representation popup", popup))
         found = 0
         for label, surface in surfaces:
             for combo in surface.findChildren(QComboBox):
@@ -5196,7 +5724,11 @@ class TestThemedIcons(unittest.TestCase):
                 self.assertIsInstance(combo, icons.ThemedComboBox,
                                       "%s builds a plain %s named %r" % (
                                           label, type(combo).__name__, combo.objectName()))
-        self.assertGreaterEqual(found, 5, "the walk found %d combos: %r"
+        # Measured on this tree: one combo in the viewport tab (``channelCombo``), one in the
+        # material editor (``materialCombo``), two in the overlay (backend, color mode).  The
+        # picker and its popup used to add two more; they are gone with ruling 10.36, so the
+        # floor is the four sites that remain rather than a loosened guess.
+        self.assertGreaterEqual(found, 4, "the walk found %d combos: %r"
                                 % (found, [label for label, _ in surfaces]))
 
     # -- the dock title bar corner ------------------------------------------
@@ -5657,7 +6189,18 @@ VERBOSITY = 2
 #: measured for ``test_ui_app`` is 9.3 s of the 16 s the two UI suites share.  What this
 #: number does not bound is contention - a deliberately saturated box (24 spinners plus two
 #: concurrent delivered runs) took 18.70 s and reported only this ceiling.
-TIME_BUDGET_S = 3.8
+#: Ruling 10.36 replaced the graph panel and the picker with the outliner, and the suite
+#: grew with it: 190 tests now, of which ``TestHierarchyOutline`` costs 570 ms and
+#: ``TestCameraFlight`` 141 ms.  Those are the behaviours the ruling asks for (row painting,
+#: multi-select with subtrees, the badge menu, the visibility column, the hand-off to the
+#: camera flight), so the honest option was the ceiling, not a shorter wait: five standalone
+#: runs of the finished file measured 4.26-4.48 s with 190 tests, 0 failures and 0 errors
+#: every time, and the ten runs taken while the work was still landing reached 4.55 s.  The
+#: ceiling moves to 4.6 s on that evidence.  It is a ceiling, not a share: the delivered run
+#: bills this file 4.03 s and ``test_ui_app`` 5.55 s, which is 9.58 s of the 11 s the 10.26
+#: re-cut gives the pair (the 16 s in the paragraph above predates that re-cut, and
+#: ``test_ui_app``'s ceiling note carries the current split).
+TIME_BUDGET_S = 4.6
 #: Live top level widgets after the suite.  Every fixture owns the windows it builds
 #: and destroys them through ``_destroy``, and the count is taken after a DeferredDelete
 #: flush, so nothing at all is allowed to survive.

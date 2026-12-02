@@ -174,7 +174,7 @@ class StaticCheckTest(unittest.TestCase):
         "atreeviewer/app.py": "dev3: the GUI shell, it owns QApplication lifetime and MainWindow",
         # dev3's widget layer: Qt is what these files are, not an escape from the boundary.
         "atreeviewer/ui/dock_manager.py": "dev3: dock and pane layout widgets, plus the shiboken liveness probe",
-        "atreeviewer/ui/hierarchy_graph.py": "dev3: the node graph widget",
+        "atreeviewer/ui/hierarchy_outline.py": "dev3: the outliner model, delegate, tree and tab",
         # CONTRACT.md 10.32: the icons QSS cannot produce.  Painting a QPixmap and re-putting it on
         # the widgets that lose it (a dock title button, a combo arrow) is the file's whole job, so
         # the binding is not an escape from the boundary; it carries no style proxy, because an
@@ -182,7 +182,6 @@ class StaticCheckTest(unittest.TestCase):
         "atreeviewer/ui/icons.py": "dev3: the drawn icon factory, the dock title arming and the themed combo box",
         "atreeviewer/ui/main_window.py": "dev3: the window, its tabs, its status bar and the readiness QTimer",
         "atreeviewer/ui/material_editor.py": "dev3: the material editing widgets",
-        "atreeviewer/ui/representation_picker.py": "dev3: the representation chooser widget",
         "atreeviewer/ui/status_overlay.py": "dev3: the in-viewport overlay widget",
         "atreeviewer/ui/theme.py": "dev3: the Qt palette and stylesheet layer",
         "atreeviewer/ui/viewport_tab.py": "dev3: the rendercanvas Qt widget host and its paint route",

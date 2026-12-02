@@ -148,6 +148,10 @@ IDLE_SAMPLE_MS = 450.0
 FRAME_WAIT_MS = 1500.0
 #: How many nodes to look at while hunting a multi representation node.
 REP_SCAN_LIMIT = 400
+#: Slack allowed between a popup's top left and the row zone it was opened at.  Qt clamps a
+#: menu to the screen, so a control near an edge legitimately lands a few pixels away; 8 px is
+#: the door the retired graph popup was measured against and it is kept for the badge menu.
+PLACEMENT_TOLERANCE_PX = 8
 
 DEFAULT_OUT = os.path.join(REPO_ROOT, "cache", "visual_acceptance")
 DEFAULT_ASSET_NAME = "Tree_Yoshino_Cherry_01_D.atree"
@@ -166,17 +170,23 @@ BASELINE_DIR = os.path.join(REPO_ROOT, "tools", "pixel_baseline")
 #: a run sequence prefix (``31_09_material_editor.png``) which moves as soon as a step is
 #: added, and the id does not.  Four shots, chosen for the four things a pixel can prove
 #: about this product and nothing else: the viewport holding the model after a load, a text
-#: panel that has to keep its wording to one string per control (section 10.21), the
-#: hierarchy dock at its default framing -- the panel whose label rule is the product's most
-#: argued-about number, and the only one of the four that shows a dock rather than a canvas
-#: -- and the material editor at its default row.  Every one of them is a panel level grab,
+#: panel that has to keep its wording to one string per control (section 10.21), the hierarchy
+#: outliner at its default expansion -- the panel whose row rule is the product's most
+#: argued-about number, and the only one of the four that shows a dock rather than a canvas --
+#: and the material editor at its default row.  Every one of them is a panel level grab,
 #: for the reason recorded under :data:`BASELINE_MAX_MEAN_ABS`: a window level grab is not
 #: reproducible.  ``01_empty_viewport`` was withdrawn while the product still answered an
 #: empty session with a refusal (see :data:`BASELINE_WITHDRAWN`); CONTRACT.md 10.22 made the
 #: empty session a renderable state, its gradient is now asserted row by row by
 #: :meth:`Capture.empty_gradient_pair`, and the id is back in the compared set.
-BASELINE_SUBSET = ("01_empty_viewport", "02_viewport_after_load", "02_hierarchy_tab",
-                   "09_material_editor")
+#: Ruling 10.36 deletes the graph widget, so the archive of it is worth nothing: the picture
+#: shows a panel the product no longer has.  ``02_hierarchy_tab`` therefore leaves the subset
+#: with its PNG (an archived picture of a retired widget cannot be re-taken by any future
+#: build) and ``02_hierarchy_outliner`` replaces it, re-archived from a run of this build.
+BASELINE_SUBSET = ("01_empty_viewport", "02_viewport_after_load",
+                   "02_hierarchy_outliner", "09_material_editor")
+#: The retired graph id, kept out of the archive directory on purpose: see the note above.
+BASELINE_RETIRED = {"02_hierarchy_tab": "the hierarchy graph was deleted by ruling 10.36"}
 #: A channel difference at or below this is not a visible change: it is font hinting,
 #: subpixel antialiasing, and the handful of pixels that carry live text (a frame counter,
 #: a clock) between two runs of the *same* build.
@@ -239,8 +249,8 @@ GRADIENT_MIN_SPAN = 60.0
 #: under the tool bar, which is drawn only while the window is the active one, so a run
 #: started with another window holding focus differs from one that did not.  A reference
 #: that fails on a clean re-run of the build it was recorded from is worse than no
-#: reference: it teaches everyone to ignore the tool.  ``03_hierarchy_tab`` replaces it as
-#: the fourth shot, because it is the panel level picture of the dock whose label rule is
+#: reference: it teaches everyone to ignore the tool.  The hierarchy panel replaces it as
+#: the fourth shot, because it is the panel level picture of the dock whose row rule is
 #: the product's most argued-about number, and it holds still.
 #: Sample stride for the pure Python fallback.  numpy compares a whole window in
 #: milliseconds; without it this walks every fourth pixel of every fourth row, which is
@@ -485,12 +495,13 @@ def compare_images(path_a: str, path_b: str, hud: dict = None) -> dict:
 #: ``(id, title, method name)``; a missing method is a bug in this file.
 STEPS = (
     ("01", "empty window at the requested size", "step_empty_window"),
-    ("02", "hierarchy graph after the real load", "step_hierarchy"),
+    ("02", "hierarchy outliner after the real load", "step_hierarchy"),
     ("03", "single node, then at least three accumulated", "step_selection"),
-    ("04", "multi representation node and its dropdown", "step_representation"),
+    ("04", "multi representation node and its row badge menu", "step_representation"),
     ("05", "default channel plus the render time HUD", "step_default_channel"),
     ("06", "one shot per channel the asset offers", "step_channels"),
-    ("07", "left drag orbit, middle drag pan, wheel zoom", "step_camera"),
+    ("07", "left drag orbit, middle drag pan, wheel zoom, outline camera flight",
+     "step_camera"),
     ("08", "no new frames once the view is still", "step_idle_stop"),
     ("09", "base color map, normal map, alpha clip, uv0 sample", "step_materials"),
     ("10", "tabs, split_h, split_v, grid and a dragged arrangement", "step_layouts"),
@@ -681,6 +692,47 @@ def _ascii(text) -> str:
     return str(text).encode("ascii", "backslashreplace").decode("ascii")[:400]
 
 
+def _rect(qrect) -> list:
+    """A Qt rectangle as four numbers, which is the only form the manifest can carry."""
+    try:
+        return [int(qrect.x()), int(qrect.y()), int(qrect.width()), int(qrect.height())]
+    except Exception:
+        return []
+
+
+def _center(qrect) -> tuple:
+    """The middle of a Qt rectangle, as the plain pair the mouse helpers want."""
+    try:
+        return (int(qrect.center().x()), int(qrect.center().y()))
+    except Exception:
+        return (0, 0)
+
+
+#: The order ruling 10.36 puts the six parts of an outliner row in, left to right.
+_ROW_ZONES = ("branch", "eye", "name", "material", "badge", "details")
+
+
+def _zone_facts(zones) -> dict:
+    """Order, overlaps and widths of one row's rectangles, from the numbers alone.
+
+    ``zones`` is the product's own answer from :func:`row_zones`, flattened to plain four
+    number lists first so this works on a manifest copy as well as on live ``QRect``s.
+    """
+    rects = {}
+    for name, value in (zones or {}).items():
+        rects[str(name)] = ([int(v) for v in value] if isinstance(value, (list, tuple))
+                            else _rect(value))
+    laid = sorted(((name, rect) for name, rect in rects.items()
+                   if len(rect) == 4 and rect[2] > 0), key=lambda item: item[1][0])
+    order = [name for name, _r in laid]
+    clashes = []
+    for (first, a), (second, b) in zip(laid, laid[1:]):
+        if a[0] + a[2] - 1 >= b[0]:
+            clashes.append("%s %r reaches into %s %r" % (first, a, second, b))
+    return {"rects": rects, "order": order, "clashes": clashes,
+            "canonical": order == [n for n in _ROW_ZONES if n in order]}
+
+
 def _plain(value):
     """A JSON safe copy: containers and scalars survive, widgets do not."""
     if isinstance(value, dict):
@@ -756,6 +808,31 @@ def _camera_delta(before: dict, after: dict) -> dict:
         elif previous != value:
             out[key] = [previous, value]
     return out
+
+
+def _box_center(box) -> list:
+    """The middle of a ``[[low], [high]]`` box, the point a camera flight is aimed at."""
+    try:
+        low, high = list(box[0]), list(box[1])
+        return [round((float(low[axis]) + float(high[axis])) / 2.0, 6)
+                for axis in range(3)]
+    except Exception:
+        return []
+
+
+def _box_diagonal(box) -> float:
+    """Corner to corner length, the number ``camera_box`` recovers from ``distance``.
+
+    ``OrbitCamera.fit`` sets ``distance = diagonal * FIT_MARGIN`` and the controller's
+    ``camera_box`` inverts exactly that, so two boxes agree when their diagonals and centers
+    agree even though only one of them is a cube.
+    """
+    try:
+        low, high = list(box[0]), list(box[1])
+        total = sum((float(high[axis]) - float(low[axis])) ** 2 for axis in range(3))
+        return round(float(total ** 0.5), 6)
+    except Exception:
+        return -1.0
 
 
 def _orbit_pan_zoom_differ(states: dict) -> dict:
@@ -970,6 +1047,8 @@ class Capture:
                           "readout_row_excluded": READOUT_MASK_POLICY},
             "update": bool(getattr(args, "update_baseline", False)),
             "withdrawn": dict(BASELINE_WITHDRAWN),
+            "retired": dict(BASELINE_RETIRED),
+            "retired_left": [],
             "withdrawn_shots": [], "withdrawn_refused": [],
             "gradient_rule": {"top": list(GRADIENT_TOP), "bottom": list(GRADIENT_BOTTOM),
                               "channel_tolerance": GRADIENT_CHANNEL_TOLERANCE,
@@ -1125,6 +1204,17 @@ class Capture:
         which is the dead gate CONTRACT.md 10.23 exists to forbid.
         """
         state = self.manifest["pixel_baseline"]
+        # An archive of a widget the product no longer builds is a requirement nobody can
+        # satisfy, so a retired id has to leave the directory with its panel rather than sit
+        # there as decoration.  This fires even when no subset shot ran.
+        left = sorted(name for name in BASELINE_RETIRED
+                      if os.path.isfile(os.path.join(self.baseline_dir,
+                                                     "%s.png" % name)))
+        state["retired_left"] = left
+        self.check("90 no archive is kept for a retired shot", not left,
+                   "%r still archived under %s; retired: %s"
+                   % (left, _fwd(self.baseline_dir),
+                      "; ".join("%s (%s)" % pair for pair in sorted(BASELINE_RETIRED.items()))))
         withdrawn = sorted(state.get("withdrawn_shots") or [])
         if withdrawn:
             self.note("pixel baseline: %r were taken but are not compared against the "
@@ -1174,7 +1264,8 @@ class Capture:
     def viewport(self):
         return self.window.viewport_tab() if self.window is not None else None
 
-    def graph(self):
+    def outline(self):
+        """The hierarchy tab, which since ruling 10.36 is the outliner."""
         return self.window.hierarchy_tab() if self.window is not None else None
 
     def session(self):
@@ -1188,24 +1279,42 @@ class Capture:
     def selected(self) -> list:
         """The window's selected node ids.
 
-        ``MainWindow.selected_nodes`` is a property, not a method, while the graph
-        view spells the same fact as a callable, so both shapes are accepted here
-        rather than guessed at.
+        ``MainWindow.selected_nodes`` is a property, not a method, while the outliner
+        spells the same fact as a callable, so both shapes are accepted here rather
+        than guessed at.
         """
         value = getattr(self.window, "selected_nodes", None)
         if callable(value):
             value = value()
         return [int(node) for node in (value or [])]
 
-    def graph_view(self):
-        """The QGraphicsView-backed graph inside the hierarchy tab.
+    def outline_view(self):
+        """The ``QTreeView`` inside the hierarchy tab.
 
-        ``HierarchyGraphTab`` forwards selection and stats, but the view operations
-        the captures need -- accumulate a selection, fit the scene -- live on its
-        ``graph`` member, so they are taken from there.
+        ``HierarchyOutlineTab`` forwards selection, stats and the draw list, but the row
+        geometry the captures need -- zone hit map, expansion state, badge menu -- lives on
+        its ``view`` member, so it is taken from there.
         """
-        tab = self.graph()
-        return getattr(tab, "graph", None) if tab is not None else None
+        tab = self.outline()
+        return getattr(tab, "view", None) if tab is not None else None
+
+    def row_zone(self, row: int, name: str):
+        """One named rectangle of one row, in viewport coordinates.
+
+        The zone map is the product's own (:func:`row_zones`), so the tool photographs the
+        same rectangles the delegate paints and the view hit tests (10.36: one source).
+        """
+        view = self.outline_view()
+        if view is None or not (0 <= int(row) < view.model.rows):
+            return None
+        try:
+            from atreeviewer.ui.hierarchy_outline import row_zones
+            rect = view.visualRect(view.model.index_for_row(int(row)))
+            if not rect.isValid():
+                return None
+            return row_zones(rect, view.model.depth_at(int(row)))[name]
+        except Exception:
+            return None
 
     # -------------------------------------------------------- event pumping
     def settle(self, milliseconds: float) -> None:
@@ -1873,8 +1982,28 @@ class Capture:
         waited = _plain(win.wait_for_load(self.deadline.cap_ms(LOAD_WAIT_MS)))
         self.settle(300.0)
         load = _plain(win.load_state())
-        graph = self.graph()
-        stats = _plain(graph.scene_stats()) if graph is not None else {}
+        tab = self.outline()
+        view = self.outline_view()
+        stats = _plain(tab.scene_stats()) if tab is not None else {}
+        # 10.36 is a performance ruling as much as a layout one: the graph was deleted because
+        # a panel that paints one row per node may not ask the session about every node in
+        # order to fill it.  So the bundle read is timed here, and the answer the bundle gives
+        # about its own source is checked rather than trusted.
+        from atreeviewer.ui.facade import hierarchy_bundle
+        from atreeviewer.ui.hierarchy_outline import EXPAND_DEPTH, MAX_SELECT_DEFAULT
+        bundle_started = time.monotonic()
+        bundle = _plain(hierarchy_bundle(win.controller)) or {}
+        bundle_ms = (time.monotonic() - bundle_started) * 1000.0
+        # The fold state belongs to the view, so "how much is on screen" is answered there and
+        # not by the model's row count: the model reports every row the filter allows, which
+        # with no search text is the whole tree (see HierarchyOutline.shown_rows).
+        shown = view.shown_rows() if view is not None else []
+        shown_depth = (max([view.model.depth_at(r) for r in shown] or [-1])
+                       if view is not None else -1)
+        # The same count taken from the model's depth column alone, never asking the view: the
+        # check below needs an answer that cannot agree with shown_rows by construction.
+        within = [r for r in range(view.model.rows) if view.model.depth_at(r) <= EXPAND_DEPTH] \
+            if view is not None else []
         summary = {
             "open_path_returned_ms": round(returned_ms, 3),
             "reply": reply,
@@ -1889,8 +2018,28 @@ class Capture:
                              ("loaded_path", "nodes", "materials", "state")},
             "tabs": list(win.tab_titles()),
             "path": _ascii(str(win.loaded_path() or "")),
-            "graph_nodes": int(stats.get("nodes") or 0),
-            "graph_edges": int(stats.get("edges") or 0),
+            "outline_tab": type(tab).__name__ if tab is not None else "",
+            "outline_rows": int(stats.get("rows") or 0),
+            "outline_visible": int(stats.get("visible") or 0),
+            "outline_shown": len(shown),
+            "outline_shown_depth": shown_depth,
+            "outline_roots": int(stats.get("roots") or 0),
+            "outline_max_depth": int(stats.get("max_depth") or 0),
+            "outline_dim": int(stats.get("dim") or 0),
+            "outline_open_nodes": len(view.open_nodes()) if view is not None else 0,
+            "outline_within_default": len(within),
+            # ``default_expansion`` answers with the number of branches it leaves open -- the
+            # figure the toolbar prints -- and not with a depth, so the depth claim is measured
+            # on the painted rows and this only proves the default is reachable again.
+            "default_expansion_branches": (int(view.default_expansion())
+                                           if view is not None else -1),
+            "font_px": stats.get("font_px"),
+            "max_select": stats.get("max_select"),
+            "visibility_note": _ascii(stats.get("visibility_note") or ""),
+            "bundle_source": bundle.get("source"),
+            "bundle_note": _ascii(bundle.get("note") or ""),
+            "bundle_rows": int(bundle.get("rows") or 0),
+            "bundle_read_ms": round(bundle_ms, 3),
             "status_bar": _ascii(win.statusBar().currentMessage()),
             "last_error": _ascii(win.last_error()),
             "boundary_note": _ascii((win.snapshot() or {}).get("boundary") or "none"),
@@ -1903,119 +2052,190 @@ class Capture:
                    "phase at return: %r" % summary["phase_at_return"])
         self.check("02 the load reached ready", summary["final_phase"] == "ready",
                    "phase: %r" % summary["final_phase"])
-        self.check("02 the hierarchy tab exists and has nodes",
-                   graph is not None and summary["graph_nodes"] > 0,
-                   "nodes %r edges %r" % (summary["graph_nodes"],
-                                          summary["graph_edges"]))
-        # Ruling R9: node text follows the projected box width (LABEL_MIN_BOX_PX, in device
-        # pixels) instead of a bare zoom constant, and a selected or hovered node keeps its
-        # name whatever that width says.  Both halves are read from the view's own numbers --
-        # the width it measured and the items it drove -- and the exemption is then shown on
-        # pixels at a zoom where the width criterion says no.
-        view_state = {}
-        view = self.graph_view()
-        if view is not None:
-            view_state = _plain(view.view_state())
-            view_state["node_box"] = str(view.node_view_rect(0))
-        summary["graph_view"] = view_state
-        from atreeviewer.ui.hierarchy_graph import LABEL_MIN_BOX_PX, LABEL_ZOOM
-        box_px = view_state.get("label_box_px")
-        zoom = float(view_state.get("zoom") or 0.0)
-        measured = box_px is not None
-        self.check("02 the label criterion is the projected box width",
-                   measured and bool(view_state.get("labels_shown"))
-                   == (float(box_px) >= LABEL_MIN_BOX_PX),
-                   "node box projects to %r device px, text is drawn from %r px, zoom %r "
-                   "(the fallback zoom gate is %r, node 0 box is %r)"
-                   % (box_px, LABEL_MIN_BOX_PX, zoom, LABEL_ZOOM,
-                      view_state.get("node_box")))
-        total_text = int(stats.get("labels") or 0)
-        drawn_text = int(stats.get("labels_drawn") or 0)
-        exempt = [int(n) for n in (view_state.get("label_exempt")
-                                   or stats.get("label_exempt") or [])]
-        # A fitted 2300 node tree projects its boxes at a few pixels, and at that width text
-        # is not a label -- it is a grey smear.  Refusing to draw is the correct answer here,
-        # so this check does not ask for names; it asks that what is on screen is exactly what
-        # the width criterion plus the exemptions decided, and step 02b then photographs the
-        # half that matters: a node a person selected still says what it is.
-        expected = total_text if view_state.get("labels_shown") else 2 * len(exempt)
-        self.check("02 the graph names what its width allows",
-                   bool(view_state.get("labels_visible")) and drawn_text == expected,
-                   "labels enabled %r, width criterion %r at %r px -> %d of %d text items "
-                   "drawn, exempt nodes %r of %d boxes"
-                   % (view_state.get("labels_visible"),
-                      view_state.get("labels_shown"), box_px, drawn_text,
-                      total_text, exempt, summary["graph_nodes"]))
+        self.check("02 the hierarchy tab is the outliner and it has rows",
+                   summary["outline_tab"] == "HierarchyOutlineTab" and view is not None
+                   and summary["outline_rows"] > 0,
+                   "tab %r view %r, %d model rows against %d rows the bundle reported"
+                   % (summary["outline_tab"],
+                      type(view).__name__ if view is not None else "",
+                      summary["outline_rows"], summary["bundle_rows"]))
+        # ``_bundle_from_rows`` is the fallback that sweeps ``node_info`` one node at a time:
+        # 88 to 95 ms for these 2361 rows, and 332 ms once scene building was wrapped around it
+        # (phase 15).  The projection answers the same questions in about 0.8 ms.  The fallback
+        # is allowed to exist and is required to announce itself, so both halves are checked.
+        self.check("02 the rows came from one projection read, not a node sweep",
+                   summary["bundle_source"] == "projection"
+                   and not summary["bundle_note"]
+                   and summary["bundle_rows"] == summary["outline_rows"],
+                   "source %r, note %r: %d rows read in %.2f ms into %d model rows.  The sweep "
+                   "this replaces measured 88-95 ms on the same asset (CONTRACT.md 10.32), and "
+                   "falling back to it is only acceptable with a note saying so"
+                   % (summary["bundle_source"], summary["bundle_note"],
+                      summary["bundle_rows"], summary["bundle_read_ms"],
+                      summary["outline_rows"]))
+        # Two levels on screen rather than the whole tree: that is the ruling's default, and the
+        # number which proves it is the gap between the rows that exist and the rows painted.
+        self.check("02 the outliner opens to two levels, not to every row",
+                   summary["outline_shown"] == summary["outline_within_default"] > 0
+                   and summary["outline_shown"] < summary["outline_rows"]
+                   and shown_depth == min(EXPAND_DEPTH, summary["outline_max_depth"]),
+                   "%r of %r rows painted, deepest of them at depth %r of a tree %r deep, %r "
+                   "nodes open, %r rows sit at or above depth %r, %r rows the filter allows: "
+                   "every row would be %r on screen"
+                   % (summary["outline_shown"], summary["outline_rows"], shown_depth,
+                      summary["outline_max_depth"], summary["outline_open_nodes"],
+                      summary["outline_within_default"], EXPAND_DEPTH,
+                      summary["outline_visible"], summary["outline_rows"]))
+        # A subtree pick on a 2361 node tree has to stop somewhere, and where it stops is the
+        # guard the ruling named -- not a number this tool makes up to match whatever shipped.
+        self.check("02 the selection ceiling is the guard ruling 10.36 names",
+                   summary["max_select"] == MAX_SELECT_DEFAULT,
+                   "ceiling %r, expected %r" % (summary["max_select"], MAX_SELECT_DEFAULT))
         self.data("load", summary)
-        self.shot("02_hierarchy_tab", graph, "widget", "hierarchy graph", summary)
-        self._graph_label_exempt_proof(view, graph)
+        self.shot("02_hierarchy_outliner", tab, "widget",
+                  "hierarchy outliner at its default expansion", summary)
+        self._outline_row_proof(tab, view)
         self.ensure_frame()
         self.shot("02_loaded_window", win, "widget", "loaded window",
                   {"hud": self.hud().get("overlay")})
         self.shot("02_viewport_after_load", self.host(), "widget",
                   "viewport after the load adopted the asset", self.hud())
 
-    def _graph_label_exempt_proof(self, view, graph) -> None:
-        """Zoom the graph past its label width and show that the selection keeps its name.
+    def _outline_row_proof(self, tab, view) -> None:
+        """Show that a row's painted rectangles are its click targets, and what squeeze costs.
 
-        This is ruling R9's visible half.  Below :data:`LABEL_MIN_BOX_PX` a 2300 node tree is
-        bars, and that is the right answer -- but the node a person selected has to say what
-        it is, which is exactly what the old single zoom gate refused to do.  The grab is
-        taken at that zoom with one node selected, next to the view's own per node yes/no, and
-        the zoom, scroll and selection the run had before are put back afterwards.
+        The graph kept a proof in this slot about labels appearing and vanishing with zoom.
+        Ruling 10.36 replaces that question with two the panel now has to answer on every row:
+        does the fold triangle sit where its click lands, and when the dock narrows, does the
+        row lose a label or lose a control.  Both are read through :func:`row_zones`, the
+        product's only row layout function -- the delegate paints from it, :meth:`zone_at` hit
+        tests against it -- so a panel that drew somewhere other than it responds to a click
+        fails here instead of in a person's hand.
         """
-        if view is None or graph is None:
-            self.missing("02b_label_exemption", "no graph view to probe")
+        if tab is None or view is None:
+            self.missing("02b_row_zones", "no outliner view to probe")
             return
-        built = view.built_nodes()
-        if len(built) < 2:
-            self.missing("02b_label_exemption",
-                         "graph has %d boxes" % len(built))
+        from PySide6.QtCore import QPoint, QRect, Qt
+        from PySide6.QtWidgets import QTreeView
+        from atreeviewer.ui.hierarchy_outline import NAME_MIN_W, row_zones
+        model = view.model
+        visible = list(model.visible_rows())
+        branches = [r for r in visible if model.all_children_of(r)]
+        leaves = [r for r in visible if not model.all_children_of(r)]
+        if not branches or not leaves:
+            self.missing("02b_row_zones",
+                         "%d visible rows, %d with children, %d without"
+                         % (len(visible), len(branches), len(leaves)))
             return
-        from atreeviewer.ui.hierarchy_graph import LABEL_MIN_BOX_PX
-        before = view.view_state()
-        selected = built[0]
-        other = next((node for node in built if node != selected), -1)
-        try:
-            # Drive the projected width under the threshold from the live measurement, so the
-            # proof does not depend on how the tree happened to fit this dock.
-            width = view.label_box_width_px()
-            if width and width > LABEL_MIN_BOX_PX:
-                view.zoom_by(0.5 * LABEL_MIN_BOX_PX / width)
-            view.set_selected_nodes([selected])
-            # At this zoom the whole tree is a handful of pixels wide, so the selected box can
-            # easily sit outside the dock: centre it, or the photograph shows an empty panel
-            # and the proof is invisible even when it passed.
-            view.center_on_node(selected)
-            self.settle(80.0)
-            record = {
-                "selected": selected,
-                "other": other,
-                "label_box_px": view.label_box_width_px(),
-                "min_box_px": LABEL_MIN_BOX_PX,
-                "any_allowed": bool(view.label_allowed(None)),
-                "selected_allowed": bool(view.label_allowed(selected)),
-                "selected_visible": bool(view.label_visible(selected)),
-                "other_allowed": bool(view.label_allowed(other)),
-                "other_visible": bool(view.label_visible(other)),
-                "labels_drawn": int(view.scene_stats().get("labels_drawn") or 0),
-                "selected_box": _ascii(str(view.node_view_rect(selected))),
-                "zoom": round(float(view.zoom_level()), 6),
-            }
-            self.shot("02b_selected_node_keeps_its_name", graph, "widget",
-                      "hierarchy graph zoomed past the label width, node %d selected"
-                      % selected, record)
-            self.check("02b a selected node is named below the label width",
-                       (not record["any_allowed"]) and record["selected_allowed"]
-                       and record["selected_visible"] and not record["other_visible"],
-                       "box %r px of %r: selection drawn %r, plain node drawn %r, "
-                       "labels on screen %d"
-                       % (record["label_box_px"], record["min_box_px"],
-                          record["selected_visible"], record["other_visible"],
-                          record["labels_drawn"]))
-        finally:
-            view.set_view_state(before)
+        rows = {}
+        for key, row in (("branch", branches[0]), ("leaf", leaves[-1])):
+            # An off screen row has no usable visual rect, and a zone map measured on one would
+            # prove nothing about what a person can actually aim at.
+            view.scrollTo(model.index_for_row(row), QTreeView.PositionAtCenter)
             self.settle(60.0)
+            rect = view.visualRect(model.index_for_row(row))
+            zones = row_zones(rect, model.depth_at(row))
+            rows[key] = {
+                "row": row, "node": model.node_at(row), "depth": model.depth_at(row),
+                "name": _ascii(model.name(row)), "rect": _rect(rect),
+                "open": bool(view.is_row_open(row)),
+                "zones": _zone_facts(zones)["rects"],
+                "layout": _zone_facts(zones),
+                # ``zone_at`` hit tests with the Qt point, which is what a press carries; the
+                # manifest keeps the plain pair above so a report reads without Qt.
+                "hit": {name: view.zone_at(row, zones[name].center())
+                        for name in ("branch", "eye", "badge", "name")},
+            }
+        # Four questions per row, three of them answered by name and one deliberately not: a
+        # leaf has no triangle to hit, and the name is the plain body of the row, which is what
+        # a click on it is supposed to do (select the row, nothing else).
+        wrong = []
+        for key in sorted(rows):
+            one = rows[key]
+            expects = {"branch": "branch" if model.all_children_of(one["row"]) else "",
+                       "eye": "eye", "badge": "badge", "name": ""}
+            for zone, want in sorted(expects.items()):
+                got = one["hit"].get(zone, "<no answer>")
+                if got != want:
+                    wrong.append("%s row %d: a click at the centre of %s (%r) reported %r, "
+                                 "wanted %r" % (key, one["row"], zone,
+                                                one["zones"].get(zone), got, want))
+        self.check("02b a row's click targets are the rectangles painted for it",
+                   not wrong, "; ".join(wrong)
+                   or "branch row %d and leaf row %d, four zones each" % (rows["branch"]["row"],
+                                                                          rows["leaf"]["row"]))
+        mislaid = ["%s row %d: order %r, %s" % (key, rows[key]["row"], rows[key]["layout"]["order"],
+                                                ("overlaps " + "; ".join(rows[key]["layout"]["clashes"]))
+                                                if rows[key]["layout"]["clashes"]
+                                                else "out of order")
+                   for key in sorted(rows)
+                   if rows[key]["layout"]["clashes"] or not rows[key]["layout"]["canonical"]]
+        self.check("02b the row paints its zones in one order, never on top of each other",
+                   not mislaid, "; ".join(mislaid)
+                   or "branch %r, leaf %r" % (rows["branch"]["layout"]["order"],
+                                              rows["leaf"]["layout"]["order"]))
+        # Which label a narrow row gives up first is a decision, so it is pinned as an order
+        # rather than as a pixel: walk one depth 2 row from a wide dock down to nothing and
+        # record the width each part vanished below.  Synthetic rectangles only here, so
+        # neither a scrollbar nor this run's dock width can move a threshold.
+        lost = {}
+        for width in range(760, 120, -1):
+            zones = row_zones(QRect(0, 0, width, 20), 2)
+            for name in ("material", "details", "badge"):
+                if not zones[name].width() and name not in lost:
+                    lost[name] = width
+        self.check("02b a squeezed row gives up the material tag before the detail counts",
+                   "badge" not in lost and "material" in lost and "details" in lost
+                   and lost["material"] > lost["details"],
+                   "the widest row width at which each part was already gone, depth 2: %r "
+                   "(the badge is the representation control, so it must never go)" % lost)
+        # The same squeeze on the real widget, and the photograph of it: the point is that the
+        # row is still readable, not that it is pretty.
+        row = rows["branch"]["row"]
+        saved = (int(view.minimumWidth()), int(view.maximumWidth()))
+        index = model.index_for_row(row)
+        try:
+            view.setFixedWidth(300)
+            self.settle(220.0)
+            view.scrollTo(index, QTreeView.PositionAtCenter)
+            self.settle(80.0)
+            rect = view.visualRect(index)
+            zones = row_zones(rect, model.depth_at(row))
+            tip = str(model.tooltip(row) or "")
+            missing_facts = [word for word in ("representation", "material", "triangles",
+                                               "bounds") if word not in tip]
+            squeezed = {
+                "row": row, "forced_width": 300, "rect": _rect(rect),
+                "zones": _zone_facts(zones)["rects"],
+                "shown": _ascii(model.data(index, Qt.DisplayRole)),
+                "name": _ascii(model.name(row)),
+                "tooltip_lines": len(tip.splitlines()),
+                "tooltip_missing": missing_facts,
+            }
+            self.shot("02b_outline_row_text", tab, "widget",
+                      "the outliner forced to a 300 px wide row", squeezed)
+            given_up = [name for name in ("material", "details") if not zones[name].width()]
+            self.check("02b a squeezed row drops a label, never the name or the badge",
+                       rect.width() <= 304 and zones["badge"].width() > 0
+                       and zones["name"].width() >= NAME_MIN_W and bool(given_up),
+                       "row rect %r gave up %r and kept %r: at a 300 px row the tag is expected "
+                       "to go, the name to keep %d px or more, the badge to stay clickable"
+                       % (_rect(rect), given_up, _zone_facts(zones)["order"], NAME_MIN_W))
+            # Cutting text is a paint decision (the delegate elides at draw time and nothing
+            # else), so the model has to keep handing out the whole row: a screen reader, a
+            # tooltip and a test all read the string the squeezed pixel width no longer shows.
+            self.check("02b the squeezed row still reports its full text and its facts",
+                       str(model.data(index, Qt.DisplayRole) or "") == model.name(row)
+                       and not missing_facts,
+                       "DisplayRole %r against the name %r, tooltip of %d lines missing %r"
+                       % (squeezed["shown"], squeezed["name"], squeezed["tooltip_lines"],
+                          missing_facts))
+        finally:
+            view.setMinimumWidth(saved[0])
+            view.setMaximumWidth(saved[1])
+            self.settle(150.0)
+        self.data("outline_rows", {"rows": rows, "labels_lost_below": lost,
+                                  "font_px": view.pixel_size()})
 
     # --------------------------------------------------------------- step 3
     def scan_representations(self) -> dict:
@@ -2050,10 +2270,42 @@ class Capture:
 
     def step_selection(self) -> None:
         win = self.window
-        graph = self.graph()
-        if graph is None:
-            self.missing("03", "no hierarchy tab after the load")
+        tab = self.outline()
+        view = self.outline_view()
+        if tab is None or view is None:
+            self.missing("03", "no outliner tab after the load")
             return
+        from atreeviewer.ui.facade import effective_hidden_ids, render_triples
+        from atreeviewer.ui.hierarchy_outline import EXPAND_DEPTH, row_zones
+        model = view.model
+
+        def drawn() -> dict:
+            """What is on screen, read twice: the session's list and the viewport's items.
+
+            Ruling 10.36 retired the picker panel, which used to keep a third copy of this
+            answer assembled by its own rule.  Two readings are left, they come from different
+            owners, and the checks below compare them, so a draw list that only one of them
+            believes in is a failure rather than a disagreement nobody looks at.
+            """
+            pairs, note = render_triples(win.controller)
+            return {"pairs": len(pairs or []), "pair_note": _ascii(note or ""),
+                    "triples": _plain([list(t) for t in (pairs or [])])[:8],
+                    "tab_items": len(tab.render_items()),
+                    "viewport_items": len(self.viewport().render_items()),
+                    "selected": sorted(self.selected()),
+                    "hidden": sorted(int(n) for n in effective_hidden_ids(win.controller)),
+                    "stats": _plain(view.stats())}
+
+        def last_status() -> str:
+            """The newest line the window put in its status bar.
+
+            This is where a degradation has to be announced for a person to see it (ruling 10.1:
+            say it, do not hide it), so the checks that ask for a visible ceiling read it here
+            instead of trusting that a call returned the right number of rows.
+            """
+            lines = win.status_messages() or []
+            return _ascii(lines[-1]) if lines else ""
+
         scan = self.scan_representations()
         pool = [node for node, _count in scan["nodes_with_representations"]]
         if len(pool) < 3:
@@ -2063,239 +2315,406 @@ class Capture:
         win.set_selected_nodes([single])
         self.settle(200.0)
         self.ensure_frame()
-        one_state = {
-            "node": single,
-            "selected": self.selected(),
-            "focused": win.picker().focused_node,
-            "render_pairs": len(_plain(win.picker().render_list()) or []),
-            "viewport_items": len(self.viewport().render_items()),
-            "selection_state": _plain(graph.selection_state()),
-            "hud": self.hud(),
-        }
+        one = drawn()
         self.check("03 a single selection reaches the viewport",
-                   one_state["viewport_items"] > 0, "items %r"
-                   % one_state["viewport_items"])
-        self.shot("03_selection_single", win, "widget", "one node selected",
-                  {key: one_state[key] for key in
-                   ("node", "selected", "render_pairs", "viewport_items")})
+                   one["viewport_items"] > 0 and one["pairs"] >= 1,
+                   "viewport items %r, session pairs %r for node %r"
+                   % (one["viewport_items"], one["pairs"], single))
+        self.check("03 the draw list has one owner, not a panel keeping its own copy",
+                   one["tab_items"] == one["pairs"] and one["selected"] == [single],
+                   "the tab reads %r items, the session says %r, the window selection is %r%s"
+                   % (one["tab_items"], one["pairs"], one["selected"],
+                      ("; the session added: " + one["pair_note"]) if one["pair_note"] else ""))
+        self.shot("03_selection_single", win, "widget", "one node selected", one)
         self.shot("03_selection_single_viewport", self.host(), "widget",
-                  "the selected node in the viewport", one_state["hud"])
-        view = self.graph_view()
-        if view is None:
-            self.note("the hierarchy tab exposes no graph view to accumulate on")
-        else:
-            view.clear_selection()
-            self.settle(80.0)
-            view.add_nodes(list(many))
-            self.settle(250.0)
+                  "the selected node in the viewport", one)
+        view.set_selected_nodes(list(many))
+        self.settle(250.0)
         self.ensure_frame()
-        multi_state = {
-            "nodes": sorted(int(n) for n in many),
-            "selected": sorted(self.selected()),
-            "count": len(self.selected()),
-            "render_pairs": len(_plain(win.picker().render_list()) or []),
-            "viewport_items": len(self.viewport().render_items()),
-            "selection_state": _plain(graph.selection_state()),
-        }
-        self.check("03 the selection accumulates at least three nodes",
-                   multi_state["count"] >= 3, "count %r" % multi_state["count"])
+        multi = drawn()
+        self.check("03 the outliner holds a selection of at least three nodes",
+                   len(multi["selected"]) >= 3, "selected %r" % multi["selected"])
         self.check("03 multi selection gives each node its own render pair",
-                   multi_state["render_pairs"] >= multi_state["count"],
-                   "pairs %r for %r nodes" % (multi_state["render_pairs"],
-                                              multi_state["count"]))
-        self.data("selection", {"single": {key: one_state[key] for key in
-                                           ("node", "selected", "render_pairs",
-                                            "viewport_items")},
-                                "multi": multi_state,
-                                "pool": scan["nodes_with_representations"][:12],
-                                "scanned": scan["scanned"]})
-        self.shot("03_selection_multi", win, "widget", "three nodes selected",
-                  multi_state)
+                   multi["pairs"] >= len(multi["selected"]),
+                   "pairs %r for %r nodes" % (multi["pairs"], len(multi["selected"])))
+        self.shot("03_selection_multi", win, "widget", "three nodes selected", multi)
         self.shot("03_selection_multi_viewport", self.host(), "widget",
-                  "multi selection in the viewport",
-                  {"pairs": _plain(win.picker().render_list())[:8],
-                   "hud": self.hud()})
+                  "multi selection in the viewport", multi)
+
+        def name_point(row):
+            """The pixel a person clicks to pick ``row``, or None when it is not on screen."""
+            rect = view.visualRect(model.index_for_row(row))
+            if not rect.isValid():
+                return None
+            zones = row_zones(rect, model.depth_at(row))
+            if zones["name"].width() <= 4:
+                return None
+            point = _center(zones["name"])
+            if not view.viewport().rect().contains(point[0], point[1]):
+                return None
+            return point
+
+        # Multi selection is a mouse gesture before it is a setter, so the run makes the clicks:
+        # one plain pick, then the same click with Ctrl held twice more.  A picture cannot tell an
+        # accumulating click from a replacing one, which is why the event helpers had to learn
+        # about modifiers before this could be photographed honestly at all.
+        picked = [r for r in model.visible_rows()
+                  if not model.is_dim(r) and name_point(r)][:3]
+        clicks = []
+        view.clearSelection()
+        self.settle(80.0)
+        for step, row in enumerate(picked):
+            report = self.click(view.viewport(), name_point(row),
+                                modifiers=() if not step else ("ctrl",))
+            report["node"] = model.node_at(row)
+            clicks.append(report)
+        self.settle(200.0)
+        gesture = drawn()
+        want = sorted(model.node_at(r) for r in picked)
+        self.check("03 ctrl clicking rows accumulates the selection instead of replacing it",
+                   len(picked) == 3 and gesture["selected"] == want,
+                   "clicked %r (first without, then with ctrl), the window reports %r"
+                   % (want, gesture["selected"]))
+        # Alt is the ruling's subtree gesture, and Qt gives an item view no opinion about Alt, so
+        # this is the product's own routing exercised from the pixel up.
+        branch = next((r for r in model.visible_rows()
+                       if 1 < len(model.all_children_of(r)) <= view.max_select()
+                       and name_point(r)), -1)
+        subtree = {"row": branch}
+        if branch < 0:
+            self.missing("03_subtree", "no visible row whose children fit the ceiling")
+        else:
+            view.clearSelection()
+            self.settle(80.0)
+            level, frontier = model.best_subtree_level(branch, view.max_select())
+            subtree["click"] = self.click(view.viewport(), name_point(branch),
+                                          modifiers=("alt",))
+            self.settle(220.0)
+            chosen = view.selected_rows()
+            subtree.update({"level": level, "frontier": len(frontier),
+                            "rows": chosen, "nodes": [model.node_at(r) for r in chosen],
+                            "subtree_size": model.subtree_size_of(branch),
+                            "ceiling": view.max_select(),
+                            "status": last_status()})
+            # ``ancestors`` is the only honest definition of "under this row" here: the model
+            # carries the tree, and a pick that reached a sibling would not have the branch on
+            # its way up.  Level 0 is the row itself, which is why the row counts as inside.
+            inside = all(r == branch or branch in model.ancestors(r) for r in chosen)
+            self.check("03 alt clicking a row takes the subtree level under the ceiling",
+                       chosen and inside and len(chosen) >= 2
+                       and chosen == sorted(frontier)
+                       and len(chosen) <= view.max_select(),
+                       "row %d (node %d, %d nodes under it) selected %r at level %d, expected "
+                       "%r; ceiling %r; the panel said: %s"
+                       % (branch, model.node_at(branch), model.subtree_size_of(branch),
+                          chosen, level, sorted(frontier), view.max_select(),
+                          subtree["status"]))
+            # The ceiling has to be a visible number and not a silent truncation, so the tree is
+            # opened all the way and Ctrl+A is asked for more rows than the guard allows.
+            view.expand_all()
+            self.settle(220.0)
+            view.clearSelection()
+            self.settle(80.0)
+            applied = view.select_all()
+            self.settle(300.0)
+            capped = drawn()
+            subtree["select_all"] = {"applied": applied, "rows": model.rows,
+                                     "selected": len(capped["selected"]),
+                                     "status": last_status()}
+            self.check("03 select all stops at the ceiling and says how many it dropped",
+                       0 < applied <= view.max_select()
+                       and len(capped["selected"]) == applied
+                       and applied < model.rows
+                       and "select all" in subtree["select_all"]["status"].lower()
+                       and str(applied) in subtree["select_all"]["status"]
+                       and str(view.max_select()) in subtree["select_all"]["status"],
+                       "%r rows picked of the %r the tree holds (ceiling %r), the viewport "
+                       "agrees on %r, and the status line read: %s -- a silent truncation is the "
+                       "thing ruling 10.36 asks the panel to say out loud"
+                       % (applied, model.rows, view.max_select(), len(capped["selected"]),
+                          subtree["select_all"]["status"]))
+            view.collapse_all()
+            view.expand_depth(EXPAND_DEPTH)
+            self.settle(180.0)
+        # Hiding is the part of the ruling with the hardest edge: a hidden node is not drawn and
+        # not pickable, the controller owns the answer, and a whole branch goes with it.  Every
+        # number below is read back from the session rather than from the widget's own memory.
+        view.set_selected_nodes(list(many))
+        self.settle(150.0)
+        self.ensure_frame()
+        before = drawn()
+        hide = model.row_of_node(many[0])
+        report = _plain(view.toggle_visibility([hide], subtree=True)) or {}
+        self.settle(250.0)
+        self.ensure_frame()
+        after = drawn()
+        self.shot("03_outline_hidden", win, "widget",
+                  "a branch hidden from the outliner",
+                  {"row": hide, "node": many[0], "before": before, "after": after,
+                   "refusal": _ascii(report.get("refusal") or ""),
+                   "reply": _plain(report.get("report"))})
+        self.check("03 hiding a branch takes its subtree out of the draw list",
+                   not report.get("refusal") and after["pairs"] < before["pairs"]
+                   and len(after["hidden"]) > 1,
+                   "%r pairs became %r when node %r was hidden with its subtree; the session "
+                   "now hides %r nodes and answered %r"
+                   % (before["pairs"], after["pairs"], many[0], len(after["hidden"]),
+                      _ascii(report.get("refusal") or report.get("report") or "")))
+        # The grey band on a row is the cascade made visible, so the count of dimmed rows has to
+        # be the session's effective set, not the one row that was clicked.
+        self.check("03 the outliner greys the cascade, not only the row that was clicked",
+                   after["stats"]["dim"] == len(after["hidden"]) > 1,
+                   "dim rows %r against %r nodes the session reports as effectively hidden"
+                   % (after["stats"]["dim"], len(after["hidden"])))
+        accepted = view.set_selected_nodes([many[0]])
+        rejected = drawn()
+        self.check("03 a hidden node cannot be picked again",
+                   hide not in list(accepted or []) and many[0] not in rejected["selected"],
+                   "rows accepted for the hidden node %r: %r; the window selection is %r"
+                   % (many[0], list(accepted or []), rejected["selected"]))
+        shown = _plain(view.show_everything()) or {}
+        self.settle(250.0)
+        self.ensure_frame()
+        freed = drawn()
+        # Hiding emptied the selection on purpose (a hidden node is not pickable), so the draw
+        # list can only be compared once the same nodes are picked again.  What the ruling
+        # promises is that showing everything restores the session, not that it remembers picks.
+        view.set_selected_nodes(list(many))
+        self.settle(250.0)
+        self.ensure_frame()
+        back = drawn()
+        self.check("03 showing everything makes the nodes pickable again",
+                   not freed["hidden"] and not freed["stats"]["dim"]
+                   and back["selected"] == sorted(int(n) for n in many),
+                   "%r nodes still hidden and %r rows still grey after the reply %r; picking the "
+                   "same %r nodes back left the window on %r"
+                   % (len(freed["hidden"]), freed["stats"]["dim"],
+                      _ascii(shown.get("refusal") or ""), len(many), back["selected"]))
+        self.check("03 showing everything puts the draw list back exactly",
+                   back["pairs"] == before["pairs"] and not back["hidden"]
+                   and not back["stats"]["dim"],
+                   "%r pairs before the hide, %r after show all with the same %r nodes selected "
+                   "again (%r still hidden, %r rows still grey, reply %r)"
+                   % (before["pairs"], back["pairs"], len(many), len(back["hidden"]),
+                      back["stats"]["dim"], _ascii(shown.get("refusal") or "")))
+        self.data("selection", {
+            "single": {"node": single, "selected": one["selected"],
+                       "pairs": one["pairs"], "viewport_items": one["viewport_items"]},
+            "multi": multi,
+            "gesture": {"rows": picked, "clicks": clicks, "selected": gesture["selected"]},
+            "subtree": subtree,
+            "hidden": {"row": hide, "node": many[0], "before": before, "after": after,
+                       "refusal": _ascii(report.get("refusal") or ""),
+                       "restored": back},
+            "pool": scan["nodes_with_representations"][:12],
+            "scanned": scan["scanned"],
+        })
 
     # --------------------------------------------------------------- step 4
-    def popup_placement(self, popup, graph, node: int) -> dict:
-        """Where the anchored box landed compared with where the node is.
+    def badge_placement(self, menu, view, row: int) -> dict:
+        """Where the badge menu landed compared with the badge it belongs to.
 
-        ``RepresentationPopup.show_for`` maps the node rect through the graph viewport
-        to a global point and then moves the box there, so the only way to tell whether
-        the box actually points at the node is to redo that mapping and compare it with
-        the box's own global corner.
+        The retired picker anchored a box on a node's rect inside a graph viewport, which made
+        "does this control belong to that row?" a question about a projection.  The outliner's
+        control is the row's own badge rectangle and the menu opens at the click inside it, so
+        the question is now two global points: the centre of the badge, and where Qt put the
+        menu.  :meth:`Capture.row_zone` takes the rectangle from the product's own layout.
         """
-        if popup is None or graph is None:
+        if menu is None or view is None:
             return {"absent": True}
         from PySide6.QtCore import QPoint
+        zone = self.row_zone(row, "badge")
+        if zone is None:
+            return {"no_badge_rect": True}
         try:
-            host = graph.graph.viewport()
-            rect = graph.graph.node_view_rect(node)
-            if rect is None:
-                return {"no_node_rect": True}
-            want = host.mapToGlobal(rect.topRight()) + QPoint(6, 0)
-            got = popup.mapToGlobal(QPoint(0, 0))
+            want = view.viewport().mapToGlobal(QPoint(*_center(zone)))
+            got = menu.mapToGlobal(QPoint(0, 0))
             local = self.window.mapFromGlobal(got)
             return {
-                "intended_global": [int(want.x()), int(want.y())],
-                "actual_global": [int(got.x()), int(got.y())],
-                "offset_from_node": [int(got.x() - want.x()),
-                                     int(got.y() - want.y())],
+                "badge_zone": _rect(zone),
+                "badge_global": [int(want.x()), int(want.y())],
+                "menu_global": [int(got.x()), int(got.y())],
+                "offset_from_badge": [int(got.x() - want.x()), int(got.y() - want.y())],
                 "in_window_coords": [int(local.x()), int(local.y())],
-                "width": int(popup.width()),
-                "height": int(popup.height()),
-                "is_window": bool(popup.isWindow()),
+                "width": int(menu.width()),
+                "height": int(menu.height()),
+                "is_window": bool(menu.isWindow()),
             }
         except Exception as exc:
             return {"error": _ascii(exc)}
 
     def step_representation(self) -> None:
         win = self.window
+        tab = self.outline()
+        view = self.outline_view()
         scan = self.scan_representations()
         multi = scan.get("multi")
         if not multi:
             self.missing("04", "no node with two or more representations in the "
                                "first %d scanned" % scan["scanned"])
             return
+        if view is None or tab is None:
+            self.missing("04", "no outliner view to choose a representation on")
+            return
+        from PySide6.QtCore import QPoint
+        from PySide6.QtWidgets import QTreeView
+        from atreeviewer.ui.facade import render_triples
+        from atreeviewer.ui.hierarchy_outline import BADGE_ROLE
         node, rows = multi
-        # The box is anchored on the node's rect in the graph viewport, so the graph
-        # has to be on screen with the node in view before the selection is routed.
+        model = view.model
+        # The control is a row now, so the row has to be on screen: selecting the node through
+        # the view opens the ancestors that hide it, which is the same path a person's click
+        # takes, and the split layout keeps the panel and the viewport in one photograph.
         win.set_layout_mode("split_h")
         self.settle(250.0)
-        graph = self.graph()
-        view = self.graph_view()
-        if view is not None:
-            view.fit_to_scene()
-            self.settle(150.0)
-        win.set_selected_nodes([node])
-        self.settle(300.0)
+        view.set_selected_nodes([node])
+        self.settle(250.0)
         self.ensure_frame()
-        popup = getattr(win, "_popup", None)
-        picker = win.picker()
-        combo = getattr(picker, "combo", None)
+        row = model.row_of_node(node)
+        if row < 0:
+            self.missing("04", "node %d has no row in the outliner" % node)
+            return
+        view.scrollTo(model.index_for_row(row), QTreeView.PositionAtCenter)
+        self.settle(120.0)
+
+        def chosen() -> list:
+            """The ``[cluster, kind]`` the session is drawing for this node right now."""
+            pairs, _note = render_triples(win.controller)
+            for node_id, cluster, kind in (pairs or []):
+                if int(node_id) == int(node):
+                    return [int(cluster), str(kind)]
+            return []
+
+        # ``build_badge_menu`` builds without popping, which is the only reason this is
+        # inspectable at all: :meth:`HierarchyOutline.badge_menu` runs ``QMenu.exec``, and a modal
+        # loop in an acceptance run is a hang.  The menu is then placed by this tool at the
+        # product's own anchor (the click inside the badge rect) with ``popup()``.
+        menu = view.build_badge_menu(row)
+        entries = [item for item in menu.actions() if not item.isSeparator()]
+        zone = self.row_zone(row, "badge")
+        anchor = _center(zone) if zone is not None else (0, 0)
         inline = {
             "node": node,
+            "row": row,
             "rep_count": len(rows),
-            "reps": [{"kind": str(row.get("kind") or ""),
-                      "cluster": row.get("cluster"),
-                      "lod_error": row.get("lod_error")} for row in rows],
-            "node_view_rect": _plain(graph.graph.node_view_rect(node))
-            if graph is not None else None,
-            "popup_exists": popup is not None,
-            "popup_visible": bool(popup.isVisible()) if popup is not None else False,
-            "popup_geometry": [popup.geometry().x(), popup.geometry().y(),
-                               popup.geometry().width(), popup.geometry().height()]
-            if popup is not None else [],
-            "popup_current": _ascii(popup.currentText()) if popup is not None else "",
-            "popup_items": [str(popup.itemText(i)) for i in range(popup.count())]
-            if popup is not None else [],
-            "panel_combo": [str(combo.itemText(i)) for i in range(combo.count())]
-            if combo is not None else [],
-            "choice_before": _plain(picker.current_choice(node)),
+            "reps": [{"kind": str(item.get("kind") or ""),
+                      "cluster": item.get("cluster"),
+                      "lod_error": item.get("lod_error")} for item in rows],
+            "badge_text": _ascii(model.text(row, BADGE_ROLE)),
+            "badge_ref": model.representation_ref(row),
+            "badge_zone": _rect(zone) if zone is not None else [],
+            "anchor": list(anchor),
+            "anchor_is_badge": (view.zone_at(row, QPoint(*anchor)) == "badge")
+            if zone is not None else False,
+            "entries": len(entries),
+            "entry_texts": [_ascii(item.text()) for item in entries],
+            "entry_data": [_plain(item.data()) for item in entries],
+            "checkable": sum(1 for item in entries if item.isCheckable()),
+            "checked": [_ascii(item.text()) for item in entries if item.isChecked()],
+            "disabled": [_ascii(item.text()) for item in entries if not item.isEnabled()],
+            "choice_before": chosen(),
         }
-        inline["placed"] = self.popup_placement(popup, graph, node)
         self.check("04 a multi representation node exists in this asset",
                    len(rows) >= 2, "node %r has %d reps" % (node, len(rows)))
-        self.check("04 the anchored dropdown box opened for it",
-                   inline["popup_visible"], "popup %r geometry %r"
-                   % (inline["popup_exists"], inline["popup_geometry"]))
-        self.check("04 the panel dropdown lists every representation",
-                   bool(inline["panel_combo"]) and len(inline["panel_combo"]) >= 2,
-                   "entries %r" % inline["panel_combo"])
-        offset = list(inline["placed"].get("offset_from_node") or [])
-        self.check("04 the dropdown lands on the node it describes",
-                   len(offset) == 2 and abs(offset[0]) <= 8 and abs(offset[1]) <= 8,
-                   "box top-left sits %r px from the node's top right, box width %r, "
-                   "node rect %r" % (offset, inline["placed"].get("width"),
-                                     inline["node_view_rect"]))
-        readable = {"popup": _label_elision(popup, inline["popup_items"])
-                    if popup is not None else {"absent": True},
-                    "panel_combo": _label_elision(combo, inline["panel_combo"])}
-        picker_list = getattr(picker, "list", None)
-        if picker_list is not None:
-            # The dock can be narrower than the list it holds, in which case the row
-            # text is cut by the dock border and the list's own width lies about it.
-            try:
-                room = int(picker_list.visibleRegion().boundingRect().width())
-            except Exception:
-                room = 0
-            readable["picker_list"] = _label_elision(picker_list,
-                                                     inline["panel_combo"], room)
-            readable["picker_list"]["visible_width"] = room
-        self.manifest.setdefault("representation", {})
-        self.check("04 the dropdown box is wide enough to read the names",
-                   not any(facts.get("any_elided") for facts in readable.values()
-                           if isinstance(facts, dict)),
-                   "elided %r" % {key: facts.get("elided")
-                                  for key, facts in readable.items()})
+        self.check("04 the badge is the control the click lands on",
+                   inline["anchor_is_badge"] and inline["badge_zone"],
+                   "the row's badge rect is %r and a click at its centre (%r) reports %r"
+                   % (inline["badge_zone"], anchor,
+                      view.zone_at(row, QPoint(*anchor)) if zone is not None else "<no zone>"))
+        # Three things the retired panel used to be checked for, now checked on the row: the chip
+        # says what is drawn, the menu lists every representation exactly once with the live one
+        # marked, and nothing on a node that has representations is greyed out.
+        self.check("04 the row badge names the representation the session is drawing",
+                   inline["choice_before"] and inline["badge_ref"] is not None
+                   and int(inline["choice_before"][0]) == int(inline["badge_ref"])
+                   and str(inline["badge_ref"]) in inline["badge_text"],
+                   "badge reads %r for ref %r while the session draws %r of %r"
+                   % (inline["badge_text"], inline["badge_ref"], inline["choice_before"],
+                      inline["reps"]))
+        self.check("04 the badge menu lists every representation of the row",
+                   inline["entries"] >= len(rows)
+                   and inline["checkable"] >= len(rows)
+                   and len(inline["checked"]) == 1 and not inline["disabled"],
+                   "%d entries for %d representations (%r), ticked %r, disabled %r"
+                   % (inline["entries"], len(rows), inline["entry_texts"],
+                      inline["checked"], inline["disabled"]))
+        self.open_menu(menu, view.viewport().mapToGlobal(QPoint(*anchor)))
+        inline["placed"] = self.badge_placement(menu, view, row)
+        inline["menu_visible"] = bool(menu.isVisible())
+        offset = list(inline["placed"].get("offset_from_badge") or [])
+        self.check("04 the menu opens at the badge it belongs to",
+                   inline["menu_visible"] and len(offset) == 2
+                   and abs(offset[0]) <= PLACEMENT_TOLERANCE_PX
+                   and abs(offset[1]) <= PLACEMENT_TOLERANCE_PX,
+                   "menu top left sits %r px from the badge centre (allowed %r), menu %r, "
+                   "badge %r, visible %r" % (offset, PLACEMENT_TOLERANCE_PX,
+                                             inline["placed"].get("menu_global"),
+                                             inline["badge_zone"], inline["menu_visible"]))
+        # A menu that is wide enough for its own text is the whole reason this control is worth
+        # the row space it takes, so the measurement happens while it is actually on screen.
+        readable = {"badge_menu": _label_elision(menu, inline["entry_texts"])}
         self.shot("04_representation_inline", win, "widget",
-                  "anchored representation box next to the node", inline)
-        popped = {}
-        if popup is not None:
-            popup.showPopup()
-            self.settle(350.0)
-            view = popup.view()
-            popped = {"popup_active_window": bool(view.isActiveWindow()),
-                      "view_visible": bool(view.isVisible()),
-                      "view_rows": int(view.model().rowCount()),
-                      "view_geometry": [view.geometry().x(), view.geometry().y(),
-                                        view.geometry().width(),
-                                        view.geometry().height()],
-                      "row_texts": [str(view.model().item(i).text())
-                                    if view.model().item(i) is not None else ""
-                                    for i in range(view.model().rowCount())]}
-            self.shot("04_representation_window", win, "widget",
-                      "the window while the list is open", popped)
-            self.shot_composite("04_representation_popup", win, [popup, view],
-                                "the dropdown box and its open list in place",
-                                popped)
-            self.shot("04_representation_list", view, "widget",
-                      "the open representation list", popped)
-            # Only a shown view has a real width, so readability of the open list is
-            # measured here rather than against the unpolished box above.
-            readable["list_view"] = _label_elision(view, inline["popup_items"])
-            self.check("04 the open list shows every representation name",
-                       not readable["list_view"].get("any_elided"),
-                       "view width %r, elided %r" % (
-                           readable["list_view"].get("width"),
-                           readable["list_view"].get("elided")))
-            popup.hidePopup()
-            self.settle(120.0)
-        else:
-            popped = {"absent": "the window created no popup widget"}
-        other = 1 if len(rows) > 1 else 0
-        picker.choose(node, other)
+                  "the outliner row whose badge is the representation control", inline)
+        self.shot_composite("04_representation_menu", win, [menu],
+                            "the badge menu open over the row", inline)
+        self.shot("04_representation_list", menu, "widget",
+                  "the open representation menu", inline)
+        self.check("04 the menu is wide enough to read the names",
+                   not readable["badge_menu"].get("any_elided"),
+                   "menu width %r, elided %r" % (readable["badge_menu"].get("width"),
+                                                 readable["badge_menu"].get("elided")))
+        self.close_menu(menu)
+        menu.deleteLater()
+        self.settle(100.0)
+        # The choice goes through the same door a click on a menu item goes through
+        # (``_on_choice``), and the cluster is what travels: a list position would move.
+        current = int(inline["badge_ref"] if inline["badge_ref"] is not None else -1)
+        alternatives = [item for item in rows
+                        if isinstance(item, dict)
+                        and int(item.get("cluster", -1)) != current]
+        if not alternatives:
+            self.missing("04_switch", "node %d reports %r with no other cluster"
+                         % (node, inline["reps"]))
+            self.data("representation", {"inline": inline, "readable": readable,
+                                         "scanned": scan["scanned"],
+                                         "multi_rep_nodes": sum(
+                                             1 for _n, c in
+                                             scan["nodes_with_representations"] if c >= 2)})
+            return
+        other = alternatives[0]
+        reply = _plain(view.choose_representation(row, other.get("cluster"))) or {}
         self.settle(300.0)
         self.ensure_frame()
-        after = {"chosen_index": other,
-                 "chosen_cluster": (rows[other] or {}).get("cluster")
-                 if other < len(rows) else None,
-                 "choice_after": _plain(picker.current_choice(node)),
-                 "render_pairs": _plain(picker.render_list()),
+        after = {"chosen_cluster": other.get("cluster"), "chosen_kind": other.get("kind"),
+                 "refusal": _ascii(reply.get("refusal") or ""),
+                 "choice_after": chosen(),
+                 "badge_text": _ascii(model.text(row, BADGE_ROLE)),
+                 "pairs": _plain([list(item) for item in
+                                  (render_triples(win.controller)[0] or [])])[:8],
                  "viewport_items": len(self.viewport().render_items()),
-                 "hud": self.hud()}
-        self.data("representation", {"inline": inline, "popped": popped,
-                                     "readable": readable,
-                                     "switched": after,
-                                     "scanned": scan["scanned"],
+                 "tab_items": len(tab.render_items()), "hud": self.hud()}
+        self.data("representation", {"inline": inline, "readable": readable,
+                                     "switched": after, "scanned": scan["scanned"],
                                      "multi_rep_nodes": sum(
                                          1 for _n, c in scan[
                                              "nodes_with_representations"] if c >= 2)})
+        self.check("04 choosing another representation is not refused",
+                   not after["refusal"], "refusal %r" % after["refusal"])
         self.check("04 choosing the other representation reaches the renderer",
-                   bool(after["render_pairs"]) and after["viewport_items"] > 0,
-                   "pairs %r items %r" % (after["render_pairs"][:2],
-                                          after["viewport_items"]))
+                   after["choice_after"]
+                   and int(after["choice_after"][0]) == int(other["cluster"])
+                   and after["viewport_items"] > 0 and after["tab_items"] >= 1,
+                   "the session now draws %r, the viewport holds %r items, the tab reads %r"
+                   % (after["choice_after"], after["viewport_items"], after["tab_items"]))
+        # The chip is the row's only statement of what is being drawn, so it has to follow the
+        # choice without a reload: a stale badge is the same drift the retired panel could show
+        # between its combo and the session, which is half of why 10.36 removed it.
+        self.check("04 the row badge follows the choice",
+                   str(other.get("cluster")) in after["badge_text"],
+                   "the badge reads %r after choosing cluster %r" % (after["badge_text"],
+                                                                    other.get("cluster")))
         self.shot("04_representation_switched", self.host(), "widget",
                   "viewport after switching the representation", after)
-        # The anchored box is a child of the window, not of the graph, so it stays on
-        # screen after the selection changes and would otherwise sit on top of the
-        # material editor in states 09 and 10.  Dismiss it the way a click-away does.
-        if popup is not None:
-            try:
-                popup.hide()
-            except Exception:
-                pass
-        self.settle(120.0)
 
     # --------------------------------------------------------------- step 5
     def attach_canvas(self) -> dict:
@@ -2572,15 +2991,55 @@ class Capture:
         return {"left": Qt.LeftButton, "middle": Qt.MiddleButton,
                 "right": Qt.RightButton}[name]
 
-    def _send_mouse(self, target, kind, position, button, buttons) -> None:
-        from PySide6.QtCore import QPointF, QEvent, Qt
+    def _modifiers(self, names):
+        """A Qt modifier mask out of plain names, so a call site reads as an intent."""
+        from PySide6.QtCore import Qt
+        table = {"ctrl": Qt.ControlModifier, "shift": Qt.ShiftModifier,
+                 "alt": Qt.AltModifier, "meta": Qt.MetaModifier}
+        mask = Qt.NoModifier
+        for name in (names or ()):
+            key = str(name).strip().lower()
+            if key not in table:
+                raise KeyError("no modifier named %r" % name)
+            mask |= table[key]
+        return mask
+
+    def _send_mouse(self, target, kind, position, button, buttons, modifiers=()) -> None:
+        from PySide6.QtCore import QPointF, QEvent
         from PySide6.QtGui import QMouseEvent
         local = QPointF(float(position[0]), float(position[1]))
         global_point = QPointF(target.mapToGlobal(local)) if hasattr(
             target, "mapToGlobal") else local
         event = QMouseEvent(kind, local, global_point, button, buttons,
-                            Qt.NoModifier)
+                            self._modifiers(modifiers))
         self.app.sendEvent(target, event)
+
+    def click(self, target, position, button_name: str = "left", modifiers=(),
+              double: bool = False) -> dict:
+        """A synthetic press and release on ``target``, optionally with modifiers held.
+
+        :meth:`drag` has always moved the pointer, but every event it sent carried
+        ``Qt.NoModifier``.  Ruling 10.36 gives the outliner three different behaviours for
+        three modifier states -- a plain click replaces the selection, Ctrl accumulates it,
+        Alt takes the subtree -- and a screenshot of a row cannot tell those apart.  This is
+        the helper that lets the run drive the click a person would have made.  ``position``
+        is a widget coordinate, as everywhere else here.
+        """
+        from PySide6.QtCore import QEvent
+        button = self._buttons(button_name)
+        mods = [str(m) for m in (modifiers or ())]
+        if double:
+            # What Qt delivers for a real double click: press, release, the dblclick, release.
+            sequence = [QEvent.MouseButtonPress, QEvent.MouseButtonRelease,
+                        QEvent.MouseButtonDblClick, QEvent.MouseButtonRelease]
+        else:
+            sequence = [QEvent.MouseButtonPress, QEvent.MouseButtonRelease]
+        for kind in sequence:
+            self._send_mouse(target, kind, position, button, button, mods)
+            self.settle(60.0)
+        self.settle(90.0)
+        return {"position": [int(position[0]), int(position[1])],
+                "button": button_name, "modifiers": mods, "double": bool(double)}
 
     def drag(self, target, start, delta, button_name, mid_shot_id: str = "") -> dict:
         """A synthetic press, move sequence and release on ``target``."""
@@ -2692,6 +3151,132 @@ class Capture:
                       freedoms["pan_moves_target"], freedoms["pan_keeps_angles"],
                       freedoms["zoom_values"], freedoms["zoom_changes_distance"],
                       freedoms["zoom_keeps_target"]))
+        self.data("camera_flight", self._camera_flight_proof(tab))
+
+    def _camera_flight_proof(self, viewport) -> dict:
+        """Ruling 10.36's "smoothly", measured as more than one pose on screen.
+
+        The outliner may not touch the camera: it emits a box, the window hands that box to
+        the viewport, and the pump applies one keyframe per tick.  So this walks the whole
+        chain -- select a row, ask through ``fly_selection``, sample the camera while the loop
+        turns -- and requires a pose that is neither the start nor the landing.  A single
+        ``fit`` call would satisfy every other check in this step, which is why the number of
+        camera asks between the two ends is part of the evidence.
+        """
+        from atreeviewer.ui.facade import camera_frame_box
+        from atreeviewer.ui.viewport_tab import FLY_STEPS
+        view = self.outline_view()
+        if view is None:
+            self.missing("07", "no outliner to ask the camera flight from")
+            return {}
+        model = view.model
+        # A deep twig is the row a person actually locates and the case a cut would show up
+        # in, so the ask is aimed at the visible row furthest from the pose the gestures left.
+        rows = [r for r in model.visible_rows() if model.depth_at(r) >= 2]
+        if not rows:
+            rows = list(model.visible_rows())
+        start_box = _plain(camera_frame_box(self.window.controller)) or []
+        anchor = _box_center(start_box)
+        scored = []
+        for row in rows:
+            center = _box_center(_plain(model.bounds_of([row])) or [])
+            if len(center) == 3:
+                scored.append((row, center))
+        proof = {"visible_rows": len(rows), "rows_with_boxes": len(scored)}
+        if not scored:
+            self.check("07 the outliner rows carry boxes the camera can fly to", False,
+                       "%d visible rows and none of them reports a bounds pair: the bundle has "
+                       "no bounds_min/bounds_max, so the flight ruling 10.36 asks for has "
+                       "nothing to aim at" % len(rows))
+            return proof
+        if len(anchor) == 3:
+            row, center = max(scored, key=lambda item: sum(
+                (item[1][axis] - anchor[axis]) ** 2 for axis in range(3)))
+        else:
+            row, center = scored[-1]
+        goal = _plain(model.bounds_of([row])) or []
+        tab = self.outline()
+        cam_before = self.camera_state()
+        flight_before = _plain(viewport.flight_state())
+        view.set_selected_rows([row])
+        payload = _plain(view.fly_selection(reason="acceptance"))
+        begun = _plain(viewport.flight_state())
+        proof.update({
+            "row": int(row), "node": int(model.node_at(row)), "depth": int(model.depth_at(row)),
+            "name": _ascii(model.name(row)), "goal": goal, "goal_center": center,
+            "goal_diagonal": _box_diagonal(goal), "start_box": start_box,
+            "start_center": anchor, "camera_before": cam_before,
+            "flight_before": flight_before, "flight_begun": begun, "ask": payload,
+            "tab_forwarded": _plain(tab.last_bounds()) if tab is not None else None,
+        })
+        self.check("07 the outliner's ask becomes a scheduled flight, not a camera write",
+                   bool(payload.get("bounds"))
+                   and int(begun.get("flights") or 0) ==
+                   int(flight_before.get("flights") or 0) + 1
+                   and bool(begun.get("running")) and not begun.get("note"),
+                   "flights %r -> %r, running %r, note %r, the ask carried %r -- a session that "
+                   "frames the box at once reports running false, which is the degraded path "
+                   "this ruling exists to rule out"
+                   % (flight_before.get("flights"), begun.get("flights"), begun.get("running"),
+                      begun.get("note") or "", payload.get("bounds")))
+        poses = []
+        for _ in range(3):
+            self.settle(55.0)
+            poses.append({"camera": self.camera_state(),
+                          "flight": _plain(viewport.flight_state()),
+                          "box": _plain(camera_frame_box(self.window.controller)) or []})
+        proof["poses"] = poses
+        self.shot("07_camera_flight", self.window, "widget",
+                  "the viewport mid flight to outliner row %d" % row, proof)
+        landed = self.wait_for(
+            lambda: not _plain(viewport.flight_state()).get("running"), 1500.0)
+        self.settle(120.0)
+        cam_after = self.camera_state()
+        flight_after = _plain(viewport.flight_state())
+        end_box = _plain(camera_frame_box(self.window.controller)) or []
+        end_center = _box_center(end_box)
+        end_diagonal = _box_diagonal(end_box)
+        goal_diagonal = float(proof["goal_diagonal"])
+        spread = max(1e-6, abs(goal_diagonal))
+        intermediates = [one for one in poses
+                         if one["camera"] != cam_before and one["camera"] != cam_after]
+        proof.update({
+            "camera_after": cam_after, "flight_after": flight_after, "end_box": end_box,
+            "end_center": end_center, "end_diagonal": end_diagonal,
+            "moves": int(flight_after.get("moves") or 0) - int(flight_before.get("moves") or 0),
+            "keyframes": FLY_STEPS, "landed": bool(landed),
+            "intermediate_poses": len(intermediates),
+            "camera_delta": _camera_delta(cam_before, cam_after),
+            "center_error": (round(max(abs(end_center[axis] - center[axis])
+                                       for axis in range(3)), 6)
+                             if len(end_center) == 3 else -1.0),
+            "diagonal_error": (round(abs(end_diagonal - goal_diagonal) / spread, 6)
+                              if end_diagonal > 0.0 else -1.0),
+        })
+        self.check("07 the flight carries the camera through more than one pose",
+                   proof["moves"] >= 2 and len(intermediates) >= 1,
+                   "%d camera asks between the sample before the ask and the sample after it, "
+                   "%d of %r sampled poses is neither the start nor the landing pose, of "
+                   "%r keyframes; one ``fit`` call would have counted one ask"
+                   % (proof["moves"], len(intermediates), len(poses), FLY_STEPS))
+        self.check("07 the flight lands on the box the row reported",
+                   bool(landed) and len(end_center) == 3
+                   and proof["center_error"] <= 0.01 * spread
+                   and proof["diagonal_error"] <= 0.02,
+                   "goal center %r -> camera center %r (error %r, allowed %r of a box "
+                   "%r across), goal diagonal %r -> camera diagonal %r (relative error %r); "
+                   "running %r, waited out the deadline: %r"
+                   % (center, end_center, proof["center_error"], round(0.01 * spread, 6),
+                      round(goal_diagonal, 6), round(goal_diagonal, 6), end_diagonal,
+                      proof["diagonal_error"], flight_after.get("running"), not landed))
+        try:
+            # Leave the view showing the whole asset for the steps that follow, the same way
+            # the mouse gestures in this step started from a fitted view.
+            viewport.fit_to_bounds()
+            self.settle(180.0)
+        except Exception as exc:
+            proof["restore_note"] = "%s: %s" % (type(exc).__name__, exc)
+        return proof
 
     # --------------------------------------------------------------- step 8
     def frame_counters(self) -> dict:
@@ -3267,6 +3852,16 @@ class Capture:
         if code != EXIT_OK:
             return code
         wanted = self._wanted_steps()
+        if str(self.args.only or "").strip() and not wanted:
+            # An --only that matches nothing used to end the run with every step marked
+            # "excluded by --only", zero shots and zero failed checks: a run that proved
+            # nothing read as a run that was asked to prove nothing.  PowerShell is the usual
+            # cause, because it parses 02,03,04 as the integers 2, 3, 4 and drops the zeros.
+            self.check("00 the --only filter selected a step", False,
+                       "--only %r matched none of %s -- the ids are two digits, so quote the "
+                       "list (PowerShell turns 02,03,04 into 2,3,4 before this process sees "
+                       "it)"
+                       % (self.args.only, ", ".join(step[0] for step in STEPS)))
         failed = 0
         for step_id, title, method_name in STEPS:
             if step_id not in wanted:

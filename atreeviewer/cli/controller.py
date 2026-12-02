@@ -230,6 +230,7 @@ class HeadlessController(object):
         "info",
         "describe",
         "nodes",
+        "node",
         "representations",
         "select",
         "unselect",
@@ -258,6 +259,12 @@ class HeadlessController(object):
         self.path: Optional[str] = None
         self.last_error: str = ""
         self.selection = Selection()
+        #: Ruling 10.32 constraint 4: nodes the user hid. Only the explicit choices are
+        #: stored; the cascade to descendants is derived, so unhiding one row never
+        #: resurrects a row the user hid on its own.
+        self._hidden: set = set()
+        #: node -> parent node (-1 for a root), derived once per asset for the cascade.
+        self._parent_of: Optional[List[int]] = None
         self._channel: str = "shade"
         self._vertex_color_mode: str = "raw"
         self._voxel_backend: str = "boxes"
@@ -528,6 +535,8 @@ class HeadlessController(object):
         self._loads += 1
         self._stats["last_load_ms"] = round(float(elapsed_ms), 3)
         self.selection.clear()
+        self._hidden = set()
+        self._parent_of = None
         self._materials = table
         self._reset_camera(resource)
         available = self.available_channels()
@@ -884,15 +893,18 @@ class HeadlessController(object):
             "parent_lod_error": float(row["parent_lod_error"]),
             "bounds": [[float(v) for v in row["bounds_min"]], [float(v) for v in row["bounds_max"]]],
             "lod_sphere": [float(v) for v in row["lod_sphere"]],
-            # The hierarchy graph takes representation_count and falls back to
-            # len(representations), so this key is a list of rows, never a count.
+            # The outliner's fallback bundle sweep reads representation_count and falls back
+            # to len(representations), so this key is a list of rows, never a count.
             "representations": reps,
             "representation_count": len(reps),
             "chosen": self.selection.pick(int(node)),
+            # Ruling 10.36: the outline greys a row from this value, and ``nodes`` carries it
+            # so a script can see the cascade instead of re-deriving it from ``hidden``.
+            "hidden": self.is_hidden(int(node)),
         }
 
     def node_info(self, node: int) -> Dict[str, Any]:
-        """Facade method: the dict the hierarchy graph labels a node box with."""
+        """Facade method: the row the hierarchy sweep builds an outliner line from."""
         return self.node_row(node)
 
     def nodes(self, limit: Optional[int] = None) -> Dict[str, Any]:
@@ -1011,6 +1023,11 @@ class HeadlessController(object):
         ``ref`` may be None, which means the default representation of the node.
         """
         resource = self.require_resource()
+        if self.is_hidden(node):
+            raise CommandError(
+                "node %d is hidden, run 'node show %d' before picking a representation of it"
+                % (int(node), int(node))
+            )
         reps = self.representations(node)
         if not reps:
             raise CommandError("node %d has no representation" % int(node))
@@ -1103,6 +1120,11 @@ class HeadlessController(object):
             index = int(node)
             if not 0 <= index < total:
                 raise CommandError("node %d is out of range, the asset has %d nodes" % (index, total))
+            if self.is_hidden(index):
+                raise CommandError(
+                    "node %d is hidden, so it cannot be picked: run 'node show %d' first"
+                    % (index, index)
+                )
             if index not in cleaned:
                 cleaned.append(index)
         if toggle:
@@ -1133,6 +1155,199 @@ class HeadlessController(object):
         self.notify("selection", {"selected": self.selection.nodes()})
         return {"selected": self.selection.nodes()}
 
+    # -- visibility ---------------------------------------------------------------
+    #
+    # Ruling 10.32 constraint 4 retires the graph's own visibility checkbox and makes the
+    # session the owner: "Visibility off means the node is not rendered at all and is not
+    # pickable, which is the semantics the requirement 4.1 wording already implies." Only
+    # the explicit choices are stored, because hiding a branch and then unhiding one of its
+    # twigs must not resurrect a twig the user had hidden on its own: the cascade down to
+    # the descendants is derived here and nowhere else, so the frame, the outline row and
+    # the refusal below can never disagree about what is off.
+
+    def _parent_links(self) -> Optional[List[int]]:
+        """node -> parent node (-1 at a root), read off the two child columns once.
+
+        Derived from the node table rather than from dev1's projection, because the CLI
+        boundary has to answer for a reader that only offers ``node_children``. The invalid
+        marker survives the int64 widening as 4294967295, which the ``< total`` mask drops.
+        """
+        if self._parent_of is not None:
+            return self._parent_of
+        resource = self.resource
+        if resource is None:
+            return None
+        try:
+            nodes = np.asarray(resource.nodes)
+            total = int(nodes.shape[0])
+            rows = np.arange(total, dtype=np.int64)
+            parent = np.full(total, -1, dtype=np.int64)
+            for key in ("child0", "child1"):
+                child = np.asarray(nodes[key], dtype=np.int64)
+                ok = (child >= 0) & (child < total)
+                parent[child[ok]] = rows[ok]
+            self._parent_of = [int(v) for v in parent]
+        except Exception:
+            self._parent_of = None
+        return self._parent_of
+
+    def _child_links(self, node: int) -> List[int]:
+        resource = self.resource
+        try:
+            return [int(c) for c in _as_list(resource.node_children(int(node)))]
+        except Exception:
+            return []
+
+    def subtree_of(self, node: int) -> List[int]:
+        """``node`` plus every descendant, ascending.
+
+        dev1's projection answers this with one gather when the reader exposes it; the
+        walk through ``node_children`` is the fallback for a reader that does not.
+        """
+        resource = self.require_resource()
+        index = self._check_node(resource, node)
+        getter = getattr(resource, "hierarchy_projection", None)
+        if callable(getter):
+            try:
+                projection = getter()
+                rows = projection.descendants(int(projection.row_of_node[index]))
+                return sorted(int(n) for n in projection.node_at_row[rows])
+            except Exception:
+                pass
+        out = {index}
+        stack = [index]
+        total = self.node_count()
+        while stack and len(out) <= total:
+            for child in self._child_links(stack.pop()):
+                if child not in out:
+                    out.add(child)
+                    stack.append(child)
+        return sorted(out)
+
+    def is_hidden(self, node: int) -> bool:
+        """Hidden itself or through an ancestor. No asset, nothing is hidden."""
+        if not self._hidden:
+            return False
+        index = int(node)
+        parent = self._parent_links()
+        if parent is None:
+            return index in self._hidden
+        steps = 0
+        while 0 <= index < len(parent) and steps <= len(parent):
+            if index in self._hidden:
+                return True
+            index = parent[index]
+            steps += 1
+        return False
+
+    def hidden_nodes(self) -> List[int]:
+        """The nodes the user hid on their own, ascending."""
+        return sorted(int(n) for n in self._hidden)
+
+    def effective_hidden(self) -> List[int]:
+        """Every node off the frame, the cascade included, ascending."""
+        if not self._hidden:
+            return []
+        parent = self._parent_links()
+        if parent is None:
+            out: set = set()
+            for node in self.hidden_nodes():
+                out.update(self.subtree_of(node))
+            return sorted(out)
+        total = len(parent)
+        state = bytearray(total)  # 0 unknown, 1 shown, 2 hidden
+        result: List[int] = []
+        for node in range(total):
+            chain: List[int] = []
+            seen: set = set()
+            current = node
+            verdict = 1
+            while 0 <= current < total and current not in seen:
+                if state[current]:
+                    verdict = 2 if state[current] == 2 else 1
+                    break
+                if current in self._hidden:
+                    verdict = 2
+                    break
+                seen.add(current)
+                chain.append(current)
+                current = parent[current]
+            value = 2 if verdict == 2 else 1
+            for row in chain:
+                state[row] = value
+            if value == 2:
+                result.append(node)
+            if state[node] == 0:
+                state[node] = value
+        return result
+
+    def hide_nodes(self, nodes: Sequence[int], subtree: bool = False) -> Dict[str, Any]:
+        """Take nodes off the frame. ``subtree`` marks the whole branch explicit.
+
+        Without ``subtree`` only the named rows are recorded, yet their descendants still
+        disappear: that is the cascade, not a bug, and ``show`` of the parent brings them
+        back unless they were hidden explicitly as well.
+        """
+        resource = self.require_resource()
+        targets: List[int] = []
+        for node in nodes:
+            index = self._check_node(resource, node)
+            targets.extend(self.subtree_of(index) if subtree else [index])
+        added = [int(n) for n in sorted(set(targets)) if int(n) not in self._hidden]
+        self._hidden.update(int(n) for n in targets)
+        return self._visibility_reply("hide", added, subtree=bool(subtree))
+
+    def show_nodes(self, nodes: Sequence[int], subtree: bool = False, everything: bool = False) -> Dict[str, Any]:
+        """Undo :meth:`hide_nodes`. ``everything`` ignores the node list."""
+        self.require_resource()
+        if everything:
+            released = self.hidden_nodes()
+            self._hidden = set()
+            return self._visibility_reply("show all", released, subtree=False)
+        targets: List[int] = []
+        for node in nodes:
+            index = self._check_node(self.resource, node)
+            targets.extend(self.subtree_of(index) if subtree else [index])
+        released = [int(n) for n in sorted(set(targets)) if int(n) in self._hidden]
+        for node in released:
+            self._hidden.discard(node)
+        return self._visibility_reply("show", released, subtree=bool(subtree))
+
+    def _visibility_reply(self, action: str, changed: List[int], subtree: bool) -> Dict[str, Any]:
+        hidden = self.hidden_nodes()
+        effective = set(self.effective_hidden())
+        dropped = [node for node in self.selection.nodes() if node in effective]
+        for node in dropped:
+            self.selection.discard(node)
+        self.notify(
+            "visibility",
+            {"action": action, "changed": list(changed), "subtree": bool(subtree), "hidden": hidden},
+        )
+        if dropped:
+            self.notify("selection", {"selected": self.selection.nodes()})
+        return {
+            "action": action,
+            "subtree": bool(subtree),
+            "changed": list(changed),
+            "changed_count": len(changed),
+            "hidden": hidden,
+            "hidden_count": len(hidden),
+            "effective_count": len(effective),
+            "nodes": self.node_count(),
+            "dropped_from_selection": dropped,
+            "selected": self.selection.nodes(),
+        }
+
+    def visibility(self) -> Dict[str, Any]:
+        """The state the outline toolbar and the status line read."""
+        effective = self.effective_hidden()
+        return {
+            "hidden": self.hidden_nodes(),
+            "hidden_count": len(self._hidden),
+            "effective_count": len(effective),
+            "nodes": self.node_count() if self.resource is not None else 0,
+        }
+
     def chosen_cluster(self, node: int) -> Optional[int]:
         self.require_resource()
         pick = self.selection.pick(node)
@@ -1142,12 +1357,20 @@ class HeadlessController(object):
         return None if default is None else int(default["cluster"])
 
     def render_items(self) -> List[Dict[str, Any]]:
-        """(node, cluster, geometry, transform) for every selected node."""
+        """(node, cluster, geometry, transform) for every selected node.
+
+        A hidden node never appears here even while it is still listed by an older
+        selection, because ruling 10.32 states visibility off means *not rendered at all*
+        rather than drawn transparently: the draw list, the pick refusal and the outline row
+        all read the same set.
+        """
         if self.resource is None:
             return []
         geometry_module = _optional("geometry")
         items: List[Dict[str, Any]] = []
         for node in self.selection.nodes():
+            if self.is_hidden(int(node)):
+                continue
             cluster = self.chosen_cluster(int(node))
             if cluster is None:
                 continue
@@ -1639,6 +1862,68 @@ class HeadlessController(object):
         except Exception as exc:
             self.last_error = "fit_view: %s" % self._one_line(exc)
 
+    def _focus_camera(self, camera: Any, args: Sequence[float]) -> Dict[str, Any]:
+        """Frame one box, given as two corners.
+
+        ``fit`` only ever frames the asset, so a request to look at one node used to mean the
+        UI wrote the camera object itself -- which left ``near`` and ``far`` on the asset's
+        depth range, so a flight into a twig arrived with the twig clipped away.  This verb
+        sends the box through the same ``camera.fit`` and ``camera_util.fit_view`` as ``fit``,
+        so the framing rule and the depth range stay on this side of the boundary and the GUI
+        and the CLI cannot drift apart (CONTRACT.md 9.6, 10.36).
+        """
+        if len(args) < 6:
+            raise CommandError("camera focus needs 6 numbers, the two box corners")
+        flat = [float(v) for v in args[:6]]
+        if not bool(np.all(np.isfinite(np.asarray(flat, np.float64)))):
+            raise CommandError("camera focus needs finite box corners")
+        low = np.minimum(flat[:3], flat[3:])
+        high = np.maximum(flat[:3], flat[3:])
+        box = np.asarray([low, high], np.float32)
+        self.camera_revision += 1
+        try:
+            camera.fit(box)
+        except Exception as exc:
+            raise CommandError("camera focus refused the box: %s" % self._one_line(exc))
+        util = _optional("camera_util")
+        if util is None:
+            return {"action": "focus", "bounds": [list(low), list(high)],
+                    "camera": self.camera_state()}
+        try:
+            view, proj, eye, near, far = util.fit_view(box, aspect=self.aspect, fov_y_deg=self.fov_deg)
+            self.near = float(near)
+            self.far = float(far)
+        except Exception as exc:
+            self.last_error = "fit_view: %s" % self._one_line(exc)
+        self.notify("camera", {"action": "focus", "bounds": [list(low), list(high)]})
+        return {"action": "focus", "bounds": [list(low), list(high)],
+                "camera": self.camera_state(),
+                "projection": "camera_util.perspective"}
+
+    def camera_box(self) -> Optional[List[List[float]]]:
+        """The box the current view frames, as far as an orbit state can say so.
+
+        ``OrbitCamera.fit`` maps many boxes onto one ``(target, distance)`` pair, so the
+        inverse can only answer with *a* box: the axis aligned cube on the same center whose
+        diagonal sends ``fit`` back to the same distance.  That is all the outliner's camera
+        flight needs -- it interpolates between this box and the node's, so the framing
+        constant (:data:`atreeviewer.core.camera.FIT_MARGIN`) is never copied to the UI side.
+        ``None`` when the camera is not the core orbit camera, and the caller flies at once.
+        """
+        camera = self.camera
+        module, _dotted = self._camera_module()
+        margin = float(getattr(module, "FIT_MARGIN", 0.0) or 0.0)
+        try:
+            target = [float(v) for v in np.asarray(camera.target, np.float64).reshape(3)]
+            distance = float(camera.distance)
+        except Exception:
+            return None
+        if margin <= 0.0 or not np.all(np.isfinite(target + [distance])) or distance <= 0.0:
+            return None
+        half = (distance / margin) / (2.0 * (3.0 ** 0.5))
+        return [[target[i] - half for i in range(3)],
+                [target[i] + half for i in range(3)]]
+
     def drive_camera(self, action: str, args: Sequence[float]) -> Dict[str, Any]:
         self.require_resource()
         camera = self.camera
@@ -1646,9 +1931,11 @@ class HeadlessController(object):
             self._fit_camera(camera)
             self.notify("camera", {"action": "fit"})
             return {"action": "fit", "camera": self.camera_state(), "projection": "camera_util.perspective"}
+        if action == "focus":
+            return self._focus_camera(camera, args)
         mover = {"orbit": "rotate", "pan": "pan", "zoom": "zoom"}.get(action)
         if mover is None:
-            raise CommandError("unknown camera action '%s', expected fit|orbit|pan|zoom" % action)
+            raise CommandError("unknown camera action '%s', expected fit|focus|orbit|pan|zoom" % action)
         need = 1 if action == "zoom" else 2
         if len(args) < need:
             raise CommandError("camera %s needs %d number(s)" % (action, need))
@@ -2570,6 +2857,8 @@ class HeadlessController(object):
             "layout": self.layout,
             "tabs": len(self.tabs),
             "selected": self.selected_nodes(),
+            "hidden": self.hidden_nodes(),
+            "hidden_count": len(self._hidden),
             "materials": self.material_names(),
         }
 
@@ -2667,6 +2956,8 @@ class HeadlessController(object):
             self.renderer = None
         self._last_frame_ms = None
         self._materials = None
+        self._hidden = set()
+        self._parent_of = None
         self.resource = None
         self._listeners = []
         self._selection_listeners = []
@@ -2725,6 +3016,8 @@ class HeadlessController(object):
             return self.describe(first, ref)
         if name == "nodes":
             return self.nodes(command.int_at(0, "limit") if args else 20)
+        if name == "node":
+            return self._dispatch_node(command)
         if name == "representations":
             command.require(1)
             node = command.int_at(0, "node")
@@ -2806,6 +3099,39 @@ class HeadlessController(object):
         if name == "quit":
             return {"bye": True}
         raise CommandError("command '%s' is not implemented" % name)
+
+    def _dispatch_node(self, command: protocol.Command) -> Dict[str, Any]:
+        """Node visibility, the only state ruling 10.32 constraint 4 adds (10.36).
+
+        ``node`` on its own answers the state, so a session can be audited without an
+        argument; ``subtree`` as the last word widens the action to the whole branch, which
+        is what makes the undo granular - a branch hidden with ``subtree`` can be released
+        one node at a time, while a plain ``hide`` of the branch root already takes the
+        descendants off the frame through the cascade.
+        """
+        self.require_resource()
+        args = command.args
+        if not args or args[0] in ("hidden", "list", "state"):
+            state = self.visibility()
+            state["effective"] = self.effective_hidden() if state["hidden_count"] else []
+            return state
+        sub = args[0]
+        if sub not in ("hide", "show"):
+            raise CommandError(
+                "unknown node subcommand '%s', expected hide|show|hidden" % sub
+            )
+        rest = args[1:]
+        subtree = bool(rest) and rest[-1] == "subtree"
+        if subtree:
+            rest = rest[:-1]
+        if sub == "show" and rest and rest[0] == "all":
+            return self.show_nodes([], everything=True)
+        if not rest:
+            raise CommandError("node %s needs a node index, use 'node %s <node...> [subtree]'" % (sub, sub))
+        nodes = [command.int_at(i, "node") for i in range(1, 1 + len(rest))]
+        if sub == "hide":
+            return self.hide_nodes(nodes, subtree=subtree)
+        return self.show_nodes(nodes, subtree=subtree)
 
     def _dispatch_material(self, command: protocol.Command) -> Dict[str, Any]:
         self.require_resource()

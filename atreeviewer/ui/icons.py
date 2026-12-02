@@ -93,6 +93,24 @@ def _transparent(size: int) -> QPixmap:
     return canvas
 
 
+def _painter_for(target):
+    """``(painter, owns_it)``: reuse an open painter, else open one on the device.
+
+    An item delegate already holds a ``QPainter`` on the widget, and Qt refuses a second
+    one for the same device -- ``QPainter(QPainter)`` raises ``TypeError: called with wrong
+    argument types`` on this PySide6, which is what the outline's delegate hit the first
+    time it called :func:`paint_arrow`.  So every ``paint_*`` entry point takes either kind
+    of target and ends only the painter it opened.  A caller that hands in a painter keeps
+    the pen and render hints this function sets, so it should ``save()``/``restore()`` around
+    the call, which is what the delegate does.
+    """
+    if isinstance(target, QPainter):
+        target.setRenderHint(QPainter.Antialiasing, False)
+        target.setPen(Qt.NoPen)
+        return target, False
+    return _brush_painter(target), True
+
+
 def close_pixmap(size: int = 14, color: str = TITLE_INK) -> QPixmap:
     """A cross of unit squares: the dock close glyph, with no diagonal blending."""
     side = _square(size)
@@ -133,17 +151,18 @@ def paint_arrow(target, box: QRect, color: str = ACCENT,
     """Fill a down arrow inside ``box`` of ``target`` with exact ``color`` pixels.
 
     ``target`` is anything Qt can open a painter on, because the same taper has to land in
-    a pixmap (:func:`arrow_pixmap`) and directly on a widget
-    (:meth:`ThemedComboBox.paintEvent`).  Rows of decreasing width rather than a polygon:
-    the row loop says exactly which pixels the acceptance gate then counts, and it cannot
-    anti-alias.
+    a pixmap (:func:`arrow_pixmap`), directly on a widget
+    (:meth:`ThemedComboBox.paintEvent`) and on the painter a delegate was handed
+    (:meth:`atreeviewer.ui.hierarchy_outline.HierarchyOutlineDelegate.paint`).  Rows of
+    decreasing width rather than a polygon: the row loop says exactly which pixels the
+    acceptance gate then counts, and it cannot anti-alias.
 
     ``rows`` defaults from the box height, so a 22px combo and a 34px one both get an arrow
     that fills its strip instead of a fixed 4px sliver.  The width tapers to a point over
     those rows, which is what separates this from the filled rectangle the old
     transparent-border rule painted.
     """
-    painter = _brush_painter(target)
+    painter, owns = _painter_for(target)
     ink = QColor(color)
     usable_rows = int(rows) if rows else max(3, min(7, box.height() // 3))
     usable_rows = max(1, min(usable_rows, box.height()))
@@ -160,7 +179,8 @@ def paint_arrow(target, box: QRect, color: str = ACCENT,
         if half < 0:
             break
         painter.fillRect(QRect(center - half, top + row, half * 2 + 1, 1), ink)
-    painter.end()
+    if owns:
+        painter.end()
 
 
 def arrow_pixmap(size: int = 12, color: str = ACCENT) -> QPixmap:
@@ -169,6 +189,82 @@ def arrow_pixmap(size: int = 12, color: str = ACCENT) -> QPixmap:
     canvas = _transparent(side)
     paint_arrow(canvas, QRect(0, 0, side, side), color)
     return canvas
+
+
+def paint_right_arrow(target, box: QRect, color: str = BLACK,
+                     cols: Optional[int] = None) -> None:
+    """Fill a right pointing triangle inside ``box``: a collapsed branch marker.
+
+    The same taper as :func:`paint_arrow`, turned a quarter turn by running the loop
+    over columns instead of rows.  CONTRACT.md 10.32 rules out ``image:`` for this, the
+    style's own ``::branch`` indicator is one of the transparent-border subcontrols that
+    measurably paint as a filled box, and a `QTreeView` delegate has to know the glyph's
+    rectangle anyway to hit-test it, so the outline draws its own fold marker here.
+    """
+    painter, owns = _painter_for(target)
+    ink = QColor(color)
+    usable = int(cols) if cols else max(3, min(7, box.width() // 3))
+    usable = max(1, min(usable, box.width()))
+    tallest = max(3, box.height() - 4)
+    if tallest % 2 == 0:
+        tallest -= 1
+    tallest = min(tallest, usable * 2 + 1)
+    center = box.center().y()
+    left = box.center().x() - (usable // 2)
+    max_half = (tallest - 1) // 2
+    step = max(1, max_half // max(1, usable - 1))
+    for column in range(usable):
+        half = max_half - column * step
+        if half < 0:
+            break
+        painter.fillRect(QRect(left + column, center - half, 1, half * 2 + 1), ink)
+    if owns:
+        painter.end()
+
+
+def paint_eye(target, box: QRect, color: str = BLACK, open: bool = True) -> None:
+    """Fill an eye glyph inside ``box``: the outline's node visibility toggle.
+
+    A rectangular lid with a square pupil, and a closed lid as one flat band with no
+    pupil.  Only rectangles and the three theme colors, which is what 10.32 allows and
+    what keeps the acceptance gate's exact-byte counts meaningful: a curved lid would
+    need anti-aliasing, and an anti-aliased edge produces colors that are not in
+    :data:`atreeviewer.ui.theme.PALETTE`.
+    """
+    painter, owns = _painter_for(target)
+    ink = QColor(color)
+    width = max(6, box.width() - 2)
+    height = max(4, min(box.height() - 2, (width * 3) // 4))
+    left = box.center().x() - width // 2
+    top = box.center().y() - height // 2
+    thickness = max(1, height // 6)
+    painter.fillRect(QRect(left, top, width, thickness), ink)
+    painter.fillRect(QRect(left, top + height - thickness, width, thickness), ink)
+    painter.fillRect(QRect(left, top, thickness, height), ink)
+    painter.fillRect(QRect(left + width - thickness, top, thickness, height), ink)
+    if open:
+        side = max(2, height // 2)
+        painter.fillRect(QRect(left + (width - side) // 2, top + (height - side) // 2,
+                               side, side), ink)
+    else:
+        band = max(1, thickness)
+        painter.fillRect(QRect(left + thickness, top + (height - band) // 2,
+                               max(0, width - 2 * thickness), band), ink)
+    if owns:
+        painter.end()
+
+
+def eye_pixmap(size: int = 14, color: str = BLACK, open: bool = True) -> QPixmap:
+    """The eye glyph on its own transparent square, for a button that needs an icon."""
+    side = _square(size)
+    canvas = _transparent(side)
+    paint_eye(canvas, QRect(0, 0, side, side), color, open=open)
+    return canvas
+
+
+def eye_icon(color: str = BLACK, open: bool = True,
+             sizes: Sequence[int] = ICON_SIZES) -> QIcon:
+    return _icon_for(lambda size, ink: eye_pixmap(size, ink, open), color, sizes)
 
 
 def _icon_for(draw, color: str, sizes: Sequence[int]) -> QIcon:

@@ -38,8 +38,9 @@ ATreeViewer/
       theme.py             palette, QSS, square (no rounded) controls,
                            accent color #00E5A0 on black and white
       main_window.py       QMainWindow, docks, menus, layout persistence
-      hierarchy_graph.py   2D node graph tab (zoom, pan, pick, multi-select)
-      representation_picker.py  dropdown listing representations of a node
+      hierarchy_outline.py  tree outliner tab (fold, visibility, pick, multi-select,
+                           per-row representation badge); ruling 10.36 deleted
+                           hierarchy_graph.py and representation_picker.py
       viewport_tab.py      rendercanvas Qt widget wrapping ViewerRenderer
       material_editor.py   per-material map/parameter tab
       status_overlay.py    render time and active channel overlay
@@ -342,25 +343,36 @@ class MainWindow(QMainWindow):
     selected_nodes: list[int]
 ```
 
-Selection model rules:
-- The graph is a `QGraphicsScene` / `QGraphicsView` showing the BVH node tree,
-  node 0 as root, with leaf or internal, `mip_level`, `lod_error`, instance or
-  part id and the representation count inside each rectangular node box.
-- Left click selects one node, Ctrl+click toggles, Shift+drag or rubber band
-  adds. Selecting a node never clears the 3D view.
-- A selected node with more than one representation shows a dropdown **inline,
-  anchored next to that node** (viewport overlay or `setIndexWidget`), listing
-  all its representations; default entry is the finest voxel level when the node
-  has voxels, otherwise the mesh. The dropdown must follow the node when the
-  graph is zoomed or panned.
-- Selection state is a map `node -> RepresentationId`; every pair is visible
-  independently and is sent to the renderer as one RenderItem. Deselecting
-  removes only that node's item.
+Selection model rules (ruling 10.36 replaced the graph with an outliner; the graph
+rules this section used to carry are superseded, not hidden):
+- The Hierarchy tab is a `QTreeView` -- `HierarchyOutlineTab`, `HierarchyOutline` and
+  `HierarchyOutlineModel` in `atreeviewer/ui/hierarchy_outline.py` -- with one row per BVH
+  node, node 0 as root, and a row carrying the fold triangle, the visibility toggle, the
+  name, the material tag, the representation badge and the detail counts.
+- `row_zones(rect, depth)` is the only row layout function: the delegate paints from it and
+  `HierarchyOutline.zone_at` hit tests against it. A control painted somewhere a click does
+  not land on is exactly the defect the graph had, and it cannot happen from two places.
+- Left click selects one row, Ctrl toggles, Shift extends the range. Alt+click and double
+  click select the whole subtree, degraded to one frontier level when it is too large.
+- Selecting a row never clears the 3D view and never moves the camera. The camera ask is
+  always explicit -- the row menu, the toolbar's focus action, or `camera focus` -- and the
+  viewport flies `FLY_STEPS` frames to the box instead of writing the camera once.
+- The representation choice is the badge's own `QMenu` on the row. There is no separate
+  popup widget and no `setIndexWidget`: `representation_picker.py` is deleted, and the row
+  is the anchor, so nothing has to follow a zoom or a pan.
+- Selection state is still a map `node -> RepresentationId`; every pair is visible
+  independently and is sent to the renderer as one RenderItem. Deselecting removes only
+  that node's item.
+- Visibility has exactly one owner, the controller: a hidden node is absent from the draw
+  list, cannot be picked, and greys its descendants in the outline from the same answer.
+- A selection larger than `MAX_SELECT_DEFAULT` (256) is refused down to a frontier and the
+  status line names the three numbers -- asked, taken, ceiling. Silent truncation reads as a
+  broken shortcut.
 
-Input bindings, identical between the two tabs:
-- Wheel zooms (graph zooms around the cursor, viewport dollies in and out).
-- Middle drag pans (graph pans the scene, viewport pans the camera target).
-- Left drag pans the graph background, or orbits the viewport camera.
+Input bindings, per tab:
+- Outline: wheel scrolls the list, Ctrl+wheel sets the row font size (9 to 22 px), and there
+  is no view zoom to lose the tree in.
+- Viewport: wheel dollies, middle drag pans the camera target, left drag orbits.
 - Right click opens a context menu; `Alt` + left drag is a pan fallback.
 - Viewport starts fitted to the asset bounds with up `+Y`, target at the bounds
   center and distance equal to the bounds diagonal times 1.7.
@@ -368,7 +380,7 @@ Input bindings, identical between the two tabs:
 Rendering control rules:
 - One `.atree` per window; loading a new file replaces the current resource and
   keeps the dock layout.
-- Load runs on a background thread. The graph may be built as soon as nodes and
+- Load runs on a background thread. The outline may be built as soon as nodes and
   instances are known, cluster geometry decodes lazily on selection, and the UI
   reports a loading state instead of blocking.
 - Frame requests stop 400 ms after the last change of camera, selection,
@@ -397,6 +409,7 @@ load_async <path>          # returns at once, ready is reported by info
 wait [timeout_s]           # block until a pending async load finishes
 info
 nodes [limit]
+node hidden | hide <node...> [subtree] | show <node...> [subtree] | show all
 representations <node>
 select <node...>            # empty list clears
 unselect <node...>
@@ -405,7 +418,7 @@ channel <name>
 vertex_color <raw|semantic>
 voxel_backend <boxes|compute>
 debug <layer|all|none> <on|off>
-camera fit|orbit <dx> <dy>|pan <dx> <dy>|zoom <delta>
+camera fit|focus <x0> <y0> <z0> <x1> <y1> <z1>|orbit <dx> <dy>|pan <dx> <dy>|zoom <delta>
 render <width> <height> [png_path]
 material list
 material <index> map <bc|normal> <path>
@@ -1922,5 +1935,128 @@ to smuggle the viewport size through the `pad1`/`pad2` slots and a `transpose(ma
 was dome-only and is not used; the 224-byte uniform layout did not move.
 
 
+
+## 10.36 The Hierarchy tab is an outliner: 7 of 291 rows painted, and the graph file is deleted
+
+Ruling 10.32's ruling 4 is built on `dev/2`, and the graph is gone rather than switched off.
+`atreeviewer/ui/hierarchy_graph.py` (1114 lines) and `atreeviewer/ui/representation_picker.py`
+(641 lines) are deleted and `atreeviewer/ui/hierarchy_outline.py` (2211 lines) replaces both: model,
+delegate, tree and tab in one module, because the row rule is what this panel is and it has to have
+exactly one home. The window builds `HierarchyOutlineTab`, and the acceptance step names the types
+rather than trusting the tab title: `tab 'HierarchyOutlineTab' view 'HierarchyOutline', 291 model rows
+against 291 rows the bundle reported`.
+
+**One row layout function.** `row_zones(rect, depth)` hands back the six zones in the order ruling 4
+lists them -- branch, eye, name, material, badge, details -- and it is the only place the geometry is
+decided: the delegate paints from it and `HierarchyOutline.zone_at` hit tests against it, which is what
+makes "painted somewhere a click does not land" impossible instead of merely unlikely. The numbers are
+`INDENT_W 12`, `BRANCH_W 16`, `EYE_W 18`, `NAME_MIN_W 72`, `MATERIAL_W 86`, `BADGE_W 62`, `DETAIL_W 96`,
+`ZONE_GAP 6`, `EDGE_PAD 4`. Narrowing the dock gives up labels before controls, and the order was swept
+rather than asserted: across widths from 760 down to 121 px the material tag is already gone at 395 px
+and the detail counts at 303 px, while the badge -- the representation control -- never leaves. A
+squeezed row still hands out its whole string (`DisplayRole` reads `#0 root` inside a 296 px cell) and
+its 6-line tooltip, so eliding stayed a paint decision instead of becoming data loss.
+
+**Two levels, and the two row lists that differ.** `EXPAND_DEPTH = 2`. The trap is that
+`HierarchyOutlineModel.visible_rows()` is filter aware and not fold aware -- the model never learns what
+is expanded -- so a check written against it reported 291 visible rows on a tree that paints seven, and
+would have passed while showing nothing of the ruling. `HierarchyOutline.shown_rows()` is the view's
+answer (a row is on screen when every ancestor to its left is open) and it is what the gate measures:
+**7 of 291 rows painted, deepest of them at depth 2 of a tree 8 deep, 3 branches open**. Both
+docstrings now say which question they answer, because `stats()["visible"]` carries the filter's number
+under a name that reads like the screen's.
+
+**Selection, and a ceiling that speaks.** Click, Ctrl and Shift are Qt's own. Alt+click and double click
+take a subtree. `MAX_SELECT_DEFAULT = 256`; a request above it degrades to one frontier level
+per root -- the same set Alt+click produces -- and the status line names all three numbers, because a
+silent
+truncation is indistinguishable from a broken shortcut. Measured on tier D with the tree fully expanded:
+`select all: 120 of 291 rows picked, ceiling 256`. Read the 120 as what it is: the frontier is a level,
+not a count, so a degradation can land below the ceiling (level 8 is the deepest level of that subtree
+that fits). The gate requires the numbers to be printed, not just to be true.
+
+**Where the ruling's word "swatch" could not be kept.** Ruling 4 asks for a material swatch. Ruling 3 of
+the same section fixes this application's palette at black, white and `#00E5A0` and forbids a fourth
+colour in any control. A per-material hue would have contradicted a ruling taken two paragraphs earlier
+in the same conversation, so the slot names the material instead of tinting for it -- `M2 Bark_C` -- in
+the same zone, with the same click target, and the zone is the one that gives way first when the dock
+narrows. That is the whole deviation; nothing else in ruling 4 is.
+
+**Camera flight, and only when asked.** Ruling 4's sentence pairs selection with the camera move, and the
+shipped panel keeps the move but not the pairing: selecting never touches the camera. The flight starts
+at an explicit ask -- Enter or Return on the view, the row menu's two fly actions, the toolbar's locate
+button, Enter in the search field, and the CLI's `camera focus <x0> <y0> <z0> <x1> <y1> <z1>` -- and each
+of them goes through `ViewportTab.fly_to_bounds`, which schedules `FLY_STEPS = 12` boxes on the pump
+rather than writing the camera once. Acceptance drives the real signal chain (`set_selected_rows` then
+`fly_selection`) and got: `flights 0 -> 1, running True, note ''`, then **12 camera asks between the
+sample before the ask and the sample after it, 3 of 3 sampled poses neither the start nor the landing
+pose, of 12 keyframes** -- a single `fit` call would have counted one ask. The landing criterion is the
+box centre and the box diagonal, not the box itself: `OrbitCamera.fit` fixes `distance = diagonal *
+FIT_MARGIN` and `controller.camera_box` answers with a cube (`half = (distance / FIT_MARGIN) /
+(2 * sqrt(3))`), so the landed frame can never equal the node's frame byte for byte. Measured: `goal
+center [-0.705428, 1.833355, -0.910904] -> camera center [-0.705428, 1.833355, -0.910904] (error 0.0,
+allowed 0.009513 of a box 0.951314 across), goal diagonal 0.951314 -> camera diagonal 0.951314 (relative
+error 0.0)`.
+
+**Visibility has one owner.** The controller holds it; the outline only asks through
+`atreeviewer/ui/facade`, and the CLI gained `node hidden | hide <node...> [subtree] | show <node...>
+[subtree] | show all` so the state is reachable without a window. Hiding node 0 of tier D with its
+subtree took the draw list from 3 pairs to 0, the session reported 291 effectively hidden nodes, and the
+outline greyed 291 rows -- one answer, three views. A hidden row then refuses the pick (`rows accepted
+for the hidden node 0: []; the window selection is []`), and after `show all` the same three nodes reach
+the draw list again (3 pairs, 0 hidden, 0 dim). The bundle path is gated the same way: `source
+'projection', note '': 291 rows read in 2.10 ms into 291 model rows`, and a fallback to the per-node
+sweep that once measured 88-95 ms is only allowed to run with a note saying so.
+
+**Acceptance frames, retired and new.** The tool's shot literals went 34 to 35: `02_hierarchy_tab`,
+`02b_selected_node_keeps_its_name` and `04_representation_window` are retired with the widgets they
+showed, and `02_hierarchy_outliner`, `02b_outline_row_text`, `03_outline_hidden` and `07_camera_flight`
+replace them. `BASELINE_SUBSET` swaps the graph id for the outliner id, `BASELINE_RETIRED` now carries
+`02_hierarchy_tab` and check 90 refuses to leave its PNG in `tools/pixel_baseline/` (the file is deleted
+in this change, and an archive of a widget no build can produce is a requirement nobody can satisfy).
+README rows 3.1, 4.1 and 4.2 mirror the new table verbatim and `RequirementMatrixTest`'s 17 cases are
+green. `07_camera_flight` is deliberately not cited by a matrix row: no step 07 frame ever was -- orbit,
+pan and zoom are not in that table either -- and it is gated by its own three checks instead.
+The new archive is `tools/pixel_baseline/02_hierarchy_outliner.png`, 61455 bytes, 2240x1206 device pixels
+at ratio 1.75, written by `--update-baseline --baseline-subset 02_hierarchy_outliner` from a run whose
+manifest reports `visible_desktop: true`; the other three archives belong to states this change did not
+touch and were left alone.
+
+**The delivered numbers.** `python tests/selftest.py` on `dev/2`: **883 pass, 0 fail, 0 error, 7 skip in
+40.67 s** of the 45 s guard, load witness 1.43x at the start and 1.49x at the end (band 1.60); the run
+that carries this commit measured the same 883 cases in 42.96 s, so the guard has 2 s of room on this
+machine and nothing else. The rewritten UI suite is 190 cases in 4.4 s. The full acceptance run: **49
+shots, 88 checks, 0 failed, 0 blocked, 0 errors, 43.9 s, exit 0**, with all four baselines compared and
+none drifted (`02_hierarchy_outliner` at mean_abs 0.000, shifted 0.000%).
+
+**A gate that only closes on a partial run, and why it was left open.** `02_viewport_after_load` fails
+when this tool is run with `--only`: mean_abs 0.292 and shifted 0.303 % against a 0.200 % ceiling. That
+is not this change -- main's own untouched tool, run against the same archive, reports the same two
+numbers to three decimals (`cache/tmp/va_main02.log`: 0.292, 0.303 %, 2548382 px). The cause is the HUD's
+own live text: the archive was captured when the first frame measured 0.30 ms, a partial run measures
+1.6 to 2.4 ms, the
+frame-time row is five device pixels wider and starts at x 2014 instead of 2019, and the mask excludes
+the band the *current* run reports rather than the older one the archive holds, so the rest of the card
+shifts against it. This is 10.25's class of defect -- a baseline gating a number that is allowed to change
+-- and neither available fix is honest from inside this change: masking the whole card would stop
+comparing the channel name and the four controls the policy says stay compared, and re-archiving would
+only move the failure to the next machine that renders that first frame faster. The tier that signs off is
+the full run, and the full run measures 0.024 / 0.020 % and passes. Widening the mask or gating partial
+runs is a decision for whoever owns 10.25 next.
+
+**Two smaller things the tool learned here.** `--only` that matches nothing used to end with eleven
+`excluded by --only` lines, five housekeeping checks and no picture at all; step 00 now fails such a run
+by name, which is also how the shell's habit of turning `--only 02,03,04` into the integer array `2,3,4`
+stops being invisible. And under PySide6 6.11 an enum member is not reachable through a subclass
+instance: `view.PositionAtCenter` raises `AttributeError` on `HierarchyOutline` while
+`QTreeView.PositionAtCenter` is fine, which is what took steps 02 and 04 down on the first smoke run.
+`zone_at` takes a `QPoint` for the same reason it takes a `QRect` from `visualRect`, not a pair.
+
+**Not claimed.** No frame rate for this panel: 10.34 already limited the drag measurement to the
+viewport, and the outliner's cost is bounded structurally instead (291 rows exist, 7 are painted, the
+delegate draws only what Qt hands it). The frontier-granularity behaviour above is documented as the
+chosen trade, not as a bug found later: a level keeps the draw set coherent at one LOD, a count would
+not. And `01_empty_viewport`, `02_viewport_after_load` and `09_material_editor` keep their pre-10.36
+archives, so this ruling's pixel evidence is the new frame plus the checks named above.
 
 

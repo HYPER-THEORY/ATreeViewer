@@ -61,8 +61,9 @@ from atreeviewer.ui.facade import (  # noqa: E402
     REPRESENTATION_KEYS, ControllerBridge, FakeController, assets_dir,
     boundary_shape_note, controller_target, default_representation, facade_value,
     missing_representation_keys, representation_items, representation_space,
-    reset_boundary_shape_note, satisfies_facade, supports_async_load,
+    render_triples, reset_boundary_shape_note, satisfies_facade, supports_async_load,
 )
+from atreeviewer.ui.hierarchy_outline import BADGE_ROLE  # noqa: E402
 from atreeviewer.ui.main_window import (  # noqa: E402
     DEFAULT_HEIGHT, DEFAULT_WIDTH, LOAD_AWAIT_MS, MainWindow,
 )
@@ -954,6 +955,23 @@ class _TupleRepresentationSession(object):
         return [row] if row else []
 
 
+class _NoDrawListSession(object):
+    """The same session with its ``render_items`` door taken away.
+
+    Ruling 10.36 makes the session answer for the draw list, and :func:`render_triples`
+    only rebuilds it per selected node when that door is missing.  This wrapper is how a
+    test gets forced down the degraded route without editing the product.
+    """
+
+    def __init__(self, session) -> None:
+        self._session = session
+
+    def __getattr__(self, name):
+        if name in ("render_items", "draw_list"):
+            raise AttributeError(name)
+        return getattr(self._session, name)
+
+
 class _NoAsyncLoad(object):
     """A live session with its background load taken away.
 
@@ -1391,9 +1409,9 @@ class TestRealAssetLaunch(unittest.TestCase):
         self.assertEqual(snap["path"].replace("\\", "/"), _ASSET.replace("\\", "/"))
         self.assertGreater(len(snap["render_items"]), 0, snap["status"])
         self.assertTrue(snap["selected_nodes"], snap["status"])
-        graph = self.window.hierarchy_tab()
-        self.assertIsNotNone(graph)
-        self.assertGreater(graph.graph.node_count(), 1)
+        outline = self.window.hierarchy_tab()
+        self.assertIsNotNone(outline)
+        self.assertGreater(int(outline.scene_stats()["rows"]), 1)
         self.assertEqual(self.window.last_error(), "")
         self.assertEqual(info["error"], "")
         self.assertEqual(snap["viewport"]["items"], len(snap["render_items"]))
@@ -1416,7 +1434,7 @@ class TestRealAssetLaunch(unittest.TestCase):
         Section 10.1 freezes the boundary shape dev4 owns: a dict carrying
         :data:`REPRESENTATION_KEYS`.  The phase 2 run broke with
         ``'tuple' object has no attribute 'get'`` far from where the shape changed, so
-        this case proves three things at once: the picker only ever handles dicts, the
+        this case proves three things at once: the outliner only ever handles dicts, the
         accumulation is independent per node, and a non dict reply is reported loudly
         rather than swallowed.  Which of the two reporting branches applies is read
         from the live controller (section 10.9), so the case gets stricter the moment
@@ -1440,11 +1458,11 @@ class TestRealAssetLaunch(unittest.TestCase):
                 raw_shapes.add(type(raw).__name__)
                 raw_missing.update(missing_representation_keys(raw))
             # What the UI uses is the facade reply, and that is always a dict: the
-            # picker must never see the sequence form, whatever the boundary does.
+            # outliner must never see the sequence form, whatever the boundary does.
             rep = default_representation(window.controller, node)
             self.assertIsInstance(
                 rep, dict,
-                "the facade handed %r to the picker, which calls .get on it"
+                "the facade handed %r to the outliner, which calls .get on it"
                 % type(rep).__name__)
             chosen.append((node, int(rep.get("cluster", -1)),
                            str(rep.get("kind", ""))))
@@ -1548,6 +1566,13 @@ class TestRealAssetLaunch(unittest.TestCase):
         records what it saw, and reports it through the status surface.  This is the
         branch that used to fail the suite with ``'tuple' object has no attribute
         'get'``.
+
+        Ruling 10.36 moved the draw list behind the session's own ``render_items`` door, so
+        the outliner no longer consults the representation boundary to decide what to draw;
+        the read that does consult it is the row's representation list, reached from the
+        badge menu.  The case therefore drives both routes and expects different answers on
+        each: a violation is reported where the UI asks, and only the degraded per node
+        rebuild -- a session with no draw list door -- is allowed to come back empty.
         """
         info = self.launch(["--load", _ASSET])
         session = controller_target(info["window"].controller)
@@ -1564,22 +1589,51 @@ class TestRealAssetLaunch(unittest.TestCase):
         reset_boundary_shape_note()
         window = app_module.make_window(broken, restore_layout=False)
         try:
+            self.assertGreaterEqual(len(nodes), 3, nodes)
             window.set_selected_nodes(nodes[:2])
             _pump(3)
+            # Survived first, because that is the phase 2 symptom: no exception escaped
+            # the selection path, and the window is still there to be read.
+            self.assertFalse(window.is_disposed())
+            # A tuple cannot corrupt the draw list, because the UI no longer assembles it
+            # from representation replies: the selected nodes still draw, with the cluster
+            # the controller chose for them rather than one the UI worked out.
+            drawn = window.viewport_tab().render_items()
+            self.assertEqual(sorted(int(item[0]) for item in drawn),
+                             sorted(nodes[:2]), drawn)
+            self.assertTrue(all(len(item) == 3 and int(item[1]) >= 0
+                                for item in drawn), drawn)
+            # The read that does hit the boundary is the row's representation list, and a
+            # sequence answer has to be named there rather than swallowed.
+            view = window.hierarchy_tab().view
+            target = view.model.rows_of_nodes(nodes[:1])
+            self.assertTrue(target, nodes[:1])
+            row = int(target[0])
+            asked = int(view.model.node_at(row))
+            menu = view.build_badge_menu(row)
             note = boundary_shape_note()
             self.assertIn("CONTRACT 10.1", note, window.snapshot().get("boundary"))
             self.assertIn("tuple", note, note)
-            # Reported, and still usable: no exception escaped the selection path, and
-            # the reason reaches the user rather than staying inside the widget.
-            self.assertFalse(window.is_disposed())
+            # No fabricated representation: the row reports that nothing came back, and the
+            # one entry it has is disabled instead of a guessed cluster.
+            entries = menu.actions()
+            self.assertEqual([a.text() for a in entries],
+                             ["node %d: no representation reported" % asked], entries)
+            self.assertFalse(entries[0].isEnabled())
+            # And the reason reaches the user instead of staying inside the widget: the
+            # next status pass reads the recorded note.
+            window.set_selected_nodes(nodes[2:3])
+            _pump(3)
             reported = [line for line in window.status_messages()
                         if "CONTRACT 10.1" in line]
             self.assertTrue(reported, window.status_messages())
             self.assertTrue(reported[0].isascii(), reported[0])
-            # No fabricated representation: an unusable boundary leaves the viewport
-            # empty, it does not hand the renderer a guess.
-            self.assertEqual(window.viewport_tab().render_items(), [],
-                             window.viewport_tab().snapshot())
+            # The degraded route is the one that must stay empty: rebuilding per selected
+            # node from a sequence reply would be a guess handed to the renderer, and the
+            # status line says which door was missing rather than quietly picking a shape.
+            blocked, degraded = render_triples(_NoDrawListSession(broken))
+            self.assertEqual(blocked, [], degraded)
+            self.assertIn("render_items", degraded)
         finally:
             reset_boundary_shape_note()
             # Only the window goes away here: the session underneath belongs to the
@@ -2079,7 +2133,7 @@ class TestAsyncLoad(unittest.TestCase):
         """
         self.assertTrue(_has_asset(), _ASSET)
         window = self.real_window()
-        self.assertNotIn("Hierarchy graph", window.tab_titles())
+        self.assertNotIn("Hierarchy outliner", window.tab_titles())
         started = time.perf_counter()
         reply = window.open_path(_ASSET)
         call_ms = (time.perf_counter() - started) * 1000.0
@@ -2094,7 +2148,7 @@ class TestAsyncLoad(unittest.TestCase):
         self.assertEqual(state.get("worker"), "atreeviewer-load", state)
         self.assertTrue(state.get("polling"), state)
         # No half built state is visible: the dependent tabs arrive with the report.
-        self.assertNotIn("Hierarchy graph", window.tab_titles())
+        self.assertNotIn("Hierarchy outliner", window.tab_titles())
         self.assertIsNone(window.hierarchy_tab())
         self.assertEqual(window.load_state().get("rejections"), 0, state)
         line = window.statusBar().currentMessage()
@@ -2108,7 +2162,7 @@ class TestAsyncLoad(unittest.TestCase):
         self.assertEqual(os.path.basename(str(done.get("loaded_path"))),
                          os.path.basename(_ASSET), done)
         self.assertGreaterEqual(int(done.get("polls") or 0), 1, done)
-        self.assertIn("Hierarchy graph", window.tab_titles())
+        self.assertIn("Hierarchy outliner", window.tab_titles())
         big = window.open_path(_BIG_ASSET)
         self.assertEqual(big.get("mode"), "async", big)
         inside, after, spin_ms, done, beat = _spin_load(window, tick_ms=self.TICK_MS)
@@ -2264,12 +2318,12 @@ class TestAsyncLoad(unittest.TestCase):
         controller = controller_target(window.controller)
         self.assertEqual(controller.async_load_count, 1, controller.async_load_count)
         self.assertEqual(controller.load_count, 0, "the refusal fell back to a sync load")
-        self.assertNotIn("Hierarchy graph", window.tab_titles())
+        self.assertNotIn("Hierarchy outliner", window.tab_titles())
         window.wait_for_load(4000)
         done = window.load_state()
         self.assertEqual(done.get("phase"), "ready", done)
         self.assertEqual(done.get("loaded_path"), first, done)
-        self.assertIn("Hierarchy graph", window.tab_titles())
+        self.assertIn("Hierarchy outliner", window.tab_titles())
         # The refusal was about the overlap, not a latched lock: once the first load has
         # reported, a new one is taken.
         again = window.open_path(second, wait_ms=4000)
@@ -2289,7 +2343,7 @@ class TestAsyncLoad(unittest.TestCase):
 
         The synchronous route is still reachable (see
         :meth:`test_a_session_without_a_background_load_says_so`), so the parity has to be
-        asserted rather than assumed: the hierarchy scene, the representation dropdown, the
+        asserted rather than assumed: the outliner rows, the row badge and the draw list, the
         material page, the selection, the derived submenus and the status line are read from
         both windows and compared as one dictionary.
         """
@@ -2324,7 +2378,7 @@ class TestAsyncLoad(unittest.TestCase):
         self.assertEqual(async_view, sync_view,
                          "the background load left a different UI than the synchronous "
                          "one on the same asset")
-        self.assertGreater(int(async_view["nodes"]), 1, async_view)
+        self.assertGreater(int(async_view["rows"]), 1, async_view)
         self.assertTrue(async_view["status"], async_view)
 
     @staticmethod
@@ -2334,15 +2388,21 @@ class TestAsyncLoad(unittest.TestCase):
         Each value comes from the widget that shows it, so a route that refreshed one panel
         and skipped another cannot pass by comparing a single field.
         """
-        graph = window.hierarchy_tab()
-        picker = window.picker()
+        outline = window.hierarchy_tab()
+        view = None if outline is None else outline.view
         materials = window.material_tab()
-        focus = picker.focused_node if picker is not None else None
-        entries = 0
-        choice = None
-        if focus is not None:
-            entries = picker.populate_combo(int(focus))
-            choice = picker.current_choice(int(focus))
+        stats = {} if view is None else view.stats()
+        focused = -1 if view is None else int(view.current_row())
+        # The row badge and the draw list are what the retired picker used to report through
+        # its own dropdown: one is the representation the row says it draws, the other is the
+        # list the session actually got.
+        badge = ""
+        reps: list = []
+        if view is not None and focused >= 0:
+            badge = str(view.model.text(focused, BADGE_ROLE) or "")
+            reps = [[str(rep.get("kind") or ""), int(rep.get("cluster", -1))]
+                    for rep in view.representations_of(focused)]
+        draw = [] if outline is None else outline.render_items()
         menu = window.render_menu_state()
         rows = [] if materials is None else list(materials.materials() or [])
         current = None if materials is None else materials.current_material()
@@ -2350,13 +2410,17 @@ class TestAsyncLoad(unittest.TestCase):
         return {
             "path": str(window.load_state().get("loaded_path") or ""),
             "titles": list(window.tab_titles()),
-            "nodes": -1 if graph is None else int(graph.graph.node_count()),
+            "rows": -1 if view is None else int(stats.get("rows", -1)),
             "selected": [int(node) for node in (snapshot.get("selected_nodes") or [])],
-            "picker_nodes": [] if picker is None else [int(n)
-                                                       for n in picker.selected_nodes()],
-            "picker_focus": focus,
-            "combo_entries": int(entries),
-            "choice": dict(choice) if isinstance(choice, dict) else choice,
+            "outline_selection": [int(node) for node in (stats.get("selected") or [])],
+            "focused_row": focused,
+            "row_badge": badge,
+            "row_representations": reps,
+            "draw_list": [list(item) for item in draw],
+            "bundle_source": str(stats.get("source") or ""),
+            "bundle_note": str(stats.get("note") or ""),
+            "hidden_rows": int(stats.get("hidden", 0)),
+            "visible_rows": int(stats.get("visible", -1)),
             "material_rows": len(rows),
             "material_names": sorted(str(row.get("name", "")) for row in rows
                                      if isinstance(row, dict)),
@@ -2420,10 +2484,10 @@ class TestAsyncLoad(unittest.TestCase):
         window.open_path(_ASSET, wait_ms=LOAD_AWAIT_MS)
         ready = window.load_state()
         self.assertEqual(ready.get("phase"), "ready", ready)
-        graph = window.hierarchy_tab()
-        self.assertIsNotNone(graph)
-        good_nodes = int(graph.graph.node_count())
-        self.assertGreater(good_nodes, 1, good_nodes)
+        outline = window.hierarchy_tab()
+        self.assertIsNotNone(outline)
+        good_rows = int(outline.scene_stats()["rows"])
+        self.assertGreater(good_rows, 1, good_rows)
         truncated = self._truncated_asset()
         try:
             for label, target in (("missing", "C:/data/no_such_atreeviewer_asset.atree"),
@@ -2461,8 +2525,8 @@ class TestAsyncLoad(unittest.TestCase):
                     self.assertEqual(int(state.get("rejections")), rejections + 1, state)
                     self.assertTrue(line.startswith("load refused: "), (label, line))
                 # The loaded asset is untouched by a load that never finished.
-                self.assertEqual(int(window.hierarchy_tab().graph.node_count()),
-                                 good_nodes, label)
+                self.assertEqual(int(window.hierarchy_tab().scene_stats()["rows"]),
+                                 good_rows, label)
                 self.assertEqual(os.path.basename(str(state.get("loaded_path"))),
                                  os.path.basename(_ASSET), (label, state))
                 self.assertEqual(window.load_state().get("polling"), False, (label, state))
@@ -2508,8 +2572,8 @@ class TestAsyncLoad(unittest.TestCase):
         self.assertEqual(len(fallback), 1, new)
         self.assertTrue(fallback[0].isascii(), fallback[0])
         self.assertIn("loading synchronously", fallback[0], fallback[0])
-        self.assertIn("Hierarchy graph", window.tab_titles())
-        self.assertGreater(int(window.hierarchy_tab().graph.node_count()), 1, state)
+        self.assertIn("Hierarchy outliner", window.tab_titles())
+        self.assertGreater(int(window.hierarchy_tab().scene_stats()["rows"]), 1, state)
 
     def test_no_ui_side_decoder_is_reachable_from_a_load(self):
         """Section 5's other half: the UI asks, it never decodes.
@@ -2535,7 +2599,7 @@ class TestAsyncLoad(unittest.TestCase):
         self.assertGreaterEqual(int(done.get("polls") or 0), 1, done)
         self.assertEqual(proxy.load_calls, 0,
                          "the UI thread asked for the synchronous load command")
-        self.assertGreater(int(window.hierarchy_tab().graph.node_count()), 1, done)
+        self.assertGreater(int(window.hierarchy_tab().scene_stats()["rows"]), 1, done)
 
 
 class _NoSyncLoad(object):
@@ -4818,7 +4882,9 @@ _LOAD_SENTINEL = "forwarded_switch_probe.atree"
 #: launch that draws nothing, and since CONTRACT.md 10.22 a bare launch builds a device and
 #: presents a frame before the asset arrives -- so the clock ended the run while the worker was
 #: still decoding (measured standing alone with a 1200 ms window: ``load_phase running``,
-#: ``graph_nodes 0``).  The product's documented auto exit stays as the backstop at
+#: ``graph_nodes 0`` -- the retired graph panel's count, which this gate printed before
+#: ruling 10.36 replaced that tab with the outliner).  The product's documented auto exit
+#: stays as the backstop at
 #: ``app.AUTO_EXIT_MAX_MS`` (5000 ms; section 10.7 gives a GUI child 15 s), so the child still
 #: closes itself with nobody nudging it, but the report is taken when the state the gate asks
 #: about is true.  A load that settles -- the normal case -- closes sooner than any of those
@@ -4871,7 +4937,7 @@ def child_launch_switches(asset: str) -> int:
             print("load_phase", load.get("phase") or "none")
             print("load_error", (load.get("error") or "none")[:120])
             print("loaded_path", os.path.basename(str(snap.get("path") or "")) or "none")
-            print("graph_nodes", int((snap.get("graph") or {}).get("nodes") or 0))
+            print("outline_rows", int((snap.get("outline") or {}).get("rows") or 0))
             print("settle_polls", state["polls"])
             sys.stdout.flush()
             return closer()
@@ -5327,8 +5393,8 @@ class TestProcessExitCodes(unittest.TestCase):
             self.assertEqual(_probe_value(out, "load_phase"), "ready", out)
             self.assertEqual(_probe_value(out, "loaded_path"),
                              os.path.basename(_ASSET), out)
-            self.assertNotEqual(_probe_value(out, "graph_nodes"), "0",
-                                "the forwarded --load left an empty graph: %s" % out)
+            self.assertNotEqual(_probe_value(out, "outline_rows"), "0",
+                                "the forwarded --load left an empty outliner: %s" % out)
         else:  # pragma: no cover - the asset ships with the repository
             # Without an asset the value still has to reach the shell, and the shell
             # still has to report what it did with it.
@@ -5402,15 +5468,19 @@ VERBOSITY = 2
 #: children that never touch a GPU.  CONTRACT.md section 10.8 pays the two UI suites 11 s of the
 #: 45 s default run (the d1c86f9 re-cut, restated in 10.26 and binding since: core 4 s,
 #: render 4 s, ui 11 s, cli 20 s, static 3 s, steps 3 s; requirement 8.2's ceiling for the whole
-#: default run is 60 s).  ``test_ui_docks`` holds itself to 3.8 s of that -- the figure phase 12
-#: re-cut from its own 40 run distribution -- which leaves 7.2 s here, and the honest reading of
-#: the number below is that it can exceed that share: ``TIME_BUDGET_S`` plus a fully spent
+#: default run is 60 s).  ``test_ui_docks`` held itself to 3.8 s of that -- the figure phase 12
+#: re-cut from its own 40 run distribution -- which left 7.2 s here.  Ruling 10.36's outliner
+#: and camera flight cases take that file to 190 tests and a 4.6 s ceiling of its own, which
+#: leaves 6.4 s here, and the honest reading of the number below is that it can exceed that
+#: share: ``TIME_BUDGET_S`` plus a fully spent
 #: :data:`GPU_CHILD_ALLOWANCE_S` is 9.00 s.  The gap is not a licence.  It is paid for by the two
 #: module wall clocks also carrying interpreter start and the PySide6 import, which the child
 #: figures below do not count, and it is only reachable on a box whose canvas child ran 2.5 s
 #: over a bare launch; the runs on the record page put the whole ui group at 9.41 s of its 11 s
-#: slice with this suite at 6.5-7.2 s.  A run that needs the allowance *and* the base is a run
-#: that has to say so, the way :func:`_print_timing` already prints both halves.
+#: slice with this suite at 6.5-7.2 s, and the 10.36 delivery re-measures it at 9.58 s (5.55 s
+#: here plus 4.03 s for the docks file) with this suite at 7.15 s.  A run that needs the
+#: allowance *and* the base is a run that has to say so, the way :func:`_print_timing` already
+#: prints both halves.
 #: The phase 7 delivery measured 11.54 s + 3.48 s = 15.01 s on merged main, which is what the
 #: retired 16 s slice was cut against.
 TIME_BUDGET_S = 6.5
