@@ -357,7 +357,11 @@ QScrollBar::add-line, QScrollBar::sub-line {
 QScrollBar::add-page, QScrollBar::sub-page { background: {bg_alt}; }
 QAbstractScrollArea { border: 1px solid {border}; border-radius: 0; }
 """,
-    # ---- misc -------------------------------------------------------------
+    # ---- status bar -------------------------------------------------------
+    # ``QStatusBar`` parks a ``QSizeGrip`` in the window's bottom-right corner.  The grip is a
+    # plain QWidget child, so the global ``QWidget { background: ... }`` rule paints it as a
+    # white square on the black bar.  Transparent keeps the corner draggable and shows nothing:
+    # the style draws no glyph of its own here once the sheet owns the widget.
     """
 QStatusBar {
     background: {bg_dark};
@@ -367,6 +371,10 @@ QStatusBar {
 }
 QStatusBar::item { border: none; }
 QStatusBar QLabel { color: {accent}; background: transparent; }
+QStatusBar QSizeGrip { background: transparent; }
+""",
+    # ---- misc -------------------------------------------------------------
+    """
 QToolBar {
     background: {bg};
     border-bottom: 1px solid {border};
