@@ -59,8 +59,9 @@ from PySide6.QtWidgets import (
 
 from . import icons, status_text, theme
 from .facade import (
-    FallbackOrbitCamera, default_available_channels, facade_attempt, facade_call,
-    facade_probe, facade_value, frame_ms, frame_pixels,
+    FallbackOrbitCamera, box_numbers, camera_frame_box, default_available_channels,
+    facade_attempt, facade_call, facade_probe, facade_value, focus_camera, frame_ms,
+    frame_pixels,
 )
 from .status_overlay import StatusOverlay, MARGIN
 
@@ -78,6 +79,11 @@ FIRST_FRAME_ATTEMPTS = 8
 FIRST_FRAME_BUDGET_MS = 250.0
 #: Wheel delta for one notch, in the units ``OrbitCamera.zoom`` expects.
 WHEEL_UNIT = 120.0
+#: Pump ticks one outline camera flight is cut into (CONTRACT.md 10.35).  The pump runs at
+#: :data:`DEFAULT_PUMP_MS`, so twelve steps are ~192 ms: long enough to read as a move rather
+#: than a jump, short enough that the flight costs fewer frames than the drag that usually
+#: follows it.  Each step is one camera ask and one drawn frame, counted in ``flight_state()``.
+FLY_STEPS = 12
 #: Keyword CONTRACT.md 10.32 gives a frame door to say "draw this for the screen, do not
 #: measure it".  The interactive pump sends ``False``; :meth:`ViewportTab.last_pixels` is the
 #: only sender of ``True``, so an on-screen frame never enters the pixel statistics.
@@ -231,6 +237,15 @@ class ViewportTab(QWidget):
         # this tab has to move the camera object itself, None until probed.
         self._camera_path: Optional[str] = None
         self._switch_error = ""
+        # Camera flight (CONTRACT.md 10.35): ``{"from", "to", "step"}`` while one is running.
+        # The steps ride the pump instead of owning a timer, so the frame count this tab
+        # reports stays the single answer to "how many frames did the UI ask for".
+        self._flight: Optional[Dict[str, Any]] = None
+        self._flights = 0
+        self._flight_moves = 0
+        self._flight_stops = 0
+        self._flight_reason = ""
+        self._flight_note = ""
 
         # icons.make_combo is the app's combo box: it draws its own drop-down arrow, which
         # the stylesheet cannot do for it (CONTRACT.md 10.32).
@@ -293,6 +308,7 @@ class ViewportTab(QWidget):
         """
         self._facade = controller
         self._camera_path = None
+        self.cancel_flight("new session")
         # A new session brings its own frame source, so how frames reach the widget
         # has to be worked out again (and the old bitmap context dropped).
         if self._canvas is not None:
@@ -1049,7 +1065,7 @@ class ViewportTab(QWidget):
 
     # ------------------------------------------------------------- rendering
     def set_render_items(self, items: Sequence[Tuple[int, int, str]]) -> List[Any]:
-        """Accept the picker's ``(node, cluster, kind)`` triples."""
+        """Accept the outliner's ``(node, cluster, kind)`` triples."""
         self._items = [tuple(item) for item in items]
         self.overlay.set_item_count(len(self._items))
         self._items_dirty = True
@@ -1094,6 +1110,10 @@ class ViewportTab(QWidget):
 
     def _tick_body(self) -> None:
         """One pump tick, with the visibility gate already passed or bypassed."""
+        if self._flight is not None:
+            # Ask the camera to move first: the frame drawn below is the keyframe, and
+            # drawing the pose the flight left behind would show one step late.
+            self._advance_flight()
         if (self._needs_render or self._items_dirty or self._camera_dirty()
                 or not self._idle_stop or self._frame_debt):
             # Requirement 4.4: turning the idle stop off means keep rendering, not
@@ -1899,6 +1919,9 @@ class ViewportTab(QWidget):
         return self._resolve_camera_path()
 
     def _drive(self, action: str, values: Sequence[float]) -> None:
+        # Manual camera input wins over a flight: twelve automated keyframes that fight one
+        # drag read as the viewport ignoring the mouse.
+        self.cancel_flight("camera input")
         path = self._resolve_camera_path()
         if path == "drive":
             try:
@@ -1952,6 +1975,97 @@ class ViewportTab(QWidget):
 
     def orbit(self, dx: float, dy: float) -> None:
         self._drive("orbit", (dx, dy))
+
+    # ---------------------------------------------------------- camera flight
+    def fly_to_bounds(self, bounds: Any, reason: str = "") -> bool:
+        """Glide the camera until it frames ``bounds``, instead of teleporting it.
+
+        The flight is a list of *boxes*, not a list of camera writes: every keyframe goes
+        back through the session's ``camera focus`` door, so the framing rule and the depth
+        range stay with the controller and a flight into a twig does not arrive with the twig
+        clipped away (CONTRACT.md 9.1.2, 10.35).  The first box is the one the camera
+        currently frames, which is why an in flight retarget starts from the picture on
+        screen rather than from the box the previous step asked for.
+
+        ``True`` means a flight was scheduled, or the box was already framed and one step was
+        applied at once.  A session with no camera door at all is refused, and the caller
+        keeps its status line.
+        """
+        if self._disposed:
+            return False
+        flat = box_numbers(bounds)
+        if len(flat) != 6:
+            self._flight_note = "fly refused: the node has no bounds box"
+            return False
+        goal = [flat[:3], flat[3:]]
+        self._flights += 1
+        self._flight_reason = str(reason or "")
+        start = camera_frame_box(self._facade)
+        if start is None or start == goal:
+            # No way to say where the view is: there is nothing to interpolate between.
+            self._flight = None
+            return self._apply_flight_box(goal)
+        self._flight = {"from": start, "to": goal, "step": 0}
+        self.mark_dirty()
+        return True
+
+    def cancel_flight(self, reason: str = "") -> bool:
+        """Drop a running flight.  True when there was one to drop."""
+        if self._flight is None:
+            return False
+        self._flight = None
+        self._flight_stops += 1
+        if reason:
+            self._flight_note = "flight stopped: {0}".format(reason)
+        return True
+
+    def _apply_flight_box(self, box: Sequence[Sequence[float]]) -> bool:
+        """Frame one keyframe box.  The session first, this tab's own camera second."""
+        moved, note = focus_camera(self._facade, box)
+        if not moved:
+            # A session with no camera to drive (a fake, or a bridge that refuses the verb)
+            # still has the camera this tab draws with, and moving that one is what the tab
+            # already does for ``fit_to_bounds``.
+            fitter = getattr(self._camera, "fit", None)
+            if not callable(fitter):
+                self._flight_note = note or "no camera could frame the box"
+                return False
+            try:
+                try:
+                    fitter(list(box[0]), list(box[1]))
+                except TypeError:
+                    fitter(box)
+            except Exception as exc:
+                self._flight_note = "{0}; fit refused ({1})".format(note, type(exc).__name__)
+                return False
+        self._flight_moves += 1
+        self.mark_dirty()
+        return True
+
+    def _advance_flight(self) -> bool:
+        """Take one keyframe of the running flight.  True while steps remain."""
+        flight = self._flight
+        if flight is None:
+            return False
+        step = int(flight.get("step", 0)) + 1
+        self._apply_flight_box(_flight_box(flight["from"], flight["to"], step))
+        if step >= FLY_STEPS:
+            self._flight = None
+            return False
+        flight["step"] = step
+        return True
+
+    def flight_state(self) -> Dict[str, Any]:
+        """Flight counters, so "the outline moved the camera" is a number (10.20 counting)."""
+        return {
+            "flights": self._flights,
+            "running": self._flight is not None,
+            "steps": FLY_STEPS,
+            "moves": self._flight_moves,
+            "stopped": self._flight_stops,
+            "reason": self._flight_reason,
+            "note": self._flight_note,
+        }
 
     def pan(self, dx: float, dy: float) -> None:
         self._drive("pan", (dx, dy))
@@ -2075,6 +2189,7 @@ class ViewportTab(QWidget):
             return
         self._disposed = True
         self._pump.stop_pump()
+        self.cancel_flight("the viewport closed")
         if self._frame_debt:
             # A tab that is going away is no longer owed a frame: settling the debt here
             # keeps a late tick from asking a released canvas for one (CONTRACT.md 10.20).
@@ -2218,6 +2333,9 @@ class ViewportTab(QWidget):
             "overlay": self.overlay.values(),
             "switches": self.switch_state(),
             "idle_stop": self._idle_stop,
+            # Camera flight evidence (CONTRACT.md 10.35): how many flights this tab started,
+            # how many keyframes it moved through and whether one is running right now.
+            "flight": self.flight_state(),
             # Frame evidence, so a test can assert a real frame instead of reading
             # an error string: which entry point drew it and what came back.
             "frame_source": self._frame_source,
@@ -2235,6 +2353,36 @@ class ViewportTab(QWidget):
             "released": list(self._released),
             "disposed": self._disposed,
         }
+
+
+def _ease(fraction: float) -> float:
+    """Smoothstep of ``fraction``: the flight neither starts nor lands at full speed."""
+    point = min(max(float(fraction), 0.0), 1.0)
+    return point * point * (3.0 - 2.0 * point)
+
+
+def _flight_box(start: Sequence[Sequence[float]], goal: Sequence[Sequence[float]],
+                step: int, steps: int = FLY_STEPS) -> List[List[float]]:
+    """The box of keyframe ``step`` between two boxes, corners interpolated per axis.
+
+    Interpolating the *box* is what keeps the move readable: both corners travel together, so
+    the camera dollies in rather than sliding the target away from the frame.  The last step
+    returns ``goal`` untouched, so a flight always ends on the box that was asked for and not
+    on a rounding of it.
+    """
+    span = float(max(1, int(steps)))
+    ease = _ease(float(step) / span)
+    if ease >= 1.0:
+        return [[float(goal[corner][axis]) for axis in range(3)] for corner in range(2)]
+    out: List[List[float]] = []
+    for corner in range(2):
+        row = []
+        for axis in range(3):
+            here = float(start[corner][axis])
+            there = float(goal[corner][axis])
+            row.append(here + (there - here) * ease)
+        out.append(row)
+    return out
 
 
 def _error_text(result: Any) -> str:

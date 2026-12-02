@@ -231,9 +231,10 @@ REQUIREMENT_MAP: tuple = (
     {
         "req": "4.2",
         "statement": "selecting nodes draws them, and a selection that overflows device memory is stated and survived, not crashed",
-        "commands": ("select", "render", "stats"),
+        "commands": ("select", "node", "render", "stats"),
         "tests": (
             "RealAssetTest.test_selection_of_real_nodes_renders",
+            "NodeVisibilityTest.test_a_hidden_node_leaves_the_frame_and_cannot_be_picked",
             "test_cli_vram_pressure.TightBudgetPressureTest.test_crossing_the_budget_evicts_and_reports_it",
             "test_cli_vram_pressure.TightBudgetPressureTest.test_the_session_still_answers_after_the_pressure",
             "test_cli_vram_pressure.FullSelectionPressureTest.test_selecting_every_node_states_its_limit_and_the_session_recovers",
@@ -406,10 +407,10 @@ REQUIREMENT_GAPS: dict = {
 REQUIREMENT_FRAMES: dict = {
     "1": ("01_empty_window", "01_empty_viewport"),
     "2": ("02_loaded_window", "02_viewport_after_load"),
-    "3.1": ("02_hierarchy_tab",),
+    "3.1": ("02_hierarchy_outliner",),
     "3.2": ("04_representation_list", "04_representation_switched"),
-    "4.1": ("02_hierarchy_tab", "02b_selected_node_keeps_its_name"),
-    "4.2": ("03_selection_single", "03_selection_multi"),
+    "4.1": ("02_hierarchy_outliner", "02b_outline_row_text"),
+    "4.2": ("03_selection_single", "03_selection_multi", "03_outline_hidden"),
     "4.3": ("01_empty_viewport", "01_empty_viewport_gradient_*"),
     "4.4": ("05_default_channel_hud", "08_idle_stopped"),
     "4.5": ("gap", "the debug overlay has no acceptance step of its own on main: step_channels and step_materials never toggle a layer, so the overlay is proven by tests/test_render_debug.RealAssetOverlayTest pixel diffs and by the CLI debug verb instead"),
@@ -716,6 +717,7 @@ class CliSessionCase(unittest.TestCase):
         "material 0 clear_map bc",
         "material 0 clear_map normal",
         "material 0 alpha_clip 0.333",
+        "node show all",
         "select",
     )
 
@@ -789,9 +791,12 @@ class GrammarErrorTest(CliSessionCase):
             ("representations 999999", "out of range"),
             ("channel uv7", "unknown channel"),
             ("channel nonexistent", "unknown channel"),
-            ("camera twist 1 2", "expected fit|orbit|pan|zoom"),
+            ("camera twist 1 2", "expected fit|focus|orbit|pan|zoom"),
             ("camera orbit", "needs 2"),
             ("camera orbit a b", "must be numbers"),
+            ("node nonsense", "expected hide|show|hidden"),
+            ("node hide", "needs a node index"),
+            ("node hide 999999", "out of range"),
             ("render 0 0", "out of range"),
             ("layout diagonal", "unknown layout"),
             ("tab new nonsense", "unknown tab kind"),
@@ -862,7 +867,11 @@ class SyntheticSessionTest(CliSessionCase):
             "camera orbit 12 -6",
             "camera pan 2 1",
             "camera zoom 0.4",
+            "camera focus -1 -1 -1 1 1 1",
             "render 64 64",
+            "node hide 2",
+            "node hidden",
+            "node show 2",
             "material list",
             "material 0 alpha_clip 0.5",
             "tab new hierarchy side",
@@ -997,6 +1006,76 @@ class SyntheticSessionTest(CliSessionCase):
         kept = self.ok("pick", "bare pick keeps the stored choice")
         self.assertEqual(kept["cluster"], multi[0]["cluster"])
         self.assertFalse(kept["changed"])
+
+
+class NodeVisibilityTest(CliSessionCase):
+    """Ruling 10.32 constraint 4, given a CLI surface by ruling 10.35.
+
+    The outliner's eye glyph is a thin shell over ``node``, so the promise the tab makes --
+    hidden means not drawn and not pickable, a branch goes with its root, and the undo is
+    granular -- has to hold on the session itself, with the real reader and the real
+    renderer answering.  A count in the reply is not evidence; the frame is.
+    """
+
+    def test_a_hidden_node_leaves_the_frame_and_cannot_be_picked(self):
+        self.fresh()
+        state = self.ok("node hidden", "the state read")
+        self.assertEqual(state["hidden"], [], state)
+        self.assertEqual(state["effective"], [], state)
+        self.assertEqual(state["hidden_count"], 0, state)
+        self.ok("select 2 3 4", "select the three leaves")
+        before = self.ok("render 64 64", "frame with three leaves")
+        self.assertEqual(before["items"], 3, before)
+        hidden = self.ok("node hide 2", "hide one leaf")
+        self.assertEqual(hidden["action"], "hide", hidden)
+        self.assertEqual(hidden["changed"], [2], hidden)
+        self.assertEqual(hidden["hidden"], [2], hidden)
+        self.assertEqual(hidden["hidden_count"], 1, hidden)
+        self.assertEqual(hidden["effective_count"], 1, hidden)
+        # The frame loses it: the item count is the evidence, not a flag in a dict.
+        after = self.ok("render 64 64", "frame after the hide")
+        self.assertEqual(after["items"], 2, after)
+        # Not pickable, and the refusal names the door back rather than saying "no".
+        select = harness.assert_failed(self.send("select 2"), "hidden", "select a hidden node")
+        self.assertIn("node show 2", select)
+        pick = harness.assert_failed(self.send("pick 2 0"), "hidden", "pick a hidden node")
+        self.assertIn("node show 2", pick)
+        # ``nodes`` carries the derived state, so a script sees the cascade instead of
+        # re-deriving it, and a hidden row still answers for its node rather than raising.
+        row = [n for n in self.ok("nodes 8", "nodes")["items"] if n["node"] == 2][0]
+        self.assertTrue(row["hidden"], row)
+        shown = self.ok("node show 2", "show it again")
+        self.assertEqual(shown["hidden"], [], shown)
+        self.assertEqual(self.ok("select 2 3 4", "reselect")["selected"], [2, 3, 4])
+        self.assertEqual(self.ok("render 64 64", "frame restored")["items"], 3)
+
+    def test_hiding_a_branch_cascades_and_the_undo_is_granular(self):
+        self.fresh()
+        self.ok("select 1 2 3 4", "select the whole branch")
+        hidden = self.ok("node hide 1", "hide an internal node")
+        # Only the named row is recorded; the descendants are off through the cascade, which
+        # is why the two counts differ and why an undo can never resurrect a row on a guess.
+        self.assertEqual(hidden["hidden"], [1], hidden)
+        self.assertEqual(hidden["hidden_count"], 1, hidden)
+        self.assertEqual(hidden["effective_count"], 3, hidden)
+        self.assertEqual(hidden["dropped_from_selection"], [1, 2, 3], hidden)
+        self.assertEqual(hidden["selected"], [4], hidden)
+        self.assertEqual(self.ok("node hidden", "state")["effective"], [1, 2, 3])
+        self.assertEqual(self.ok("render 64 64", "one branch off")["items"], 1)
+        # A twig hidden on its own stays hidden when the branch is released.
+        self.ok("node hide 3", "hide one twig explicitly as well")
+        released = self.ok("node show 1", "release the branch")
+        self.assertEqual(released["hidden"], [3], released)
+        self.assertEqual(released["effective_count"], 1, released)
+        # ``subtree`` writes the branch explicitly, so the undo can name the branch at all.
+        widened = self.ok("node hide 1 subtree", "hide the branch explicitly")
+        self.assertEqual(widened["subtree"], True, widened)
+        self.assertEqual(widened["hidden"], [1, 2, 3], widened)
+        self.assertEqual(widened["changed"], [1, 2], widened)
+        everything = self.ok("node show all", "the toolbar's show-all button")
+        self.assertEqual(everything["action"], "show all", everything)
+        self.assertEqual(everything["hidden"], [], everything)
+        self.assertEqual(self.ok("node hidden", "clean again")["hidden"], [])
 
 
 class PristineSessionTest(CliSessionCase):

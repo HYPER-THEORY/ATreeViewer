@@ -127,6 +127,7 @@ FROZEN_DATA_REFUSALS = (
     "info",
     "material",
     "nodes",
+    "node",
     "pick",
     "representations",
     "select",

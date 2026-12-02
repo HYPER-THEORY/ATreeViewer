@@ -91,6 +91,8 @@ DATA_LINES = (
     "describe",
     "describe 0",
     "nodes",
+    "node hidden",
+    "node hide 0",
     "representations 0",
     "select 0",
     "unselect 0",

@@ -42,13 +42,12 @@ from PySide6.QtWidgets import (
 from .dock_manager import DockManager, LAYOUT_MODES, ascii_slug
 from .facade import (
     FakeController, assets_dir, async_load_pending, await_async_load,
-    boundary_shape_note, controller_target, facade_call, representation_items,
-    reset_boundary_shape_note, start_async_load, supports_async_load,
-    wrap_controller,
+    boundary_shape_note, controller_target, facade_call,
+    render_triples, reset_boundary_shape_note, start_async_load,
+    supports_async_load, wrap_controller,
 )
-from .hierarchy_graph import HierarchyGraphTab
+from .hierarchy_outline import HierarchyOutlineTab
 from .material_editor import MaterialEditorTab
-from .representation_picker import RepresentationPicker
 from . import status_text
 from .viewport_tab import ViewportTab
 
@@ -59,7 +58,7 @@ DEFAULT_HEIGHT = 800
 
 #: Tab kind -> (default title, menu label).
 TAB_KINDS = {
-    "hierarchy": ("Hierarchy", "Hierarchy graph"),
+    "hierarchy": ("Hierarchy", "Hierarchy outliner"),
     "viewport": ("Viewport", "3D viewport"),
     "material": ("Materials", "Material editor"),
 }
@@ -122,13 +121,11 @@ class MainWindow(QMainWindow):
         self._layout_restored = False
         self._restore_layout = bool(restore_layout)
         self._tabs: Dict[str, str] = {}       # kind -> tab id (single per kind)
-        self._graph: Optional[HierarchyGraphTab] = None
+        self._outline: Optional[HierarchyOutlineTab] = None
         self._viewport: Optional[ViewportTab] = None
         self._materials: Optional[MaterialEditorTab] = None
-        self._picker: Optional[RepresentationPicker] = None
         self._injected_renderer: Any = None
         self._injected_camera: Any = None
-        self._popup = None
 
         self.setWindowTitle(title)
         self.setObjectName("ATreeViewerMainWindow")
@@ -433,7 +430,7 @@ class MainWindow(QMainWindow):
         if wrapped is None or wrapped is self._controller:
             return
         self._controller = wrapped
-        for widget in (self._graph, self._viewport, self._materials, self._picker):
+        for widget in (self._outline, self._viewport, self._materials):
             if widget is not None:
                 binder = getattr(widget, "set_controller", None)
                 if callable(binder):
@@ -498,9 +495,9 @@ class MainWindow(QMainWindow):
             return self._ensure_materials()
         raise ValueError(kind)
 
-    def _ensure_hierarchy(self) -> HierarchyGraphTab:
-        if self._graph is not None:
-            return self._graph
+    def _ensure_hierarchy(self) -> HierarchyOutlineTab:
+        if self._outline is not None:
+            return self._outline
         # Panels are built parentless and mounted by the tab code, which reparents
         # them into the window's own tree.  They must not be constructed with
         # ``parent=self``: a parented panel that a path builds without ever mounting
@@ -508,10 +505,18 @@ class MainWindow(QMainWindow):
         # and paints over its content as soon as the window is shown.  A parentless
         # widget is a top level window to Qt, so the ones that never get a tab are
         # released explicitly in :meth:`_release_widgets`.
-        tab = HierarchyGraphTab(controller=self._controller)
-        tab.graph.selection_changed.connect(self._on_graph_selection)
+        tab = HierarchyOutlineTab(controller=self._controller)
+        tab.selection_changed.connect(self._on_outline_selection)
+        tab.focus_requested.connect(self._on_outline_focus)
+        tab.visibility_changed.connect(self._on_outline_draw_list)
+        tab.draw_list_changed.connect(self._on_outline_draw_list)
         tab.node_activated.connect(self._on_node_activated)
-        self._graph = tab
+        # Every refusal, degraded bundle and capped subtree is reported here rather than
+        # silently shrinking the tree, which is what the ruling asked for.
+        tab.status_message.connect(self.report_status)
+        self._outline = tab
+        # The tab built its rows inside its own constructor, before the slot above existed.
+        tab.reannounce()
         return tab
 
     def _ensure_viewport(self) -> ViewportTab:
@@ -570,18 +575,8 @@ class MainWindow(QMainWindow):
         self._materials = tab
         return tab
 
-    def _ensure_picker(self) -> RepresentationPicker:
-        if self._picker is not None:
-            return self._picker
-        picker = RepresentationPicker(controller=self._controller)
-        picker.changed.connect(self._on_picker_changed)
-        self._picker = picker
-        if self._graph is not None:
-            self._graph.set_picker(picker)
-        return picker
-
-    def hierarchy_tab(self) -> Optional[HierarchyGraphTab]:
-        return self._graph
+    def hierarchy_tab(self) -> Optional[HierarchyOutlineTab]:
+        return self._outline
 
     def viewport_tab(self) -> Optional[ViewportTab]:
         return self._viewport
@@ -589,8 +584,9 @@ class MainWindow(QMainWindow):
     def material_tab(self) -> Optional[MaterialEditorTab]:
         return self._materials
 
-    def picker(self) -> RepresentationPicker:
-        return self._ensure_picker()
+    def outline_tab(self) -> Optional[HierarchyOutlineTab]:
+        """``hierarchy_tab`` under the name that matches what the panel now is."""
+        return self._ensure_hierarchy()
 
     def tab_titles(self) -> List[str]:
         return self.docks.tab_titles()
@@ -602,8 +598,6 @@ class MainWindow(QMainWindow):
         for kind, known in list(self._tabs.items()):
             if known == tab_id:
                 self._tabs.pop(kind, None)
-        if tab_id == "picker":
-            return False
         return self.docks.close_tab(tab_id)
 
     def set_layout_mode(self, mode: str) -> str:
@@ -902,7 +896,6 @@ class MainWindow(QMainWindow):
         self.add_tab("viewport", TAB_KINDS["viewport"][1])
         if self._materials is None and self._has_materials():
             self.add_tab("material", TAB_KINDS["material"][1])
-        self._ensure_picker()
         if self._restore_layout and not self._layout_restored:
             self._layout_restored = True
             self.docks.restore()
@@ -931,8 +924,8 @@ class MainWindow(QMainWindow):
             return False
 
     def _refresh_after_load(self, summary: Dict[str, Any]) -> None:
-        if self._graph is not None:
-            self._graph.rebuild()
+        if self._outline is not None:
+            self._outline.rebuild()
         if self._viewport is not None:
             self._viewport.set_controller(self._controller)
             flags = {
@@ -960,15 +953,15 @@ class MainWindow(QMainWindow):
     def _select_root_by_default(self) -> None:
         """Select the first node of a fresh asset so it renders without a click.
 
-        The representation itself is never decided here: the picker asks the
-        controller for its default (CONTRACT.md section 9.5), this only supplies
-        the node id.
+        The representation itself is never decided here: the session answers for its
+        default (CONTRACT.md section 9.5) and the outliner row badge is the only place
+        a user changes it, so this supplies the node id and nothing else.
         """
-        if self._graph is None or self.selected_nodes:
+        if self._outline is None or self.selected_nodes:
             return
         node_ids = facade_call(self._controller, ("node_ids", "nodes")) or []
         root = int(node_ids[0]) if node_ids else 0
-        self._graph.set_selected_nodes([root])
+        self._outline.set_selected_nodes([root])
 
     def _update_status(self) -> None:
         stats = facade_call(self._controller, ("stats", "summary"), ) or {}
@@ -1025,56 +1018,44 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------- selection
     @property
     def selected_nodes(self) -> List[int]:
-        return self._graph.selected_nodes() if self._graph is not None else []
+        return self._outline.selected_nodes() if self._outline is not None else []
 
     def set_selected_nodes(self, nodes: Sequence[int]) -> List[int]:
-        if self._graph is None:
+        if self._outline is None:
             self._ensure_hierarchy()
-        return self._graph.set_selected_nodes(nodes)
+        return self._outline.set_selected_nodes(nodes)
 
-    def _on_graph_selection(self, nodes: List[int]) -> None:
-        picker = self._ensure_picker()
-        focus = nodes[-1] if nodes else None
-        picker.set_nodes(nodes, focus=focus)
-        self._maybe_show_popup(nodes)
+    def _on_outline_selection(self, nodes: List[int]) -> None:
+        """Forward the selection and re-read what the viewport should draw.
+
+        The outliner has already written the selection to the session before this signal
+        arrives (:meth:`HierarchyOutline._push_to_session`), and the session answers for the
+        draw list of the *selected* nodes, so a click changes the frame -- which is the same
+        chain the retired picker produced from its own copy of the rule.
+        """
         self.selection_changed.emit(list(nodes))
+        self._push_selection()
         self._update_status()
 
-    def _maybe_show_popup(self, nodes: Sequence[int]) -> None:
-        """Anchored dropdown for the focused node when it has several reps."""
-        if not nodes or self._graph is None or self._picker is None:
-            return
-        node = int(nodes[-1])
-        # Rows come from the facade helper, never raw: CONTRACT.md section 10.1
-        # freezes a dict shape, and a controller that answers with a sequence would
-        # otherwise raise "no attribute 'get'" inside a selection handler.
-        reps = representation_items(self._controller, node)
-        if len(reps) < 2:
-            return
-        rect = self._graph.graph.node_view_rect(node)
-        if rect is None:
-            return
-        current = self._picker.current_choice(node)
-        index = 0
-        if current is not None:
-            for position, rep in enumerate(reps):
-                if rep.get("cluster") == current.get("cluster"):
-                    index = position
-                    break
-        popup = self._ensure_popup()
-        popup.show_for(node, reps, index, rect, host=self._graph.graph.viewport())
+    def _on_outline_focus(self, payload: Dict[str, Any]) -> None:
+        """Fly the viewport camera to the box the outliner asked to locate (ruling 10.35).
 
-    def _ensure_popup(self):
-        from .representation_picker import RepresentationPopup
-        if getattr(self, "_popup", None) is None:
-            self._popup = RepresentationPopup(self)
-            self._popup.chosen.connect(
-                lambda node, index: self.picker().choose(node, index))
-        return self._popup
+        The outliner never touches the camera: it names a box and this is the one place
+        allowed to hand it to the viewport, which keeps the framing rule with the session.
+        A flight the viewport could not start is a status line, not a silent no-op.
+        """
+        tab = self._viewport
+        bounds = payload.get("bounds") if isinstance(payload, dict) else None
+        if tab is None or not bounds:
+            return
+        reason = str(payload.get("reason") or "")
+        if not tab.fly_to_bounds(bounds, reason):
+            note = str(tab.flight_state().get("note") or "")
+            self.report_status(note or "the viewport refused the camera flight")
 
-    def _on_picker_changed(self, pairs: List[Any]) -> None:
-        if self._viewport is not None:
-            self._viewport.set_render_items(pairs)
+    def _on_outline_draw_list(self, _payload: Any = None) -> None:
+        """Re-read the draw list after a visibility toggle or a representation choice."""
+        self._push_selection()
         self._update_status()
 
     def _on_node_activated(self, node: int) -> None:
@@ -1082,10 +1063,19 @@ class MainWindow(QMainWindow):
             self._viewport.mark_dirty()
 
     def _push_selection(self) -> None:
-        picker = self._ensure_picker()
-        picker.set_nodes(self.selected_nodes)
-        if self._viewport is not None:
-            self._viewport.set_render_items(picker.render_list())
+        """Hand the viewport the triples the session says to draw.
+
+        The retired picker assembled this list from its own copy of the representation
+        rule, which section 10.2 forbids in the UI: the draw list is read back from the
+        session, so it also works with the outliner tab closed and hiding a node needs no
+        filter here because the controller already left it out.
+        """
+        if self._viewport is None:
+            return
+        items, note = render_triples(self._controller)
+        if note:
+            self.report_status("draw list: {0}".format(note))
+        self._viewport.set_render_items(items)
 
     # ------------------------------------------------------------- injection
     def set_renderer(self, renderer: Any) -> Any:
@@ -1278,7 +1268,7 @@ class MainWindow(QMainWindow):
             self._load_state["elapsed_ms"] = self._load_elapsed_ms()
         self._stop_load_timer()
         self.docks.persist()
-        for widget in (self._viewport, self._materials, self._graph, self._picker):
+        for widget in (self._viewport, self._materials, self._outline):
             self._dispose_widget(widget)
             self._release_unmounted(widget)
 
@@ -1332,7 +1322,7 @@ class MainWindow(QMainWindow):
         already treats ``None`` as "no viewport tab".
         """
         kind = str(tab_id).split(":", 1)[0]
-        cached = {"viewport": "_viewport", "hierarchy": "_graph",
+        cached = {"viewport": "_viewport", "hierarchy": "_outline",
                   "material": "_materials"}.get(kind)
         if cached is not None and getattr(self, cached, None) is content:
             setattr(self, cached, None)
@@ -1409,7 +1399,7 @@ class MainWindow(QMainWindow):
             "render_items": (self._viewport.render_items()
                              if self._viewport else []),
             "viewport": self._viewport.snapshot() if self._viewport else {},
-            "graph": self._graph.scene_stats() if self._graph else {},
+            "outline": self._outline.scene_stats() if self._outline else {},
             "render_menu": self.render_menu_state(),
             "status": self.status_messages(),
             "error": self._last_error,

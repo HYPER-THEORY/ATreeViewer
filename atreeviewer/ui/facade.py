@@ -506,7 +506,7 @@ def representation_items(facade: Any, node: int) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = [dict(row) for row in rows if isinstance(row, dict)]
     if rows and not out:
         # Every row was dropped: the list crossed as sequences, not dicts.  Saying so
-        # is the whole point of the note, otherwise the picker just looks empty.
+        # is the whole point of the note, otherwise the badge menu just looks empty.
         boundary_shape_note(
             "CONTRACT 10.1: representations(%d) returned %d %s rows, not dicts"
             % (int(node), len(rows), type(rows[0]).__name__))
@@ -588,6 +588,622 @@ def first_of(mapping: Dict[str, Any], names: Sequence[str], default: Any = None)
         if name in mapping:
             return mapping[name]
     return default
+
+
+# ---------------------------------------------------------------------------
+# hierarchy bundle (CONTRACT.md ruling 10.35)
+# ---------------------------------------------------------------------------
+
+#: Every key :func:`hierarchy_bundle` answers with.  The outline may not paint a value it
+#: cannot name from this list, so a degraded bundle keeps every key and empties the values
+#: instead of dropping them: a view then disables that column rather than guessing.
+HIERARCHY_BUNDLE_KEYS = (
+    "source",
+    "note",
+    "rows",
+    "node",
+    "row_of",
+    "parent",
+    "depth",
+    "children",
+    "leaf",
+    "subtree_size",
+    "rep_kind",
+    "rep_cluster",
+    "clusters_own",
+    "triangles_own",
+    "triangles_subtree",
+    "voxels_own",
+    "elements_own",
+    "material",
+    "material_count",
+    "material_names",
+    "bounds_min",
+    "bounds_max",
+)
+
+
+def _plain_list(value: Any) -> List[Any]:
+    """A numpy array, list, tuple or scalar as a plain python list.
+
+    No module under ``atreeviewer/ui`` imports numpy, and this bundle is the one place
+    the row arrays have to cross into the view, so the conversion goes through the
+    array's own ``tolist``: one C level call per column, never a per element read.
+    """
+    if value is None:
+        return []
+    tolist = getattr(value, "tolist", None)
+    if callable(tolist):
+        try:
+            return list(tolist())
+        except Exception:
+            return []
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return [value]
+
+
+def _empty_bundle(source: str = "none", note: str = "") -> Dict[str, Any]:
+    bundle: Dict[str, Any] = {key: [] for key in HIERARCHY_BUNDLE_KEYS}
+    bundle["source"] = source
+    bundle["note"] = note
+    bundle["rows"] = 0
+    return bundle
+
+
+def _bundle_materials(projection: Any, resource: Any, rows: int, cluster_total: int) -> Tuple[List[int], List[int], List[str]]:
+    """First material index and material range count per row, plus the asset's names.
+
+    The gather runs on the arrays dev1 already built, so a material chip per row costs no
+    per node Python call.  A row whose cluster names nothing outside the tables reads -1,
+    which the delegate paints as "no material known" rather than as material zero.
+    """
+    names = [str(name) for name in _plain_list(getattr(resource, "material_names", None))]
+    clusters = getattr(resource, "clusters", None)
+    ranges = getattr(resource, "material_ranges", None)
+    rep = getattr(projection, "rep_cluster", None)
+    if clusters is None or ranges is None or rep is None or rows <= 0:
+        return [-1] * rows, [0] * rows, names
+    try:
+        range_total = int(ranges.shape[0])
+        safe = rep.clip(0, max(0, cluster_total - 1))
+        first = clusters["first_material_range"][safe]
+        count = clusters["num_material_ranges"][safe]
+        picks = first.clip(0, max(0, range_total - 1))
+        ids = _plain_list(ranges["material_index"][picks])
+        firsts = _plain_list(first)
+        counts = _plain_list(count)
+        owned = _plain_list(rep)
+    except Exception:
+        return [-1] * rows, [0] * rows, names
+    indices: List[int] = []
+    tallies: List[int] = []
+    for row in range(rows):
+        try:
+            has_cluster = int(owned[row]) < cluster_total
+            has_range = bool(has_cluster and int(counts[row]) > 0 and int(firsts[row]) < range_total)
+        except Exception:
+            has_range = False
+        value = int(ids[row]) if has_range and row < len(ids) else -1
+        if names and value >= len(names):
+            value = -1
+        indices.append(value)
+        tallies.append(int(counts[row]) if has_range else 0)
+    return indices, tallies, names
+
+
+def _bundle_from_projection(projection: Any, resource: Any) -> Optional[Dict[str, Any]]:
+    """Row lists straight off dev1's ``HierarchyProjection``, or None when it is unusable."""
+    if projection is None:
+        return None
+    try:
+        rows = int(getattr(projection, "row_count", 0) or 0)
+    except Exception:
+        return None
+    if rows <= 0:
+        return None
+    node_at_row = _plain_list(getattr(projection, "node_at_row", None))
+    parent_row = _plain_list(getattr(projection, "parent_row", None))
+    depth = _plain_list(getattr(projection, "depth", None))
+    leaf = _plain_list(getattr(projection, "leaf", None))
+    subtree_size = _plain_list(getattr(projection, "subtree_size", None))
+    indptr = _plain_list(getattr(projection, "child_indptr", None))
+    child_rows = _plain_list(getattr(projection, "child_rows", None))
+    rep_cluster = _plain_list(getattr(projection, "rep_cluster", None))
+    if len(node_at_row) != rows or len(parent_row) != rows or len(indptr) < rows + 1:
+        return None
+
+    cluster_total = 0
+    clusters = getattr(resource, "clusters", None)
+    try:
+        cluster_total = int(clusters.shape[0]) if clusters is not None else 0
+    except Exception:
+        cluster_total = 0
+
+    bundle = _empty_bundle("projection")
+    bundle["rows"] = rows
+    bundle["node"] = [int(v) for v in node_at_row]
+    bundle["parent"] = [int(v) if int(v) < rows else -1 for v in parent_row]
+    bundle["depth"] = [int(v) for v in depth[:rows]] + [0] * max(0, rows - len(depth))
+    bundle["leaf"] = [bool(v) for v in leaf[:rows]] + [True] * max(0, rows - len(leaf))
+    bundle["subtree_size"] = [int(v) for v in subtree_size[:rows]] + [1] * max(0, rows - len(subtree_size))
+    kids: List[List[int]] = []
+    for row in range(rows):
+        start = int(indptr[row])
+        stop = int(indptr[row + 1])
+        kids.append([int(v) for v in child_rows[start:stop] if int(v) < rows])
+    bundle["children"] = kids
+    row_of = [-1] * (max(bundle["node"]) + 1 if bundle["node"] else 0)
+    for row, node in enumerate(bundle["node"]):
+        row_of[node] = row
+    bundle["row_of"] = row_of
+    bundle["rep_cluster"] = [
+        int(v) if int(v) < cluster_total else -1 for v in rep_cluster[:rows]
+    ] + [-1] * max(0, rows - len(rep_cluster))
+    naming = getattr(projection, "rep_kind_name", None)
+    kinds: List[Optional[str]] = []
+    for row in range(rows):
+        kind = None
+        if callable(naming):
+            try:
+                kind = naming(row)
+            except Exception:
+                kind = None
+        kinds.append(None if kind is None else str(kind))
+    bundle["rep_kind"] = kinds
+    for key in ("clusters_own", "triangles_own", "triangles_subtree", "voxels_own", "elements_own"):
+        bundle[key] = [int(v) for v in _plain_list(getattr(projection, key, None))[:rows]]
+    indices, tallies, names = _bundle_materials(projection, resource, rows, cluster_total)
+    bundle["material"] = indices
+    bundle["material_count"] = tallies
+    bundle["material_names"] = names
+    nodes_arr = getattr(resource, "nodes", None)
+    order = getattr(projection, "node_at_row", None)
+    if nodes_arr is not None and order is not None:
+        try:
+            bundle["bounds_min"] = [list(v) for v in _plain_list(nodes_arr["bounds_min"][order])]
+            bundle["bounds_max"] = [list(v) for v in _plain_list(nodes_arr["bounds_max"][order])]
+        except Exception:
+            bundle["note"] = "the node table has no bounds columns, so the outline cannot fly the camera to one row"
+    return bundle
+
+
+def _bundle_from_rows(facade: Any) -> Dict[str, Any]:
+    """Degraded bundle: one ``node_info`` per node, for a facade with no bulk door.
+
+    This is the shape ``FakeController`` answers with, and the shape a reader without
+    ``hierarchy_projection`` lands on.  It is deliberately loud: :func:`hierarchy_bundle`
+    reports the sweep in ``note`` so a test and the status line can both see that the row
+    data came from the slow path rather than from dev1's batch arrays.
+    """
+    target = facade if facade is not None else None
+    if target is None:
+        return _empty_bundle("none", "no facade to read the hierarchy from")
+    try:
+        ids = [int(n) for n in _plain_list(facade_call(target, ("node_ids",)) or [])]
+    except Exception as exc:
+        return _empty_bundle("none", "node_ids refused (%s)" % type(exc).__name__)
+    if not ids:
+        return _empty_bundle("none", "the session reports no nodes")
+    infos: Dict[int, Dict[str, Any]] = {}
+    for node in ids:
+        try:
+            infos[node] = dict(facade_call(target, ("node_info", "node_row"), node) or {})
+        except Exception:
+            infos[node] = {}
+    parent_of: Dict[int, int] = {}
+    for node, info in infos.items():
+        for child in _child_ids(info):
+            if child in infos:
+                parent_of[child] = node
+    roots = [node for node in sorted(infos) if node not in parent_of]
+    order: List[int] = []
+    seen: set = set()
+    stack = list(reversed(roots))
+    while stack and len(order) <= len(infos):
+        node = stack.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        order.append(node)
+        kids = sorted(child for child in _child_ids(infos.get(node, {})) if child in infos and child not in seen)
+        stack.extend(reversed(kids))
+    for node in sorted(infos):
+        if node not in seen:
+            order.append(node)
+            seen.add(node)
+    rows = len(order)
+    bundle = _empty_bundle("rows")
+    bundle["rows"] = rows
+    bundle["note"] = (
+        "the hierarchy came from %d node_info calls because this reader has no "
+        "hierarchy_projection" % rows
+    )
+    bundle["node"] = list(order)
+    index_of = {node: row for row, node in enumerate(order)}
+    bundle["row_of"] = [index_of.get(node, -1) for node in range(max(order) + 1 if order else 0)]
+    parents: List[int] = []
+    depths: List[int] = []
+    children: List[List[int]] = []
+    leaf: List[bool] = []
+    kinds: List[Optional[str]] = []
+    clusters: List[int] = []
+    own_counts: List[int] = []
+    tri_counts: List[int] = []
+    vox_counts: List[int] = []
+    elem_counts: List[int] = []
+    materials: List[int] = []
+    material_counts: List[int] = []
+    lows: List[Any] = []
+    highs: List[Any] = []
+    for node in order:
+        info = infos.get(node, {})
+        father = parent_of.get(node)
+        parents.append(index_of[father] if father is not None else -1)
+        depth = 0
+        walk = father
+        while walk is not None and depth < rows:
+            depth += 1
+            walk = parent_of.get(walk)
+        depths.append(depth)
+        kids = [index_of[c] for c in sorted(_child_ids(info)) if c in index_of]
+        children.append(kids)
+        # Ruling 10.35 keeps the loud note with the sweep: a node whose representations
+        # crossed as sequences (CONTRACT.md section 10.1) loses its badge, and the reason
+        # has to reach ``boundary_shape_note`` rather than leaving the column blank.  The
+        # rows are still dropped, never guessed at (section 10.2).
+        raw = list(info.get("representations") or ())
+        reps = [rep for rep in raw if isinstance(rep, dict)]
+        if raw and not reps and not boundary_shape_note():
+            boundary_shape_note(
+                "CONTRACT 10.1: node %d reported %d %s representations, not dicts"
+                % (node, len(raw), type(raw[0]).__name__))
+        own = _as_int(first_of(info, ("representation_count",), len(reps)), len(reps))
+        leaf_value = bool(first_of(info, ("leaf", "is_leaf"), not kids))
+        leaf.append(leaf_value)
+        own_counts.append(own)
+        chosen = _as_int(info.get("chosen"), -1)
+        default = None
+        for rep in reps:
+            if _as_int(rep.get("cluster"), -1) == chosen and chosen >= 0:
+                default = rep
+                break
+        if default is None and reps:
+            voxels = [rep for rep in reps if str(rep.get("kind", "")) == "voxel"]
+            meshes = [rep for rep in reps if str(rep.get("kind", "")) == "mesh"]
+            default = (voxels[-1] if voxels else None) or (meshes[0] if meshes else reps[0])
+        kinds.append(None if default is None else str(default.get("kind") or None))
+        clusters.append(_as_int(None if default is None else default.get("cluster"), -1))
+        tri_counts.append(_as_int(default.get("triangles"), 0) if default else 0)
+        vox_counts.append(_as_int(default.get("voxels"), 0) if default else 0)
+        elem_counts.append(tri_counts[-1] + vox_counts[-1])
+        # A part index is not a material index, so the sweep only takes a material the
+        # session actually names; otherwise the delegate says "unknown" rather than
+        # painting a chip that means something else than the projection path's chip.
+        materials.append(_as_int(first_of(info, ("material", "material_index"), -1), -1))
+        material_counts.append(0)
+        bounds = info.get("bounds")
+        if isinstance(bounds, (list, tuple)) and len(bounds) == 2:
+            lows.append([float(v) for v in _plain_list(bounds[0])])
+            highs.append([float(v) for v in _plain_list(bounds[1])])
+        else:
+            lows.append([])
+            highs.append([])
+    bundle["parent"] = parents
+    bundle["depth"] = depths
+    bundle["children"] = children
+    bundle["leaf"] = leaf
+    # Subtree sizes and subtree rollups are derived here rather than read: a session without
+    # a projection does not have to answer either question per node, and the sweep already
+    # holds the whole tree.  Row order is pre-order, so one reverse pass is post-order.
+    subtree_sizes: List[int] = [0] * rows
+    subtree_tris: List[int] = [0] * rows
+    for row in range(rows - 1, -1, -1):
+        total = 1
+        tri = tri_counts[row]
+        for child in children[row]:
+            if 0 <= child < rows:
+                total += subtree_sizes[child]
+                tri += subtree_tris[child]
+        subtree_sizes[row] = total
+        subtree_tris[row] = tri
+    bundle["subtree_size"] = subtree_sizes
+    bundle["rep_kind"] = kinds
+    bundle["rep_cluster"] = clusters
+    bundle["clusters_own"] = own_counts
+    bundle["triangles_own"] = tri_counts
+    bundle["triangles_subtree"] = subtree_tris
+    bundle["voxels_own"] = vox_counts
+    bundle["elements_own"] = elem_counts
+    bundle["material"] = materials
+    bundle["material_count"] = material_counts
+    bundle["material_names"] = [
+        str(first_of(m, ("name", "material"), ""))
+        for m in (_plain_list(facade_call(target, ("materials",)) or []))
+    ]
+    bundle["bounds_min"] = lows
+    bundle["bounds_max"] = highs
+    return bundle
+
+
+def hierarchy_bundle(facade: Any) -> Dict[str, Any]:
+    """The whole tree as row indexed lists, from one call (ruling 10.35).
+
+    CONTRACT.md 10.32 retires the graph, and the reason it was slow is the reason this
+    exists: a view that paints one row per node may not sweep the tree through
+    ``node_info`` (88 to 95 ms for the 2361 rows of tier A, and 332 ms once wrapped in
+    scene building, phase 15).  dev1's ``HierarchyProjection`` answers the same questions
+    in about 0.8 ms, so this reads it when the session exposes it and converts every
+    column once, through ``tolist``, into the plain lists the model stores.
+
+    When there is no projection to read -- a stand-in controller, a reader without the
+    door -- the function falls back to the per node sweep and *says so* in ``note``,
+    because a silently slow path is the defect this ruling is about.  Every key of
+    :data:`HIERARCHY_BUNDLE_KEYS` is present on every answer.
+    """
+    target = controller_target(facade)
+    resource = getattr(target, "resource", None) if target is not None else None
+    getter = getattr(resource, "hierarchy_projection", None)
+    if callable(getter):
+        try:
+            projection = getter()
+        except Exception:
+            projection = None
+        bundle = _bundle_from_projection(projection, resource)
+        if bundle is not None:
+            return bundle
+    return _bundle_from_rows(target if target is not None else facade)
+
+
+def _visibility_door(facade: Any, names: Sequence[str], args: Sequence[Any] = (),
+                     kwargs: Optional[Dict[str, Any]] = None) -> Tuple[Any, str]:
+    """Call the first named visibility door the session has, and keep the refusal.
+
+    Ruling 10.35 makes the controller the only owner of node visibility, so a facade that
+    cannot answer is a facade the outline has to disable the column for -- stated, never
+    quietly allowed.
+    """
+    target = controller_target(facade)
+    if target is None:
+        return None, "no session to change visibility on"
+    refusal = ""
+    for name in names:
+        member = getattr(target, name, None)
+        if not callable(member):
+            continue
+        try:
+            return member(*args, **(kwargs or {})), ""
+        except Exception as exc:
+            refusal = "{0}: {1}".format(type(exc).__name__, exc)
+    return None, refusal or "this session has no node visibility door (%s)" % "/".join(names)
+
+
+def hidden_node_ids(facade: Any) -> List[int]:
+    """The nodes the session hides, explicitly.  ``[]`` answers when none are hidden."""
+    value, _refusal = _visibility_door(facade, ("hidden_nodes", "hidden_ids"))
+    if value is None:
+        return []
+    if isinstance(value, dict):
+        value = value.get("hidden") or []
+    return [int(v) for v in _plain_list(value)]
+
+
+def hide_nodes(facade: Any, nodes: Sequence[int], subtree: bool = False) -> Tuple[Any, str]:
+    return _visibility_door(facade, ("hide_nodes",), (list(nodes),), {"subtree": bool(subtree)})
+
+
+def show_nodes(facade: Any, nodes: Sequence[int], subtree: bool = False) -> Tuple[Any, str]:
+    return _visibility_door(facade, ("show_nodes",), (list(nodes),), {"subtree": bool(subtree)})
+
+
+def release_hidden_nodes(facade: Any, nodes: Sequence[int] = (), subtree: bool = False) -> Tuple[Any, str]:
+    """Undo a hide.  No ``nodes`` releases everything, which is the toolbar's Show all."""
+    if not nodes:
+        value, refusal = _visibility_door(facade, ("show_all_nodes", "clear_hidden_nodes"))
+        if value is not None:
+            return value, ""
+        return _visibility_door(facade, ("show_nodes",), ([],), {"subtree": False, "everything": True})
+    return show_nodes(facade, nodes, subtree=subtree)
+
+
+def visibility_report(facade: Any) -> Dict[str, Any]:
+    """The session's visibility state, or ``{}`` when the facade does not publish one."""
+    value, _refusal = _visibility_door(facade, ("visibility", "visibility_state"))
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def effective_hidden_ids(facade: Any) -> List[int]:
+    """Every node hidden by the cascade, not only the ones the user clicked.
+
+    The outline greys a row for either kind and distinguishes them by paint, because
+    unhiding a child whose parent is hidden changes nothing on screen and a row that
+    stayed bright would claim otherwise.  A session without the derived answer falls
+    back to the explicit set, which is the same list and therefore never wrong.
+    """
+    value, _refusal = _visibility_door(facade, ("effective_hidden",))
+    if value is None:
+        return hidden_node_ids(facade)
+    return [int(v) for v in _plain_list(value)]
+
+
+def can_control_visibility(facade: Any) -> Tuple[bool, str]:
+    """Whether this session has a visibility door at all, and the refusal if not.
+
+    Ruling 10.35 puts the toggle on every row, so a facade that cannot answer has to
+    say so in the toolbar instead of accepting clicks that do nothing.
+    """
+    _value, refusal = _visibility_door(facade, ("hidden_nodes", "visibility"))
+    return (not refusal), refusal
+
+
+def choose_representation(facade: Any, node: int, ref: Any) -> Tuple[Any, str]:
+    """Ask the session to pick a representation, by cluster, index or label.
+
+    The outline's row badge is the only representation control left after the picker
+    is retired (ruling 10.35), and it sends the cluster rather than a list position:
+    a position moves when the list does, a cluster does not.  The refusal is returned
+    instead of raised because a click inside a paint driven widget must not unwind.
+    """
+    target = controller_target(facade)
+    if target is None:
+        return None, "no session to choose a representation on"
+    sender = getattr(target, "choose", None)
+    if not callable(sender):
+        return None, "this session has no choose door"
+    try:
+        return sender(int(node), ref), ""
+    except Exception as exc:
+        return None, "{0}: {1}".format(type(exc).__name__, exc)
+
+
+def render_triples(facade: Any) -> Tuple[List[Tuple[int, int, str]], str]:
+    """``(node, cluster, kind)`` for what the session says to draw, plus a note.
+
+    This replaces :meth:`RepresentationPicker.render_list`, which is retired by ruling
+    10.35: the chosen representation is the controller's state now, so the draw list is
+    read back from it instead of being assembled from a second copy of the rule in the
+    UI (section 10.2 forbids that copy).  The controller's own answer already leaves out
+    hidden nodes, which is why hiding needs no filter here.
+
+    The note is empty on the preferred path.  It is filled when the session has no
+    ``render_items`` door and the list had to be rebuilt per selected node, so the
+    degraded route is visible in the status bar rather than merely slower.
+    """
+    target = controller_target(facade) if facade is not None else None
+    if target is None:
+        return [], "no session to read the draw list from"
+    getter = getattr(target, "render_items", None)
+    if callable(getter):
+        try:
+            rows = getter() or []
+        except Exception as exc:
+            return [], "render_items refused (%s)" % type(exc).__name__
+        out: List[Tuple[int, int, str]] = []
+        for row in rows:
+            if isinstance(row, dict):
+                node = _as_int(row.get("node"), -1)
+                cluster = _as_int(row.get("cluster"), -1)
+                kind = str(row.get("kind") or row.get("label") or "mesh")
+            elif isinstance(row, (list, tuple)) and len(row) >= 2:
+                node = _as_int(row[0], -1)
+                cluster = _as_int(row[1], -1)
+                kind = str(row[2]) if len(row) > 2 else "mesh"
+            else:
+                continue
+            if node >= 0 and cluster >= 0:
+                out.append((node, cluster, kind))
+        return out, ""
+    note = "the draw list came from the per node path because this session has no render_items door"
+    selected: List[int] = []
+    try:
+        selected = [int(v) for v in _plain_list(facade_call(target, ("selected_nodes",)) or [])]
+    except Exception:
+        selected = []
+    out = []
+    for node in selected:
+        rep = default_representation(target, node)
+        if not isinstance(rep, dict):
+            continue
+        cluster = _as_int(rep.get("cluster"), -1)
+        if cluster < 0:
+            continue
+        out.append((node, cluster, str(rep.get("kind") or "mesh")))
+    return out, note
+
+
+def subtree_node_ids(facade: Any, node: int) -> List[int]:
+    """``node`` and every descendant, from the session's own door.  ``[]`` when absent."""
+    value, _refusal = _visibility_door(facade, ("subtree_of", "subtree_nodes"), (int(node),))
+    if value is None:
+        return []
+    if isinstance(value, dict):
+        value = value.get("nodes") or value.get("subtree") or []
+    return [int(v) for v in _plain_list(value)]
+
+
+def box_numbers(bounds: Any) -> List[float]:
+    """Flatten any published bounds shape to six numbers, ``[]`` when it is not a box.
+
+    The outliner hands the camera flight whatever the session published for a node, and
+    CONTRACT.md 10.1 has seen that as a ``(2, 3)`` array, as two lists and as a flat six
+    (the same value the map is written against).  Anything else is refused rather than
+    guessed at, because a wrong box moves the viewport somewhere the user did not ask for.
+    """
+    rows = _plain_list(bounds)
+    if len(rows) == 6:
+        return [_as_float(value, 0.0) for value in rows]
+    if len(rows) != 2:
+        return []
+    low = [_as_float(value, 0.0) for value in _plain_list(rows[0])]
+    high = [_as_float(value, 0.0) for value in _plain_list(rows[1])]
+    if len(low) != 3 or len(high) != 3:
+        return []
+    return low + high
+
+
+def camera_frame_box(facade: Any) -> Optional[List[List[float]]]:
+    """The box the session's camera currently frames, ``None`` when it cannot say.
+
+    A flight needs a first keyframe, and only the session knows the framing constant that
+    turns a ``distance`` back into a box (CONTRACT.md 9.1.2 keeps that rule with the camera),
+    so this asks instead of deriving it here.  ``None`` is an ordinary answer for a session
+    that has no orbit camera to read, and the viewport then frames the node at once.
+    """
+    target = controller_target(facade) if facade is not None else None
+    getter = getattr(target, "camera_box", None)
+    if not callable(getter):
+        return None
+    try:
+        value = getter()
+    except Exception:
+        return None
+    flat = box_numbers(value)
+    if len(flat) != 6:
+        return None
+    return [flat[:3], flat[3:]]
+
+
+def focus_camera(facade: Any, bounds: Any) -> Tuple[bool, str]:
+    """Frame one box on the session's camera.  Returns ``(moved, note)``.
+
+    The command path comes first: ``camera focus`` re-derives near and far from the box, and
+    a flight that only moved the eye would clip the node it is flying to.  A session without
+    that verb is served by its own camera object, which is the same instance the renderer
+    reads, and the note then says the depth range did not follow.  A session with neither
+    returns ``False``: the viewport still has its own camera to move, and :class:`ViewportTab`
+    owns that choice rather than this door.
+    """
+    flat = box_numbers(bounds)
+    if len(flat) != 6:
+        return False, "the node has no usable bounds box"
+    target = controller_target(facade) if facade is not None else None
+    if target is None:
+        return False, "no session to move a camera on"
+    sender = getattr(target, "drive_camera", None)
+    if callable(sender):
+        try:
+            reply = sender("focus", flat)
+        except Exception as exc:
+            reply = None
+            note = "camera focus refused (%s)" % type(exc).__name__
+        else:
+            if isinstance(reply, dict) and reply.get("action") == "focus":
+                return True, ""
+            note = "camera focus answered without a box"
+    else:
+        note = "this session has no drive_camera door"
+    camera = getattr(target, "camera", None)
+    fitter = getattr(camera, "fit", None)
+    if not callable(fitter):
+        return False, note
+    try:
+        try:
+            fitter(flat[:3], flat[3:])
+        except TypeError:
+            fitter([flat[:3], flat[3:]])
+    except Exception as exc:
+        return False, "{0}; the camera refused fit ({1})".format(note, type(exc).__name__)
+    return True, "{0}; the depth range stayed on the asset".format(note)
 
 
 # ---------------------------------------------------------------------------
@@ -778,6 +1394,12 @@ class FakeController:
         self._pending_lock = threading.Lock()
         self.nodes: Dict[int, Dict[str, Any]] = {}
         self.reps: Dict[int, List[Dict[str, Any]]] = {}
+        #: Explicit visibility choices, mirroring dev4's owner (ruling 10.35).
+        self._hidden: set = set()
+        #: node -> chosen cluster, so the stand-in answers ``render_items`` the way
+        #: dev4's controller does instead of leaving the UI to guess a default.
+        self._chosen: Dict[int, int] = {}
+        self.visibility_calls = 0
         self._cluster_seq = 0
         self.materials_list: List[Dict[str, Any]] = []
         if node_count > 0:
@@ -786,6 +1408,16 @@ class FakeController:
             self.materials_list = [self._make_material(i) for i in range(materials)]
 
     # ---- construction -----------------------------------------------------
+    def _node_bounds(self, node: int) -> Tuple[List[float], List[float]]:
+        """A deterministic box that nests with depth, so fly to bounds is testable.
+
+        The stand-in has no geometry, but the outline's camera door needs a per node
+        extent to union, and ``node_info`` reports ``bounds`` on the real controller.
+        """
+        depth = int(math.floor(math.log2(node + 1))) if node >= 0 else 0
+        span = 1.0 / float(2 ** depth)
+        return ([-span, -span, -span], [span, span, span])
+
     def _make_material(self, index: int) -> Dict[str, Any]:
         return {
             "index": index,
@@ -813,6 +1445,7 @@ class FakeController:
                 "instance": None,
                 "part": None,
                 "representations": [],
+                "bounds": self._node_bounds(node),
             }
         for node in range(count):
             left = node * 2 + 1
@@ -998,7 +1631,13 @@ class FakeController:
                 "part": None, "representations": [],
             }
         out = dict(info)
+        # dev4's ``node_row`` carries the full representation rows, so the stand-in does
+        # too: the outline's degraded bundle reads a node row and must not need a second
+        # call per node to know which kinds the node has.
+        out["representations"] = [dict(row) for row in self.reps.get(node, [])]
         out["representation_count"] = len(self.reps.get(node, []))
+        out["chosen"] = self._chosen.get(int(node), -1)
+        out["hidden"] = self.is_hidden(int(node))
         return out
 
     def representations(self, node: int) -> List[Dict[str, Any]]:
@@ -1056,13 +1695,151 @@ class FakeController:
 
     def set_selection(self, nodes: Sequence[int]) -> List[int]:
         self.selection_calls += 1
-        self._selection = sorted({int(n) for n in nodes})
+        wanted = {int(n) for n in nodes}
+        refused = sorted(n for n in wanted if self.is_hidden(n))
+        if refused:
+            raise ValueError(
+                "node(s) {0} are hidden, so they cannot be picked".format(
+                    ", ".join(str(v) for v in refused))
+            )
+        self._selection = sorted(wanted)
         for listener in list(self._listeners):
             listener(list(self._selection))
         return list(self._selection)
 
     def selected_nodes(self) -> List[int]:
         return list(self._selection)
+
+    # ---- node visibility (ruling 10.35, same owner shape as dev4) ----------
+    def subtree_of(self, node: int) -> List[int]:
+        """``node`` plus every descendant, ascending."""
+        out: set = set()
+        stack = [int(node)]
+        while stack and len(out) <= len(self.nodes):
+            current = stack.pop()
+            if current in out:
+                continue
+            out.add(current)
+            stack.extend(self.nodes.get(current, {}).get("children") or [])
+        return sorted(out)
+
+    def is_hidden(self, node: int) -> bool:
+        if not self._hidden:
+            return False
+        current: Optional[int] = int(node)
+        guard = 0
+        while current is not None and guard <= len(self.nodes):
+            if current in self._hidden:
+                return True
+            current = self.nodes.get(current, {}).get("parent")
+            guard += 1
+        return False
+
+    def hidden_nodes(self) -> List[int]:
+        return sorted(self._hidden)
+
+    def effective_hidden(self) -> List[int]:
+        out: set = set()
+        for node in self.hidden_nodes():
+            out.update(self.subtree_of(node))
+        return sorted(out)
+
+    def visibility(self) -> Dict[str, Any]:
+        return {
+            "hidden": self.hidden_nodes(),
+            "hidden_count": len(self._hidden),
+            "effective_count": len(self.effective_hidden()),
+            "nodes": len(self.nodes),
+        }
+
+    def hide_nodes(self, nodes: Sequence[int], subtree: bool = False) -> Dict[str, Any]:
+        self.visibility_calls += 1
+        targets: List[int] = []
+        for node in nodes:
+            targets.extend(self.subtree_of(int(node)) if subtree else [int(node)])
+        self._hidden.update(int(v) for v in targets)
+        dropped = [v for v in self._selection if self.is_hidden(v)]
+        for node in dropped:
+            self._selection.remove(node)
+        return self.visibility()
+
+    def show_nodes(self, nodes: Sequence[int], subtree: bool = False,
+                   everything: bool = False) -> Dict[str, Any]:
+        self.visibility_calls += 1
+        if everything:
+            self._hidden = set()
+            return self.visibility()
+        targets: List[int] = []
+        for node in nodes:
+            targets.extend(self.subtree_of(int(node)) if subtree else [int(node)])
+        for value in targets:
+            self._hidden.discard(int(value))
+        return self.visibility()
+
+    def show_all_nodes(self) -> Dict[str, Any]:
+        return self.show_nodes([], everything=True)
+
+    # ---- representation choice and draw list (ruling 10.35) ----------------
+    def choose(self, node: int, ref: Any) -> Dict[str, Any]:
+        """Pick a representation by cluster, list index or label.
+
+        Mirrors dev4's :meth:`HeadlessController.choose` closely enough for the UI to
+        drive the same door on both: a hidden node refuses, an unknown reference
+        refuses, and the stored answer is a cluster.
+        """
+        node = int(node)
+        if self.is_hidden(node):
+            raise ValueError(
+                "node {0} is hidden, show it before picking a representation".format(node))
+        rows = self.reps.get(node) or []
+        if not rows:
+            raise KeyError("node {0} has no representation".format(node))
+        match: Optional[Dict[str, Any]] = None
+        if ref is None:
+            match = self.default_representation(node)
+        else:
+            text = str(ref).strip()
+            for row in rows:
+                if str(row.get("label", "")) == text:
+                    match = row
+                    break
+            if match is None and text.lstrip("-").isdigit():
+                value = int(text)
+                for row in rows:
+                    if int(row.get("cluster", -1)) == value:
+                        match = row
+                        break
+                if match is None and 0 <= value < len(rows):
+                    match = rows[value]
+        if match is None:
+            raise KeyError("node {0} has no representation matching {1!r}".format(node, ref))
+        self._chosen[node] = int(match["cluster"])
+        return dict(match)
+
+    def chosen_cluster(self, node: int) -> Optional[int]:
+        stored = self._chosen.get(int(node))
+        if stored is not None:
+            return int(stored)
+        default = self.default_representation(int(node))
+        return None if default is None else int(default.get("cluster", -1))
+
+    def render_items(self) -> List[Dict[str, Any]]:
+        """The draw list for the current selection, hidden nodes already dropped."""
+        out: List[Dict[str, Any]] = []
+        for node in self._selection:
+            if self.is_hidden(node):
+                continue
+            cluster = self.chosen_cluster(node)
+            if cluster is None or cluster < 0:
+                continue
+            kind = "mesh"
+            for row in self.reps.get(node, []):
+                if int(row.get("cluster", -1)) == cluster:
+                    kind = str(row.get("kind", "mesh"))
+                    break
+            out.append({"node": int(node), "cluster": int(cluster), "kind": kind,
+                        "space": str(self.nodes.get(node, {}).get("space", "part"))})
+        return out
 
     def stats(self) -> Dict[str, Any]:
         return {
@@ -1431,7 +2208,7 @@ class ControllerBridge(object):
             return out
         # Degraded path: dev4's representations() currently raises before it can
         # return anything (it dict()-ifies a RepresentationId).  The controller
-        # still knows which cluster it would draw, so the picker shows that one
+        # still knows which cluster it would draw, so the badge menu gets that one
         # entry instead of an empty list.  Nothing is decided here: the cluster
         # comes from chosen_cluster() and the kind is read back out of the node
         # row the controller produced.
