@@ -130,6 +130,7 @@ always carries a non empty `err`, diagnostics go to stderr and never into stdout
 | `info` |  | container header and array table of the loaded asset |
 | `describe` | `[node] [representation]` | asset detail, node summary and cluster summary |
 | `nodes` | `[limit]` | node list with children, instance and representation count |
+| `node` | `drawn \| draw <node...> [subtree] \| undraw <node...> [subtree] \| toggle <node...> [subtree] \| draw all \| draw none` | the draw set: the viewport holds exactly this list, it starts empty, and nothing cascades |
 | `representations` | `<node>` | representations of one node, coarse voxel to mesh |
 | `select` | `<node...>` | replace the selection, no argument clears it |
 | `unselect` | `<node...>` | remove nodes from the selection |
@@ -269,6 +270,8 @@ load cache/selftest/synth/default_lz4.atree
 {"ok": true, "cmd": "load", "data": {"backend": "core", "channels": ["shade", ...], "nodes": 5, "clusters": 9, ...}, "ms": 8.99, "err": ""}
 select 0 1
 {"ok": true, "cmd": "select", "data": {"added": [0, 1], "count": 2, "selected": [0, 1]}, "ms": 0.02, "err": ""}
+node draw 0 1
+{"ok": true, "cmd": "node", "data": {"action": "draw", "changed": [0, 1], "changed_count": 2, "drawn": [0, 1], "drawn_count": 2, "nodes": 5, "selected": [0, 1], "subtree": false}, "ms": 0.02, "err": ""}
 describe 0
 {"ok": true, "cmd": "describe", "data": {"cluster": 7, "cluster_summary": {"kind": "voxel", "lod_error": 1.0, "voxels": 67, ...}, "node_summary": {"node": 0, "voxel_levels": 1, "representation_labels": [...], "default_representation": {"node": 0, "cluster": 7, "kind": "voxel", "label": "node 0 voxel LOD 0 (1.0000)", "lod_error": 1.0, "is_voxel": true}, "space": "assembly", ...}, ...}, "ms": 0.22, "err": ""}
 pick
@@ -325,10 +328,10 @@ number against the API that answers it.
 |-----|------------------------------|-----------|--------------------|-----------------------|--------------------------|--------|
 | 1 | the tool is an application window with docks that opens with no asset loaded | `tab` `layout` `stats` `render` | `test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope`, `test_cli_empty_session.EmptySessionWireTest.test_the_wire_refuses_data_verbs_and_answers_frame_verbs`, `test_cli_empty_session.EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row`, `GuiLinkageTest.test_offscreen_window_starts_loads_and_closes` | delivered | `01_empty_window` `01_empty_viewport` | proven |
 | 2 | the .atree container is read from disk: header, array table, lz4 framing, and a rejected file states why | `load` `info` `nodes` | `RealAssetTest.test_header_counts_and_arrays`, `test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope`, `MalformedContainerTest.test_bad_magic`, `FallbackParityTest.test_the_fallback_never_replaces_the_default_reader` | delivered | `02_loaded_window` `02_viewport_after_load` | proven |
-| 3.1 | geometry is a node tree whose leaves carry representations, mesh clusters and voxel clusters, in the stored order | `nodes` `representations` `describe` | `RealAssetTest.test_hierarchy_semantics`, `RealAssetTest.test_representations_follow_the_stored_order`, `RealAssetTest.test_selection_of_real_nodes_renders`, `SyntheticSessionTest.test_full_chain` | delivered | `02_hierarchy_outliner` | proven |
+| 3.1 | geometry is a node tree whose leaves carry representations, mesh clusters and voxel clusters, in the stored order | `nodes` `representations` `describe` | `RealAssetTest.test_hierarchy_semantics`, `RealAssetTest.test_representations_follow_the_stored_order`, `RealAssetTest.test_drawn_real_nodes_render`, `SyntheticSessionTest.test_full_chain` | delivered | `02_hierarchy_outliner` | proven |
 | 3.2 | exactly one representation per node is chosen for drawing, and the choice can be changed and cleared | `pick` `select` `unselect` | `SyntheticSessionTest.test_selection_and_representation_rules`, `SyntheticSessionTest.test_pick_defaults_to_the_selected_node` | delivered | `04_representation_list` `04_representation_switched` | proven |
 | 4.1 | the hierarchy is browsable outside the GUI: counts, bounds, instances and per node detail | `nodes` `describe` `info` | `RealAssetTest.test_hierarchy_semantics`, `SyntheticSessionTest.test_full_chain`, `PristineSessionTest.test_describe_reports_null_for_an_unmeasured_metric` | delivered | `02_hierarchy_outliner` `02b_outline_row_text` | proven |
-| 4.2 | selecting nodes draws them, and a selection that overflows device memory is stated and survived, not crashed | `select` `node` `render` `stats` | `RealAssetTest.test_selection_of_real_nodes_renders`, `NodeVisibilityTest.test_a_hidden_node_leaves_the_frame_and_cannot_be_picked`, `test_cli_vram_pressure.TightBudgetPressureTest.test_crossing_the_budget_evicts_and_reports_it`, `test_cli_vram_pressure.TightBudgetPressureTest.test_the_session_still_answers_after_the_pressure`, `test_cli_vram_pressure.FullSelectionPressureTest.test_selecting_every_node_states_its_limit_and_the_session_recovers`, `test_cli_vram_pressure.FullSelectionEvictionTest.test_every_node_of_the_asset_evicts_and_the_scene_still_clears_to_the_gradient`, `test_cli_vram_pressure.EvictionChurnSurvivalTest.test_rotating_selections_under_a_256_kib_ceiling_keep_the_child_alive` | delivered + full (3 cited cases run in --full only) | `03_selection_single` `03_selection_multi` `03_outline_hidden` | proven |
+| 4.2 | drawing is an explicit set the session answers for, and a frame that overflows device memory is stated and survived, not crashed | `select` `node` `render` `stats` | `RealAssetTest.test_drawn_real_nodes_render`, `NodeDrawSetTest.test_nothing_is_drawn_until_the_frame_is_asked_for`, `test_cli_vram_pressure.TightBudgetPressureTest.test_crossing_the_budget_evicts_and_reports_it`, `test_cli_vram_pressure.TightBudgetPressureTest.test_the_session_still_answers_after_the_pressure`, `test_cli_vram_pressure.FullSelectionPressureTest.test_selecting_every_node_states_its_limit_and_the_session_recovers`, `test_cli_vram_pressure.FullSelectionEvictionTest.test_every_node_of_the_asset_evicts_and_the_scene_still_clears_to_the_gradient`, `test_cli_vram_pressure.EvictionChurnSurvivalTest.test_rotating_selections_under_a_256_kib_ceiling_keep_the_child_alive` | delivered + full (3 cited cases run in --full only) | `03_selection_empty_frame` `03_selection_single_viewport` `03_outline_drawn` | proven |
 | 4.3 | the viewport background is the gradient from #bdc3c7 to #2c3e50 and geometry is what leaves it | `render` | `PixelEvidenceTest.test_background_gradient_and_geometry`, `test_cli_empty_session.EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row`, `test_cli_empty_session.EmptySessionWireTest.test_the_wire_png_is_the_gradient`, `test_cli_vram_pressure.TightBudgetPressureTest.test_the_session_still_answers_after_the_pressure` | delivered | `01_empty_viewport` `01_empty_viewport_gradient_*` | proven |
 | 4.4 | frame cost is visible to the user and rendering stops when the view is static; no minimum frame rate is set | `stats` `render` `camera` | `SyntheticSessionTest.test_documented_acceptance_chain`, `ControllerBehaviourTest.test_frame_surface_reports_measured_numbers`, `ControllerBehaviourTest.test_camera_state_is_composed_from_public_attributes` | delivered | `05_default_channel_hud` `08_idle_stopped` | proven |
 | 4.5 | the full debug overlay set exists and every layer changes the drawn frame | `debug` `render` `select` | `NewVerbTest.test_debug_layer_grammar`, `PixelEvidenceTest.test_debug_layers_change_pixels` | delivered | no frame (reason below) | no frame |
@@ -340,7 +343,7 @@ number against the API that answers it.
 | 7.1 | dependencies, bindings and the asset directory are resolved at run time and reported, never hardcoded | `info` `stats` | `PackageEntryTest.test_info_flag_reports_the_real_backends`, `test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope`, `PristineSessionTest.test_stats_reports_the_active_backends` | delivered | no frame (reason below) | no frame |
 | 7.2 | large loads stay responsive: an asset can be parsed in the background and awaited without losing the session | `load_async` `wait` `info` `nodes` | `NewVerbTest.test_async_load_and_wait` | delivered | `02_loaded_window` | proven |
 | 8.1 | the self test drives the CLI interface for all functionality | `load` `select` `render` `stats` `help` | `PackageEntryTest.test_selftest_flag_forwards_arguments`, `NewVerbTest.test_grammar_lists_the_new_verbs`, `SyntheticSessionTest.test_documented_acceptance_chain`, `ControllerBehaviourTest.test_command_surface_is_complete` | delivered | no frame (reason below) | no frame |
-| 8.2 | nothing is reported green that was not measured on the real asset, and an absent asset is loud | `info` `render` `stats` | `AssetGateTest.test_missing_shipped_assets_are_not_green`, `RealAssetTest.test_container_truth_table`, `RealAssetTest.test_selection_of_real_nodes_renders`, `test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope`, `PixelEvidenceTest.test_the_gpu_report_reaches_the_cli` | delivered | `11_saved_render_image` | proven |
+| 8.2 | nothing is reported green that was not measured on the real asset, and an absent asset is loud | `info` `render` `stats` | `AssetGateTest.test_missing_shipped_assets_are_not_green`, `RealAssetTest.test_container_truth_table`, `RealAssetTest.test_drawn_real_nodes_render`, `test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope`, `PixelEvidenceTest.test_the_gpu_report_reaches_the_cli` | delivered | `11_saved_render_image` | proven |
 
 Three requirements are only partly answerable through the CLI, and `REQUIREMENT_GAPS`
 carries the reason for each, verbatim:
@@ -731,7 +734,7 @@ machine`, guard fired in `test_ui_app`), the 156.40 s run at 6.22x with sixteen 
 child-process cases (`GuiLinkageTest.test_offscreen_window_starts_loads_and_closes`
 to an 18 s `subprocess.TimeoutExpired`, `GuiLinkageTest.test_exit_after_bounds_the_live_shell` and
 `GuiLinkageTest.test_present_application_shell_starts_and_closes` to the same child window, and
-`RealAssetTest.test_selection_of_real_nodes_renders` on `14878.22 not less than 8000.0` of frame
+`RealAssetTest.test_drawn_real_nodes_render` on `14878.22 not less than 8000.0` of frame
 cost), and the two single-sample quiet stops at 45.26 s (1.07x) and 46.46 s (1.04x) that produced the
 finding this phase closed. Those four logs are phase 14's and are labelled as such wherever they are
 quoted, because none of them carries an end sample. 10.28 is the contract that calls the timing gates a
@@ -1253,7 +1256,7 @@ rows are dominated by classes that spend their time in a real child process or a
 1765.4 `--exit-after` bounded shell), one Qt child each; `PixelEvidenceTest` 3121.8 ms, of which 1862.9 ms is
 `test_channels_are_mutually_exclusive` (1088.8) and `test_alpha_clip_discards_fragments` (774.1), two GL
 programs whose assertion *is* their read-back pixels; `RealAssetTest` 2315.9 ms with 1737.7 ms in
-`test_selection_of_real_nodes_renders`, the only case that decodes the shipped 291-node asset and paints a
+`test_drawn_real_nodes_render`, the only case that decodes the shipped 291-node asset and paints a
 selection through the real upload path; `NewVerbTest` 1565.2 ms with 1418.9 ms in `test_debug_layer_grammar`;
 `PackageEntryTest` 1430.1 ms, four more children after the one above (320.9 `--cli`, 276.7 `--info`,
 273.4 json stdio, 445.2 the narrowed `--selftest`); `TightBudgetPressureTest` 1229.2 ms with 1181.4 ms in
@@ -1351,7 +1354,7 @@ the candidates are named and measured. Two are in dev4's own files and one belon
   launches of the shell and of its exit code, and collapsing them is a pooling ruling the owner
   of 10.8 should make rather than one dev4 assumes at delivery. Contract 10.30 made that ruling:
   refused, that 1.9 s stays bought;
-* `RealAssetTest.test_selection_of_real_nodes_renders` (1686.4 ms in the recorded run, 1667.0 ms in
+* `RealAssetTest.test_drawn_real_nodes_render` (1686.4 ms in the recorded run, 1667.0 ms in
   the other finished run, 1624.0 ms in the phase 13 record) is the first case to select
   shipped asset nodes in a live child, and it is the whole of the row 4.2 evidence, in a dev4
   file. Cutting it would be cutting an assertion, which 10.8 does not allow;

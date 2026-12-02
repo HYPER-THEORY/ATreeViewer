@@ -21,26 +21,35 @@ The data path, in one paragraph
     does not.  Row order is pre-order, so a parent always precedes its children, which is
     what makes the subtree walks below single pass loops.  Nothing in this module imports
     numpy (section 7 forbids it in ``atreeviewer/ui`` and the bundle is converted at the
-    boundary instead), and nothing here owns visibility: the controller does, through the
-    doors in :mod:`atreeviewer.ui.facade`, because a hidden node has to be missing from the
-    draw list *and* unpickable *and* grey in the outline from one answer.
+    boundary instead), and nothing here owns the draw set: the controller does, through the
+    doors in :mod:`atreeviewer.ui.facade`, because a row's toggle glyph has to agree with
+    the frame from one answer and not from a copy the view keeps of the last one it saw.
 
-What the rows carry (ruling 4, and why the swatch is a tag)
-    Fold triangle, visibility toggle, name, representation badge and detail counts, with
-    the material on the same line.  The ruling calls the material slot a "swatch"; 10.32
-    allows three colors -- black, white and ``#00E5A0`` -- so a per material hue cannot
-    exist anywhere in this app.  The slot therefore names the material instead of tinting
-    for it: ``M2 Bark_C`` reads the same information without inventing a fourth color.
+What the rows carry (ruling 10.42)
+    Fold triangle, draw toggle, ``#<node> <role>`` and the subtree node count.  That is the
+    whole row.  Everything else the old row showed -- the material tag, the representation
+    badge, the triangle and voxel counts -- moved to the tooltip and the context menu, which
+    is where a person looks for it when they have already found the row.  The ruling is
+    "reduce information rather than add it": a row that needs six columns to be readable is
+    a table, and a tree you are scanning for one branch is not.
 
-Interaction, as the user answered it in 10.36
-    Click / Ctrl / Shift select rows the way every Qt view does.  Alt+click and double click
-    select a *subtree at one level*, because "select this tree" over a 2361 node asset must
-    not put 2361 nodes in the draw list; the default level is the deepest one that still
-    fits under :data:`MAX_SELECT_DEFAULT`, and the context menu lists every level with its
-    count.  The camera flies to the selection only when the user asks for it (Enter, the
-    Locate button, or the context menu), which is a deliberate narrowing of ruling 4's
-    "selecting flies the camera" -- see 10.36 -- because a click on a row that also moves
-    the viewport makes the row you are looking for harder to find.
+    ``PackedNode`` has no name column (docs/FORMAT.md section 2), so no readable node name
+    can be added here; the audit's suggestion to label rows with material names was
+    withdrawn by the same ruling, which forbids adding text rather than removing it.
+    MATERIAL_W and BADGE_W are gone as columns for that reason, not because the data is
+    missing -- it is all still in the bundle and still in the tooltip.
+
+Interaction, as the user answered it in 10.42
+    Click / Ctrl / Shift select rows the way every Qt view does, and selecting changes
+    nothing on the frame.  Drawing is the row's toggle glyph: one click draws that node,
+    Alt plus the click draws its whole branch.  Double click expands and collapses the row,
+    which is what every other tree in this application does.  Alt+click and Ctrl+Insert on
+    the body still select one *mip band* of the subtree under :data:`MAX_SELECT_DEFAULT` --
+    equal distance to the leaves, not equal distance below the clicked row, so the answer is
+    a property of the branch rather than of where the cursor landed (ruling 10.43).  A
+    subtree pick over a 2361 node asset must not be an act of faith, so the context menu
+    lists every band with its count.  The camera flies only when asked (Enter, the Locate
+    action, or the context menu).
 """
 
 from __future__ import annotations
@@ -53,16 +62,16 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QHBoxLayout, QLabel, QLineEdit, QMenu,
-    QPushButton, QSizePolicy, QSpinBox, QStyle, QStyledItemDelegate, QTreeView,
+    QPushButton, QSizePolicy, QStyle, QToolButton, QStyledItemDelegate, QTreeView,
     QVBoxLayout, QWidget,
 )
 
 from . import icons, theme
 from .facade import (
-    can_control_visibility, choose_representation, controller_target,
-    effective_hidden_ids, hierarchy_bundle, hide_nodes,
-    release_hidden_nodes, render_triples, show_nodes, visibility_report,
-    representation_items,
+    can_control_draw, choose_representation, clear_drawn_nodes, controller_target,
+    draw_all_nodes, draw_nodes, drawn_node_ids, draw_state, hierarchy_bundle,
+    mips_agree, derived_mips, render_triples, representation_items,
+    toggle_drawn_nodes, undraw_nodes,
 )
 
 # ---------------------------------------------------------------------------
@@ -74,28 +83,28 @@ from .facade import (
 INDENT_W = 12
 #: Width of the fold triangle box (and of its hit area).
 BRANCH_W = 16
-#: Width of the visibility toggle box.
+#: Room between the two left hand controls.  They were the same width and touched, which is
+#: why a click on one read as a click on the other; a gap makes them two targets, not one
+#: wide one.
+GLYPH_GAP = 6
+#: Width of the draw toggle box.
 EYE_W = 18
-#: Smallest room the name column may be squeezed to before a right hand zone is dropped.
+#: Smallest room the name column may be squeezed to before the count is dropped.
 NAME_MIN_W = 72
-#: Nominal widths of the three right aligned zones.  They are fixed, not content sized, so
-#: the badges of a column of rows line up: a ragged right edge is most of what made the
-#: graph read as "messy".
-MATERIAL_W = 86
-BADGE_W = 62
-DETAIL_W = 96
-#: Characters kept of a material slot name by :func:`_material_tail`.  Sized to the longest
-#: discriminator in the shipped asset (``Foliage_CA``, ``Bark_C``) rather than to the zone,
-#: because the delegate elides for width anyway and a name cut short here loses meaning.
+#: Width of the subtree count, the only right hand zone ruling 10.42 leaves.  ``n2361`` is
+#: the widest string the shipped assets produce, and a zone sized to it never elides, which
+#: is the difference between a column and a truncation artifact.
+COUNT_W = 46
+#: Characters kept of a material slot name by :func:`_material_tail`, for the tooltip.
 MATERIAL_LABEL_W = 18
 #: Gap between two adjacent zones, and between a zone and the row edge.
 ZONE_GAP = 6
 EDGE_PAD = 4
 #: Vertical padding inside a row, on top of the font height.
 ROW_PAD = 3
-#: Deepest level :meth:`HierarchyOutlineModel.subtree_levels` will walk.  A BVH of the
-#: shipped assets is 12 levels deep; the cap only exists to bound a malformed tree.
-MAX_LEVELS = 32
+#: Deepest mip a selection walk will name (ruling 10.43).  The shipped trees span 9 to 11
+#: bands, so this only exists to bound a malformed one.
+MAX_MIPS = 32
 
 # ---------------------------------------------------------------------------
 # behaviour constants
@@ -108,23 +117,27 @@ MAX_SELECT_DEFAULT = 256
 #: levels deep", i.e. rows at depth 0 and 1 are expanded so depth 2 is visible.
 EXPAND_DEPTH = 2
 #: Font size bounds for Ctrl+wheel.  The theme's size is the middle of the range, and the
-#: bounds keep a scrolled-off value from making :data:`DETAIL_W` too narrow for its text.
+#: bounds keep a scrolled-off value from making :data:`COUNT_W` too narrow for its text.
 FONT_MIN_PX = 9
 FONT_MAX_PX = 22
 #: The two search modes.  ``FILTER`` hides what does not match; ``LOCATE`` keeps the tree
 #: and walks the matches, which is what a user wants while still orienting themselves.
 MODE_FILTER = "filter"
 MODE_LOCATE = "locate"
+#: Cap presets for the overflow menu.  :data:`MAX_SELECT_DEFAULT` is the ruling's number;
+#: the rest are there so the control is a choice rather than a spin box that costs a row.
+CAP_PRESETS = (64, MAX_SELECT_DEFAULT, 1024, 4096)
+#: The entry the representation chooser takes in the row's menu.  A submenu added without a
+#: title is an empty row in the parent, which reads as a broken menu rather than as a choice.
+REPRESENTATION_MENU_TITLE = "representation"
 
 #: Roles the delegate reads.  DisplayRole and ToolTipRole stay real so a test, an
 #: accessibility client and a screen reader all get the row's text without painting.
 NODE_ROLE = Qt.UserRole + 1
 ROW_ROLE = Qt.UserRole + 2
 DEPTH_ROLE = Qt.UserRole + 3
-HIDDEN_ROLE = Qt.UserRole + 4
-BADGE_ROLE = Qt.UserRole + 5
-DETAIL_ROLE = Qt.UserRole + 6
-MATERIAL_ROLE = Qt.UserRole + 7
+DRAWN_ROLE = Qt.UserRole + 4
+COUNT_ROLE = Qt.UserRole + 6
 
 _EMPTY_INDEX = QModelIndex()
 
@@ -132,38 +145,47 @@ _EMPTY_INDEX = QModelIndex()
 def row_zones(rect, depth: int) -> Dict[str, Any]:
     """The named rectangles of one row, as painted and as hit tested (one source).
 
-    Returns ``{"branch", "eye", "name", "badge", "material", "details"}`` of
-    :class:`QRect`.  The delegate paints from this and the view hit tests against it, so
-    the triangle cannot move away from where its click lands.  The three right hand zones
-    are anchored to the right edge and given up when the row gets too narrow for the name to
-    keep :data:`NAME_MIN_W` pixels, in the order that costs least: the material tag first (it
-    is the widest of the three labels and the tooltip carries its full name), then the detail
-    counts, never the badge, because the badge is the representation control.
+    Returns ``{"branch", "eye", "name", "count"}`` of :class:`QRect`.  The delegate paints
+    from this and the view hit tests against it, so the triangle cannot move away from where
+    its click lands.
+
+    Ruling 10.42 leaves one right hand zone.  The three the old row carried could not all
+    survive a 696 px dock (``cache/p17_outline_width.log``: at a 150 px row the name
+    collapsed to 14 px even with :data:`NAME_MIN_W` declared, because three fixed zones are
+    not negotiable), so the row now gives up the count before it gives up the name -- which
+    is the order a person scanning for a branch would pick too.  The exact form of that
+    sentence: the count is on the row if and only if the rect is at least
+    :func:`row_minimum` for its depth.
     """
     top = rect.top()
     height = rect.height()
     left = rect.left() + EDGE_PAD + max(0, int(depth)) * INDENT_W
     right = rect.right() - EDGE_PAD
     branch = _zone(left, top, BRANCH_W, height)
-    eye = _zone(left + BRANCH_W, top, EYE_W, height)
-    name_left = left + BRANCH_W + EYE_W + 2
-    details = _zone(right - DETAIL_W + 1, top, DETAIL_W, height)
-    badge = _zone(details.left() - ZONE_GAP - BADGE_W, top, BADGE_W, height)
-    material = _zone(badge.left() - ZONE_GAP - MATERIAL_W, top, MATERIAL_W, height)
-    if name_left + NAME_MIN_W > material.left():
-        material = _zone(0, 0, 0, 0)
-        if name_left + NAME_MIN_W > badge.left():
-            details = _zone(0, 0, 0, 0)
-            badge = _zone(right - BADGE_W + 1, top, BADGE_W, height)
-            material = _zone(0, 0, 0, 0)
-    # The name stops at the first right hand zone that survived, not at the badge.  Sizing it
-    # to the badge let it run 86 px through the material tag (measured on a 696 px row: name
-    # 64..521 against material 436..521, cache/p17_outline_width.log), which is precisely the
-    # overlapping, "messy" row this ruling exists to remove.
-    limit = material.left() if material.width() else badge.left()
-    name = _zone(name_left, top, max(0, limit - ZONE_GAP - name_left), height)
-    return {"branch": branch, "eye": eye, "name": name, "material": material,
-            "badge": badge, "details": details}
+    eye = _zone(left + BRANCH_W + GLYPH_GAP, top, EYE_W, height)
+    name_left = eye.right() + 1 + ZONE_GAP
+    count = _zone(right - COUNT_W + 1, top, COUNT_W, height)
+    # The gap belongs to the name as much as the count does, so it is paid for before the
+    # comparison.  Without it a row between ``row_minimum(depth) - 6`` and
+    # ``row_minimum(depth)`` kept a whole count while the name was already elided inside its
+    # own floor, which is the opposite of the promise this function exists to make.
+    if name_left + NAME_MIN_W + ZONE_GAP > count.left():
+        count = _zone(0, 0, 0, 0)
+    name = _zone(name_left, top,
+                 max(0, (count.left() if count.width() else right) - ZONE_GAP - name_left),
+                 height)
+    return {"branch": branch, "eye": eye, "name": name, "count": count}
+
+
+def row_minimum(depth: int) -> int:
+    """The narrowest row that still keeps both glyphs and :data:`NAME_MIN_W` of name.
+
+    The dock's minimum width used to be the toolbar's, and the toolbar was three rows of
+    buttons; this is the number the tree itself asks for, so the two can be compared instead
+    of assumed.
+    """
+    left = EDGE_PAD + max(0, int(depth)) * INDENT_W
+    return left + BRANCH_W + GLYPH_GAP + EYE_W + ZONE_GAP + NAME_MIN_W + ZONE_GAP + COUNT_W + EDGE_PAD
 
 
 def _zone(x: int, y: int, width: int, height: int) -> QRect:
@@ -205,6 +227,8 @@ class HierarchyOutlineModel(QAbstractItemModel):
         self._depth: List[int] = []
         self._leaf: List[bool] = []
         self._size: List[int] = []
+        self._mip: List[int] = []
+        self._mip_from_column = False
         self._name: List[str] = []
         self._badge: List[str] = []
         self._material: List[str] = []
@@ -216,17 +240,16 @@ class HierarchyOutlineModel(QAbstractItemModel):
         self._root_rows: List[int] = []
         self._roots: List[int] = []
         self._pos: List[int] = []
-        self._hidden: set = set()
-        self._dim: set = set()
+        self._stripe: List[int] = []
+        self._drawn: set = set()
         self._filter = ""
         self._mode = MODE_FILTER
         self._matches: List[int] = []
 
     # ------------------------------------------------------------------ bundle
     def set_bundle(self, bundle: Optional[Dict[str, Any]],
-                   hidden: Optional[Sequence[int]] = None,
-                   effective: Optional[Sequence[int]] = None) -> int:
-        """Adopt a bundle and its visibility answer.  Returns the row count.
+                   drawn: Optional[Sequence[int]] = None) -> int:
+        """Adopt a bundle and the session's draw set.  Returns the row count.
 
         A full reset is correct here and not laziness: a new asset is a different set of
         rows, so Qt has to forget its indexes, and the caller has just reloaded the tree
@@ -256,25 +279,37 @@ class HierarchyOutlineModel(QAbstractItemModel):
         ]
         self._root_rows = [r for r in range(self.rows)
                            if self._parent[r] < 0 or self._parent[r] >= self.rows]
+        # The bundle's mip column when it describes this tree, the same heights the facade
+        # would have derived when it does not.  A short or out-of-range column is the failure
+        # ruling 10.43 is about: it would fold the whole tree onto one band and every count
+        # in the menu would be a lie, so the tree wins.
+        given = [int(v) for v in (bundle.get("mip") or [])]
+        if (len(given) == self.rows and max(given, default=0) <= MAX_MIPS
+                and mips_agree(given, self.rows, self._all_children)):
+            self._mip = given
+            self._mip_from_column = str(bundle.get("mip_source") or "column") == "column"
+        else:
+            self._mip = derived_mips(self.rows, self._all_children)
+            self._mip_from_column = False
         self._pos = [0] * self.rows
         self._compose_text(bundle)
-        self.set_visibility(hidden, effective, rescan=False)
+        self.set_drawn(drawn, rescan=False)
         self._apply_filter()
         self.endResetModel()
         return self.rows
 
     def _compose_text(self, bundle: Dict[str, Any]) -> None:
-        """Name, badge, material tag, detail column, tooltip and haystack per row.
+        """Name, subtree count, tooltip and haystack per row.
 
         ``PackedNode`` carries no name column (docs/FORMAT.md section 2), so a row's name
-        is its identity -- ``#<node>`` plus what it is -- and the only real names in the
-        asset are the material names, which is why they land in the material slot instead
-        of pretending to be node names.
+        is its identity -- ``#<node>`` plus what it is -- and ruling 10.42 stops there: no
+        readable text is invented for a node the format cannot name.
 
-        The ``t`` figure is the subtree rollup, not the row's own mesh: a branch node carries
-        its geometry in its children, so its own count is 0 and a column of roots reading
-        ``n3 v4.2k`` hides the 12.8k triangles the branch actually costs.  The tooltip gives
-        both halves, since the point of a column this narrow is comparison, not accounting.
+        The row keeps the subtree count and nothing else of the old detail column.  It is the
+        one number that changes what a click should cost, because it says how much hangs under
+        the row before the user asks the tree for it.  The triangle and voxel counts stay in the
+        tooltip, where ``t`` for this node's own mesh and ``t`` for its subtree can be written
+        out instead of sharing one letter in a 96 px box.
         """
         rows = self.rows
         kinds = list(bundle.get("rep_kind") or [])
@@ -328,21 +363,18 @@ class HierarchyOutlineModel(QAbstractItemModel):
             deep = deep_tris[row] if row < len(deep_tris) else 0
             brick = vox[row] if row < len(vox) else 0
             detail = "n{0}".format(self._size[row])
-            if deep or tri:
-                detail += " t{0}".format(_compact(deep or tri))
-            if brick:
-                detail += " v{0}".format(_compact(brick))
             lo = lows[row] if row < len(lows) else []
             hi = highs[row] if row < len(highs) else []
             tip = [
-                "node {0}  {1}  depth {2}".format(node, role, self._depth[row]),
+                "node {0}  {1}  depth {2}  mip {3}".format(
+                    node, role, self._depth[row], self._mip[row]),
                 "parent {0}  children {1}  subtree {2} nodes".format(
                     self._node[self._parent[row]] if 0 <= self._parent[row] < rows else "-",
                     len(self._all_children[row]), self._size[row]),
                 "representation {0}  cluster {1}  {2} owned".format(
                     kind or "unknown", cluster, own),
                 "material {0}{1}".format(
-                    names[material] if 0 <= material < len(names) else str(material),
+                    names[material] if 0 <= material < len(names) else "not reported",
                     "  ({0} ranges)".format(mat_counts[row])
                     if row < len(mat_counts) and mat_counts[row] > 1 else ""),
                 "triangles {0} own, {1} in subtree  voxels {2} own".format(
@@ -366,45 +398,31 @@ class HierarchyOutlineModel(QAbstractItemModel):
     def bundle_note(self) -> str:
         return str(self._bundle.get("note") or "")
 
-    # ------------------------------------------------------------- visibility
-    def set_visibility(self, hidden: Optional[Sequence[int]],
-                       effective: Optional[Sequence[int]] = None,
-                       rescan: bool = True) -> int:
-        """Store the explicit and the cascaded hidden sets.  Returns rows repainted.
+    # --------------------------------------------------------------- draw set
+    def set_drawn(self, drawn: Optional[Sequence[int]], rescan: bool = True) -> int:
+        """Store which nodes the session is drawing.  Returns rows repainted.
 
-        The cascaded set is what the delegate greys.  When the session cannot give a
-        derived answer, the explicit one is used and the cascade is computed here from
-        parent links, which is the same rule the controller applies -- stated in the view
-        only as a paint fallback, never as a second owner of the state.
+        There is no cascade to compute and no derived set to reconcile: what the controller
+        lists is what the rows show.  The old view kept a second copy of the hide rule so it
+        could grey a child of a hidden parent, and the two answers drifted apart on reload;
+        ruling 10.42 removes the rule rather than the drift.
         """
-        self._hidden = set(int(v) for v in (hidden or ()))
-        given = None if effective is None else set(int(v) for v in effective)
-        previous = set(self._dim)
-        if given is None:
-            given = set(self._hidden)
-            for row in range(self.rows):
-                walk = self._parent[row]
-                guard = 0
-                while walk >= 0 and guard <= self.rows:
-                    if self._node[walk] in self._hidden:
-                        given.add(row)
-                        break
-                    walk = self._parent[walk]
-                    guard += 1
-        self._dim = set(r for r in range(self.rows) if self._node[r] in given)
+        wanted = set(int(v) for v in (drawn or ()))
+        previous = set(self._drawn)
+        self._drawn = set(r for r in range(self.rows) if self._node[r] in wanted)
         if not rescan:
             return 0
-        return self._notify_visibility(previous)
+        return self._notify_drawn(previous)
 
-    def _notify_visibility(self, previous: set) -> int:
+    def _notify_drawn(self, previous: set) -> int:
         """Tell the view which rows changed flags, so it drops stale paints.
 
-        Only rows whose answer actually moved are emitted: after a single toggle that is
-        the affected subtree, not the tree, and a full reset here would throw the user's
-        selection and scroll position away on every click.
+        Only rows whose answer actually moved are emitted: after a single toggle that is one
+        row, not the tree, and a full reset here would throw the user's selection and scroll
+        position away on every click.
         """
         touched = 0
-        for row in sorted(self._dim ^ previous):
+        for row in sorted(self._drawn ^ previous):
             if not 0 <= row < self.rows:
                 continue
             index = self.index_for_row(row)
@@ -414,20 +432,22 @@ class HierarchyOutlineModel(QAbstractItemModel):
             touched += 1
         return touched
 
-    def is_dim(self, row: int) -> bool:
-        """Whether the row is effectively hidden (by its own choice or by an ancestor's)."""
-        return 0 <= row < self.rows and row in self._dim
+    def is_drawn(self, row: int) -> bool:
+        """Whether the frame holds this row's node, which is all the toggle glyph shows."""
+        return 0 <= row < self.rows and row in self._drawn
 
-    def is_hidden_here(self, row: int) -> bool:
-        """Whether the *user* hid this exact row, which is what the toggle undoes."""
-        return 0 <= row < self.rows and self._node[row] in self._hidden
+    def drawn_rows(self) -> List[int]:
+        return sorted(self._drawn)
 
-    def hidden_rows(self) -> List[int]:
-        return sorted(self._dim)
+    def stripe(self, row: int) -> int:
+        """0 or 1: the band this row paints, counted down the visible list.
 
-    def selectable_rows(self, rows: Sequence[int]) -> List[int]:
-        """The rows a pick may land on, i.e. the visible ones (ruling 10.32)."""
-        return [int(r) for r in rows if 0 <= int(r) < self.rows and r not in self._dim]
+        The old paint keyed the band on *depth*, so a whole column of siblings at level 3
+        shared one shade and the stripe said nothing about where you had read to.  Counting
+        visible rows restores what a zebra band is for, and it costs one walk at filter time
+        instead of one comparison per paint.
+        """
+        return self._stripe[row] if 0 <= row < len(self._stripe) else 0
 
     def subtree_size_of(self, row: int) -> int:
         """How many nodes hang under ``row``, from the bundle's own rollup."""
@@ -510,6 +530,27 @@ class HierarchyOutlineModel(QAbstractItemModel):
         # siblings, and a second root of a forest sits at bundle row 7, not at position 1.
         for position, root in enumerate(self._roots):
             self._pos[root] = position
+        self._compose_stripes()
+
+    def _compose_stripes(self) -> None:
+        """Number the rows in screen order so the band alternates down the list.
+
+        Walks the same tree :meth:`visible_rows` walks, one step earlier, because the
+        children lists were just rebuilt.  Folded rows still get a number; the band is about
+        scanning the column, not about which rows happen to be open right now.
+        """
+        self._stripe = [0] * self.rows
+        order = 0
+        stack = [list(reversed(self._roots))]
+        while stack:
+            kids = stack[-1]
+            if not kids:
+                stack.pop()
+                continue
+            row = kids.pop()
+            self._stripe[row] = order % 2
+            order += 1
+            stack.append(list(reversed(self._children[row])))
 
     # ------------------------------------------------------------- navigation
     def index_for_row(self, row: int) -> QModelIndex:
@@ -647,73 +688,68 @@ class HierarchyOutlineModel(QAbstractItemModel):
     def rows_to_depth(self, depth: int) -> List[int]:
         """Rows whose children are visible when the tree is opened ``depth`` levels."""
         return [r for r in range(self.rows)
-                if r not in self._dim and self._depth[r] < int(depth)
-                and self.children_of(r)]
+                if self._depth[r] < int(depth) and self.children_of(r)]
 
     def max_depth(self) -> int:
         return max(self._depth) if self._depth else 0
 
     # ------------------------------------------------------- subtree selection
-    def frontier(self, row: int, level: int) -> List[int]:
-        """The rows ``level`` steps below ``row`` (level 0 is the row itself)."""
+    def mip_at(self, row: int) -> int:
+        """The row's mip: 0 at a leaf, one more than its deepest child above it.
+
+        Ruling 10.43 selects on this instead of on the distance below a clicked row.  A mip is
+        a property of the node, so "the same layer" names the same nodes whoever asked, and it
+        is the layer the viewport's debug overlay labels ``m<n>``.
+        """
+        return int(self._mip[row]) if 0 <= row < len(self._mip) else 0
+
+    def mip_band(self, row: int, mip: int) -> List[int]:
+        """The rows of ``row``'s subtree that share one mip.
+
+        Pre-order makes a subtree the contiguous range ``[row, row + size)``, so a band is one
+        filtered scan instead of a level-by-level walk, and it stays correct however lopsided
+        the tree is -- which is the whole reason for switching.
+        """
         if not 0 <= row < self.rows:
             return []
-        current = [row]
-        steps = max(0, int(level))
-        guard = 0
-        while steps and current and guard <= MAX_LEVELS:
-            nxt: List[int] = []
-            for item in current:
-                nxt.extend(self.all_children_of(item))
-            current = nxt
-            steps -= 1
-            guard += 1
-        return [r for r in current if r not in self._dim]
+        want = int(mip)
+        stop = min(self.rows, row + int(self._size[row]))
+        return [r for r in range(row, stop) if self._mip[r] == want]
 
-    def subtree_levels(self, row: int,
-                      limit: int = MAX_SELECT_DEFAULT) -> List[Tuple[int, int]]:
-        """``[(level, count)]`` down to the first level that overshoots ``limit``.
+    def subtree_mips(self, row: int) -> List[Tuple[int, int]]:
+        """``[(mip, count)]`` for every band in ``row``'s subtree, finest first.
 
-        The context menu lists these, so "select the subtree" is a choice with a number
-        next to it rather than a guess at how many rows a branch holds.  The walk stops one
-        level past the first overshoot: the user still gets to see that the next level is
-        too big, and stopping there bounds the work at one level of the subtree.
+        Every band and not just the ones that fit: the menu's purpose is to show that the leaf
+        band of a tier A root is 1181 rows against a ceiling of 256, which only reads next to
+        the 149 that do.  The bands come from the values that are present, so a deep tree costs
+        one scan of the subtree rather than one scan per level.
         """
-        out: List[Tuple[int, int]] = []
-        current = [row] if 0 <= row < self.rows else []
-        level = 0
-        while current and level <= MAX_LEVELS:
-            count = len([r for r in current if r not in self._dim])
-            out.append((level, count))
-            if count > limit:
-                break
-            nxt: List[int] = []
-            for item in current:
-                nxt.extend(self.all_children_of(item))
-            current = nxt
-            level += 1
-        return out
+        if not 0 <= row < self.rows:
+            return []
+        counts: Dict[int, int] = {}
+        stop = min(self.rows, row + int(self._size[row]))
+        for r in range(row, stop):
+            mip = int(self._mip[r])
+            if mip <= MAX_MIPS:
+                counts[mip] = counts.get(mip, 0) + 1
+        return [(mip, counts[mip]) for mip in sorted(counts)]
 
-    def best_subtree_level(self, row: int,
-                          limit: int = MAX_SELECT_DEFAULT) -> Tuple[int, List[int]]:
-        """The deepest level at or under ``limit`` rows, and its rows.
+    def best_subtree_mip(self, row: int,
+                        limit: int = MAX_SELECT_DEFAULT) -> Tuple[int, List[int]]:
+        """The finest band of the subtree at or under ``limit`` rows, and its rows.
 
-        This is ruling 10.36's "default to the deepest level below the ceiling": a branch
-        with 12 children and 1900 grandchildren selects the 12, and a leaf selects itself.
+        The old default reached down from the clicked row until it overshot, so the answer
+        depended on where the click landed.  The finest band that fits is a property of the
+        branch: the 146 leaves of a tier D root, mip 3 of a tier A root, where its 1181 leaves
+        will not fit.
         """
-        profile = self.subtree_levels(row, limit)
-        best = 0
-        for level, count in profile:
-            if count <= limit:
-                best = level
-            else:
-                break
-        return best, self.frontier(row, best)
-
-    def subtree_nodes(self, row: int, limit: int = MAX_SELECT_DEFAULT) -> Tuple[List[int], int]:
-        """Frontier node ids for a subtree pick, plus the level it came from."""
-        level, rows = self.best_subtree_level(row, limit)
-        return [self._node[r] for r in rows], level
+        bands = self.subtree_mips(row)
+        if not bands:
+            return 0, []
+        for mip, count in bands:
+            if count <= int(limit):
+                return mip, self.mip_band(row, mip)
+        return bands[-1][0], self.mip_band(row, bands[-1][0])
 
     # ------------------------------------------------- camera and pick support
     def bounds_of(self, rows: Sequence[int]) -> Optional[Tuple[List[float], List[float]]]:
@@ -799,24 +835,23 @@ class HierarchyOutlineModel(QAbstractItemModel):
             return row
         if role == DEPTH_ROLE:
             return self._depth[row]
-        if role == HIDDEN_ROLE:
-            return row in self._dim
-        if role == BADGE_ROLE:
-            return self._badge[row]
-        if role == DETAIL_ROLE:
+        if role == DRAWN_ROLE:
+            return row in self._drawn
+        if role == COUNT_ROLE:
             return self._detail[row]
-        if role == MATERIAL_ROLE:
-            return self._material[row]
         return None
 
-    def text(self, row: int, role: int) -> str:
-        """Direct row read for the delegate, which already knows the row number."""
-        table = {BADGE_ROLE: self._badge, DETAIL_ROLE: self._detail,
-                 MATERIAL_ROLE: self._material}
-        column = table.get(role)
-        if column is None:
-            return ""
-        return column[row] if 0 <= row < len(column) else ""
+    def count(self, row: int) -> str:
+        """The subtree count the row paints, e.g. ``n291``."""
+        return self._detail[row] if 0 <= row < len(self._detail) else ""
+
+    def badge(self, row: int) -> str:
+        """The chosen representation, for the tooltip and the context menu heading."""
+        return self._badge[row] if 0 <= row < len(self._badge) else ""
+
+    def material_tag(self, row: int) -> str:
+        """The material slot, for the tooltip.  Not a column since ruling 10.42."""
+        return self._material[row] if 0 <= row < len(self._material) else ""
 
     def name(self, row: int) -> str:
         return self._name[row] if 0 <= row < self.rows else ""
@@ -825,14 +860,13 @@ class HierarchyOutlineModel(QAbstractItemModel):
         return self._tooltip[row] if 0 <= row < self.rows else ""
 
     def flags(self, index: QModelIndex) -> Qt.ItemFlags:  # noqa: N802
+        # Ruling 10.42 draws nothing by default, so an undrawn row is the normal case rather
+        # than the exception.  Greying one and refusing the pick would make a freshly loaded
+        # asset a tree nobody can read; the toggle glyph alone carries draw state.
         base = super().flags(index)
         row = self.row_of_index(index)
         if row < 0:
             return base
-        if row in self._dim:
-            # Not pickable, and that is the ruling's own words for a hidden node (10.32).
-            # The row stays enabled so its fold triangle and toggle still take the click.
-            return base & ~Qt.ItemIsSelectable
         return base | Qt.ItemIsSelectable | Qt.ItemIsEnabled
 
     def stats(self) -> Dict[str, Any]:
@@ -840,11 +874,11 @@ class HierarchyOutlineModel(QAbstractItemModel):
         return {
             "rows": self.rows,
             "roots": len(self._roots),
-            "hidden_roots": len(self._root_rows),
+            "root_rows": len(self._root_rows),
             "visible": len(self.visible_rows()),
-            "dim": len(self._dim),
-            "hidden": len(self._hidden),
+            "drawn": len(self._drawn),
             "max_depth": self.max_depth(),
+            "mip_source": "column" if self._mip_from_column else "tree",
             "source": self.bundle_source(),
             "note": self.bundle_note(),
             "filter": self._filter,
@@ -945,9 +979,7 @@ class HierarchyOutlineDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index: QModelIndex = _EMPTY_INDEX):  # noqa: N802
         row = self._model.row_of_index(index)
         depth = self._model.depth_at(row) if row >= 0 else 0
-        width = (EDGE_PAD * 2 + (depth + 1) * (BRANCH_W + EYE_W + NAME_MIN_W)
-                 + ZONE_GAP + MATERIAL_W + ZONE_GAP + BADGE_W + ZONE_GAP + DETAIL_W)
-        return QSize(width, row_height(self._px))
+        return QSize(row_minimum(depth), row_height(self._px))
 
     def paint(self, painter: QPainter, option, index: QModelIndex) -> None:  # noqa: A003
         model = self._model
@@ -963,10 +995,9 @@ class HierarchyOutlineDelegate(QStyledItemDelegate):
         selected = bool(option.state & QStyle.State_Selected)
         hovered = bool(option.state & QStyle.State_MouseOver)
         opened = bool(option.state & QStyle.State_Open)
-        dim = model.is_dim(row)
+        drawn = model.is_drawn(row)
         ink = QColor(palette["fg_on_accent"] if selected else palette["fg"])
         soft = QColor(palette["fg_dim"] if not selected else palette["fg_on_accent"])
-        muted = QColor(palette["disable"])
 
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing, False)
@@ -978,7 +1009,8 @@ class HierarchyOutlineDelegate(QStyledItemDelegate):
         elif hovered:
             painter.fillRect(rect, QColor(palette["hover"]))
         else:
-            painter.fillRect(rect, QColor(palette["bg_alt"] if depth % 2 else palette["bg"]))
+            painter.fillRect(rect, QColor(palette["bg_alt"] if model.stripe(row)
+                                          else palette["bg"]))
         # Depth guides, one thin column per level above this row.
         guide = QColor(palette["fg_on_accent"] if selected else palette["border_soft"])
         for level in range(depth):
@@ -991,9 +1023,10 @@ class HierarchyOutlineDelegate(QStyledItemDelegate):
         mono_metrics = QFontMetrics(mono)
 
         # Fold triangle: down when open, right when closed, nothing on a leaf.  The glyph is
-        # drawn by icons.py so the combo arrow and this marker cannot drift apart.
+        # drawn by icons.py so the combo arrow and this marker cannot drift apart, and the two
+        # orientations are the same triangle turned a quarter: same span, same weight.
         if model.children_of(row) or model.all_children_of(row):
-            box = zones["branch"].adjusted(3, 3, -3, -3)
+            box = zones["branch"].adjusted(2, 3, -2, -3)
             if box.width() >= 5 and box.height() >= 3:
                 if opened:
                     icons.paint_arrow(painter, box, palette["accent"] if selected
@@ -1001,59 +1034,30 @@ class HierarchyOutlineDelegate(QStyledItemDelegate):
                 else:
                     icons.paint_right_arrow(painter, box, palette["accent"] if selected
                                             else palette["fg_dim"])
-        # Visibility toggle.
+        # The draw toggle.  Bright or dim is *not* what it encodes -- an undrawn row is the
+        # normal case now and reads at full strength -- only the glyph changes.
         eye = zones["eye"]
         if hovered:
             painter.setPen(QColor(palette["border_soft"]))
             painter.drawRect(eye.adjusted(0, 1, -1, -1))
             painter.setPen(Qt.NoPen)
-        icons.paint_eye(painter, eye, muted if dim else ink, open=not dim)
+        icons.paint_eye(painter, eye, ink, open=drawn)
 
-        # Name, elided to whatever the right hand zones left behind.
+        # Name, elided to whatever the count left behind.
         name = zones["name"]
         if name.width() > 4:
             painter.setFont(body)
-            painter.setPen(muted if dim else ink)
+            painter.setPen(ink)
             text = metrics.elidedText(model.name(row), Qt.ElideRight, name.width())
             painter.drawText(name, Qt.AlignVCenter | Qt.AlignLeft, text)
 
-        # Material tag: names the material, never tints for it (see the module docstring).
-        material = zones["material"]
-        if material.width() > 4:
+        # Subtree count, right aligned so columns of numbers line up for scanning.
+        count = zones["count"]
+        if count.width() > 8:
             painter.setFont(mono)
-            painter.setPen(muted if dim else soft)
-            text = mono_metrics.elidedText(model.text(row, MATERIAL_ROLE),
-                                           Qt.ElideRight, material.width())
-            painter.drawText(material, Qt.AlignVCenter | Qt.AlignLeft, text)
-
-        # Representation badge: the stat chip look, and the click target that replaces the
-        # retired picker.  A border on hover says "this is a control", which a filled box
-        # alone does not.
-        badge = zones["badge"]
-        if badge.width() > 8:
-            painter.setPen(Qt.NoPen)
-            painter.fillRect(badge, QColor(palette["bg_dark"]) if not dim
-                             else QColor(palette["bg_alt"]))
-            painter.setFont(mono)
-            painter.setPen(QColor(palette["accent"]) if not dim else muted)
-            inner = badge.adjusted(4, 0, -4, 0)
-            if inner.width() > 3:
-                text = mono_metrics.elidedText(model.text(row, BADGE_ROLE),
-                                               Qt.ElideRight, inner.width())
-                painter.drawText(inner, Qt.AlignVCenter | Qt.AlignHCenter, text)
-            if hovered:
-                painter.setPen(QColor(palette["border"]))
-                painter.drawRect(badge)
-                painter.setPen(Qt.NoPen)
-
-        # Detail counts, right aligned so columns of numbers line up for scanning.
-        details = zones["details"]
-        if details.width() > 8:
-            painter.setFont(mono)
-            painter.setPen(muted if dim else soft)
-            text = mono_metrics.elidedText(model.text(row, DETAIL_ROLE),
-                                           Qt.ElideRight, details.width())
-            painter.drawText(details, Qt.AlignVCenter | Qt.AlignRight, text)
+            painter.setPen(soft)
+            text = mono_metrics.elidedText(model.count(row), Qt.ElideRight, count.width())
+            painter.drawText(count, Qt.AlignVCenter | Qt.AlignRight, text)
         painter.restore()
 
 
@@ -1062,23 +1066,20 @@ class HierarchyOutlineDelegate(QStyledItemDelegate):
 # ---------------------------------------------------------------------------
 
 class HierarchyOutline(QTreeView):
-    """The tree itself: selection, expansion, visibility and representation choices.
+    """The tree itself: selection, expansion, the draw set and representation choices.
 
     Expansion is owned here as a set of *node ids* rather than left to Qt: a model reset
     (which a filter change is) invalidates Qt's saved state, and node ids survive an asset
-    reload as well, so the user's open branches are still open after a search or a hide.
+    reload as well, so the user's open branches are still open after a search or a draw.
     """
 
     #: Node ids the outline now holds selected, in row order.
     selection_changed = Signal(list)
     #: One explicit "put the camera here" ask: ``{"nodes", "bounds", "reason"}``.
     focus_requested = Signal(dict)
-    #: The controller's reply after a visibility action.
-    visibility_changed = Signal(dict)
-    #: What the session should draw changed for a reason other than visibility, which today
-    #: means a representation was chosen from the row badge.  The window reads the draw list
-    #: back from the controller on either signal, because it never keeps its own copy.
-    draw_list_changed = Signal(dict)
+    #: The controller's reply after a draw-set action.  The window reads the draw list back
+    #: from the controller on this signal, because it never keeps its own copy.
+    draw_changed = Signal(dict)
     #: One ASCII line for the status bar.
     status_message = Signal(str)
     #: The user asked for the search field.
@@ -1118,9 +1119,8 @@ class HierarchyOutline(QTreeView):
         self.setFocusPolicy(Qt.StrongFocus)
         self._open_nodes: set = set()
         self._max_select = MAX_SELECT_DEFAULT
-        self._visible_nodes: List[int] = []
         self._match_cursor = -1
-        self._visibility_note = ""
+        self._draw_note = ""
         # True while the outline is writing the session's selection, so a controller that
         # reports back through the same path cannot turn one push into two.
         self._syncing = False
@@ -1144,30 +1144,21 @@ class HierarchyOutline(QTreeView):
 
     # ---------------------------------------------------------------- refresh
     def refresh(self) -> Dict[str, Any]:
-        """Re-read the bundle and the visibility answer, and keep the user's selection.
+        """Re-read the bundle and the draw set, and keep the user's selection.
 
         A model reset takes Qt's selection set with it, and this runs on every rebuild (a
-        load, a search, a hide).  Dropping the selection there would clear the session's draw
-        list and blank the viewport, so the node ids are captured first and put back with
-        restore semantics: one signal at the end instead of one per row, and no camera move.
+        load, a search, a cap change).  Selection no longer decides what the viewport holds,
+        so losing it here costs the user their place in the tree and nothing more -- which is
+        still worth the capture-and-restore below.
         """
         keep = self.selected_nodes()
         self._syncing = True
         try:
             bundle = hierarchy_bundle(self._controller)
-            hidden = []
-            effective = []
-            report: Dict[str, Any] = {}
-            can, refusal = can_control_visibility(self._controller)
-            self._visibility_note = "" if can else refusal
-            if can:
-                report = dict(visibility_report(self._controller) or {})
-                hidden = [int(v) for v in (report.get("hidden") or [])]
-                effective = effective_hidden_ids(self._controller)
-                if not effective and hidden:
-                    effective = hidden
-            self._model.set_bundle(bundle, hidden, effective)
-            self._visible_nodes = []
+            can, refusal = can_control_draw(self._controller)
+            self._draw_note = "" if can else refusal
+            drawn = drawn_node_ids(self._controller) if can else []
+            self._model.set_bundle(bundle, drawn)
             self._apply_expansion()
             self._match_cursor = -1
             if keep:
@@ -1179,21 +1170,24 @@ class HierarchyOutline(QTreeView):
             self.selection_changed.emit(self.selected_nodes())
         return self._model.stats()
 
-    def refresh_visibility(self) -> Dict[str, Any]:
-        """Re-read only the visibility answer, after someone else changed it."""
-        can, refusal = can_control_visibility(self._controller)
-        if not can:
-            self._visibility_note = refusal
-            return {}
-        report = dict(visibility_report(self._controller) or {})
-        hidden = [int(v) for v in (report.get("hidden") or [])]
-        effective = effective_hidden_ids(self._controller) or hidden
-        touched = self._model.set_visibility(hidden, effective)
-        self._visibility_note = ""
-        return {"report": report, "touched": touched}
+    def refresh_drawn(self) -> Dict[str, Any]:
+        """Re-read only the draw set, after someone else changed it.
 
-    def visibility_note(self) -> str:
-        return self._visibility_note
+        No bundle reload: the rows are the same rows, so this emits :attr:`dataChanged` for
+        the toggles that moved and leaves expansion, scroll and selection exactly where the
+        user left them.
+        """
+        can, refusal = can_control_draw(self._controller)
+        if not can:
+            self._draw_note = refusal
+            return {}
+        state = draw_state(self._controller)
+        touched = self._model.set_drawn(state.get("drawn") or [])
+        self._draw_note = ""
+        return {"state": state, "touched": touched}
+
+    def draw_note(self) -> str:
+        return self._draw_note
 
     # -------------------------------------------------------------- expansion
     def _apply_expansion(self) -> None:
@@ -1281,15 +1275,22 @@ class HierarchyOutline(QTreeView):
         """The rows the fold state actually paints, in screen order.
 
         :meth:`HierarchyOutlineModel.visible_rows` is the filter's answer and stops there,
-        because the model never learns what is folded.  This is the view's half: a row is on
-        screen when every ancestor left of it is open.  The default expansion ruling 10.36
-        asks for -- two levels -- is only observable here, and an acceptance run that counted
-        model rows instead would report the whole tree as shown.
+        because the model never learns what is folded.  This is the view's half, and the
+        readout is required to use it: a panel that printed the filter count while showing
+        seven rows told the user a number they could not see, which is the complaint
+        ruling 10.42 is answering.
+
+        Walks down from the roots through open branches, so the cost is one expansion query
+        per row on screen.  Testing every ancestor of every row instead -- the shape this
+        method had when nothing called it -- is rows times depth per status update.
         """
         out: List[int] = []
-        for row in self._model.visible_rows():
-            if all(self.is_row_open(ancestor) for ancestor in self._model.ancestors(row)):
-                out.append(row)
+        stack = list(reversed(self._model.roots()))
+        while stack:
+            row = stack.pop()
+            out.append(row)
+            if self.is_row_open(row):
+                stack.extend(reversed(self._model.children_of(row)))
         return out
 
     # -------------------------------------------------------------- selection
@@ -1301,14 +1302,14 @@ class HierarchyOutline(QTreeView):
         self.selection_changed.emit(self.selected_nodes())
 
     def _push_to_session(self) -> List[int]:
-        """Mirror the row selection onto the session, which owns the draw list.
+        """Mirror the row selection onto the session.
 
-        Not optional: :meth:`render_items` answers for the *selected* nodes on the real
-        controller and on the stand-in alike, so an outline that never told the session what
-        is selected leaves the viewport drawing nothing at all.  This is the contract the
-        retired graph fed the CLI (ruling 10.32's "name what the graph gives the CLI and keep
-        it"), and a refusal is reported rather than swallowed -- an empty draw list otherwise
-        looks exactly like a renderer bug.
+        Ruling 10.42 broke the link that made this the most consequential line in the file:
+        the selection used to *be* the draw list, so one stray click on empty space cleared
+        the viewport.  The selection still matters -- it is what ``describe``, the material
+        editor and the CLI read -- but it no longer decides what is on screen, and a refusal
+        is still reported rather than swallowed, because a stale selection otherwise looks
+        exactly like a view that stopped listening.
         """
         if self._syncing:
             return self.selected_nodes()
@@ -1326,32 +1327,10 @@ class HierarchyOutline(QTreeView):
             self._syncing = False
         return nodes
 
-    def held_rows(self) -> List[int]:
-        """Every bundle row the selection model still carries, hidden ones included.
-
-        Neither read Qt offers answers this question: ``selectedRows()`` and
-        ``QItemSelectionRange.indexes()`` both skip the indexes whose flags stopped saying
-        ``ItemIsSelectable``, while ``selection()`` goes on holding the rectangle.  So a row
-        that was selected when it got hidden disappears from both reports and comes straight
-        back the moment the flags flip -- cache/tmp/_why6.log, where hiding node 8 from a
-        ``[8, 9]`` pick and then pressing show all leaves ``[8, 9]`` selected again.  Walking
-        the rectangle through ``model.index()`` is the only path that still sees it.
-        """
-        rows = set()
-        for range_ in self.selectionModel().selection():
-            parent = range_.parent()
-            for position in range(range_.top(), range_.bottom() + 1):
-                index = self._model.index(position, range_.left(), parent)
-                row = self._model.row_of_index(index)
-                if row >= 0:
-                    rows.add(row)
-        return sorted(rows)
-
     def selected_rows(self) -> List[int]:
         # ``selectedRows`` rather than walking the selection: a ``QItemSelectionRange`` is a
-        # rectangle, not a sequence, so ``for proxy in range_`` raises on PySide6; the raw
-        # walk that also sees a greyed row is :meth:`held_rows`.  The model has exactly one
-        # column, so every selected row is already one index.
+        # rectangle, not a sequence, so ``for proxy in range_`` raises on PySide6.  The model
+        # has exactly one column, so every selected row is already one index.
         rows = set()
         for proxy in self.selectionModel().selectedRows():
             row = self._model.row_of_index(proxy)
@@ -1360,20 +1339,17 @@ class HierarchyOutline(QTreeView):
         return sorted(rows)
 
     def selected_nodes(self) -> List[int]:
-        """Selected node ids, hidden rows dropped (a hidden node is not pickable)."""
-        return [self._model.node_at(r) for r in self._model.selectable_rows(
-            self.selected_rows())]
+        """Selected node ids, in row order."""
+        return [self._model.node_at(r) for r in self.selected_rows()]
 
     def set_selected_rows(self, rows: Sequence[int], emit: bool = True) -> List[int]:
-        """Select bundle rows, skipping the ones the current answer says are hidden."""
+        """Select bundle rows, skipping the ones the current filter has removed."""
         target = self._model
         selection = self.selectionModel()
         selection.clearSelection()
         accepted = []
         for row in rows:
             if row not in range(target.rows):
-                continue
-            if target.is_dim(row):
                 continue
             index = target.index_for_row(row)
             if not index.isValid():
@@ -1382,7 +1358,7 @@ class HierarchyOutline(QTreeView):
             accepted.append(row)
         if not emit:
             return accepted
-        self.selection_changed.emit([target.node_at(r) for r in self._model.selectable_rows(accepted)])
+        self.selection_changed.emit([target.node_at(r) for r in accepted])
         return accepted
 
     def set_selected_nodes(self, nodes: Sequence[int], emit: bool = True) -> List[int]:
@@ -1472,11 +1448,11 @@ class HierarchyOutline(QTreeView):
         """Ctrl+A: every row the filter allows, capped by the ceiling.
 
         A cap has to be visible or it reads as a broken shortcut, so when the tree is bigger
-        than the ceiling the pick degrades to one frontier level per root -- the same answer
+        than the ceiling the pick degrades to one mip band per root -- the same answer
         Alt+click gives -- and the status line names all three numbers: what was asked for,
         what was taken, and the ceiling that decided the difference.
         """
-        wanted = [r for r in self._model.visible_rows() if not self._model.is_dim(r)]
+        wanted = self._model.visible_rows()
         ceiling = self._max_select
         degraded = len(wanted) > ceiling
         rows = wanted
@@ -1484,8 +1460,8 @@ class HierarchyOutline(QTreeView):
             picked: List[int] = []
             seen: set = set()
             for root in self._model.roots():
-                level, _rows = self._model.best_subtree_level(root, ceiling)
-                for row in self._model.frontier(root, level):
+                mip, band = self._model.best_subtree_mip(root, ceiling)
+                for row in band:
                     if row not in seen:
                         seen.add(row)
                         picked.append(row)
@@ -1500,94 +1476,105 @@ class HierarchyOutline(QTreeView):
                     len(applied), len(wanted), ceiling))
         return len(applied)
 
-    def select_subtree(self, row: int, level: Optional[int] = None) -> Dict[str, Any]:
-        """Alt+click / double click / menu: pick one level of a subtree.
+    def select_subtree(self, row: int, mip: Optional[int] = None) -> Dict[str, Any]:
+        """Alt+click / Ctrl+Insert / menu: pick one mip band of a subtree.
 
-        Returns the level it used and how many rows landed in the selection, because the
-        whole point of the guard is that the user can see which level they got.
+        Returns the band it used and how many rows landed in the selection, because the whole
+        point of the guard is that the user can see which band they got.  ``mip`` is the
+        distance to the leaves, so band 0 is the leaves of this branch and the default is the
+        finest band the ceiling allows.
         """
         if not 0 <= row < self._model.rows:
-            return {"level": 0, "rows": 0, "nodes": []}
-        if level is None:
-            level, rows = self._model.best_subtree_level(row, self._max_select)
+            return {"mip": -1, "rows": 0, "total": 0, "nodes": []}
+        if mip is None:
+            mip, band = self._model.best_subtree_mip(row, self._max_select)
         else:
-            rows = self._model.frontier(row, int(level))
-        capped = rows[:self._max_select]
+            mip = int(mip)
+            band = self._model.mip_band(row, mip)
+        capped = band[:self._max_select]
         applied = self.set_selected_rows(capped)
-        total = self._model.subtree_size_of(row)
         self.status_message.emit(
-            "subtree of node {0}: level {1}, {2} of {3} rows selected"
-            " (ceiling {4})".format(self._model.node_at(row), level, len(applied),
-                                    len(rows), self._max_select))
-        return {"level": level, "rows": len(applied), "total": total,
+            "mip {0}: {1} of {2} rows (ceiling {3})".format(
+                mip, len(applied), len(band), self._max_select))
+        return {"mip": mip, "rows": len(applied),
+                "total": self._model.subtree_size_of(row),
                 "nodes": [self._model.node_at(r) for r in applied]}
 
-    # ------------------------------------------------------------- visibility
-    def toggle_visibility(self, rows: Sequence[int], subtree: Optional[bool] = None,
-                          show: bool = False) -> Dict[str, Any]:
-        """Hide or show rows, through the controller's door only.
+    # ---------------------------------------------------------------- draw set
+    def toggle_draw(self, rows: Sequence[int], subtree: bool = False) -> Dict[str, Any]:
+        """Flip the frame state of rows, through the controller's door only.
 
-        ``subtree`` None means "decide from the modifier the user actually used": the row
-        toggle click hides one row, and the same click with Alt held hides the branch under
-        it, which is the distinction the ruling asked for between a node and a subtree.
+        The view asks for a flip rather than setting an absolute state because it does not
+        own one: after a reload, a shell command, or a second tab, the last value the view
+        painted is not evidence of what the session holds.  The row toggle is one click, and
+        the same click with Alt held takes the whole branch with it.
         """
+        return self._draw_action("toggle", rows, subtree)
+
+    def set_draw(self, rows: Sequence[int], on: bool,
+                 subtree: bool = False) -> Dict[str, Any]:
+        """Put rows on the frame, or take them off, without asking what was there."""
+        return self._draw_action("draw" if on else "undraw", rows, subtree)
+
+    def draw_selection(self, on: bool, subtree: bool = False) -> Dict[str, Any]:
+        """The toolbar's action: the same ask, aimed at the current selection."""
+        rows = self.selected_rows() or ([self.current_row()] if self.current_row() >= 0 else [])
+        return self.set_draw(rows, on, subtree=subtree)
+
+    def _draw_action(self, action: str, rows: Sequence[int],
+                     subtree: bool) -> Dict[str, Any]:
         target_rows = [r for r in rows if 0 <= r < self._model.rows]
         nodes = [self._model.node_at(r) for r in target_rows]
         if not nodes:
-            self.status_message.emit("nothing selected: nothing to hide or show")
-            return {"changed": 0, "refusal": "nothing selected"}
-        deep = bool(subtree)
-        if show:
-            value, refusal = release_hidden_nodes(self._controller, nodes, subtree=deep)
+            refusal = "no row to {0}".format(action)
+            self.status_message.emit(refusal)
+            return {"changed": 0, "refusal": refusal}
+        if action == "draw":
+            value, refusal = draw_nodes(self._controller, nodes, subtree=subtree)
+        elif action == "undraw":
+            value, refusal = undraw_nodes(self._controller, nodes, subtree=subtree)
         else:
-            value, refusal = hide_nodes(self._controller, nodes, subtree=deep)
-        reply = self.refresh_visibility()
-        report = reply.get("report") if isinstance(reply, dict) else {}
+            value, refusal = toggle_drawn_nodes(self._controller, nodes, subtree=subtree)
+        return self._after_draw(action, nodes, subtree, value, refusal)
+
+    def draw_everything(self) -> Dict[str, Any]:
+        """Every root on the frame, which is the whole asset at its own level."""
+        value, refusal = draw_all_nodes(self._controller)
+        return self._after_draw("draw all", [], False, value, refusal)
+
+    def clear_frame(self) -> Dict[str, Any]:
+        """Nothing on the frame.  The selection stays where it is (ruling 10.42)."""
+        value, refusal = clear_drawn_nodes(self._controller)
+        return self._after_draw("clear", [], False, value, refusal)
+
+    def _after_draw(self, action: str, nodes: Sequence[int], subtree: bool,
+                    value: Any, refusal: str) -> Dict[str, Any]:
+        """Repaint the toggles, announce the change, and say what the frame now holds.
+
+        The window re-reads the draw list from the controller when it hears this; nothing
+        here carries a copy of it forward, which is the only way the row and the frame can
+        disagree.
+        """
+        reply = self.refresh_drawn()
+        state = reply.get("state") if isinstance(reply, dict) else {}
+        state = state if isinstance(state, dict) else {}
         payload = {
-            "nodes": nodes,
-            "subtree": deep,
-            "show": show,
+            "action": action,
+            "nodes": list(nodes),
+            "subtree": bool(subtree),
             "refusal": refusal,
-            "report": report or {},
+            "state": state,
             "reply": value if isinstance(value, dict) else {},
         }
-        self._sync_selection()
-        self.visibility_changed.emit(payload)
+        self.draw_changed.emit(payload)
         if refusal:
             self.status_message.emit(refusal)
-        else:
-            hidden = (report or {}).get("hidden_count", "?")
-            effective = (report or {}).get("effective_count", "?")
-            self.status_message.emit("{0} node(s) {1}: {2} explicit, {3} hidden "
-                                     "with the cascade".format(
-                                         len(nodes), "shown" if show else "hidden",
-                                         hidden, effective))
+            return payload
+        changed = (value or {}).get("changed_count", "?") if isinstance(value, dict) else "?"
+        on_frame = state.get("drawn_count", "?")
+        self.status_message.emit("{0}: {1} node(s) changed, {2} on the frame".format(
+            action, changed, on_frame))
         return payload
-
-    def show_everything(self) -> Dict[str, Any]:
-        value, refusal = release_hidden_nodes(self._controller)
-        reply = self.refresh_visibility()
-        self._sync_selection()
-        payload = {"report": reply.get("report") if reply else {},
-                   "reply": value if isinstance(value, dict) else {},
-                   "refusal": refusal}
-        self.visibility_changed.emit(payload)
-        self.status_message.emit(refusal or "all nodes shown")
-        return payload
-
-    def _sync_selection(self) -> None:
-        """Drop rows the controller stopped allowing, so the two views cannot disagree.
-
-        Hiding a selected node removes it from the selection on the controller's side
-        (ruling 10.32: hidden means not pickable), and a Qt selection set still holding that
-        row would push it back on the next change -- hence the read of :meth:`held_rows`
-        rather than of :meth:`selected_rows`, which has already lost the row to the flag
-        filter and would make this comparison always come out even.
-        """
-        held = self.held_rows()
-        kept = [r for r in held if not self._model.is_dim(r)]
-        if kept != held:
-            self.set_selected_rows(kept)
 
     # ------------------------------------------------------- representation
     def choose_representation(self, row: int, ref: Any) -> Dict[str, Any]:
@@ -1603,8 +1590,8 @@ class HierarchyOutline(QTreeView):
                 row_kind = ref.get("kind") or ref.get("label")
                 row_cluster = ref.get("cluster", ref)
             self._model.set_row_representation(row, row_kind, row_cluster)
-            self.draw_list_changed.emit({"node": node, "ref": ref,
-                                         "kind": row_kind, "cluster": row_cluster})
+            self.draw_changed.emit({"action": "representation", "node": node, "ref": ref,
+                                    "kind": row_kind, "cluster": row_cluster})
         self.status_message.emit(
             refusal or "node {0}: representation {1}".format(node, ref))
         return {"reply": value, "refusal": refusal, "node": node}
@@ -1650,10 +1637,11 @@ class HierarchyOutline(QTreeView):
     def zone_at(self, row: int, point) -> str:
         """Which click target a point fell into, or ``""`` for the plain row body.
 
-        Split out of :meth:`_press_zones` because the router's other half has side effects
-        a test cannot survive: the badge answer opens a modal menu.  Keeping the geometry
-        question pure means the hit map -- the part that made the graph feel random -- is
-        the part that gets pinned, and a leaf reports no triangle to hit.
+        Two targets per row now, and they no longer touch: the old row put a 16 px triangle
+        and an 18 px toggle side by side with no gap and near identical boxes, so half the
+        clicks that meant the fold landed on the draw set and the row you were reading
+        changed instead.  :data:`GLYPH_GAP` is the fix, and the empty answer is the case
+        where the click belongs to Qt's own selection handling.
         """
         rect = self.visualRect(self._model.index_for_row(row))
         if not rect.isValid():
@@ -1663,8 +1651,6 @@ class HierarchyOutline(QTreeView):
             return "branch"
         if zones["eye"].contains(point):
             return "eye"
-        if zones["badge"].contains(point):
-            return "badge"
         return ""
 
     def _press_zones(self, row: int, event) -> bool:
@@ -1674,22 +1660,23 @@ class HierarchyOutline(QTreeView):
             self.toggle_row(row)
             return True
         if hit == "eye":
-            subtree = bool(event.modifiers() & Qt.AltModifier)
-            if self._model.is_dim(row):
-                self.toggle_visibility([row], subtree=subtree, show=True)
-            else:
-                self.toggle_visibility([row], subtree=subtree)
-            return True
-        if hit == "badge":
-            self.badge_menu(row, self.viewport().mapToGlobal(self._event_point(event)))
+            self.toggle_draw([row], subtree=bool(event.modifiers() & Qt.AltModifier))
             return True
         return False
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        """Double click opens and closes the row, as it does in every other tree here.
+
+        It used to select a subtree, which is the one gesture a user cannot undo by clicking
+        again and cannot discover without a manual.  Ruling 10.42 gives the gesture back to
+        expansion; the subtree pick lives on Alt+click, Ctrl+Insert and the context menu.
+        """
         row = self._model.row_of_index(self.indexAt(self._event_point(event)))
         if row >= 0 and event.button() == Qt.LeftButton and not self._press_zones(row, event):
-            self.select_subtree(row)
-            return
+            if self._model.all_children_of(row):
+                self.toggle_row(row)
+                event.accept()
+                return
         super().mouseDoubleClickEvent(event)
 
     def wheelEvent(self, event) -> None:  # noqa: N802 - Qt naming
@@ -1752,19 +1739,32 @@ class HierarchyOutline(QTreeView):
             # The one shortcut for the guard rail: Alt+click is the mouse form of this.
             self.select_subtree(row)
             return
+        if key == Qt.Key_Space and row >= 0:
+            # The draw set has a keyboard path now, which is the only way the command is
+            # reachable without hunting an 18 px glyph with the mouse.
+            self.toggle_draw([row], subtree=bool(modifiers & Qt.ShiftModifier))
+            return
         super().keyPressEvent(event)
 
     # ----------------------------------------------------------------- menus
-    def build_badge_menu(self, row: int) -> QMenu:
-        """The inline representation chooser that replaces the picker panel.
+    def build_representation_menu(self, row: int) -> QMenu:
+        """The representation chooser, as a submenu of the row's context menu.
+
+        It used to hang off the row's badge, which meant a click that missed the badge by a
+        pixel opened a modal loop on top of the tree -- and a modal loop swallows the press
+        that would have moved the cursor, so the row you meant to read refused to select.  The
+        badge is gone; the choice is where a person looks for it when they want it.
 
         Built without being shown, on purpose: ``QMenu.exec`` opens a modal loop, so a
         builder that also pops the menu cannot be exercised by a test or by the acceptance
-        run at all.  :meth:`badge_menu` is the interactive wrapper that pops it.
+        run at all.
         """
         node = self._model.node_at(row)
         rows = self.representations_of(row)
-        menu = QMenu(self)
+        # The title is what the parent menu shows as the entry.  Built with ``QMenu(self)`` the
+        # submenu arrived unnamed, so the row's menu held a blank line between the draw verbs and
+        # "clear the frame" -- an entry a person can see and cannot read.
+        menu = QMenu(REPRESENTATION_MENU_TITLE, self)
         menu.setObjectName("outlineRepMenu")
         if not rows:
             action = menu.addAction("node {0}: no representation reported".format(node))
@@ -1787,24 +1787,16 @@ class HierarchyOutline(QTreeView):
                 lambda _checked=False, target=row: self._on_choice(target, None))
         return menu
 
-    def badge_menu(self, row: int, at) -> QMenu:
-        """Build and show the badge menu at ``at`` (the interactive half)."""
-        menu = self.build_badge_menu(row)
-        menu.exec(at)
-        return menu
-
     def _on_choice(self, row: int, ref: Any) -> Dict[str, Any]:
-        result = self.choose_representation(row, ref)
-        if not result.get("refusal"):
-            self.visibility_changed.emit({"choice": result, "nodes": [row]})
-        return result
+        return self.choose_representation(row, ref)
 
     def build_context_menu(self, row: int) -> QMenu:
         """The row's context menu, built and returned without being shown.
 
-        The level list is the point of this menu: ruling 10.36 asked for a way to choose how
-        deep a subtree selection goes, and a menu is the only place the per level counts can
-        live without a permanent second panel.
+        The band list is the point of the lower half: ruling 10.36 asked for a way to choose
+        how much of a subtree a selection takes, ruling 10.43 made the answer a mip band, and a
+        menu is the only place the per band counts can live without a permanent second panel.
+        The upper half is the draw set, which is the row's one real action.
         """
         menu = QMenu(self)
         menu.setObjectName("outlineMenu")
@@ -1813,17 +1805,22 @@ class HierarchyOutline(QTreeView):
             action = menu.addAction("no node under the cursor")
             action.setEnabled(False)
             return menu
-        if self._model.is_dim(row):
-            menu.addAction("show this node", lambda: self.toggle_visibility([row], show=True))
-            if self._model.all_children_of(row):
-                menu.addAction("show this subtree",
-                               lambda: self.toggle_visibility([row], subtree=True, show=True))
-            menu.addAction("show everything", self.show_everything)
+        if self._model.is_drawn(row):
+            menu.addAction("undraw this node", lambda: self.set_draw([row], False))
+            menu.addAction("flip this node", lambda: self.toggle_draw([row]))
         else:
-            menu.addAction("hide this node", lambda: self.toggle_visibility([row]))
-            if self._model.all_children_of(row):
-                menu.addAction("hide this subtree",
-                               lambda: self.toggle_visibility([row], subtree=True))
+            menu.addAction("draw this node", lambda: self.set_draw([row], True))
+            menu.addAction("flip this node", lambda: self.toggle_draw([row]))
+        if self._model.all_children_of(row):
+            if self._model.is_drawn(row):
+                menu.addAction("undraw this branch",
+                               lambda: self.set_draw([row], False, subtree=True))
+            else:
+                menu.addAction("draw this branch",
+                               lambda: self.set_draw([row], True, subtree=True))
+        menu.addSeparator()
+        menu.addMenu(self.build_representation_menu(row))
+        menu.addAction("clear the frame", self.clear_frame)
         menu.addSeparator()
         menu.addAction("fly to this node",
                        lambda: self.request_focus([row], reason="menu"))
@@ -1831,21 +1828,24 @@ class HierarchyOutline(QTreeView):
             menu.addAction("fly to the selection", lambda: self.fly_selection("menu"))
         menu.addAction("locate this row", lambda: self.focus_row(row, reason="menu"))
         menu.addSeparator()
-        # The guard rail as a list of numbers, which is what makes "select the subtree"
-        # something a user can decide instead of discover.
-        profile = self._model.subtree_levels(row, self._max_select)
-        for level, count in profile[1:]:
-            label = "select level {0} ({1} node{2})".format(
-                level, count, "" if count == 1 else "s")
+        # Every band of this subtree, with its count, which is what makes "select the subtree"
+        # something a user can decide instead of discover.  Mip 0 is listed: the leaves are the
+        # band a user usually means, and 1181 of them against a ceiling of 256 is what explains
+        # the 149 two entries further down.  A band that cannot fit is shown and disabled --
+        # taking its first 256 rows in row order would be a truncation nobody asked for.
+        profile = self._model.subtree_mips(row)
+        for mip, count in profile:
+            label = "select mip {0} ({1} node{2})".format(
+                mip, count, "" if count == 1 else "s")
             if count > self._max_select:
                 label += " - over the ceiling of {0}".format(self._max_select)
             action = menu.addAction(label)
-            action.setEnabled(count > 0)
+            action.setEnabled(count <= self._max_select)
             action.triggered.connect(
-                lambda _checked=False, target=row, at_level=level:
-                self.select_subtree(target, at_level))
+                lambda _checked=False, target=row, at_mip=mip:
+                self.select_subtree(target, at_mip))
         if profile:
-            menu.addAction("select subtree (best level)",
+            menu.addAction("select subtree (best mip)",
                            lambda: self.select_subtree(row))
         menu.addSeparator()
         menu.addAction("copy node id", lambda: self._copy_node(node))
@@ -1874,12 +1874,13 @@ class HierarchyOutline(QTreeView):
         """Model plus view state, for the status line, the tests and the acceptance run."""
         out = dict(self._model.stats())
         out.update({
+            "shown": len(self.shown_rows()),
             "selected": self.selected_nodes(),
             "selected_count": len(self.selected_rows()),
             "open_nodes": len(self._open_nodes),
             "max_select": self._max_select,
             "font_px": self.pixel_size(),
-            "visibility_note": self._visibility_note,
+            "draw_note": self._draw_note,
         })
         return out
 
@@ -1889,18 +1890,21 @@ class HierarchyOutline(QTreeView):
 # ---------------------------------------------------------------------------
 
 class HierarchyOutlineTab(QWidget):
-    """The dock content: a toolbar, the tree, and nothing else.
+    """The dock content: two rows of controls, the tree, and nothing else.
 
-    Ruling 10.36 retires the representation picker side panel along with the graph, so this
-    tab no longer splits itself against a second widget: the row carries the representation
-    badge and the badge opens the menu, which is the same information one click deep and
-    does not need a panel that follows the selection around.
+    Ruling 10.36 retired the representation picker panel; ruling 10.42 retired the third
+    toolbar row with it.  The row of hide/show buttons existed because hiding was the only way
+    to change the frame, and four verbs plus a readout on one line is what set the dock's
+    507 px floor -- wider than the tree it was above could use.  The commands that stay are
+    the ones with no keyboard equivalent; the rest live in the overflow menu and the window's
+    Outline menu, both of which reach the same methods.
     """
 
     selection_changed = Signal(list)
     focus_requested = Signal(dict)
-    visibility_changed = Signal(dict)
-    draw_list_changed = Signal(dict)
+    #: The draw set changed: a toggle, a clear, or a chosen representation.  The window
+    #: re-reads the frame from the controller when this fires.
+    draw_changed = Signal(dict)
     node_activated = Signal(int)
     #: Why a button, a refusal or a degraded bundle needs a line in the status bar: the view
     #: already has this signal, and the window only ever listens to the tab.
@@ -1914,6 +1918,7 @@ class HierarchyOutlineTab(QWidget):
         self._first_refresh = True
         self._last_note = ""
         self._last_bounds: Optional[Tuple[List[float], List[float]]] = None
+        self._cap = MAX_SELECT_DEFAULT
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -1930,7 +1935,9 @@ class HierarchyOutlineTab(QWidget):
         search_row.setSpacing(theme.SPACING)
         self.search = QLineEdit(bar)
         self.search.setObjectName("hierarchySearch")
-        self.search.setPlaceholderText("search: node, kind or material")
+        # Three of the four things the old row text showed are searchable; saying "node"
+        # alone made a person type a material name into a box that claimed not to take one.
+        self.search.setPlaceholderText("node, kind, material")
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self._on_search)
         self.search.returnPressed.connect(self._on_search_enter)
@@ -1944,66 +1951,43 @@ class HierarchyOutlineTab(QWidget):
         search_row.addWidget(self.mode_button)
         self.next_button = QPushButton("next", bar)
         self.next_button.setObjectName("hierarchyNext")
-        self.next_button.setToolTip("jump to the next match (locate mode walks them)")
+        self.next_button.setToolTip("jump to the next match")
         self.next_button.clicked.connect(lambda: self.view.locate_next(False))
         search_row.addWidget(self.next_button)
         bar_layout.addLayout(search_row)
 
         action_row = QHBoxLayout()
         action_row.setSpacing(theme.SPACING)
-        # Short words on the buttons, full sentences in the tooltips.  A themed QPushButton
-        # cannot shrink below its text plus the sheet's padding, so the labels are the dock's
-        # minimum width: this row (74+86+98+98+115 plus spacing and margins) is what sets the
-        # tab's 507 px floor, against the 200 px the retired graph tab demanded from a hard
-        # setMinimumWidth with no toolbar at all.  Measured on this PySide6 with the sheet
-        # already applied, which is the order atreeviewer/app.py uses (a tab built before
-        # apply_theme keeps 452 px and never recomputes it); breakdown in
-        # cache/p17_outline_width.log.  The window-level check is the 1280 assertion in
-        # tests/test_ui_docks.py.
-        self.expand_button = self._button("open", "open every branch", bar)
-        self.expand_button.clicked.connect(lambda: self._count(self.view.expand_all()))
-        self.collapse_button = self._button("close", "close every branch", bar)
-        self.collapse_button.clicked.connect(lambda: self._count(self.view.collapse_all()))
-        self.depth_button = self._button(
-            "%d deep" % EXPAND_DEPTH,
-            "open the tree to %d levels, the default view" % EXPAND_DEPTH, bar)
-        self.depth_button.clicked.connect(lambda: self._count(self.view.expand_depth(EXPAND_DEPTH)))
-        self.locate_button = self._button("locate",
-                                         "scroll to the selection and fly there", bar)
-        self.locate_button.clicked.connect(self._on_locate)
-        self.hide_button = self._button("hide", "hide the selected nodes", bar)
-        self.hide_button.clicked.connect(lambda: self._toggle(False, False))
-        self.hide_sub_button = self._button("sub hide", "hide the selected nodes and their "
-                                            "branches", bar)
-        self.hide_sub_button.clicked.connect(lambda: self._toggle(False, True))
-        self.show_button = self._button("show", "show the selected nodes", bar)
-        self.show_button.clicked.connect(lambda: self._toggle(True, False))
-        self.show_all_button = self._button("show all", "show every node again", bar)
-        self.show_all_button.clicked.connect(lambda: self._publish(self.view.show_everything()))
-        self.ceiling = QSpinBox(bar)
-        self.ceiling.setObjectName("hierarchyCeiling")
-        self.ceiling.setRange(1, 4096)
-        self.ceiling.setValue(MAX_SELECT_DEFAULT)
-        self.ceiling.setToolTip(
-            "cap: how many rows one subtree selection may hold (ruling 10.36)")
-        self.ceiling.valueChanged.connect(self._on_ceiling)
-        # Two rows of buttons instead of one: the widest row sets the dock's minimum
-        # width, and a single row of nine would put it past what a 1280 window can hand
-        # out, so the layout pass would fight the viewport for it.
-        action_row.addWidget(self.expand_button)
-        action_row.addWidget(self.collapse_button)
-        action_row.addWidget(self.depth_button)
-        action_row.addWidget(self.locate_button)
-        action_row.addWidget(self.ceiling)
-        action_row.addStretch(1)
-        bar_layout.addLayout(action_row)
-
-        vis_row = QHBoxLayout()
-        vis_row.setSpacing(theme.SPACING)
-        vis_row.addWidget(self.hide_button)
-        vis_row.addWidget(self.hide_sub_button)
-        vis_row.addWidget(self.show_button)
-        vis_row.addWidget(self.show_all_button)
+        # Four verbs that describe the frame, one menu for everything else, and the readout.
+        # Short words on the buttons, full sentences in the tooltips; the labels are the
+        # dock's minimum width, so "draw"/"undraw"/"all"/"clear" are what a 1280 px window
+        # can afford alongside a readable tree.
+        self.draw_button = self._button("draw", "put the selected nodes on the frame", bar)
+        self.undraw_button = self._button("undraw",
+                                         "take the selected nodes off the frame", bar)
+        self.all_button = self._button("all", "draw every root: the whole asset, "
+                                              "each at its own level", bar)
+        self.clear_button = self._button("clear", "draw nothing", bar)
+        # ``clicked`` carries the button's checked state, and the first parameter of
+        # ``draw_selection``/``undraw_selection`` is ``subtree``.  Connected straight, a
+        # press would feed that flag: a checkable draw button would quietly start drawing
+        # every descendant.  The lambdas drop the argument instead of relying on it being
+        # false because these four buttons are not checkable today.
+        self.draw_button.clicked.connect(lambda _checked=False: self.draw_selection())
+        self.undraw_button.clicked.connect(lambda _checked=False: self.undraw_selection())
+        self.all_button.clicked.connect(self.draw_everything)
+        self.clear_button.clicked.connect(self.clear_frame)
+        self.more_button = QToolButton(bar)
+        self.more_button.setObjectName("hierarchyMore")
+        self.more_button.setText("...")
+        self.more_button.setPopupMode(QToolButton.InstantPopup)
+        self.more_button.setToolTip("open the tree, choose the cap, locate the selection")
+        self.more_button.setMenu(self._build_more_menu(bar))
+        action_row.addWidget(self.draw_button)
+        action_row.addWidget(self.undraw_button)
+        action_row.addWidget(self.all_button)
+        action_row.addWidget(self.clear_button)
+        action_row.addWidget(self.more_button)
         self.counts = QLabel("no asset", bar)
         self.counts.setObjectName("hierarchyCounts")
         self.counts.setProperty("role", "stat")
@@ -2011,8 +1995,8 @@ class HierarchyOutlineTab(QWidget):
         # buttons keep their width, the line clips, and the full text stays in the tooltip.
         self.counts.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.counts.setMinimumWidth(0)
-        vis_row.addWidget(self.counts, 1)
-        bar_layout.addLayout(vis_row)
+        action_row.addWidget(self.counts, 1)
+        bar_layout.addLayout(action_row)
 
         root.addWidget(bar)
         self.view = HierarchyOutline(controller, self)
@@ -2020,10 +2004,9 @@ class HierarchyOutlineTab(QWidget):
 
         self.view.selection_changed.connect(self._forward_selection)
         self.view.focus_requested.connect(self._forward_focus)
-        self.view.visibility_changed.connect(self._forward_visibility)
-        self.view.draw_list_changed.connect(self.draw_list_changed)
+        self.view.draw_changed.connect(self._forward_draw)
         self.view.status_message.connect(self.status_message)
-        self.view.search_requested.connect(self.search.setFocus)
+        self.view.search_requested.connect(self.focus_search)
         self.refresh()
 
     # ------------------------------------------------------------------ build
@@ -2032,6 +2015,45 @@ class HierarchyOutlineTab(QWidget):
         button.setToolTip(tip)
         button.setProperty("role", "outline")
         return button
+
+    def _build_more_menu(self, parent: QWidget) -> QMenu:
+        """The overflow menu: the commands that do not need to be visible to be findable.
+
+        Every entry calls the same method a keyboard shortcut calls, so there is one answer
+        to "what does open all do" wherever the user reaches for it.
+        """
+        menu = QMenu(parent)
+        menu.setObjectName("hierarchyMoreMenu")
+        menu.addAction("open every branch", self.open_every_branch)
+        menu.addAction("close every branch", self.close_every_branch)
+        menu.addAction("%d deep (default)" % EXPAND_DEPTH, self.expand_default)
+        menu.addSeparator()
+        menu.addAction("locate the selection", self.locate_selection)
+        menu.addSeparator()
+        for value in CAP_PRESETS:
+            action = menu.addAction("cap: %d rows" % value)
+            action.setCheckable(True)
+            action.setChecked(value == self._cap)
+            action.triggered.connect(
+                lambda _checked=False, at=value: self.set_cap(at))
+        return menu
+
+    def set_cap(self, value: int) -> int:
+        """The subtree ceiling, in rows.  Ruling 10.42 keeps it on the selection only.
+
+        The menu ticks follow the number here rather than in the menu handler, because the cap
+        is also reachable from a shortcut and from the shell; a tick that only moved when the
+        menu itself was used is a second copy of the state, which is what this ruling is about.
+        """
+        self._cap = self.view.set_max_select(value)
+        for action in self.more_button.menu().actions():
+            if action.isCheckable():
+                action.setChecked(action.text() == "cap: %d rows" % self._cap)
+        self._update_counts(self.view.stats())
+        return self._cap
+
+    def cap(self) -> int:
+        return self._cap
 
     # ------------------------------------------------------------------ wiring
     def set_controller(self, controller: Any) -> None:
@@ -2045,9 +2067,9 @@ class HierarchyOutlineTab(QWidget):
             self._first_refresh = False
             if stats.get("rows"):
                 self.view.default_expansion()
-                stats = dict(self.view.stats())
+        stats = self.view.stats()
         self._update_counts(stats)
-        self._set_visibility_enabled(not self.view.visibility_note())
+        self._set_draw_enabled(not self.view.draw_note())
         return stats
 
     # ``rebuild`` is the name the window already calls on a loaded asset.
@@ -2069,17 +2091,62 @@ class HierarchyOutlineTab(QWidget):
             self._update_counts(stats)
         return note
 
-    def _set_visibility_enabled(self, enabled: bool) -> None:
-        for button in (self.hide_button, self.hide_sub_button, self.show_button,
-                       self.show_all_button):
+    # --------------------------------------------------------------- commands
+    # The toolbar buttons, the menu items and the keyboard shortcuts all land on these five
+    # names, so "what does draw do" has one answer and one status line wherever it is asked
+    # from.  A command that only existed on a button could not be reached without the mouse,
+    # which is half of what ruling 10.42 is fixing.
+
+    def draw_selection(self, subtree: bool = False) -> Dict[str, Any]:
+        return self._publish(self.view.draw_selection(True, subtree=subtree))
+
+    def undraw_selection(self, subtree: bool = False) -> Dict[str, Any]:
+        return self._publish(self.view.draw_selection(False, subtree=subtree))
+
+    def draw_everything(self) -> Dict[str, Any]:
+        return self._publish(self.view.draw_everything())
+
+    def clear_frame(self) -> Dict[str, Any]:
+        return self._publish(self.view.clear_frame())
+
+    def locate_selection(self) -> Dict[str, Any]:
+        return self._publish(self.view.fly_selection(reason="locate"))
+
+    def open_every_branch(self) -> Dict[str, Any]:
+        self._count(self.view.expand_all())
+        return {"open_nodes": len(self.view.open_nodes())}
+
+    def close_every_branch(self) -> Dict[str, Any]:
+        self._count(self.view.collapse_all())
+        return {"open_nodes": len(self.view.open_nodes())}
+
+    def expand_default(self) -> Dict[str, Any]:
+        self._count(self.view.expand_depth(EXPAND_DEPTH))
+        return {"open_nodes": len(self.view.open_nodes())}
+
+    def focus_tree(self) -> bool:
+        """Give the keyboard to the tree, so the next key press is a row command."""
+        self.view.setFocus(Qt.OtherFocusReason)
+        return self.view.hasFocus()
+
+    def focus_search(self) -> bool:
+        """Give the keyboard to the search field and select what is already there."""
+        self.search.setFocus(Qt.OtherFocusReason)
+        self.search.selectAll()
+        return self.search.hasFocus()
+
+    def _set_draw_enabled(self, enabled: bool) -> None:
+        for button in (self.draw_button, self.undraw_button, self.all_button,
+                       self.clear_button):
             button.setEnabled(enabled)
-            button.setToolTip(("hide or show nodes, the controller owns the answer"
-                               if enabled else self.view.visibility_note()))
+            button.setToolTip(("draw or undraw nodes, the controller owns the answer"
+                               if enabled else self.view.draw_note()))
         if not enabled:
-            self.status_message.emit(self.view.visibility_note())
+            self.status_message.emit(self.view.draw_note())
 
     def _on_search(self, text: str) -> None:
-        stats = self.view.set_filter(text, self._mode())
+        self.view.set_filter(text, self._mode())
+        stats = self.view.stats()
         self._update_counts(stats)
         if text.strip() and stats.get("matches"):
             self.view.locate_next(False, fly=False)
@@ -2097,55 +2164,46 @@ class HierarchyOutlineTab(QWidget):
         return MODE_LOCATE if self.mode_button.isChecked() else MODE_FILTER
 
     def _on_mode(self, checked: bool) -> None:
+        # Only the mode button changes its own label.  The old handler retitled its
+        # neighbour from "find" to "next" on the same click, so the button you had just
+        # pressed renamed the button you had not, and neither word described what pressing
+        # the second one would do.
         self.mode_button.setText(MODE_LOCATE if checked else MODE_FILTER)
-        self.next_button.setText("next" if checked else "find")
-        stats = self.view.set_filter(self.search.text(), self._mode())
-        self._update_counts(stats)
-
-    def _on_locate(self) -> None:
-        rows = self.view.selected_rows()
-        if not rows:
-            self.status_message.emit("locate: nothing is selected")
-            return
-        self.view.focus_row(rows[0], fly=True, reason="locate")
-
-    def _on_ceiling(self, value: int) -> None:
-        self.view.set_max_select(value)
+        self.view.set_filter(self.search.text(), self._mode())
         self._update_counts(self.view.stats())
-
-    def _toggle(self, show: bool, subtree: bool) -> None:
-        rows = self.view.selected_rows()
-        if not rows and self.view.current_row() >= 0:
-            rows = [self.view.current_row()]
-        payload = self.view.toggle_visibility(rows, subtree=subtree, show=show)
-        self._publish(payload)
 
     def _count(self, opened: int) -> None:
         self._update_counts(self.view.stats())
         self.status_message.emit("outline: {0} branches open".format(opened))
 
-    def _publish(self, payload: Any) -> None:
+    def _publish(self, payload: Any) -> Dict[str, Any]:
         if isinstance(payload, dict) and payload.get("refusal"):
             self.status_message.emit(str(payload["refusal"]))
         self._update_counts(self.view.stats())
+        return payload if isinstance(payload, dict) else {}
 
     def _update_counts(self, stats: Dict[str, Any]) -> None:
         stats = stats if isinstance(stats, dict) else {}
         get = stats.get
         # One short line, because the label sits in a dock that can be half this width and a
         # wrapped stat line reads as a bug.  The full picture is the tooltip.
-        self.counts.setText("{rows} rows | {visible} shown | sel {sel} | hid {dim} "
-                            "| max {max_}".format(
-                                rows=get("rows", 0), visible=get("visible", 0),
-                                sel=get("selected_count", 0), dim=get("dim", 0),
+        #
+        # "shown" is the fold-aware count, not the filter's: the old line printed the number
+        # of rows the search allowed while the tree showed the seven that were unfolded, and
+        # a readout that cannot be checked by looking is worse than no readout.
+        self.counts.setText("{rows} rows | {shown} shown | draw {drawn} | sel {sel} "
+                            "| cap {max_}".format(
+                                rows=get("rows", 0), shown=get("shown", 0),
+                                drawn=get("drawn", 0), sel=get("selected_count", 0),
                                 max_=get("max_select", MAX_SELECT_DEFAULT)))
         detail = [
-            "rows {rows}, {visible} reachable under the filter, {dim} hidden".format(**{
-                k: get(k, 0) for k in ("rows", "visible", "dim")}),
+            "rows {rows}, {shown} on screen, {visible} reachable under the filter, "
+            "{drawn} drawn".format(**{
+                k: get(k, 0) for k in ("rows", "shown", "visible", "drawn")}),
             "source: {0}".format(get("source", "none")),
             "depth {0}, {1} roots, {2} branches open".format(
                 get("max_depth", 0), get("roots", 0), get("open_nodes", 0)),
-            "selection {0} node(s), ceiling {1} rows".format(
+            "selection {0} node(s), cap {1} rows".format(
                 get("selected_count", 0), get("max_select", MAX_SELECT_DEFAULT)),
             "text {0} px".format(get("font_px", theme.FONT_SIZE)),
         ]
@@ -2179,9 +2237,9 @@ class HierarchyOutlineTab(QWidget):
             self.status_message.emit(str(payload.get("note") or "no bounds to fly to"))
         self.focus_requested.emit(payload if isinstance(payload, dict) else {})
 
-    def _forward_visibility(self, payload: Dict[str, Any]) -> None:
+    def _forward_draw(self, payload: Dict[str, Any]) -> None:
         self._update_counts(self.view.stats())
-        self.visibility_changed.emit(payload if isinstance(payload, dict) else {})
+        self.draw_changed.emit(payload if isinstance(payload, dict) else {})
 
     # ------------------------------------------------------------------- doors
     def selected_nodes(self) -> List[int]:
@@ -2208,4 +2266,4 @@ class HierarchyOutlineTab(QWidget):
         self._model_clear()
 
     def _model_clear(self) -> None:
-        self.view.model.set_bundle(None, [], [])
+        self.view.model.set_bundle(None)

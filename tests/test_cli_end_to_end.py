@@ -202,7 +202,7 @@ REQUIREMENT_MAP: tuple = (
         "tests": (
             "RealAssetTest.test_hierarchy_semantics",
             "RealAssetTest.test_representations_follow_the_stored_order",
-            "RealAssetTest.test_selection_of_real_nodes_renders",
+            "RealAssetTest.test_drawn_real_nodes_render",
             "SyntheticSessionTest.test_full_chain",
         ),
         "basis": "INFERRED: representation model is contract section 3 and 10.1",
@@ -230,18 +230,19 @@ REQUIREMENT_MAP: tuple = (
     },
     {
         "req": "4.2",
-        "statement": "selecting nodes draws them, and a selection that overflows device memory is stated and survived, not crashed",
+        "statement": "drawing is an explicit set the session answers for, and a frame that overflows device memory is stated and survived, not crashed",
         "commands": ("select", "node", "render", "stats"),
         "tests": (
-            "RealAssetTest.test_selection_of_real_nodes_renders",
-            "NodeVisibilityTest.test_a_hidden_node_leaves_the_frame_and_cannot_be_picked",
+            "RealAssetTest.test_drawn_real_nodes_render",
+            "NodeDrawSetTest.test_nothing_is_drawn_until_the_frame_is_asked_for",
             "test_cli_vram_pressure.TightBudgetPressureTest.test_crossing_the_budget_evicts_and_reports_it",
             "test_cli_vram_pressure.TightBudgetPressureTest.test_the_session_still_answers_after_the_pressure",
             "test_cli_vram_pressure.FullSelectionPressureTest.test_selecting_every_node_states_its_limit_and_the_session_recovers",
             "test_cli_vram_pressure.FullSelectionEvictionTest.test_every_node_of_the_asset_evicts_and_the_scene_still_clears_to_the_gradient",
             "test_cli_vram_pressure.EvictionChurnSurvivalTest.test_rotating_selections_under_a_256_kib_ceiling_keep_the_child_alive",
         ),
-        "basis": "phase 7 task 2, the 25.9 GB worst case of asset A and the 2 MiB select-all pressure",
+        "basis": "phase 7 task 2, the 25.9 GB worst case of asset A and the 2 MiB select-all pressure; "
+                 "the verb split is docs/CONTRACT.md 10.42",
     },
     {
         "req": "4.3",
@@ -368,7 +369,7 @@ REQUIREMENT_MAP: tuple = (
         "tests": (
             "AssetGateTest.test_missing_shipped_assets_are_not_green",
             "RealAssetTest.test_container_truth_table",
-            "RealAssetTest.test_selection_of_real_nodes_renders",
+            "RealAssetTest.test_drawn_real_nodes_render",
             "test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope",
             "PixelEvidenceTest.test_the_gpu_report_reaches_the_cli",
         ),
@@ -410,7 +411,7 @@ REQUIREMENT_FRAMES: dict = {
     "3.1": ("02_hierarchy_outliner",),
     "3.2": ("04_representation_list", "04_representation_switched"),
     "4.1": ("02_hierarchy_outliner", "02b_outline_row_text"),
-    "4.2": ("03_selection_single", "03_selection_multi", "03_outline_hidden"),
+    "4.2": ("03_selection_empty_frame", "03_selection_single_viewport", "03_outline_drawn"),
     "4.3": ("01_empty_viewport", "01_empty_viewport_gradient_*"),
     "4.4": ("05_default_channel_hud", "08_idle_stopped"),
     "4.5": ("gap", "the debug overlay has no acceptance step of its own on main: step_channels and step_materials never toggle a layer, so the overlay is proven by tests/test_render_debug.RealAssetOverlayTest pixel diffs and by the CLI debug verb instead"),
@@ -717,7 +718,7 @@ class CliSessionCase(unittest.TestCase):
         "material 0 clear_map bc",
         "material 0 clear_map normal",
         "material 0 alpha_clip 0.333",
-        "node show all",
+        "node draw none",
         "select",
     )
 
@@ -794,9 +795,9 @@ class GrammarErrorTest(CliSessionCase):
             ("camera twist 1 2", "expected fit|focus|orbit|pan|zoom"),
             ("camera orbit", "needs 2"),
             ("camera orbit a b", "must be numbers"),
-            ("node nonsense", "expected hide|show|hidden"),
-            ("node hide", "needs a node index"),
-            ("node hide 999999", "out of range"),
+            ("node nonsense", "expected draw|undraw|toggle|drawn"),
+            ("node draw", "needs a node index"),
+            ("node draw 999999", "out of range"),
             ("render 0 0", "out of range"),
             ("layout diagonal", "unknown layout"),
             ("tab new nonsense", "unknown tab kind"),
@@ -869,9 +870,9 @@ class SyntheticSessionTest(CliSessionCase):
             "camera zoom 0.4",
             "camera focus -1 -1 -1 1 1 1",
             "render 64 64",
-            "node hide 2",
-            "node hidden",
-            "node show 2",
+            "node draw 2",
+            "node drawn",
+            "node undraw 2 subtree",
             "material list",
             "material 0 alpha_clip 0.5",
             "tab new hierarchy side",
@@ -893,6 +894,9 @@ class SyntheticSessionTest(CliSessionCase):
         path = png("acceptance.png")
         lines = [
             "select 0",
+            # Ruling 10.42 splits these two: selecting says where the user is, drawing is the
+            # line that puts geometry on the frame.  A chain that only selects renders nothing.
+            "node draw 0",
             "representations 0",
             "pick",
             "channel vertex_normal",
@@ -916,7 +920,7 @@ class SyntheticSessionTest(CliSessionCase):
             "camera_state must come from dev1's OrbitCamera",
         )
         self.assertTrue(all(isinstance(reply["ms"], float) and reply["ms"] >= 0.0 for reply in replies))
-        frame = replies[4]["data"]
+        frame = replies[5]["data"]
         self.assertEqual(frame["backend"], "wgpu", "the frame was not drawn by the GPU")
         self.assertEqual(frame["renderer"], "ViewerRenderer", "the frame was not drawn by dev2's renderer")
         self.assertGreater(frame["pixels"]["covered_pixels"], 0, "the acceptance frame is empty")
@@ -1008,74 +1012,99 @@ class SyntheticSessionTest(CliSessionCase):
         self.assertFalse(kept["changed"])
 
 
-class NodeVisibilityTest(CliSessionCase):
-    """Ruling 10.32 constraint 4, given a CLI surface by ruling 10.36.
+class NodeDrawSetTest(CliSessionCase):
+    """Ruling 10.42: the frame is an explicit set, so the CLI has to own it as one.
 
-    The outliner's eye glyph is a thin shell over ``node``, so the promise the tab makes --
-    hidden means not drawn and not pickable, a branch goes with its root, and the undo is
-    granular -- has to hold on the session itself, with the real reader and the real
-    renderer answering.  A count in the reply is not evidence; the frame is.
+    The outliner's eye glyph is a thin shell over ``node``, so what the tab promises -- nothing
+    is drawn until something is asked for, a row draws exactly the row it named, and the way
+    back is the same glyph -- has to hold on the session itself, with the real reader and the
+    real renderer answering.  A count in a reply is not evidence; the frame is.
     """
 
-    def test_a_hidden_node_leaves_the_frame_and_cannot_be_picked(self):
+    def test_nothing_is_drawn_until_the_frame_is_asked_for(self):
         self.fresh()
-        state = self.ok("node hidden", "the state read")
-        self.assertEqual(state["hidden"], [], state)
-        self.assertEqual(state["effective"], [], state)
-        self.assertEqual(state["hidden_count"], 0, state)
-        self.ok("select 2 3 4", "select the three leaves")
-        before = self.ok("render 64 64", "frame with three leaves")
-        self.assertEqual(before["items"], 3, before)
-        hidden = self.ok("node hide 2", "hide one leaf")
-        self.assertEqual(hidden["action"], "hide", hidden)
-        self.assertEqual(hidden["changed"], [2], hidden)
-        self.assertEqual(hidden["hidden"], [2], hidden)
-        self.assertEqual(hidden["hidden_count"], 1, hidden)
-        self.assertEqual(hidden["effective_count"], 1, hidden)
-        # The frame loses it: the item count is the evidence, not a flag in a dict.
-        after = self.ok("render 64 64", "frame after the hide")
-        self.assertEqual(after["items"], 2, after)
-        # Not pickable, and the refusal names the door back rather than saying "no".
-        select = harness.assert_failed(self.send("select 2"), "hidden", "select a hidden node")
-        self.assertIn("node show 2", select)
-        pick = harness.assert_failed(self.send("pick 2 0"), "hidden", "pick a hidden node")
-        self.assertIn("node show 2", pick)
-        # ``nodes`` carries the derived state, so a script sees the cascade instead of
-        # re-deriving it, and a hidden row still answers for its node rather than raising.
+        state = self.ok("node drawn", "the state read")
+        self.assertEqual(state["drawn"], [], state)
+        self.assertEqual(state["drawn_count"], 0, state)
+        # An undrawn asset is still a browsable one: ruling 10.42 took the frame out of the
+        # selection path, it did not make an undrawn node unreachable.
+        self.assertEqual(self.ok("select 2 3 4", "select before drawing")["selected"], [2, 3, 4])
+        self.assertEqual(self.ok("pick 2 0", "pick before drawing")["node"], 2)
+        empty = self.ok("render 64 64", "frame with nothing drawn")
+        self.assertEqual(empty["items"], 0, empty)
         row = [n for n in self.ok("nodes 8", "nodes")["items"] if n["node"] == 2][0]
-        self.assertTrue(row["hidden"], row)
-        shown = self.ok("node show 2", "show it again")
-        self.assertEqual(shown["hidden"], [], shown)
-        self.assertEqual(self.ok("select 2 3 4", "reselect")["selected"], [2, 3, 4])
-        self.assertEqual(self.ok("render 64 64", "frame restored")["items"], 3)
+        self.assertFalse(row["drawn"], row)
+        drawn = self.ok("node draw 2", "draw one leaf")
+        self.assertEqual(drawn["action"], "draw", drawn)
+        self.assertEqual(drawn["changed"], [2], drawn)
+        self.assertEqual(drawn["drawn"], [2], drawn)
+        self.assertEqual(drawn["drawn_count"], 1, drawn)
+        # The selection is untouched by a draw, and the frame gained exactly the one item.
+        self.assertEqual(drawn["selected"], [2, 3, 4], drawn)
+        self.assertEqual(self.ok("render 64 64", "frame after the draw")["items"], 1)
+        self.assertTrue([n for n in self.ok("nodes 8", "nodes")["items"]
+                         if n["node"] == 2][0]["drawn"], "the row must report itself")
+        # Asking twice is not a second copy of the geometry.
+        again = self.ok("node draw 2", "redraw the same leaf")
+        self.assertEqual(again["changed"], [], again)
+        self.assertEqual(again["drawn"], [2], again)
+        off = self.ok("node undraw 2", "take it back off")
+        self.assertEqual(off["action"], "undraw", off)
+        self.assertEqual(off["drawn"], [], off)
+        self.assertEqual(self.ok("render 64 64", "frame cleared")["items"], 0)
+        self.assertEqual(self.ok("select 2 3 4", "the selection outlives the frame")["selected"],
+                         [2, 3, 4])
 
-    def test_hiding_a_branch_cascades_and_the_undo_is_granular(self):
+    def test_a_row_draws_the_branch_it_named_and_nothing_else(self):
         self.fresh()
-        self.ok("select 1 2 3 4", "select the whole branch")
-        hidden = self.ok("node hide 1", "hide an internal node")
-        # Only the named row is recorded; the descendants are off through the cascade, which
-        # is why the two counts differ and why an undo can never resurrect a row on a guess.
-        self.assertEqual(hidden["hidden"], [1], hidden)
-        self.assertEqual(hidden["hidden_count"], 1, hidden)
-        self.assertEqual(hidden["effective_count"], 3, hidden)
-        self.assertEqual(hidden["dropped_from_selection"], [1, 2, 3], hidden)
-        self.assertEqual(hidden["selected"], [4], hidden)
-        self.assertEqual(self.ok("node hidden", "state")["effective"], [1, 2, 3])
-        self.assertEqual(self.ok("render 64 64", "one branch off")["items"], 1)
-        # A twig hidden on its own stays hidden when the branch is released.
-        self.ok("node hide 3", "hide one twig explicitly as well")
-        released = self.ok("node show 1", "release the branch")
-        self.assertEqual(released["hidden"], [3], released)
-        self.assertEqual(released["effective_count"], 1, released)
-        # ``subtree`` writes the branch explicitly, so the undo can name the branch at all.
-        widened = self.ok("node hide 1 subtree", "hide the branch explicitly")
+        # No cascade in either direction: node 1 owns 2 and 3, and drawing the branch root
+        # alone says nothing about the twigs.  This is what makes a row's toggle truthful.
+        branch = self.ok("node draw 1", "draw an internal node")
+        self.assertEqual(branch["subtree"], False, branch)
+        self.assertEqual(branch["drawn"], [1], branch)
+        self.assertEqual(self.ok("render 64 64", "one branch row on the frame")["items"], 1)
+        widened = self.ok("node draw 1 subtree", "draw the branch itself")
         self.assertEqual(widened["subtree"], True, widened)
-        self.assertEqual(widened["hidden"], [1, 2, 3], widened)
-        self.assertEqual(widened["changed"], [1, 2], widened)
-        everything = self.ok("node show all", "the toolbar's show-all button")
-        self.assertEqual(everything["action"], "show all", everything)
-        self.assertEqual(everything["hidden"], [], everything)
-        self.assertEqual(self.ok("node hidden", "clean again")["hidden"], [])
+        self.assertEqual(widened["changed"], [2, 3], widened)
+        self.assertEqual(widened["drawn"], [1, 2, 3], widened)
+        self.assertEqual(self.ok("render 64 64", "the whole branch")["items"], 3)
+        # The flip is the glyph's own verb, and it goes back to exactly where it started.
+        flipped = self.ok("node toggle 1 subtree", "flip the branch off")
+        self.assertEqual(flipped["changed"], [1, 2, 3], flipped)
+        self.assertEqual(flipped["drawn"], [], flipped)
+        self.assertEqual(self.ok("render 64 64", "branch gone")["items"], 0)
+        single = self.ok("node toggle 1", "flip one row back on")
+        self.assertEqual(single["drawn"], [1], single)
+        self.assertEqual(self.ok("node undraw 1 subtree", "clear the branch explicitly")["drawn"],
+                         [], "subtree undraw takes the branch with the row")
+
+    def test_the_frame_verbs_answer_for_the_whole_asset(self):
+        self.fresh()
+        self.ok("node draw 4", "leave one row drawn first")
+        rows = self.ok("nodes 8", "the whole tree")["items"]
+        # Read from the asset rather than assumed: a root is a node nobody else names as a child.
+        roots = sorted({int(row["node"]) for row in rows}
+                       - {int(child) for row in rows for child in row["children"]})
+        self.assertTrue(roots, roots)
+        every = self.ok("node draw all", "the toolbar's every-root button")
+        self.assertEqual(every["action"], "draw", every)
+        # Every root, not every node: a root's own representation covers its branch, and
+        # 2361 uploads is the cost this ruling refuses to pay for a button.
+        self.assertTrue(set(roots).issubset(set(every["drawn"])), every)
+        # The extra row is the one this case drew by hand: the button adds the roots, it does
+        # not wipe what the user had already put on the frame.
+        self.assertEqual(set(every["drawn"]) - set(roots), {4}, every)
+        self.assertEqual(every["changed"], [0], every)
+        self.assertLess(every["drawn_count"], every["nodes"], "roots are not the whole tree")
+        cleared = self.ok("node draw none", "the clear button")
+        self.assertEqual(cleared["action"], "clear", cleared)
+        self.assertEqual(cleared["drawn"], [], cleared)
+        self.assertEqual(self.ok("node drawn", "state")["drawn"], [])
+        self.assertEqual(self.ok("render 64 64", "an empty frame again")["items"], 0)
+        # And the grammar refuses the old vocabulary instead of guessing at it.
+        refused = harness.assert_failed(self.send("node hide 2"), "unknown node subcommand",
+                                        "the retired verb")
+        self.assertIn("draw|undraw|toggle|drawn", refused)
 
 
 class PristineSessionTest(CliSessionCase):
@@ -1159,6 +1188,7 @@ class NewVerbTest(CliSessionCase):
         semantic_path = png("vc_semantic.png")
         self.fresh()
         self.ok("select 2", "select")
+        self.ok("node draw 2", "a colour mode is only visible on a drawn node")
         self.ok("channel vertex_color", "the colour channels need the vertex colour pass")
         raw = harness.assert_ok(self.send("vertex_color raw"), "raw")
         self.assertEqual(raw["vertex_color"], "raw")
@@ -1186,6 +1216,7 @@ class NewVerbTest(CliSessionCase):
     def test_voxel_backend_grammar(self):
         self.fresh()
         self.ok("select 0 1", "the voxel backend claim needs voxel backed nodes in the frame")
+        self.ok("node draw 0 1", "and a backend only shows on a drawn one")
         hardware = harness.assert_ok(self.send("voxel_backend hardware"), "hardware")
         self.assertEqual(hardware["voxel_backend"], "hardware")
         self.assertEqual(hardware["default"], "hardware")
@@ -1271,7 +1302,8 @@ class NewVerbTest(CliSessionCase):
         self.assertTrue(all(all_on["state"].values()), "debug all on enables every layer")
         #: contract 10.3: source and selection only reach the overlay once a renderer
         #: instance exists, so the wiring claim is measured after the first frame.
-        self.ok("select 0 1", "the overlay needs nodes to draw")
+        self.ok("select 0 1", "the overlay hull needs nodes under the cursor")
+        self.ok("node draw 0 1", "and a frame to draw them into")
         harness.assert_ok(self.send("render 48 48 %s" % png("dbg_wire.png")), "render with overlays on")
         live = harness.assert_ok(self.send("debug lod_sphere on"), "a second layer after the first frame")
         self.assertFalse(live["pending"], "a renderer instance exists now, the flags may not still be queued")
@@ -1288,6 +1320,7 @@ class NewVerbTest(CliSessionCase):
         normal = _make_map("mat_normal.png", ((128, 128, 255), (100, 140, 250)))
         self.fresh()
         self.ok("select 2", "select")
+        self.ok("node draw 2", "a map only changes pixels on a drawn node")
         listed = harness.assert_ok(self.send("material list"), "material list")
         row = listed["items"][0]
         self.assertIn("double_sided", row, "the material row must expose the double_sided field")
@@ -1327,9 +1360,10 @@ class NewVerbTest(CliSessionCase):
     def test_material_double_sided_switch(self):
         """Grammar is mine; the per material write path is dev1's (contract 9.5, 10.9)."""
         self.fresh()
-        #: the pixel claim below needs a selection, and node 2 is the one the material
-        #: map test proves draws measurable geometry through the base_color pass.
-        self.ok("select 2", "select a node so the double sided frame has something to draw")
+        #: the pixel claim below needs geometry on the frame, and node 2 is the one the
+        #: material map test proves draws measurable pixels through the base_color pass.
+        self.ok("select 2", "select the node the frame is read from")
+        self.ok("node draw 2", "and put it on the frame")
         listed = harness.assert_ok(self.send("material list"), "material list")
         before = listed["items"][0]["double_sided"]
         gap = harness.member_gap("atreeviewer.core.materials", ["MaterialTable.set_double_sided"])
@@ -1401,7 +1435,10 @@ class PixelEvidenceTest(unittest.TestCase):
 
         cls.controller = HeadlessController()
         cls.controller.load(synthetic())
+        # Ruling 10.42: a selection is a cursor, not geometry.  Every pixel claim in this class
+        # needs something on the frame, so the frame has to be asked for by name.
         cls.controller.set_selection([2, 3, 4])
+        cls.controller.draw_nodes([2, 3, 4])
         cls.controller.drive_camera("fit", [])
         cls.coverage_floor = 0.002
 
@@ -1410,6 +1447,25 @@ class PixelEvidenceTest(unittest.TestCase):
         controller = getattr(cls, "controller", None)
         if controller is not None:
             controller.dispose()
+
+    def show(self, nodes) -> tuple:
+        """Select *and* draw ``nodes``; hand back the pair this class has to put back.
+
+        The frame tests all borrow one controller, so a case that changes the draw set leaves
+        it changed for the next one unless it restores both halves of the state.
+        """
+        wanted = [int(node) for node in nodes]
+        was = (list(self.controller.selected_nodes()), list(self.controller.drawn_nodes()))
+        self.controller.set_selection(wanted)
+        self.controller.draw_nodes(wanted)
+        return was
+
+    def restore(self, was: tuple) -> None:
+        selected, drawn = was
+        self.controller.undraw_nodes([], everything=True)
+        if drawn:
+            self.controller.draw_nodes(drawn)
+        self.controller.set_selection(selected)
 
     @classmethod
     def voxel_nodes(cls, want: int = 2) -> list:
@@ -1645,9 +1701,8 @@ class PixelEvidenceTest(unittest.TestCase):
             return
         selection = self.voxel_nodes()
         self.assertTrue(selection, "the fixture carries no voxel backed node, so no backend switch is observable")
-        previous = list(self.controller.selected_nodes())
+        was = self.show(selection)
         try:
-            self.controller.set_selection(selection)
             self.controller.drive_camera("fit", [])
             reference, left = self.measure(channel="shade", size=96, name="silhouette_hardware.png")
             harness.assert_geometry_drawn(reference, self.coverage_floor, "hardware silhouette frame")
@@ -1665,7 +1720,7 @@ class PixelEvidenceTest(unittest.TestCase):
             harness.assert_background_gradient(_again)
         finally:
             self.controller.set_voxel_backend("hardware")
-            self.controller.set_selection(previous)
+            self.restore(was)
             self.controller.drive_camera("fit", [])
 
     def test_debug_layers_change_pixels(self):
@@ -1689,9 +1744,8 @@ class PixelEvidenceTest(unittest.TestCase):
             return
         selection = self.voxel_nodes()
         self.assertTrue(selection, "the grid hint needs a voxel backed node in the selection")
-        previous = list(self.controller.selected_nodes())
+        was = self.show(selection)
         try:
-            self.controller.set_selection(selection)
             self.controller.drive_camera("fit", [])
             self.assertFalse(any(self.controller.debug_state().values()), "the overlay must start off")
             plain, _path = self.measure(channel="shade", name="overlay_plain.png")
@@ -1719,7 +1773,7 @@ class PixelEvidenceTest(unittest.TestCase):
             harness.assert_frames_match(plain, restored, "debug none restores the plain frame")
         finally:
             self.controller.apply_debug_layers("none", False)
-            self.controller.set_selection(previous)
+            self.restore(was)
             self.controller.drive_camera("fit", [])
 
     def test_the_gpu_report_reaches_the_cli(self):
@@ -1845,7 +1899,7 @@ class RealAssetTest(unittest.TestCase):
                 break
         self.assertGreater(checked, 20, "the asset must expose representations to check")
 
-    def test_selection_of_real_nodes_renders(self):
+    def test_drawn_real_nodes_render(self):
         path = png("asset_d.png")
         with harness.CliProcess(args=DEFAULT_ARGS, timeout=90.0) as proc:
             harness.assert_ok(proc.send("load %s" % self.path), "load")
@@ -1858,6 +1912,12 @@ class RealAssetTest(unittest.TestCase):
             self.assertEqual(reps[-1]["kind"], "mesh")
             self.assertEqual(reps[0]["kind"], "voxel")
             harness.assert_ok(proc.send("select %d %d" % (leaf["node"], internal["node"])), "select")
+            # Ruling 10.42: selecting is a cursor, ``node draw`` is the frame.  The empty-frame
+            # half of that split is pinned on the synthetic asset, where a frame costs nothing;
+            # this case keeps to one render so its own counters stay exact.
+            drew = harness.assert_ok(
+                proc.send("node draw %d %d" % (leaf["node"], internal["node"])), "draw")
+            self.assertEqual(sorted(drew["drawn"]), sorted([leaf["node"], internal["node"]]), drew)
             harness.assert_ok(proc.send("pick %d 0" % internal["node"]), "pick proxy")
             data = harness.assert_ok(proc.send("camera fit"), "camera fit")
             self.assertGreater(data["camera"]["distance"], 0.0)
@@ -2083,6 +2143,9 @@ class TierSweepTest(CliSessionCase):
             leaf = [int(row["node"]) for row in (nodes.get("items") or []) if row.get("leaf")]
             pick_node = leaf[0] if leaf else 0
             self.ok("select %d" % pick_node, "select a leaf of tier %s" % tier)
+            # Ruling 10.42: a selection is a cursor, so the frame has to be asked for by name
+            # or every tier of this sweep renders an empty gradient and proves nothing.
+            self.ok("node draw %d" % pick_node, "draw that leaf of tier %s" % tier)
             pixels = harness.pixels_of(self.send("render 128 128"), "tier %s frame" % tier)
             coverage = harness.assert_geometry_drawn(pixels, what="tier %s frame" % tier)
             seen.append((tier, int(reported["nodes"]), int(reported["clusters"]), round(load_ms, 1), round(coverage, 5)))
@@ -2268,6 +2331,7 @@ class ControllerBehaviourTest(unittest.TestCase):
         """The other half: handing a built table to the renderer may not fail into ok:true."""
         self.controller.load(self.path)
         self.controller.set_selection([2])
+        self.controller.draw_nodes([2])
         self.controller.render(32, 32)
         renderer = self.controller.renderer
         self.assertTrue(callable(getattr(renderer, "set_materials", None)), "the real renderer binds materials")
@@ -2380,6 +2444,8 @@ class ControllerBehaviourTest(unittest.TestCase):
 
         self.controller.load(self.path)
         self.controller.set_selection([2, 1])
+        # Ruling 10.42: ``render_items`` reads the draw set, so this claim needs the ask.
+        self.controller.draw_nodes([2, 1])
         items = self.controller.render_items()
         self.assertEqual(len(items), 2)
         for item in items:
@@ -2619,6 +2685,7 @@ class ControllerBehaviourTest(unittest.TestCase):
         self.assertTrue(queued["applied"], "the bound %s has the setter" % queued["renderer"])
         self.assertTrue(queued["pending"], "no renderer instance exists yet, so the switch is queued")
         self.controller.set_selection([0, 1])
+        self.controller.draw_nodes([0, 1])
         self.controller.drive_camera("fit", [])
         payload = self.controller.render_to_target(64, 64)
         for key in ("ms", "width", "height", "pixels", "renderer", "voxel_backend", "attached", "draws"):

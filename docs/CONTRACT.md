@@ -38,9 +38,10 @@ ATreeViewer/
       theme.py             palette, QSS, square (no rounded) controls,
                            accent color #00E5A0 on black and white
       main_window.py       QMainWindow, docks, menus, layout persistence
-      hierarchy_outline.py  tree outliner tab (fold, visibility, pick, multi-select,
-                           per-row representation badge); ruling 10.36 deleted
-                           hierarchy_graph.py and representation_picker.py
+      hierarchy_outline.py  tree outliner tab (fold, draw set, pick, multi-select);
+                           ruling 10.36 deleted hierarchy_graph.py and
+                           representation_picker.py, ruling 10.42 cut the row to
+                           fold + draw toggle + name + subtree count
       viewport_tab.py      rendercanvas Qt widget wrapping ViewerRenderer
       material_editor.py   per-material map/parameter tab
       status_overlay.py    render time and active channel overlay
@@ -345,39 +346,66 @@ class MainWindow(QMainWindow):
     selected_nodes: list[int]
 ```
 
-Selection model rules (ruling 10.36 replaced the graph with an outliner; the graph
-rules this section used to carry are superseded, not hidden):
+Selection model rules (ruling 10.36 replaced the graph with an outliner; ruling
+10.42 separates selecting from drawing and takes the row back to what a row has to say):
 - The Hierarchy tab is a `QTreeView` -- `HierarchyOutlineTab`, `HierarchyOutline` and
   `HierarchyOutlineModel` in `atreeviewer/ui/hierarchy_outline.py` -- with one row per BVH
-  node, node 0 as root, and a row carrying the fold triangle, the visibility toggle, the
-  name, the material tag, the representation badge and the detail counts.
-- `row_zones(rect, depth)` is the only row layout function: the delegate paints from it and
-  `HierarchyOutline.zone_at` hit tests against it. A control painted somewhere a click does
-  not land on is exactly the defect the graph had, and it cannot happen from two places.
-- Left click selects one row, Ctrl toggles, Shift extends the range. Alt+click and double
-  click select the whole subtree, degraded to one frontier level when it is too large.
-- Selecting a row never clears the 3D view and never moves the camera. The camera ask is
-  always explicit -- the row menu, the toolbar's focus action, or `camera focus` -- and the
-  viewport flies `FLY_STEPS` frames to the box instead of writing the camera once.
-- The representation choice is the badge's own `QMenu` on the row. There is no separate
-  popup widget and no `setIndexWidget`: `representation_picker.py` is deleted, and the row
-  is the anchor, so nothing has to follow a zoom or a pan.
+  node, node 0 as root, and a row carrying the fold triangle, the draw toggle, the name and
+  the subtree node count. Nothing else: the material tag, the representation badge and the
+  triangle/voxel counts live in the row tooltip and the row menu, because a line that shows
+  six things per node makes the name the least readable one of them.
+- `row_zones(rect, depth)` is the only row layout function and answers four zones --
+  `branch`, `eye`, `name`, `count` -- that the delegate paints from and
+  `HierarchyOutline.zone_at` hit tests against. A squeezed row gives up the count before it
+  gives up the name.
+- Left click selects one row, Ctrl toggles, Shift extends the range. Double click expands or
+  collapses the branch. Alt+click selects the rows of the subtree that share one mip -- the
+  same distance above the leaves, ruling 10.43 -- defaulting to the finest band that fits the
+  ceiling, and Ctrl+Insert is the keyboard form of the same ask.
+- Selecting never changes what is drawn and never moves the camera. The draw set is its own
+  state and the controller owns it: a row's eye toggle flips one node (with Alt, the whole
+  branch), the toolbar's draw / undraw / all / clear act on the selection, Space does the
+  same for the current row, and the CLI says `node drawn | draw <n...> [subtree] | undraw
+  <n...> [subtree] | toggle <n...> [subtree] | draw all | draw none`. A load leaves it empty.
+- An undrawn node is not dimmed. It reads, selects and searches like any other row and shows
+  a closed eye; the toggle is the only state glyph on the row, so a row answers one question
+  per mark.
+- Both marks are painted strips, never `image:` icons (ruling 10.32), and both are congruent
+  between their two states: the fold triangle is one triangle drawn in two directions --
+  `paint_arrow` and `paint_right_arrow` share the loop with their axes swapped -- and the eye is
+  two shapes rather than one shape with a line across it, nothing above the lid seam while the
+  node is off the frame. Ruling 10.44 fixes the measures: `FOLD_STEP` 2 and `FOLD_SPAN` 5.
+- The camera ask is always explicit -- Enter, the row menu, the toolbar's locate action, or
+  `camera focus` -- and the viewport flies `FLY_STEPS` frames to the box instead of writing
+  the camera once.
+- The representation choice is a submenu of the row's context menu. There is no separate
+  popup widget and no `setIndexWidget`, and no 18 px badge to miss by a pixel.
 - Selection state is still a map `node -> RepresentationId`; every pair is visible
-  independently and is sent to the renderer as one RenderItem. Deselecting removes only
-  that node's item.
-- Visibility has exactly one owner, the controller: a hidden node is absent from the draw
-  list, cannot be picked, and greys its descendants in the outline from the same answer.
-- A selection larger than `MAX_SELECT_DEFAULT` (256) is refused down to a frontier and the
-  status line names the three numbers -- asked, taken, ceiling. Silent truncation reads as a
-  broken shortcut.
+  independently and is sent to the renderer as one RenderItem.
+- A selection larger than `MAX_SELECT_DEFAULT` (256) is narrowed to one mip band and the
+  status line names which band it took, how many rows that band holds, and the ceiling. Silent
+  truncation reads as a broken shortcut. The ceiling gates the selection only; the draw set is
+  bounded by what the user asks for.
 
 Input bindings, per tab:
 - Outline: wheel scrolls the list, Ctrl+wheel sets the row font size (9 to 22 px), and there
-  is no view zoom to lose the tree in.
+  is no view zoom to lose the tree in. Keys: Space toggles the current row on the frame,
+  Shift+Space the branch, Enter flies to it, Ctrl+A selects the filtered rows, Ctrl+F puts the
+  keyboard in the search field, Alt+Left/Right fold and unfold without moving the cursor.
+- The outliner's commands are also menu items, under `Hierarchy`, and each one calls the same
+  panel method its button calls: Find `Ctrl+F`, Focus the outliner `Ctrl+Alt+H`, Draw the
+  selection `Ctrl+D`, Undraw the selection `Ctrl+Shift+D`, Draw every root `Ctrl+Alt+D`, Clear
+  the frame `Ctrl+Alt+X`, Fly to the selection `Ctrl+Alt+F`.
 - Viewport: wheel dollies, middle drag pans the camera target, left drag orbits.
 - Right click opens a context menu; `Alt` + left drag is a pan fallback.
 - Viewport starts fitted to the asset bounds with up `+Y`, target at the bounds
   center and distance equal to the bounds diagonal times 1.7.
+
+Default arrangement (ruling 10.42): the viewport owns the left dock area and the outliner and
+the material editor share the right one as a single tabbed group with the outliner raised. A
+dock's own close button hides it -- the panel keeps its search text, folds and selection, and
+the View menu puts it back -- while `Ctrl+W` and the CLI's `tab hide`/`tab show` stay the
+paths that release a rendercanvas (section 9.2).
 
 Rendering control rules:
 - One `.atree` per window; loading a new file replaces the current resource and
@@ -411,7 +439,8 @@ load_async <path>          # returns at once, ready is reported by info
 wait [timeout_s]           # block until a pending async load finishes
 info
 nodes [limit]
-node hidden | hide <node...> [subtree] | show <node...> [subtree] | show all
+node drawn | draw <node...> [subtree] | undraw <node...> [subtree] | toggle <node...> [subtree] | draw all | draw none
+                           # the draw set is what the viewport holds; it starts empty
 representations <node>
 select <node...>            # empty list clears
 unselect <node...>
@@ -2004,13 +2033,15 @@ docstrings now say which question they answer, because `stats()["visible"]` carr
 under a name that reads like the screen's.
 
 **Selection, and a ceiling that speaks.** Click, Ctrl and Shift are Qt's own. Alt+click and double click
-take a subtree. `MAX_SELECT_DEFAULT = 256`; a request above it degrades to one frontier level
-per root -- the same set Alt+click produces -- and the status line names all three numbers, because a
-silent
-truncation is indistinguishable from a broken shortcut. Measured on tier D with the tree fully expanded:
-`select all: 120 of 291 rows picked, ceiling 256`. Read the 120 as what it is: the frontier is a level,
-not a count, so a degradation can land below the ceiling (level 8 is the deepest level of that subtree
-that fits). The gate requires the numbers to be printed, not just to be true.
+take a subtree. `MAX_SELECT_DEFAULT = 256`; a request above it degrades to one level per root
+-- the same set Alt+click produces -- and the status line names all three numbers, because a silent
+truncation is indistinguishable from a broken shortcut.  The ceiling and that sentence stand; the
+level they degraded to was counted down from the clicked row, and 10.43 counts it up from the leaves
+instead.  Measured again on the same tier D tree, fully expanded, the ask now reads
+`select all: 146 of 291 rows picked, ceiling 256` -- the bands of that root hold 146, 72, 36, 19, 9,
+5, 2, 1 and 1 rows, and 146 is the finest band the ceiling allows.  Read it the way the 120 was
+read: the degradation is to a level, not to a count, so it lands below the ceiling by whatever that
+level holds.  The gate requires the numbers to be printed, not just to be true.
 
 **Where the ruling's word "swatch" could not be kept.** Ruling 4 asks for a material swatch. Ruling 3 of
 the same section fixes this application's palette at black, white and `#00E5A0` and forbids a fourth
@@ -2091,9 +2122,10 @@ instance: `view.PositionAtCenter` raises `AttributeError` on `HierarchyOutline` 
 
 **Not claimed.** No frame rate for this panel: 10.34 already limited the drag measurement to the
 viewport, and the outliner's cost is bounded structurally instead (291 rows exist, 7 are painted, the
-delegate draws only what Qt hands it). The frontier-granularity behaviour above is documented as the
-chosen trade, not as a bug found later: a level keeps the draw set coherent at one LOD, a count would
-not. And `01_empty_viewport`, `02_viewport_after_load` and `09_material_editor` keep their pre-10.36
+delegate draws only what Qt hands it). The granularity behaviour above is documented as the
+chosen trade, not as a bug found later: one whole level keeps the draw set coherent at one LOD, a
+count would not.  Ruling 10.43 kept the trade and changed which level it counts from. And
+`01_empty_viewport`, `02_viewport_after_load` and `09_material_editor` keep their pre-10.36
 archives, so this ruling's pixel evidence is the new frame plus the checks named above.
 
 ## 10.37 The `boxes` backend is named `hardware`, at the user's request, with no alias left behind
@@ -2140,3 +2172,377 @@ test is expected to pick this up at the next merge rather than merge a tree that
 offers two names for one backend.
 
 
+## 10.42 The frame is a set a person writes: the draw set, a four zone row, and the tree beside it
+
+The complaint was about use rather than about code: the outliner presents unreasonable information
+and is unreasonable to operate, and nobody designed it from the user's side.  The audit that
+followed put three things at P0 -- a load leaves either a tree or a picture and never both, picking
+a row changes what is drawn without being asked to, and the row's three right hand zones collapse
+at any dock width a person actually uses -- three at P1 -- double click does something nobody
+expects, hide/show is a second concept stacked on top of drawing, and the subtree ceiling limits
+what may be drawn instead of what is merely highlighted -- and one at P2: no outliner command has a
+menu entry, a shortcut, or a keyboard route into the panel.  Every one of those was settled by
+question rather than by assumption.  The two standing answers are worth quoting because they
+constrain everything below: drawing and undrawing are both explicit acts, clicking empty space must
+not clear anything, and the default is that nothing is drawn; and no readable text may be added --
+the row is supposed to carry less information than before, not more, with only what is necessary
+kept.
+
+**The frame is an allow list, and the controller owns it.**  What the viewport holds is exactly the
+set a person asked for, it starts empty, and nothing cascades into or out of it.  The CLI verb is
+`node drawn | draw <node...> [subtree] | undraw <node...> [subtree] | toggle <node...> [subtree] |
+draw all | draw none`; the retired pair `node hide/show/show all` and its deny list are gone rather
+than kept as synonyms, because a deny list and an allow list answering for the same pixels is the
+shape of the bug.  `controller.draw_nodes` and `controller.draw_all` write the set,
+`controller.drawn_nodes` reads it back, and the reply carries `action`, `changed`, `changed_count`,
+`drawn`, `drawn_count`, `nodes`, `selected` and `subtree` so a script can tell the two facts apart.
+The eye toggle on a row is the draw toggle -- there is no separate hide/show concept left anywhere
+-- and the old dimming of an undrawn row is removed with it: an undrawn row is the normal case, not
+a disabled one.  `MAX_SELECT_DEFAULT = 256` stays where it was, on the selection only.  Moving the
+cap onto the draw set was recommended and refused: a person who asks for four thousand nodes to be
+drawn asked for that, and the answer is the frame-failure path of 10.35, not a silent truncation.
+
+**The row has four zones, and one function says where they are.**  `row_zones` is the only place
+the geometry exists: the delegate paints from it and `zone_at` hit tests against it, so a control
+cannot be drawn somewhere a click does not land.  The zones are the fold triangle (16 px), the eye
+(18 px), the name and the subtree count (46 px), with 6 px gaps, 4 px of edge padding and 12 px of
+indent per level; `NAME_MIN_W` is 72.  Measured on the shipped dock at the acceptance size, depth
+0: branch `[4, 0, 16, 20]`, eye `[26, 0, 18, 20]`, name `[50, 0, 530, 20]`, count `[586, 0, 46, 20]`
+-- one order, no overlap, and a click at the centre of each answers `branch`, `eye`, `""` and `""`
+respectively, which is the whole of "the two click targets are the ones you can see".
+What a narrow row gives up is now a stated order instead of an accident: the count goes first, and
+it goes exactly when the row can no longer hold `row_minimum(depth)` -- 178 px at depth 0, 202 at
+depth 2, 226 at depth 4 -- so the count is painted if and only if the name still gets its 72 px.
+The material tag, the representation badge and the triangle/voxel counts left the row for the
+tooltip and the row menu, and `BADGE_ROLE` is deleted rather than parked.
+
+**A squeeze walk found the off-by-one that made that promise untrue.**  The acceptance probe walks
+one synthetic row from 760 px down to 121 px and records the widest width at which each part first
+falls below its own floor.  It reported `{'name': 201, 'count': 195}` at depth 2: the name was
+being elided inside its minimum for six pixels while the count still held its full 46.  The cause
+was `row_zones` comparing `name_left + NAME_MIN_W` against `count.left()` and forgetting that the
+gap between them belongs to the name as much as to the count, so the drop happened six pixels late.
+With the gap paid, the walk reads `{'count': 201, 'name': 156}` against a `row_minimum(2)` of 202,
+the two numbers now say the same thing, and the check pins the equality
+(`lost["count"] == row_minimum(2) - 1`) instead of the loose ordering it had.  Neither glyph is ever
+dropped: `glyph_lost_below` is empty, so a fold triangle or an eye cannot be painted where no click
+lands.
+
+**Gestures a person already has.**  Double click is expansion again -- it used to select a subtree,
+which is the single most surprising line in the old panel -- and subtree selection is Alt+click,
+Ctrl+Insert and the row menu, which is what the user re-confirmed.  Ctrl+click accumulates, a plain
+click replaces, and a click on empty space clears the selection and deliberately not the frame.
+Space toggles the row under the cursor.  The `Hierarchy` menu carries Find in the outliner `Ctrl+F`,
+Focus the outliner `Ctrl+Alt+H`, Draw the selection `Ctrl+D`, Undraw the selection `Ctrl+Shift+D`,
+Draw every root `Ctrl+Alt+D`, Clear the frame `Ctrl+Alt+X` and Fly to the selection `Ctrl+Alt+F`;
+every one of them calls the same `HierarchyOutlineTab` method the toolbar button calls, so the menu,
+the shortcut and the button cannot drift into three behaviours.  The shortcuts are all Ctrl modified
+because a bare letter is what a person types into the search field.  After a load the keyboard goes
+into the tree and the cursor starts on the first root while the frame stays empty: the archived
+outliner status line reads `291 rows | 7 shown | draw 0 | sel 1 | cap 256`, which is the split in
+one line.  That is the difference between a panel with commands and a panel you can use.
+
+**One band drawn is one band on the frame, and a band is not a slice of space.**  A report said
+that pressing `draw` after `select level N` put levels N, N+1, N+2 on the screen.  The frame says
+otherwise and `test_one_band_selected_and_drawn_stays_one_band` pins it: the mip-2 band of node 0 in
+the 20 node stand-in is nodes 2, 3, 4, and the header button pressed after that selection leaves
+those three nodes on the frame with every other row still unlit.  What the report measured is the
+asset.  A branch's one cluster is a voxel cover of its whole subtree, which is the same fact
+`draw all` leans on when it names the roots and means the whole asset.  Measured at 320x320 on tier
+D under the band rule of 10.43: the root's mip-6 band is 2 nodes and 9,504 renderer vertices against
+the 6,484,923 all 291 upload (0.15%), and it paints 4.40% of the frame where all 291 nodes paint
+7.16% -- while its mip-8 band, one node, the root itself, paints 5.61%.  The bands differ in voxel
+size, not in extent, so a coarse band covers the same ground as a fine one and no reading of the
+draw set can make it thinner.  The gesture that does isolate a region is to point at a smaller
+subtree: the mip-3 band of node 2 is 8 rows inside a box 0.75 the volume of that 2 node band, and it
+paints 3.18% of the frame.  One trap was closed
+on the way here.  `clicked` carries the button's checked state and the first parameter of
+`draw_selection` is `subtree`, so a draw button that ever became checkable would have taken the
+whole branch with one press; the header buttons now drop that argument, and the test makes the
+button checkable on purpose to prove one band stays one band.
+
+**Where the panels start out.**  `DEFAULT_AREAS` puts the viewport in the left area and the
+outliner and the material editor in the right one, tabified together with the outliner raised: the
+viewport is the thing being looked at and the other two are read while looking at it.  Before this,
+every kind defaulted to the left area and the `tabs` mode collapsed all three into one group, which
+is why a fresh load showed a tree with no frame or a frame with no tree and never both.  At the
+1280x800 acceptance size that pair measured 639 logical px against 640 (1118 and 1120 device px at
+this machine's 1.75 scale factor): an equal split, which is what ruling 10.44 replaced with a 737 px
+square frame beside a 542 px column.  `active_tab` follows the keyboard focus rather than
+asking Qt, because a dock sitting behind its tab is still "visible" to Qt and a tabbed group has no
+current-tab answer to give: that is what makes `Ctrl+W` close the panel being looked at.  The title
+bar button puts the outliner away without destroying it, and the state survives the hide.
+
+**Evidence, all of it moved in this commit.**  Four shot ids are new --
+`03_selection_empty_frame`, `03_outline_cleared`, `03_outline_drawn`, `03_outline_draw_all` -- and
+`03_outline_hidden` is retired with the concept it photographed.  `BASELINE_SUBSET` went from four
+entries to five: `01_empty_viewport`, `02_viewport_after_load`, `02_hierarchy_outliner`,
+`03_selection_single_viewport`, `09_material_editor`.  The gate now compares an empty frame with a
+written one, which is the ruling's actual claim, and the two viewport archives differ in 66 605
+pixels at a mean absolute channel difference of 2.61, so the fifth entry is not a duplicate of the
+second.  All five were re-archived from a visible desktop: the outliner shot went from 61 820
+bytes at 2240x1239 to 29 188 at 1120x1174 because the panel is now a column beside the picture
+instead of the whole window, and `02_viewport_after_load` from 30 019 at 2240x1174 to 13 889 at
+1118x1239 because a fresh load no longer puts anything on it.  `DEMO_LINES` in `tests/selftest.py`
+asks for `node draw 0` after `select 0` -- a selection alone would leave the two pixel frames the
+demo exists to prove blank -- and the published transcript in README.md now shows
+`node draw 0 1` and its reply.  The pinned tests that changed meaning are
+`test_drawn_real_nodes_render` (was `test_selection_of_real_nodes_renders`) in the CLI suite and the
+`--full` tier sweep, which needed the same `node draw` line: it renders every tier from a fresh
+session, so under the new default it photographed an empty gradient for all four and only this
+run caught it.  The behaviour tests are `test_drawing_a_node_is_the_only_way_geometry_appears`,
+`test_selecting_a_row_reaches_the_session_and_not_the_frame`,
+`test_clicking_empty_space_clears_the_selection_and_not_the_frame`,
+`test_alt_click_picks_a_subtree_and_double_click_folds`,
+`test_keyboard_shortcuts_are_the_mouse_actions_under_other_keys`,
+`test_the_frame_verbs_have_one_implementation`, `test_the_frame_is_empty_and_stays_empty_after_a_load`,
+`test_the_default_arrangement_puts_the_tree_beside_the_viewport` and
+`test_the_title_bar_button_puts_the_outliner_away_without_losing_it`.
+
+**The delivered numbers.**  `tools/visual_acceptance.py` on a visible window: 52 shots, 0 failed,
+0 blocked, 0 steps missing, 0 checks failed, 42.1 s of the 55.0 s budget, exit 0.  Against the
+fresh archive the comparison is 5 compared, 0 drifted, 0 errors, 0 with no archive; per shot
+`01_empty_viewport` mean_abs 0.127 of 0.5 with 0.143 per cent of pixels above the 32 span against a
+0.200 per cent ceiling, and the other four 0.000 and 0.000 per cent.  `tests/selftest.py` 927 pass,
+0 fail, 0 error, 7 skip (0 blocked) in 40.69 s of the 50 s guard, with the shipped asset evidence
+read from tiers A, B, C and D.  `tests.test_static_rules` 53 tests OK with `ATREEVIEWER_FULL=1` --
+61 cited tests resolve to live methods, 23 frame citations across 14 README rows, the matrix
+mirrored row for row.  The three CLI suites together 135 tests OK at the full tier.
+`tools/check_ascii.py` clean over 83 files.  On tier D inside the acceptance run: 291 model rows
+read in 2.86 ms from one projection, 7 painted at the default expansion, a fresh load leaving 0 on
+the frame and 0 items in the viewport, `select 0` leaving the same, `draw` putting 1 node and 1 pair
+on it, one row's subtree (node 7, 3 nodes) reaching 3 nodes and 3 pairs and its undraw taking all 3
+back off, `draw all` answering for the 1 root, and the clear leaving the selection on row 7.
+
+**Not claimed.**  No frame rate for the panel: the row cost is bounded structurally (7 of 291 rows
+painted, the delegate drawing only what Qt hands it), and 10.34's limit on drag measurement still
+applies.  The draw set is uncapped on purpose, which means the overflow path is 10.35's stated and
+survived frame failure rather than anything this ruling proves about large draws.  The 0.143 per
+cent on `01_empty_viewport` is the live-text class 10.25 and 10.36 already describe: the archive
+was written when the first frame measured 115.28 ms, and the mask is computed from the band the
+run in progress reports, so the two do not line up.  Two consecutive runs of this tree returned
+the same mean_abs 0.127 and the same 0.143 per cent, so it is a fixed offset between the archive
+and the build and not a flake; widening that mask is a decision for whoever owns it, not a change
+to smuggle in here.  The default arrangement is asserted at the acceptance window size and at the
+modes step 10 drives; a person's own saved layout still wins, and
+nothing here claims to have tested the combination of a restored layout with the new defaults.
+
+## 10.43 A selection is a mip band: the level is counted up from the leaves, not down from the row
+
+**The ask.**  In the user's words: stop using the distance from the current node, and select the
+rows that share a `MipLevel` instead -- the distance to the leaf nodes.  Counting down from the
+row under the pointer made one branch answer with a different set of nodes depending on where the
+click landed, and it made the outliner disagree with the viewport about what one level holds.
+
+**Why the mip is the right ruler.**  `docs/FORMAT.md` section 2 defines the node column
+`mip_level` as "0 at a leaf, `1 + max(children)` above", so it is a height: the rows of one band
+are the nodes sitting the same number of steps above the tips of the tree, which is the same claim
+as saying they carry equal detail.  Two surfaces now read that one definition.  The viewport has
+labelled every box `m<n>` from the asset's own column since the overlay grew the label
+(`render/debug_overlay.py`, `node_mip_levels`), and the outliner selects on the same values, so a
+band picked as "mip 3" is the population the frame already paints as `m3`.  Under the old rule a
+selection of "level 3" was every node three steps below the click, spread over however many `m<n>`
+labels those rows carry -- which is why the two surfaces never seemed to be counting the same thing.
+
+**Where the numbers come from.**  The bundle grew two keys, `mip` and `mip_source`, taking
+`HIERARCHY_BUNDLE_KEYS` to 24.  `derived_mips(rows, children)` answers the heights in one reverse
+pass over the rows, which is post-order because row ids are pre-order (`core/model.py` keeps that
+invariant, and the helper says so): O(rows), no recursion, no depth to overflow.  An asset column
+is preferred when the session carries one, and trusted only after `mips_agree` has checked it
+against the tree beside it: a leaf at 0, an interior node strictly above every child, nothing
+negative.  That check is not paranoia about a malformed file, it is what the fallback reader is --
+`atreeviewer/core/_fallback.py` declares `mip_level` in its `NODE_DTYPE` and can answer 0 for
+every node, which taken at face value is one band containing the whole asset: the menu would show
+a single count and Alt+click would select the world.  The stand-in controller fails the same test
+deliberately (`facade.py` fakes the column as a depth), so the model derives honest heights from
+the tree and says which it used: `stats()["mip_source"]` is `column` or `tree`, and the row-sweep
+path appends the same admission to the bundle `note`.  The projection path -- the one a real load
+takes, and the one acceptance drives -- keeps an empty note and reports `column`; measured that
+way on all four shipped tiers.  Its mip fill sits in its own `try` rather than inside the bounds
+one, because a table without a mip column must not also cost the outline its bounds.
+
+**What the panel does now.**  `MAX_LEVELS` is `MAX_MIPS = 32`, and it exists only to bound a
+malformed tree: the shipped assets span 9 bands (tier D) to 11 (tier A).  `frontier`,
+`subtree_levels`, `best_subtree_level` and the unreferenced `subtree_nodes` are gone; `mip_at`,
+`mip_band(row, mip)`, `subtree_mips(row)` and `best_subtree_mip(row, limit)` are here, a band
+being the contiguous pre-order slice `[row, row + subtree_size[row])` filtered on one mip.
+Alt+click, Ctrl+Insert, `select all` and the menu's default entry all take the **finest band whose
+count fits the ceiling** -- not the coarsest, because the band a person means when they point at a
+branch is the leaves of it.  The row menu lists every band in that subtree with its own count, and
+a band that cannot fit is shown and disabled as
+`select mip 0 (1181 nodes) - over the ceiling of 256`: taking its first 256 rows in row order
+would be exactly the silent truncation 10.36 forbids, wearing a number nobody asked for.  The
+status line was rewritten shorter, to `mip 3: 149 of 149 rows (ceiling 256)`, and the row's own
+mip moved into the tooltip's first line (`node 0  root  depth 0  mip 8`) where the depth already
+lived.  Selecting a band neither moves the view nor expands the ancestors of what it selected: the
+menu counts and the status line are the notice, and a band a fold hides is still a band the frame
+will take.  `EXPAND_DEPTH` folds the *view* by distance from the root and stays as it is -- that
+is a painting decision, this ruling is about a selection one.  The CLI keeps the verbs it has:
+`node draw` already takes an explicit list, and no `mip` verb was added.
+
+**The measured bands.**  Tier D, 291 rows, bands of 146, 72, 36, 19, 9, 5, 2, 1 and 1, read from
+the asset column: Alt+click on the root takes the 146 leaves and prints
+`mip 0: 146 of 146 rows (ceiling 256)`, and `select all` prints
+`select all: 146 of 291 rows picked, ceiling 256`.  Tier A, 2361 rows, bands of 1181, 584, 295 and
+149 in its four finest: the same gesture takes mip 3 and prints
+`mip 3: 149 of 149 rows (ceiling 256)` -- the 1181 leaves are why the answer is 149, and the menu
+says so three entries earlier.  Tiers B and C need no exception: 1573 rows give their first fit at
+mip 2 (197) and 1235 rows at mip 2 (154).
+
+**Evidence, and all of it moved in this commit.**  `derived_mips`, `mips_agree`, `mip_at`,
+`mip_band`, `subtree_mips` and `best_subtree_mip` carry the band rules in their docstrings, and
+`MAX_MIPS` names the ruling.  The pins are `test_the_mip_band_is_the_distance_to_the_leaves` (the
+two definitions side by side on the stand-in: node 0 is depth 0 and mip 4, and the fake's own
+`mip_level` says 0), `test_a_mip_column_is_trusted_only_when_it_describes_the_tree` (a valid
+column wins, an all-zero one loses and the tree answers instead),
+`test_subtree_pick_takes_the_finest_band_under_the_ceiling`,
+`test_the_ceiling_is_a_choice_the_user_can_see` (every band listed at ceiling 2, the pick landing
+on the finest that fits), `test_the_ceiling_gates_the_selection_only`,
+`test_the_row_menu_lists_the_draw_verbs_and_the_bands`,
+`test_alt_click_picks_a_subtree_and_double_click_folds`,
+`test_ctrl_a_takes_the_whole_view_when_it_fits_the_ceiling`,
+`test_keyboard_shortcuts_are_the_mouse_actions_under_other_keys` and
+`test_one_band_selected_and_drawn_stays_one_band`.  `tools/visual_acceptance.py` step 03 asks the
+model for the band it used instead of recomputing a frontier, and its check is named
+`03 alt clicking a row takes the finest mip band under the ceiling`.  `tests.test_ui_docks` 203
+tests OK, `tests.test_ui_app` with `tests.test_static_rules` 132 OK and the requirement map still
+resolving 61 cited tests to live methods, `tests/selftest.py` 930 cases in 39.31 s of the 50 s
+guard, the `--full` CLI suite 103 OK, `tools/check_ascii.py` clean over 83 files.  Acceptance on a
+visible window: 52 shots, 0 failed, 0 blocked, 0 steps missing, 0 checks failed, 45.3 s of 55.0 s,
+exit 0; the five archived frames compare at 0 drifted and 0 errors, `02_hierarchy_outliner` at
+mean_abs 0.000, which is the honest answer to "did the rows change" -- the band wording lives in
+the menu, the status line and the tooltip, and none of those is painted in that shot.  No baseline
+was re-archived for this ruling.
+
+**Not claimed.**  No mip door was added to `HierarchyProjection`, which belongs to dev1: the band
+enters through `hierarchy_bundle` and is re-validated by the model, so a projection that grows the
+column later needs nothing here.  No frame rate for the band walk -- it is one pass over the rows
+of a subtree, and those rows are contiguous, so its cost is bounded by the same 291 rows 10.36
+counts.  Nothing here changes what a band *draws*: 10.42's finding that one branch's cluster is a
+cover of its whole subtree stands untouched, and the coarsest band still paints most of the frame.
+
+## 10.44 Four things a person pointed at in the shipped window: two marks, a blank menu line,
+the tab on top, and an equal split
+
+**The ask.**  Four items, in the order they were raised: the expand/collapse triangle and the eye
+glyph are not good enough to look at, redesign them.  One entry of a node's right-click menu has no
+text at all, so fill it in.  After a load the Material Editor is the tab sitting on top of the two
+on the right, and it should be the Hierarchy Outliner.  The viewport is exactly as wide as the
+outliner beside it and should be wider -- as wide as it is tall.
+
+**The fold mark is one triangle, not two shapes.**  `paint_arrow` took its size from the box height
+and `paint_right_arrow` from the box width, each with its own clamp and its own one-pixel-per-row
+taper, so a branch changed shape as well as direction when it folded and both marks were wedges
+wider than they were tall -- which at a 20 px row is a smudge.  They are now the same loop with the
+axes swapped: `steps = FOLD_STEP * span + 1`, the span from `_fold_span(box) =
+max(2, min((box.width() - 3) // 2, (box.height() - 3) // 2, FOLD_SPAN))`, so the triangle is `2 *
+span + 1` on both axes and a quarter turn costs it nothing.  Measured in the row's own fold
+box `QRect(2, 3, 12, 14)`: span 4, the nine row widths `[9, 9, 7, 7, 5, 5, 3, 3, 1]`, the same nine
+numbers as column widths, and 49 inked pixels either way.  `FOLD_STEP = 2` and `FOLD_SPAN = 5` are
+the only two numbers the shape depends on; the cap gives an 11x11 mark, which is what the HUD's
+combo strip (`QRect(0, 0, 17, 32)`, base 11, ink 71) has room for.  One colour, integer `fillRect`
+strips, no `image:` -- 10.32's rule stands, and it is the reason those counts are exact rather than
+approximate.  The unused `rows` and `cols` arguments went with the clamps.
+
+**The eye is two shapes, not one fill.**  It was a rectangular lid with a square pupil, and the
+closed state was that same lid with a band across the middle: the two differed by one rectangle, so
+"on the frame" and "not on the frame" were the same box either way.  10.42 made this mark the only
+thing a row says about the frame, so it has to read at the end of a long row: open is an almond
+with a pupil inside it, closed is the lid seam along the centre row with the lower arc under it and
+nothing above.  Measured in `QRect(0, 0, 18, 20)` at centre y 9 -- open 37 inked pixels, 16 of them
+above the centre row, and the 3x3 pupil fully inked at 9; closed 26 inked pixels, 0 above the
+centre row, and the seam 13 wide.  A freshly loaded asset draws nothing (10.42), so the ordinary
+state is the lighter half-inked form and the mark that means "this one is on the frame" is the one
+that carries the most.  Each arc column is clamped to a rise of at least one pixel, which is what
+makes the lid a continuous staircase instead of the broken dotted corners an unclamped ellipse
+produces at 18 px; every fill still sits at an integer offset from the centre row, so the same
+input paints the same pixels forever.
+
+**The blank line was the submenu's own title.**  The representation chooser is a `QMenu` hung on an
+action of the row menu, and that action never had text, so what a person saw was an empty row with
+an arrow on it.  The suite did not see it because the pin built its list with `if a.text()`, which
+drops exactly the entries that have no text -- the filter was the bug's blind spot, not a miss. 
+The title is now `REPRESENTATION_MENU_TITLE = "representation"`, declared once in
+`hierarchy_outline.py` and used for the submenu action, for
+`build_representation_menu(row).menuAction()` and for the ASCII pin. `tools/visual_acceptance.py`
+walks submenus instead of filtering them (`_menu_labels`) and the step 04 check reads 23 entries on
+the real asset with none of them blank.
+
+**The tab on top is the outliner, after the restore.**  Two things put the material editor up:
+`add_tab` raises what it adds, and a restored arrangement carries whichever tab the last session
+left raised.  A load is the moment the panel that says what arrived is asked for, so
+`MainWindow._ensure_default_tabs` raises the outliner last, after the restore, and the restored tab
+order is what loses.  10.42's rule that a user's own tab choice survives is untouched -- this only
+fires on a load.  Proving it needed a new kind of probe: after `restoreState` the window holds two
+`QTabBar` objects, because Qt leaves the pre-restore bar in the object tree hidden, and
+`findChild(QTabBar)` answers with that stale one -- reporting "Material editor" while the screen
+shows the tree.  `_live_tab_bar` in the tests and `_visible_tab_bars` in the tool take the bar that
+answers `isVisible()`, and `test_a_restored_session_still_opens_on_the_outliner` writes a session
+with the material editor raised, opens a second window against the same store and reads the
+live bar.
+
+**The frame asks for its own height.**  `_frame_shares` hands `resizeDocks` the frame's current
+height as its requested width, so at a 1280x800 window with a 758 px frame the pair is
+`[758, 522]`.  The column keeps `MIN_COLUMN_W = 360`, read off the row geometry rather than picked:
+`row_minimum` is 178 px at depth 0 and 274 px at depth 8, and the toolbar holds eight buttons.  The
+request is clamped from both sides -- never below the equal share, never past `side - MIN_COLUMN_W`
+-- so a window too narrow for a square gets exactly the old split, and a three-panel group gets
+three equal shares.  What Qt gives back is not what was asked for: `resizeDocks` is read as
+relative weights and converges across passes, which is why `_balance` now asks a third time after
+`SETTLE_MS = 40` instead of twice on timers that can both land before the arrangement is activated.
+Measured on the acceptance window: the frame laid out 737 wide by 738 tall, the panel head beside
+it 542 wide -- one pixel off the square, and both halves have a step 02 check of their own.  The
+unit pins stay exact about the *request* and loose about the *result* (wider than the column,
+column at or above its floor), because an offscreen window never fully converges and a test that
+pinned 639 px would be measuring the harness.
+
+**The stored arrangement has a version now.**  `LAYOUT_VERSION = 2`.  A state written before this
+ruling puts the panels back at the equal split and on the tab that were both reported as wrong, and
+no change to a shipped default can be seen from inside a restored session, so `restore()` drops
+`_KEY_STATE` when the stamped version differs and keeps the mode.  Keeping the mode means building
+it: that branch calls `apply_layout_mode(self._mode, persist=False)`, because a window that answers
+"grid" while still showing the tabbed group it was assembled with is the arrangement lying about
+itself, which is the class of defect 10.42 was written against.  The stamp is written by
+`persist()` and cleared by `clear_persisted()`; only the one launch after a bump is rebuilt from
+defaults, which is what View > Reset layout does by hand.
+
+**Evidence, all of it moved in this commit.**  The glyph pins are
+`test_the_fold_marks_are_one_triangle_turned_a_quarter` (identical width and height lists,
+identical ink, a 1 px point, one colour, a transparent corner),
+`test_the_two_eye_states_are_two_shapes_not_one_fill` (no ink above the seam closed, ink above it
+open, the pupil 9 pixels filled open and not filled closed, mirrored columns),
+`test_the_combo_arrow_tapers_and_carries_the_accent` extended with the 1 px tip and the base height
+claims, and on the painted row `test_the_row_paints_one_fold_mark_in_two_orientations` plus
+`test_the_eye_mark_follows_the_frame_and_not_the_selection` -- which selects a row as well as
+drawing it, because a selection is not a frame and the one control 10.42 rules must not answer the
+cursor. `test_the_representation_menu_is_a_submenu_not_a_glyph` and
+`test_the_row_menu_lists_the_draw_verbs_and_the_bands` carry the title and the blank-entry walk.
+`test_the_frame_share_is_a_square_and_the_column_keeps_its_floor` pins `_frame_shares` in both
+panel orders, at the clamp, with no frame, and for three panels;
+`test_the_default_arrangement_puts_the_tree_beside_the_viewport` reads the achieved widths off a
+live window once the settle delay has passed; and `test_persist_stamps_the_layout_version` with
+`test_a_state_from_an_older_version_is_dropped_and_the_mode_kept` pin the gate.
+`tests.test_ui_docks` 211 tests OK in 4.179 s, `tests.test_ui_app` with `tests.test_static_rules`
+132 OK in 6.928 s, `tests/selftest.py` 938 cases in 38.18 s of the 50 s guard, the `--full` CLI
+suite 135 OK in 35.393 s, `tools/check_ascii.py` clean over 83 files.  Acceptance on a visible
+desktop at scale 1.75: 52 shots, 0 failed, 0 blocked, 0 steps missing, 0 checks failed, 45.4 s of
+55.0 s, exit 0, with the four new checks passing -- `02 the frame is the wider half and the
+column keeps its floor`, `02 the frame is as wide as it is tall`, `02 the outliner is the tab on
+top after a load` and `04 every entry of the row menu says what it is`.  All five baseline
+entries were then re-archived from that run and a clean compare run afterwards reads 5 compared, 0
+drifted, 0 errors, exit 0: `02_hierarchy_outliner` is 949x1174 device px against the 2240x1239 it
+was, because the panel is a column now and the marks are new; `02_viewport_after_load` is 1290x1239
+against 2240x1174, which is the square; `03_selection_single_viewport` came back byte for byte
+identical at 1290x1239; and `01_empty_viewport` and `09_material_editor` moved 43 and 2 bytes at
+unchanged sizes -- the first because the dock boundaries inside the window moved, the second
+because a panel nobody is looking at keeps the width the last mode left it with, which is why the
+arrangement checks read only the visible column panel.  The `639 logical px against 640`
+measurement in 10.42 is repaired above, and section 5's row rules now state the mark shapes.
+
+**Not claimed.**  No legibility study: the marks are pinned by geometry and ink counts, and "looks
+right" is the user's call, which is why this ruling quotes pixels rather than taste.  The square is
+the ask at the shipped window size, not a constraint the docks hold at every size, and the equal
+split is still what a narrow window and a three-panel group get.  A tab a person raises
+deliberately after the load stays raised across the next session -- 10.42's rule, and this only
+changes what a load does.  No menu entry other than that submenu gained text, and no glyph was
+added to the toolbar.

@@ -280,12 +280,10 @@ class HeadlessController(object):
         self.path: Optional[str] = None
         self.last_error: str = ""
         self.selection = Selection()
-        #: Ruling 10.32 constraint 4: nodes the user hid. Only the explicit choices are
-        #: stored; the cascade to descendants is derived, so unhiding one row never
-        #: resurrects a row the user hid on its own.
-        self._hidden: set = set()
-        #: node -> parent node (-1 for a root), derived once per asset for the cascade.
-        self._parent_of: Optional[List[int]] = None
+        #: Ruling 10.42: the nodes the user asked to draw.  An allow list, empty after a
+        #: load, because drawing is an explicit action now -- selecting a row no longer
+        #: decides what the viewport holds.
+        self._drawn: set = set()
         self._channel: str = "shade"
         self._vertex_color_mode: str = "raw"
         self._voxel_backend: str = "hardware"
@@ -567,8 +565,7 @@ class HeadlessController(object):
         self._loads += 1
         self._stats["last_load_ms"] = round(float(elapsed_ms), 3)
         self.selection.clear()
-        self._hidden = set()
-        self._parent_of = None
+        self._drawn = set()
         self._materials = table
         self._reset_camera(resource)
         available = self.available_channels()
@@ -930,9 +927,9 @@ class HeadlessController(object):
             "representations": reps,
             "representation_count": len(reps),
             "chosen": self.selection.pick(int(node)),
-            # Ruling 10.36: the outline greys a row from this value, and ``nodes`` carries it
-            # so a script can see the cascade instead of re-deriving it from ``hidden``.
-            "hidden": self.is_hidden(int(node)),
+            # Ruling 10.42: the row's toggle reads this, and ``nodes`` carries it so a script
+            # sees the draw set directly instead of re-deriving it from a deny list.
+            "drawn": self.is_drawn(int(node)),
         }
 
     def node_info(self, node: int) -> Dict[str, Any]:
@@ -1055,11 +1052,6 @@ class HeadlessController(object):
         ``ref`` may be None, which means the default representation of the node.
         """
         resource = self.require_resource()
-        if self.is_hidden(node):
-            raise CommandError(
-                "node %d is hidden, run 'node show %d' before picking a representation of it"
-                % (int(node), int(node))
-            )
         reps = self.representations(node)
         if not reps:
             raise CommandError("node %d has no representation" % int(node))
@@ -1152,11 +1144,6 @@ class HeadlessController(object):
             index = int(node)
             if not 0 <= index < total:
                 raise CommandError("node %d is out of range, the asset has %d nodes" % (index, total))
-            if self.is_hidden(index):
-                raise CommandError(
-                    "node %d is hidden, so it cannot be picked: run 'node show %d' first"
-                    % (index, index)
-                )
             if index not in cleaned:
                 cleaned.append(index)
         if toggle:
@@ -1187,41 +1174,15 @@ class HeadlessController(object):
         self.notify("selection", {"selected": self.selection.nodes()})
         return {"selected": self.selection.nodes()}
 
-    # -- visibility ---------------------------------------------------------------
+    # -- the draw set --------------------------------------------------------------
     #
-    # Ruling 10.32 constraint 4 retires the graph's own visibility checkbox and makes the
-    # session the owner: "Visibility off means the node is not rendered at all and is not
-    # pickable, which is the semantics the requirement 4.1 wording already implies." Only
-    # the explicit choices are stored, because hiding a branch and then unhiding one of its
-    # twigs must not resurrect a twig the user had hidden on its own: the cascade down to
-    # the descendants is derived here and nowhere else, so the frame, the outline row and
-    # the refusal below can never disagree about what is off.
-
-    def _parent_links(self) -> Optional[List[int]]:
-        """node -> parent node (-1 at a root), read off the two child columns once.
-
-        Derived from the node table rather than from dev1's projection, because the CLI
-        boundary has to answer for a reader that only offers ``node_children``. The invalid
-        marker survives the int64 widening as 4294967295, which the ``< total`` mask drops.
-        """
-        if self._parent_of is not None:
-            return self._parent_of
-        resource = self.resource
-        if resource is None:
-            return None
-        try:
-            nodes = np.asarray(resource.nodes)
-            total = int(nodes.shape[0])
-            rows = np.arange(total, dtype=np.int64)
-            parent = np.full(total, -1, dtype=np.int64)
-            for key in ("child0", "child1"):
-                child = np.asarray(nodes[key], dtype=np.int64)
-                ok = (child >= 0) & (child < total)
-                parent[child[ok]] = rows[ok]
-            self._parent_of = [int(v) for v in parent]
-        except Exception:
-            self._parent_of = None
-        return self._parent_of
+    # Ruling 10.42 replaces the hidden deny list with an allow list.  The old pair of
+    # concepts cost the user the one thing an outliner is for: clicking a row to look at
+    # it rewrote what the viewport held, and a click on the empty space below the last row
+    # emptied the frame.  Drawing is now an explicit action on the row's toggle, the set
+    # starts empty with the asset, and nothing cascades -- a branch draws its own
+    # representation and its children keep theirs, which is the only reading under which
+    # "the toggle says what is on screen" stays true for every row at the same time.
 
     def _child_links(self, node: int) -> List[int]:
         resource = self.resource
@@ -1256,127 +1217,123 @@ class HeadlessController(object):
                     stack.append(child)
         return sorted(out)
 
-    def is_hidden(self, node: int) -> bool:
-        """Hidden itself or through an ancestor. No asset, nothing is hidden."""
-        if not self._hidden:
-            return False
-        index = int(node)
-        parent = self._parent_links()
-        if parent is None:
-            return index in self._hidden
-        steps = 0
-        while 0 <= index < len(parent) and steps <= len(parent):
-            if index in self._hidden:
-                return True
-            index = parent[index]
-            steps += 1
-        return False
+    def is_drawn(self, node: int) -> bool:
+        """Whether the user put this node on the frame.  Nothing is drawn until they do."""
+        return int(node) in self._drawn
 
-    def hidden_nodes(self) -> List[int]:
-        """The nodes the user hid on their own, ascending."""
-        return sorted(int(n) for n in self._hidden)
+    def drawn_nodes(self) -> List[int]:
+        """The draw set, ascending."""
+        return sorted(int(n) for n in self._drawn)
 
-    def effective_hidden(self) -> List[int]:
-        """Every node off the frame, the cascade included, ascending."""
-        if not self._hidden:
+    def _root_nodes(self) -> List[int]:
+        """Every node with no parent, ascending.
+
+        dev1's projection answers this directly; the sweep of ``node_children`` is the
+        fallback for a reader that exposes nothing else, and both give the same list.
+        """
+        resource = self.resource
+        if resource is None:
             return []
-        parent = self._parent_links()
-        if parent is None:
-            out: set = set()
-            for node in self.hidden_nodes():
-                out.update(self.subtree_of(node))
-            return sorted(out)
-        total = len(parent)
-        state = bytearray(total)  # 0 unknown, 1 shown, 2 hidden
-        result: List[int] = []
+        getter = getattr(resource, "hierarchy_projection", None)
+        if callable(getter):
+            try:
+                projection = getter()
+                return sorted(int(n) for n in projection.node_at_row[projection.root_rows])
+            except Exception:
+                pass
+        total = self.node_count()
+        child: set = set()
         for node in range(total):
-            chain: List[int] = []
-            seen: set = set()
-            current = node
-            verdict = 1
-            while 0 <= current < total and current not in seen:
-                if state[current]:
-                    verdict = 2 if state[current] == 2 else 1
-                    break
-                if current in self._hidden:
-                    verdict = 2
-                    break
-                seen.add(current)
-                chain.append(current)
-                current = parent[current]
-            value = 2 if verdict == 2 else 1
-            for row in chain:
-                state[row] = value
-            if value == 2:
-                result.append(node)
-            if state[node] == 0:
-                state[node] = value
-        return result
+            child.update(self._child_links(node))
+        return [node for node in range(total) if node not in child]
 
-    def hide_nodes(self, nodes: Sequence[int], subtree: bool = False) -> Dict[str, Any]:
-        """Take nodes off the frame. ``subtree`` marks the whole branch explicit.
+    def draw_nodes(self, nodes: Sequence[int], subtree: bool = False) -> Dict[str, Any]:
+        """Put nodes on the frame.  ``subtree`` is the explicit bulk form of the same ask.
 
-        Without ``subtree`` only the named rows are recorded, yet their descendants still
-        disappear: that is the cascade, not a bug, and ``show`` of the parent brings them
-        back unless they were hidden explicitly as well.
+        Nothing cascades in either direction: a branch draws its own representation and
+        says nothing about its children, which is the only reading under which a row's
+        toggle tells the truth about that row.
         """
         resource = self.require_resource()
         targets: List[int] = []
         for node in nodes:
             index = self._check_node(resource, node)
             targets.extend(self.subtree_of(index) if subtree else [index])
-        added = [int(n) for n in sorted(set(targets)) if int(n) not in self._hidden]
-        self._hidden.update(int(n) for n in targets)
-        return self._visibility_reply("hide", added, subtree=bool(subtree))
+        added = [int(n) for n in sorted(set(targets)) if int(n) not in self._drawn]
+        self._drawn.update(int(n) for n in targets)
+        return self._draw_reply("draw", added, subtree=bool(subtree))
 
-    def show_nodes(self, nodes: Sequence[int], subtree: bool = False, everything: bool = False) -> Dict[str, Any]:
-        """Undo :meth:`hide_nodes`. ``everything`` ignores the node list."""
+    def undraw_nodes(self, nodes: Sequence[int], subtree: bool = False,
+                     everything: bool = False) -> Dict[str, Any]:
+        """Take nodes off the frame.  ``everything`` ignores the node list."""
         self.require_resource()
         if everything:
-            released = self.hidden_nodes()
-            self._hidden = set()
-            return self._visibility_reply("show all", released, subtree=False)
+            removed = self.drawn_nodes()
+            self._drawn = set()
+            return self._draw_reply("clear", removed, subtree=False)
         targets: List[int] = []
         for node in nodes:
             index = self._check_node(self.resource, node)
             targets.extend(self.subtree_of(index) if subtree else [index])
-        released = [int(n) for n in sorted(set(targets)) if int(n) in self._hidden]
-        for node in released:
-            self._hidden.discard(node)
-        return self._visibility_reply("show", released, subtree=bool(subtree))
+        removed = [int(n) for n in sorted(set(targets)) if int(n) in self._drawn]
+        for node in removed:
+            self._drawn.discard(node)
+        return self._draw_reply("undraw", removed, subtree=bool(subtree))
 
-    def _visibility_reply(self, action: str, changed: List[int], subtree: bool) -> Dict[str, Any]:
-        hidden = self.hidden_nodes()
-        effective = set(self.effective_hidden())
-        dropped = [node for node in self.selection.nodes() if node in effective]
-        for node in dropped:
-            self.selection.discard(node)
+    def toggle_drawn(self, nodes: Sequence[int], subtree: bool = False) -> Dict[str, Any]:
+        """Flip each node: on where it was off, off where it was on.
+
+        The row toggle asks for a flip rather than for an absolute state so the controller
+        stays the only place that knows what is drawn.  A row that painted itself from its
+        own last-known value is exactly how the old panel came to disagree with the frame.
+        """
+        resource = self.require_resource()
+        wanted: List[int] = []
+        for node in nodes:
+            index = self._check_node(resource, node)
+            wanted.extend(self.subtree_of(index) if subtree else [index])
+        unique = sorted(set(int(n) for n in wanted))
+        turned_on = [n for n in unique if n not in self._drawn]
+        turned_off = [n for n in unique if n in self._drawn]
+        self._drawn.update(turned_on)
+        for node in turned_off:
+            self._drawn.discard(node)
+        return self._draw_reply("toggle", turned_on + turned_off, subtree=bool(subtree))
+
+    def draw_all(self) -> Dict[str, Any]:
+        """Put every root on the frame: the whole asset, each at its own level.
+
+        Deliberately not "every node".  Taken in full, a 2361 node asset is 2361 geometry
+        uploads -- the cost the old selection ceiling existed to stop -- and a root's own
+        representation already covers its subtree, so the roots are the cheapest answer
+        that is still the whole asset.
+        """
+        self.require_resource()
+        return self.draw_nodes(self._root_nodes())
+
+    def _draw_reply(self, action: str, changed: List[int], subtree: bool) -> Dict[str, Any]:
+        drawn = self.drawn_nodes()
         self.notify(
-            "visibility",
-            {"action": action, "changed": list(changed), "subtree": bool(subtree), "hidden": hidden},
+            "draw",
+            {"action": action, "changed": list(changed), "subtree": bool(subtree),
+             "drawn": drawn},
         )
-        if dropped:
-            self.notify("selection", {"selected": self.selection.nodes()})
         return {
             "action": action,
             "subtree": bool(subtree),
             "changed": list(changed),
             "changed_count": len(changed),
-            "hidden": hidden,
-            "hidden_count": len(hidden),
-            "effective_count": len(effective),
+            "drawn": drawn,
+            "drawn_count": len(drawn),
             "nodes": self.node_count(),
-            "dropped_from_selection": dropped,
             "selected": self.selection.nodes(),
         }
 
-    def visibility(self) -> Dict[str, Any]:
-        """The state the outline toolbar and the status line read."""
-        effective = self.effective_hidden()
+    def draw_state(self) -> Dict[str, Any]:
+        """The state the row toggles paint from and the status line reads."""
         return {
-            "hidden": self.hidden_nodes(),
-            "hidden_count": len(self._hidden),
-            "effective_count": len(effective),
+            "drawn": self.drawn_nodes(),
+            "drawn_count": len(self._drawn),
             "nodes": self.node_count() if self.resource is not None else 0,
         }
 
@@ -1389,20 +1346,19 @@ class HeadlessController(object):
         return None if default is None else int(default["cluster"])
 
     def render_items(self) -> List[Dict[str, Any]]:
-        """(node, cluster, geometry, transform) for every selected node.
+        """(node, cluster, geometry, transform) for every node in the draw set.
 
-        A hidden node never appears here even while it is still listed by an older
-        selection, because ruling 10.32 states visibility off means *not rendered at all*
-        rather than drawn transparently: the draw list, the pick refusal and the outline row
-        all read the same set.
+        Ruling 10.42 moved this off the selection: what is on the frame is its own state,
+        so looking at a row cannot empty the viewport and a click below the last row
+        cannot either.  A node in the set whose representation the session cannot resolve
+        is skipped rather than guessed at, which is why the outline reports the drawn count
+        and the item count as two numbers instead of assuming they agree.
         """
         if self.resource is None:
             return []
         geometry_module = _optional("geometry")
         items: List[Dict[str, Any]] = []
-        for node in self.selection.nodes():
-            if self.is_hidden(int(node)):
-                continue
+        for node in self.drawn_nodes():
             cluster = self.chosen_cluster(int(node))
             if cluster is None:
                 continue
@@ -3087,8 +3043,8 @@ class HeadlessController(object):
             "layout": self.layout,
             "tabs": len(self.tabs),
             "selected": self.selected_nodes(),
-            "hidden": self.hidden_nodes(),
-            "hidden_count": len(self._hidden),
+            "drawn": self.drawn_nodes(),
+            "drawn_count": len(self._drawn),
             "materials": self.material_names(),
         }
 
@@ -3215,8 +3171,7 @@ class HeadlessController(object):
                     pass
         self._last_frame_ms = None
         self._materials = None
-        self._hidden = set()
-        self._parent_of = None
+        self._drawn = set()
         self.resource = None
         self._listeners = []
         self._selection_listeners = []
@@ -3360,37 +3315,40 @@ class HeadlessController(object):
         raise CommandError("command '%s' is not implemented" % name)
 
     def _dispatch_node(self, command: protocol.Command) -> Dict[str, Any]:
-        """Node visibility, the only state ruling 10.32 constraint 4 adds (10.36).
+        """The draw set, which ruling 10.42 made explicit state rather than a by-product.
 
         ``node`` on its own answers the state, so a session can be audited without an
         argument; ``subtree`` as the last word widens the action to the whole branch, which
-        is what makes the undo granular - a branch hidden with ``subtree`` can be released
-        one node at a time, while a plain ``hide`` of the branch root already takes the
-        descendants off the frame through the cascade.
+        is the explicit bulk form of the row toggle.  There is no cascade to reason about:
+        what is drawn is exactly the list ``node drawn`` prints.
         """
         self.require_resource()
         args = command.args
-        if not args or args[0] in ("hidden", "list", "state"):
-            state = self.visibility()
-            state["effective"] = self.effective_hidden() if state["hidden_count"] else []
-            return state
+        if not args or args[0] in ("drawn", "list", "state"):
+            return self.draw_state()
         sub = args[0]
-        if sub not in ("hide", "show"):
+        if sub not in ("draw", "undraw", "toggle"):
             raise CommandError(
-                "unknown node subcommand '%s', expected hide|show|hidden" % sub
+                "unknown node subcommand '%s', expected draw|undraw|toggle|drawn" % sub
             )
         rest = args[1:]
         subtree = bool(rest) and rest[-1] == "subtree"
         if subtree:
             rest = rest[:-1]
-        if sub == "show" and rest and rest[0] == "all":
-            return self.show_nodes([], everything=True)
+        if sub == "draw" and rest and rest[0] == "all":
+            return self.draw_all()
+        if sub == "draw" and rest and rest[0] == "none":
+            return self.undraw_nodes([], everything=True)
         if not rest:
-            raise CommandError("node %s needs a node index, use 'node %s <node...> [subtree]'" % (sub, sub))
+            raise CommandError(
+                "node %s needs a node index, use 'node %s <node...> [subtree]'" % (sub, sub)
+            )
         nodes = [command.int_at(i, "node") for i in range(1, 1 + len(rest))]
-        if sub == "hide":
-            return self.hide_nodes(nodes, subtree=subtree)
-        return self.show_nodes(nodes, subtree=subtree)
+        if sub == "draw":
+            return self.draw_nodes(nodes, subtree=subtree)
+        if sub == "undraw":
+            return self.undraw_nodes(nodes, subtree=subtree)
+        return self.toggle_drawn(nodes, subtree=subtree)
 
     def _dispatch_material(self, command: protocol.Command) -> Dict[str, Any]:
         self.require_resource()

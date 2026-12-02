@@ -24,7 +24,7 @@ COMMANDS: Tuple[Tuple[str, str, str], ...] = (
     ("info", "", "container header and array table of the loaded asset"),
     ("describe", "[node] [representation]", "asset detail, node summary and cluster summary"),
     ("nodes", "[limit]", "node list with children, instance and representation count"),
-    ("node", "hidden | hide <node...> [subtree] | show <node...> [subtree] | show all", "node visibility: a hidden node is not drawn and cannot be picked, and its descendants go with it"),
+    ("node", "drawn | draw <node...> [subtree] | undraw <node...> [subtree] | toggle <node...> [subtree] | draw all | draw none", "the draw set: what the viewport holds is exactly this list, it starts empty, and nothing cascades"),
     ("representations", "<node>", "representations of one node, coarse voxel to mesh"),
     ("select", "<node...>", "replace the selection, no argument clears it"),
     ("unselect", "<node...>", "remove nodes from the selection"),
