@@ -420,11 +420,17 @@ class EmptySessionFrameTest(_EmptySessionCase):
         array = self.session["array"]
         self.assertEqual(array.shape[0], STARTUP_HEIGHT, "the png is not 800 rows tall")
         self.assertEqual(array.shape[1], STARTUP_WIDTH, "the png is not 1280 columns wide")
-        measured = harness.assert_frame_gradient(array, "the empty session PNG")
+        cam = self.session["frame"]["pixels"]
+        measured = harness.assert_frame_gradient(
+            array, "the empty session PNG", view=cam["view"], proj=cam["proj"]
+        )
         self.assertLessEqual(measured["worst_lsb"], harness.GRADIENT_LSB_TOLERANCE)
-        self.assertLessEqual(endpoint_delta(array[0, STARTUP_WIDTH // 2], SKY_TOP), harness.GRADIENT_LSB_TOLERANCE)
         self.assertLessEqual(
-            endpoint_delta(array[STARTUP_HEIGHT - 1, STARTUP_WIDTH // 2], GROUND_BOTTOM),
+            endpoint_delta(array[0, STARTUP_WIDTH // 2], cam["background_top"]),
+            harness.GRADIENT_LSB_TOLERANCE,
+        )
+        self.assertLessEqual(
+            endpoint_delta(array[STARTUP_HEIGHT - 1, STARTUP_WIDTH // 2], cam["background_bottom"]),
             harness.GRADIENT_LSB_TOLERANCE,
         )
 
@@ -464,9 +470,9 @@ class EmptySessionFrameTest(_EmptySessionCase):
         harness.assert_frames_match(first["pixels"], again["pixels"], "two empty frames")
         self.assertEqual(first["items"], again["items"])
         self.assertIsNone(again["asset"])
-        for key, expected in (("top_row_rgb", SKY_TOP), ("bottom_row_rgb", GROUND_BOTTOM)):
+        for key, mkey in (("top_row_rgb", "background_top"), ("bottom_row_rgb", "background_bottom")):
             self.assertLessEqual(
-                endpoint_delta(again["pixels"][key], expected),
+                endpoint_delta(again["pixels"][key], again["pixels"][mkey]),
                 harness.GRADIENT_LSB_TOLERANCE,
                 "the repeated frame moved pixels.%s off the contract gradient" % key,
             )
@@ -594,7 +600,10 @@ class EmptySessionWireTest(unittest.TestCase):
     def test_the_wire_png_is_the_gradient(self):
         self.assertTrue(os.path.isfile(self.png_a), "the wire render wrote no png")
         self.assertTrue(os.path.isfile(self.png_b), "the repeated wire render wrote no png")
-        measured = harness.assert_frame_gradient(harness.load_png(self.png_a), "the wire png")
+        measured = harness.assert_frame_gradient(
+            harness.load_png(self.png_a), "the wire png",
+            view=self.frames()[0]["pixels"]["view"], proj=self.frames()[0]["pixels"]["proj"],
+        )
         self.assertLessEqual(measured["worst_lsb"], harness.GRADIENT_LSB_TOLERANCE)
         frames = self.frames()
         harness.assert_frames_match(

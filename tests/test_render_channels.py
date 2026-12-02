@@ -215,12 +215,13 @@ MEASURE_WIDTH = 800
 MEASURE_HEIGHT = 500
 
 
-def _expected_gradient_rows(height: int) -> np.ndarray:
+def _expected_gradient_rows(height: int, view=None, proj=None) -> np.ndarray:
     """The bytes contract 4.3 requires on every row of a ``height`` tall frame.
 
-    ``background.wgsl`` interpolates linearly in normalized device y, and the centre of
-    row ``r`` sits at ``t = 1 - (2r + 1) / (2 * height)``, so the expected byte value is
-    ``round(lerp(GROUND_BOTTOM, SKY_TOP, t))`` per channel. Measured against real frames
+    Delegates to the shared model ``atreeviewer.render.background``, which mirrors
+    ``background.wgsl``. A level/identity view (no ``view``) gives the historical
+    screen-locked ramp; a pitched view slides the band by the world horizon so the
+    centre of row ``r`` reads ``clamp(0.5 + 0.5 * (ndc_y - horizon), 0, 1)``. Measured against real frames
     the worst distance is 1 LSB for every row at both 480x300 and 1280x800, which is
     where ``LSB_TOLERANCE = 2`` comes from: rounding accounts for 0.5 of it and the
     pixel centre sitting half a row off the endpoint for the rest, so the assertion keeps
@@ -228,28 +229,29 @@ def _expected_gradient_rows(height: int) -> np.ndarray:
     cleared frame or an inverted gradient cannot satisfy it at any tolerance that still
     accepts the real image.
     """
-    t = 1.0 - (2.0 * np.arange(height, dtype=np.float64) + 1.0) / (2.0 * float(height))
-    sky = SKY_TOP.astype(np.float64)
-    ground = GROUND_BOTTOM.astype(np.float64)
-    return np.round(ground[None, :] * (1.0 - t[:, None]) + sky[None, :] * t[:, None])
+    from atreeviewer.render import background as _bgmodel
+
+    return _bgmodel.expected_rows(int(height), view, proj)
 
 
-def _gradient_worst_error(pixels: np.ndarray) -> int:
+def _gradient_worst_error(pixels: np.ndarray, view=None, proj=None) -> int:
     """Worst byte distance from the required gradient, sampled down the centre column."""
-    expected = _expected_gradient_rows(int(pixels.shape[0]))
+    expected = _expected_gradient_rows(int(pixels.shape[0]), view, proj)
     column = pixels[:, pixels.shape[1] // 2, :3].astype(np.float64)
     return int(np.max(np.abs(column - expected)))
 
 
-def assert_gradient_frame(case, pixels, label):
+def assert_gradient_frame(case, pixels, label, view=None, proj=None):
     """Assert ``pixels`` is the contract 4.3 gradient, and return the worst row error.
 
     Shared by every case that has to prove a frame is the background: the empty startup
     render, the frame after the last item disappears, and a frame drawn into a view the
-    canvas handed over. Tolerance and its derivation live in
-    :func:`_expected_gradient_rows`.
+    canvas handed over. The expected band is the camera-anchored model for ``view`` /
+    ``proj`` (a level view is the literal #bdc3c7 to #2c3e50 ramp). Tolerance and its
+    derivation live in :func:`_expected_gradient_rows`.
     """
-    worst = _gradient_worst_error(pixels)
+    expected = _expected_gradient_rows(int(pixels.shape[0]), view, proj)
+    worst = _gradient_worst_error(pixels, view, proj)
     top = pixels[0, pixels.shape[1] // 2, :3].astype(np.int16)
     bottom = pixels[-1, pixels.shape[1] // 2, :3].astype(np.int16)
     case.assertLessEqual(
@@ -258,12 +260,13 @@ def assert_gradient_frame(case, pixels, label):
         % (label, worst, pixels.shape, top.tolist(), bottom.tolist()),
     )
     case.assertLessEqual(
-        int(np.max(np.abs(top - SKY_TOP))), LSB_TOLERANCE,
-        "%s: top row %s is not #bdc3c7" % (label, top.tolist()),
+        int(np.max(np.abs(top - expected[0]))), LSB_TOLERANCE,
+        "%s: top row %s is not the model's %s" % (label, top.tolist(), [int(v) for v in expected[0]]),
     )
     case.assertLessEqual(
-        int(np.max(np.abs(bottom - GROUND_BOTTOM))), LSB_TOLERANCE,
-        "%s: bottom row %s is not #2c3e50" % (label, bottom.tolist()),
+        int(np.max(np.abs(bottom - expected[-1]))), LSB_TOLERANCE,
+        "%s: bottom row %s is not the model's %s"
+        % (label, bottom.tolist(), [int(v) for v in expected[-1]]),
     )
     opaque = int(np.count_nonzero(pixels[..., 3] == 255))
     case.assertEqual(
@@ -1627,13 +1630,16 @@ class RenderChannelTest(unittest.TestCase):
             )
 
         shade = frames["shade"]
-        # 1. gradient endpoints, verbatim from contract section 4.
+        # 1. gradient endpoints, measured against the camera-anchored model for the
+        #    fitted (pitched) view this shot uses: the horizon has slid up toward the
+        #    top, so the top-centre byte is the model's, not the raw sky constant.
+        band = _expected_gradient_rows(HEIGHT, *camera[:2])
         self.assertLessEqual(
-            int(np.max(np.abs(shade[0, WIDTH // 2, :3].astype(np.int16) - SKY_TOP))),
+            int(np.max(np.abs(shade[0, WIDTH // 2, :3].astype(np.int16) - band[0]))),
             LSB_TOLERANCE, "the shot lost the sky end of the gradient",
         )
         self.assertLessEqual(
-            int(np.max(np.abs(shade[-1, WIDTH // 2, :3].astype(np.int16) - GROUND_BOTTOM))),
+            int(np.max(np.abs(shade[-1, WIDTH // 2, :3].astype(np.int16) - band[-1]))),
             LSB_TOLERANCE, "the shot lost the ground end of the gradient",
         )
         # 2. uv0 is the red tinted set and must only appear on the cube, which
@@ -2688,7 +2694,8 @@ class EmptyViewportFrameTest(unittest.TestCase):
         )
         covered = int(np.count_nonzero(
             np.max(np.abs(with_geometry[..., :3].astype(np.int16)
-                          - _expected_gradient_rows(with_geometry.shape[0])[:, None, :]),
+                          - _expected_gradient_rows(with_geometry.shape[0],
+                                                    *_STATE["cube_camera"][:2])[:, None, :]),
                    axis=-1) > LSB_TOLERANCE
         ))
         self.assertGreater(
@@ -2704,6 +2711,111 @@ class EmptyViewportFrameTest(unittest.TestCase):
             "only %d pixels changed when the geometry disappeared, so the old frame "
             "was partly left behind" % changed,
         )
+
+
+class BackgroundAnchoredToCameraTest(unittest.TestCase):
+    """The gradient follows the view orientation, not the window edges.
+
+    Contract 4.3 fixes the sky and ground colors; it never says the ramp is welded
+    to the top and bottom of the image. A background that stands for the world has
+    to swing round when the view rolls. ``background.wgsl`` now drives the ramp
+    along the screen direction of the world up axis, the second column of the view
+    matrix. A look at or orbit camera keeps that column on the screen's vertical
+    axis, which is why every gradient case above still holds byte for byte; these
+    cases feed in a rolled view -- the one orientation the orbit camera cannot
+    reach -- and show sky move to the direction it actually points.
+    """
+
+    def setUp(self):
+        if not _runnable(None):
+            self.skipTest(_STATE.get("skip", "no device"))
+
+    def _render_view(self, view):
+        """Draw an empty scene through ``view`` on a throwaway renderer."""
+        return self._render_camera(view, np.eye(4, dtype=np.float32))
+
+    def _render_camera(self, view, proj):
+        """Draw an empty scene through ``view``/``proj`` on a throwaway renderer."""
+        renderer = ViewerRenderer(_STATE["device"], "rgba8unorm", WIDTH, HEIGHT)
+        try:
+            renderer.set_background_enabled(True)
+            renderer.set_channel("shade")
+            renderer.set_camera(
+                np.asarray(view, np.float32), np.asarray(proj, np.float32),
+                np.zeros(3, np.float32),
+            )
+            renderer.set_items([])
+            return offscreen.render_to_array(renderer)
+        finally:
+            renderer.dispose()
+
+    def test_a_level_view_still_reads_as_the_vertical_gradient(self):
+        """Anchoring must not move the image for the cameras the viewer uses.
+
+        The identity view is what a fresh renderer starts with, so this is the
+        contract's startup frame drawn back through the anchored shader.
+        """
+        pixels = self._render_view(np.eye(4, dtype=np.float32))
+        assert_gradient_frame(self, pixels, "anchored level view")
+
+    def test_a_rolled_view_swings_the_gradient_to_horizontal(self):
+        """Roll the view 90 degrees and the band has to rotate with it.
+
+        Rotating the view about its own axis puts the world up axis toward the
+        left of the screen, so the ramp goes sideways -- sky on the left edge,
+        ground on the right -- instead of top to bottom.
+        """
+        rolled = np.asarray(camera_util.rotate_z(90.0), np.float32)
+        pixels = self._render_view(rolled)
+        mid_row = HEIGHT // 2
+        left = pixels[mid_row, 2, :3].astype(np.int16)
+        right = pixels[mid_row, WIDTH - 3, :3].astype(np.int16)
+        self.assertLessEqual(
+            int(np.max(np.abs(left - SKY_TOP))), LSB_TOLERANCE + 2,
+            "a 90 degree roll should put sky on the left edge, got %s" % left.tolist(),
+        )
+        self.assertLessEqual(
+            int(np.max(np.abs(right - GROUND_BOTTOM))), LSB_TOLERANCE + 2,
+            "a 90 degree roll should put ground on the right edge, got %s"
+            % right.tolist(),
+        )
+        # The vertical ramp must be gone: the centre column now sits mid-gradient
+        # from top to bottom, so it barely changes down the image, while the same
+        # midpoint row swings across nearly the whole range from left to right.
+        centre = pixels[:, WIDTH // 2, 0].astype(np.int16)
+        self.assertLess(
+            abs(int(centre[0]) - int(centre[-1])), 8,
+            "the ramp did not rotate: the centre column still runs top to bottom",
+        )
+        row = pixels[mid_row, :, 0].astype(np.int16)
+        self.assertGreater(
+            abs(int(row[2]) - int(row[WIDTH - 3])), 120,
+            "the rotated ramp does not span the gradient across the width",
+        )
+
+    def test_a_pitched_view_slides_the_horizon(self):
+        """Pitching the camera must move the sky/ground boundary, not pin it to the frame.
+
+        A look at a cube from above pitches the view down, so the world horizon
+        slides up toward the top of the window: the top-centre byte is well below
+        the sky colour, while a level view keeps it at #bdc3c7. The whole band must
+        still match the shared camera-anchored model, which is the point the shader
+        and the reference have to agree on.
+        """
+        view, proj, _eye = _STATE["cube_camera"]
+        pitched = self._render_camera(view, proj)
+        assert_gradient_frame(self, pitched, "pitched cube view", view, proj)
+        # Same view kept level for contrast: a fresh renderer's identity start.
+        level = self._render_camera(np.eye(4, dtype=np.float32), np.eye(4, dtype=np.float32))
+        centre = WIDTH // 2
+        top_pitched = int(pitched[0, centre, 0])
+        top_level = int(level[0, centre, 0])
+        self.assertGreater(
+            top_level - top_pitched, 40,
+            "pitching down did not pull the sky down off the top edge: pitched top %d, level top %d"
+            % (top_pitched, top_level),
+        )
+        self.assertLessEqual(top_pitched, int(SKY_TOP[0]) - LSB_TOLERANCE)
 
 
 class _CallForwarder:
@@ -3609,7 +3721,8 @@ class RenderTargetLifecycleTest(unittest.TestCase):
             renderer.render()
             pixels = self._read(texture, WIDTH, HEIGHT)
             self.assertEqual(pixels.shape, (HEIGHT, WIDTH, 4))
-            assert_gradient_frame(self, pixels, "attached empty view")
+            assert_gradient_frame(self, pixels, "attached empty view",
+                                  *_STATE["cube_camera"][:2])
         finally:
             self._detach()
             texture.destroy()

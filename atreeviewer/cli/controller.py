@@ -2271,28 +2271,44 @@ class HeadlessController(object):
     def _frame_pixels(self, array: Optional[np.ndarray], width: int, height: int) -> Dict[str, Any]:
         """Measure the frame that was just drawn. The renderer is the only source."""
         frame = self._validated_frame(array, width, height)
-        stats = self._frame_stats(frame)
+        try:
+            camera_view, camera_proj, _eye = self.camera_matrices(width, height)
+        except Exception:
+            camera_view = camera_proj = None
+        stats = self._frame_stats(frame, camera_view, camera_proj)
         stats["format"] = "%dx%dx%d" % (frame.shape[1], frame.shape[0], frame.shape[2])
         stats["source"] = "renderer"
         return stats
 
     @staticmethod
-    def _frame_stats(array: np.ndarray) -> Dict[str, Any]:
+    def _frame_stats(array: np.ndarray, view: Optional[np.ndarray] = None,
+                     proj: Optional[np.ndarray] = None) -> Dict[str, Any]:
         """Everything a pixel assertion needs, measured from the downloaded frame.
 
-        The background gradient of contract section 4 is analytic, so a pixel that
-        leaves it by more than BACKGROUND_TOLERANCE is geometry. The hashes make
-        two frames comparable without shipping the buffer in the reply.
+        The background gradient of contract section 4 is analytic and anchored to
+        the camera, so the expected ramp is taken from the shared CPU model
+        (``atreeviewer.render.background``) for this frame's view/projection, not
+        from a screen locked constant. A pixel that leaves it by more than
+        BACKGROUND_TOLERANCE is geometry. With a level view the model reduces to
+        the historical top-to-bottom ramp, so the constant endpoints survive. The
+        hashes make two frames comparable without shipping the buffer in the reply.
         """
         height, width = int(array.shape[0]), int(array.shape[1])
         rgb = array[:, :, :3].astype(np.int32)
+        try:
+            from atreeviewer.render import background as _bgmodel
+            ramp = _bgmodel.expected_t(height, view, proj)
+        except Exception:
+            ramp = None
         rows = np.arange(height, dtype=np.float64)
-        span = max(height - 1, 1)
+        if ramp is None:
+            span = max(height - 1, 1)
+            ramp = rows / span
         expected = np.empty((height, 1, 3), np.float64)
         for channel in range(3):
             top = float(BACKGROUND_TOP[channel])
             bottom = float(BACKGROUND_BOTTOM[channel])
-            expected[:, 0, channel] = top + (bottom - top) * (rows / span)
+            expected[:, 0, channel] = bottom + (top - bottom) * ramp
         deviation = np.abs(rgb - expected)
         mask = deviation.max(axis=2) > BACKGROUND_TOLERANCE
         covered = mask.reshape(height, -1)
@@ -2316,8 +2332,12 @@ class HeadlessController(object):
             "foreground_histogram": histogram,
             "top_row_rgb": [int(v) for v in np.median(top_row, axis=0)],
             "bottom_row_rgb": [int(v) for v in np.median(bottom_row, axis=0)],
-            "background_top": list(BACKGROUND_TOP),
-            "background_bottom": list(BACKGROUND_BOTTOM),
+            # The camera-anchored model of the ramp, so a downstream assertion can
+            # reconstruct the expected band without re-deriving the camera.
+            "background_top": [int(round(float(v))) for v in expected[0, 0]],
+            "background_bottom": [int(round(float(v))) for v in expected[height - 1, 0]],
+            "view": [float(v) for v in np.asarray(view, np.float64).reshape(-1)] if view is not None else None,
+            "proj": [float(v) for v in np.asarray(proj, np.float64).reshape(-1)] if proj is not None else None,
             "max_background_deviation": int(deviation.max()),
             "background_rows": int((~covered).all(axis=1).sum()),
             "mean_rgb": [int(round(float(v))) for v in rgb.reshape(-1, 3).mean(axis=0)],

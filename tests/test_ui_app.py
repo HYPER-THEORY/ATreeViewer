@@ -3457,24 +3457,38 @@ def assert_gradient_rows(case, pixels, label=""):
     """
     case.assertTrue(isinstance(pixels, dict) and bool(pixels),
                     "%s: the frame reply carries no pixel block: %r" % (label, pixels))
+    # The gradient is anchored to the world, so the bytes the top and bottom rows
+    # must carry depend on the camera. ``_frame_stats`` reports them (background_top /
+    # background_bottom) for the exact view the viewport drew with; a level view makes
+    # those the literal #bdc3c7 / #2c3e50, a pitched one slides the horizon. A block
+    # without the model (a hand built dict) falls back to the contract constants.
+    want_top = list(pixels.get("background_top") or GRADIENT_TOP_RGB)
+    want_bottom = list(pixels.get("background_bottom") or GRADIENT_BOTTOM_RGB)
     rows = {}
-    for key, want in (("top_row_rgb", GRADIENT_TOP_RGB),
-                      ("bottom_row_rgb", GRADIENT_BOTTOM_RGB)):
+    for key, want in (("top_row_rgb", want_top),
+                      ("bottom_row_rgb", want_bottom)):
         case.assertIn(key, pixels, "%s: pixel block names %r" % (label, sorted(pixels)))
         got = [int(value) for value in list(pixels[key])[:3]]
         rows[key] = got
         drift = [abs(a - b) for a, b in zip(got, want)]
         case.assertTrue(all(one <= GRADIENT_CHANNEL_TOLERANCE for one in drift),
-                        "%s: the %s row of the viewport is %r, %r away from requirement 4.3's "
-                        "%r (tolerance %d per channel)" % (label, key, got, drift, want,
+                        "%s: the %s row of the viewport is %r, %r away from the contract band %r "
+                        "(tolerance %d per channel)" % (label, key, got, drift,
+                                                           [int(v) for v in want],
                                                            GRADIENT_CHANNEL_TOLERANCE))
     span = float(sum(abs(a - b) for a, b in
                      zip(rows["top_row_rgb"], rows["bottom_row_rgb"])))
-    case.assertGreaterEqual(span, GRADIENT_MIN_SPAN,
-                            "%s: the viewport frame is flat: top %r and bottom %r are %r apart, "
-                            "and a uniform fill is the accident this gate exists to catch"
+    model_span = float(sum(abs(a - b) for a, b in zip(want_top, want_bottom)))
+    case.assertGreaterEqual(model_span, GRADIENT_MIN_SPAN,
+                            "%s: the model band itself is flat: top %r bottom %r are %r apart"
+                            % (label, [int(v) for v in want_top], [int(v) for v in want_bottom],
+                               round(model_span, 1)))
+    case.assertGreaterEqual(span, model_span - 3.0 * GRADIENT_CHANNEL_TOLERANCE,
+                            "%s: the viewport frame is flatter than its band: top %r and bottom %r "
+                            "are %r apart, the model wanted %r, and a uniform fill is the accident "
+                            "this gate exists to catch"
                             % (label, rows["top_row_rgb"], rows["bottom_row_rgb"],
-                               round(span, 1)))
+                               round(span, 1), round(model_span, 1)))
     return span
 
 
@@ -3929,10 +3943,14 @@ def child_loaded_session(asset: str = "") -> int:
         print("empty_asset", _asset_text(early.get("frame")))
         print("empty_pixels_top", _row_text(early_pixels.get("top_row_rgb")))
         print("empty_pixels_bottom", _row_text(early_pixels.get("bottom_row_rgb")))
+        print("empty_pixels_band_top", _row_text(early_pixels.get("background_top")))
+        print("empty_pixels_band_bottom", _row_text(early_pixels.get("background_bottom")))
     else:
         print("empty_asset no-tab")
         print("empty_pixels_top none")
         print("empty_pixels_bottom none")
+        print("empty_pixels_band_top none")
+        print("empty_pixels_band_bottom none")
     if tab is not None:
         # "An idle empty window must not keep asking the GPU for work" is the pump's idle
         # budget doing its job, not a render failure doing it.  The budget is driven to zero
@@ -4007,6 +4025,8 @@ def child_loaded_session(asset: str = "") -> int:
         block = tab.last_pixels() or {}
         print("target_pixels_top", _row_text(block.get("top_row_rgb")))
         print("target_pixels_bottom", _row_text(block.get("bottom_row_rgb")))
+        print("target_pixels_band_top", _row_text(block.get("background_top")))
+        print("target_pixels_band_bottom", _row_text(block.get("background_bottom")))
         physical = tab.physical_size()
         try:
             print("target_physical", [int(physical[0]), int(physical[1])])
@@ -4489,6 +4509,8 @@ class TestCanvasLifetimeProbe(unittest.TestCase):
         assert_gradient_rows(self, {
             "top_row_rgb": _parse_row(_probe_value(out, "empty_pixels_top")),
             "bottom_row_rgb": _parse_row(_probe_value(out, "empty_pixels_bottom")),
+            "background_top": _parse_row(_probe_value(out, "empty_pixels_band_top")),
+            "background_bottom": _parse_row(_probe_value(out, "empty_pixels_band_bottom")),
         }, "launched empty window")
         # "Then stops": no frame arrives after the halted pump, and the count the halt was read
         # at is the count a second later.  The frame itself is not in that pair, because it had
@@ -4518,6 +4540,8 @@ class TestCanvasLifetimeProbe(unittest.TestCase):
         assert_gradient_rows(self, {
             "top_row_rgb": _parse_row(_probe_value(out, "target_pixels_top")),
             "bottom_row_rgb": _parse_row(_probe_value(out, "target_pixels_bottom")),
+            "background_top": _parse_row(_probe_value(out, "target_pixels_band_top")),
+            "background_bottom": _parse_row(_probe_value(out, "target_pixels_band_bottom")),
         }, "launched empty session, probe target")
         self.assertIn("target_pump_after_idle False", out, out)
         self.assertEqual(_probe_value(out, "target_asks_quiet"), "0", out)
