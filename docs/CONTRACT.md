@@ -2154,10 +2154,276 @@ to `dev/7`, and every sibling branch that carries the old name in a script or a
 test is expected to pick this up at the next merge rather than merge a tree that
 offers two names for one backend.
 
+## 10.38 The sky and the ground are the elevation of the pixel's ray, as ImprovedAOBaker draws it
+
+The user's instruction was to make the viewport background behave like the reference
+viewer: "make the sky-ground display logic of the visualization window consistent with
+ImprovedAOBaker", pointing at
+`C:/Users/hyper/Desktop/Projects/PerLeafLab/ImprovedAOBaker/ImprovedAOBaker.py`. That
+file's `BG_WGSL.fs_main` is nine lines and says something specific:
+
+```
+let dir = bu.cam_fwd.xyz + bu.cam_right.xyz * (ndc.x * tan_half_aspect.x)
+                        + bu.cam_up.xyz    * (ndc.y * tan_half_aspect.y);
+let t = clamp(dot(normalize(dir), bu.up.xyz) * 0.5 + 0.5, 0.0, 1.0);
+return vec4(mix(bottom, top, t), 1.0);
+```
+
+`t` is the **elevation of the world ray through the pixel**: `dot(normalize(ray), up)`,
+half of it plus a half. The horizon is where `t == 0.5`, it is a real direction in the
+world, and how fast the ramp runs across the frame is set by the field of view, because
+a wider frustum reaches a higher elevation at the same device coordinate.
+
+Ruling: that is the behaviour requirement 4.3 wants, and 10.35's band model is
+superseded by it. The band was `t = 0.5 + 0.5 * (dot(dir, ndc.xy) - horizon)`: a
+device-space linear ramp one screen unit wide, so it clamped into flat plateaus of the
+endpoint colour above and below the band, it was identical at every field of view, and a
+wide frame showed three bands rather than a sky. It matched the reference's endpoint
+colours and nothing else about its behaviour.
+
+What 10.35 traded for that band was an exact byte table at the level pose, and this
+ruling gives the trade back. No finite frustum puts a frame edge at the zenith, so a
+level view no longer reads the literal `#bdc3c7` / `#2c3e50` at its top and bottom rows.
+The constants stay exactly where 4.3 puts them -- they are the two colours of the mix --
+and they are reachable and gated, at a ray that actually points along world up.
+
+### The as-built formula, frozen so both ends code against it
+
+Per pixel, with `ndc` the pixel centre in device coordinates:
+
+- `up_cam = normalize(column 1 of view)` -- world up expressed in camera axes. The view
+  rotation is orthonormal, so an angle to world up can be measured in camera space and
+  no inverse is needed (and this naga build refuses `inverse()` anyway).
+- `ray_cam = (ndc.x / proj[0][0], ndc.y / proj[1][1], -1)` -- the ray through the pixel,
+  from `clip_w = -cam_z` of the projection dev2 builds.
+- `t = clamp(0.5 + 0.5 * dot(normalize(ray_cam), up_cam), 0, 1)` and
+  `colour = mix(GROUND_BOTTOM, SKY_TOP, t)`.
+
+`background.wgsl` writes the ray as `vec3(ndc.x * py, ndc.y * px, -px * py)`, a positive
+multiple of the same direction for the positive clip scales this projection always
+produces, which keeps the fragment free of divisions. `atreeviewer/render/background.py`
+is the CPU twin of those three lines and its surface changed with the formula:
+`band_params` is gone, and `device_rows`, `device_columns`, `ray_basis`,
+`horizon_ndc_y`, `expected_t`, `expected_pixels` and `expected_rows` are what a gate
+reads now. 10.40 adds `dither_offsets` and `expected_bytes`, which is the byte map the
+picture actually holds and what a whole frame comparison should read.
+
+### The reference's own defect, and why this tree does not copy it
+
+ImprovedAOBaker scales `cam_right` by `tan_half_aspect.x` and `cam_up` by
+`tan_half_aspect.y`, but its uniform write puts `tan_half` at offset 24 and `aspect` at
+25 while its own `_perspective` uses `P[0][0] = f / aspect` and `P[1][1] = f`. The two
+factors are therefore applied to the wrong axes, so its horizontal rate is off by
+`aspect**2` from the frustum it projects with: at 16:9 the ramp runs about 3.2 times too
+fast sideways. The user was shown this and chose the geometrically exact ray -- the
+elevation logic of the reference, built from ATreeViewer's own `view` and `proj`, rather
+than a faithful copy of the coefficient bug.
+
+### The byte table this pose set produces
+
+`atreeviewer/render/background.py`'s module docstring and `background.wgsl`'s header
+carry the same table, measured with shader and model agreeing to 1 LSB:
+
+- identity pose (a renderer never given a camera, a 90 by 90 degree frustum), centre
+  column: `[168, 175, 182]` at the top row, `[116, 128, 139]` on the horizon,
+  `[65, 82, 97]` at the bottom. Red runs 103 levels, not the 145 of the band.
+- the shipped startup pose (pitch 0.45, yaw 0.75, fov 50, 1280x800), row means as
+  `tools/visual_acceptance.py` samples them: `[115, 127, 139]` at row 1,
+  `[87, 101, 115]` mid, `[63, 80, 96]` at row 798. Span 47.3 levels.
+- the endpoints themselves, at the rays that reach them: a camera whose centre ray is
+  world up reads `[189, 195, 199]` at the centre pixel, world down reads
+  `[44, 62, 80]` (gated by
+  `test_render_channels.RenderChannelTest.test_background_gradient_endpoints`).
+
+### Consumers that had to move with the shader
+
+The ramp is no longer constant across a row, so anything that graded one column and
+broadcast it across the width was wrong in a new direction:
+
+- `cli/controller.py::_frame_stats` compares the readback against
+  `background.expected_bytes` for the whole frame (10.40) and publishes `background_top`
+  /   `background_bottom` as **row medians**, the same statistic the measured `top_row_rgb` /
+  `bottom_row_rgb` beside them use. Before this it built a centre column and compared it
+  to every pixel, which on this build reported 9.6 per cent phantom foreground coverage
+  and a 10 LSB background deviation on a frame that is nothing but background.
+- `tests/harness.py`: `expected_gradient_rows`'s offline twin reproduces the identity
+  pose elevation, not the historical `1 - (2r + 1) / 2H`; `expected_gradient_medians` is
+  new for callers that check the reply's published endpoints; `_foreground_mask` takes the
+  frame's camera and uses the full map, and `compare_frames` carries `left_camera` /
+  `right_camera` so a silhouette mask is not computed against a ramp the frame never drew.
+- `tools/visual_acceptance.py`: `band_expectation` returns model **row means**, which is
+  what `row_profile` measures; `level_band_rows` is the identity pose twin; and the two
+  literals are checked where they are still fixed, through the new `gradient_constants`
+  cross-check between the tool's copy of 4.3's colours and the model's.
+  `GRADIENT_MIN_SPAN` drops from 60 to 24 because the shipped pose spans 47.3 and the old
+  floor would have failed a correct build; the pose-relative `rows_ok` clause is what
+  rejects a flat frame.
+- `tests/test_render_channels.py`: `test_background_gradient_endpoints` no longer demands
+  the literals at a level frame (it demands the model's bytes, the width dip, and the
+  literals at the zenith and nadir rays); `test_a_rolled_view_swings_the_gradient_to_horizontal`
+  grades the left and right edges against the map; and the new `_expected_gradient_frame`
+  helper is what a whole-frame comparison uses.
+- `cli/_stub_renderer.py::_gradient` draws the same model instead of a screen-locked
+  linear ramp, so a placeholder frame and a hardware frame agree about what an empty
+  viewport looks like.
+- `tests/test_cli_end_to_end.py::REQUIREMENT_MAP` row 4.3 states the requirement as the
+  elevation ramp rather than "the gradient from #bdc3c7 to #2c3e50", and cites
+  `RenderChannelTest.test_background_gradient_endpoints` and
+  `test_ui_app.TestEmptySessionCameraDrag` as its proofs; `README.md` mirrors that row
+  row-for-row, which is what `RequirementMatrixTest.test_the_readme_matrix_mirrors_the_map_row_for_row`
+  holds it to, and the page's three byte tables -- the `render` reply, the empty-session
+  transcript and the acceptance readback -- are the measured values of this model. The
+  row's `commands` cell stays `render` alone because `test_a_mapped_verb_is_actually_sent_where_the_row_points`
+  only credits a verb the cited tests send, and the drag gate goes through
+  `drive_camera` rather than the wire verb.
+
+### Evidence, and what still owes a desktop run
+
+`tests/test_render_channels` (89 cases), `tests/test_cli_empty_session` (20),
+`tests/test_cli_end_to_end` (102) and `tests/test_ui_app` are green on this change, and
+the shader-versus-model round trip is 1 LSB worst on the centre column for the identity,
+level, startup-pitched, rolled 90 degree, rolled 30 degree and near-vertical-down poses at
+both 480x300 and 1280x800.
+
+`tools/visual_acceptance.py --allow-offscreen --only 01` passes the gradient rule at all
+three empty-viewport sizes. It does **not** pass the pixel archive: the offscreen session
+captures at device pixel ratio 1.0 while the archived `01_empty_viewport.png` is
+2240x1239 at 1.75, which is the reason 10.23 refuses to let an offscreen run sign a
+baseline off. The archive therefore still shows the band model's bytes, and both viewport
+shots have to be re-cut on the real desktop with
+
+```
+py -3.13 tools/visual_acceptance.py --update-baseline ^
+    --baseline-subset 01_empty_viewport,02_viewport_after_load
+```
+
+That is a desktop step, recorded here rather than quietly done from a stub platform.
+
+## 10.39 An empty viewport answers the mouse: `drive_camera`'s gate and the route probe's latch
+
+The user's second report: "when no model has been loaded yet, the user cannot drag the
+visualization window to change the background color". With 10.38 the background *is* a
+world ray, so dragging is the only way to see the sky at all before an asset arrives --
+and the drag was dead.
+
+Neither half of the failure was in the mouse path. Qt delivers the press, the moves and
+the release, and `ViewportTab.orbit` is reached. Two doors agreed badly:
+
+- `HeadlessController.drive_camera` opened with a resource guard, so on a session with no
+  asset every camera verb raised `no asset loaded`. 10.22 makes an empty session a
+  renderable state and 10.20 requires its frame to be the gradient; the camera that
+  produces that gradient belongs to the session, so gating the camera on an asset was the
+  same category of mistake 10.22 already recorded once.
+- `ViewportTab._resolve_camera_path` asked the session once, on the first drag, and
+  **latched** the answer. A raise meant `"local"`: the tab drives its own throwaway
+  `FallbackOrbitCamera` from then on. That is what made the pointer move nothing -- the
+  tab was animating a camera no renderer reads -- and it would have kept doing it after
+  an asset loaded.
+
+Ruling: `drive_camera` takes the frame guard (`require_frame_session`) instead of the
+resource guard, and only the verbs that place the camera from geometry refuse without an
+asset -- `fit`, which has nothing to frame, and the data verbs, which keep refusing for
+the reason 10.22 states. A refusal at the route probe is a delay, not a verdict: the probe
+answers `"local"` for `CAMERA_PROBE_RETRY_SECONDS` (1 s) and asks the session again, so a
+latch cannot outlive the condition that set it. A refusal records its reason in
+`_switch_error` the way every other refused command does, and a probe that then succeeds clears
+it, so a drag that fell back while a decode was running does not leave that reason on the status
+line after the session started answering.
+
+`tests/test_ui_app.TestEmptySessionCameraDrag` gates all of it: a synthetic
+press-drag-release through `ViewportTab.eventFilter` moves the **session** camera (yaw,
+pitch and revision change on a controller with nothing loaded), zoom and pan do the same,
+`fit` still refuses while `focus` -- which already answers an empty session with a default
+box -- keeps working, and a controller that refuses once is re-asked rather than believed
+forever.
+
+
+## 10.40 The ramp is dithered: fifty bytes cannot hold a sky honestly
+
+The user's third report: "the background has visible colour bands, remove them with
+dithering". 10.38 is what made them obvious. A per-pixel elevation ramp is correct
+geometry, and correct geometry spread over an 8 bit target is a picture that changes
+value in steps: the sky-to-ground span is 145 red bytes, and a column of a 800 row
+viewport only crosses about fifty of them, so each boundary is a line drawn straight
+across the window.
+
+Measured on the empty frame before this ruling, at the 1280x800 startup size and the
+identity pose the fresh renderer draws: **14 rows hold one flat colour across all 1280
+columns**, the worst row's modal share is 1.000, a single byte survives **19 rows** going
+down a column, and the whole frame contains **276 distinct colours**. On a real dragged
+camera the same statistics are worse still -- max run 22 to 27 rows, mean run 14.3, 39 to
+56 distinct values in a column, 154 distinct colours, 6 pairs of adjacent rows byte
+identical across the full width. The CPU model reproduced the painted numbers exactly, so
+this was the ramp quantising, not a shader bug and not a compression artefact.
+
+Ruling: `background.wgsl` adds an **interleaved gradient noise** offset to the mixed
+colour, and `atreeviewer/render/background.py` carries the identical recipe as
+`dither_offsets()` and `expected_bytes()`, which is now what every consumer grades
+against -- the CLI's `_frame_stats`, `tests/harness.py`'s row medians and foreground
+mask, `tools/visual_acceptance.py`'s band expectation, `cli/_stub_renderer.py`'s
+placeholder ramp, and `_expected_gradient_frame`. The single-source-of-truth rule from
+10.35 holds: the shader and the model are twins, and
+`RenderChannelTest.test_the_dither_constants_match_the_shader_source` pins `IGN_A`,
+`IGN_B`, `IGN_SCALE` and `DITHER_STEP` in both directions so they cannot drift apart.
+
+Four parts of that choice are the ruling, not an implementation detail:
+
+- **Amplitude is exactly one 8 bit step** (`DITHER_STEP = 1.0`, offset in `[-0.5, 0.5)`
+  bytes) and the same offset goes on all three channels. Two steps would break the claim
+  in `test_background_gradient_endpoints` that the centre column is monotonic to +1 per
+  row, which still passes unmodified; per-channel noise would shimmer in hue instead of
+  luminance.
+- **The offset is added in display referred space, before `finalize`.** `finalize(c,
+  srgb_target)` linearises only when the attachment is sRGB, so an offset added after it
+  would be scaled by the transfer function and stop being one byte near the dark end.
+- **The noise is a function of the pixel alone.** No frame counter, no seed, no time
+  uniform, and the structural gate asserts the shader's only call site passes
+  `in.position.xy`. Temporal dithering would look better on a still image and destroy
+  every frame comparison, signature and baseline in this contract. IGN was chosen over a
+  blue noise texture for the same reason plus the cost rule in 10.20: the background pass
+  binds nothing new and writes nothing per frame.
+- **It is unbiased, so the published numbers did not move.** Row medians, endpoints and
+  `mean_rgb` are byte identical to the pre dither values (`top_row_rgb [115, 128, 139]`,
+  `bottom_row_rgb [63, 80, 96]`, `mean_rgb [88, 102, 116]`, `coverage 0.0`). What changed
+  is the frame signature -- `42d84fb247750389` to `a69f61e1ea53226d` -- and
+  `max_background_deviation`, which went from 0 to 1.
+
+The twin is not bit exact, and the tolerance stays as it is: over the 3,072,000 channel
+samples of a 1280x800 frame, 96.9 per cent are exact, 96,672 (3.1 per cent) are one step
+away and a single sample is two -- the f32 rounding inside `fract` plus the sRGB round
+trip. At 800x500 the distribution is the same, 96.9 / 3.1 / one sample at two. `LSB_TOLERANCE = 2` already covered that before the
+dither and covers it after, so no gate was loosened to accommodate the noise. The one
+assertion that did have to change is `test_the_empty_frame_measures_nothing_drawn`, which
+claimed `max_background_deviation == 0`; it now compares against `DITHER_DEVIATION = 1` in
+`tests/test_cli_empty_session.py`, named so the residual reads as the dither's own step
+rather than as a slipped tolerance.
+
+`EmptyViewportFrameTest.test_the_empty_ramp_is_dithered_and_repeats` is the gate. It
+renders the startup frame twice, requires the two reads to be **byte identical** (the
+determinism claim), requires the whole frame to sit within `LSB_TOLERANCE` of the
+model's dithered map, and then requires **no solid row**, a worst row modal share under
+0.99 and a flat run no longer than the model's plus one. `_banding_stats` is the helper
+that says so, and it histograms each row with `np.unique` rather than a 24 bit
+`bincount`: the first version of it cost the quick tier 20 s and tripped the 50 s guard. It carries its own proof of teeth, the way
+10.35 requires: the undithered model of the same frame is measured in the same case and
+must still show banding, or the numbers would mean nothing. After: 0 solid rows, worst
+modal share 0.905, longest run 10 rows, 320 distinct colours -- 14 to 0, 19 to 10, 276 to
+320.
+
+`tools/visual_acceptance.py --allow-offscreen --only 01` grades the same window from the other
+side and still passes at all three sizes: worst 1 LSB against the dithered map at tolerance
+12, sampled row means [115, 127, 138], [87, 102, 115] and [64, 80, 96] with the rows 46.7
+levels apart against `GRADIENT_MIN_SPAN = 24`. The span moved from 47.33 to 46.7 because the
+sampled row mean is now taken over a noisy map; that is one tenth of a level, and it is the
+only acceptance number the dither changed.
+
+The pixel archive owes this ruling the same thing it owes 10.38 and 10.39: `01_empty_viewport.png`
+and `02_viewport_after_load.png` still hold superseded bytes and need a desktop
+`--update-baseline --baseline-subset 01,02` run, which 10.23 forbids signing off offscreen.
 
 
 
-## 10.38 The Material Editor edits materials: two Megaplant models, one Load Material door, fourteen channels
+## 10.41 The Material Editor edits materials: two Megaplant models, one Load Material door, fourteen channels
 
 The user asked for three things: implement `Megaplant_Leaves` and `Megaplant_Trunk`
 completely with every material parameter they carry, delete the Save Preset and Load
@@ -2257,4 +2523,4 @@ any preset method, and captures a real `.T3D` load into the row when the asset t
 This work is confined to `dev/3`. It is not merged into `main`, and no other branch was
 touched: the four pixel baselines under `tools/pixel_baseline/` are re-archived from this
 tree, with `09_material_editor.png` showing the model dropdown and the parameter rows of
-an authored material rather than two preset buttons.
+an authored material rather than two preset buttons.

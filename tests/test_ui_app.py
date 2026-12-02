@@ -52,7 +52,7 @@ _PKG_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PKG_ROOT not in sys.path:
     sys.path.insert(0, _PKG_ROOT)
 
-from PySide6.QtCore import QEvent, QTimer, QSettings  # noqa: E402
+from PySide6.QtCore import QEvent, QTimer, QSettings, Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication, QWidget  # noqa: E402
 
 from atreeviewer import app as app_module  # noqa: E402
@@ -3510,8 +3510,9 @@ def assert_gradient_rows(case, pixels, label=""):
     source measured (``atreeviewer/cli/controller.py::_frame_stats``), which is the only pixel
     evidence an in-process ui gate gets from a real session.  The rule is dev2's tolerance style
     restated for a dict instead of a buffer: the top row within :data:`GRADIENT_CHANNEL_TOLERANCE`
-    per channel of ``#bdc3c7``, the bottom row of ``#2c3e50``, and the two rows at least
-    :data:`GRADIENT_MIN_SPAN` apart in summed channel distance.  That last clause is what makes
+    per channel of the band the camera is supposed to show, the bottom row of its own end of that
+    band, and the two rows at least :data:`GRADIENT_MIN_SPAN` apart in summed channel distance.
+    That last clause is what makes
     this a gradient gate rather than a colour gate: the all black startup frame this phase
     retired is 11.2 away from the top endpoint and 189 from the bottom one, and a flat fill of
     either colour fails the span.
@@ -3521,11 +3522,12 @@ def assert_gradient_rows(case, pixels, label=""):
     """
     case.assertTrue(isinstance(pixels, dict) and bool(pixels),
                     "%s: the frame reply carries no pixel block: %r" % (label, pixels))
-    # The gradient is anchored to the world, so the bytes the top and bottom rows
-    # must carry depend on the camera. ``_frame_stats`` reports them (background_top /
-    # background_bottom) for the exact view the viewport drew with; a level view makes
-    # those the literal #bdc3c7 / #2c3e50, a pitched one slides the horizon. A block
-    # without the model (a hand built dict) falls back to the contract constants.
+    # The gradient is the elevation of each pixel's world ray, so the bytes the top and
+    # bottom rows carry depend on the camera, and no pose a normal viewer sits in shows
+    # either contract literal at a frame edge. ``_frame_stats`` reports the two it means
+    # (background_top / background_bottom) as row medians for the exact view the viewport
+    # drew with; the literals stay in play as the constants of the mix. A block without
+    # the model (a hand built dict) falls back to a literal ramp between the constants.
     want_top = list(pixels.get("background_top") or GRADIENT_TOP_RGB)
     want_bottom = list(pixels.get("background_bottom") or GRADIENT_BOTTOM_RGB)
     rows = {}
@@ -4365,6 +4367,124 @@ def _print_load_evidence(out: str) -> None:
         return
     print("async load evidence (visible child): "
           + "  ".join("%s=%s" % (key, value) for key, value in found))
+
+
+class TestEmptySessionCameraDrag(unittest.TestCase):
+    """An empty viewport still has to answer the mouse, because its sky is a camera.
+
+    10.20 makes an empty session a renderable state and requirement 4.3 anchors the
+    background of that state to world up, so the first thing a user does with a window that
+    holds no asset is drag it and watch the horizon move. Two doors used to say no: the
+    controller's ``drive_camera`` demanded a loaded asset, and the tab's route probe kept
+    whatever refusal it got first for the life of the tab. Together they left the pointer
+    turning a camera no frame reads, which is the bug these cases are the guard for.
+    """
+
+    def setUp(self):
+        _app()
+        from atreeviewer.cli import controller as controller_module
+        self.controller = controller_module.HeadlessController()
+        self.tab = ViewportTab(controller=self.controller)
+
+    def tearDown(self):
+        self.tab.dispose()
+        self.tab.deleteLater()
+        _flush_deletes()
+
+    def _drag(self, dx: float, dy: float) -> None:
+        """One left button press, drag and release through the filter the canvas installs."""
+        from PySide6.QtCore import QPointF
+        from PySide6.QtGui import QMouseEvent
+        from PySide6.QtWidgets import QApplication
+
+        start = QPointF(200.0, 150.0)
+        mid = QPointF(200.0 + dx * 0.5, 150.0 + dy * 0.5)
+        end = QPointF(200.0 + dx, 150.0 + dy)
+
+        def event(kind, at, held):
+            return QMouseEvent(kind, at, at, Qt.LeftButton, held, Qt.NoModifier)
+
+        self.assertTrue(self.tab.eventFilter(self.tab.host,
+                                             event(QEvent.MouseButtonPress, start, Qt.LeftButton)),
+                        "the viewport filter ignored the press, so no drag can start")
+        self.tab.eventFilter(self.tab.host, event(QEvent.MouseMove, mid, Qt.LeftButton))
+        self.tab.eventFilter(self.tab.host,
+                             event(QEvent.MouseButtonRelease, end, Qt.NoButton))
+        QApplication.processEvents()
+
+    def test_a_drag_of_an_empty_viewport_moves_the_session_camera(self):
+        """The route probe must find the controller's camera with nothing loaded."""
+        self.assertNotEqual(self.tab.camera_path(), "local",
+                            "the tab latched a UI-only camera on an empty session")
+        before = self.controller.camera_state()
+        self._drag(120.0, -60.0)
+        after = self.controller.camera_state()
+        self.assertIsNotNone(after.get("yaw"), "the session camera reports no yaw to move")
+        self.assertNotAlmostEqual(before["yaw"], after["yaw"], places=5,
+                                  msg="dragging an empty viewport left the session yaw alone")
+        self.assertNotAlmostEqual(before["pitch"], after["pitch"], places=5,
+                                  msg="dragging an empty viewport left the session pitch alone")
+        self.assertGreater(after["revision"], before["revision"],
+                           "the frame the user dragged never counted a camera change")
+
+    def test_zoom_and_pan_reach_the_same_camera_as_the_drag(self):
+        """Every relative verb, not just the one the bug report named."""
+        before = self.controller.camera_state()
+        self.tab.zoom(3)
+        self.tab.pan(-40.0, 20.0)
+        after = self.controller.camera_state()
+        self.assertNotAlmostEqual(before["distance"], after["distance"], places=4,
+                                  msg="zooming an empty viewport left the distance alone")
+        self.assertNotEqual(before["target"], after["target"],
+                            "panning an empty viewport left the target alone")
+        self.assertGreater(after["revision"], before["revision"] + 1,
+                           "zoom and pan on an empty session moved nothing")
+
+    def test_framing_a_missing_asset_still_refuses(self):
+        """Opening the relative verbs must not pretend a fit has geometry to frame.
+
+        ``fit`` places the camera from the asset's bounds, so with no asset it says so.
+        ``focus`` is not in that group: it already answers an empty session with the default
+        box, which is why the drag fix left it alone.
+        """
+        from atreeviewer.cli.controller import CommandError
+        with self.assertRaises(CommandError):
+            self.controller.drive_camera("fit", [])
+        self.controller.drive_camera("focus", [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+        self.assertGreater(self.controller.camera_state()["revision"], 0,
+                           "the one framing verb an empty session answers moved nothing")
+
+    def test_a_refusal_delays_the_route_probe_instead_of_latching_it(self):
+        """One no is not forever: the probe retries, so a later session wins the camera."""
+        from atreeviewer.ui import viewport_tab as viewport_tab_module
+
+        class RefusingOnce(object):
+            def __init__(self, camera_state=None):
+                self.calls = 0
+
+            def drive_camera(self, action, args):
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError("no asset loaded")
+                return {"action": action, "via": "camera"}
+
+        session = RefusingOnce()
+        tab = ViewportTab(controller=session)
+        delay = viewport_tab_module.CAMERA_PROBE_RETRY_SECONDS
+        viewport_tab_module.CAMERA_PROBE_RETRY_SECONDS = 0.0
+        try:
+            self.assertEqual(tab.camera_path(), "local",
+                             "a refused probe should fall back for this call")
+            self.assertIsNone(tab._camera_path,
+                              "the probe latched a route it never proved")
+            self.assertEqual(tab.camera_path(), "camera",
+                             "the probe kept the refusal instead of retrying the session")
+            self.assertEqual(session.calls, 2, "the retry did not reach the controller")
+        finally:
+            viewport_tab_module.CAMERA_PROBE_RETRY_SECONDS = delay
+            tab.dispose()
+            tab.deleteLater()
+            _flush_deletes()
 
 
 class TestExitNoiseClassifier(unittest.TestCase):

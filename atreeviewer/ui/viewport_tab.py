@@ -88,6 +88,12 @@ FLY_STEPS = 12
 #: measure it".  The interactive pump sends ``False``; :meth:`ViewportTab.last_pixels` is the
 #: only sender of ``True``, so an on-screen frame never enters the pixel statistics.
 EVIDENCE_KWARG = "pixel_evidence"
+#: Seconds a refused camera probe is held before the route is worked out again. A
+#: refusal is a state of the session, not a fact about the controller: an async load
+#: that has not finished says no, and the session that answers yes a moment later has to
+#: be asked again. One second costs no measurable exception traffic and no drag longer
+#: than that can end up on the wrong camera.
+CAMERA_PROBE_RETRY_SECONDS = 1.0
 
 
 class ViewportTab(QWidget):
@@ -246,6 +252,7 @@ class ViewportTab(QWidget):
         # "drive" when the controller's own camera command works, "local" when
         # this tab has to move the camera object itself, None until probed.
         self._camera_path: Optional[str] = None
+        self._camera_probe_retry = 0.0
         self._switch_error = ""
         # Camera flight (CONTRACT.md 10.36): ``{"from", "to", "step"}`` while one is running.
         # The steps ride the pump instead of owning a timer, so the frame count this tab
@@ -319,6 +326,7 @@ class ViewportTab(QWidget):
         """
         self._facade = controller
         self._camera_path = None
+        self._camera_probe_retry = 0.0
         self.cancel_flight("new session")
         # A new session brings its own frame source, so how frames reach the widget
         # has to be worked out again (and the old bitmap context dropped).
@@ -2002,30 +2010,41 @@ class ViewportTab(QWidget):
 
     # ------------------------------------------------------------------ camera
     def _resolve_camera_path(self) -> str:
-        """Pick once how camera motion reaches the scene, then keep it.
+        """Pick how camera motion reaches the scene, and keep picking it if refused.
 
         The controller command path is preferred because it is the same code the
         CLI runs (CONTRACT.md section 9.6), so GUI and CLI cannot drift apart.
-        Probing costs one zero delta orbit, which cannot change the view, and the
-        answer is cached: a controller whose camera command raises must not be
-        retried on every mouse move.
+        Probing costs one zero delta orbit, which cannot change the view, and a
+        working answer is cached: the route is a property of the controller, so a
+        controller that moved the camera once is not asked again on every mouse move.
+
+        A refusal is cached only for :data:`CAMERA_PROBE_RETRY_SECONDS`. Latching it
+        forever is what made an empty viewport undraggable: the tab fell back to its own
+        camera object, nothing renders with that object, and every later drag still moved
+        a camera no frame would ever read.
         """
         if self._camera_path is not None:
             return self._camera_path
-        if self._facade is not None and callable(
+        if self._facade is None or not callable(
                 getattr(self._facade, "drive_camera", None)):
-            try:
-                result = self._facade.drive_camera("orbit", [0.0, 0.0])
-            except Exception:
-                self._camera_path = "local"
-            else:
-                # "drive" means the controller command itself moved the camera;
-                # a bridge that had to fall back onto the camera object reports
-                # via=camera, and that difference belongs in the status line.
-                self._camera_path = ("drive" if isinstance(result, dict)
-                                     and result.get("via") != "camera" else "camera")
+            self._camera_path = "local"
             return self._camera_path
-        self._camera_path = "local"
+        now = time.monotonic()
+        if now < self._camera_probe_retry:
+            return "local"
+        try:
+            result = self._facade.drive_camera("orbit", [0.0, 0.0])
+        except Exception as exc:
+            self._camera_probe_retry = now + CAMERA_PROBE_RETRY_SECONDS
+            self._switch_error = _error_text(exc)
+            return "local"
+        # "drive" means the controller command itself moved the camera;
+        # a bridge that had to fall back onto the camera object reports
+        # via=camera, and that difference belongs in the status line. A route that works
+        # also retires the reason the last probe fell back, which was only ever transient.
+        self._switch_error = ""
+        self._camera_path = ("drive" if isinstance(result, dict)
+                             and result.get("via") != "camera" else "camera")
         return self._camera_path
 
     def camera_path(self) -> str:

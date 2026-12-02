@@ -80,6 +80,12 @@ STARTUP_HEIGHT = 800
 SKY_TOP = (189, 195, 199)
 GROUND_BOTTOM = (44, 62, 80)
 
+#: Contract 10.40 gives the ramp an interleaved-gradient-noise dither one byte peak to
+#: peak, and the shader agrees with the CPU model only to that step, so the dither itself
+#: is the largest deviation a clean background can honestly show.  Anything past it means
+#: geometry, a channel or a stale camera leaked into a background row.
+DITHER_DEVIATION = 1
+
 #: The honest refusal the data verbs keep, verbatim from the phase 7 wording.
 NO_ASSET = "no asset loaded, run 'load <path>' first"
 
@@ -169,6 +175,18 @@ def require_adapter(context: str) -> None:
 def endpoint_delta(row, expected) -> int:
     """Worst per-channel distance between a pixel row and an expected endpoint."""
     return max(abs(int(row[index]) - int(expected[index])) for index in range(3))
+
+
+def row_median(array, row) -> list:
+    """The median byte triple of one image row, which is how a reply summarises it.
+
+    Contract 4.3's ramp is an elevation, so within one row the corner rays sit lower in the
+    sky than the centre ray does: a row is a profile, not a colour. ``_frame_stats`` reports
+    its measured and expected endpoints as row medians, so a PNG has to be read the same way.
+    """
+    import numpy as np
+
+    return [int(value) for value in np.median(array[row, :, :3], axis=0)]
 
 
 _SHARED: dict = {}
@@ -404,7 +422,11 @@ class EmptySessionFrameTest(_EmptySessionCase):
         harness.assert_undrawn(pixels, "the empty session frame")
         self.assertEqual(pixels["coverage"], 0.0, "an empty draw list covers no pixel")
         self.assertEqual(pixels["background_rows"], STARTUP_HEIGHT, "some row is not background")
-        self.assertEqual(pixels["max_background_deviation"], 0, "something deviated from the gradient")
+        self.assertLessEqual(
+            pixels["max_background_deviation"],
+            DITHER_DEVIATION,
+            "a background row left the gradient by more than the contract 10.40 dither step",
+        )
         self.assertEqual(pixels["foreground_histogram"], {}, "there is a foreground to count")
         self.assertEqual(
             pixels["foreground_signature"],
@@ -428,11 +450,11 @@ class EmptySessionFrameTest(_EmptySessionCase):
         )
         self.assertLessEqual(measured["worst_lsb"], harness.GRADIENT_LSB_TOLERANCE)
         self.assertLessEqual(
-            endpoint_delta(array[0, STARTUP_WIDTH // 2], cam["background_top"]),
+            endpoint_delta(row_median(array, 0), cam["background_top"]),
             harness.GRADIENT_LSB_TOLERANCE,
         )
         self.assertLessEqual(
-            endpoint_delta(array[STARTUP_HEIGHT - 1, STARTUP_WIDTH // 2], cam["background_bottom"]),
+            endpoint_delta(row_median(array, STARTUP_HEIGHT - 1), cam["background_bottom"]),
             harness.GRADIENT_LSB_TOLERANCE,
         )
 
@@ -440,9 +462,10 @@ class EmptySessionFrameTest(_EmptySessionCase):
         pixels = self.session["frame"]["pixels"]
         array = self.session["array"]
         for key, row in (("top_row_rgb", 0), ("bottom_row_rgb", STARTUP_HEIGHT - 1)):
+            centre = row_median(array, row)
             for index in range(3):
                 self.assertLessEqual(
-                    abs(int(pixels[key][index]) - int(array[row, STARTUP_WIDTH // 2, index])),
+                    abs(int(pixels[key][index]) - int(centre[index])),
                     harness.GRADIENT_LSB_TOLERANCE,
                     "pixels.%s disagrees with the png it describes on channel %d" % (key, index),
                 )

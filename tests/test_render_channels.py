@@ -261,19 +261,36 @@ def _expected_gradient_rows(height: int, view=None, proj=None) -> np.ndarray:
     """The bytes contract 4.3 requires on every row of a ``height`` tall frame.
 
     Delegates to the shared model ``atreeviewer.render.background``, which mirrors
-    ``background.wgsl``. A level/identity view (no ``view``) gives the historical
-    screen-locked ramp; a pitched view slides the band by the world horizon so the
-    centre of row ``r`` reads ``clamp(0.5 + 0.5 * (ndc_y - horizon), 0, 1)``. Measured against real frames
-    the worst distance is 1 LSB for every row at both 480x300 and 1280x800, which is
-    where ``LSB_TOLERANCE = 2`` comes from: rounding accounts for 0.5 of it and the
-    pixel centre sitting half a row off the endpoint for the rest, so the assertion keeps
-    a two fold margin. The endpoints are 145 bytes apart in red, so a black frame, a
-    cleared frame or an inverted gradient cannot satisfy it at any tolerance that still
-    accepts the real image.
+    ``background.wgsl``. The centre of row ``r`` reads the byte whose ``t`` is that row's
+    ray elevation above world up, ``clamp(0.5 + 0.5 * dot(normalize(ray), up), 0, 1)``; no
+    camera means the identity pose, a 90 degree frustum, whose centre column runs
+    [168, 175, 182] at the top row to [65, 82, 97] at the bottom. Measured against real
+    frames the worst distance is 1 LSB for every row at both 480x300 and 1280x800, which
+    is where ``LSB_TOLERANCE = 2`` comes from: rounding accounts for 0.5 of it and the
+    pixel centre sitting half a row off the sample point for the rest, so the assertion
+    keeps a two fold margin. At the identity pose the endpoints are 103 bytes apart in
+    red, so a black frame, a cleared frame or an inverted gradient cannot satisfy it at
+    any tolerance that still accepts the real image.
     """
     from atreeviewer.render import background as _bgmodel
 
     return _bgmodel.expected_rows(int(height), view, proj)
+
+
+def _expected_gradient_frame(pixels, view=None, proj=None) -> np.ndarray:
+    """The ``(H, W, 3)`` byte map of the contract gradient for a whole frame.
+
+    An elevation ramp varies across the width as well as down it -- a corner ray is
+    longer in the horizontal plane than the centre ray at the same row, so it sits
+    lower in the sky -- which is why a case that grades off the centre column needs
+    the full map instead of one column broadcast across the frame. The map carries the
+    shader's dither too (contract 10.40), so a case that asks whether the picture is the
+    model byte for byte gets the picture, not a ramp one step away from it.
+    """
+    from atreeviewer.render import background as _bgmodel
+
+    height, width = int(pixels.shape[0]), int(pixels.shape[1])
+    return np.round(_bgmodel.expected_bytes(height, width, view, proj))
 
 
 def _gradient_worst_error(pixels: np.ndarray, view=None, proj=None) -> int:
@@ -288,9 +305,10 @@ def assert_gradient_frame(case, pixels, label, view=None, proj=None):
 
     Shared by every case that has to prove a frame is the background: the empty startup
     render, the frame after the last item disappears, and a frame drawn into a view the
-    canvas handed over. The expected band is the camera-anchored model for ``view`` /
-    ``proj`` (a level view is the literal #bdc3c7 to #2c3e50 ramp). Tolerance and its
-    derivation live in :func:`_expected_gradient_rows`.
+    canvas handed over. The expected ramp is the camera's elevation field for ``view`` /
+    ``proj``, graded down the centre column (a level view is the identity pose, whose top
+    row is [168, 175, 182] rather than the sky constant). Tolerance and its derivation
+    live in :func:`_expected_gradient_rows`.
     """
     expected = _expected_gradient_rows(int(pixels.shape[0]), view, proj)
     worst = _gradient_worst_error(pixels, view, proj)
@@ -320,6 +338,43 @@ def assert_gradient_frame(case, pixels, label, view=None, proj=None):
     return worst
 
 
+def _banding_stats(pixels: np.ndarray) -> dict:
+    """How posterised a frame looks: solid rows, modal row, longest flat run.
+
+    A band is a block of the picture that holds one byte where the ramp wanted a fraction.
+    ``solid_rows`` counts rows whose every pixel is one colour, ``worst_modal_share`` is the
+    largest share of any row given by a single colour, and ``max_run`` is the longest stretch
+    one byte survives going down a column. All three are high on an undithered ramp and low
+    on a dithered one; they are stated per frame rather than as absolute brightness, so the
+    window size and the camera do not change the verdict.
+    """
+    height, width = int(pixels.shape[0]), int(pixels.shape[1])
+    rgb = np.rint(np.asarray(pixels[..., :3], dtype=np.float64)).astype(np.int32)
+    packed = (rgb[:, :, 0] << 16) | (rgb[:, :, 1] << 8) | rgb[:, :, 2]
+    solid_rows = 0
+    worst_modal_share = 0.0
+    for row in packed:
+        # ``unique`` rather than ``bincount``: a row is a thousand values, and a 24 bit
+        # colour space is not worth an eight megabyte histogram per row.
+        counts = np.unique(row, return_counts=True)[1]
+        share = float(counts.max()) / float(row.size)
+        worst_modal_share = max(worst_modal_share, share)
+        if share >= 0.999:
+            solid_rows += 1
+    max_run = 0
+    for column in (width // 2, width // 4, min(6, width - 1)):
+        for channel in range(3):
+            steps = np.nonzero(np.diff(rgb[:, column, channel]))[0] + 1
+            edges = np.concatenate(([0], steps, [height]))
+            max_run = max(max_run, int(np.diff(edges).max()))
+    return {
+        "solid_rows": solid_rows,
+        "worst_modal_share": worst_modal_share,
+        "max_run": max_run,
+        "distinct_colors": int(np.unique(packed).size),
+    }
+
+
 class RenderChannelTest(unittest.TestCase):
     """Contract section 4 acceptance cases."""
 
@@ -330,34 +385,64 @@ class RenderChannelTest(unittest.TestCase):
     # -- background -------------------------------------------------------
 
     def test_background_gradient_endpoints(self):
-        """Top and bottom rows must be the literal required bytes."""
+        """The ramp belongs to the camera; the two colours it mixes are contract bytes.
+
+        An elevation gradient cannot put a frame edge at the zenith, so the top row of a
+        level view reads the sky constant *partly*: at the plane camera, whose top row is
+        25 degrees under the zenith, the red channel is 147 rather than 189. What the
+        literals have to survive is the mix itself, and a ray that does reach the endpoints
+        proves it: looking straight up, the centre pixel is #bdc3c7; straight down, #2c3e50.
+        """
+        view, proj, _eye = _STATE["plane_camera"]
         pixels = render_plane("vertex_normal", background=True, items=[])
+        expected = _expected_gradient_rows(HEIGHT, view, proj)
         top = pixels[0, WIDTH // 2, :3].astype(np.int16)
         bottom = pixels[-1, WIDTH // 2, :3].astype(np.int16)
         self.assertLessEqual(
-            int(np.max(np.abs(top - SKY_TOP))), LSB_TOLERANCE,
-            "top row %s differs from %s" % (top.tolist(), SKY_TOP.tolist()),
+            int(np.max(np.abs(top - expected[0]))), LSB_TOLERANCE,
+            "top row %s differs from the model's %s" % (top.tolist(), [int(v) for v in expected[0]]),
         )
         self.assertLessEqual(
-            int(np.max(np.abs(bottom - GROUND_BOTTOM))), LSB_TOLERANCE,
-            "bottom row %s differs from %s" % (bottom.tolist(), GROUND_BOTTOM.tolist()),
+            int(np.max(np.abs(bottom - expected[-1]))), LSB_TOLERANCE,
+            "bottom row %s differs from the model's %s"
+            % (bottom.tolist(), [int(v) for v in expected[-1]]),
         )
-        # Same across the whole width: the gradient is vertical only.
-        for column in (0, WIDTH // 3, WIDTH - 1):
-            self.assertLessEqual(
-                int(np.max(np.abs(pixels[0, column, :3].astype(np.int16) - SKY_TOP))),
-                LSB_TOLERANCE,
-            )
+        self.assertLess(int(top[0]), int(SKY_TOP[0]), "a level view shows the sky constant, so the ramp is not an elevation")
+        self.assertGreater(int(bottom[0]), int(GROUND_BOTTOM[0]), "a level view shows the ground constant, so the ramp is not an elevation")
+        # The ramp is a cone, not a screen band: a corner ray travels further in the
+        # horizontal plane, so the top row dips toward the horizon at the frame edges.
+        edges = [int(pixels[0, column, 0]) for column in (0, WIDTH // 4, WIDTH // 2, 3 * WIDTH // 4, WIDTH - 1)]
+        self.assertTrue(
+            edges[0] <= edges[1] <= edges[2] and edges[2] >= edges[3] >= edges[4] and edges[2] > edges[0],
+            "top row does not peak at the centre column and dip to both edges: %s" % edges,
+        )
         # Monotonic down the image, which a two band clear/fill would break.
         column = pixels[:, WIDTH // 2, 0].astype(np.int16)
         deltas = np.diff(column)
         self.assertLessEqual(int(deltas.max()), 1, "red channel is not monotonic")
-        self.assertLess(int(deltas.sum()), -100, "red channel barely changes top to bottom")
+        self.assertLess(int(deltas.sum()), -60, "red channel barely changes top to bottom: %d" % int(deltas.sum()))
         middle = pixels[HEIGHT // 2, WIDTH // 2, :3].astype(np.int16)
         self.assertTrue(
             np.all(middle > GROUND_BOTTOM) and np.all(middle < SKY_TOP),
             "mid row %s is not between the endpoints" % middle.tolist(),
         )
+        aspect = float(WIDTH) / float(HEIGHT)
+        for target, want, label in (
+            ([0.0, 1.0, 0.0], SKY_TOP, "zenith"),
+            ([0.0, -1.0, 0.0], GROUND_BOTTOM, "nadir"),
+        ):
+            eye = np.array([0.0, 0.0, 0.0], np.float32)
+            zenith_view = camera_util.look_at(eye, target)
+            zenith_proj = camera_util.perspective(50.0, aspect, 0.01, 8.0)
+            frame = render_plane(
+                "vertex_normal", background=True, items=[], camera=(zenith_view, zenith_proj, eye)
+            )
+            centre = frame[HEIGHT // 2, WIDTH // 2, :3].astype(np.int16)
+            self.assertLessEqual(
+                int(np.max(np.abs(centre - want))), LSB_TOLERANCE,
+                "looking at the %s, the centre pixel %s is not the contract colour %s"
+                % (label, centre.tolist(), [int(v) for v in want]),
+            )
 
     # -- geometry visibility ---------------------------------------------
 
@@ -953,6 +1038,42 @@ class RenderChannelTest(unittest.TestCase):
             "the semantic encoding from 9.2 must stay in the shader",
         )
         self.assertEqual(channels.VERTEX_COLOR_SEMANTIC_SCALE, (0.6, 0.6, 0.15))
+
+    def test_the_dither_constants_match_the_shader_source(self):
+        """Contract 10.40: one noise recipe in Python and in WGSL, and no clock in it.
+
+        Every background gate grades against ``atreeviewer.render.background``, so a
+        constant that drifted out of ``background.wgsl`` would make the tests agree with
+        a picture nobody draws. The second half is the determinism claim: the offset is a
+        function of the pixel alone, so a frame signature still means the same frame.
+        """
+        from atreeviewer.render import background as _bgmodel
+
+        source = renderer_module.read_source_file("background")
+        for want, name in (
+            (_bgmodel.IGN_A, "IGN_A"),
+            (_bgmodel.IGN_B, "IGN_B"),
+            (_bgmodel.IGN_SCALE, "IGN_SCALE"),
+            (_bgmodel.DITHER_STEP, "DITHER_STEP"),
+        ):
+            match = re.search(
+                r"^const\s+%s:\s*f32\s*=\s*([0-9.]+)\s*;" % name, source, re.MULTILINE
+            )
+            self.assertIsNotNone(match, "%s is missing from background.wgsl" % name)
+            self.assertAlmostEqual(
+                float(match.group(1)), float(want), places=6,
+                msg="%s differs between Python (%s) and WGSL (%s)"
+                    % (name, want, match.group(1)),
+            )
+        self.assertEqual(
+            _bgmodel.DITHER_STEP, 1.0,
+            "the amplitude is one 8 bit step; more is visible speckle, less is no dither",
+        )
+        self.assertEqual(
+            re.findall(r"ign_noise\(\s*([A-Za-z0-9_.]+)\s*\)", source),
+            ["in.position.xy"],
+            "the shader must feed the noise pixel coordinates and nothing else",
+        )
 
     def test_backend_and_overlay_capability_tables(self):
         """The UI builds its toggles from these, so they must be honest lists."""
@@ -2725,6 +2846,78 @@ class EmptyViewportFrameTest(unittest.TestCase):
                pixels[-1, STARTUP_WIDTH // 2, :3].tolist(), took_ms)
         )
 
+    def test_the_empty_ramp_is_dithered_and_repeats(self):
+        """Contract 10.40: the ramp must not posterise, and the noise must be stable.
+
+        An 8 bit target fits only about fifty of this gradient's levels in a column, so the
+        analytic ramp rounds into bands: at this size and pose the undithered model lays down
+        fourteen rows that are one flat colour across the whole width and holds a byte for
+        nineteen rows. The shader adds an interleaved-gradient-noise offset of one byte peak
+        to peak, which spreads each boundary over the rows around it. The offset is a function
+        of the pixel alone, so the picture is still reproducible and the frame signature in
+        the CLI keeps meaning one frame.
+        """
+        from atreeviewer.render import background as _bgmodel
+
+        renderer = ViewerRenderer(
+            _STATE["device"], "rgba8unorm", STARTUP_WIDTH, STARTUP_HEIGHT
+        )
+        self.addCleanup(renderer.dispose)
+        renderer.render()
+        pixels = renderer.read_pixels()
+        renderer.render()
+        again = renderer.read_pixels()
+        self.assertTrue(
+            np.array_equal(pixels, again),
+            "the background changed between two renders of one camera, so the noise is not "
+            "a function of the pixel alone",
+        )
+        painted = _banding_stats(pixels)
+        map_pixels = np.round(_expected_gradient_frame(pixels))
+        off = np.abs(pixels[..., :3].astype(np.int16) - map_pixels.astype(np.int16))
+        twin = _banding_stats(map_pixels)
+        banded = _banding_stats(
+            np.round(_bgmodel.expected_bytes(
+                STARTUP_HEIGHT, STARTUP_WIDTH, dither=False)).astype(np.uint8)
+        )
+        self.assertLessEqual(
+            int(off.max()), LSB_TOLERANCE,
+            "the painted background is %d LSB from the model's dithered map over %d pixels"
+            % (int(off.max()), int(np.count_nonzero(off.max(axis=-1)))),
+        )
+        self.assertEqual(
+            painted["solid_rows"], 0,
+            "%d rows of the painted background are one flat colour, which is the banding "
+            "10.40 retires (worst row share %.3f, longest run %d rows)"
+            % (painted["solid_rows"], painted["worst_modal_share"], painted["max_run"]),
+        )
+        self.assertLess(
+            painted["worst_modal_share"], 0.99,
+            "a row is %.3f one colour, so the ramp still has a hard edge"
+            % painted["worst_modal_share"],
+        )
+        self.assertLessEqual(
+            painted["max_run"], twin["max_run"] + 1,
+            "a byte holds for %d rows in the picture but %d in the dithered model"
+            % (painted["max_run"], twin["max_run"]),
+        )
+        # The gate has to be able to fail: this is what the same frame looked like before.
+        self.assertGreater(
+            banded["solid_rows"], 0,
+            "the undithered model shows no banding here, so these numbers prove nothing",
+        )
+        self.assertGreater(
+            banded["max_run"], painted["max_run"],
+            "the dither did not shorten the flat runs (model %d, picture %d)"
+            % (banded["max_run"], painted["max_run"]),
+        )
+        print(
+            "dither at %dx%d: solid rows %d -> %d, longest run %d -> %d, colors %d -> %d"
+            % (STARTUP_WIDTH, STARTUP_HEIGHT, banded["solid_rows"], painted["solid_rows"],
+               banded["max_run"], painted["max_run"], banded["distinct_colors"],
+               painted["distinct_colors"])
+        )
+
     def test_the_frame_after_the_last_geometry_is_pure_gradient(self):
         """Closing the last tab must clear the model out of the target, not over it."""
         with_geometry = render_plane(
@@ -2733,8 +2926,8 @@ class EmptyViewportFrameTest(unittest.TestCase):
         )
         covered = int(np.count_nonzero(
             np.max(np.abs(with_geometry[..., :3].astype(np.int16)
-                          - _expected_gradient_rows(with_geometry.shape[0],
-                                                    *_STATE["cube_camera"][:2])[:, None, :]),
+                          - _expected_gradient_frame(with_geometry,
+                                                     *_STATE["cube_camera"][:2])),
                    axis=-1) > LSB_TOLERANCE
         ))
         self.assertGreater(
@@ -2743,7 +2936,8 @@ class EmptyViewportFrameTest(unittest.TestCase):
             "this case would prove nothing",
         )
         empty = render_plane("vertex_normal", background=True, items=[])
-        assert_gradient_frame(self, empty, "frame after the last item")
+        assert_gradient_frame(self, empty, "frame after the last item",
+                              *_STATE["plane_camera"][:2])
         changed = int(np.count_nonzero(np.any(empty != with_geometry, axis=-1)))
         self.assertGreater(
             changed, covered - 1,
@@ -2757,11 +2951,11 @@ class BackgroundAnchoredToCameraTest(unittest.TestCase):
 
     Contract 4.3 fixes the sky and ground colors; it never says the ramp is welded
     to the top and bottom of the image. A background that stands for the world has
-    to swing round when the view rolls. ``background.wgsl`` now drives the ramp
-    along the screen direction of the world up axis, the second column of the view
-    matrix. A look at or orbit camera keeps that column on the screen's vertical
-    axis, which is why every gradient case above still holds byte for byte; these
-    cases feed in a rolled view -- the one orientation the orbit camera cannot
+    to swing round when the view rolls. ``background.wgsl`` drives the ramp from the
+    elevation of each pixel's world ray, which is the dot product of that ray with
+    column 1 of the view matrix. A look at or orbit camera keeps that column on the
+    screen's vertical axis, which is why the ramp still reads top to bottom there;
+    these cases feed in a rolled view -- the one orientation the orbit camera cannot
     reach -- and show sky move to the direction it actually points.
     """
 
@@ -2798,29 +2992,38 @@ class BackgroundAnchoredToCameraTest(unittest.TestCase):
         assert_gradient_frame(self, pixels, "anchored level view")
 
     def test_a_rolled_view_swings_the_gradient_to_horizontal(self):
-        """Roll the view 90 degrees and the band has to rotate with it.
+        """Roll the view 90 degrees and the ramp has to rotate with it.
 
         Rotating the view about its own axis puts the world up axis toward the
-        left of the screen, so the ramp goes sideways -- sky on the left edge,
-        ground on the right -- instead of top to bottom.
+        left of the screen, so the ramp goes sideways -- sky toward the left edge,
+        ground toward the right -- instead of top to bottom. The bytes are the
+        model's, not the literal endpoints: the most sky a 90 degree column reaches
+        is the elevation of its mid row ray, well under the zenith.
         """
         rolled = np.asarray(camera_util.rotate_z(90.0), np.float32)
         pixels = self._render_view(rolled)
         mid_row = HEIGHT // 2
+        expected = _expected_gradient_frame(pixels, rolled, np.eye(4, dtype=np.float32))
         left = pixels[mid_row, 2, :3].astype(np.int16)
         right = pixels[mid_row, WIDTH - 3, :3].astype(np.int16)
         self.assertLessEqual(
-            int(np.max(np.abs(left - SKY_TOP))), LSB_TOLERANCE + 2,
-            "a 90 degree roll should put sky on the left edge, got %s" % left.tolist(),
+            int(np.max(np.abs(left - expected[mid_row, 2]))), LSB_TOLERANCE,
+            "a 90 degree roll left edge %s is not the model's %s"
+            % (left.tolist(), [int(v) for v in expected[mid_row, 2]]),
         )
         self.assertLessEqual(
-            int(np.max(np.abs(right - GROUND_BOTTOM))), LSB_TOLERANCE + 2,
-            "a 90 degree roll should put ground on the right edge, got %s"
-            % right.tolist(),
+            int(np.max(np.abs(right - expected[mid_row, WIDTH - 3]))), LSB_TOLERANCE,
+            "a 90 degree roll right edge %s is not the model's %s"
+            % (right.tolist(), [int(v) for v in expected[mid_row, WIDTH - 3]]),
+        )
+        self.assertGreater(
+            int(left[0]) - int(right[0]), 90,
+            "sky did not swing to the left of a 90 degree roll: left %s, right %s"
+            % (left.tolist(), right.tolist()),
         )
         # The vertical ramp must be gone: the centre column now sits mid-gradient
         # from top to bottom, so it barely changes down the image, while the same
-        # midpoint row swings across nearly the whole range from left to right.
+        # midpoint row swings across most of the range from left to right.
         centre = pixels[:, WIDTH // 2, 0].astype(np.int16)
         self.assertLess(
             abs(int(centre[0]) - int(centre[-1])), 8,
@@ -2828,7 +3031,7 @@ class BackgroundAnchoredToCameraTest(unittest.TestCase):
         )
         row = pixels[mid_row, :, 0].astype(np.int16)
         self.assertGreater(
-            abs(int(row[2]) - int(row[WIDTH - 3])), 120,
+            abs(int(row[2]) - int(row[WIDTH - 3])), 90,
             "the rotated ramp does not span the gradient across the width",
         )
 

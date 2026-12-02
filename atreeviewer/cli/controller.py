@@ -1964,9 +1964,18 @@ class HeadlessController(object):
                 [target[i] + half for i in range(3)]]
 
     def drive_camera(self, action: str, args: Sequence[float]) -> Dict[str, Any]:
-        self.require_resource()
+        # An empty session is a state, not an error (CONTRACT.md 10.22), and the camera
+        # belongs to that state: requirement 4.3's gradient is anchored to world up, so the
+        # first thing a user does with a window that has no asset in it is drag it and watch
+        # the horizon move. Gating this on a resource made that drag land on a camera nobody
+        # renders with. The relative verbs need nothing but the orbit state, so they take the
+        # frame guard instead: a decode that has not finished still refuses, and the two
+        # verbs that place the camera from geometry say so when there is no geometry.
+        self.require_frame_session()
         camera = self.camera
         if action == "fit":
+            if self.bounds() is None:
+                raise CommandError("camera fit needs an asset to frame, run 'load <path>' first")
             self._fit_camera(camera)
             self.notify("camera", {"action": "fit"})
             return {"action": "fit", "camera": self.camera_state(), "projection": "camera_util.perspective"}
@@ -3010,30 +3019,33 @@ class HeadlessController(object):
                      proj: Optional[np.ndarray] = None) -> Dict[str, Any]:
         """Everything a pixel assertion needs, measured from the downloaded frame.
 
-        The background gradient of contract section 4 is analytic and anchored to
-        the camera, so the expected ramp is taken from the shared CPU model
+        The background gradient of contract section 4 is analytic and anchored to the
+        camera, so the expected ramp is taken from the shared CPU model
         (``atreeviewer.render.background``) for this frame's view/projection, not
-        from a screen locked constant. A pixel that leaves it by more than
-        BACKGROUND_TOLERANCE is geometry. With a level view the model reduces to
-        the historical top-to-bottom ramp, so the constant endpoints survive. The
-        hashes make two frames comparable without shipping the buffer in the reply.
+        from a screen locked constant. The model is the per pixel elevation of the view
+        ray, which dips toward the corners, so the expectation is a whole frame rather
+        than one value per row. It carries the shader's dither too (contract 10.40), which
+        is one byte peak to peak and well inside the tolerance either way; modelling it
+        keeps ``max_background_deviation`` a statement about the picture rather than about
+        the noise. A pixel that leaves it by more than
+        BACKGROUND_TOLERANCE is geometry. The hashes make two frames comparable without
+        shipping the buffer in the reply.
         """
         height, width = int(array.shape[0]), int(array.shape[1])
         rgb = array[:, :, :3].astype(np.int32)
         try:
             from atreeviewer.render import background as _bgmodel
-            ramp = _bgmodel.expected_t(height, view, proj)
+            expected = _bgmodel.expected_bytes(height, width, view, proj)
         except Exception:
-            ramp = None
-        rows = np.arange(height, dtype=np.float64)
-        if ramp is None:
-            span = max(height - 1, 1)
-            ramp = rows / span
-        expected = np.empty((height, 1, 3), np.float64)
-        for channel in range(3):
-            top = float(BACKGROUND_TOP[channel])
-            bottom = float(BACKGROUND_BOTTOM[channel])
-            expected[:, 0, channel] = bottom + (top - bottom) * ramp
+            expected = None
+        if expected is None:
+            rows = np.arange(height, dtype=np.float64)
+            ramp = np.repeat((1.0 - rows / max(height - 1, 1))[:, None], width, axis=1)
+            expected = np.empty((height, width, 3), np.float64)
+            for channel in range(3):
+                top = float(BACKGROUND_TOP[channel])
+                bottom = float(BACKGROUND_BOTTOM[channel])
+                expected[:, :, channel] = bottom + (top - bottom) * ramp
         deviation = np.abs(rgb - expected)
         mask = deviation.max(axis=2) > BACKGROUND_TOLERANCE
         covered = mask.reshape(height, -1)
@@ -3058,9 +3070,12 @@ class HeadlessController(object):
             "top_row_rgb": [int(v) for v in np.median(top_row, axis=0)],
             "bottom_row_rgb": [int(v) for v in np.median(bottom_row, axis=0)],
             # The camera-anchored model of the ramp, so a downstream assertion can
-            # reconstruct the expected band without re-deriving the camera.
-            "background_top": [int(round(float(v))) for v in expected[0, 0]],
-            "background_bottom": [int(round(float(v))) for v in expected[height - 1, 0]],
+            # reconstruct the expected band without re-deriving the camera. Summarised
+            # the way the measured rows beside it are: the elevation ramp dips toward the
+            # corners, so a row has a profile across its width, and the median is what
+            # both sides of the comparison report.
+            "background_top": [int(round(float(v))) for v in np.median(expected[0], axis=0)],
+            "background_bottom": [int(round(float(v))) for v in np.median(expected[height - 1], axis=0)],
             "view": [float(v) for v in np.asarray(view, np.float64).reshape(-1)] if view is not None else None,
             "proj": [float(v) for v in np.asarray(proj, np.float64).reshape(-1)] if proj is not None else None,
             "max_background_deviation": int(deviation.max()),
