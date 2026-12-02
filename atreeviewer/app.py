@@ -95,6 +95,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import time
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 from PySide6.QtCore import QTimer
@@ -134,6 +135,11 @@ UNATTENDED_EXIT_MS = 350
 
 #: Sentinel for "never close on my behalf", on any platform.
 NO_AUTO_EXIT_MS = -1
+
+#: How long the exit path keeps delivering Qt events after the last canvas is closed, so
+#: rendercanvas' own scheduling thread has a live Qt to wake into.  See
+#: :func:`drain_rendercanvas`, which is what the number pays for.
+TEARDOWN_DRAIN_MS = 250
 
 APP_NAME = "ATreeViewer"
 ORG_NAME = "PerLeafLab"
@@ -351,14 +357,78 @@ def release_warmup(controller: Any, delay_ms: int = 0) -> Dict[str, Any]:
 # teardown
 # ---------------------------------------------------------------------------
 
-def shutdown(window: Optional[Any] = None, controller: Optional[Any] = None) -> None:
+def teardown_drain_ms(delay: int) -> int:
+    """How long a launch tears down for, decided by who owns its lifetime.
+
+    The same reading :func:`warm_renderer` uses: ``delay > 0`` means a script armed the
+    close, so the session is a measurement subject with a ceiling recorded against the
+    inline path, and it keeps the fast exit.  ``delay == 0`` means nobody scripted this
+    window, which makes it a person's, and a person is the one reading the terminal the
+    rendercanvas exit race prints in.
+    """
+    return 0 if int(delay) > 0 else TEARDOWN_DRAIN_MS
+
+
+def drain_rendercanvas(delay_ms: int = TEARDOWN_DRAIN_MS) -> bool:
+    """Empty rendercanvas' scheduling thread while its Qt signal source is still alive.
+
+    ``rendercanvas`` 3.0.0 wakes a delayed callback by handing it to one process wide
+    thread, which hops it back onto the Qt thread by emitting a signal on a parentless
+    ``CallerHelper`` QObject (``rendercanvas/qt.py`` creates the helper in ``_rc_init``,
+    ``core/loop.py`` queues the wake-up, ``core/coreutils.py`` logs what happens when the
+    emit finds the helper gone).  Every canvas keeps one of those wake-ups armed about
+    ``1 / max_fps`` seconds ahead of itself, closing the canvas cancels the task that
+    re-arms them, and the wake-up that was already armed stays in the thread's heap.  That
+    leftover is the whole race: if the interpreter tears Qt down first, the emit raises and
+    rendercanvas logs ``Error in CallLaterThread callback: Signal source has been deleted``
+    on the user's terminal, and the callback is lost.  :func:`shutdown` stops the loop, so
+    nothing re-arms; this gives the one in flight somewhere to land.
+
+    The wait is bounded by :data:`TEARDOWN_DRAIN_MS`, comfortably over the longest sleep a
+    canvas scheduler takes (0.1 s, ``core/scheduler.py``, on its disabled and
+    just-cancelled branches), so one pass is enough to leave the thread's heap empty at
+    exit.  Delivered callbacks are no-ops: stopping the loop cancelled their handles.
+
+    Returns ``False`` when rendercanvas was never imported, because then there is no thread
+    to wait for and no reason to spend the time.  Nothing here filters or hides the message:
+    the race is gone because the wake-up is delivered, not because it went unread.
+    """
+    module = sys.modules.get("rendercanvas.qt")
+    rc_loop = getattr(module, "loop", None) if module is not None else None
+    if rc_loop is None:
+        return False
+    try:
+        # Belt for a canvas that escaped disposal: an uncancelled scheduler re-arms forever,
+        # which is a stream of these lines rather than a race, and no wait can fix that.
+        rc_loop.stop(force=True)
+    except Exception:  # pragma: no cover - a loop that cannot stop is already gone
+        pass
+    app = QApplication.instance()
+    if app is None or delay_ms <= 0:
+        return True
+    deadline = time.perf_counter() + delay_ms / 1000.0
+    while time.perf_counter() < deadline:
+        app.processEvents()
+        time.sleep(0.004)
+    return True
+
+
+def shutdown(window: Optional[Any] = None, controller: Optional[Any] = None,
+             drain_ms: int = 0) -> None:
     """Tear down in the one order that keeps the process exit at code 0.
 
-    A ``rendercanvas`` Qt widget that is still parented when the interpreter
-    unwinds makes the process segfault (exit 139): dev3 reproduced that with a
-    probe containing no project code, and CONTRACT.md section 9.2 froze the rule.
-    So the canvas has to be released by the window *before* the controller drops
-    the renderer that owns the device, and both before Qt unwinds.
+    A ``rendercanvas`` Qt widget that is still parented when the interpreter unwinds makes
+    the process segfault (exit 139): dev3 reproduced that with a probe containing no project
+    code, and CONTRACT.md section 9.2 froze the rule.  So the canvas has to be released by
+    the window *before* the controller drops the renderer that owns the device, and both
+    before Qt unwinds.
+
+    ``drain_ms`` extends that by one more step for a caller that is about to leave the
+    process for good: :data:`TEARDOWN_DRAIN_MS` milliseconds of event delivery, which is how
+    a launch a person watches avoids the rendercanvas exit race.  It defaults to ``0``
+    because the in-process callers of this function are a test suite's and a tool's, they
+    tear sessions down and build new ones, and a fixed wait on every one of them buys
+    nothing the next ``ensure_initialized`` has not already undone.
     """
     if window is not None:
         try:
@@ -385,6 +455,8 @@ def shutdown(window: Optional[Any] = None, controller: Optional[Any] = None) -> 
                 dispose()
             except Exception:
                 pass
+    if drain_ms > 0:
+        drain_rendercanvas(drain_ms)
 
 
 # ---------------------------------------------------------------------------
@@ -454,7 +526,10 @@ def run_gui(argv: Optional[Sequence[str]] = None) -> int:
     try:
         code = int(app.exec())
     finally:
-        shutdown(window, controller)
+        # ``delay > 0`` means a script owns this session's lifetime, so it keeps the fast
+        # exit it was timed against; a launch nobody scripted is a person's window, and the
+        # person is the one watching a terminal.  See :func:`teardown_drain_ms`.
+        shutdown(window, controller, drain_ms=teardown_drain_ms(delay))
     return code
 
 
@@ -522,9 +597,11 @@ __all__ = [
     "EXIT_NO_CONTROLLER",
     "EXIT_OK",
     "EXIT_USAGE",
+    "TEARDOWN_DRAIN_MS",
     "build_controller",
     "build_parser",
     "create_application",
+    "drain_rendercanvas",
     "install_theme",
     "launch_once",
     "main",
@@ -532,5 +609,6 @@ __all__ = [
     "run_gui",
     "release_warmup",
     "shutdown",
+    "teardown_drain_ms",
     "warm_renderer",
 ]

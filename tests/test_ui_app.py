@@ -2888,6 +2888,106 @@ class TestCanvasTeardownOrder(unittest.TestCase):
         self.assertTrue(shiboken6.isValid(real),
                         "the loop's own receiver did not survive the case")
 
+    def test_the_drain_delivers_the_wake_up_the_race_leaves_behind(self):
+        """What the exit path owes the scheduling thread, read off the thread's own delivery.
+
+        The line itself cannot gate this: it only prints when the interpreter wins the race,
+        so a case that waited for it would run once in ten and pass every other time for the
+        wrong reason.  The deterministic input is delivery.  A raw ``_rc_call_later`` hands its
+        callback to the thread without a loop handle in front of it, so the callback running
+        at all proves the whole chain fired: the thread woke, found a live ``CallerHelper``,
+        emitted, and Qt ran the slot.  Arming one 0.2 s ahead puts its due time past any
+        dispose, which is exactly the state a closing window leaves behind -- and a wake-up
+        still armed when the process starts leaving is the race, whether or not this run prints
+        its message.
+
+        Read twice: ``drain_ms=0`` must leave it armed (the case would prove nothing if an
+        ordinary teardown already outran it), and the drain must land it inside its bound.
+        The tolerances elsewhere in this class stay valid: a scripted child still takes the
+        fast exit and still gets the library's excuse.
+        """
+        from rendercanvas.qt import loop as rc_loop
+
+        rc_loop._ensure_initialized()
+        plain, drained = [], []
+        rc_loop._rc_call_later(0.2, lambda: plain.append(1))
+        app_module.shutdown(None, None, drain_ms=0)
+        _settle_pump(QApplication, 20.0)
+        self.assertEqual(plain, [],
+                         "the wake-up landed without the drain, so nothing here measures a "
+                         "race and this case would pass whatever the teardown did")
+        rc_loop._rc_call_later(0.2, lambda: drained.append(1))
+        started = time.perf_counter()
+        app_module.shutdown(None, None, drain_ms=app_module.TEARDOWN_DRAIN_MS)
+        cost = time.perf_counter() - started
+        self.assertEqual(drained, [1],
+                         "the drain did not deliver the wake-up it exists to deliver")
+        self.assertLess(cost, 2.0,
+                        "the drain ran %.2fs against a %dms bound, so it is not bounded by "
+                        "the number it is given" % (cost, app_module.TEARDOWN_DRAIN_MS))
+
+    def test_the_drain_costs_nothing_when_rendercanvas_was_never_used(self):
+        """A headless checkout must not pay a wait for a thread that was never started.
+
+        ``drain_rendercanvas`` reads ``sys.modules`` instead of importing, both because
+        importing Qt during teardown can create a ``QApplication`` nobody asked for and
+        because an absent module already answers the question.  The entry is hidden for the
+        duration rather than faked, so the answer comes from the same lookup production uses.
+        """
+        saved = sys.modules.pop("rendercanvas.qt", None)
+        try:
+            self.assertFalse(app_module.drain_rendercanvas())
+        finally:
+            if saved is not None:
+                sys.modules["rendercanvas.qt"] = saved
+
+    def test_only_a_launch_nobody_scripts_pays_the_drain(self):
+        """The decision, and the ``run_gui`` wiring that turns it into a teardown step.
+
+        CONTRACT.md 10.7 times a scripted child against ceilings recorded for the inline
+        path, so a fixed wait added to every automated launch is a red line waiting to be
+        crossed by arithmetic rather than by a defect.  A launch with no scripted lifetime is
+        a person's window and a person's terminal, and that is the one the wait is for.  The
+        pure half reads :func:`atreeviewer.app.teardown_drain_ms` on the shapes
+        ``_exit_after_ms`` returns; the wiring half runs ``run_gui`` with its controller,
+        window and ``exec`` replaced, so the ``finally`` that does the teardown is reached
+        without building a session or waiting for one to close.
+        """
+        self.assertEqual(app_module.teardown_drain_ms(0), app_module.TEARDOWN_DRAIN_MS)
+        self.assertEqual(app_module.teardown_drain_ms(app_module.AUTO_EXIT_MAX_MS), 0)
+        self.assertGreater(app_module.TEARDOWN_DRAIN_MS, 0)
+
+        class _NullWindow(object):
+            def show(self):
+                pass
+
+            def report_status(self, message):
+                pass
+
+            def set_layout_mode(self, mode):
+                pass
+
+            def close(self):
+                pass
+
+        original = (QApplication.exec, app_module.build_controller,
+                    app_module.make_window, app_module.shutdown)
+        seen = []
+        try:
+            QApplication.exec = lambda self: 0
+            app_module.build_controller = lambda *a, **k: (object(), "")
+            app_module.make_window = lambda *a, **k: _NullWindow()
+            app_module.shutdown = lambda window=None, controller=None, drain_ms=0: (
+                seen.append(int(drain_ms)))
+            app_module.run_gui(["--exit-after", str(app_module.NO_AUTO_EXIT_MS)])
+            app_module.run_gui(["--exit-after", "300"])
+        finally:
+            (QApplication.exec, app_module.build_controller,
+             app_module.make_window, app_module.shutdown) = original
+        self.assertEqual(seen, [app_module.TEARDOWN_DRAIN_MS, 0],
+                         "a refusal to be closed on someone's timer is a person's launch and "
+                         "has to drain; a scripted one has to keep its measured exit: %r" % seen)
+
     def test_the_race_is_reported_not_hushed(self):
         """CONTRACT.md 10.19: naming the line is not the same as hiding it.
 
