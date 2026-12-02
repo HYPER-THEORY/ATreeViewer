@@ -140,32 +140,61 @@ always carries a non empty `err`, diagnostics go to stderr and never into stdout
 | `debug` | `<layer\|all\|none> [on\|off]` | toggle a debug overlay layer |
 | `camera` | `fit\|orbit <dx> <dy>\|pan <dx> <dy>\|zoom <delta>` | drive the orbit camera |
 | `render` | `<width> <height> [png_path]` | draw one frame offscreen and measure the pixels; answers with nothing loaded, and the frame is the background gradient |
-| `material` | `list \| show <i> \| <i> map <bc\|normal> <path> \| <i> clear_map <bc\|normal> \| <i> alpha_clip <value> \| <i> double_sided <on\|off>` | material editing |
+| `material` | `list \| show <i> \| models \| <i> load <t3d-path> \| <i> model <name> \| <i> param <name> <value...> \| <i> reset \| <i> map <bc\|normal> <path> \| <i> clear_map <bc\|normal> \| <i> alpha_clip <value> \| <i> double_sided <on\|off>` | material editing; `load` applies a `.T3D` material instance to the row |
 | `tab` | `new <hierarchy\|viewport\|material> [title] \| list \| hide <index> \| show <index>` | tab model |
 | `layout` | `<tabs\|split_h\|split_v\|grid>` | dock layout mode |
 | `stats` |  | session counters, timings and active backends |
 | `help` | `[command]` | grammar summary |
 | `quit` |  | leave the REPL |
 
-Channels are `shade`, `vertex_normal`, `vertex_tangent`, `vertex_color`, `uv0`
-to `uv3`, `base_color`, `detailed_normal`. `channel` without an argument reports
-which of them the loaded asset can actually feed, so a missing tangent stream
-never renders as a silent black. The two material channels follow the **live
-material table**, not the file header: `base_color` is available only while some
-material has a base colour map assigned and `detailed_normal` only while some
-material has a normal map, and both drop out again when the map is cleared with
-`material <i> clear_map <bc|normal>`. `channel base_color` on a resource with no
-map is refused with
+Channels come in the two groups the viewport dropdown prints. The vertex group is
+`vertex_normal`, `vertex_tangent`, `vertex_color`, `uv0` to `uv3` and `material_id`;
+the material group is `base_color`, `world_normal`, `roughness`, `metallic`,
+`specular` and `subsurface_color`. `channel` without an argument reports which of
+them the loaded asset can actually feed, so a missing tangent stream never renders
+as a silent black. Only the vertex group depends on what the file carries: a bake
+with two UV sets does not offer `uv2`, and one with no colour stream does not offer
+`vertex_color`. The six material channels do not follow the maps, they follow the
+shading model, so they stay switchable on an asset whose materials name no texture
+at all: such a frame paints the authored parameters instead of the map, which is
+the same degrade-don't-hide rule contract section 5 has always applied to a map
+whose file went missing. Requesting a vertex output the asset lacks is refused with
+the reason and the list you may use instead:
 
 ```
-channel 'base_color' is not available: no material has a base color map assigned, set one with 'material <i> map bc <path>' (available: shade vertex_normal uv0)
+channel 'uv2' is not available: the asset has 2 UV set(s) (available: vertex_normal vertex_tangent uv0 uv1 material_id base_color world_normal roughness metallic specular subsurface_color)
 ```
 
-and the same sentence, without the fix hint, is the `reason` on that channel's row
-of the `catalog` in every `channel` reply, while `available` stays the list you may
-actually switch to. A channel whose map is assigned but whose file has since
-disappeared remains available and degrades to a constant colour (contract section 5),
-which is a different case from an unassigned map.
+and the same sentence, without the available list, is the `reason` on that channel's
+row of the `catalog` in every `channel` reply, while `available` stays the list you
+may actually switch to. Whether a map is really behind a material channel is a
+different question, and `material <i> show` answers it: `base_color_map` and
+`normal_map` name the files, and an empty string there means the channel is painting
+the authored value.
+
+Every material row carries a shading model, and the model decides which parameters
+exist. `standard` is the metallic/roughness pair the viewer shipped with;
+`megaplant_leaves` and `megaplant_trunk` are the two Assembly Tree ports, and
+`material models` prints each one's parameter list with its authored range. A
+parameter belongs to exactly one model, so `material 0 param roughness 0.4` on a row
+switched to the leaf material is refused with
+`material parameter 'roughness' belongs to standard, not to megaplant_leaves` instead
+of switching the model back and losing everything the leaves had. `material <i> load
+<t3d-path>` reads a material instance as authored (a `.T3D` file) and pushes what the
+port understands into that one row: it answers with the model it resolved, the values
+it applied, the map files it found next to the material, and the parameters it has no
+equation for.
+
+```
+material 0 load C:/.../MI_Yoshino_Cherry_01_Foliage.T3D
+{"ok": true, "cmd": "material", "data": {"index": 0, "name": "MAT_BARK_A", "source": "C:/.../MI_Yoshino_Cherry_01_Foliage.T3D", "material": "MI_Yoshino_Cherry_01_Foliage", "model": "megaplant_leaves", "applied": {"normal_strength": 1.5, "specular_max": 0.55, "translucency_controls": [1.0, 2.0, 1.02], ...}, "maps": {"base_color": "C:/.../T_Yoshino_Cherry_01_Foliage_CA.TGA", "normal": "C:/.../T_Yoshino_Cherry_01_Foliage_NT.TGA"}, "ignored": ["Noise Tint Tiling", "Roughness Health Mask", "Health Offset", ...], ...}, "ms": 2.62, "err": ""}
+```
+
+The row keeps the loaded file's name and path as `source_material`, so `material
+list` shows which rows came from an authored instance, and a leaf material arrives
+`double_sided: true` because that is what the port's own back face rule says. Nothing
+about a load is written back to the `.atree` or the `.T3D`: it is a session level
+edit, and reloading the asset forgets it.
 
 A material table that cannot be built is an error, not a degradation. `load` answers
 `ok: false` with `building the material table failed (<Exception>: <detail>), so
@@ -245,7 +274,7 @@ $ python -m atreeviewer.cli --json-stdio
 stats
 {"ok": true, "cmd": "stats", "data": {"backends": {"resource": "none", "camera": "none", "renderer": "wgpu", "channels": "atreeviewer.render.channels", "materials": "core", "python": "3.13.11"}, "loaded": "", "tabs": 0, "selected": [], "loads": 0, "renders": 0, "errors": 0, "metrics": {"frames": null, "last_frame_ms": null, "adapter": null, "geometry_uploads": null, ...}, "session_s": 0.006, ...}, "ms": 5.5088, "err": ""}
 render 1280 800 empty.png
-{"ok": true, "cmd": "render", "data": {"width": 1280, "height": 800, "renderer": "ViewerRenderer", "backend": "wgpu", "asset": null, "items": 0, "gpu_ms": 71.11, "ms": 71.155, "channel": "shade", "vertices": 0, "indices": 0, "geometry_notes": [], "pixels": {"width": 1280, "height": 800, "coverage": 0.0, "covered_pixels": 0, "signature": "47358a2c5d48486d", "foreground_signature": "da39a3ee5e6b4b0d", "foreground_histogram": {}, "top_row_rgb": [189, 195, 199], "bottom_row_rgb": [44, 62, 80], "background_top": [189, 195, 199], "background_bottom": [44, 62, 80], "max_background_deviation": 0, "background_rows": 800, "mean_rgb": [116, 128, 139], "format": "1280x800x4", "source": "renderer"}, "png": ".../empty.png"}, "ms": 3090.5592, "err": ""}
+{"ok": true, "cmd": "render", "data": {"width": 1280, "height": 800, "renderer": "ViewerRenderer", "backend": "wgpu", "asset": null, "items": 0, "gpu_ms": 71.11, "ms": 71.155, "channel": "vertex_normal", "vertices": 0, "indices": 0, "geometry_notes": [], "pixels": {"width": 1280, "height": 800, "coverage": 0.0, "covered_pixels": 0, "signature": "47358a2c5d48486d", "foreground_signature": "da39a3ee5e6b4b0d", "foreground_histogram": {}, "top_row_rgb": [189, 195, 199], "bottom_row_rgb": [44, 62, 80], "background_top": [189, 195, 199], "background_bottom": [44, 62, 80], "max_background_deviation": 0, "background_rows": 800, "mean_rgb": [116, 128, 139], "format": "1280x800x4", "source": "renderer"}, "png": ".../empty.png"}, "ms": 3090.5592, "err": ""}
 describe 0
 {"ok": false, "cmd": "describe", "data": {}, "ms": 0.0099, "err": "no asset loaded, run 'load <path>' first"}
 nodes 2
@@ -266,7 +295,7 @@ A complete session, with the real replies from this checkout (data truncated):
 ```
 $ python -m atreeviewer.cli --json-stdio
 load cache/selftest/synth/default_lz4.atree
-{"ok": true, "cmd": "load", "data": {"backend": "core", "channels": ["shade", ...], "nodes": 5, "clusters": 9, ...}, "ms": 8.99, "err": ""}
+{"ok": true, "cmd": "load", "data": {"backend": "core", "channels": ["vertex_normal", ...], "nodes": 5, "clusters": 9, ...}, "ms": 8.99, "err": ""}
 select 0 1
 {"ok": true, "cmd": "select", "data": {"added": [0, 1], "count": 2, "selected": [0, 1]}, "ms": 0.02, "err": ""}
 describe 0
@@ -274,9 +303,9 @@ describe 0
 pick
 {"ok": true, "cmd": "pick", "data": {"changed": false, "cluster": 8, "kind": "voxel", "label": "node 1 voxel LOD 0 (0.8000)", "lod_error": 0.8, "node": 1, "selected": [0, 1], "space": "assembly"}, "ms": 0.06, "err": ""}
 channel
-{"ok": true, "cmd": "channel", "data": {"all": ["shade", ...], "available": ["shade", ...], "catalog": [{"available": true, "code": 0, "name": "shade", "reason": "", ...}], "channel": "shade", "debug_layers": ["bvh_box", ...], "exclusive": true, "vertex_color_modes": ["raw", "semantic"], "voxel_backends": ["hardware", "compute"]}, "ms": 0.78, "err": ""}
+{"ok": true, "cmd": "channel", "data": {"all": ["vertex_normal", ...], "available": ["vertex_normal", ...], "catalog": [{"available": true, "code": 0, "group": "vertex", "label": "Normal", "name": "vertex_normal", "reason": "", "voxel_cluster": null, ...}], "channel": "vertex_normal", "debug_layers": ["bvh_box", ...], "exclusive": true, "vertex_color_modes": ["raw", "semantic"], "voxel_backends": ["hardware", "compute"]}, "ms": 0.78, "err": ""}
 render 48 48 frame.png
-{"ok": true, "cmd": "render", "data": {"backend": "wgpu", "channel": "shade", "gpu_ms": 77.518, "ms": 77.54, "pixels": {"coverage": 0.10981, "signature": "09417ea9b60a3262", ...}, "renderer": "ViewerRenderer", "voxel_backend": "hardware", ...}, "ms": 2128.04, "err": ""}
+{"ok": true, "cmd": "render", "data": {"backend": "wgpu", "channel": "vertex_normal", "gpu_ms": 77.518, "ms": 77.54, "pixels": {"coverage": 0.10981, "signature": "09417ea9b60a3262", ...}, "renderer": "ViewerRenderer", "voxel_backend": "hardware", ...}, "ms": 2128.04, "err": ""}
 vertex_color semantic
 {"ok": true, "cmd": "vertex_color", "data": {"applied": true, "pending": false, "renderer": "ViewerRenderer", "semantic_encoding": "rgb*(0.6,0.6,0.15), blue=stored alpha", "vertex_color": "semantic"}, "ms": 0.24, "err": ""}
 voxel_backend compute
@@ -418,7 +447,7 @@ load_async cache/selftest/synth/default_lz4.atree
 stats
 {"ok": true, "cmd": "stats", "data": {"loaded": "", "pending_load": {"error": "", "path": "cache/selftest/synth/default_lz4.atree", "running": true, "state": "running"}, ...}, "ms": 0.07, "err": ""}
 wait 2
-{"ok": true, "cmd": "wait", "data": {"backend": "core", "pending": false, "state": "ready", "waited_ms": 8.3, "nodes": 5, "clusters": 9, "channels": ["shade", "vertex_normal", "vertex_tangent", "vertex_color", "uv0", "uv1", "uv2", "uv3"], ...}, "ms": 8.35, "err": ""}
+{"ok": true, "cmd": "wait", "data": {"backend": "core", "pending": false, "state": "ready", "waited_ms": 8.3, "nodes": 5, "clusters": 9, "channels": ["vertex_normal", "vertex_tangent", "vertex_color", "uv0", "uv1", "uv2", "uv3", "material_id", "base_color", "world_normal", "roughness", "metallic", "specular", "subsurface_color"], ...}, "ms": 8.35, "err": ""}
 stats
 {"ok": true, "cmd": "stats", "data": {"loaded": "C:/.../default_lz4.atree", "pending_load": null, ...}, "ms": 0.07, "err": ""}
 ```

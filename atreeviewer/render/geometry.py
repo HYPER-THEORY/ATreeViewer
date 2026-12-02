@@ -27,8 +27,11 @@ shaders test the length, and ``DrawParams.has_tangent`` / ``has_color``
 carry the same information so a channel can be reported unavailable rather
 than drawn black.
 
-``DrawParams`` and ``FrameUniform`` are packed here so the byte layout lives
-in exactly one place, mirrored by ``shaders/common.wgsl``.
+``DrawParams``, ``FrameUniform`` and ``Material`` are packed here so the byte
+layout lives in exactly one place, mirrored by ``shaders/common.wgsl``. The
+``Material`` record is a field table (:data:`MATERIAL_SLOTS`) rather than a tight
+struct because a Megaplant material has thirty sliders and the shader reads the
+same slots in the same order.
 
 ``GeometryCache`` is bounded by a byte budget. Without one the cache grows with
 every distinct (geometry, transform) pair a session touches, and the largest
@@ -39,7 +42,7 @@ the budget notes next to ``GeometryCache.DEFAULT_MAX_BYTES``.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 import os
 import weakref
 
@@ -54,7 +57,103 @@ DRAW_PARAMS_SIZE = 128
 #: bytes of the FrameUniform block.
 FRAME_UNIFORM_SIZE = 224
 #: bytes of one Material record.
-MATERIAL_SIZE = 32
+#:
+#: 256 bytes, sixteen ``vec4`` slots, because a Megaplant material carries about
+#: thirty scalars and the old 32 byte record could only hold an albedo, a clip
+#: threshold and three flags. The layout is :data:`MATERIAL_SLOTS` here and the
+#: ``Material`` struct in ``shaders/common.wgsl``, and the slots past the last
+#: named one are zeroed padding so the record can grow without moving the rest.
+MATERIAL_SIZE = 256
+#: float32 count of one Material record.
+MATERIAL_FLOATS = MATERIAL_SIZE // 4
+
+#: ``parameter name -> float index`` of the packed record. ``shaders/common.wgsl``
+#: reads the same floats out of the same slots, so this table and that struct are
+#: one ABI expressed twice. ``specular`` is the trunk multiplier and
+#: ``specular_factor`` the standard model's finished value: they are different
+#: quantities that share a UI label, not two spellings of one field. The two
+#: three-component controls are spread over their own ``vec4``, so a component is
+#: spelled ``base_color_controls.0``; ``pack_material`` accepts the whole tuple too.
+MATERIAL_ALPHA_CLIP_INDEX = 4
+MATERIAL_SLOTS = {
+    "metallic": 5,
+    "roughness": 6,
+    "specular_factor": 7,
+    "base_color_controls.0": 8,
+    "base_color_controls.1": 9,
+    "base_color_controls.2": 10,
+    "translucency_controls.0": 12,
+    "translucency_controls.1": 13,
+    "translucency_controls.2": 14,
+    "normal_strength": 16,
+    "roughness_contrast": 17,
+    "roughness_leaves_strength": 18,
+    "roughness_seeds_strength": 19,
+    "specular_leaves": 20,
+    "specular_seeds": 21,
+    "specular_max": 22,
+    "translucency_mask_threshold": 23,
+    "roughness_strength": 24,
+    "roughness_ao": 25,
+    "specular": 26,
+    "specular_ao": 27,
+    "ao_strength": 28,
+}
+#: Integer fields live in the ``vec4`` after ``ao_strength`` and are read with a
+#: bitcast, so a model id costs no extra slot.
+MATERIAL_FLAGS_INDEX = 29
+MATERIAL_MODEL_INDEX = 30
+#: ``name -> default``, mirroring the ``ParamSpec`` defaults in
+#: ``core.materials.PARAM_SPEC``. The render layer keeps no runtime import of core,
+#: so the two tables are asserted equal in ``tests/test_render_channels.py`` the same
+#: way ``DEFAULT_ALPHA_CLIP`` is. A parameter a caller does not send keeps its default
+#: rather than reading as ``0``, which for ``specular`` or ``ao_strength`` would
+#: silently delete the effect instead of meaning "not written".
+MATERIAL_DEFAULTS = {
+    "metallic": 0.0,
+    "roughness": 0.5,
+    "specular_factor": 0.5,
+    "base_color_controls.0": 1.0,
+    "base_color_controls.1": 1.0,
+    "base_color_controls.2": 1.0,
+    "translucency_controls.0": 1.0,
+    "translucency_controls.1": 1.0,
+    "translucency_controls.2": 1.0,
+    "normal_strength": 1.0,
+    "roughness_contrast": 1.0,
+    "roughness_leaves_strength": 1.0,
+    "roughness_seeds_strength": 1.0,
+    "specular_leaves": 0.5,
+    "specular_seeds": 0.5,
+    "specular_max": 1.0,
+    "translucency_mask_threshold": 0.0,
+    "roughness_strength": 1.0,
+    "roughness_ao": 0.0,
+    "specular": 1.0,
+    "specular_ao": 0.0,
+    "ao_strength": 1.0,
+}
+
+#: ``core.materials`` model id -> the integer ``shaders/common.wgsl`` switches on.
+#: The short spellings are accepted too: a hand written table row says ``leaves``,
+#: and ``core.materials._clean_model`` already resolves it, so the packer must not
+#: quietly downgrade it to the standard model on the way to the GPU.
+MODEL_STANDARD = 0
+MODEL_LEAVES = 1
+MODEL_TRUNK = 2
+MODEL_CODES = {
+    "standard": MODEL_STANDARD,
+    "megaplant_leaves": MODEL_LEAVES,
+    "leaves": MODEL_LEAVES,
+    "foliage": MODEL_LEAVES,
+    "megaplant_trunk": MODEL_TRUNK,
+    "trunk": MODEL_TRUNK,
+    "bark": MODEL_TRUNK,
+}
+#: Bits of ``Material.flags``. ``shaders/common.wgsl`` tests the same numbers.
+FLAG_TWO_SIDED = 1
+FLAG_BASE_COLOR_MAP = 2
+FLAG_NORMAL_MAP = 4
 #: Value packed into ``Material.alpha_clip`` when the material row declares no
 #: threshold. ``0.0`` is a legal user value ("discard no fragments"), so it cannot
 #: double as "unset": ``shaders/common.wgsl`` reads a negative threshold as the
@@ -584,33 +683,75 @@ def pack_frame_uniform(
     return block
 
 
+def _flatten_params(params: Optional[Mapping[str, object]]) -> Dict[str, float]:
+    """Turn a material parameter mapping into ``{slot name -> float}``.
+
+    Accepts both the nested form a resolved :class:`~atreeviewer.core.materials.MaterialParams`
+    produces (``base_color_controls`` as a 3-sequence) and the already flat form. Names
+    outside :data:`MATERIAL_SLOTS` are dropped, so a parameter the shader does not read
+    cannot occupy a slot by accident.
+    """
+    flat: Dict[str, float] = {}
+    for name, value in (params or {}).items():
+        key = str(name).strip()
+        if isinstance(value, (tuple, list, np.ndarray)):
+            parts = list(value)[:3]
+            for position, part in enumerate(parts):
+                try:
+                    flat["%s.%d" % (key, position)] = float(part)
+                except (TypeError, ValueError):
+                    continue
+            continue
+        try:
+            flat[key] = float(value)
+        except (TypeError, ValueError):
+            continue
+    return flat
+
+
 def pack_material(
     base_color: Tuple[float, float, float, float],
     alpha_clip: Optional[float],
     has_base_color_map: int,
     has_normal_map: int,
     two_sided: int = 0,
+    model: str = "standard",
+    params: Optional[Mapping[str, object]] = None,
 ) -> np.ndarray:
-    """Pack one ``(8,)`` float32 ``Material`` record.
+    """Pack one ``(64,)`` float32 ``Material`` record.
+
+    ``model`` selects the shading equations ``shaders/common.wgsl`` runs and ``params``
+    the values it reads from :data:`MATERIAL_SLOTS`. A parameter the caller leaves out
+    keeps its default instead of reading as ``0``: the shader cannot tell "absent" from
+    "zero", and a ``specular`` of ``0`` would silently delete the trunk highlight.
 
     ``alpha_clip`` is the material's own discard threshold and ``0.0`` is a legal
     value for it: it means "discard nothing", which is what the material editor and
     the CLI let a user pick. "This material declares no threshold" is therefore not
     expressible as ``0.0`` and is packed as :data:`ALPHA_CLIP_UNSET` instead, so the
     shader can fall back to the frame level threshold only for a row that really is
-    silent. ``None`` from a table row maps to that sentinel.
+    silent. ``None`` from a table row maps to that sentinel. The Megaplant port
+    discards nothing at all, so the field only governs the standard model.
     """
-    block = np.zeros(MATERIAL_SIZE // 4, np.float32)
+    block = np.zeros(MATERIAL_FLOATS, np.float32)
     block[0:4] = np.asarray(base_color, np.float32).reshape(-1)[:4]
-    block[4] = (
+    block[MATERIAL_ALPHA_CLIP_INDEX] = (
         np.float32(ALPHA_CLIP_UNSET)
         if alpha_clip is None
         else np.float32(alpha_clip)
     )
+    flat = _flatten_params(params)
+    for name, index in MATERIAL_SLOTS.items():
+        block[index] = np.float32(flat.get(name, MATERIAL_DEFAULTS[name]))
     ints = block.view(np.uint32)
-    ints[5] = int(has_base_color_map) & 1
-    ints[6] = int(has_normal_map) & 1
-    ints[7] = int(two_sided) & 1
+    ints[MATERIAL_FLAGS_INDEX] = (
+        (int(two_sided) & 1)
+        | ((int(has_base_color_map) & 1) << 1)
+        | ((int(has_normal_map) & 1) << 2)
+    )
+    ints[MATERIAL_MODEL_INDEX] = MODEL_CODES.get(
+        str(model).strip().lower().replace(" ", "_"), MODEL_STANDARD
+    )
     return block
 
 

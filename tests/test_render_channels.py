@@ -45,9 +45,25 @@ if _ROOT not in sys.path:
 from atreeviewer.render import _fake, camera_util, channels, offscreen  # noqa: E402
 from atreeviewer.render import device as device_util  # noqa: E402
 from atreeviewer.render.geometry import (  # noqa: E402
+    ALPHA_CLIP_UNSET,
     DRAW_PARAMS_SIZE,
+    FLAG_BASE_COLOR_MAP,
+    FLAG_NORMAL_MAP,
+    FLAG_TWO_SIDED,
     GeometryCache,
+    MATERIAL_ALPHA_CLIP_INDEX,
+    MATERIAL_DEFAULTS,
+    MATERIAL_FLAGS_INDEX,
+    MATERIAL_FLOATS,
+    MATERIAL_MODEL_INDEX,
+    MATERIAL_SIZE,
+    MATERIAL_SLOTS,
+    MODEL_CODES,
+    MODEL_LEAVES,
+    MODEL_STANDARD,
+    MODEL_TRUNK,
     RenderItem,
+    pack_material,
     VERTEX_STRIDE,
 )
 from atreeviewer.render.materials_gpu import (  # noqa: E402
@@ -117,6 +133,19 @@ def setUpModule():
         count=2, color=(0.85, 0.55, 0.35, 1.0)
     )
     _STATE["materials"] = _STATE["default_materials"]
+    #: A row whose material channels read different numbers, for the cases that need a
+    #: channel switch to be visible. The standard defaults are deliberately not distinct:
+    #: ``roughness`` and ``specular_factor`` both sit at 0.5 and ``metallic`` at 0.0, which
+    #: is the same byte value the standard model has no subsurface term for, so the stock
+    #: table paints those pairs identically by design rather than by a shared code path.
+    _STATE["distinct_materials"] = [
+        {
+            "name": "mat_distinct",
+            "base_color": (0.3, 0.6, 0.9, 1.0),
+            "model": "standard",
+            "params": {"metallic": 0.4, "roughness": 0.15, "specular_factor": 0.7},
+        }
+    ]
     _STATE["plane_item"] = RenderItem(
         geo=renderer.geometry_cache.upload(plane, ident), node=10, cluster=10
     )
@@ -176,6 +205,19 @@ def render_plane(channel, background=True, items=None, camera=None, alpha_clip=N
     )
     renderer.set_items(list(items if items is not None else [_STATE["plane_item"]]))
     return offscreen.render_to_array(renderer)
+
+
+def _material_row(**overrides):
+    # type: (...) -> list
+    """A one row table: ``distinct_materials`` with ``overrides`` applied.
+
+    Cases that need a specific ``alpha_clip`` or ``model`` build from here instead of
+    ``_fake.material_table``, because that helper has no parameter vocabulary and the
+    material channels only separate when the row declares different numbers.
+    """
+    row = dict(_STATE["distinct_materials"][0])
+    row.update(overrides)
+    return [row]
 
 
 def _runnable(case):
@@ -289,7 +331,7 @@ class RenderChannelTest(unittest.TestCase):
 
     def test_background_gradient_endpoints(self):
         """Top and bottom rows must be the literal required bytes."""
-        pixels = render_plane("shade", background=True, items=[])
+        pixels = render_plane("vertex_normal", background=True, items=[])
         top = pixels[0, WIDTH // 2, :3].astype(np.int16)
         bottom = pixels[-1, WIDTH // 2, :3].astype(np.int16)
         self.assertLessEqual(
@@ -322,7 +364,7 @@ class RenderChannelTest(unittest.TestCase):
     def test_camera_fit_geometry_covers_centre(self):
         """A fitted cube must own the centre pixels, not the background."""
         renderer = _STATE["renderer"]
-        view_only = render_plane("shade", background=True, items=[])
+        view_only = render_plane("vertex_normal", background=True, items=[])
         with_background = self._render_scene(
             [_STATE["cube_item"], _STATE["voxel_item"]], _STATE["scene_camera"]
         )
@@ -367,7 +409,7 @@ class RenderChannelTest(unittest.TestCase):
         frames = {}
         for label, item in (("left", left), ("moved", moved)):
             frames[label] = self._render_scene(
-                [item], camera, channel="shade", background=False,
+                [item], camera, channel="vertex_normal", background=False,
                 materials=_STATE["default_materials"],
             )
         centres = {}
@@ -395,7 +437,7 @@ class RenderChannelTest(unittest.TestCase):
                 "the silhouette changed size from %s to %s" % (widths["left"], widths["moved"]),
             )
 
-    def _render_scene(self, items, camera, channel="shade", background=True,
+    def _render_scene(self, items, camera, channel="vertex_normal", background=True,
                       materials=None):
         """Draw a scene the way the viewport would, with fully specified state."""
         renderer = _STATE["renderer"]
@@ -426,30 +468,27 @@ class RenderChannelTest(unittest.TestCase):
                 "channel %s drew nothing at the centre" % name,
             )
 
-    def test_channels_are_pairwise_distinct_except_the_documented_pair(self):
+    def test_channels_are_pairwise_distinct_except_the_documented_pairs(self):
         """Channel switching must actually change the image.
 
-        ``detailed_normal`` with no normal map is required by contract section 4
-        to degrade to plain shading, so that one pair is expected to be
-        identical. Every other pair must differ, otherwise two channels share a
-        code path and the switch is a no-op.
+        ``world_normal`` with no normal map is required by contract section 4 to
+        degrade to the vertex normal, so that one pair is expected to be identical.
+        Every other pair must differ, otherwise two channels share a code path and
+        the switch is a no-op. The row is ``distinct_materials`` because the standard
+        defaults put two channels on the same byte value honestly.
         """
         frames = {}
         for name in channels.ALL_CHANNELS:
-            frames[name] = render_plane(name, background=False)
-        # base_color on a white material would legitimately equal vertex_color on
-        # a white plane, so give it a distinct constant color first.
-        frames[channels.BASE_COLOR] = render_plane(
-            channels.BASE_COLOR, background=False,
-            materials=_fake.material_table(count=1, color=(0.3, 0.6, 0.9, 1.0)),
-        )
+            frames[name] = render_plane(
+                name, background=False, materials=_STATE["distinct_materials"]
+            )
         collisions = set()
         names = channels.ALL_CHANNELS
         for index, left in enumerate(names):
             for right in names[index + 1:]:
                 if np.array_equal(frames[left], frames[right]):
                     collisions.add(frozenset((left, right)))
-        expected = {frozenset((channels.SHADE, channels.DETAILED_NORMAL))}
+        expected = {frozenset((channels.VERTEX_NORMAL, channels.WORLD_NORMAL))}
         # Decision 11 gives every uv set the same formula and no per set hue, so
         # sets that carry identical data must render identically. The plane
         # fixture repeats one uv map across all four sets.
@@ -632,27 +671,27 @@ class RenderChannelTest(unittest.TestCase):
         )
         self.assertFalse(np.array_equal(centre, other[HEIGHT // 2, WIDTH // 2, :3]))
 
-    def test_detailed_normal_falls_back_without_a_map(self):
-        """No normal map must degrade to plain shading, never to black."""
-        detailed = render_plane("detailed_normal", background=False)
-        shade = render_plane("shade", background=False)
+    def test_world_normal_falls_back_without_a_map(self):
+        """No normal map must degrade to the vertex normal, never to black."""
+        detailed = render_plane("world_normal", background=False)
+        plain = render_plane("vertex_normal", background=False)
         self.assertTrue(
-            np.array_equal(detailed, shade),
-            "detailed_normal without a map should equal shade",
+            np.array_equal(detailed, plain),
+            "world_normal without a map should equal the stored vertex normal",
         )
         centre = detailed[HEIGHT // 2, WIDTH // 2, :3]
         self.assertGreater(int(centre.sum()), 300, "degraded channel drew black")
 
-    def test_detailed_normal_uses_a_real_normal_map(self):
-        """A generated normal map must perturb the lighting."""
+    def test_world_normal_uses_a_real_normal_map(self):
+        """A generated normal map must perturb the shading normal."""
         path = _write_normal_map(_STATE.get("tmpdir"))
         materials = _fake.material_table(count=1, normal_map_path=path)
-        plain = render_plane("detailed_normal", background=False,
+        plain = render_plane("world_normal", background=False,
                              materials=_STATE["default_materials"])
-        perturbed = render_plane("detailed_normal", background=False, materials=materials)
+        perturbed = render_plane("world_normal", background=False, materials=materials)
         self.assertFalse(
             np.array_equal(plain, perturbed),
-            "binding a normal map changed nothing in detailed_normal",
+            "binding a normal map changed nothing in world_normal",
         )
         changed = int(np.count_nonzero(np.any(plain != perturbed, axis=2)))
         self.assertGreater(
@@ -682,9 +721,9 @@ class RenderChannelTest(unittest.TestCase):
     def test_alpha_clip_thresholds_are_monotonic(self):
         """Raising the threshold must discard strictly more pixels.
 
-        Measured on ``base_color``, one of the two channels contract 9.2 lets
-        clip. ``shade`` is deliberately not used here any more: it ignores the
-        threshold entirely, which is the next case.
+        Measured on ``base_color``, one of the six material channels contract 9.2
+        lets clip. ``vertex_normal`` is deliberately not used here: a vertex
+        channel ignores the threshold entirely, which is the case after this one.
         """
         ramp = _alpha_ramp_geometry()
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
@@ -786,8 +825,10 @@ class RenderChannelTest(unittest.TestCase):
         finally:
             library.dispose()
         source = renderer_module.read_source_file("common")
-        self.assertIn("mat.alpha_clip >= 0.0", source)
-        self.assertNotIn("mat.alpha_clip > 0.0", source)
+        # The accessor, not the raw struct lane: the record is 256 bytes now and the
+        # threshold sits inside a packed vec4, so only the accessor names it.
+        self.assertIn("mat_alpha_clip(mat) >= 0.0", source)
+        self.assertNotIn("mat_alpha_clip(mat) > 0.0", source)
         # The default stays what core calls the default, wherever it is applied.
         from atreeviewer.core.materials import ALPHA_CLIP_MIN, DEFAULT_ALPHA_CLIP as CORE_DEFAULT
         from atreeviewer.core.materials import ALPHA_CLIP_MAX
@@ -797,14 +838,12 @@ class RenderChannelTest(unittest.TestCase):
         self.assertLess(ALPHA_CLIP_UNSET, ALPHA_CLIP_MIN)
 
     def test_alpha_clip_only_applies_to_the_material_channels(self):
-        """Contract 9.2: shade reads no map, so it cannot be clipped either.
+        """Contract 9.2: the discard lives in the material evaluation.
 
-        Only ``base_color`` and ``detailed_normal`` sample a material map, so they
-        are the only channels where a map texel can reject a fragment.
-        ``shade`` is lambert of the vertex normal: an asset with a fully
-        transparent diffuse texture still has to show its silhouette.
-        ``vertex_normal``, ``vertex_tangent``, ``vertex_color`` and ``uv0..uv3``
-        are diagnostics and must paint every covered pixel fully.
+        The six material channels lose the fragments whose own alpha falls under the
+        threshold. The eight vertex channels are diagnostics and must paint every
+        covered pixel: an asset with a fully transparent diffuse texture still has to
+        show its silhouette when the user is checking normals or uv sets.
         """
         ramp = _alpha_ramp_geometry(cluster=15)
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
@@ -815,35 +854,29 @@ class RenderChannelTest(unittest.TestCase):
         # The row stays silent so the frame threshold is the one doing the clipping:
         # phase 6 made ``0.0`` a legal declared value, and a declared 0.0 would ask
         # for no clipping at all rather than inherit anything.
-        materials = _fake.material_table(count=1, alpha_clip=None)
+        materials = _material_row(alpha_clip=None)
         cleared = {}
-        for name in ("shade", "base_color", "detailed_normal", "vertex_normal",
-                     "vertex_color", "uv0"):
+        for name in channels.ALL_CHANNELS:
             pixels = render_plane(
                 name, background=False, items=[item], materials=materials,
                 alpha_clip=0.9,
             )
             cleared[name] = _blank_pixels(pixels)
-        for name in ("base_color", "detailed_normal"):
+        for name in channels.MATERIAL_CHANNELS:
             self.assertGreater(
                 cleared[name], 100,
                 "%s must clip: %s" % (name, cleared),
             )
-        # The inverted phase 1 expectation: shade clips nothing at any threshold.
-        self.assertEqual(
-            cleared["shade"], 0,
-            "shade must ignore alpha clipping: %s" % cleared,
-        )
-        for name in ("vertex_normal", "vertex_color", "uv0"):
+        for name in channels.VERTEX_CHANNELS:
             self.assertEqual(
                 cleared[name], 0,
                 "%s must ignore alpha clipping: %s" % (name, cleared),
             )
         # The other half of the same rule: a material that declares 0.0 asks for no
-        # discard, and then not even the two map channels may lose a pixel. This is
-        # the case the old shader could not express at all.
-        zero = _fake.material_table(count=1, alpha_clip=0.0)
-        for name in ("base_color", "detailed_normal"):
+        # discard, and then not even the channels that sample a map may lose a pixel.
+        # This is the case the old shader could not express at all.
+        zero = _material_row(alpha_clip=0.0)
+        for name in ("base_color", "world_normal", "roughness", "metallic", "specular"):
             pixels = render_plane(
                 name, background=False, items=[item], materials=zero,
                 alpha_clip=0.9,
@@ -852,14 +885,17 @@ class RenderChannelTest(unittest.TestCase):
                 _blank_pixels(pixels), 0,
                 "%s clipped against a declared alpha_clip 0.0" % name,
             )
+        # ``subsurface_color`` is left out of that half on purpose: the standard model
+        # has no subsurface term, so it paints black and the bottom of the alpha ramp
+        # genuinely reads as all zero bytes there. That is a fade, not a discard, and
+        # ``_blank_pixels`` cannot tell them apart.
 
-    def test_shade_ignores_the_map_altogether(self):
-        """Evidence for 9.2: shade is identical with and without a map.
+    def test_vertex_channels_ignore_the_map_altogether(self):
+        """Evidence for 9.2: a diagnostic channel is identical with and without a map.
 
-        A base color map that is the exact inverse of the material color is
-        attached, then removed. ``base_color`` has to change because it multiplies
-        the map, ``detailed_normal`` may change through the normal map, and
-        ``shade`` must be bit identical because it never reads one.
+        A base color map that is the exact inverse of the material color is attached,
+        then removed. ``base_color`` has to change because it multiplies the map and
+        ``vertex_normal`` must be bit identical because it never reads one.
         """
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
         plain = _fake.uv_plane_geometry(cluster=16)
@@ -875,7 +911,7 @@ class RenderChannelTest(unittest.TestCase):
             self.skipTest("no material map fixture available")
         frames = {}
         for label, table in (("mapped", mapped), ("plain", unmapped)):
-            for name in ("shade", "base_color"):
+            for name in ("vertex_normal", "base_color"):
                 frames[(label, name)] = render_plane(
                     name, background=False, items=[item], materials=table,
                 )
@@ -885,13 +921,14 @@ class RenderChannelTest(unittest.TestCase):
             "base_color ignored the map it is supposed to sample",
         )
         self.assertTrue(
-            np.array_equal(frames[("mapped", "shade")], frames[("plain", "shade")]),
-            "shade changed when a material map appeared, so it reads the map",
+            np.array_equal(frames[("mapped", "vertex_normal")],
+                           frames[("plain", "vertex_normal")]),
+            "vertex_normal changed when a material map appeared, so it reads the map",
         )
         # And the frame is not empty, which is what makes the equality above a
         # statement about shading rather than about drawing nothing.
         self.assertGreater(
-            int(np.count_nonzero(frames[("plain", "shade")][..., 3] > 0)), 2000,
+            int(np.count_nonzero(frames[("plain", "vertex_normal")][..., 3] > 0)), 2000,
         )
 
     def test_shared_uv_constants_match_the_shader_source(self):
@@ -1048,7 +1085,7 @@ class RenderChannelTest(unittest.TestCase):
         )
         scene = [item]
         camera = camera_util.fit_view(dense.bounds, WIDTH / HEIGHT)[:3]
-        pixels = self._render_scene(scene, camera, channel="shade",
+        pixels = self._render_scene(scene, camera, channel="vertex_normal",
                                     background=False)
         painted = pixels[..., 3] > 0
         self.assertGreater(
@@ -1110,7 +1147,7 @@ class RenderChannelTest(unittest.TestCase):
 
     def test_resize_still_renders(self):
         renderer = _STATE["renderer"]
-        renderer.set_channel("shade")
+        renderer.set_channel("vertex_normal")
         renderer.set_items([_STATE["cube_item"]])
         renderer.set_camera(*_STATE["cube_camera"])
         before = offscreen.render_to_array(renderer)
@@ -1135,7 +1172,7 @@ class RenderChannelTest(unittest.TestCase):
         renderer = _STATE["renderer"]
         renderer.set_items([_STATE["cube_item"]])
         renderer.set_camera(*_STATE["cube_camera"])
-        renderer.set_channel("shade")
+        renderer.set_channel("vertex_normal")
         first = offscreen.render_to_array(renderer)
         second = offscreen.render_to_array(renderer, present=False)
         self.assertEqual(first.tobytes(), second.tobytes())
@@ -1310,7 +1347,7 @@ class RenderChannelTest(unittest.TestCase):
         renderer = ViewerRenderer(_STATE["device"], "rgba8unorm", 96, 72)
         self.addCleanup(renderer.dispose)
         renderer.set_materials(_STATE["default_materials"])
-        renderer.set_channel("shade")
+        renderer.set_channel("vertex_normal")
         geometry = _fake.cube_geometry(cluster=51, half=0.7)
         renderer.set_camera(*camera_util.fit_view(geometry.bounds, 96.0 / 72.0)[:3])
         ident = np.eye(4, dtype=np.float32)
@@ -1399,8 +1436,8 @@ class RenderChannelTest(unittest.TestCase):
         self.assertNotIn(channels.VERTEX_COLOR, got)
         self.assertNotIn(channels.UV1, got)
         self.assertIn(channels.UV0, got)
-        for always in (channels.SHADE, channels.VERTEX_NORMAL, channels.BASE_COLOR,
-                       channels.DETAILED_NORMAL):
+        for always in (channels.VERTEX_NORMAL, channels.MATERIAL_ID,
+                       *channels.MATERIAL_CHANNELS):
             self.assertIn(always, got)
         self.assertEqual(got, channels.available_channels(shipped))  # stable order
 
@@ -1586,7 +1623,7 @@ class RenderChannelTest(unittest.TestCase):
         solo = {}
         for label, item in (("cube", items[0]), ("voxels", items[1])):
             solo[label] = self._render_scene(
-                [item], camera, channel="shade", background=False, materials=materials
+                [item], camera, channel="vertex_normal", background=False, materials=materials
             )
         cube_mask = solo["cube"][..., 3] > 0
         voxel_mask = solo["voxels"][..., 3] > 0
@@ -1596,7 +1633,7 @@ class RenderChannelTest(unittest.TestCase):
         written = []
         frames = {}
         objects = {}
-        for channel in ("shade", "uv0", "base_color", "vertex_color"):
+        for channel in ("vertex_normal", "uv0", "base_color", "vertex_color"):
             # Two passes per channel: one without the background so the alpha
             # channel really is a coverage mask, and the shot itself with the
             # gradient on. The object pixels must be identical in both, which is
@@ -1629,17 +1666,17 @@ class RenderChannelTest(unittest.TestCase):
                 "%s: with the background on nothing may stay transparent" % channel,
             )
 
-        shade = frames["shade"]
+        plain_frame = frames["vertex_normal"]
         # 1. gradient endpoints, measured against the camera-anchored model for the
         #    fitted (pitched) view this shot uses: the horizon has slid up toward the
         #    top, so the top-centre byte is the model's, not the raw sky constant.
         band = _expected_gradient_rows(HEIGHT, *camera[:2])
         self.assertLessEqual(
-            int(np.max(np.abs(shade[0, WIDTH // 2, :3].astype(np.int16) - band[0]))),
+            int(np.max(np.abs(plain_frame[0, WIDTH // 2, :3].astype(np.int16) - band[0]))),
             LSB_TOLERANCE, "the shot lost the sky end of the gradient",
         )
         self.assertLessEqual(
-            int(np.max(np.abs(shade[-1, WIDTH // 2, :3].astype(np.int16) - band[-1]))),
+            int(np.max(np.abs(plain_frame[-1, WIDTH // 2, :3].astype(np.int16) - band[-1]))),
             LSB_TOLERANCE, "the shot lost the ground end of the gradient",
         )
         # 2. uv0 is the red tinted set and must only appear on the cube, which
@@ -1655,7 +1692,9 @@ class RenderChannelTest(unittest.TestCase):
             int(np.count_nonzero(red_uv & ~cube_mask)), int(red_uv.sum()) * 0.02,
             "uv0 leaked onto the voxel cluster, which has a single zeroed uv set",
         )
-        # 3. base_color is the material constant, on both representations.
+        # 3. base_color is the material constant, on both representations. The scene
+        #    table is a plain ``_fake`` row, so it carries no parameter overrides and
+        #    the standard defaults leave base_color at the constant color.
         want = np.array([217, 140, 89], np.int16)
         near = np.max(
             np.abs(frames["base_color"][..., :3].astype(np.int16) - want), axis=2
@@ -1683,8 +1722,8 @@ class RenderChannelTest(unittest.TestCase):
         )
         self.assertEqual(voxel_colors[0].tolist(), [255, 255, 255])
         self.assertNotEqual(
-            frames["shade"].tobytes(), frames["uv0"].tobytes(),
-            "shade and uv0 produced identical frames",
+            frames["vertex_normal"].tobytes(), frames["uv0"].tobytes(),
+            "the normal view and uv0 produced identical frames",
         )
         _STATE["artifacts"] = written
         _STATE["artifact_masks"] = (int(cube_mask.sum()), int(voxel_mask.sum()))
@@ -1741,7 +1780,7 @@ class RenderChannelTest(unittest.TestCase):
             self.assertEqual(second["texture_bytes"], first["texture_bytes"])
         finally:
             _STATE["materials"] = _STATE["default_materials"]
-            render_plane("shade", background=True, items=[])
+            render_plane("vertex_normal", background=True, items=[])
         self.assertGreater(decode_ms, 0.0)
         self.assertGreater(bind_ms, 0.0)
         _STATE["material_timing"] = (decode_ms, bind_ms, first)
@@ -2193,7 +2232,7 @@ class DrawParamsCapacityTest(unittest.TestCase):
             self.skipTest(_STATE.get("skip", "no device"))
         renderer = _STATE["renderer"]
         renderer.set_background_enabled(False)
-        renderer.set_channel("shade")
+        renderer.set_channel("vertex_normal")
         renderer.set_camera(*_STATE["cube_camera"])
         renderer.set_materials(_STATE["default_materials"])
         renderer.set_alpha_clip(DEFAULT_ALPHA_CLIP)
@@ -2448,13 +2487,13 @@ class MaterialReadingTest(unittest.TestCase):
         item = RenderItem(
             geo=renderer.geometry_cache.upload(plane, flip), node=10, cluster=10
         )
-        front = render_plane("shade", background=False)
+        front = render_plane("vertex_normal", background=False)
         single = render_plane(
-            "shade", background=False, items=[item],
+            "vertex_normal", background=False, items=[item],
             materials=_fake.material_table(count=1, two_sided=False),
         )
         double = render_plane(
-            "shade", background=False, items=[item],
+            "vertex_normal", background=False, items=[item],
             materials=_fake.material_table(count=1, two_sided=True),
         )
         front_pixels = int(np.count_nonzero(front[..., 3] > 0))
@@ -2479,10 +2518,10 @@ class MaterialReadingTest(unittest.TestCase):
         silent = [{"alpha_clip": DEFAULT_ALPHA_CLIP}]
         try:
             renderer.set_two_sided(False)
-            hidden = render_plane("shade", background=False, items=[item],
+            hidden = render_plane("vertex_normal", background=False, items=[item],
                                   materials=silent)
             renderer.set_two_sided(True)
-            shown = render_plane("shade", background=False, items=[item],
+            shown = render_plane("vertex_normal", background=False, items=[item],
                                  materials=silent)
             self.assertEqual(int(np.count_nonzero(hidden[..., 3] > 0)), 0)
             self.assertGreater(
@@ -2497,7 +2536,7 @@ class MaterialReadingTest(unittest.TestCase):
             self.assertEqual(int(np.count_nonzero(again[..., 3] > 0)), 0)
         finally:
             renderer.set_two_sided(False)
-            render_plane("shade", background=True, items=[])
+            render_plane("vertex_normal", background=True, items=[])
 
 
 class _RecordingQueue:
@@ -2639,7 +2678,7 @@ class FirstFrameStateTest(unittest.TestCase):
             renderer.set_voxel_backend("raycast")
         # Nothing was stored by the calls that raised.
         state = renderer.stats()
-        self.assertEqual(state["channel"], "shade")
+        self.assertEqual(state["channel"], channels.DEFAULT_CHANNEL)
         self.assertEqual(state["vertex_color_mode"], "raw")
         self.assertEqual(state["voxel_backend"], "hardware")
         self.assertTrue(state["frame_pending"])
@@ -2689,7 +2728,7 @@ class EmptyViewportFrameTest(unittest.TestCase):
     def test_the_frame_after_the_last_geometry_is_pure_gradient(self):
         """Closing the last tab must clear the model out of the target, not over it."""
         with_geometry = render_plane(
-            "shade", background=True, items=[_STATE["cube_item"]],
+            "vertex_normal", background=True, items=[_STATE["cube_item"]],
             camera=_STATE["cube_camera"],
         )
         covered = int(np.count_nonzero(
@@ -2703,7 +2742,7 @@ class EmptyViewportFrameTest(unittest.TestCase):
             "the cube frame does not differ from the gradient, so it drew nothing and "
             "this case would prove nothing",
         )
-        empty = render_plane("shade", background=True, items=[])
+        empty = render_plane("vertex_normal", background=True, items=[])
         assert_gradient_frame(self, empty, "frame after the last item")
         changed = int(np.count_nonzero(np.any(empty != with_geometry, axis=-1)))
         self.assertGreater(
@@ -2739,7 +2778,7 @@ class BackgroundAnchoredToCameraTest(unittest.TestCase):
         renderer = ViewerRenderer(_STATE["device"], "rgba8unorm", WIDTH, HEIGHT)
         try:
             renderer.set_background_enabled(True)
-            renderer.set_channel("shade")
+            renderer.set_channel("vertex_normal")
             renderer.set_camera(
                 np.asarray(view, np.float32), np.asarray(proj, np.float32),
                 np.zeros(3, np.float32),
@@ -2849,7 +2888,9 @@ class BackgroundRecordCostTest(unittest.TestCase):
 
     The whole frame around it, background on minus off, 9 repeats of the same build
     interleaved so clock drift hits both halves equally (``cache/tmp_dev2_bg.py``,
-    noise is the half-split floor of the same run; 1280x800 then 800x500)::
+    noise is the half-split floor of the same run; 1280x800 then 800x500. The
+    ``shade`` rows name the channel requirement 3.3 removed, and stay because they
+    are the readings that set the bound; a re-measurement uses ``base_color``)::
 
         scene  backend  channel       on      off    delta    noise
         empty  hardware shade       0.135   0.123  +0.011   0.022
@@ -3241,7 +3282,7 @@ class PresentedFrameGateTest(unittest.TestCase):
             cls.device, "rgba8unorm", MEASURE_WIDTH, MEASURE_HEIGHT
         )
         cls.renderer.set_background_enabled(False)
-        cls.renderer.set_channel("shade")
+        cls.renderer.set_channel("vertex_normal")
         cls.renderer.set_alpha_clip(DEFAULT_ALPHA_CLIP)
         cls.rows = [{"name": "gate-mat", "alpha_clip": 0.333}]
         cls.other_rows = [
@@ -3441,7 +3482,7 @@ class PresentedFrameGateTest(unittest.TestCase):
                 renderer.set_items(self._wrap(self.triples))
                 renderer.set_materials([dict(row) for row in self.rows])
                 renderer.set_camera(*_STATE["cube_camera"])
-                renderer.set_channel("shade")
+                renderer.set_channel("vertex_normal")
                 renderer.set_alpha_clip(DEFAULT_ALPHA_CLIP)
                 renderer.render()
         self.assertEqual(
@@ -3686,7 +3727,7 @@ class RenderTargetLifecycleTest(unittest.TestCase):
     def _scene(self):
         renderer = _STATE["renderer"]
         renderer.set_background_enabled(False)
-        renderer.set_channel("shade")
+        renderer.set_channel("vertex_normal")
         renderer.set_camera(*_STATE["cube_camera"])
         renderer.set_materials(_STATE["default_materials"])
         renderer.set_voxel_backend("hardware")
@@ -3708,7 +3749,7 @@ class RenderTargetLifecycleTest(unittest.TestCase):
         """
         renderer = _STATE["renderer"]
         renderer.set_background_enabled(True)
-        renderer.set_channel("shade")
+        renderer.set_channel("vertex_normal")
         renderer.set_camera(*_STATE["cube_camera"])
         renderer.set_materials(_STATE["default_materials"])
         renderer.set_voxel_backend("hardware")
@@ -4007,9 +4048,9 @@ def _blank_pixels(pixels: np.ndarray) -> int:
 
     With the background pass disabled the attachment clears to (0, 0, 0, 0), so a
     discarded fragment is exactly all zero. Testing the alpha byte alone would
-    also catch a fragment that *painted* with alpha 0, which is what contract 9.2
-    allows ``shade`` to do: its alpha is the material opacity, and the alpha ramp
-    fixture reaches 0 at its edges without clipping.
+    also catch a fragment that *painted* with alpha 0, which contract 9.2 allows a
+    material channel to do whenever the frame alpha is the material opacity: the
+    alpha ramp fixture reaches 0 at its edges without clipping.
     """
     return int(np.count_nonzero(np.all(np.asarray(pixels) == 0, axis=-1)))
 
@@ -4017,7 +4058,7 @@ def _blank_pixels(pixels: np.ndarray) -> int:
 def _time_frames(renderer, items, repeat):
     renderer.set_items(list(items))
     renderer.set_camera(*_STATE["cube_camera"])
-    renderer.set_channel("shade")
+    renderer.set_channel("vertex_normal")
     for _ in range(repeat):
         renderer.render()
     return renderer.last_frame_ms()
@@ -4026,7 +4067,7 @@ def _time_frames(renderer, items, repeat):
 def _median_frame_ms(renderer, items, repeat=5):
     renderer.set_items(list(items))
     renderer.set_camera(*_STATE["cube_camera"])
-    renderer.set_channel("shade")
+    renderer.set_channel("vertex_normal")
     samples = []
     for _ in range(repeat):
         started = time.perf_counter()
@@ -4043,7 +4084,7 @@ def _tmp_dir():
 
 
 def _write_normal_map(_unused=None):
-    """A tangent space map whose +XY diagonal tilt must perturb lighting."""
+    """A tangent space map whose +XY diagonal tilt must move the shading normal."""
     import PIL.Image
 
     directory = _tmp_dir()
@@ -4244,6 +4285,360 @@ class DrawStateCallTest(unittest.TestCase):
             "the raster resolve pass was given voxel records",
         )
         self.renderer.set_items([])
+
+
+#: ``struct Material`` is the GPU half of the material ABI and the trailing comment
+#: on each field is the text that names what its lanes hold, so those comments are a
+#: second copy of ``MATERIAL_SLOTS``. ``f4 alpha_clip`` names one float, the range
+#: spelling ``f0..f3`` covers a lane whose contents are named by component instead
+#: ("x saturation, y brightness, z power"), and a float no comment claims is spare.
+_LANE_FIELD = re.compile(r"^([a-z_][a-z0-9_]*)\s*:")
+_LANE_RANGE = re.compile(r"f(\d+)\.\.f(\d+)")
+_LANE_LABEL = re.compile(r"f(\d+)\s+([a-z_][a-z0-9_]*)")
+_LANE_COMPONENT = re.compile(r"\b([xyzw])\s+[a-z_]+")
+_MATERIAL_STRUCT = re.compile(r"struct Material \{(.*?)\n\};", re.S)
+
+
+def _material_struct(source):
+    """Return ``({float index: (field, label)}, {field: joined comment})``."""
+    body = _MATERIAL_STRUCT.search(source)
+    if body is None:
+        raise AssertionError("common.wgsl declares no struct Material")
+    layout = {}
+    comments = {}
+    field = None
+    for line in body.group(1).splitlines():
+        text = line.strip()
+        declared = _LANE_FIELD.match(text)
+        if declared:
+            field = declared.group(1)
+            comments.setdefault(field, "")
+        if field is None or "//" not in text:
+            continue
+        comment = text.split("//", 1)[1]
+        comments[field] += " " + comment
+        for first, last in _LANE_RANGE.findall(comment):
+            for index in range(int(first), int(last) + 1):
+                layout[index] = (field, "")
+        for index, label in _LANE_LABEL.findall(comment):
+            layout[int(index)] = (field, label)
+    return layout, comments
+
+
+class ChannelAbiPinTest(unittest.TestCase):
+    """The fourteen channel codes and the three places that restate them.
+
+    ``render/channels.py``, ``cli/protocol.py`` and ``shaders/common.wgsl`` all
+    describe the same table, and a caller only ever reads two of the three: the
+    shader compares an integer from a uniform, the CLI validates names against a
+    tuple, and the UI lists whatever the render layer reports. So this case parses
+    the shader as text instead of importing it -- a code that drifted by one still
+    compiles, and would just draw a plausible picture of the wrong channel.
+
+    Nothing here needs a device, so the pins hold on a machine that skips the pixel
+    cases.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.common = renderer_module.read_source_file("common")
+
+    def shader_codes(self):
+        found = re.findall(
+            r"^const\s+CH_([A-Z0-9_]+):\s*u32\s*=\s*(\d+)u;", self.common, re.M
+        )
+        self.assertTrue(found, "common.wgsl declares no CH_* channel codes")
+        return {name.lower(): int(code) for name, code in found}
+
+    def test_shader_codes_are_the_python_codes(self):
+        self.assertEqual(
+            self.shader_codes(),
+            dict(channels.CHANNEL_CODE),
+            "a channel id means a different number to the shader than to Python",
+        )
+        self.assertEqual(
+            sorted(channels.CHANNEL_NAME),
+            list(range(len(channels.CHANNEL_CODE))),
+            "the reverse table does not cover every code",
+        )
+        self.assertEqual(
+            [channels.channel_name(channels.channel_code(name))
+             for name in channels.ALL_CHANNELS],
+            channels.ALL_CHANNELS,
+            "channel_name and channel_code are not inverses",
+        )
+        self.assertEqual(
+            [channels.channel_code(name) for name in channels.ALL_CHANNELS],
+            [channels.CHANNEL_CODE[name] for name in channels.ALL_CHANNELS],
+        )
+
+    def test_groups_partition_the_table_and_the_shader_relies_on_it(self):
+        self.assertEqual(
+            list(channels.VERTEX_CHANNELS) + list(channels.MATERIAL_CHANNELS),
+            channels.ALL_CHANNELS,
+            "a channel joined the display order without joining a group",
+        )
+        self.assertEqual(
+            set(channels.VERTEX_CHANNELS) & set(channels.MATERIAL_CHANNELS), set()
+        )
+        self.assertEqual(
+            channels.UV_CHANNELS,
+            tuple(name for name in channels.VERTEX_CHANNELS if name.startswith("uv")),
+        )
+        self.assertEqual(channels.DEFAULT_CHANNEL, channels.VERTEX_CHANNELS[0])
+        self.assertTrue(
+            set(channels.UNCONDITIONAL_CHANNELS) <= set(channels.ALL_CHANNELS),
+            "an unconditional channel is not a channel",
+        )
+        # ``is_material_channel`` and ``is_attribute_channel`` each answer with one
+        # integer compare, so the two groups have to be contiguous runs of codes, not
+        # merely disjoint sets.
+        codes = channels.CHANNEL_CODE
+        vertex = sorted(codes[name] for name in channels.VERTEX_CHANNELS)
+        material = sorted(codes[name] for name in channels.MATERIAL_CHANNELS)
+        self.assertEqual(vertex, list(range(len(vertex))))
+        self.assertEqual(material, list(range(len(vertex), len(codes))))
+        self.assertIn("channel >= CH_BASE_COLOR", self.common)
+        self.assertIn("channel <= CH_MATERIAL_ID", self.common)
+
+    def test_protocol_restates_the_render_table_exactly(self):
+        from atreeviewer.cli import protocol
+
+        self.assertEqual(tuple(protocol.CHANNELS), tuple(channels.ALL_CHANNELS))
+        self.assertEqual(
+            tuple(protocol.VERTEX_CHANNELS), tuple(channels.VERTEX_CHANNELS)
+        )
+        self.assertEqual(
+            tuple(protocol.MATERIAL_CHANNELS), tuple(channels.MATERIAL_CHANNELS)
+        )
+        self.assertEqual(tuple(protocol.UV_CHANNELS), tuple(channels.UV_CHANNELS))
+        self.assertEqual(
+            tuple(protocol.UNCONDITIONAL_CHANNELS),
+            tuple(channels.UNCONDITIONAL_CHANNELS),
+        )
+        self.assertEqual(protocol.DEFAULT_CHANNEL, channels.DEFAULT_CHANNEL)
+
+
+class MaterialAbiPinTest(unittest.TestCase):
+    """The 256 byte material record, pinned from both sides.
+
+    One record is written by ``geometry.pack_material`` from three Python tables --
+    ``MATERIAL_SLOTS``, ``MATERIAL_DEFAULTS`` and the ``MATERIAL_*_INDEX``/``MODEL_*``
+    /``FLAG_*`` constants -- and read back by name in ``common.wgsl``. The defaults
+    additionally mirror ``core.materials.PARAM_SPEC``, which the render layer must
+    not import at runtime. Every copy is checked here against the struct comments,
+    which is the promise ``common.wgsl`` makes about its own layout.
+
+    Device free, like ``ChannelAbiPinTest``.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.common = renderer_module.read_source_file("common")
+        cls.layout, cls.comments = _material_struct(cls.common)
+        # field -> {component position: float index}, for the swizzles below.
+        cls.lanes = {}
+        for index, (field, _label) in cls.layout.items():
+            cls.lanes.setdefault(field, {})[index % 4] = index
+
+    def shader_constants(self, prefix):
+        found = re.findall(
+            r"^const\s+%s([A-Z0-9_]+):\s*u32\s*=\s*(\d+)u;" % prefix, self.common, re.M
+        )
+        self.assertTrue(found, "common.wgsl declares no %s* constants" % prefix)
+        return {name: int(value) for name, value in found}
+
+    def test_record_size_matches_the_declared_lanes(self):
+        self.assertEqual(MATERIAL_FLOATS, MATERIAL_SIZE // 4)
+        self.assertEqual(MATERIAL_SIZE % 16, 0, "the record is not vec4 aligned")
+        # f11 and f15 are the unwritten .w of the two three component controls.
+        # Everything else in the record is documented by the struct.
+        self.assertEqual(
+            set(self.layout),
+            set(range(MATERIAL_FLOATS)) - {11, 15},
+            "the struct comments do not describe a whole record",
+        )
+        self.assertEqual(
+            len(self.comments), 9, "struct Material grew or lost a named lane"
+        )
+        self.assertEqual(self.layout[31], ("tail", "spare"))
+
+    def test_every_slot_lands_on_the_lane_and_component_named(self):
+        for name, index in sorted(MATERIAL_SLOTS.items(), key=lambda kv: kv[1]):
+            field, label = self.layout[index]
+            base, dotted, suffix = name.partition(".")
+            if dotted:
+                self.assertEqual(field, base, "%s does not live in %s" % (name, base))
+                component = "xyzw"[index % 4]
+                self.assertEqual(
+                    component,
+                    "xyz"[int(suffix)],
+                    "%s claims component %s of its lane at f%d" % (name, suffix, index),
+                )
+                self.assertIn(
+                    component,
+                    "".join(_LANE_COMPONENT.findall(self.comments[base])),
+                    "%s: lane %s never documents component %s"
+                    % (name, base, component),
+                )
+            else:
+                self.assertEqual(
+                    label,
+                    name,
+                    "f%d is named %r in the shader and %r in the packer"
+                    % (index, label, name),
+                )
+        self.assertEqual(
+            self.layout[MATERIAL_ALPHA_CLIP_INDEX], ("standard", "alpha_clip")
+        )
+        self.assertEqual(self.layout[MATERIAL_FLAGS_INDEX], ("tail", "flags"))
+        self.assertEqual(self.layout[MATERIAL_MODEL_INDEX], ("tail", "model"))
+
+    def test_the_shader_reads_exactly_the_claimed_lanes(self):
+        claimed = set(MATERIAL_SLOTS.values()) | {
+            MATERIAL_ALPHA_CLIP_INDEX,
+            MATERIAL_FLAGS_INDEX,
+            MATERIAL_MODEL_INDEX,
+            0,
+            1,
+            2,
+            3,
+        }
+        # WGSL spells the fourth lane of a vec4 either ``w`` or ``a``.
+        swizzle = {ord("r"): ord("x"), ord("g"): ord("y"), ord("b"): ord("z"),
+                   ord("a"): ord("w")}
+        reads = set()
+        for field, components in re.findall(
+            r"\bmat\.([a-z_0-9]+)\.([rgbaxyzw]{1,4})\b", self.common
+        ):
+            self.assertIn(field, self.lanes, "the shader reads an undeclared lane")
+            letters = components.translate(swizzle)
+            for letter in letters:
+                position = "xyzw".index(letter)
+                self.assertIn(
+                    position,
+                    self.lanes[field],
+                    "the shader reads %s.%s, a lane no comment claims"
+                    % (field, letter),
+                )
+                reads.add(self.lanes[field][position])
+        self.assertEqual(
+            reads,
+            claimed,
+            "read but unclaimed: %s / claimed but unread: %s"
+            % (sorted(reads - claimed), sorted(claimed - reads)),
+        )
+        self.assertEqual(
+            reads & {11, 15, 31}, set(), "a documented spare lane is in use"
+        )
+
+    def test_defaults_mirror_the_authored_parameter_spec(self):
+        from atreeviewer.core import materials as core_materials
+
+        self.assertEqual(sorted(MATERIAL_SLOTS), sorted(MATERIAL_DEFAULTS))
+        expected = {}
+        for spec in core_materials.PARAM_SPECS:
+            if spec.kind == core_materials.COLOR:
+                for position, value in enumerate(spec.default):
+                    expected["%s.%d" % (spec.name, position)] = float(value)
+            else:
+                expected[spec.name] = float(spec.default)
+        self.assertEqual(
+            expected,
+            dict(MATERIAL_DEFAULTS),
+            "a parameter default drifted between core and the packed record",
+        )
+        for name, value in MATERIAL_DEFAULTS.items():
+            spec = core_materials.PARAM_SPEC[name.partition(".")[0]]
+            self.assertTrue(
+                spec.minimum <= value <= spec.maximum,
+                "%s defaults outside its authored range" % name,
+            )
+
+    def test_model_and_flag_codes_agree_with_the_shader(self):
+        models = self.shader_constants("MODEL_")
+        flags = self.shader_constants("FLAG_")
+        self.assertEqual(MODEL_STANDARD, models["STANDARD"])
+        self.assertEqual(MODEL_LEAVES, models["LEAVES"])
+        self.assertEqual(MODEL_TRUNK, models["TRUNK"])
+        self.assertEqual(FLAG_TWO_SIDED, flags["TWO_SIDED"])
+        self.assertEqual(FLAG_BASE_COLOR_MAP, flags["BASE_COLOR_MAP"])
+        self.assertEqual(FLAG_NORMAL_MAP, flags["NORMAL_MAP"])
+        self.assertEqual(
+            sorted(set(flags.values())), [1, 2, 4], "flag bits overlap"
+        )
+        from atreeviewer.core import materials as core_materials
+
+        spelled = {"standard": "STANDARD", core_materials.MODEL_LEAVES: "LEAVES",
+                   core_materials.MODEL_TRUNK: "TRUNK"}
+        self.assertTrue(
+            set(spelled) <= set(MODEL_CODES),
+            "the packer lost one of the authored model names",
+        )
+        for name, code in MODEL_CODES.items():
+            self.assertEqual(
+                core_materials._clean_model(name),
+                [model for model, constant in spelled.items()
+                 if models[constant] == code][0],
+                "the packer maps %s to a different model than core resolves" % name,
+            )
+
+    def test_packed_record_lands_where_the_shader_reads_it(self):
+        from atreeviewer.core import materials as core_materials
+
+        values = {
+            name: round(0.05 + index * 0.01, 4)
+            for name, index in MATERIAL_SLOTS.items()
+        }
+        block = pack_material(
+            (0.2, 0.4, 0.6, 0.9), 0.3, 1, 1, two_sided=1, model="leaves", params=values
+        )
+        self.assertEqual(block.shape, (MATERIAL_FLOATS,))
+        self.assertEqual(block.dtype, np.float32)
+        self.assertEqual(block.nbytes, MATERIAL_SIZE)
+        for name, index in MATERIAL_SLOTS.items():
+            self.assertAlmostEqual(float(block[index]), values[name], places=5, msg=name)
+        self.assertAlmostEqual(float(block[3]), 0.9, places=5, msg="opacity")
+        self.assertAlmostEqual(float(block[MATERIAL_ALPHA_CLIP_INDEX]), 0.3, places=5)
+        ints = block.view(np.uint32)
+        self.assertEqual(
+            int(ints[MATERIAL_FLAGS_INDEX]),
+            FLAG_TWO_SIDED | FLAG_BASE_COLOR_MAP | FLAG_NORMAL_MAP,
+        )
+        self.assertEqual(int(ints[MATERIAL_MODEL_INDEX]), MODEL_LEAVES)
+        self.assertEqual(float(block[11]), 0.0, "an unwritten control component was filled")
+        self.assertEqual(float(block[15]), 0.0, "an unwritten control component was filled")
+        self.assertEqual(float(block[31]), 0.0, "the spare lane is in use")
+        self.assertEqual(np.count_nonzero(block[32:]), 0, "the reserved tail is written")
+
+        silent = pack_material((1, 1, 1, 1), None, 0, 0)
+        self.assertAlmostEqual(float(silent[MATERIAL_ALPHA_CLIP_INDEX]),
+                              ALPHA_CLIP_UNSET, places=6)
+        self.assertEqual(int(silent.view(np.uint32)[MATERIAL_MODEL_INDEX]), MODEL_STANDARD)
+        for name, index in MATERIAL_SLOTS.items():
+            self.assertAlmostEqual(
+                float(silent[index]), MATERIAL_DEFAULTS[name], places=6, msg=name
+            )
+        # The nested spelling a resolved MaterialParams produces must reach the same
+        # three floats as the flat one.
+        nested = pack_material(
+            (1, 1, 1, 1), 0.5, 0, 0,
+            params={"base_color_controls": (0.7, 0.8, 0.9)},
+        )
+        self.assertEqual(
+            [round(float(nested[i]), 5) for i in (8, 9, 10)], [0.7, 0.8, 0.9]
+        )
+        self.assertEqual(
+            [round(float(nested[i]), 5) for i in (12, 13, 14)],
+            [MATERIAL_DEFAULTS["translucency_controls.%d" % p] for p in range(3)],
+        )
+        for model in core_materials.MODELS:
+            packed = pack_material((1, 1, 1, 1), 0.5, 0, 0, model=model)
+            self.assertEqual(
+                int(packed.view(np.uint32)[MATERIAL_MODEL_INDEX]),
+                MODEL_CODES[model],
+                "%s reaches the shader as another model" % model,
+            )
 
 
 class _TimingResult(unittest.TextTestResult):

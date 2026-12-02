@@ -20,6 +20,8 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
+from . import protocol
+
 BACKGROUND_TOP = np.array([0xBD, 0xC3, 0xC7], dtype=np.float32)
 BACKGROUND_BOTTOM = np.array([0x2C, 0x3E, 0x50], dtype=np.float32)
 
@@ -37,6 +39,14 @@ MATERIAL_COLORS = np.array(
 )
 
 MAX_POINTS = 120000
+
+#: The channels answered from the material table rather than from geometry. Every
+#: material channel except ``world_normal``, which is a normal and reads the vertex
+#: data: the stub has no normal map to perturb with. Derived from the protocol's split
+#: so the stub cannot offer a channel the CLI does not list.
+MATERIAL_LUT_CHANNELS = tuple(
+    name for name in protocol.MATERIAL_CHANNELS if name != "world_normal"
+)
 
 
 def _gradient(height: int, width: int) -> np.ndarray:
@@ -61,7 +71,7 @@ class StubRenderer(object):
         self.sample_format = str(sample_format)
         self.width = int(width)
         self.height = int(height)
-        self.channel = "shade"
+        self.channel = "vertex_normal"
         self.items: List[Any] = []
         self.view: Optional[np.ndarray] = None
         self.proj: Optional[np.ndarray] = None
@@ -218,23 +228,77 @@ class StubRenderer(object):
                     out[:, 1] = v
                     out[:, 2] = 64.0
                     return np.clip(out, 0.0, 255.0)
-        if channel in ("base_color", "detailed_normal"):
-            material = _value(geo, "element_material", None)
-            if channel == "base_color":
-                slot = self._material_slot(material, indices)
-                palette = MATERIAL_COLORS[slot % MATERIAL_COLORS.shape[0]]
-                return np.clip(palette, 0.0, 255.0)
+        if channel == "material_id":
+            slot = self._material_slot(_value(geo, "element_material", None), indices)
+            return np.clip(MATERIAL_COLORS[slot % MATERIAL_COLORS.shape[0]], 0.0, 255.0)
+        if channel == "world_normal":
             if normals.shape[0] > 0:
                 q = np.round(normals[indices] * 3.0) / 3.0
                 return np.clip(q * 127.5 + 127.5, 0.0, 255.0)
+        if channel in MATERIAL_LUT_CHANNELS:
+            slot = self._material_slot(_value(geo, "element_material", None), indices)
+            lut = self._material_lut(channel)
+            return np.clip(lut[slot % lut.shape[0]], 0.0, 255.0)
         if normals.shape[0] > 0:
-            light = np.dot(normals[indices], np.array([0.3, 0.8, 0.5], dtype=np.float32))
+            return np.clip(normals[indices] * 127.5 + 127.5, 0.0, 255.0)
+        return np.full((count, 3), 200.0, dtype=np.float32)
+
+    def _material_rows(self) -> List[Dict[str, Any]]:
+        """The bound table as plain dicts, read the way the render layer reads it."""
+        table = self.materials
+        rows: List[Any] = []
+        getter = getattr(table, "params", None)
+        if callable(getter):
+            try:
+                count = len(table)
+            except TypeError:
+                count = 0
+            for index in range(count):
+                try:
+                    rows.append(getter(index))
+                except Exception:
+                    rows.append(None)
         else:
-            light = np.ones(count, dtype=np.float32)
-        shade = np.clip(0.35 + 0.65 * np.abs(light), 0.0, 1.0)
-        base = np.array([180.0, 190.0, 205.0], dtype=np.float32)
-        out = base[None, :] * shade[:, None]
-        return np.clip(out, 0.0, 255.0)
+            rows = list(_value(table, "materials", None) or _value(table, "entries", None) or [])
+        out: List[Dict[str, Any]] = []
+        for source in rows:
+            if isinstance(source, dict):
+                out.append(source)
+                continue
+            row: Dict[str, Any] = {}
+            for key in ("base_color", "params"):
+                value = _value(source, key, None)
+                if value is not None:
+                    row[key] = value
+            out.append(row)
+        return out or [{}]
+
+    def _material_lut(self, channel: str) -> np.ndarray:
+        """One color per material row for one channel, straight from the table.
+
+        The parameter is named after the channel, with the ``_factor`` suffix the
+        authored material graph uses, so a new slider needs no edit here. A channel
+        with no scalar at all (``subsurface_color``: the stub has no translucency to
+        read) paints black, which is what the GPU answers with too.
+        """
+        rows = self._material_rows()
+        lut = np.zeros((max(1, len(rows)), 3), dtype=np.float32)
+        for index, row in enumerate(rows):
+            if channel == "base_color":
+                base = row.get("base_color")
+                color = (np.asarray(base, dtype=np.float32).reshape(-1)[:3] * 255.0
+                         if base is not None
+                         else np.full(3, 200.0, dtype=np.float32))
+            else:
+                params = row.get("params")
+                params = params if isinstance(params, dict) else {}
+                value = params.get(channel)
+                if value is None:
+                    value = params.get(channel + "_factor")
+                color = np.zeros(3, dtype=np.float32) if value is None else np.full(
+                    3, float(value) * 255.0, dtype=np.float32)
+            lut[index, : min(3, int(color.size))] = color.reshape(-1)[:3]
+        return lut
 
     @staticmethod
     def _material_slot(material: Any, indices: np.ndarray) -> np.ndarray:

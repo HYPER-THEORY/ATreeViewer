@@ -1,30 +1,39 @@
-"""Per-material texture and parameter editing tab.
+"""Per-material shading and texture editing tab.
 
 Editing surface required by the brief:
-    Base Color Map  RGB = colour, A = opacity
-    Normal Map      RG = normal XY, Z reconstructed from XY, BA ignored
-    Alpha Clip      cutout threshold, default 0.333, range 0..1
+    Shading Model     standard, Megaplant Leaves, Megaplant Trunk
+    Model Parameters  every slider and color the selected model exposes
+    Base Color Map    RGB = colour, A = opacity
+    Normal Map        RG = normal XY, Z reconstructed from XY, BA ignored
+    Alpha Clip        cutout threshold, default 0.333, range 0..1
+    Load Material     one .T3D material instance applied to the selected row
 
 Material names come from the asset and are USD paths such as
-``/Tree_.../Materials/TwoSided_Material``.  Nothing here parses ``.atree``: the
-controller is asked for the material list and told about edits, and every edit is
-also mirrored locally so the tab stays consistent when the controller is a stub.
+``/Tree_.../Materials/TwoSided_Material``.  Nothing here parses ``.atree`` or a
+``.T3D``: the controller is asked for the material list, the model catalog and the
+load, and every edit is also mirrored locally so the tab stays consistent when the
+controller is a stub.
 
-The file dialogs are only reached from the browse slots; :meth:`apply_map` and
-:meth:`set_alpha_clip` do the real work, which is what the tests and the CLI
-call so nothing ever blocks on a modal dialog in offscreen runs.
+The parameter widgets are built from ``controller.material_models()``, which is
+dev1's ``PARAM_SPECS`` relayed through the CLI.  A copy of that table here would be
+a second authority, so a session whose controller cannot answer shows no sliders
+rather than invented ones.
+
+The file dialogs are only reached from the browse and load buttons;
+:meth:`apply_map`, :meth:`set_param` and :meth:`load_material_file` do the real
+work, which is what the tests and the CLI call so nothing ever blocks on a modal
+dialog in offscreen runs.
 """
 
 from __future__ import annotations
 
-import json
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout,
-    QLabel, QPushButton, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
+    QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from . import icons, theme
@@ -33,6 +42,9 @@ from . import icons, theme
 DEFAULT_ALPHA_CLIP = 0.333
 #: Accepted extensions in the map pickers, kept narrow on purpose.
 MAP_FILTER = "Textures (*.tga *.png *.TGA *.PNG);;All files (*)"
+#: Unreal exports material instances as ``.T3D``; the case is not reliable, so both
+#: spellings are offered and the parser is the one that has to refuse a bad file.
+MATERIAL_FILTER = "Materials (*.T3D *.t3d);;All files (*)"
 #: Marks a texture name whose head was cut to fit the row; the whole path stays in the
 #: tooltip.  Same marker the status overlay uses, so one glyph means one thing.
 _NAME_ELLIPSIS = "~"
@@ -40,7 +52,8 @@ _NAME_ELLIPSIS = "~"
 BC_KEYS = ("bc", "base", "base_color", "base_color_map")
 NORMAL_KEYS = ("n", "normal", "normal_map")
 
-PRESET_VERSION = 1
+#: The parameter kinds ``PARAM_SPECS`` uses; anything else gets no widget.
+COLOR_KIND = "color"
 
 
 def normalize_kind(kind: str) -> str:
@@ -58,7 +71,7 @@ def describe_kind(kind_key: str) -> str:
 
 
 def sanitize_path(path: str) -> str:
-    """Store paths with forward slashes so presets stay portable and ASCII.
+    """Store paths with forward slashes so they stay portable and ASCII.
 
     Windows backslashes are valid but hostile inside JSON, so they are collapsed
     here; the drive letter and UNC prefix are preserved.
@@ -68,9 +81,9 @@ def sanitize_path(path: str) -> str:
     text = str(path).replace("\\", "/")
     if not _is_ascii(text):
         # Non ASCII paths are rejected rather than silently mangled: the brief
-        # forbids non ASCII in the product, and a mojibake preset is worse than
+        # forbids non ASCII in the product, and a mojibake path is worse than
         # a clear error.
-        raise ValueError("material map path must be ASCII")
+        raise ValueError("material path must be ASCII")
     return text
 
 
@@ -96,6 +109,8 @@ def default_material(index: int, name: Optional[str] = None) -> Dict[str, Any]:
         "normal_map": "",
         "alpha_clip": DEFAULT_ALPHA_CLIP,
         "double_sided": None,
+        "model": "standard",
+        "params": {},
     }
 
 
@@ -112,13 +127,44 @@ def read_double_sided(material: Dict[str, Any]) -> Optional[bool]:
     return None
 
 
+def model_catalog(controller: Any) -> List[Dict[str, Any]]:
+    """The shading models and their parameter specs, asked of the controller.
+
+    One row per model: ``name``, ``label``, ``params`` (a list of
+    ``name``/``label``/``kind``/``default``/``min``/``max``/``step``).  An empty
+    answer means the session has nothing to say about parameters, and the tab then
+    shows no sliders.
+    """
+    getter = getattr(controller, "material_models", None)
+    if not callable(getter):
+        return []
+    try:
+        rows = list(getter() or [])
+    except Exception:
+        return []
+    out: List[Dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        specs = []
+        for spec in row.get("params") or []:
+            if isinstance(spec, dict) and spec.get("name"):
+                specs.append(dict(spec))
+        out.append({
+            "name": str(row.get("name") or ""),
+            "label": str(row.get("label") or row.get("name") or ""),
+            "params": specs,
+        })
+    return out
+
+
 class MaterialEditorTab(QWidget):
     """Editing panel for every material in the loaded asset."""
 
     #: (material index, full parameter dict)
     material_changed = Signal(int, dict)
-    preset_saved = Signal(str)
-    preset_loaded = Signal(str)
+    #: (material index, .T3D path applied)
+    material_loaded = Signal(int, str)
     error = Signal(str)
 
     def __init__(self, controller: Any = None,
@@ -131,6 +177,12 @@ class MaterialEditorTab(QWidget):
         self.change_log: List[Tuple[int, str, Any]] = []
         #: Last rejected map assignment, surfaced in the status bar by the window.
         self.last_map_error = ""
+        #: model name -> parameter specs, refreshed with the material list.
+        self._catalog: List[Dict[str, Any]] = []
+        #: parameter name -> (widgets, spec) for the model on screen now.
+        self._param_widgets: Dict[str, Tuple[List[QWidget], Dict[str, Any]]] = {}
+        #: Guards the rebuild: a re-parented spin box emits valueChanged on its own.
+        self._rebuilding = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(theme.SPACING * 2, theme.SPACING * 2,
@@ -147,10 +199,50 @@ class MaterialEditorTab(QWidget):
         header_row.addWidget(self.material_combo, 1)
         root.addLayout(header_row)
 
+        # One button replaces the old preset pair: a .T3D material instance is the
+        # format an artist actually has, and a viewer-private JSON preset of three
+        # fields was a second thing to keep in sync for no extra capability.
+        # The row is its own container on purpose: the hygiene sweep reads a repeated
+        # word per line, and a "Load Material" button sitting in the same container as
+        # the "Material" row label reads as one line echoing itself.
+        self.load_row_host = QWidget(self)
+        load_row = QHBoxLayout(self.load_row_host)
+        load_row.setContentsMargins(0, 0, 0, 0)
+        load_row.setSpacing(theme.SPACING)
+        self.load_button = QPushButton("Load Material")
+        self.load_button.setToolTip(
+            "Apply a .T3D material instance to the selected material")
+        self.load_button.clicked.connect(self._on_load_material)
+        load_row.addWidget(self.load_button)
+        self.source_label = QLabel("")
+        self.source_label.setProperty("role", "dim")
+        load_row.addWidget(self.source_label, 1)
+        root.addWidget(self.load_row_host)
+
         form = QFormLayout()
         form.setContentsMargins(0, theme.SPACING, 0, theme.SPACING)
         form.setSpacing(theme.SPACING)
         form.setLabelAlignment(Qt.AlignLeft)
+
+        self.model_combo = icons.make_combo(self)
+        self.model_combo.setToolTip("Which shading equations the renderer runs")
+        self.model_combo.currentIndexChanged.connect(self._on_model_selected)
+        form.addRow("Shading Model", self.model_combo)
+
+        # Parameters move with the model, so their rows live in one container that is
+        # thrown away and rebuilt. The height bound keeps Alpha Clip and the shading
+        # switch reachable when a model carries every slider at once.
+        self.params_host = QWidget(self)
+        self.params_layout = QVBoxLayout(self.params_host)
+        self.params_layout.setContentsMargins(0, 0, 0, 0)
+        self.params_layout.setSpacing(theme.SPACING)
+        self.params_scroll = QScrollArea(self)
+        self.params_scroll.setWidget(self.params_host)
+        self.params_scroll.setWidgetResizable(True)
+        self.params_scroll.setFrameShape(QFrame.NoFrame)
+        self.params_scroll.setMinimumHeight(theme.SPACING * 4)
+        self.params_scroll.setMaximumHeight(260)
+        form.addRow("Parameters", self.params_scroll)
 
         self.bc_edit = _path_label(self)
         self.normal_edit = _path_label(self)
@@ -187,17 +279,6 @@ class MaterialEditorTab(QWidget):
         form.addRow("Shading", side)
         root.addLayout(form)
 
-        preset_row = QHBoxLayout()
-        preset_row.setSpacing(theme.SPACING)
-        self.save_preset_button = QPushButton("Save preset")
-        self.load_preset_button = QPushButton("Load preset")
-        self.save_preset_button.clicked.connect(self._on_save_preset)
-        self.load_preset_button.clicked.connect(self._on_load_preset)
-        preset_row.addWidget(self.save_preset_button)
-        preset_row.addWidget(self.load_preset_button)
-        preset_row.addStretch(1)
-        root.addLayout(preset_row)
-
         self.hint = QLabel("No asset loaded - material editing is unavailable.")
         self.hint.setProperty("role", "dim")
         self.hint.setWordWrap(True)
@@ -232,7 +313,8 @@ class MaterialEditorTab(QWidget):
         self.refresh()
 
     def refresh(self) -> List[Dict[str, Any]]:
-        """Reload the material list from the controller."""
+        """Reload the model catalog and the material list from the controller."""
+        self._catalog = model_catalog(self._facade)
         getter = getattr(self._facade, "materials", None)
         raw = list(getter()) if callable(getter) else []
         self._materials = []
@@ -243,6 +325,7 @@ class MaterialEditorTab(QWidget):
             merged.update(data)
             merged["alpha_clip"] = float(merged.get("alpha_clip",
                                                     DEFAULT_ALPHA_CLIP))
+            merged["params"] = dict(merged.get("params") or {})
             self._materials.append(merged)
         self._loading = True
         try:
@@ -267,6 +350,8 @@ class MaterialEditorTab(QWidget):
             self.clip_spin.setValue(DEFAULT_ALPHA_CLIP)
             self.name_label.setText("")
             self.two_sided_label.setText("-")
+            self.source_label.setText("")
+            self._rebuild_params("standard", {})
         return [dict(m) for m in self._materials]
 
     def materials(self) -> List[Dict[str, Any]]:
@@ -349,6 +434,8 @@ class MaterialEditorTab(QWidget):
                                                    DEFAULT_ALPHA_CLIP)))
         self.clip_spin.blockSignals(False)
         self.name_label.setText(str(material.get("name", "")))
+        self._show_source(material)
+        self._show_model(material)
         sided = read_double_sided(material)
         self.two_sided_check.blockSignals(True)
         try:
@@ -370,15 +457,164 @@ class MaterialEditorTab(QWidget):
         finally:
             self.two_sided_check.blockSignals(False)
 
+    def _show_source(self, material: Dict[str, Any]) -> None:
+        """Name the .T3D this row was loaded from, or say that none was."""
+        source = str(material.get("source_material") or "")
+        if not source:
+            self.source_label.setText("")
+            self.source_label.setToolTip("")
+            return
+        unified = source.replace("\\", "/")
+        self.source_label.setText(unified.rsplit("/", 1)[-1])
+        self.source_label.setToolTip(unified)
+
+    def _show_model(self, material: Dict[str, Any]) -> None:
+        model = str(material.get("model") or "standard")
+        self._rebuild_params(model, material.get("params") or {})
+        self.model_combo.blockSignals(True)
+        try:
+            position = self._model_position(model)
+            if position is None:
+                # A model the catalog does not describe still has to be readable: the
+                # row says what it is instead of the combo quietly showing Standard.
+                self.model_combo.addItem(_model_label(model))
+                self.model_combo.setCurrentIndex(self.model_combo.count() - 1)
+            else:
+                self.model_combo.setCurrentIndex(position)
+        finally:
+            self.model_combo.blockSignals(False)
+
+    def _model_position(self, model: str) -> Optional[int]:
+        for position in range(self.model_combo.count()):
+            if self.model_combo.itemData(position) == model:
+                return position
+        return None
+
+    def _rebuild_params(self, model: str, values: Dict[str, Any]) -> None:
+        """Replace the parameter rows with the ones ``model`` declares.
+
+        Every widget is created here and destroyed here, so switching leaves no orphan
+        connected to a handler that would write the old model's parameter names.
+        """
+        self._rebuilding = True
+        try:
+            while self.params_layout.count():
+                slot = self.params_layout.takeAt(0)
+                widget = slot.widget()
+                if widget is not None:
+                    widget.setParent(None)
+                    widget.deleteLater()
+            self._param_widgets = {}
+            specs = self._model_specs(model)
+            self.model_combo.blockSignals(True)
+            try:
+                self.model_combo.clear()
+                for row in self._catalog or [{"name": model, "label": model,
+                                              "params": []}]:
+                    self.model_combo.addItem(_model_label(str(row["name"])),
+                                             str(row["name"]))
+            finally:
+                self.model_combo.blockSignals(False)
+            if not specs:
+                note = QLabel("No parameters for this model")
+                note.setProperty("role", "dim")
+                self.params_layout.addWidget(note)
+            for spec in specs:
+                self._add_param_row(spec, values.get(str(spec.get("name"))))
+        finally:
+            self._rebuilding = False
+
+    def _model_specs(self, model: str) -> List[Dict[str, Any]]:
+        for row in self._catalog:
+            if row["name"] == model:
+                return list(row["params"])
+        return []
+
+    def _add_param_row(self, spec: Dict[str, Any], value: Any) -> None:
+        name = str(spec["name"])
+        label = str(spec.get("label") or name)
+        low = float(spec.get("min", 0.0))
+        high = float(spec.get("max", 1.0))
+        step = float(spec.get("step", 0.01)) or 0.01
+        decimals = 0 if step >= 1.0 else (2 if step >= 0.01 else 3)
+        if str(spec.get("kind")) == COLOR_KIND:
+            row_widget = QWidget(self.params_host)
+            row = QHBoxLayout(row_widget)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(theme.SPACING // 2)
+            spins: List[QDoubleSpinBox] = []
+            components = list(value) if isinstance(value, (list, tuple)) else list(
+                spec.get("default") or [low, low, low])
+            for axis in ("R", "G", "B"):
+                spin = self._make_spin(low, high, step, decimals)
+                spin.setPrefix(axis + " ")
+                index = ("r", "g", "b").index(axis.lower())
+                if index < len(components):
+                    try:
+                        spin.setValue(float(components[index]))
+                    except (TypeError, ValueError):
+                        pass
+                spin.valueChanged.connect(
+                    lambda _value=False, n=name: self._on_color_changed(n))
+                row.addWidget(spin, 1)
+                spins.append(spin)
+            self.params_layout.addWidget(_param_row(label, row_widget))
+            self._param_widgets[name] = (list(spins), spec)
+            return
+        spin = self._make_spin(low, high, step, decimals)
+        fallback = spec.get("default")
+        if value is None:
+            value = fallback
+        try:
+            spin.setValue(float(value))
+        except (TypeError, ValueError):
+            pass
+        spin.valueChanged.connect(lambda _value=False, n=name: self._on_param_changed(n))
+        self.params_layout.addWidget(_param_row(label, spin))
+        self._param_widgets[name] = ([spin], spec)
+
+    def _make_spin(self, low: float, high: float, step: float,
+                   decimals: int) -> QDoubleSpinBox:
+        spin = QDoubleSpinBox(self.params_host)
+        spin.setRange(low, high)
+        spin.setSingleStep(step)
+        spin.setDecimals(decimals)
+        spin.setProperty("role", "param")
+        return spin
+
+    def _on_param_changed(self, name: str) -> None:
+        if self._rebuilding or self._loading or self._current is None:
+            return
+        widgets = self._param_widgets.get(name)
+        if not widgets:
+            return
+        self.set_param(int(self._current), name, float(widgets[0][0].value()))
+
+    def _on_color_changed(self, name: str) -> None:
+        if self._rebuilding or self._loading or self._current is None:
+            return
+        widgets = self._param_widgets.get(name)
+        if not widgets:
+            return
+        value = tuple(float(spin.value()) for spin in widgets[0])
+        self.set_param(int(self._current), name, value)
+
     def _on_two_sided(self, checked: bool) -> None:
         if self._loading or self._current is None:
             return
         self.set_double_sided(int(self._current), bool(checked))
 
+    def _on_model_selected(self, position: int) -> None:
+        if self._loading or self._rebuilding or self._current is None:
+            return
+        model = self.model_combo.itemData(position)
+        if model:
+            self.set_model(int(self._current), str(model))
+
     def _set_enabled(self, enabled: bool) -> None:
         for widget in (self.material_combo, self.bc_edit, self.normal_edit,
-                       self.clip_spin, self.two_sided_check,
-                       self.save_preset_button, self.load_preset_button):
+                       self.clip_spin, self.two_sided_check, self.load_button,
+                       self.model_combo, self.params_scroll):
             widget.setEnabled(bool(enabled))
         if not enabled:
             self.two_sided_check.setChecked(False)
@@ -406,7 +642,6 @@ class MaterialEditorTab(QWidget):
             self.last_map_error = message
             self.error.emit(message)
             return dict(material)
-        previous = material.get(key, "")
         position = self._position_of(index)
         setter = getattr(self._facade, "set_material_map", None)
         if callable(setter):
@@ -488,6 +723,149 @@ class MaterialEditorTab(QWidget):
         material = self.material(index)
         return float(material["alpha_clip"]) if material else DEFAULT_ALPHA_CLIP
 
+    def set_model(self, index: int, model: str) -> Dict[str, Any]:
+        """Switch one row's shading model and re-key the parameter rows.
+
+        The controller answers with the parameters that stand after the switch (dev1
+        carries the shared ones over), so the editor repaints from that reply rather
+        than assuming which names survive.
+        """
+        material = self.material(index)
+        if material is None:
+            raise KeyError("no material {0}".format(index))
+        setter = getattr(self._facade, "set_material_model", None)
+        if callable(setter):
+            try:
+                reply = setter(int(index), str(model)) or {}
+            except Exception as exc:
+                self.error.emit("{0}: {1}".format(type(exc).__name__, exc))
+                self._show_current()
+                return dict(material)
+            material["model"] = str(reply.get("model") or model)
+            if isinstance(reply.get("params"), dict):
+                material["params"] = dict(reply["params"])
+        else:
+            # No controller to ask: the row changes locally and the parameters become
+            # the catalog's defaults, which is what the renderer will read anyway.
+            material["model"] = str(model)
+            material["params"] = dict(
+                (str(spec["name"]), spec.get("default"))
+                for spec in self._model_specs(str(model))
+            )
+        position = self._position_of(index)
+        if position is not None:
+            self._materials[position]["model"] = material["model"]
+            self._materials[position]["params"] = dict(material["params"])
+        self.change_log.append((int(index), "model", material["model"]))
+        if self._current == int(index):
+            self._show_current()
+        self.material_changed.emit(int(index), dict(material))
+        return dict(material)
+
+    def model(self, index: int) -> str:
+        material = self.material(index)
+        return str(material.get("model") or "standard") if material else "standard"
+
+    def set_param(self, index: int, name: str, value: Any) -> Dict[str, Any]:
+        material = self.material(index)
+        if material is None:
+            raise KeyError("no material {0}".format(index))
+        params = dict(material.get("params") or {})
+        stored = value
+        setter = getattr(self._facade, "set_material_param", None)
+        if callable(setter):
+            try:
+                reply = setter(int(index), str(name), value) or {}
+            except Exception as exc:
+                self.error.emit("{0}: {1}".format(type(exc).__name__, exc))
+                self._show_current()
+                return dict(material)
+            # dev1 clamps to the spec range and reports what it kept; a reply without
+            # the value falls back to what was asked, since the setter did accept it.
+            stored = reply.get("value", value) if isinstance(reply, dict) else value
+            if isinstance(reply.get("params"), dict):
+                params = dict(reply["params"])
+        if isinstance(stored, (list, tuple)):
+            stored = tuple(float(component) for component in stored)
+        params[str(name)] = stored
+        material["params"] = params
+        position = self._position_of(index)
+        if position is not None:
+            self._materials[position]["params"] = dict(params)
+        self.change_log.append((int(index), str(name), stored))
+        self.material_changed.emit(int(index), dict(material))
+        return dict(material)
+
+    def param(self, index: int, name: str) -> Any:
+        material = self.material(index)
+        if material is None:
+            return None
+        return (material.get("params") or {}).get(str(name))
+
+    def load_material_file(self, index: int, path: str) -> Dict[str, Any]:
+        """Apply a ``.T3D`` material instance to one row.
+
+        The row is the caller's choice, not the file's, which is dev1's rule for
+        ``MaterialTable.load_material``: the names a ``.T3D`` carries belong to the
+        source scene and say nothing about the baked material list.  Parameters the
+        viewer has no math for are dropped by the loader and listed in the reply.
+        """
+        material = self.material(index)
+        if material is None:
+            raise KeyError("no material {0}".format(index))
+        stored = sanitize_path(path)
+        if not stored:
+            raise ValueError("material path must not be empty")
+        if not os.path.isfile(stored.replace("/", os.sep)):
+            message = "no such material file: {0}".format(stored)
+            self.last_map_error = message
+            self.error.emit(message)
+            return dict(material)
+        setter = getattr(self._facade, "load_material", None)
+        if not callable(setter):
+            message = "this session cannot load .T3D materials"
+            self.last_map_error = message
+            self.error.emit(message)
+            return dict(material)
+        try:
+            reply = setter(int(index), stored) or {}
+        except Exception as exc:
+            self.last_map_error = "{0}: {1}".format(type(exc).__name__, exc)
+            self.error.emit(self.last_map_error)
+            return dict(material)
+        self.last_map_error = ""
+        position = self._position_of(index)
+        # Read the row back from the controller when it can be asked: the loader set
+        # the model, the parameters and possibly two texture paths in one call.
+        getter = getattr(self._facade, "materials", None)
+        fresh: Optional[Dict[str, Any]] = None
+        if callable(getter):
+            try:
+                for row in list(getter() or []):
+                    if int(dict(row or {}).get("index", -1)) == int(index):
+                        fresh = dict(row)
+                        break
+            except Exception:
+                fresh = None
+        if fresh is not None:
+            merged = default_material(int(index), fresh.get("name"))
+            merged.update(fresh)
+            merged["source_material"] = stored
+            merged["params"] = dict(merged.get("params") or {})
+            if position is not None:
+                self._materials[position] = merged
+            material = merged
+        else:
+            material["source_material"] = stored
+            if position is not None:
+                self._materials[position]["source_material"] = stored
+        self.change_log.append((int(index), "load_material", stored))
+        if self._current == int(index):
+            self._show_current()
+        self.material_changed.emit(int(index), dict(material))
+        self.material_loaded.emit(int(index), stored)
+        return dict(reply if isinstance(reply, dict) else {})
+
     def _on_clip_changed(self, value: float) -> None:
         if self._loading or self._current is None:
             return
@@ -511,107 +889,34 @@ class MaterialEditorTab(QWidget):
             return
         self.apply_map(self._current, kind, "")
 
-    # ---------------------------------------------------------------- presets
-    def preset_state(self) -> Dict[str, Any]:
-        return {
-            "version": PRESET_VERSION,
-            "materials": [
-                {
-                    "index": int(m["index"]),
-                    "name": str(m.get("name", "")),
-                    "base_color_map": str(m.get("base_color_map", "")),
-                    "normal_map": str(m.get("normal_map", "")),
-                    "alpha_clip": float(m.get("alpha_clip", DEFAULT_ALPHA_CLIP)),
-                }
-                for m in self._materials
-            ],
-        }
-
-    def apply_preset_state(self, state: Dict[str, Any]) -> int:
-        entries = (state or {}).get("materials") or []
-        applied = 0
-        self._loading = True
-        try:
-            for entry in entries:
-                index = int(entry.get("index", -1))
-                position = self._position_of(index)
-                if position is None:
-                    continue
-                material = dict(self._materials[position])
-                for key in ("base_color_map", "normal_map"):
-                    if key in entry:
-                        material[key] = sanitize_path(str(entry[key]))
-                if "alpha_clip" in entry:
-                    material["alpha_clip"] = max(
-                        0.0, min(1.0, float(entry["alpha_clip"])))
-                self._materials[position] = material
-                for key in ("base_color_map", "normal_map"):
-                    setter_value = material[key]
-                    setter = getattr(self._facade, "set_material_map", None)
-                    if callable(setter) and setter_value:
-                        setter(index, "bc" if key == "base_color_map" else "normal",
-                               setter_value)
-                setter = getattr(self._facade, "set_alpha_clip", None)
-                if callable(setter):
-                    setter(index, material["alpha_clip"])
-                applied += 1
-                self.material_changed.emit(index, dict(material))
-        finally:
-            self._loading = False
-        if self._current is not None:
-            self._show_current()
-        return applied
-
-    def save_preset(self, path: str) -> str:
-        target = sanitize_path(path)
-        if not target:
-            raise ValueError("preset path must not be empty")
-        parent = os.path.dirname(target)
-        if parent and not os.path.isdir(parent):
-            os.makedirs(parent)
-        with open(target, "w", encoding="ascii") as handle:
-            json.dump(self.preset_state(), handle, indent=2,
-                      ensure_ascii=True, sort_keys=True)
-            handle.write("\n")
-        return target
-
-    def load_preset(self, path: str) -> int:
-        target = sanitize_path(path)
-        with open(target, "r", encoding="ascii") as handle:
-            state = json.load(handle)
-        if int(state.get("version", 0)) != PRESET_VERSION:
-            raise ValueError("unsupported preset version")
-        return self.apply_preset_state(state)
-
-    def _on_save_preset(self) -> None:
-        if not self._materials:
+    def _on_load_material(self) -> None:
+        if self._current is None:
             return
-        path = QFileDialog.getSaveFileName(self, "Save material preset",
-                                          _start_dir(".json"),
-                                          "Preset (*.json);;All files (*)")[0]
+        path = QFileDialog.getOpenFileName(self, "Load material", _start_dir(),
+                                          MATERIAL_FILTER)[0]
         if not path:
             return
         try:
-            self.save_preset(path)
-        except (OSError, ValueError) as exc:
+            self.load_material_file(self._current, path)
+        except (ValueError, KeyError) as exc:
             self.error.emit(str(exc))
-            return
-        self.preset_saved.emit(path)
 
-    def _on_load_preset(self) -> None:
-        if not self._materials:
-            return
-        path = QFileDialog.getOpenFileName(self, "Load material preset",
-                                          _start_dir(".json"),
-                                          "Preset (*.json);;All files (*)")[0]
-        if not path:
-            return
-        try:
-            self.load_preset(path)
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
-            self.error.emit(str(exc))
-            return
-        self.preset_loaded.emit(path)
+
+def _model_label(model: str) -> str:
+    return str(model).replace("_", " ").strip().title()
+
+
+def _param_row(label: str, widget: QWidget) -> QWidget:
+    """One parameter row: the spec label beside the control it names."""
+    row = QWidget(widget.parent())
+    layout = QHBoxLayout(row)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(theme.SPACING)
+    text = QLabel(label, row)
+    text.setProperty("role", "dim")
+    layout.addWidget(text, 1)
+    layout.addWidget(widget, 2)
+    return row
 
 
 def _path_label(parent: QWidget) -> QLabel:

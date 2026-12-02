@@ -710,7 +710,7 @@ class CliSessionCase(unittest.TestCase):
     POOL = True
     GPU_GATE = True
     RESET_LINES = (
-        "channel shade",
+        "channel vertex_normal",
         "vertex_color raw",
         "voxel_backend hardware",
         "debug none",
@@ -1365,12 +1365,11 @@ class NewVerbTest(CliSessionCase):
         self.assertIs(written["readback"], True, "the write path reports the value it stored")
         moved = harness.assert_ok(self.send("material list"), "material list")
         self.assertIs(moved["items"][0]["double_sided"], True, "the row must report the new flag")
-        #: ``base_color`` is only selectable with a map bound now (the availability list follows
-        #: the live material table, contract 9.2), so the lit pass claim below is made on a
-        #: channel this session can actually feed, and the map is released afterwards.
+        #: The material channels are offered whatever the table holds, so the map is bound
+        #: only to make the pixels below a shaded two sided pass rather than a flat constant.
         harness.assert_ok(
             self.send("material 0 map bc %s" % _make_map("ds_bc.png", ((240, 40, 40), (40, 240, 40)))),
-            "bind a base colour map so the material channel is real",
+            "bind a base colour map so the material pass has something to sample",
         )
         try:
             harness.assert_ok(self.send("channel base_color"), "double sided is a lit pass claim")
@@ -1378,7 +1377,7 @@ class NewVerbTest(CliSessionCase):
             harness.assert_geometry_drawn(frame["pixels"], 0.002, "double sided frame")
         finally:
             harness.assert_ok(self.send("material 0 clear_map bc"), "release the base colour map")
-            harness.assert_ok(self.send("channel shade"), "leave the session on a channel it can always feed")
+            harness.assert_ok(self.send("channel vertex_normal"), "leave the session on a channel it can always feed")
         harness.assert_ok(self.send("material 0 double_sided off"), "double_sided off")
         back = harness.assert_ok(self.send("material list"), "material list")
         self.assertIs(back["items"][0]["double_sided"], False, "the flag has to switch back")
@@ -1445,9 +1444,9 @@ class PixelEvidenceTest(unittest.TestCase):
         return harness.pixels_of(render_reply(payload), "render"), path
 
     def test_background_gradient_and_geometry(self):
-        pixels, path = self.measure(channel="shade")
+        pixels, path = self.measure(channel="vertex_normal")
         harness.assert_background_gradient(pixels)
-        coverage = harness.assert_geometry_drawn(pixels, self.coverage_floor, "shade frame")
+        coverage = harness.assert_geometry_drawn(pixels, self.coverage_floor, "vertex_normal frame")
         self.assertLess(coverage, 0.95, "a frame that is all geometry is a failed draw")
         array = harness.load_png(path)
         self.assertEqual(array.shape[:2], (64, 64), "the png must carry the requested size")
@@ -1467,28 +1466,33 @@ class PixelEvidenceTest(unittest.TestCase):
             )
 
     def test_repeated_frames_are_deterministic(self):
-        first, _path = self.measure(channel="shade")
-        second, _path = self.measure(channel="shade")
+        first, _path = self.measure(channel="vertex_normal")
+        second, _path = self.measure(channel="vertex_normal")
         harness.assert_frames_match(first, second, "a re-render of the same view")
 
     def test_channels_are_mutually_exclusive(self):
         """Every channel this session can feed paints its own pixels, contract 9.2/9.4.
 
-        Both map channels are bound first on purpose: the availability list follows the live
-        material table now (dev1 finding 1), so with no map assigned this loop would quietly
-        draw two channels fewer than contract 9.2 names, and the mutual exclusion claim would
-        have been made about a shorter list than the one the user asked for.
+        Both maps are bound and the scalars are moved apart first.  The standard defaults
+        put ``roughness`` and ``specular`` on the same byte and ``metallic`` on the same
+        black the model has no subsurface term for, so without that setup the equality
+        check below would be a statement about the fixture rather than the shader.
         """
         bc_map = _make_map("pixel_bc.png", ((240, 40, 40), (40, 240, 40)))
         normal_a = _make_map("pixel_normal_a.png", ((128, 128, 255), (100, 140, 250)))
         normal_b = _make_map("pixel_normal_b.png", ((140, 110, 240), (90, 160, 250)))
         self.controller.set_material_map(0, "bc", bc_map)
         self.controller.set_material_map(0, "normal", normal_a)
+        rows = range(len(self.controller.material_names()))
+        for index in rows:
+            self.controller.set_material_param(index, "roughness", 0.2)
+            self.controller.set_material_param(index, "specular_factor", 0.85)
+            self.controller.set_material_param(index, "metallic", 0.6)
         try:
             available = self.controller.available_channels()
             self.assertGreater(len(available), 3)
-            for name in ("base_color", "detailed_normal"):
-                self.assertIn(name, available, "a bound map has to make its channel feedable: %s" % available)
+            for name in protocol.MATERIAL_CHANNELS:
+                self.assertIn(name, available, "a model output is feedable whatever the maps say: %s" % available)
             seen = {}
             for name in available:
                 seen[name] = self.measure(channel=name)[0]
@@ -1500,37 +1504,47 @@ class PixelEvidenceTest(unittest.TestCase):
                 for right in available[index + 1 :]:
                     if seen[left]["signature"] == seen[right]["signature"]:
                         equal.append(tuple(sorted((left, right))))
-            # shade is the plain albedo pass and detailed_normal degenerates to it while
-            # no normal map is bound, so that single pair may collide; nothing else may.
+            # Decision 11 gives every uv set the same formula, so two sets holding the
+            # same numbers are an honest collision.  ``world_normal`` is not excused the
+            # same way: a normal map is bound, so it has to read differently from the
+            # stored attribute.
+            allowed = set(
+                tuple(sorted((left, right)))
+                for index, left in enumerate(protocol.UV_CHANNELS)
+                for right in protocol.UV_CHANNELS[index + 1 :]
+            )
             self.assertEqual(
-                [pair for pair in equal if pair != ("detailed_normal", "shade")],
+                [pair for pair in equal if pair not in allowed],
                 [],
                 "two channels drew the identical frame",
             )
             coverages = set(round(float(pixels["coverage"]), 6) for pixels in seen.values())
             self.assertEqual(len(coverages), 1, "switching a channel recolours, it must not redraw: %s" % sorted(coverages))
-            mapped_normal = seen["detailed_normal"]
-            plain_shade = seen["shade"]
-            #: The unbound detailed_normal pass is no longer reachable through the protocol
-            #: (the channel is not offered without a map), so the sampling claim is made the
-            #: stronger way: a different bound normal map has to change the pixels.
+            mapped_normal = seen["world_normal"]
+            stored_normal = seen["vertex_normal"]
+            harness.assert_frames_differ(mapped_normal, stored_normal, "a bound normal map against the stored normal")
+            #: The sampling claim is made the stronger way: a different bound normal map
+            #: has to change the pixels, not merely the availability list.
             self.controller.set_material_map(0, "normal", normal_b)
-            swapped_normal, _path = self.measure(channel="detailed_normal")
+            swapped_normal, _path = self.measure(channel="world_normal")
             harness.assert_frames_differ(mapped_normal, swapped_normal, "swapping the bound normal map")
-            harness.assert_frames_differ(mapped_normal, plain_shade, "a normal mapped pass against plain shade")
         finally:
             self.controller.clear_material_map(0, "normal")
             self.controller.clear_material_map(0, "bc")
-            self.controller.set_channel("shade")
+            for index in rows:
+                self.controller.set_material_param(index, "roughness", 0.5)
+                self.controller.set_material_param(index, "specular_factor", 0.5)
+                self.controller.set_material_param(index, "metallic", 0.0)
+            self.controller.set_channel(protocol.DEFAULT_CHANNEL)
 
     def test_alpha_clip_discards_fragments(self):
         """The 0.333 default and higher clip values only ever remove pixels."""
         self.controller.set_material_map(0, "bc", _make_map("pixel_alpha.png", ((240, 40, 40), (40, 240, 40))))
-        #: ``detailed_normal`` is a map channel too, so the second leg of this loop needs its
-        #: own map bound; the availability list will not offer it without one.
+        #: ``world_normal`` is a material channel too, so it clips on the very same alpha;
+        #: the leg is here to prove the discard is not keyed to the channel being shown.
         self.controller.set_material_map(0, "normal", _make_map("clip_normal.png", ((128, 128, 255), (100, 140, 250))))
         try:
-            for channel in ("base_color", "detailed_normal"):
+            for channel in ("base_color", "world_normal"):
                 steps = []
                 for value in (0.01, 0.333, 0.6, 0.9):
                     steps.append((value, self.measure(channel=channel, alpha_clip=value)[0]))
@@ -1558,13 +1572,13 @@ class PixelEvidenceTest(unittest.TestCase):
             self.controller.clear_material_map(0, "normal")
             self.controller.set_alpha_clip(0, 0.333)
 
-    def test_shade_is_not_map_driven(self):
-        """Contract 9.2: shade ignores material maps and the alpha clip."""
-        plain, _path = self.measure(channel="shade", alpha_clip=0.01)
-        self.controller.set_material_map(0, "bc", _make_map("shade_bc.png", ((240, 40, 40), (40, 240, 40))))
+    def test_attribute_channels_are_not_map_driven(self):
+        """Contract 9.2: a vertex channel ignores material maps and the alpha clip."""
+        plain, _path = self.measure(channel="vertex_normal", alpha_clip=0.01)
+        self.controller.set_material_map(0, "bc", _make_map("normal_bc.png", ((240, 40, 40), (40, 240, 40))))
         try:
-            clipped, _path = self.measure(channel="shade", alpha_clip=0.6)
-            mapped, _path = self.measure(channel="shade", alpha_clip=0.01)
+            clipped, _path = self.measure(channel="vertex_normal", alpha_clip=0.6)
+            mapped, _path = self.measure(channel="vertex_normal", alpha_clip=0.01)
         finally:
             self.controller.clear_material_map(0, "bc")
             self.controller.set_alpha_clip(0, 0.333)
@@ -1572,21 +1586,20 @@ class PixelEvidenceTest(unittest.TestCase):
             harness.skip_blocked(
                 "dev2",
                 "9.2",
-                "shade reacts to the bound material map although contract 9.2 keeps it map free: coverage "
+                "vertex_normal reacts to the bound material map although contract 9.2 keeps it map free: coverage "
                 "%.5f -> %.5f at alpha_clip 0.6, signature %s -> %s with a base colour map"
                 % (plain["coverage"], clipped["coverage"], str(plain["signature"])[:8], str(mapped["signature"])[:8]),
             )
-        harness.assert_frames_match(plain, clipped, "shade against the alpha clip")
-        harness.assert_frames_match(plain, mapped, "shade against a base colour map")
+        harness.assert_frames_match(plain, clipped, "vertex_normal against the alpha clip")
+        harness.assert_frames_match(plain, mapped, "vertex_normal against a base colour map")
 
     def test_material_maps_sample_into_the_colour_channels(self):
         """The bound base colour map decides the foreground palette (contract 9.2/9.5).
 
-        The original form compared a no-map draw with a mapped one.  That baseline no longer
-        exists through the protocol: ``base_color`` is not offered while the table holds no
-        base colour map (dev1 finding 1), so the claim is made on two different maps instead,
-        which proves the same thing and proves it about the pixels rather than about a channel
-        the viewer refuses to select.
+        The original form could only compare two maps: ``base_color`` was not offered
+        while the table held no base colour map (dev1 finding 1).  Requirement 3.2 made
+        the channel unconditional, so the no-map frame is reachable again and the case
+        ends on it.
         """
         first_map = _make_map("sample_bc.png", ((240, 40, 40), (40, 240, 40)))
         second_map = _make_map("sample_bc_alt.png", ((40, 60, 220), (220, 200, 40)))
@@ -1603,13 +1616,14 @@ class PixelEvidenceTest(unittest.TestCase):
         harness.assert_frames_differ(with_map, other_map, "a different base colour map")
         new_bins = set(other_map["foreground_histogram"]) - set(with_map["foreground_histogram"])
         self.assertTrue(new_bins, "the second map introduced no foreground colour the first never had")
-        #: and the channel really does come and go with the table, which is the availability
-        #: half of the same claim (contract 4.5 of the user list).
-        self.assertNotIn(
-            "base_color",
-            self.controller.available_channels(),
-            "clearing the last base colour map has to take the channel out of the list",
-        )
+        #: Clearing the last map moves the table, not the menu: the channel is still
+        #: offered and still paints, it just reads the material constant now.
+        row = [item for item in self.controller.materials() if item["index"] == 0][0]
+        self.assertEqual(row["base_color_map"].replace("\\", "/"), "", row)
+        self.assertIn("base_color", self.controller.available_channels(), "the channel outlives its map")
+        unmapped, _path = self.measure(channel="base_color", alpha_clip=0.01)
+        harness.assert_geometry_drawn(unmapped, self.coverage_floor, "unmapped base colour frame")
+        harness.assert_frames_differ(unmapped, other_map, "clearing the map left the pixels sampled")
 
     def test_vertex_color_modes_are_visible_on_screen(self):
         raw, _path = self.measure(channel="vertex_color", vertex_color="raw")
@@ -1620,10 +1634,10 @@ class PixelEvidenceTest(unittest.TestCase):
 
     def test_hardware_backend_draws_real_pixels(self):
         """The default backend is hardware, and its frame is the silhouette reference."""
-        pixels, left = self.measure(channel="shade", size=96, name="voxel_hardware.png")
+        pixels, left = self.measure(channel="vertex_normal", size=96, name="voxel_hardware.png")
         harness.assert_geometry_drawn(pixels, self.coverage_floor, "hardware frame")
         harness.assert_background_gradient(pixels)
-        again, right = self.measure(channel="shade", size=96, name="voxel_hardware_again.png")
+        again, right = self.measure(channel="vertex_normal", size=96, name="voxel_hardware_again.png")
         measured = harness.compare_frames(left, right)
         harness.assert_silhouette_close(measured, "hardware rendered twice")
         self.assertEqual(measured["coverage_left"], measured["coverage_right"], "the same backend must not drift")
@@ -1649,12 +1663,12 @@ class PixelEvidenceTest(unittest.TestCase):
         try:
             self.controller.set_selection(selection)
             self.controller.drive_camera("fit", [])
-            reference, left = self.measure(channel="shade", size=96, name="silhouette_hardware.png")
+            reference, left = self.measure(channel="vertex_normal", size=96, name="silhouette_hardware.png")
             harness.assert_geometry_drawn(reference, self.coverage_floor, "hardware silhouette frame")
             switched = self.controller.set_voxel_backend("compute")
             self.assertTrue(switched["applied"], "the bound %s refused the compute backend" % bound)
             self.assertEqual(switched["renderer"], bound, "the reply names another renderer than the one bound")
-            _again, right = self.measure(channel="shade", size=96, name="silhouette_compute.png")
+            _again, right = self.measure(channel="vertex_normal", size=96, name="silhouette_compute.png")
             self.assertEqual(
                 self.controller.renderer.voxel_backend(),
                 "compute",
@@ -1694,7 +1708,7 @@ class PixelEvidenceTest(unittest.TestCase):
             self.controller.set_selection(selection)
             self.controller.drive_camera("fit", [])
             self.assertFalse(any(self.controller.debug_state().values()), "the overlay must start off")
-            plain, _path = self.measure(channel="shade", name="overlay_plain.png")
+            plain, _path = self.measure(channel="vertex_normal", name="overlay_plain.png")
             for layer in DEBUG_LAYERS:
                 reply = self.controller.apply_debug_layers(layer, True)
                 self.assertTrue(reply["applied"], "the bound %s refused layer %s" % (bound, layer))
@@ -1706,14 +1720,14 @@ class PixelEvidenceTest(unittest.TestCase):
                     reply["wired"]["selection"],
                     "contract 10.3: enabling %s has to hand the selection to the overlay" % layer,
                 )
-                pixels = self.measure(channel="shade", name="overlay_%s.png" % layer)[0]
+                pixels = self.measure(channel="vertex_normal", name="overlay_%s.png" % layer)[0]
                 self.controller.apply_debug_layers("none", False)
                 harness.assert_geometry_drawn(pixels, self.coverage_floor, "debug layer %s" % layer)
                 harness.assert_frames_differ(plain, pixels, "debug layer %s" % layer)
             all_on = self.controller.apply_debug_layers("all", True)
-            every = self.measure(channel="shade", name="overlay_all.png")[0]
+            every = self.measure(channel="vertex_normal", name="overlay_all.png")[0]
             self.controller.apply_debug_layers("none", False)
-            restored = self.measure(channel="shade", name="overlay_none.png")[0]
+            restored = self.measure(channel="vertex_normal", name="overlay_none.png")[0]
             self.assertTrue(all(all_on["state"].values()), "debug all has to switch every layer on")
             harness.assert_frames_differ(plain, every, "debug all")
             harness.assert_frames_match(plain, restored, "debug none restores the plain frame")
@@ -1724,7 +1738,7 @@ class PixelEvidenceTest(unittest.TestCase):
 
     def test_the_gpu_report_reaches_the_cli(self):
         """No fallback frame is possible: the adapter is the machine's own."""
-        _pixels, _path = self.measure(channel="shade")
+        _pixels, _path = self.measure(channel="vertex_normal")
         metrics = self.controller.describe()["metrics"]
         self.assertTrue(metrics["adapter"], "the adapter name must reach describe()")
         self.assertIn(metrics["gpu_backend"], ("Vulkan", "D3D12", "Metal", "OpenGL"))
@@ -1883,52 +1897,46 @@ class RealAssetTest(unittest.TestCase):
             available = data["available"]
             self.assertNotIn("vertex_tangent", available, "D stores no tangents")
             self.assertNotIn("vertex_color", available, "D stores no vertex colors")
-            #: The user list 4.5 spells the map channels "Base Color (if a BC map is set)" and
-            #: "Detailed Normal (if an N map is set)".  A baked asset carries material names but
-            #: no resolved texture path, so both have to be absent with a reason that names the
-            #: missing map (dev1 finding 1: the table was never handed to the channel authority).
-            for name, slot in (("base_color", "base color"), ("detailed_normal", "normal")):
-                self.assertNotIn(name, available, "asset D binds no %s map" % slot)
+            #: Requirement 3.2 retired the "if a map is set" rule for the material group:
+            #: those six entries are shading model outputs, so an asset that resolves no
+            #: texture path at all still has to offer every one of them, available, with an
+            #: empty reason, and feedable.  What a missing map decides is the picture, not
+            #: the menu.
+            for name in protocol.MATERIAL_CHANNELS:
+                self.assertIn(name, available, "asset D binds no map and still shades %s" % name)
                 row = [item for item in data["catalog"] if item["name"] == name]
                 self.assertEqual(len(row), 1, "the catalog has to answer for %s: %s" % (name, data["catalog"]))
-                self.assertFalse(row[0]["available"], row[0])
-                self.assertIn(slot, row[0]["reason"], "the reason has to name the map that is missing: %r" % row[0])
-                self.assertNotEqual(row[0]["reason"], "", row[0])
-                err = harness.assert_failed(proc.send("channel %s" % name), "not available", "channel refusal")
-                self.assertIn(name, err, err)
-                self.assertIn(slot, err, "the refusal repeats the catalog reason: %s" % err)
+                self.assertTrue(row[0]["available"], row[0])
+                self.assertEqual(row[0]["group"], "material", row[0])
+                self.assertEqual(row[0]["reason"], "", row[0])
+                self.assertEqual(
+                    harness.assert_ok(proc.send("channel %s" % name), name)["channel"], name
+                )
             for name in ("vertex_tangent", "uv1"):
                 err = harness.assert_failed(proc.send("channel %s" % name), "not available", "channel")
                 self.assertIn(name, err)
-            #: Set / clear, across the JSON protocol: the map channels appear with the table and
-            #: disappear without it, and one map never unlocks the other channel.
+            #: Set / clear, across the JSON protocol: the list no longer moves when a map
+            #: arrives or leaves, and the table reports which map a row really holds.
             bc = _make_map("asset_bc.png", ((240, 40, 40), (40, 240, 40)))
             normal = _make_map("asset_normal.png", ((128, 128, 255), (100, 140, 250)))
             harness.assert_ok(proc.send("material 0 map bc %s" % bc), "bind a base colour map")
             bound = harness.assert_ok(proc.send("channel"), "channel read with a base colour map")
-            self.assertIn("base_color", bound["available"], bound)
-            self.assertNotIn("detailed_normal", bound["available"], "a base colour map may not unlock the normal pass")
-            row = [item for item in bound["catalog"] if item["name"] == "base_color"][0]
-            self.assertTrue(row["available"], row)
-            self.assertEqual(row["reason"], "", "an available channel has no reason to give: %r" % row)
-            self.assertEqual(harness.assert_ok(proc.send("channel base_color"), "base_color")["channel"], "base_color")
-            harness.assert_ok(proc.send("material 0 clear_map bc"), "clear the base colour map")
-            cleared = harness.assert_ok(proc.send("channel"), "channel read after the clear")
-            self.assertNotIn("base_color", cleared["available"], "the channel has to go with its map")
-            harness.assert_failed(proc.send("channel base_color"), "not available", "channel after clearing")
+            self.assertEqual(bound["available"], available, "a bound map changed the channel list")
             harness.assert_ok(proc.send("material 0 map normal %s" % normal), "bind a normal map")
-            normal_bound = harness.assert_ok(proc.send("channel"), "channel read with a normal map")
-            self.assertIn("detailed_normal", normal_bound["available"], normal_bound)
-            self.assertNotIn("base_color", normal_bound["available"], normal_bound)
-            self.assertEqual(
-                harness.assert_ok(proc.send("channel detailed_normal"), "detailed_normal")["channel"],
-                "detailed_normal",
-            )
+            both = harness.assert_ok(proc.send("channel"), "channel read with both maps bound")
+            self.assertEqual(both["available"], available, "a bound map changed the channel list")
+            rows = harness.assert_ok(proc.send("material list"), "material list with both maps")["items"]
+            forward = lambda value: str(value).replace("\\", "/")  # noqa: E731
+            self.assertEqual(forward(rows[0]["base_color_map"]), forward(bc), rows[0])
+            self.assertEqual(forward(rows[0]["normal_map"]), forward(normal), rows[0])
+            harness.assert_ok(proc.send("material 0 clear_map bc"), "clear the base colour map")
             harness.assert_ok(proc.send("material 0 clear_map normal"), "clear the normal map")
-            both_cleared = harness.assert_ok(proc.send("channel"), "channel read with no map bound")
-            for name in ("base_color", "detailed_normal"):
-                self.assertNotIn(name, both_cleared["available"], both_cleared)
-            harness.assert_ok(proc.send("channel shade"), "leave the session on a channel it can always feed")
+            cleared = harness.assert_ok(proc.send("channel"), "channel read after the clears")
+            self.assertEqual(cleared["available"], available, "clearing a map changed the channel list")
+            cleared_rows = harness.assert_ok(proc.send("material list"), "material list after the clears")["items"]
+            self.assertEqual(cleared_rows[0]["base_color_map"].replace("\\", "/"), "", cleared_rows[0])
+            self.assertEqual(cleared_rows[0]["normal_map"].replace("\\", "/"), "", cleared_rows[0])
+            harness.assert_ok(proc.send("channel vertex_normal"), "leave the session on the default channel")
 
     def test_axis_and_transform_convention(self):
         import numpy as np
@@ -2181,7 +2189,7 @@ class ControllerBehaviourTest(unittest.TestCase):
         self.controller.load(self.path)
         self.controller.set_selection([2, 3])
         self.controller.choose(2, 0)
-        self.controller.set_channel("shade")
+        self.controller.set_channel(protocol.DEFAULT_CHANNEL)
         self.controller.drive_camera("fit", [])
         self.controller.new_tab("viewport", "v2")
         self.controller.set_layout("grid")
@@ -2319,7 +2327,8 @@ class ControllerBehaviourTest(unittest.TestCase):
             self.assertEqual(data.get("channel"), "base_color", data.get("channel"))
             self.assertIn("base_color", self.controller.available_channels(), "the map is still assigned")
             self.assertTrue(os.path.isfile(png), "a frame was really drawn")
-            self.assertEqual(self.controller.available_channels().count("detailed_normal"), 0)
+            row = [item for item in self.controller.materials() if item["index"] == 0][0]
+            self.assertFalse(row["normal_map"], "a base colour map may not claim a normal map")
         finally:
             self.controller.clear_material_map(0, "bc")
             if os.path.isfile(path):
@@ -2570,7 +2579,7 @@ class ControllerBehaviourTest(unittest.TestCase):
             absent = sorted(name for name in CONTROLLER_FACADE_NAMES if not callable(getattr(quiet, name, None)))
             self.assertEqual(absent, [], "the section 10.2 accessors %s are missing" % ", ".join(absent))
             # the accessors have to answer, not just exist: the UI reads them for menus
-            self.assertEqual(quiet.channel(), "shade", "the session starts on the shade channel")
+            self.assertEqual(quiet.channel(), protocol.DEFAULT_CHANNEL, "the session starts on the default channel")
             self.assertEqual(quiet.voxel_backend(), "hardware", "hardware is the contract default backend")
             self.assertEqual(sorted(quiet.color_modes()), sorted(protocol.COLOR_MODES))
             self.assertEqual(sorted(quiet.debug_layers()), sorted(protocol.DEBUG_LAYERS))

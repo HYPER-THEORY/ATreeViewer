@@ -60,8 +60,8 @@ from PySide6.QtWidgets import (
 from . import icons, status_text, theme
 from .facade import (
     FallbackOrbitCamera, box_numbers, camera_frame_box, default_available_channels,
-    facade_attempt, facade_call, facade_probe, facade_value, focus_camera, frame_ms,
-    frame_pixels, warmup_is_running, warmup_state_reader,
+    default_channel_name, facade_attempt, facade_call, facade_probe, facade_value,
+    focus_camera, frame_ms, frame_pixels, warmup_is_running, warmup_state_reader,
 )
 from .status_overlay import StatusOverlay, MARGIN
 
@@ -185,8 +185,8 @@ class ViewportTab(QWidget):
         # Teardown bookkeeping for the CONTRACT 9.2 detach ordering test.
         self._released: List[str] = []
         self._items: List[Tuple[int, int, str]] = []
-        self._channels: List[str] = ["shade"]
-        self._channel = "shade"
+        self._channels: List[str] = [default_channel_name()]
+        self._channel = default_channel_name()
         self._frame_count = 0
         self._last_ms = 0.0
         # Normalized view of the last frame reply: milliseconds plus whatever
@@ -1916,7 +1916,7 @@ class ViewportTab(QWidget):
 
     # ------------------------------------------------------------- channels
     def set_available_channels(self, names: Sequence[str]) -> None:
-        self._channels = list(names) or ["shade"]
+        self._channels = list(names) or [default_channel_name()]
         if self._channel not in self._channels:
             self._channel = self._channels[0]
         self._sync_combo()
@@ -1992,7 +1992,7 @@ class ViewportTab(QWidget):
         the menu offers has to be one the renderer accepts.  Overriding it with the
         flag table is what turned five controller channels into the three the asset
         summary could infer, so the menu silently lost ``base_color`` and
-        ``detailed_normal``.
+        ``world_normal``.
         """
         if self._channels_from_controller:
             return self.available_channels()

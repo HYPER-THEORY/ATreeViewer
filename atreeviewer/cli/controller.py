@@ -83,6 +83,7 @@ _COLLABORATORS: Tuple[Tuple[str, str, str, str], ...] = (
     ("resource", "atreeviewer.core.resource", "AtreeResource", "dev1"),
     ("camera", "atreeviewer.core.camera", "OrbitCamera", "dev1"),
     ("materials", "atreeviewer.core.materials", "MaterialTable", "dev1"),
+    ("t3d", "atreeviewer.core.t3d", "load_material_file", "dev1"),
     ("channels", "atreeviewer.render.channels", "available_channels", "dev2"),
     ("camera_util", "atreeviewer.render.camera_util", "perspective", "dev2"),
     ("device", "atreeviewer.render.device", "get_device", "dev2"),
@@ -286,7 +287,7 @@ class HeadlessController(object):
         self._hidden: set = set()
         #: node -> parent node (-1 for a root), derived once per asset for the cascade.
         self._parent_of: Optional[List[int]] = None
-        self._channel: str = "shade"
+        self._channel: str = self._default_channel()
         self._vertex_color_mode: str = "raw"
         self._voxel_backend: str = "hardware"
         self._debug_layers: Dict[str, bool] = {}
@@ -317,6 +318,7 @@ class HeadlessController(object):
 
         # bookkeeping -------------------------------------------------------
         self._materials: Optional[Any] = None
+        self._material_sources: Dict[int, str] = {}
         self._listeners: List[Callable[[str, Dict[str, Any]], None]] = []
         self._selection_listeners: List[Callable[[List[int]], None]] = []
         self._next_tab = 0
@@ -570,10 +572,14 @@ class HeadlessController(object):
         self._hidden = set()
         self._parent_of = None
         self._materials = table
+        #: Row -> .T3D path, so the editor can say which file a row came from.  The
+        #: material table itself holds no provenance: dev1's MaterialParams stores the
+        #: values a .T3D carried, not where they came from.
+        self._material_sources: Dict[int, str] = {}
         self._reset_camera(resource)
         available = self.available_channels()
         if self._channel not in available:
-            self._channel = available[0] if available else "shade"
+            self._channel = available[0] if available else self._default_channel()
         self._reset_tabs()
         self._last_frame = {}
         self._uploaded = {}
@@ -1436,6 +1442,17 @@ class HeadlessController(object):
 
     # -- channels ----------------------------------------------------------------
 
+    def _default_channel(self) -> str:
+        """The channel a session starts on, taken from dev2's catalog.
+
+        Contract 9.2 names it and the CLI has the same answer in
+        :data:`protocol.DEFAULT_CHANNEL`; the protocol value is the fallback only for
+        a session that has no render layer to ask.
+        """
+        module = _optional("channels")
+        name = getattr(module, "DEFAULT_CHANNEL", None) if module is not None else None
+        return str(name) if name in protocol.CHANNELS else protocol.DEFAULT_CHANNEL
+
     def channel_source(self, table: Any = None) -> Any:
         """The object handed to dev2's channel authority (contract 9.2, dev1 finding 1).
 
@@ -1443,9 +1460,10 @@ class HeadlessController(object):
         looks for ``materials`` / ``material_table`` / ``viewer_materials`` on it, and only
         then can ``map_presence`` say whether a base color or normal map is actually
         assigned.  dev1's ``AtreeResource`` exposes none of those names, so passing the
-        resource alone kept ``known`` false forever and ``base_color`` / ``detailed_normal``
-        stayed listed on an asset with no textures at all.  The controller owns the live
-        table, so it wraps the resource here instead of asking either sibling to change:
+        resource alone kept ``known`` false forever, so an asset with no textures at all was
+        reported exactly like one whose maps were simply not reachable.  The controller owns
+        the live table, so it wraps the resource here instead of asking either sibling to
+        change:
         every other attribute, including ``is_voxel_cluster`` and
         ``material_ids_of_cluster``, is forwarded untouched, which keeps the per cluster
         answer dev2 computes correct as well.
@@ -1494,36 +1512,29 @@ class HeadlessController(object):
         if cluster is not None:
             self.last_error = "available_channels: the cluster %d filter needs atreeviewer.render.channels" % int(cluster)
         flags = self.summary()
-        names = ["shade", "vertex_normal"]
+        names = list(protocol.UNCONDITIONAL_CHANNELS)
         if flags.get("has_tangents"):
             names.append("vertex_tangent")
         if flags.get("has_vertex_colors"):
             names.append("vertex_color")
         for index in range(int(flags.get("num_tex_coords", 0) or 0)):
             names.append("uv%d" % index)
-        names.extend(self._map_channels(flags))
+        names.extend(self._material_channels())
         return [name for name in protocol.CHANNELS if name in names]
 
-    def _map_channels(self, flags: Dict[str, Any]) -> List[str]:
-        """Map channels the live material table can actually feed.
+    def _material_channels(self) -> List[str]:
+        """The evaluated material channels, in catalog order.
 
-        The fallback path (no dev2 module) has to answer the same question dev2 answers,
-        otherwise the CLI would promise ``base_color`` on a table with no textures.  With
-        no table at all both stay listed: contract section 5 degrades a missing map to the
-        constant color instead of removing the channel.
+        They are listed whether or not a map is bound: contract section 5 degrades a
+        missing map to the constant color rather than hiding the channel, and the same
+        answer has to come back when dev2's module is absent, or the CLI would promise
+        a narrower list than the viewport shows.
         """
-        if self._materials is None:
-            return ["base_color", "detailed_normal"]
-        pairs = (("base_color", "base_color_map"), ("detailed_normal", "normal_map"))
-        out = []
-        for name, key in pairs:
-            try:
-                rows = self.materials()
-            except Exception:
-                rows = []
-            if any(str(row.get(key) or "") for row in rows):
-                out.append(name)
-        return out
+        module = _optional("channels")
+        names = getattr(module, "MATERIAL_CHANNELS", None) if module is not None else None
+        if names:
+            return [str(name) for name in names]
+        return list(protocol.MATERIAL_CHANNELS)
 
     def channel_catalog(self) -> List[Dict[str, Any]]:
         """Per channel availability with the reason a channel is missing."""
@@ -1561,20 +1572,16 @@ class HeadlessController(object):
             return "the asset carries no tangents"
         if name == "vertex_color" and not flags.get("has_vertex_colors"):
             return "the asset carries no vertex colors"
-        if name in ("base_color", "detailed_normal"):
-            slot = "base_color_map" if name == "base_color" else "normal_map"
-            if self._materials is None:
-                return "no material table was built, so the map is unknown"
-            return "no material has a %s assigned, set one with 'material <i> map %s <path>'" % (
-                slot.replace("_", " "),
-                "bc" if name == "base_color" else "normal",
-            )
         if name.startswith("uv"):
             try:
                 wanted = int(name[2:])
             except ValueError:
                 return "malformed uv channel name"
             return "the asset has %s UV set(s)" % flags.get("num_tex_coords", 0)
+        if name in self._material_channels():
+            # Every material channel is always listed; a refusal here means the name
+            # asked for is not one of them.
+            return "the asset has no material table" if self._materials is None else ""
         return "the asset lacks the attribute"
 
     # -- vertex color, voxel backend and debug overlay ----------------------------
@@ -2079,6 +2086,12 @@ class HeadlessController(object):
                     "normal_map": params.get("normal_map_path") or "",
                     "alpha_clip": float(params.get("alpha_clip", _material_rule("DEFAULT_ALPHA_CLIP"))),
                     "double_sided": self._double_sided_of(index, params),
+                    #: The shading model and its parameters, the same spelling
+                    #: ``MaterialParams.to_dict`` uses, so the editor and the CLI read
+                    #: one shape.
+                    "model": str(params.get("model") or "standard"),
+                    "params": dict(params.get("params") or {}),
+                    "source_material": self._material_sources.get(index, ""),
                     "used_by_voxels": bool((mask >> index) & 1),
                 }
             )
@@ -2226,6 +2239,201 @@ class HeadlessController(object):
             "applied": readback is not None and bool(readback) == bool(enabled),
             "pending": self.renderer is None,
             "renderer": self._bound_renderer_name(),
+        }
+        self.notify("material", payload)
+        return payload
+
+    # -- shading model, parameters and .T3D materials -------------------------------
+
+    def material_models(self) -> List[Dict[str, Any]]:
+        """Every shading model with the parameters it exposes.
+
+        The editor builds its sliders from this rather than from a copy of
+        ``PARAM_SPECS``, so a parameter added in dev1's table reaches the UI without a
+        second edit and the CLI cannot advertise a slider the renderer ignores.
+        """
+        module = _optional("materials")
+        if module is None:
+            return []
+        color_kind = str(getattr(module, "COLOR", "color"))
+        rows: List[Dict[str, Any]] = []
+        for model in _as_list(getattr(module, "MODELS", ())):
+            specs: List[Dict[str, Any]] = []
+            try:
+                declared = module.model_params(model)
+            except Exception:
+                declared = []
+            for spec in declared:
+                default = spec.default
+                if spec.kind == color_kind:
+                    default = [float(component) for component in default]
+                else:
+                    default = float(default)
+                specs.append({
+                    "name": str(spec.name),
+                    "label": str(spec.label),
+                    "kind": str(spec.kind),
+                    "default": default,
+                    "min": float(spec.minimum),
+                    "max": float(spec.maximum),
+                    "step": float(spec.step),
+                })
+            rows.append({
+                "name": str(model),
+                "label": str(getattr(module, "MODEL_LABELS", {}).get(model, model)),
+                "double_sided": getattr(module, "MODEL_DOUBLE_SIDED", {}).get(model),
+                "params": specs,
+            })
+        return rows
+
+    def set_material_model(self, index: int, model: str) -> Dict[str, Any]:
+        row = self._material_row(index)
+        table = self._materials
+        setter = getattr(table, "set_model", None) if table is not None else None
+        if not callable(setter):
+            raise CommandError(
+                "the shading model is not editable: %s has no set_model (owner dev1)"
+                % (type(table).__name__ if table is not None else "no material table")
+            )
+        try:
+            applied = setter(int(index), str(model))
+        except Exception as exc:
+            raise CommandError("MaterialTable.set_model: %s" % self._one_line(exc))
+        self._invalidate_frame()
+        payload = {"index": row["index"], "name": row["name"], "model": str(applied),
+                   "params": dict(self._material_params(index))}
+        self.notify("material", payload)
+        return payload
+
+    def _material_params(self, index: int) -> Dict[str, Any]:
+        if self._materials is None:
+            return {}
+        try:
+            return dict(self._materials.params(int(index)).params)
+        except Exception:
+            return {}
+
+    def _param_spec(self, name: str) -> Any:
+        module = _optional("materials")
+        specs = getattr(module, "PARAM_SPEC", None) if module is not None else None
+        spec = specs.get(name) if isinstance(specs, dict) else None
+        if spec is None:
+            known = ", ".join(sorted(specs)) if isinstance(specs, dict) else ""
+            raise CommandError(
+                "unknown material parameter '%s'%s" % (name, ", expected: " + known if known else "")
+            )
+        return spec
+
+    def set_material_param(self, index: int, name: str, values: Any) -> Dict[str, Any]:
+        row = self._material_row(index)
+        spec = self._param_spec(name)
+        # The command line hands over tokens, the UI hands over numbers.  Both are
+        # read the same way here so neither caller has to know which one exists.
+        if isinstance(values, (str, bytes, int, float)):
+            values = [values]
+        tokens = [str(token) for token in _as_list(values)]
+        color_kind = str(getattr(_optional("materials"), "COLOR", "color"))
+        if spec.kind == color_kind:
+            if len(tokens) not in (3, 4):
+                raise CommandError(
+                    "%s needs three numbers r g b, got %d" % (name, len(tokens))
+                )
+            value: Any = []
+            for token in tokens[:3]:
+                try:
+                    value.append(float(token))
+                except ValueError:
+                    raise CommandError("%s needs a number, got '%s'" % (name, token))
+        else:
+            if len(tokens) != 1:
+                raise CommandError("%s needs one number, got %d" % (name, len(tokens)))
+            try:
+                value = float(tokens[0])
+            except ValueError:
+                raise CommandError("%s needs a number, got '%s'" % (name, tokens[0]))
+        setter = getattr(self._materials, "set_param", None) if self._materials is not None else None
+        if not callable(setter):
+            raise CommandError(
+                "material parameters are not editable: %s has no set_param (owner dev1)"
+                % (type(self._materials).__name__ if self._materials is not None else "no material table")
+            )
+        try:
+            stored = setter(int(index), str(spec.name), value)
+        except Exception as exc:
+            raise CommandError("MaterialTable.set_param: %s" % self._one_line(exc))
+        self._invalidate_frame()
+        payload = {"index": row["index"], "name": row["name"], "param": str(spec.name),
+                   "label": str(spec.label), "value": stored,
+                   "params": dict(self._material_params(index))}
+        self.notify("material", payload)
+        return payload
+
+    def reset_material(self, index: int) -> Dict[str, Any]:
+        row = self._material_row(index)
+        setter = getattr(self._materials, "reset_params", None) if self._materials is not None else None
+        if not callable(setter):
+            raise CommandError("no material table can reset parameters, load an asset first")
+        try:
+            params = dict(setter(int(index)))
+        except Exception as exc:
+            raise CommandError("MaterialTable.reset_params: %s" % self._one_line(exc))
+        self._invalidate_frame()
+        payload = {"index": row["index"], "name": row["name"], "params": params}
+        self.notify("material", payload)
+        return payload
+
+    def load_material(self, index: int, path: str) -> Dict[str, Any]:
+        """Apply one ``.T3D`` material instance to one row.
+
+        The row is the caller's choice, not the file's: the names a ``.T3D`` carries
+        belong to the source scene and have no reliable correspondence to the material
+        names baked into an ``.atree``.  Parameters the viewer has no math for are
+        dropped and listed in ``ignored`` of the reply, which is the only place the
+        loss becomes visible.
+        """
+        row = self._material_row(index)
+        if not path:
+            raise CommandError("material load needs a .T3D path")
+        resolved = os.path.abspath(path)
+        if not os.path.isfile(resolved):
+            raise CommandError("no such material file: %s" % resolved.replace("\\", "/"))
+        module = _optional("t3d")
+        if module is None:
+            raise CommandError(
+                "atreeviewer.core.t3d is not available, so .T3D materials cannot be read (owner dev1)"
+            )
+        roots: List[str] = []
+        if self.path:
+            roots.append(os.path.dirname(os.path.abspath(self.path)))
+        try:
+            material = module.load_material_file(resolved, roots)
+        except Exception as exc:
+            raise CommandError("cannot read material file: %s" % self._one_line(exc))
+        setter = getattr(self._materials, "load_material", None) if self._materials is not None else None
+        if not callable(setter):
+            raise CommandError(
+                "the material table cannot take a .T3D: %s has no load_material (owner dev1)"
+                % (type(self._materials).__name__ if self._materials is not None else "no material table")
+            )
+        try:
+            applied = dict(setter(int(index), material) or {})
+        except Exception as exc:
+            raise CommandError("MaterialTable.load_material: %s" % self._one_line(exc))
+        self._invalidate_frame()
+        self._material_sources[int(index)] = resolved.replace("\\", "/")
+        payload = {
+            "index": row["index"],
+            "name": row["name"],
+            "source": resolved.replace("\\", "/"),
+            "material": str(getattr(material, "name", "") or ""),
+            "model": str(getattr(material, "model", "") or ""),
+            "applied": applied,
+            "maps": {
+                "base_color": str(getattr(material, "params", {}).get("base_color_map") or ""),
+                "normal": str(getattr(material, "params", {}).get("normal_map") or ""),
+            },
+            "ignored": [str(word) for word in _as_list(getattr(material, "ignored", []))],
+            "params": dict(self._material_params(index)),
         }
         self.notify("material", payload)
         return payload
@@ -3215,6 +3423,7 @@ class HeadlessController(object):
                     pass
         self._last_frame_ms = None
         self._materials = None
+        self._material_sources = {}
         self._hidden = set()
         self._parent_of = None
         self.resource = None
@@ -3399,6 +3608,8 @@ class HeadlessController(object):
             return self.material_list()
         if args[0] == "show":
             return {"material": self._material_row(command.int_at(1, "material index"))}
+        if args[0] == "models":
+            return {"models": self.material_models()}
         index = command.int_at(0, "material index")
         command.require(2)
         sub = args[1]
@@ -3416,10 +3627,22 @@ class HeadlessController(object):
             if args[2] not in ("on", "off"):
                 raise CommandError("double_sided state must be on or off, got '%s'" % args[2])
             return self.set_double_sided(index, args[2] == "on")
+        if sub == "load":
+            command.require(3)
+            return self.load_material(index, command.rest(2))
+        if sub == "model":
+            command.require(3)
+            return self.set_material_model(index, command.rest(2))
+        if sub == "param":
+            command.require(3)
+            return self.set_material_param(index, args[2], args[3:])
+        if sub == "reset":
+            return self.reset_material(index)
         if sub == "show":
             return {"index": index, "material": self._material_row(index)}
         raise CommandError(
-            "unknown material subcommand '%s', expected map|clear_map|alpha_clip|double_sided|show" % sub
+            "unknown material subcommand '%s', expected load|model|param|reset|map|clear_map"
+            "|alpha_clip|double_sided|show" % sub
         )
 
     def _dispatch_tab(self, command: protocol.Command) -> Dict[str, Any]:

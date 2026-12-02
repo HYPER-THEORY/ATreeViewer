@@ -35,7 +35,7 @@ COMMANDS: Tuple[Tuple[str, str, str], ...] = (
     ("debug", "<layer|all|none> [on|off]", "toggle a debug overlay layer"),
     ("camera", "fit|focus <x0> <y0> <z0> <x1> <y1> <z1>|orbit <dx> <dy>|pan <dx> <dy>|zoom <delta>", "drive the orbit camera; focus frames one box, which is what the outliner's camera flight steps through"),
     ("render", "<width> <height> [png_path]", "draw one frame offscreen and measure the pixels; answers with nothing loaded, and the frame is the background gradient"),
-    ("material", "list | show <i> | <i> map <bc|normal> <path> | <i> clear_map <bc|normal> | <i> alpha_clip <value> | <i> double_sided <on|off>", "material editing"),
+    ("material", "list | show <i> | models | <i> load <t3d-path> | <i> model <name> | <i> param <name> <value...> | <i> reset | <i> map <bc|normal> <path> | <i> clear_map <bc|normal> | <i> alpha_clip <value> | <i> double_sided <on|off>", "material editing: load applies a .T3D material instance to the row"),
     ("tab", "new <hierarchy|viewport|material> [title] | list | hide <index> | show <index>", "tab model"),
     ("layout", "<tabs|split_h|split_v|grid>", "dock layout mode"),
     ("stats", "", "session counters, timings and active backends"),
@@ -56,8 +56,12 @@ COLOR_MODES = ("raw", "semantic")
 VOXEL_BACKENDS = ("hardware", "compute")
 DEBUG_LAYERS = ("bvh_box", "lod_sphere", "cluster_bounds", "mip_label", "selection_hull", "voxel_grid_hint")
 
+#: The visualization channels, in the order the picker lists them: the vertex
+#: attributes first, then what the material evaluates. Mirrors
+#: ``atreeviewer.render.channels.CHANNEL_CODE`` and is pinned against it by
+#: ``tests/test_cli_end_to_end.py``, because the CLI must stay importable on a
+#: machine with no render layer at all.
 CHANNELS = (
-    "shade",
     "vertex_normal",
     "vertex_tangent",
     "vertex_color",
@@ -65,9 +69,45 @@ CHANNELS = (
     "uv1",
     "uv2",
     "uv3",
+    "material_id",
     "base_color",
-    "detailed_normal",
+    "world_normal",
+    "roughness",
+    "metallic",
+    "specular",
+    "subsurface_color",
 )
+
+#: The vertex half of :data:`CHANNELS`: what the geometry attribute streams feed.
+#: Stated here rather than copied into each caller so the split has one definition;
+#: ``tests/test_cli_end_to_end.py`` pins that the two halves partition CHANNELS.
+VERTEX_CHANNELS = (
+    "vertex_normal",
+    "vertex_tangent",
+    "vertex_color",
+    "uv0",
+    "uv1",
+    "uv2",
+    "uv3",
+    "material_id",
+)
+
+#: The material half: what the shading model evaluates. Derived, so a channel cannot
+#: be added to :data:`CHANNELS` and end up in neither group.
+MATERIAL_CHANNELS = tuple(name for name in CHANNELS if name not in VERTEX_CHANNELS)
+
+#: The two channels every representation can answer, map or no map, tangent or not.
+#: ``render/channels.py`` calls these unconditional; this is the same claim, and the
+#: CLI's fallback for a session with no render layer is built from it.
+UNCONDITIONAL_CHANNELS = ("vertex_normal", "material_id")
+
+#: The uv set names in set order, derived so a fifth set cannot join :data:`CHANNELS`
+#: and stay out of this list. Decision 11 gives all of them one formula, which is the
+#: only reason a caller is ever allowed to expect two of them to agree.
+UV_CHANNELS = tuple(name for name in VERTEX_CHANNELS if name.startswith("uv"))
+
+#: The channel a session opens on (contract 9.2).
+DEFAULT_CHANNEL = "vertex_normal"
 
 ENVELOPE_KEYS = ("ok", "cmd", "data", "ms", "err")
 

@@ -432,7 +432,7 @@ class ViewerRenderer:
         self._params_groups: Dict[int, Any] = {}
         self._params_group_owner: Any = None
 
-        self._channel = channels_module.SHADE
+        self._channel = channels_module.DEFAULT_CHANNEL
         self._channel_code = channels_module.channel_code(self._channel)
         self._camera = {
             "view": np.eye(4, dtype=np.float32),

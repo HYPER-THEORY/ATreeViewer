@@ -33,11 +33,11 @@ from . import icons, theme
 MARGIN = 6
 
 #: Characters the channel line is allowed to print.  The longest id in the channel
-#: universe is ``detailed_normal`` (15), so this width shows every channel the renderer
-#: can actually offer in full.  The old limit of 14 turned it into ``detailed_norm~``,
-#: which made the top right HUD impossible to read back from a screenshot (state 06 of
-#: ``tools/visual_acceptance.py``); the card is already as wide as the render-time line,
-#: so one extra character costs no layout.
+#: universe is ``subsurface_color`` (16), so this width shows every channel the renderer
+#: can actually offer in full.  The old limit of 14 turned the then longest id into
+#: ``detailed_norm~``, which made the top right HUD impossible to read back from a
+#: screenshot (state 06 of ``tools/visual_acceptance.py``); the card is already as wide as
+#: the render-time line, so one extra character costs no layout.
 CHANNEL_TEXT_WIDTH = 16
 
 #: Pixels of border and slack a text row needs on top of its own width, used when the
@@ -80,7 +80,11 @@ class StatusOverlay(QWidget):
         super().__init__(parent if parent is not None else host)
         self._host: Optional[QWidget] = host if host is not None else parent
         self._frame_ms = 0.0
-        self._channel = "shade"
+        # The channel the HUD shows before a controller says otherwise.  Kept in step
+        # with dev2's DEFAULT_CHANNEL by tests/test_render_channels.py: the vertex
+        # Normal is the one channel every representation carries, so the first frame
+        # never depends on what the asset happens to have.
+        self._channel = "vertex_normal"
         self._idle = True
         self._items = 0
         self._pinned = True

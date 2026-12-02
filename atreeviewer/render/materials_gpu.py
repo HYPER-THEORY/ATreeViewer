@@ -2,12 +2,13 @@
 
 Reads the material table produced by ``atreeviewer.core.materials`` without
 importing it: the renderer only needs, per material, the base color map path,
-the normal map path, the alpha clip threshold, a constant fallback color and a
-two sided flag. Every field spelling is resolved by
-``atreeviewer.render.channels.material_entries``, which is also what
-``available_channels`` uses, so the two entry points cannot disagree about what a
-table says. That reader is what makes the real ``MaterialTable`` work: the object
-is not iterable, it exposes ``len(table)``, ``params(index)`` and ``names``.
+the normal map path, the alpha clip threshold, a constant fallback color, a two
+sided flag, the shading model and that model's parameters. Every field spelling
+is resolved by ``atreeviewer.render.channels.material_entries``, which is also
+what ``available_channels`` uses, so the two entry points cannot disagree about
+what a table says. That reader is what makes the real ``MaterialTable`` work: the
+object is not iterable, it exposes ``len(table)``, ``params(index)`` and
+``names``.
 
 Two sided is resolved per material first and the renderer's global
 ``set_two_sided`` value is only the fallback for a table that declares nothing
@@ -16,18 +17,21 @@ Two sided is resolved per material first and the renderer's global
 Texture conventions (contract section 5):
     Base Color Map  RGBA image. RGB is the albedo, A is opacity.
     Normal Map      RGBA image. RG carries normal XY in -1..1, Z is rebuilt in
-                    the shader, BA is ignored.
-    Alpha Clip      threshold for discarding a fragment, default 0.333.
+                    the shader. The B lane is model specific: translucency for the
+                    leaves material, ambient occlusion for the trunk, ignored by the
+                    standard model. BA beyond that is unused.
+    Alpha Clip      threshold for discarding a fragment, default 0.333. Only the
+                    standard model clips; a Megaplant material draws every texel.
 
 Both uploads use a NON srgb format (``rgba8unorm``). Base color texels are then
-delivered verbatim, which is what the display-space shading model in
-``shaders/common.wgsl`` expects, and normal map texels are not gamma decoded,
-which would corrupt the encoded XY.
+delivered verbatim and ``shaders/common.wgsl`` linearizes them itself before the
+Megaplant evaluation, which is what the reference material's sRGB sample delivers;
+normal map texels must not be gamma decoded, which would corrupt the encoded XY.
 
 A missing map never errors. ``base_color`` falls back to the material constant
-and ``detailed_normal`` falls back to the vertex normal, because the flags in
-the ``Material`` record say whether a map exists; a neutral 1x1 placeholder is
-bound in its place so the bind group is always complete.
+and ``world_normal`` falls back to the vertex normal, because the flags in the
+``Material`` record say whether a map exists; a neutral 1x1 placeholder is bound
+in its place so the bind group is always complete.
 """
 
 from __future__ import annotations
@@ -107,6 +111,10 @@ class MaterialEntry:
     #: ``set_two_sided_default`` is in charge. See contract 9.5.
     two_sided_declared: bool = True
     base_color: Tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
+    #: Shading model and parameters this record was packed from. Kept on the entry so
+    #: ``set_two_sided_default`` can rewrite one lane without a fresh table read.
+    model: str = "standard"
+    params: Dict[str, Any] = field(default_factory=dict)
 
 
 def _as_path(value: Any) -> Optional[str]:
@@ -211,6 +219,11 @@ class _MaterialRow(NamedTuple):
     normal_handle: Any
     has_base_color: int
     has_normal: int
+    #: The shading model id and its parameter mapping. Both reach the packed record,
+    #: so both belong in the row: a table that only changed one slider has to key
+    #: differently, or the gate in ``sync`` would keep the old record bound.
+    model: str
+    params: Dict[str, Any]
     notes: Tuple[str, ...]
 
 
@@ -307,10 +320,10 @@ class MaterialLibrary:
                     },
                 },
                 {
-                    # Read only storage rather than a uniform: the material record
-                    # is 32 bytes and the device demands 64 byte alignment for
-                    # uniform buffer offsets, which would waste half the slot and
-                    # break odd indices. Storage only needs 32 byte alignment.
+                    # Read only storage rather than a uniform so one buffer serves the
+                    # fragment and the compute stage with the same layout, and so a
+                    # record offset stays MATERIAL_SIZE aligned without the 64 byte
+                    # uniform padding rule getting in the way of odd indices.
                     "binding": 3,
                     "visibility": _material_stage,
                     "buffer": {
@@ -546,6 +559,9 @@ class MaterialLibrary:
             )
             undetermined += 0 if declared else 1
             color = _as_color(record["base_color"])
+            model = str(record.get("model") or "standard")
+            raw_params = record.get("params") or {}
+            params = dict(raw_params) if isinstance(raw_params, dict) else {}
 
             bc_handle = self._placeholder_bc
             nm_handle = self._placeholder_nm
@@ -586,6 +602,8 @@ class MaterialLibrary:
                     normal_handle=nm_handle,
                     has_base_color=has_bc,
                     has_normal=has_nm,
+                    model=model,
+                    params=params,
                     notes=tuple(row_notes),
                 )
             )
@@ -608,9 +626,14 @@ class MaterialLibrary:
         texture cache generation, the upload size and mip count, the global two sided
         fallback, the roots, how many rows the table has at all (not just how many were
         taken), and per row the index, the name, the resolved map paths, the identity of
-        the handles those paths produced, the alpha clip sentinel, the two sided answer
-        and the base color. Two tables that key alike cannot differ in what the device
-        holds, which is the whole claim the gate in ``sync`` makes.
+        the handles those paths produced, the alpha clip sentinel, the two sided answer,
+        the base color, the shading model and its parameters. Two tables that key alike
+        cannot differ in what the device holds, which is the whole claim the gate in
+        ``sync`` makes.
+
+        The parameters go in as a sorted key/value tuple rather than the dict, which is
+        unorderable and would compare by identity; a float slider moved by 0.01 has to
+        reach the buffer, so it has to change the key.
 
         The sync generation is deliberately absent: it counts uploads, so putting it in
         the key it gates would make every upload a reason to upload again. The renderer
@@ -632,6 +655,8 @@ class MaterialLibrary:
                     row.alpha_clip,
                     row.two_sided,
                     row.color,
+                    row.model,
+                    tuple(sorted(row.params.items())),
                     id(row.base_color_handle),
                     id(row.normal_handle),
                 )
@@ -695,6 +720,8 @@ class MaterialLibrary:
                 row.has_base_color,
                 row.has_normal,
                 1 if row.two_sided else 0,
+                row.model,
+                row.params,
             )
             offset = row.index * (MATERIAL_SIZE // 4)
             packed[offset:offset + packed_record.size] = packed_record
@@ -729,6 +756,8 @@ class MaterialLibrary:
                     notes=list(row.notes),
                     two_sided_declared=row.declared,
                     base_color=row.color,
+                    model=row.model,
+                    params=dict(row.params),
                 )
             )
         if entries:
@@ -781,6 +810,8 @@ class MaterialLibrary:
                 1 if entry.has_base_color_map else 0,
                 1 if entry.has_normal_map else 0,
                 1 if value else 0,
+                entry.model,
+                entry.params,
             )
             if entry.index >= 0:
                 offset = entry.index * MATERIAL_SIZE

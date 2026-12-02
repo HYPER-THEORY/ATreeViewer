@@ -551,7 +551,7 @@ class OverlayGeometryTest(unittest.TestCase):
                 _scene_layers(name),
                 self.draws,
                 source=self.table,
-                channel="shade",
+                channel="base_color",
                 mip=1,
                 backend="hardware",
                 world_aabb=renderer_module.world_aabb,
@@ -708,7 +708,7 @@ class OverlayGeometryTest(unittest.TestCase):
             _scene_layers("mip_label"),
             self.draws,
             source=self.table,
-            channel="shade",
+            channel="base_color",
             mip=2,
             backend="compute",
             atlas_size=ATLAS,
@@ -749,7 +749,7 @@ class OverlayGeometryTest(unittest.TestCase):
         self.assertLessEqual(len(text), 255)
         self.assertIn("ch base_color mip 3 vox compute", text.splitlines()[0])
         self.assertIn("debug bvh_box,mip_label", text.splitlines()[1])
-        none = status_text("shade", 0, "hardware", {name: False for name in LAYER_NAMES})
+        none = status_text("vertex_normal", 0, "hardware", {name: False for name in LAYER_NAMES})
         self.assertIn("debug none", none)
 
     def test_shader_and_abi_constants(self):
@@ -788,7 +788,7 @@ class DebugOverlayPixelTest(unittest.TestCase):
         renderer.set_debug_layers([])
         renderer.set_debug_selection([])
         renderer.set_debug_source(_STATE["node_table"])
-        renderer.set_channel("shade")
+        renderer.set_channel(channels.DEFAULT_CHANNEL)
         renderer.set_voxel_backend("hardware")
         renderer.set_background_enabled(False)
         renderer.resize(WIDTH, HEIGHT)
