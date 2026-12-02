@@ -65,12 +65,16 @@ from atreeviewer.render.voxel_compute import (  # noqa: E402
 #: Contract 9.2 acceptance limits for the compute versus hardware pair.
 MAX_COVERAGE_RATIO = 0.05
 MAX_CENTRE_MAD_LSB = 12
-#: The channels the consistency matrix walks. ``vertex_tangent`` and
-#: ``detailed_normal`` are left out on purpose: the fake voxel cluster carries no
-#: tangents and no normal map, so those channels have nothing to agree about.
+#: The channels the consistency matrix walks. ``vertex_tangent`` and ``world_normal``
+#: are left out on purpose: the fake voxel cluster carries no tangents and no normal
+#: map, so those channels have nothing to agree about.
 CONSISTENCY_CHANNELS = (
-    "shade", "vertex_normal", "vertex_color", "uv0", "uv1", "base_color",
+    "vertex_normal", "vertex_color", "material_id", "uv0", "uv1", "base_color",
 )
+#: The neutral channel the non consistency cases shoot on. Coverage is read from the
+#: alpha lane, so the case only needs a channel both backends evaluate identically;
+#: ``vertex_color`` is the stored attribute with no shading model in the way.
+NEUTRAL_CHANNEL = "vertex_color"
 
 WIDTH = 480
 HEIGHT = 300
@@ -364,8 +368,8 @@ class VoxelComputePixelTest(unittest.TestCase):
                 % (name, want, got, xor, ratio * 100.0, mad, ms)
             )
         # The two acceptance images the handoff has to name.
-        hardware, _ms = shoot("shade", "hardware")
-        compute, _ms = shoot("shade", "compute")
+        hardware, _ms = shoot(NEUTRAL_CHANNEL, "hardware")
+        compute, _ms = shoot(NEUTRAL_CHANNEL, "compute")
         paths = []
         for name, pixels in (("voxel_backend_hardware", hardware),
                              ("voxel_backend_compute", compute)):
@@ -384,7 +388,7 @@ class VoxelComputePixelTest(unittest.TestCase):
         renderer = _STATE["renderer"]
         renderer.set_voxel_backend("compute")
         renderer.set_items([_STATE["voxel_item"]])
-        renderer.set_channel("shade")
+        renderer.set_channel(NEUTRAL_CHANNEL)
         renderer.set_camera(*_STATE["camera"])
         try:
             offscreen.render_to_array(renderer)
@@ -418,7 +422,7 @@ class VoxelComputePixelTest(unittest.TestCase):
         """Looking away must not rasterize, and the indirect draw stays zero sized."""
         renderer = _STATE["renderer"]
         renderer.set_voxel_backend("compute")
-        renderer.set_channel("shade")
+        renderer.set_channel(NEUTRAL_CHANNEL)
         renderer.set_materials(_STATE["materials"])
         renderer.set_items([_STATE["voxel_item"]])
         renderer.set_camera(*_STATE["away_camera"])
@@ -444,8 +448,8 @@ class VoxelComputePixelTest(unittest.TestCase):
     @gpu
     def test_mesh_items_are_unaffected_by_the_backend(self):
         """The switch may only change how voxels are drawn, never mesh."""
-        hardware, _ms = shoot("shade", "hardware", items=[_STATE["cube_item"]])
-        compute, _ms = shoot("shade", "compute", items=[_STATE["cube_item"]])
+        hardware, _ms = shoot(NEUTRAL_CHANNEL, "hardware", items=[_STATE["cube_item"]])
+        compute, _ms = shoot(NEUTRAL_CHANNEL, "compute", items=[_STATE["cube_item"]])
         self.assertTrue(
             np.array_equal(hardware, compute),
             "a mesh cluster changed when the voxel backend moved",
@@ -456,8 +460,8 @@ class VoxelComputePixelTest(unittest.TestCase):
     def test_mixed_scene_keeps_the_mesh_depth_correct(self):
         """Voxels resolved after the mesh must still be occluded by it."""
         items = [_STATE["cube_item"], _STATE["voxel_item"]]
-        hardware, _ms = shoot("shade", "hardware", items=items)
-        compute, _ms = shoot("shade", "compute", items=items)
+        hardware, _ms = shoot(NEUTRAL_CHANNEL, "hardware", items=items)
+        compute, _ms = shoot(NEUTRAL_CHANNEL, "compute", items=items)
         a = coverage(hardware)
         b = coverage(compute)
         ratio = int(np.count_nonzero(a ^ b)) / float(max(1, int(np.count_nonzero(a | b))))

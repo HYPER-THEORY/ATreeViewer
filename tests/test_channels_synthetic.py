@@ -269,18 +269,23 @@ def _expected_channel_list(num_tex_coords, has_tangents, has_vertex_colors, voxe
     # type: (int, bool, bool, bool) -> list
     """Contract 9.2/9.3 restated independently of ``channels``.
 
-    ``shade``/``vertex_normal`` are unconditional, ``vertex_tangent`` needs the
-    header flag, ``vertex_color`` needs the flag *or* a voxel cluster, ``uvN``
-    needs ``num_tex_coords > N``, and the map channels stay because the resource
-    exposes no material table (contract 5 degrades instead of hiding).
+    ``vertex_normal`` and ``material_id`` are unconditional, ``vertex_tangent`` needs
+    the header flag, ``vertex_color`` needs the flag *or* a voxel cluster, ``uvN`` needs
+    ``num_tex_coords > N``, and the six material channels stay because contract 5 degrades
+    a missing map to the constant color or the vertex normal instead of hiding the channel.
+    The list is spelled out in dropdown order and never assembled from the module's own
+    tuples, so a reordered ``ALL_CHANNELS`` fails here instead of moving with it.
     """
-    out = ["shade", "vertex_normal"]
+    out = ["vertex_normal"]
     if has_tangents:
         out.append("vertex_tangent")
     if has_vertex_colors or voxel:
         out.append("vertex_color")
     out.extend("uv%d" % index for index in range(num_tex_coords))
-    out.extend(["base_color", "detailed_normal"])
+    out.append("material_id")
+    out.extend(
+        ["base_color", "world_normal", "roughness", "metallic", "specular", "subsurface_color"]
+    )
     return out
 
 
@@ -740,7 +745,6 @@ class ChannelAvailabilityTest(SynthCase):
         self.assertEqual(
             _expected_channel_list(4, True, True, True),
             [
-                "shade",
                 "vertex_normal",
                 "vertex_tangent",
                 "vertex_color",
@@ -748,21 +752,36 @@ class ChannelAvailabilityTest(SynthCase):
                 "uv1",
                 "uv2",
                 "uv3",
+                "material_id",
                 "base_color",
-                "detailed_normal",
+                "world_normal",
+                "roughness",
+                "metallic",
+                "specular",
+                "subsurface_color",
             ],
         )
         self.assertEqual(
             _expected_channel_list(1, False, False, False),
-            ["shade", "vertex_normal", "uv0", "base_color", "detailed_normal"],
+            [
+                "vertex_normal",
+                "uv0",
+                "material_id",
+                "base_color",
+                "world_normal",
+                "roughness",
+                "metallic",
+                "specular",
+                "subsurface_color",
+            ],
         )
         self.assertEqual(
-            _expected_channel_list(1, False, False, True),
-            ["shade", "vertex_normal", "vertex_color", "uv0", "base_color", "detailed_normal"],
+            _expected_channel_list(1, False, False, True)[:4],
+            ["vertex_normal", "vertex_color", "uv0", "material_id"],
         )
         self.assertEqual(
-            _expected_channel_list(2, True, False, False),
-            ["shade", "vertex_normal", "vertex_tangent", "uv0", "uv1", "base_color", "detailed_normal"],
+            _expected_channel_list(2, True, False, False)[:6],
+            ["vertex_normal", "vertex_tangent", "uv0", "uv1", "material_id", "base_color"],
         )
 
     def test_available_channels_per_asset_and_kind(self):
@@ -782,7 +801,11 @@ class ChannelAvailabilityTest(SynthCase):
         # type: () -> None
         asset = self.A["uv4_full"]
         self.assertEqual(channels.UV_CHANNELS, ("uv0", "uv1", "uv2", "uv3"))
-        self.assertEqual(channels.ALL_CHANNELS[-2:], ["base_color", "detailed_normal"])
+        self.assertEqual(
+            channels.ALL_CHANNELS[-6:],
+            ["base_color", "world_normal", "roughness", "metallic", "specular", "subsurface_color"],
+        )
+        self.assertEqual(channels.VERTEX_CHANNELS, tuple(channels.ALL_CHANNELS[:8]))
         for cluster in asset["clusters"]:
             self.assertEqual(channels.available_channels(asset["res"], cluster), channels.ALL_CHANNELS)
         codes = [channels.channel_code(name) for name in channels.ALL_CHANNELS]
@@ -838,7 +861,7 @@ class ChannelAvailabilityTest(SynthCase):
         for name in ("uv1", "uv2", "uv3"):
             self.assertFalse(rows[name]["available"], name)
             self.assertEqual(rows[name]["reason"], "asset has only 1 UV set(s)", name)
-        for name in ("shade", "vertex_normal", "uv0"):
+        for name in ("material_id", "vertex_normal", "uv0"):
             self.assertTrue(rows[name]["available"], name)
             self.assertEqual(rows[name]["reason"], "", name)
             self.assertEqual(rows[name]["code"], channels.channel_code(name), name)
@@ -847,19 +870,23 @@ class ChannelAvailabilityTest(SynthCase):
         }
         self.assertTrue(voxel_rows["vertex_color"]["available"])
         self.assertEqual(voxel_rows["vertex_color"]["reason"], "")
-        self.assertIs(voxel_rows["shade"]["voxel_cluster"], True)
+        self.assertIs(voxel_rows["material_id"]["voxel_cluster"], True)
         mesh_rows = rows
-        self.assertIs(mesh_rows["shade"]["voxel_cluster"], False)
+        self.assertIs(mesh_rows["material_id"]["voxel_cluster"], False)
+        self.assertEqual(
+            [row["name"] for row in voxel_rows.values() if row["group"] == "material"],
+            list(channels.MATERIAL_CHANNELS),
+        )
 
-    def test_map_channels_follow_the_materials_a_cluster_uses(self):
+    def test_material_channels_stay_and_map_presence_tells_the_truth(self):
         # type: () -> None
-        """The reachable table branch, which a bare resource cannot exercise.
+        """Contract 5 degraded instead of vanishing, which is now provable.
 
-        ``AtreeResource`` exposes no material table, so ``available_channels``
-        keeps both map channels for every asset above (contract 5: degrade, do
-        not vanish). With a table in reach, contract 9.2 hides the channels the
-        materials do not use. This is the only place that rule is proven, and it
-        is the contract tension reported in the phase 5 review.
+        An untextured table used to hide ``base_color``/``detailed_normal`` out of the
+        dropdown. With a shading model the channel is the model's output rather than a
+        texture slot, so all six material channels are offered whatever the table says and
+        the "there is no map behind this" information moved to ``map_presence``: the overlay
+        can say "flat constant" next to a channel that still paints something.
         """
         asset = self.A["uv4_full"]
         mesh_geo = self.geom(asset, asset["mesh"])
@@ -879,27 +906,37 @@ class ChannelAvailabilityTest(SynthCase):
                 {"name": "MAT_CHAN_LEAF", "normal_map_path": "textures/leaf.png"},
             ],
         }
+        for table in (untextured, textured):
+            self.assertEqual(
+                channels.available_channels(table, mesh_geo),
+                channels.ALL_CHANNELS,
+                "a table must not remove a shading model output from the dropdown",
+            )
+            self.assertEqual(
+                {
+                    row["name"]: row["reason"]
+                    for row in channels.describe_channels(table, mesh_geo)
+                    if row["name"] in channels.MATERIAL_CHANNELS
+                },
+                {name: "" for name in channels.MATERIAL_CHANNELS},
+            )
         self.assertEqual(
-            channels.available_channels(untextured, mesh_geo),
-            channels.ALL_CHANNELS[:-2],
-            "an untextured table must hide both map channels",
+            channels.map_presence(untextured, mesh_geo), (False, False, True), "known but untextured"
         )
-        self.assertEqual(channels.available_channels(textured, mesh_geo), channels.ALL_CHANNELS)
         self.assertEqual(
-            channels.available_channels({"has_tangents": True, "num_tex_coords": 4}, mesh_geo)[-2:],
-            ["base_color", "detailed_normal"],
-            "no table at all must keep both map channels",
+            channels.map_presence(textured, mesh_geo), (True, True, True), "both maps assigned"
+        )
+        self.assertEqual(
+            channels.map_presence({"has_tangents": True, "num_tex_coords": 4}, mesh_geo)[2],
+            False,
+            "no table at all must report the maps as unknown",
+        )
+        self.assertEqual(
+            channels.available_channels({"has_tangents": True, "num_tex_coords": 4}, mesh_geo),
+            _expected_channel_list(4, True, False, False),
+            "an unknown table keeps every material channel and hides only the color slot",
         )
         self.assertIn(channels.VERTEX_COLOR, channels.available_channels(textured, voxel_geo))
-        self.assertNotIn(channels.VERTEX_COLOR, channels.available_channels(
-            {"has_tangents": True, "has_vertex_colors": False, "num_tex_coords": 4}, mesh_geo))
-        reasons = {row["name"]: row for row in channels.describe_channels(untextured, mesh_geo)}
-        self.assertEqual(
-            reasons["base_color"]["reason"], "no material has a base color map assigned"
-        )
-        self.assertEqual(
-            reasons["detailed_normal"]["reason"], "no material has a normal map assigned"
-        )
 
 
 def main():

@@ -111,6 +111,23 @@ class ViewerFacade(Protocol):
     def set_alpha_clip(self, index: int, value: float) -> Dict[str, Any]:
         ...
 
+    def material_models(self) -> List[Dict[str, Any]]:
+        ...
+
+    #: The four material editing hooks above are optional in the same way
+    #: ``set_double_sided`` is: the editor probes each with ``getattr`` and leaves the
+    #: matching row out when a session cannot answer, so a controller that only lists
+    #: materials still satisfies :data:`FACADE_METHODS`.
+
+    def set_material_model(self, index: int, model: str) -> Dict[str, Any]:
+        ...
+
+    def set_material_param(self, index: int, name: str, value: Any) -> Dict[str, Any]:
+        ...
+
+    def load_material(self, index: int, path: str) -> Dict[str, Any]:
+        ...
+
     def set_selection(self, nodes: Sequence[int]) -> List[int]:
         ...
 
@@ -1559,7 +1576,75 @@ class FakeController:
             "normal_map": "",
             "alpha_clip": 0.333,
             "two_sided": index % 2 == 0,
+            "model": "standard",
+            "params": {},
         }
+
+    # ---- material model and parameters ------------------------------------
+    def material_models(self) -> List[Dict[str, Any]]:
+        """A stand-in catalog with the shape dev1's ``PARAM_SPECS`` produces.
+
+        Small on purpose: the UI tests need one float and one color parameter to
+        exercise the widget builder, and repeating dev1's full table here would be a
+        second authority that can drift.
+        """
+        return [
+            {"name": "standard", "label": "Standard", "double_sided": None,
+             "params": [
+                 {"name": "roughness", "label": "Roughness", "kind": "float",
+                  "default": 0.5, "min": 0.0, "max": 1.0, "step": 0.01},
+                 {"name": "metallic", "label": "Metallic", "kind": "float",
+                  "default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01},
+             ]},
+            {"name": "megaplant_leaves", "label": "Megaplant Leaves", "double_sided": True,
+             "params": [
+                 {"name": "base_color_controls", "label": "Base Color Controls",
+                  "kind": "color", "default": [1.0, 1.0, 1.0], "min": 0.0, "max": 10.0,
+                  "step": 0.01},
+                 {"name": "normal_strength", "label": "Normal Strength", "kind": "float",
+                  "default": 1.0, "min": 0.0, "max": 10.0, "step": 0.01},
+             ]},
+        ]
+
+    def _model_names(self) -> List[str]:
+        return [str(row["name"]) for row in self.material_models()]
+
+    def _model_params(self, model: str) -> Dict[str, Any]:
+        for row in self.material_models():
+            if row["name"] == model:
+                return dict((spec["name"], spec["default"]) for spec in row["params"])
+        return {}
+
+    def set_material_model(self, index: int, model: str) -> Dict[str, Any]:
+        material = self._material(index)
+        names = self._model_names()
+        if model not in names:
+            raise ValueError("unknown material model {0}, expected {1}".format(
+                model, " ".join(names)))
+        shared = dict(material.get("params") or {})
+        material["model"] = str(model)
+        # A stand-in of dev1's rule: parameters the new model also has survive.
+        material["params"] = {
+            name: shared.get(name, default)
+            for name, default in self._model_params(model).items()
+        }
+        return dict(material)
+
+    def set_material_param(self, index: int, name: str, value: Any) -> Dict[str, Any]:
+        material = self._material(index)
+        params = dict(material.get("params") or {})
+        params[str(name)] = value
+        material["params"] = params
+        return dict(material)
+
+    def load_material(self, index: int, path: str) -> Dict[str, Any]:
+        """Record the file and switch to its model; the stand-in parses nothing."""
+        material = self._material(index)
+        material["source_material"] = str(path)
+        model = "megaplant_leaves" if "foliage" in str(path).lower() else material.get("model")
+        if model:
+            self.set_material_model(int(index), str(model))
+        return dict(self._material(index))
 
     def _new_cluster(self, kind: str) -> int:
         self._cluster_seq += 1
@@ -2051,25 +2136,37 @@ def channel_authority():
     return channels
 
 
+def default_channel_name() -> str:
+    """The channel a session opens on, read from dev2's table.
+
+    CONTRACT.md section 9.2 froze this as the vertex Normal: it is the one attribute
+    every representation carries, so the first frame never depends on what the asset
+    happens to have.  The literal is only the answer for a tree that cannot reach
+    ``render``, which is the same degradation :func:`default_available_channels` uses.
+    """
+    channels = channel_authority()
+    name = getattr(channels, "DEFAULT_CHANNEL", None) if channels is not None else None
+    return str(name) if name else "vertex_normal"
+
+
 def default_available_channels(flags: Dict[str, Any], cluster: Any = None) -> List[str]:
     """Channel list for an asset capability dict, from the authoritative table.
 
     Delegates to ``atreeviewer.render.channels.available_channels``, which documents the
     flags it reads (``has_tangents``, ``has_vertex_colors``, ``num_tex_coords``) and accepts
-    a plain mapping, and owns the material map rules as well: pass the controller's
-    ``base_color_map``/``normal_map`` entries or a ``materials`` table in ``flags`` and the
-    two map channels appear or disappear exactly as the renderer would honour them.
-    ``cluster`` (a cluster id, a ``RepresentationId`` or a ``Geometry``) scopes the list to
-    the representation the dropdown is being built for.
+    a plain mapping.  ``cluster`` (a cluster id, a ``RepresentationId`` or a ``Geometry``)
+    scopes the list to the representation the dropdown is being built for.  The material
+    channels are unconditional there, so a table with no textures still offers them: the
+    renderer answers with the constant color rather than hiding the row.
 
     The fallback for a tree without ``atreeviewer.render`` is the pair ``channels.py``
-    itself calls unconditional -- ``shade`` and ``vertex_normal``, which every representation
-    carries decoded normals for.  Nothing else is guessed here, because a second copy of the
+    itself calls unconditional -- ``vertex_normal`` and ``material_id``, which every
+    representation carries.  Nothing else is guessed here, because a second copy of the
     rules is what let this function drift from the table it mirrored.
     """
     channels = channel_authority()
     if channels is None:  # pragma: no cover - only a broken tree reaches this
-        return ["shade", "vertex_normal"]
+        return ["vertex_normal", "material_id"]
     return list(channels.available_channels(flags, cluster))
 
 
@@ -2560,6 +2657,28 @@ class ControllerBridge(object):
 
     def set_double_sided(self, index: int, enabled: bool) -> Optional[Dict[str, Any]]:
         return self._call(("set_double_sided", "set_two_sided"), int(index), bool(enabled))
+
+    def material_models(self) -> List[Dict[str, Any]]:
+        found = self._call_safe(("material_models",))
+        if not isinstance(found, (list, tuple)):
+            return []
+        return [dict(row) for row in found if isinstance(row, dict)]
+
+    def set_material_model(self, index: int, model: str) -> Dict[str, Any]:
+        result = self._call(("set_material_model",), int(index), str(model))
+        return result if isinstance(result, dict) else {}
+
+    def set_material_param(self, index: int, name: str, value: Any) -> Dict[str, Any]:
+        result = self._call(("set_material_param",), int(index), str(name), value)
+        return result if isinstance(result, dict) else {}
+
+    def reset_material(self, index: int) -> Dict[str, Any]:
+        result = self._call(("reset_material",), int(index))
+        return result if isinstance(result, dict) else {}
+
+    def load_material(self, index: int, path: str) -> Dict[str, Any]:
+        result = self._call(("load_material",), int(index), str(path))
+        return result if isinstance(result, dict) else {}
 
     # ------------------------------------- render switches (section 5 overlay)
     def voxel_backends(self) -> List[str]:

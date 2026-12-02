@@ -628,6 +628,27 @@ def find_texture(part: str) -> str:
     return ""
 
 
+def find_material_file() -> str:
+    """One ``.T3D`` material instance under the asset directory, for state 9.
+
+    The same walk as :func:`find_texture`, because an authored tree keeps its
+    material instances beside its textures.  An empty answer means this checkout
+    carries none, and state 9 then records the absence rather than inventing a file.
+    """
+    try:
+        from atreeviewer.ui.facade import assets_dir
+        folder = assets_dir()
+    except Exception:
+        folder = ""
+    if not folder or not os.path.isdir(folder):
+        return ""
+    for root, _dirs, files in os.walk(folder):
+        for name in sorted(files):
+            if name.lower().endswith(".t3d"):
+                return _fwd(os.path.join(root, name))
+    return ""
+
+
 def channel_universe() -> dict:
     """Every channel id the product knows, for the "not offered" half of state 6.
 
@@ -3064,8 +3085,15 @@ class Capture:
                    % (hud_limit.get("source"), hud_limit.get("clip_width"),
                       hud_limit.get("longest_channel"),
                       hud_limit.get("longest_length")))
-        default = next((name for name in ("shade", "base_color", "vertex_normal")
-                        if name in offered), offered[0] if offered else "")
+        # Read the opening channel from the product instead of preferring a list of
+        # names: requirement 3.3 deleted one of them, and a hardcoded fallback chain is
+        # how this line would go stale again.
+        try:
+            from atreeviewer.ui.facade import default_channel_name
+            wanted = str(default_channel_name())
+        except Exception:
+            wanted = ""
+        default = wanted if wanted in offered else (offered[0] if offered else "")
         if default and str(tab.channel()) != default:
             self.apply_channel(default)
             self.settle(150.0)
@@ -3598,8 +3626,13 @@ class Capture:
                  "channels_after_maps": offered,
                  "uv0_offered": uv0,
                  "base_color_offered": "base_color" in offered,
-                 "detailed_normal_offered": "detailed_normal" in offered,
-                 "preset_state": _plain(editor.preset_state()),
+                 "world_normal_offered": "world_normal" in offered,
+                 "load_button": _ascii(str(
+                     getattr(getattr(editor, "load_button", None), "text",
+                             lambda: "")())),
+                 "preset_api": [name for name in
+                                ("save_preset", "load_preset", "preset_state",
+                                 "apply_preset_state") if hasattr(editor, name)],
                  "double_sided": two_sided,
                  "shading_switch": shading}
         # A stored path nobody can read is not evidence the assignment worked, and a
@@ -3642,10 +3675,39 @@ class Capture:
             })
             readable[name] = entry
         state["readable"] = readable
+        # Requirement 2's one remaining door. The button opens a modal QFileDialog, so
+        # the harness drives the very method its slot calls and reads the row back:
+        # that is what the user sees in the panel, not what the loader claims.
+        t3d_path = find_material_file()
+        if not t3d_path:
+            state["load_material"] = {"skipped": "no .T3D under the asset dir"}
+        else:
+            try:
+                reply = _plain(editor.load_material_file(index, t3d_path)) or {}
+                row = _plain(editor.material(index)) or {}
+                state["load_material"] = {
+                    "file": t3d_path,
+                    "ok": bool(row.get("source_material"))
+                    and _ascii(str(row.get("source_material"))) == _ascii(t3d_path),
+                    "model": _ascii(str(row.get("model") or "")),
+                    "authored": _ascii(str(reply.get("material") or "")),
+                    "applied": _plain(reply.get("applied") or {}),
+                    "ignored": [_ascii(str(name))
+                                for name in (reply.get("ignored") or [])],
+                    "maps": _plain(reply.get("maps") or {}),
+                    "params": _plain(row.get("params") or {}),
+                    "editor_error": _ascii(str(getattr(editor, "last_map_error", "") or "")),
+                }
+            except Exception as exc:
+                state["load_material"] = {"file": t3d_path,
+                                          "error": "%s: %s" % (type(exc).__name__, exc)}
+            self.settle(200.0)
+            self.ensure_frame()
         self.data("materials", state)
         self.shot("09_material_editor", editor, "widget", "material editor tab",
                   {"material_count": len(rows),
-                   "alpha_clip": after_clip, "maps": applied})
+                   "alpha_clip": after_clip, "maps": applied,
+                   "loaded_material": state["load_material"].get("model", "")})
         self.shot("09_materials_window", win, "widget",
                   "whole window on the material tab", {"index": index})
         if uv0:
@@ -3655,7 +3717,7 @@ class Capture:
             self.missing("09", "uv0 is not offered by this asset for this "
                                "representation")
         for channel, offered_key in (("base_color", "base_color_offered"),
-                                     ("detailed_normal", "detailed_normal_offered")):
+                                     ("world_normal", "world_normal_offered")):
             if state[offered_key]:
                 self.apply_channel(channel)
                 self.settle(200.0)
@@ -3691,6 +3753,18 @@ class Capture:
         self.check("09 the whole stored path is reachable from its row",
                    not hidden, "rows without the absolute path in the tooltip: %r"
                    % (hidden,))
+        self.check("09 the material panel opens one .T3D door and no preset door",
+                   state["load_button"] == "Load Material" and not state["preset_api"],
+                   "button %r, preset methods still on the widget %r"
+                   % (state["load_button"], state["preset_api"]))
+        loaded = state["load_material"]
+        self.check("09 Load Material reached the row it was aimed at",
+                   bool(loaded.get("skipped")) or bool(loaded.get("ok")),
+                   "load: %s" % (_ascii(str(loaded))[:260],) if loaded.get("skipped")
+                   else "file %r -> model %r, %d params applied, ignored %r, error %r"
+                   % (loaded.get("file"), loaded.get("model"),
+                      len(loaded.get("applied") or {}), loaded.get("ignored"),
+                      loaded.get("editor_error")))
 
     # -------------------------------------------------------------- step 10
     def step_layouts(self) -> None:

@@ -53,6 +53,8 @@ DOUBLE_SIDED_NAME_MARKER = "twosided"
 BASE_COLOR_MAP_KEYS = ("base_color_map_path", "base_color_map", "diffuse_texture")
 NORMAL_MAP_KEYS = ("normal_map_path", "normal_map", "normal_texture")
 DOUBLE_SIDED_KEYS = ("double_sided", "two_sided", "is_two_sided")
+MODEL_KEYS = ("model", "material_model", "shading_model")
+PARAMS_KEYS = ("params", "material_params")
 
 
 def _first_key(row, keys):
@@ -69,7 +71,170 @@ MAP_NORMAL = "normal"
 MAP_KINDS = (MAP_BASE_COLOR, MAP_NORMAL)
 
 PRESET_FORMAT_KEY = "atreeviewer_material_preset"
-PRESET_FORMAT_VERSION = 1
+PRESET_FORMAT_VERSION = 2
+
+# ---------------------------------------------------------------------------
+# Shading models and their parameters
+# ---------------------------------------------------------------------------
+
+#: Plain viewer material: constant albedo times the base color map, the normal
+#: map perturbing the vertex normal, and three scalars for the channels that
+#: have no texture to derive them from.
+MODEL_STANDARD = "standard"
+#: ``Megaplant_Leaves``: the two sided foliage surface of the reference port.
+#: Its normal map carries translucency in ``B``, and roughness and specular come
+#: from the untinted ``R`` of the base color map.
+MODEL_LEAVES = "megaplant_leaves"
+#: ``Megaplant_Trunk``: the default-lit bark surface. Same base color grading,
+#: but the normal map's ``B`` is ambient occlusion, which feeds roughness,
+#: specular and the AO term, and there is no subsurface colour at all.
+MODEL_TRUNK = "megaplant_trunk"
+
+MODELS = (MODEL_STANDARD, MODEL_LEAVES, MODEL_TRUNK)
+
+#: UI labels for the model picker, in :data:`MODELS` order.
+MODEL_LABELS = {
+    MODEL_STANDARD: "Standard",
+    MODEL_LEAVES: "Megaplant Leaves",
+    MODEL_TRUNK: "Megaplant Trunk",
+}
+
+#: Every model is double sided unless the material says otherwise. The reference
+#: port sets ``doubleSided`` and ``thinSurface`` on the leaves material in its
+#: constructor and leaves the trunk single sided, and a ``.T3D`` that does not
+#: override ``TwoSided`` inherits that rather than the one-sided default.
+MODEL_DOUBLE_SIDED = {
+    MODEL_STANDARD: None,
+    MODEL_LEAVES: True,
+    MODEL_TRUNK: False,
+}
+
+FLOAT = "float"
+COLOR = "color"
+
+
+class ParamSpec(object):
+    """One editable material parameter: its label, range and default."""
+
+    __slots__ = ("name", "label", "kind", "default", "minimum", "maximum", "step", "models")
+
+    def __init__(self, name, label, kind, default, minimum, maximum, step, models):
+        # type: (str, str, str, object, float, float, float, Sequence[str]) -> None
+        self.name = name
+        self.label = label
+        self.kind = kind
+        self.default = default
+        self.minimum = minimum
+        self.maximum = maximum
+        self.step = step
+        self.models = tuple(models)
+
+
+def _f(name, label, default, minimum, maximum, step, models):
+    # type: (str, str, float, float, float, float, Sequence[str]) -> ParamSpec
+    return ParamSpec(name, label, FLOAT, float(default), float(minimum), float(maximum),
+                     float(step), models)
+
+
+def _c(name, label, default, models):
+    # type: (str, str, Sequence[float], Sequence[str]) -> ParamSpec
+    return ParamSpec(name, label, COLOR, tuple(float(v) for v in default),
+                     0.0, 10.0, 0.01, models)
+
+
+_BOTH = (MODEL_LEAVES, MODEL_TRUNK)
+_LEAVES = (MODEL_LEAVES,)
+_TRUNK = (MODEL_TRUNK,)
+_ALL = MODELS
+
+#: The complete parameter set, in the order the editor lists it.
+#:
+#: Names and ranges follow the reference port (``MegaplantLeavesMaterial.cpp`` /
+#: ``MegaplantTrunkMaterial.cpp`` ``renderUI`` sliders and ``setScalar`` clamps),
+#: because a loaded ``.T3D`` has to land inside these bounds without being
+#: silently clipped. ``specular`` and ``specular_factor`` are deliberately two
+#: parameters rather than one with two ranges: the trunk treats it as an
+#: unbounded multiplier on a computed base, the standard model uses it as the
+#: finished value, and a single 0..1 slider could not express both.
+PARAM_SPECS = (
+    _c("base_color_controls", "Base Color Controls", (1.0, 1.0, 1.0), _ALL),
+    _f("normal_strength", "Normal Strength", 1.0, 0.0, 10.0, 0.01, _ALL),
+    _f("roughness_contrast", "Roughness Contrast", 1.0, 0.01, 10.0, 0.01, _ALL),
+    _c("translucency_controls", "Translucency Controls", (1.0, 1.0, 1.0), _LEAVES),
+    _f("roughness_leaves_strength", "Roughness Leaves Strength", 1.0, 0.0, 10.0, 0.01, _LEAVES),
+    _f("roughness_seeds_strength", "Roughness Seeds Strength", 1.0, 0.0, 10.0, 0.01, _LEAVES),
+    _f("specular_leaves", "Specular Leaves", 0.5, 0.0, 1.0, 0.01, _LEAVES),
+    _f("specular_seeds", "Specular Seeds", 0.5, 0.0, 1.0, 0.01, _LEAVES),
+    _f("specular_max", "Specular Max", 1.0, 0.0, 1.0, 0.01, _LEAVES),
+    _f("translucency_mask_threshold", "Translucency Mask Threshold", 0.0, 0.0, 255.0, 1.0, _LEAVES),
+    _f("roughness_strength", "Roughness Strength", 1.0, 0.0, 10.0, 0.01, _TRUNK),
+    _f("roughness_ao", "Roughness AO", 0.0, 0.0, 10.0, 0.01, _TRUNK),
+    _f("specular", "Specular", 1.0, 0.0, 10.0, 0.01, _TRUNK),
+    _f("specular_ao", "Specular AO", 0.0, 0.0, 1.0, 0.01, _TRUNK),
+    _f("ao_strength", "AO Strength", 1.0, 0.0, 10.0, 0.01, _TRUNK),
+    _f("metallic", "Metallic", 0.0, 0.0, 1.0, 0.01, (MODEL_STANDARD,)),
+    _f("roughness", "Roughness", 0.5, 0.0, 1.0, 0.01, (MODEL_STANDARD,)),
+    _f("specular_factor", "Specular", 0.5, 0.0, 1.0, 0.01, (MODEL_STANDARD,)),
+)
+
+#: Name -> spec, the only place a parameter is looked up by name.
+PARAM_SPEC = {spec.name: spec for spec in PARAM_SPECS}
+
+
+def model_params(model):
+    # type: (str) -> List[ParamSpec]
+    """The specs one shading model exposes, in declaration order."""
+    return [spec for spec in PARAM_SPECS if model in spec.models]
+
+
+def default_params(model):
+    # type: (str) -> Dict[str, object]
+    """A fresh parameter dict holding the defaults of ``model``."""
+    return {spec.name: (tuple(spec.default) if spec.kind == COLOR else float(spec.default))
+            for spec in model_params(model)}
+
+
+def is_model(model):
+    # type: (object) -> bool
+    return str(model) in MODELS
+
+
+def _clean_model(model):
+    # type: (Optional[object]) -> str
+    # An empty answer is "the file gave no evidence", which is the standard model,
+    # not a bad value: a partially supported instance still loads.
+    if model is None or not str(model).strip():
+        return MODEL_STANDARD
+    text = str(model).strip().lower().replace("-", "_").replace(" ", "_")
+    if text in ("leaves", "megaplantleaves", "foliage"):
+        text = MODEL_LEAVES
+    elif text in ("trunk", "megaplanttrunk", "bark"):
+        text = MODEL_TRUNK
+    if text not in MODELS:
+        raise AtreeFormatError("unknown material model %r, expected one of: %s"
+                               % (model, ", ".join(MODELS)))
+    return text
+
+
+def _clean_param(spec, value):
+    # type: (ParamSpec, object) -> object
+    """Coerce one parameter value and push it inside the spec's range.
+
+    Out of range is clamped, not refused: the values arrive from a ``.T3D``
+    authored in Unreal, and a master material slider can be wider than the
+    reference port's clamp. Rejecting the file over ``Roughness Max = 20`` would
+    throw away every parameter in it for a number the shader would clamp anyway.
+    """
+    if spec.kind == COLOR:
+        raw = value
+        if isinstance(raw, str):
+            raw = [part for part in raw.replace(",", " ").split()]
+        flat = [float(v) for v in np.asarray(raw, dtype=np.float32).reshape(-1)]
+        fallback = [float(v) for v in spec.default]
+        flat = (flat + fallback)[:3]
+        return tuple(min(max(v, spec.minimum), spec.maximum) for v in flat[:3])
+    out = float(value)
+    return min(max(out, spec.minimum), spec.maximum)
 
 
 def normal_z_from_xy(x, y):
@@ -174,13 +339,23 @@ def _clean_double_sided(value):
 
 
 class MaterialParams(object):
-    """Editable per material viewer state."""
+    """Editable per material viewer state.
+
+    ``model`` selects which shading equations the renderer runs and therefore
+    which entries of ``params`` mean anything. Switching the model re-keys
+    ``params`` to that model's defaults: leaving a stale ``roughness_ao`` behind
+    on a material that became leaves would put a number in the record that no
+    equation reads, and the editor would have nothing to show for it.
+    """
 
     __slots__ = (
         "_base_color_map_path",
         "_normal_map_path",
         "_alpha_clip",
         "_double_sided",
+        "_sided_source",
+        "_model",
+        "_params",
     )
 
     def __init__(
@@ -189,12 +364,22 @@ class MaterialParams(object):
         normal_map_path=None,
         alpha_clip=DEFAULT_ALPHA_CLIP,
         double_sided=None,
+        model=MODEL_STANDARD,
+        params=None,
     ):
-        # type: (Optional[str], Optional[str], float, Optional[bool]) -> None
+        # type: (Optional[str], Optional[str], float, Optional[bool], str, Optional[Dict[str, object]]) -> None
         self._base_color_map_path = _clean_path(base_color_map_path)
         self._normal_map_path = _clean_path(normal_map_path)
         self._alpha_clip = _clamp_alpha_clip(alpha_clip)
         self._double_sided = _clean_double_sided(double_sided)
+        #: Where ``_double_sided`` came from, so :meth:`set_model` knows whether it
+        #: is allowed to change the answer. ``"explicit"`` never is.
+        self._sided_source = "explicit" if self._double_sided is not None else None
+        self._model = _clean_model(model)
+        self._params = default_params(self._model)
+        if params:
+            for name, value in params.items():
+                self.set_param(name, value, keep_model=True)
 
     @property
     def base_color_map_path(self):
@@ -236,44 +421,168 @@ class MaterialParams(object):
     def double_sided(self, value):
         # type: (Optional[object]) -> None
         self._double_sided = _clean_double_sided(value)
+        self._sided_source = "explicit" if self._double_sided is not None else None
 
     def resolve_double_sided(self, name):
         # type: (Optional[str]) -> bool
-        """Replace an unspecified double sided flag with the name derived answer.
+        """Replace an unspecified double sided flag with the model and name answer.
 
         Returns the value that stands after the call. An explicit bool, set by
         the material editor or a preset, is left untouched, so resolving is
         idempotent and never discards a user edit.
         """
         if self._double_sided is None:
-            self._double_sided = double_sided_from_name(name)
+            inferred = MODEL_DOUBLE_SIDED.get(self._model)
+            if inferred is None:
+                self._double_sided = double_sided_from_name(name)
+                self._sided_source = "name"
+            else:
+                self._double_sided = inferred
+                self._sided_source = "model"
         return self._double_sided
+
+    @property
+    def model(self):
+        # type: () -> str
+        return self._model
+
+    @model.setter
+    def model(self, value):
+        # type: (Optional[str]) -> None
+        self.set_model(value)
+
+    def set_model(self, model, keep_params=False):
+        # type: (Optional[str], bool) -> Dict[str, object]
+        """Switch the shading model, re-keying the parameters to its defaults.
+
+        Parameters both models share are carried across, so picking trunk on a
+        leaves material keeps the base color grading the user set. The
+        double-sided answer is only re-inferred when the user never chose one: an
+        explicit tick is an edit, and a model change must not undo it.
+        """
+        target = _clean_model(model)
+        if target == self._model and not keep_params:
+            return dict(self._params)
+        carried = dict(self._params)
+        self._model = target
+        self._params = default_params(target)
+        for spec in model_params(target):
+            if spec.name in carried:
+                self._params[spec.name] = _clean_param(spec, carried[spec.name])
+        if self._sided_source == "model":
+            # The current answer was this model's own, so the new model gets to
+            # give a new one. A name or a user answer outlives the switch.
+            self._double_sided = None
+            self._sided_source = None
+        return dict(self._params)
+
+    @property
+    def params(self):
+        # type: () -> Dict[str, object]
+        """The live parameter dict of this material's model."""
+        return self._params
+
+    def param(self, name):
+        # type: (str) -> object
+        try:
+            spec = PARAM_SPEC[name]
+        except KeyError:
+            raise AtreeFormatError("unknown material parameter %r" % (name,))
+        return self._params.get(spec.name)
+
+    def set_param(self, name, value, keep_model=False):
+        # type: (str, object, bool) -> object
+        """Set one parameter, clamped to its spec range.
+
+        A name belonging to a different model is refused unless ``keep_model``
+        is set: silently switching the model to accept one value would drop every
+        parameter the current one had. ``keep_model`` is what the ``.T3D`` loader
+        uses, because it sets the model itself before pushing values in.
+        """
+        try:
+            spec = PARAM_SPEC[name]
+        except KeyError:
+            raise AtreeFormatError("unknown material parameter %r" % (name,))
+        if name not in self._params and not keep_model:
+            raise AtreeFormatError(
+                "material parameter %r belongs to %s, not to %s"
+                % (name, "/".join(spec.models), self._model)
+            )
+        self._params[name] = _clean_param(spec, value)
+        return self._params[name]
+
+    def reset_params(self):
+        # type: () -> Dict[str, object]
+        """Restore every parameter of the current model to its default."""
+        self._params = default_params(self._model)
+        return dict(self._params)
+
+    def apply_material(self, material):
+        # type: (object) -> Dict[str, object]
+        """Fold a parsed ``.T3D`` material into this parameter set.
+
+        Duck typed on purpose: anything with ``model``, ``params`` and optionally
+        ``two_sided`` / ``alpha_clip`` works, which keeps this module free of an
+        import edge into :mod:`atreeviewer.core.t3d`. The model is switched first,
+        then the values are written in, so an instance that overrides exactly the
+        trunk sliders cannot leave leaves parameters in the record.
+        """
+        model = getattr(material, "model", "") or MODEL_STANDARD
+        self.set_model(model)
+        applied = {}  # type: Dict[str, object]
+        for name, value in (getattr(material, "params", None) or {}).items():
+            if name.endswith("_map"):
+                if isinstance(value, str):
+                    self.set_map_path(name, value)
+                continue
+            if name not in PARAM_SPEC:
+                continue
+            self.set_param(name, value, keep_model=True)
+            applied[name] = self._params[name]
+        sided = getattr(material, "two_sided", None)
+        if sided is not None:
+            self.double_sided = bool(sided)
+        clip = getattr(material, "alpha_clip", None)
+        if clip is not None:
+            try:
+                self.alpha_clip = clip
+            except AtreeFormatError:
+                # An instance written against a master material whose opacity clip
+                # is outside 0..1 is a bad number, not a reason to lose the rest.
+                pass
+        return applied
 
     def map_path(self, kind):
         # type: (str) -> Optional[str]
-        if kind == MAP_BASE_COLOR:
+        if kind in (MAP_BASE_COLOR, "base_color_map"):
             return self._base_color_map_path
-        if kind == MAP_NORMAL:
+        if kind in (MAP_NORMAL, "normal_map"):
             return self._normal_map_path
         raise AtreeFormatError("unknown material map kind: %s" % kind)
 
     def set_map_path(self, kind, path):
         # type: (str, Optional[str]) -> None
-        if kind == MAP_BASE_COLOR:
+        if kind in (MAP_BASE_COLOR, "base_color_map"):
             self.base_color_map_path = path
-        elif kind == MAP_NORMAL:
+        elif kind in (MAP_NORMAL, "normal_map"):
             self.normal_map_path = path
         else:
             raise AtreeFormatError("unknown material map kind: %s" % kind)
 
     def copy(self):
         # type: () -> MaterialParams
-        return MaterialParams(
+        out = MaterialParams(
             self._base_color_map_path,
             self._normal_map_path,
             self._alpha_clip,
             self._double_sided,
+            self._model,
+            dict(self._params),
         )
+        # A copy that forgot where the sidedness came from would turn an inferred
+        # answer into a user edit and freeze it against a later model switch.
+        out._sided_source = self._sided_source
+        return out
 
     def to_dict(self):
         # type: () -> Dict[str, object]
@@ -282,6 +591,8 @@ class MaterialParams(object):
             "normal_map_path": self._normal_map_path,
             "alpha_clip": self._alpha_clip,
             "double_sided": self._double_sided,
+            "model": self._model,
+            "params": dict(self._params),
         }
 
     @staticmethod
@@ -289,11 +600,22 @@ class MaterialParams(object):
         # type: (Dict[str, object]) -> MaterialParams
         if not isinstance(data, dict):
             raise AtreeFormatError("material parameters must be an object")
+        params = data.get("params")
+        if params is None:
+            # A v1 preset carries no model and no parameter dict; the flat keys it
+            # does carry are still honoured so an old file loads unchanged.
+            params = {
+                name: data[name]
+                for name in PARAM_SPEC
+                if name in data
+            }
         return MaterialParams(
             base_color_map_path=data.get("base_color_map_path"),
             normal_map_path=data.get("normal_map_path"),
             alpha_clip=data.get("alpha_clip", DEFAULT_ALPHA_CLIP),
             double_sided=data.get("double_sided"),
+            model=data.get("model", MODEL_STANDARD),
+            params=dict(params) if isinstance(params, dict) else None,
         )
 
     def __eq__(self, other):
@@ -304,7 +626,8 @@ class MaterialParams(object):
 
     def __repr__(self):
         # type: () -> str
-        return "MaterialParams(bc=%s, n=%s, alpha_clip=%.3f, double_sided=%s)" % (
+        return "MaterialParams(%s, bc=%s, n=%s, alpha_clip=%.3f, double_sided=%s)" % (
+            self._model,
             self._base_color_map_path,
             self._normal_map_path,
             self._alpha_clip,
@@ -411,6 +734,36 @@ class MaterialTable(object):
         # type: (int, str, Optional[str]) -> None
         self.params(index).set_map_path(kind, path)
 
+    def set_model(self, index, model, keep_params=False):
+        # type: (int, Optional[str], bool) -> str
+        """Switch one material's shading model and return the model that stands."""
+        params = self.params(index)
+        params.set_model(model, keep_params=keep_params)
+        params.resolve_double_sided(self._names[int(index)])
+        return params.model
+
+    def set_param(self, index, name, value):
+        # type: (int, str, object) -> object
+        """Set one material parameter, clamped to its spec range."""
+        return self.params(index).set_param(name, value)
+
+    def reset_params(self, index):
+        # type: (int) -> Dict[str, object]
+        return self.params(index).reset_params()
+
+    def load_material(self, index, material):
+        # type: (int, object) -> Dict[str, object]
+        """Apply a parsed ``.T3D`` material to one row and return what it set.
+
+        The row is the caller's choice, not the file's: the names a ``.T3D``
+        carries belong to the source scene and have no reliable correspondence
+        to the material names baked into an ``.atree``.
+        """
+        params = self.params(index)
+        applied = params.apply_material(material)
+        params.resolve_double_sided(self._names[int(index)])
+        return applied
+
     def set_alpha_clip(self, index, value):
         # type: (int, object) -> None
         self.params(index).alpha_clip = value
@@ -499,27 +852,42 @@ class MaterialTable(object):
     @staticmethod
     def from_dicts(rows):
         # type: (object) -> MaterialTable
-        """Build a table from flat row dicts, the shape the CLI keeps state in.
+        """Build a table from flat row dicts, the shape the CLI and the UI keep state in.
 
-        Map paths and the double sided flag are read under every name the viewer
-        and the renderer have used, and an explicit flag wins over the name, so a
-        row that already carries a decision is never second guessed.
+        Map paths, the shading model, the parameter dict and the double sided flag
+        are each read under every name the viewer has used, and an explicit flag
+        wins over the model and the name, so a row that already carries a decision
+        is never second guessed. Parameters may sit beside the map slots or inside a
+        nested ``params`` object; both are accepted so a table round trips through
+        either shape without a translation layer.
         """
         names = []  # type: List[str]
-        params = []  # type: List[MaterialParams]
+        built = []  # type: List[MaterialParams]
         for row in rows:
             if not isinstance(row, dict):
                 raise AtreeFormatError("material row must be an object")
             names.append(str(row.get("name", "")))
-            params.append(
+            nested = _first_key(row, PARAMS_KEYS)
+            nested = dict(nested) if isinstance(nested, dict) else {}
+            flat = {name: row[name] for name in PARAM_SPEC if name in row}
+            built.append(
                 MaterialParams(
-                    base_color_map_path=_first_key(row, BASE_COLOR_MAP_KEYS),
-                    normal_map_path=_first_key(row, NORMAL_MAP_KEYS),
-                    alpha_clip=row.get("alpha_clip", DEFAULT_ALPHA_CLIP),
+                    base_color_map_path=nested.get("base_color_map")
+                    or _first_key(row, BASE_COLOR_MAP_KEYS),
+                    normal_map_path=nested.get("normal_map")
+                    or _first_key(row, NORMAL_MAP_KEYS),
+                    alpha_clip=_first_key(row, ("alpha_clip",))
+                    if _first_key(row, ("alpha_clip",)) is not None
+                    else DEFAULT_ALPHA_CLIP,
                     double_sided=_first_key(row, DOUBLE_SIDED_KEYS),
+                    model=_first_key(row, MODEL_KEYS) or nested.get("model"),
+                    params=dict(flat, **{
+                        name: value for name, value in nested.items()
+                        if name in PARAM_SPEC
+                    }),
                 )
             )
-        return MaterialTable(names, params)
+        return MaterialTable(names, built)
 
     def save_preset(self, path):
         # type: (Union[str, Path]) -> Path

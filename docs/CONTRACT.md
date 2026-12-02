@@ -246,10 +246,15 @@ vertex normals, it is never an error.
 ## 4. render public API (dev2)
 
 ```python
-VisChannel: str constants in channels.py
-  "shade", "vertex_normal", "vertex_tangent", "vertex_color",
-  "uv0", "uv1", "uv2", "uv3", "base_color", "detailed_normal"
-available_channels(res: AtreeResource) -> list[str]   # hides what the asset lacks
+VisChannel: str constants in channels.py, in dropdown order and with the same
+  integer codes as ``common.wgsl``'s ``CH_*`` (pinned by tests/test_render_channels.py)
+  vertex group:   "vertex_normal", "vertex_tangent", "vertex_color",
+                  "uv0", "uv1", "uv2", "uv3", "material_id"
+  material group: "base_color", "world_normal", "roughness", "metallic",
+                  "specular", "subsurface_color"
+available_channels(res: AtreeResource) -> list[str]   # hides the vertex outputs the asset lacks
+map_presence(res: AtreeResource, cluster: int | None = None) -> (bool, bool, bool)
+                                   # (base color map, normal map, is the answer known)
 voxel_backends() -> list[str]      # ["hardware", "compute"]
 debug_layers() -> list[str]        # ["bvh_box", "lod_sphere", "cluster_bounds",
                                    #  "mip_label", "selection_hull"]
@@ -296,11 +301,14 @@ pinned at the documented level pose; section 10.35 records the as-built band mod
 and its formula.
 
 Channel semantics that are fixed by the decisions round:
-- Channels are mutually exclusive, `shade` is the default; no channel stacking.
-- Alpha clip (default 0.333) applies **only** to the channels that sample a
-  material map, `base_color` and `detailed_normal`. `vertex_normal`,
-  `vertex_tangent`, `vertex_color` and `uv0..uv3` must ignore clipping so they
-  stay fully visible.
+- Channels are mutually exclusive, `vertex_normal` is the default; no channel
+  stacking. (`shade` was the default until requirement 3.3 deleted it: with a real
+  shading model an albedo pass and a `base_color` pass are the same picture twice.)
+- Alpha clip (default 0.333) applies **only** to the six material channels, and only
+  where a shading model produces an opacity: the standard model honours it, the two
+  Megaplant ports write opacity 1 like the reference materials do. `vertex_normal`,
+  `vertex_tangent`, `vertex_color`, `uv0..uv3` and `material_id` must ignore clipping
+  so they stay fully visible.
 - UV channels: `r = uv.x`, `g = uv.y`, `b = 0`, multiplied by a checkerboard
   derived from `fract(uv * k)` with `k` a named constant, so overlapping and
   stretched UV regions are visible. UV1..UV3 use the same formula.
@@ -536,7 +544,12 @@ available_channels(res, cluster: int | None = None) -> list[str]
 #   voxel clusters always expose vertex_color (the builder writes a color slot
 #   even when has_vertex_colors is false), mesh clusters only expose it when the
 #   header flag is set; uv1..uv3 require res.num_tex_coords > n;
-#   vertex_tangent requires res.has_tangents.
+#   vertex_tangent requires res.has_tangents. The six material channels are in the
+#   answer whatever the maps say: an untextured material still evaluates, so hiding
+#   the channel would hide the fact that nothing is assigned.
+map_presence(res, cluster: int | None = None) -> (bool, bool, bool)
+#   the truth about the two maps and whether the resource could answer at all, which
+#   is what used to be inferred from a channel being missing from the list above.
 
 # atreeviewer/render/renderer.py, owner dev2, added to section 4
 ViewerRenderer.attach_target(view, width: int, height: int, pixel_format: str = "") -> None
@@ -548,11 +561,13 @@ ViewerRenderer.detach_target() -> None      # render_to_view stays as an alias
   `QRenderWidget` still attached to a parent makes the interpreter segfault with
   exit code 139 at shutdown; dev3 reproduced this with a probe containing no
   project code. This is a hard rule for dev3, dev4 and any future holder.
-- Channel `shade` does **not** sample material maps and is **not** subject to
-  alpha clip. Requirement 5.1 puts map sampling in the extra channels, so
-  `base_color` and `detailed_normal` are the only map driven and the only
-  clipped channels. dev2's current test that asserts shade clips must be
-  inverted.
+- The clip and opacity rules key on the **group**, not on which channel happens to
+  read a map: the seven vertex channels paint at full opacity and are never clipped,
+  the six material channels carry the evaluated surface and are clipped when the
+  material's own model produces an opacity. Requirement 3.3 deleted `shade`, so this
+  bullet used to name `base_color` and `detailed_normal` as the only map driven and
+  the only clipped channels; `world_normal` is what `detailed_normal` became, and it
+  reads the port's tangent frame rather than a second map.
 - UV view constants: `UV_TILE_N = 8`, `UV_DARK = 0.35`, same names in Python and
   WGSL. Accepted, and the dropdown label is the only thing that distinguishes UV
   sets when their data matches; the synthetic fixture gives each set a different
@@ -2140,3 +2155,106 @@ test is expected to pick this up at the next merge rather than merge a tree that
 offers two names for one backend.
 
 
+
+
+## 10.38 The Material Editor edits materials: two Megaplant models, one Load Material door, fourteen channels
+
+The user asked for three things: implement `Megaplant_Leaves` and `Megaplant_Trunk`
+completely with every material parameter they carry, delete the Save Preset and Load
+Preset buttons in favour of one `Load Material` button that reads a `.T3D` material
+instance, and rewrite the visualisation into two groups, a vertex half (`Normal`,
+`Tangent`, `Color`, `UV0` to `UV3`, `Material`, each material a random colour) that
+shows only what the loaded model actually outputs, and a material half (`Base Color`,
+`World Normal`, `Roughness`, `Metallic`, `Specular`, `Subsurface Color`), with the old
+`Shade` channel removed. Eight questions were put to the user and answered; those
+answers are the specification below and they are binding on the code that moved.
+
+Ruling 1, the two models. `render/shaders/common.wgsl` now runs the three shading
+models the record can name -- `MODEL_STANDARD`, `MODEL_LEAVES`, `MODEL_TRUNK` as 0, 1,
+2 -- with the leaves and trunk equations read off the reference materials in
+`ARP/Source/Arctic/Materials`, including the base colour controls, the translucency
+controls, the roughness contrast and seeds split, the specular leaves/seeds pair with
+its ceiling, and the trunk's AO weighted roughness and specular. Only the parts a
+visualisation can compute are ported: there is no wind, no season blend, no seed
+randomisation pass and no health mask, because none of them has an input the viewer
+is given. `core.materials.PARAM_SPECS` is the authored list those equations read, 18
+parameters with the label, kind, default, range and step each one carries, and
+`model_params` answers per model.
+
+Ruling 2, six channels and no Lit. The material half is exactly the six named above.
+A `lit` channel was offered as an option and refused: with a real shading model it is
+a seventh way to draw the same picture, and the user asked for the GBuffer outputs.
+
+Ruling 3, who may be hidden. `available_channels` hides a vertex output the asset does
+not carry -- `vertex_tangent` without tangents, `uv2`/`uv3` past `num_tex_coords`,
+`vertex_color` for a mesh with no colour stream -- and nothing else. The six material
+channels are always offered, because they evaluate the model rather than sample a
+texture, and an untextured material still has a roughness. Whether a map is really
+assigned moved to `map_presence(resource, cluster)`, which answers the two booleans
+plus whether the session could tell at all.
+
+Ruling 4, one door. `ui/material_editor.py` has a single `Load Material` button. It
+aims at the selected row, never the whole table, because a `.T3D` describes one
+material instance and the baked list says nothing about which row it belongs to. The
+editor calls `MaterialEditor.load_material_file`, which goes through
+`controller.load_material` into `core.t3d.load_material_file` and
+`MaterialTable.load_material`, then reads the row back from the controller so the
+panel shows what landed. The button opens a file dialog; the harness drives the same
+method, which is what state 9 of `tools/visual_acceptance.py` records.
+
+Ruling 5, what a file can ask for that the viewer cannot do. Silently, in the render:
+an unsupported parameter occupies no slot and changes no pixel. Not silently, in the
+answer: the reply lists every name it dropped under `ignored`, `material <i> show` and
+`material list` carry `source_material`, and the row keeps the model the file resolved
+to. A name the viewer does have but that belongs to the other model is refused outright
+(`material parameter 'roughness' belongs to standard, not to megaplant_leaves`) rather
+than switching the model back and losing the rest.
+
+Ruling 6, the record grows. A `Material` is 256 bytes and 64 float32 lanes instead of the 32 it
+was -- eight floats, one base colour and the four standard scalars -- because the three
+models together need 22 parameter floats plus two integer lanes. `geometry.MATERIAL_SLOTS`, `MATERIAL_DEFAULTS`,
+`MATERIAL_ALPHA_CLIP_INDEX`, `MATERIAL_FLAGS_INDEX`, `MATERIAL_MODEL_INDEX`,
+`MODEL_CODES` and the `FLAG_*` bits are one ABI with the WGSL `struct Material` and its
+lane comments, and `tests/test_render_channels.py` now says so: `MaterialAbiPinTest`
+parses the struct, checks each slot lands on the lane and component the comment names,
+checks the shader reads exactly the claimed lanes and no spare one, checks the defaults
+against `PARAM_SPECS`, and packs a record to confirm each value reaches the float the
+shader will read. `ChannelAbiPinTest` pins the fourteen `CH_*` codes against
+`channels.CHANNEL_CODE`, checks the two groups are the contiguous runs the shader's
+single integer compares assume, and checks `cli/protocol.py` restates the render table
+rather than keeping a second one.
+
+Ruling 7, leaves are not clipped. The port writes opacity 1 like the reference does, so
+a leaf quad stays a full quad and the silhouette stays where the authored material put
+it; `alpha_clip` therefore governs the standard model only. The vertex channels are
+never clipped whatever the model, which is what keeps a masked leaf visible in `uv0`.
+
+Ruling 8, `Shade` is gone and `vertex_normal` opens the session. An albedo-only pass and
+a `base_color` pass are the same picture twice once a shading model exists, so the
+default is the one attribute every bake carries. `channels.DEFAULT_CHANNEL`,
+`protocol.DEFAULT_CHANNEL` and the UI's opening state all read it from the table instead
+of naming a channel.
+
+Nothing is persisted. A loaded `.T3D` lives in the session: no sidecar file, no
+preference, no rewrite of the `.atree`, and reloading the asset forgets the row's source.
+`MaterialTable.save_preset` and `load_preset` stay in `core` with their tests, because the
+preset format is dev1's business and a caller outside the GUI may still want it; what
+disappeared is the widget path, and `ui.material_editor` has no preset method left.
+Section 10.29 keeps its sentence about `MaterialEditor.load_preset` because it is a dated
+review record of what was true when that merge was audited.
+
+The migration touched five test suites and one tool: `test_channels_synthetic` lost the
+map gating rule and gained the `map_presence` claim, `test_render_debug`, `test_render_voxel`
+and `test_render_channels` moved off `shade` and `detailed_normal` (a neutral channel in
+the render tests is `vertex_normal`, in the voxel consistency cases it is `vertex_color`,
+which has no shading model in the way), `test_cli_empty_session` reads the new default, and
+`test_cli_end_to_end` now asserts the six material channels stay feedable with the maps
+bound or cleared and that the documented duplicate pairs are the only ones.
+`tools/visual_acceptance.py` reads its opening channel from `facade.default_channel_name()`
+instead of preferring a list of names, records the Load Material button and the absence of
+any preset method, and captures a real `.T3D` load into the row when the asset tree has one.
+
+This work is confined to `dev/3`. It is not merged into `main`, and no other branch was
+touched: the four pixel baselines under `tools/pixel_baseline/` are re-archived from this
+tree, with `09_material_editor.png` showing the model dropdown and the parameter rows of
+an authored material rather than two preset buttons.

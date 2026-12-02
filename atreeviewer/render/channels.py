@@ -7,15 +7,25 @@ Channel names are the public strings used by the UI, the CLI protocol and the
 renderer. Each maps to an integer that is uploaded in the frame uniform buffer.
 The integer encoding is part of the GPU ABI: ``shaders/common.wgsl`` switches on
 the same numbers. Change both sides together.
+
+The channels come in two groups. ``VERTEX_CHANNELS`` show what the asset *carries*
+(positions aside: normals, tangents, colors, UV sets, which material a face uses)
+and ``MATERIAL_CHANNELS`` show what the shading model *produces* after the Megaplant
+evaluation. A vertex channel disappears from ``available_channels`` when the loaded
+model has no such stream, which is why a mesh without tangents offers no Tangent
+entry; a material channel never does, because ``roughness`` is meaningful for a flat
+constant material too.
 """
 
 from __future__ import annotations
+
+from .geometry import MATERIAL_SLOTS
 
 # ---------------------------------------------------------------------------
 # Public channel ids (contract section 4)
 # ---------------------------------------------------------------------------
 
-SHADE = "shade"
+#: vertex attribute channels
 VERTEX_NORMAL = "vertex_normal"
 VERTEX_TANGENT = "vertex_tangent"
 VERTEX_COLOR = "vertex_color"
@@ -23,21 +33,37 @@ UV0 = "uv0"
 UV1 = "uv1"
 UV2 = "uv2"
 UV3 = "uv3"
+MATERIAL_ID = "material_id"
+#: material evaluation channels
 BASE_COLOR = "base_color"
-DETAILED_NORMAL = "detailed_normal"
+WORLD_NORMAL = "world_normal"
+ROUGHNESS = "roughness"
+METALLIC = "metallic"
+SPECULAR = "specular"
+SUBSURFACE_COLOR = "subsurface_color"
 
 #: channel name -> uniform integer. Keep in sync with ``common.wgsl``.
+#:
+#: ``shade`` is gone: with a real shading model an albedo-only pass and a ``base_color``
+#: pass are the same picture twice, and a default that duplicates a listed channel is
+#: one more name for the user to compare. ``vertex_normal`` is the default instead.
+#: ``detailed_normal`` is folded into ``world_normal``, which reads the same normal map
+#: but through the port's own tangent frame.
 CHANNEL_CODE = {
-    SHADE: 0,
-    VERTEX_NORMAL: 1,
-    VERTEX_TANGENT: 2,
-    VERTEX_COLOR: 3,
-    UV0: 4,
-    UV1: 5,
-    UV2: 6,
-    UV3: 7,
+    VERTEX_NORMAL: 0,
+    VERTEX_TANGENT: 1,
+    VERTEX_COLOR: 2,
+    UV0: 3,
+    UV1: 4,
+    UV2: 5,
+    UV3: 6,
+    MATERIAL_ID: 7,
     BASE_COLOR: 8,
-    DETAILED_NORMAL: 9,
+    WORLD_NORMAL: 9,
+    ROUGHNESS: 10,
+    METALLIC: 11,
+    SPECULAR: 12,
+    SUBSURFACE_COLOR: 13,
 }
 
 #: Reverse lookup, used when reporting errors.
@@ -45,6 +71,65 @@ CHANNEL_NAME = {code: name for name, code in CHANNEL_CODE.items()}
 
 #: Every channel in display order (top to bottom in the UI dropdown).
 ALL_CHANNELS = list(CHANNEL_CODE.keys())
+
+#: The two groups, in dropdown order. The UI renders them under headings.
+VERTEX_CHANNELS = (
+    VERTEX_NORMAL,
+    VERTEX_TANGENT,
+    VERTEX_COLOR,
+    UV0,
+    UV1,
+    UV2,
+    UV3,
+    MATERIAL_ID,
+)
+MATERIAL_CHANNELS = (
+    BASE_COLOR,
+    WORLD_NORMAL,
+    ROUGHNESS,
+    METALLIC,
+    SPECULAR,
+    SUBSURFACE_COLOR,
+)
+
+#: ``channel name -> label the UI shows``. The ids stay snake_case for the protocol;
+#: the dropdown says "Base Color" and not "base_color", and the six material channels
+#: are named after the GBuffer output they read rather than the map behind them.
+CHANNEL_LABELS = {
+    VERTEX_NORMAL: "Normal",
+    VERTEX_TANGENT: "Tangent",
+    VERTEX_COLOR: "Color",
+    UV0: "UV0",
+    UV1: "UV1",
+    UV2: "UV2",
+    UV3: "UV3",
+    MATERIAL_ID: "Material",
+    BASE_COLOR: "Base Color",
+    WORLD_NORMAL: "World Normal",
+    ROUGHNESS: "Roughness",
+    METALLIC: "Metallic",
+    SPECULAR: "Specular",
+    SUBSURFACE_COLOR: "Subsurface Color",
+}
+
+#: The channel a viewport starts on and the value ``channel reset`` returns to.
+DEFAULT_CHANNEL = VERTEX_NORMAL
+
+#: Channel shown when an asset offers nothing at all, which cannot happen for a
+#: loaded representation but does for an empty session.
+FALLBACK_CHANNELS = (VERTEX_NORMAL, BASE_COLOR)
+
+#: The channels no representation can fail to answer: one is a vertex attribute
+#: every bake writes, the other is the cluster itself. ``available_channels`` keeps
+#: both whatever the maps, tangents or uv sets say, and ``cli/protocol.py`` restates
+#: the same pair for a session that has no render layer to ask.
+UNCONDITIONAL_CHANNELS = (VERTEX_NORMAL, MATERIAL_ID)
+
+
+def channel_label(name: str) -> str:
+    """Return the display label for a channel id, or the id itself."""
+    return CHANNEL_LABELS.get(str(name), str(name))
+
 
 #: Channels that need UV data, in UV-set order.
 #: channel names that show a uv set, in dropdown order
@@ -64,6 +149,50 @@ UV_DARK = 0.35
 #: literal and ``tests/test_render_channels.py`` greps for it, so the two sides
 #: cannot drift apart silently.
 VERTEX_COLOR_SEMANTIC_SCALE = (0.6, 0.6, 0.15)
+
+#: The ``material_id`` palette: one deterministic colour per material index, so a
+#: table of twelve materials gives twelve visibly different hues and re-loading the
+#: same asset colours it the same way. ``common.wgsl`` reproduces the golden angle
+#: ramp from this index; ``CHANNEL_HUE_STEP`` is the shared constant.
+CHANNEL_HUE_STEP = 0.6180339887498949
+#: First hue of the ramp, a teal that no later material collides with on screen.
+CHANNEL_HUE_START = 0.46
+#: Saturation and value of the ramp: high enough that adjacent materials differ,
+#: below 1.0 so a pale material is not the same as a blank background.
+CHANNEL_HUE_SATURATION = 0.62
+CHANNEL_HUE_VALUE = 0.95
+
+
+def material_color(index: int):
+    """Return the ``(r, g, b)`` in 0..1 the ``material_id`` channel gives index.
+
+    Mirrors the ``hsv_to_rgb`` ramp in ``shaders/common.wgsl`` so the overlay legend,
+    the material editor swatch and the pixels agree about which colour is which
+    material. Indices below 48 cycle without a visible repeat; past that they do, and
+    the shader uses the same modulo, so the Python side cannot promise uniqueness.
+    """
+    slot = int(index)
+    if slot < 0:
+        slot = 0
+    hue = (CHANNEL_HUE_START + slot * CHANNEL_HUE_STEP) % 1.0
+    saturation = CHANNEL_HUE_SATURATION
+    value = CHANNEL_HUE_VALUE
+    sector = hue * 6.0
+    position = sector % 1.0
+    chroma = value * saturation
+    floor = value - chroma
+    ramp = chroma * position
+    if sector < 1.0:
+        return (value, floor + ramp, floor)
+    if sector < 2.0:
+        return (floor + chroma - ramp, value, floor)
+    if sector < 3.0:
+        return (floor, value, floor + ramp)
+    if sector < 4.0:
+        return (floor, floor + chroma - ramp, value)
+    if sector < 5.0:
+        return (floor + ramp, floor, value)
+    return (value, floor, floor + chroma - ramp)
 
 
 def channel_code(name: str) -> int:
@@ -113,6 +242,11 @@ _NM_KEYS = ("normal_map_path", "normal_map", "normal_texture")
 _CLIP_KEYS = ("alpha_clip", "alpha_threshold")
 _TWO_SIDED_KEYS = ("double_sided", "two_sided", "is_two_sided", "double_side")
 _COLOR_KEYS = ("base_color", "base_color_factor", "diffuse_color", "color")
+_MODEL_KEYS = ("model", "material_model", "shading_model")
+#: The resolved parameter mapping. ``core.materials.MaterialParams.to_dict()`` nests it
+#: under ``params``; a hand written CLI table row spells the scalars out flat, so both
+#: shapes are read and the flat keys are the fallback, not the other way around.
+_PARAMS_KEYS = ("params", "material_params")
 
 #: The voxel builder resolves ``double_sided`` from the material name until
 #: dev1's ``MaterialParams.double_sided`` lands as a real bool (contract 9.5).
@@ -143,6 +277,43 @@ def _attr(source, names, default=None):
     return default
 
 
+#: Every parameter name the ``Material`` record carries, vector components folded
+#: back to their base name. Derived from :data:`~atreeviewer.render.geometry.MATERIAL_SLOTS`
+#: so the ABI table and the reader cannot fall out of step when a slider is added.
+_PARAM_NAMES = tuple(sorted({key.split(".", 1)[0] for key in MATERIAL_SLOTS}))
+
+
+def _read_model(source, fallback="standard") -> str:
+    """The shading model one table row declares, normalized for ``MODEL_CODES``."""
+    value = _attr(source, _MODEL_KEYS, None)
+    if value is None:
+        return fallback
+    return str(value).strip().lower().replace(" ", "_")
+
+
+def _read_params(source) -> dict:
+    """Return ``{parameter name -> value}`` for one table row.
+
+    A resolved ``MaterialParams`` answers through the nested mapping under
+    ``params``; a hand written table row spells the scalars out beside the map paths.
+    The nested form wins because it is the one ``core.materials`` keeps in sync with
+    the model's own defaults, and an unreadable value is dropped rather than raising:
+    one bad row must not blank the whole material pass.
+    """
+    out = {}
+    nested = _attr(source, _PARAMS_KEYS, None)
+    for name in _PARAM_NAMES:
+        for holder in (nested, source):
+            if holder is None:
+                continue
+            value = _attr(holder, (name,), None)
+            if value is None:
+                continue
+            out[name] = value
+            break
+    return out
+
+
 def material_entries(table) -> list:
     """Return one plain dict per material for any table shape.
 
@@ -154,7 +325,8 @@ def material_entries(table) -> list:
 
     Every returned dict carries ``index``, ``name``, ``base_color_map_path``,
     ``normal_map_path``, ``alpha_clip``, ``double_sided`` (``None`` when the
-    table does not resolve it), ``base_color`` and ``source``.
+    table does not resolve it), ``base_color``, ``model`` and ``params`` (the
+    shading parameters the ``Material`` record is packed from) and ``source``.
     """
     if table is None:
         return []
@@ -220,6 +392,8 @@ def material_entries(table) -> list:
                 "alpha_clip": _attr(source, _CLIP_KEYS, None),
                 "double_sided": None if two_sided is None else bool(two_sided),
                 "base_color": _attr(source, _COLOR_KEYS, None),
+                "model": _read_model(source),
+                "params": _read_params(source),
                 "source": source,
             }
         )
@@ -230,10 +404,10 @@ def _material_table_of(resource):
     """Return a material table reachable from ``resource``, or ``None``.
 
     ``None`` means "the caller gave us no material information at all", which is
-    different from "an empty table". ``available_channels`` hides the map
-    channels only for the second case, because contract section 5 requires a
-    missing map to degrade rather than to disappear: a viewer that has not built
-    its material state yet must still be able to select ``base_color``.
+    different from "an empty table". ``available_channels`` no longer hides anything
+    on the strength of that distinction --- every material channel is always offered
+    --- but the overlay and the CLI report it, because "no map bound, showing the
+    constant" and "no material state yet" are different things to tell a user.
     """
     if isinstance(resource, dict):
         for key in ("materials", "material_table", "params"):
@@ -335,6 +509,32 @@ def cluster_is_voxel(resource, cluster):
         return None
 
 
+def _vertex_capability_reason(resource, cluster, name) -> str:
+    """Why a *vertex* channel is not offered, or ``""`` when it is.
+
+    Only the attribute channels have a reason to be missing: a material channel is a
+    computation over the material record, not a stream the asset has to carry, so the
+    six of them are always offered and never appear here.
+    """
+    flags = _flag_view(resource)
+    has_tangents = bool(flags.get("has_tangents", False))
+    has_vertex_colors = bool(flags.get("has_vertex_colors", False))
+    num_tex_coords = int(flags.get("num_tex_coords", 0) or 0)
+    voxel = cluster_is_voxel(resource, cluster)
+    if name == VERTEX_TANGENT and not has_tangents:
+        return "asset stream carries no tangents"
+    if name == VERTEX_COLOR:
+        # A voxel cluster's color slot exists by construction; only a mesh cluster
+        # is gated on the header flag (contract 9.3).
+        if voxel is not True and not has_vertex_colors:
+            return "asset stream carries no vertex colors"
+    if name in UV_CHANNELS:
+        uv_index = int(name[2])
+        if uv_index >= num_tex_coords:
+            return "asset has only %d UV set(s)" % num_tex_coords
+    return ""
+
+
 def available_channels(resource, cluster=None) -> list:
     """Return the channels a given asset can actually show (contract 9.2).
 
@@ -349,79 +549,54 @@ def available_channels(resource, cluster=None) -> list:
     ``cluster`` selects the representation the list is computed for and may be a
     cluster id, a ``RepresentationId`` or a ``Geometry``. The rules are:
 
-    * ``shade`` and ``vertex_normal`` are always present, every representation
-      carries decoded normals.
+    * ``vertex_normal`` is always present, every representation carries decoded
+      normals, and it is the channel a viewport starts on.
     * ``vertex_tangent`` needs ``has_tangents``.
     * ``vertex_color`` is present for every **voxel** cluster because the voxel
       builder always writes the color slot, even when the mesh attribute stream
       has none (contract 9.3). A **mesh** cluster needs ``has_vertex_colors``.
       Without a cluster argument the header flag decides.
     * ``uvN`` needs ``num_tex_coords > N``.
-    * ``base_color`` and ``detailed_normal`` are offered when a reachable
-      material table has the matching map assigned. With no table at all both
-      stay listed, because contract section 5 requires a missing map to degrade
-      to the constant color or the vertex normal instead of vanishing.
+    * ``material_id`` is always present: every representation resolves to at least
+      one material row, so the channel has something to colour.
+    * All six material channels are always present. They read the evaluated material,
+      which exists whether or not a map is bound --- contract section 5 requires a
+      missing map to degrade to the constant color or the vertex normal rather than
+      to hide the channel. ``map_presence`` still reports the truth for the overlay,
+      which says "no map" next to a channel that is showing a flat constant.
 
     Ordering follows ``ALL_CHANNELS`` so the UI dropdown is stable.
     """
-    flags = _flag_view(resource)
-    has_tangents = bool(flags.get("has_tangents", False))
-    has_vertex_colors = bool(flags.get("has_vertex_colors", False))
-    num_tex_coords = int(flags.get("num_tex_coords", 0) or 0)
-    voxel = cluster_is_voxel(resource, cluster)
-    has_bc, has_nm, known = map_presence(resource, cluster)
-
     out = []
     for name in ALL_CHANNELS:
-        if name == VERTEX_TANGENT and not has_tangents:
-            continue
-        if name == VERTEX_COLOR:
-            # A voxel cluster's color slot exists by construction; only a mesh
-            # cluster is gated on the header flag.
-            if voxel is not True and not has_vertex_colors:
-                continue
-        if name in UV_CHANNELS:
-            uv_index = int(name[2])
-            if uv_index >= num_tex_coords:
-                continue
-        if known and name == BASE_COLOR and not has_bc:
-            continue
-        if known and name == DETAILED_NORMAL and not has_nm:
+        if name in VERTEX_CHANNELS and _vertex_capability_reason(resource, cluster, name):
             continue
         out.append(name)
     return out
 
 
 def describe_channels(resource, cluster=None) -> list:
-    """Return a list of ``{"name", "code", "available", "reason"}`` dicts.
+    """Return a list of ``{"name", "code", "available", "reason", "label", "group"}`` dicts.
 
     Used by the CLI ``channel`` command so it can explain why an unavailable
-    channel is unavailable instead of silently hiding it.
+    channel is unavailable instead of silently hiding it, and by the UI to build the
+    two grouped sections of the dropdown.
     """
-    flags = _flag_view(resource)
     have = set(available_channels(resource, cluster))
-    num_tex_coords = int(flags.get("num_tex_coords", 0) or 0)
     voxel = cluster_is_voxel(resource, cluster)
-    has_bc, has_nm, known = map_presence(resource, cluster)
     rows = []
     for name in ALL_CHANNELS:
         if name in have:
             reason = ""
-        elif name == VERTEX_TANGENT:
-            reason = "asset stream carries no tangents"
-        elif name == VERTEX_COLOR:
-            reason = "asset stream carries no vertex colors"
-        elif name in UV_CHANNELS:
-            reason = "asset has only %d UV set(s)" % num_tex_coords
-        elif name == BASE_COLOR and known:
-            reason = "no material has a base color map assigned"
-        elif name == DETAILED_NORMAL and known:
-            reason = "no material has a normal map assigned"
+        elif name in MATERIAL_CHANNELS:
+            reason = ""
         else:
-            reason = "unavailable"
+            reason = _vertex_capability_reason(resource, cluster, name) or "unavailable"
         rows.append(
             {
                 "name": name,
+                "label": CHANNEL_LABELS[name],
+                "group": "material" if name in MATERIAL_CHANNELS else "vertex",
                 "code": CHANNEL_CODE[name],
                 "available": name in have,
                 "reason": reason,

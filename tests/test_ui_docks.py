@@ -3214,7 +3214,7 @@ class TestViewportTab(unittest.TestCase):
         _destroy(self.tab)
 
     def test_overlay_shows_frame_ms_and_channel(self):
-        self.tab.set_available_channels(["shade", "vertex_normal", "uv0"])
+        self.tab.set_available_channels(["vertex_normal", "uv0", "material_id"])
         self.tab.set_channel("vertex_normal")
         before = self.tab.frame_count()
         deadline = time.monotonic() + 0.4
@@ -3227,11 +3227,14 @@ class TestViewportTab(unittest.TestCase):
         self.assertTrue(self.tab.overlay.is_top_right())
 
     def test_channel_dropdown_only_lists_available(self):
-        self.tab.set_available_channels(["shade", "uv0", "base_color"])
+        self.tab.set_available_channels(["vertex_normal", "uv0", "base_color"])
         listed = [self.tab.channel_combo.itemText(i)
                   for i in range(self.tab.channel_combo.count())]
-        self.assertEqual(listed, ["shade", "uv0", "base_color"])
-        self.assertFalse(self.tab.set_channel("detailed_normal"))
+        self.assertEqual(listed, ["vertex_normal", "uv0", "base_color"])
+        # A channel the table does not have at all, and one the asset cannot feed, are
+        # both refused: the dropdown is the promise, and the renderer must be able to
+        # keep it.
+        self.assertFalse(self.tab.set_channel("subsurface_color"))
         self.assertTrue(self.tab.set_channel("uv0"))
         self.assertEqual(self.tab.channel(), "uv0")
         self.assertEqual(self.renderer.channels[-1], "uv0")
@@ -3241,19 +3244,19 @@ class TestViewportTab(unittest.TestCase):
 
         ``facade.default_available_channels`` used to mirror
         ``render.channels.available_channels`` by hand and had already drifted: it offered
-        ``uv0`` even for an asset with no UV set, and it ignored the material table that
-        decides the two map channels.  Both copies cannot be right, so the ui half now
-        delegates and this case pins the delegation instead of a spelling.
+        ``uv0`` even for an asset with no UV set.  Both copies cannot be right, so the ui
+        half now delegates and this case pins the delegation instead of a spelling.
         """
         from atreeviewer.render import channels
         bare = {"has_tangents": False, "has_vertex_colors": False, "num_tex_coords": 1}
         names = default_available_channels(bare)
         self.assertEqual(names, list(channels.available_channels(bare)))
-        # No material information is reachable from this dict, so the two map channels stay
-        # listed as degrading entries (CONTRACT.md section 5) while the uv sets the asset
-        # does not have are gone.
-        self.assertEqual(names, ["shade", "vertex_normal", "uv0", "base_color",
-                                "detailed_normal"])
+        # The vertex half follows the asset: one UV set, no tangents, no colors.  The
+        # material half is unconditional, because a channel that reads the shading model
+        # has something to show even when no texture is bound (CONTRACT.md section 5).
+        self.assertEqual(names, ["vertex_normal", "uv0", "material_id",
+                                "base_color", "world_normal", "roughness", "metallic",
+                                "specular", "subsurface_color"])
         self.assertNotIn("vertex_tangent", names)
         self.assertNotIn("uv1", names)
         rich_flags = {"has_tangents": True,
@@ -3262,19 +3265,18 @@ class TestViewportTab(unittest.TestCase):
                       "base_color_map": "a.png",
                       "normal_map": "b.png"}
         rich = default_available_channels(rich_flags)
-        self.assertEqual(rich, ["shade", "vertex_normal", "vertex_tangent",
-                               "vertex_color", "uv0", "uv1", "uv2", "uv3",
-                               "base_color", "detailed_normal"])
+        self.assertEqual(rich, list(channels.ALL_CHANNELS))
         self.assertEqual(rich, list(channels.available_channels(rich_flags)))
-        # A table that exists but assigns nothing is the case the local copy could not
-        # express, and it has to hide the channel instead of painting flat white.
+        # A table that exists but assigns nothing answers the same list: the six material
+        # channels are what the model evaluates, not what the disk holds.
         no_maps = default_available_channels(dict(bare, num_tex_coords=2, materials=[]))
-        self.assertEqual(no_maps, ["shade", "vertex_normal", "uv0", "uv1"])
         one_map = default_available_channels(dict(
             bare, num_tex_coords=2,
             materials=[{"name": "bark", "base_color_map": "bark.png"}]))
-        self.assertEqual(one_map, ["shade", "vertex_normal", "uv0", "uv1", "base_color"])
-        self.assertNotIn("detailed_normal", one_map)
+        self.assertEqual(no_maps, one_map)
+        self.assertEqual(no_maps, ["vertex_normal", "uv0", "uv1", "material_id",
+                                  "base_color", "world_normal", "roughness", "metallic",
+                                  "specular", "subsurface_color"])
         # The same rows the CLI ``channel`` command answers with, so a menu entry the user
         # cannot pick comes with the renderer's own reason rather than a ui invented one.
         self.assertEqual([row["name"] for row in describe_available_channels(bare)],
@@ -3283,7 +3285,7 @@ class TestViewportTab(unittest.TestCase):
                          "asset has only 2 UV set(s)")
         self.assertEqual(channel_reason(bare, "vertex_tangent"),
                          "asset stream carries no tangents")
-        self.assertEqual(channel_reason(bare, "shade"), "")
+        self.assertEqual(channel_reason(bare, "base_color"), "")
 
     def test_mouse_maps_to_orbit_camera(self):
         camera = FallbackOrbitCamera()
@@ -3912,13 +3914,13 @@ class TestHudReadoutMask(unittest.TestCase):
         host.resize(width, height)
         overlay = StatusOverlay(host=host)
         overlay.set_frame_ms(ms)
-        overlay.set_channel("detailed_normal")
+        overlay.set_channel("subsurface_color")
         overlay.set_idle(False)
         overlay.set_item_count(291)
         controls = overlay.enable_controls()
         controls.set_backends(["auto", "opengl", "wgpu"], "auto")
-        controls.set_channels(["shade", "vertex_normal", "detailed_normal"],
-                              "detailed_normal")
+        controls.set_channels(["vertex_normal", "base_color", "subsurface_color"],
+                              "subsurface_color")
         controls.set_layers(["lod", "cluster"], {"lod": True})
         host.show()
         _pump(pumps)
@@ -4142,11 +4144,11 @@ class TestHudReadoutMask(unittest.TestCase):
         host.resize(1280, 652)
         overlay = StatusOverlay(host=host)
         overlay.set_frame_ms(73.59)
-        overlay.set_channel("detailed_normal")
+        overlay.set_channel("subsurface_color")
         overlay.set_idle(False)
         controls = overlay.enable_controls()
         controls.set_backends(["auto", "opengl"], "auto")
-        controls.set_channels(["shade", "detailed_normal"], "detailed_normal")
+        controls.set_channels(["base_color", "subsurface_color"], "subsurface_color")
         controls.set_layers(["lod"], {})
         host.show()
         _pump(6)
@@ -4232,7 +4234,7 @@ class TestHudControlAlignment(unittest.TestCase):
         overlay.set_frame_ms(12.5)
         controls = overlay.enable_controls()
         controls.set_backends(["auto", "opengl", "wgpu"], "auto")
-        controls.set_channels(["shade", "detailed_normal"], "detailed_normal")
+        controls.set_channels(["base_color", "subsurface_color"], "subsurface_color")
         controls.set_layers(["lod", "cluster"], {"lod": True})
         host.show()
         _pump(6)
@@ -4493,27 +4495,121 @@ class TestMaterialEditor(unittest.TestCase):
         with self.assertRaises(KeyError):
             self.tab.apply_map(77, "bc", "x.png")
 
-    def test_preset_round_trip_is_ascii_json(self):
-        texture = _texture("preset_base.png")
-        self.tab.apply_map(0, "bc", texture)
-        self.tab.set_alpha_clip(0, 0.42)
-        target = os.path.join(_TMP_DIR,
-                              "ui_preset_probe.json")
+    def test_the_parameter_rows_come_from_the_controller(self):
+        """The editor builds sliders from ``material_models``, never from a copy.
+
+        The brief asks for *every* material parameter.  A hardcoded list here would be a
+        second ``PARAM_SPECS``, and the one that was tried before drifted; so the panel
+        asks the controller what the models expose and renders that, and a session that
+        cannot answer renders nothing rather than inventing a slider.
+        """
+        names = [row["name"] for row in self.controller.material_models()]
+        self.assertEqual([self.tab.model_combo.itemData(i)
+                          for i in range(self.tab.model_combo.count())], names)
+        standard = sorted(self.tab._param_widgets)
+        self.assertEqual(standard, sorted(
+            spec["name"] for spec in self.controller.material_models()[0]["params"]))
+        self.tab.set_model(0, "megaplant_leaves")
+        leaves = sorted(self.tab._param_widgets)
+        self.assertEqual(leaves, sorted(
+            spec["name"] for spec in self.controller.material_models()[1]["params"]))
+        self.assertNotEqual(leaves, standard,
+                            "the two models declare the same parameters, so the "
+                            "rebuild below proves nothing")
+        # A float spec is one spin box; a color spec is three, in rgb order.
+        float_row = self.tab._param_widgets["normal_strength"][0]
+        self.assertEqual(len(float_row), 1)
+        color_row = self.tab._param_widgets["base_color_controls"][0]
+        self.assertEqual([spin.prefix() for spin in color_row], ["R ", "G ", "B "])
+        # The spin box carries the spec's own range, so a value the renderer cannot use
+        # is unreachable from the panel instead of rejected later.
+        spec = [row for row in self.controller.material_models()[1]["params"]
+                if row["name"] == "normal_strength"][0]
+        self.assertEqual((float_row[0].minimum(), float_row[0].maximum()),
+                         (spec["min"], spec["max"]))
+        blind = MaterialEditorTab(controller=_SilentMaterialController())
+        blind.refresh()
+        self.assertEqual(sorted(blind._param_widgets), [])
+        self.assertIn("No parameters", blind.params_host.findChild(QLabel).text())
+        _destroy(blind)
+
+    def test_a_parameter_edit_reaches_the_controller(self):
+        seen = []
+        self.tab.material_changed.connect(lambda i, p: seen.append((i, dict(p))))
+        self.tab.set_model(0, "megaplant_leaves")
+        self.tab.set_param(0, "normal_strength", 2.5)
+        self.assertAlmostEqual(self.controller.materials()[0]["params"]["normal_strength"],
+                               2.5, places=6)
+        self.assertAlmostEqual(self.tab.param(0, "normal_strength"), 2.5, places=6)
+        self.tab.set_param(0, "base_color_controls", (1.0, 0.5, 0.25))
+        self.assertEqual(tuple(self.controller.materials()[0]["params"]
+                               ["base_color_controls"]), (1.0, 0.5, 0.25))
+        # Writing the widget is the same write, so the panel is not a display only.
+        self.tab._param_widgets["normal_strength"][0][0].setValue(4.0)
+        self.assertAlmostEqual(self.controller.materials()[0]["params"]["normal_strength"],
+                               4.0, places=6)
+        self.assertEqual([index for index, _payload in seen], [0, 0, 0, 0])
+        self.assertEqual([(i, key) for i, key, _v in self.tab.change_log][-3:],
+                         [(0, "normal_strength"), (0, "base_color_controls"),
+                          (0, "normal_strength")])
+
+    def test_load_material_applies_one_t3d_file_to_one_row(self):
+        """The single Load Material button, and what it records on the row."""
+        self.assertTrue(self.tab.load_button.isVisibleTo(self.tab))
+        self.assertEqual(self.tab.load_button.text(), "Load Material")
+        # A stand-in material file: the fake controller records the path and switches to
+        # the foliage model for it, it does not parse.  The real parse is dev1's and is
+        # covered by the CLI suite against the shipped .T3D files.
+        target = os.path.join(_TMP_DIR, "ui_material_probe_foliage.T3D")
         os.makedirs(os.path.dirname(target), exist_ok=True)
+        loaded = []
+        self.tab.material_loaded.connect(lambda i, p: loaded.append((i, p)))
         try:
-            saved = self.tab.save_preset(target)
-            with open(saved, "rb") as handle:
-                raw = handle.read()
-            self.assertTrue(_is_ascii_bytes(raw))
-            other = MaterialEditorTab(controller=FakeController(9, materials=2))
-            self.addCleanup(_destroy, other)
-            other.refresh()
-            self.assertEqual(other.load_preset(saved), 2)
-            self.assertAlmostEqual(other.alpha_clip(0), 0.42, places=6)
-            self.assertEqual(other.material(0)["base_color_map"], texture)
+            with open(target, "w", encoding="ascii") as handle:
+                handle.write("MaterialInstanceCustomizedProperties {\n}")
+            reply = self.tab.load_material_file(0, target.replace("\\", "/"))
+            self.assertIsInstance(reply, dict)
+            row = self.tab.material(0)
+            self.assertEqual(row["source_material"], target.replace("\\", "/"))
+            self.assertEqual(row["model"], "megaplant_leaves")
+            self.assertEqual(self.controller.materials()[0]["model"], "megaplant_leaves")
+            self.assertEqual(loaded, [(0, target.replace("\\", "/"))])
+            self.assertEqual(os.path.basename(self.tab.source_label.text()),
+                             "ui_material_probe_foliage.T3D")
+            self.assertIn((0, "load_material", target.replace("\\", "/")),
+                          self.tab.change_log)
         finally:
             if os.path.isfile(target):
                 os.remove(target)
+
+    def test_a_missing_material_file_is_reported_not_applied(self):
+        missing = os.path.join(_TMP_DIR, "absent_material.T3D").replace("\\", "/")
+        self.assertFalse(os.path.exists(missing))
+        before = dict(self.tab.material(0))
+        messages = []
+        self.tab.error.connect(messages.append)
+        self.tab.load_material_file(0, missing)
+        self.assertEqual(self.tab.material(0)["model"], before["model"])
+        self.assertNotIn("source_material", before)
+        self.assertNotEqual(self.tab.material(0).get("source_material", ""), missing)
+        self.assertIn("no such material file", self.tab.last_map_error)
+        self.assertTrue(messages, "the rejection must reach the status bar")
+
+    def test_the_preset_buttons_are_gone(self):
+        """Requirement: the preset pair is replaced, not added to.
+
+        A viewer-private JSON preset of three fields was a second format to keep in
+        sync; the ``.T3D`` the artist already has is what loads now.  This pins the
+        removal so the old widgets cannot come back alongside the new button.
+        """
+        for name in ("save_preset_button", "load_preset_button"):
+            self.assertFalse(hasattr(self.tab, name))
+        for name in ("save_preset", "load_preset", "preset_state", "apply_preset_state"):
+            self.assertFalse(callable(getattr(self.tab, name, None)))
+        texts = [button.text() for button in self.tab.findChildren(QPushButton)]
+        self.assertNotIn("Save Preset", texts)
+        self.assertNotIn("Load Preset", texts)
+        self.assertIn("Load Material", texts)
 
     def test_empty_state_disables_without_crash(self):
         empty = MaterialEditorTab(controller=FakeController(4, materials=0))
@@ -4525,25 +4621,16 @@ class TestMaterialEditor(unittest.TestCase):
         _pump()
         self.assertEqual(empty.materials(), [])
         self.assertFalse(empty.clip_spin.isEnabled())
-        self.assertFalse(empty.save_preset_button.isEnabled())
+        self.assertFalse(empty.load_button.isEnabled())
+        self.assertFalse(empty.model_combo.isEnabled())
         self.assertTrue(empty.hint.isVisibleTo(empty))
         self.assertIn("No asset loaded", empty.hint.text())
         # Editing an empty table must not explode.
         self.assertFalse(empty.select_material(0))
-        empty.apply_preset_state({"version": 1, "materials": []})
-
-    def test_preset_version_guard(self):
-        target = os.path.join(_TMP_DIR,
-                              "ui_preset_bad.json")
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        try:
-            with open(target, "w", encoding="ascii") as handle:
-                handle.write('{"version": 99, "materials": []}')
-            with self.assertRaises(ValueError):
-                self.tab.load_preset(target)
-        finally:
-            if os.path.isfile(target):
-                os.remove(target)
+        with self.assertRaises(KeyError):
+            empty.set_param(0, "roughness", 0.5)
+        with self.assertRaises(KeyError):
+            empty.load_material_file(0, "anything.T3D")
 
 
 # ---------------------------------------------------------------------------
@@ -4826,9 +4913,9 @@ class TestControlTextHygiene(unittest.TestCase):
         tab.show()
         _pump(2)
         tab.controls.set_backends(["wgpu", "cpu"], "wgpu")
-        tab.controls.set_channels(["shade", "vertex_normal"], "shade")
+        tab.controls.set_channels(["vertex_normal", "subsurface_color"], "vertex_normal")
         tab.controls.set_layers(["normals", "voxels"], {"normals": True})
-        tab.overlay.set_channel("shade")
+        tab.overlay.set_channel("vertex_normal")
         tab.overlay.set_frame_ms(1.5)
         tab.overlay.set_item_count(4)
         _pump()
@@ -6286,7 +6373,14 @@ VERBOSITY = 2
 #: bills this file 4.03 s and ``test_ui_app`` 5.55 s, which is 9.58 s of the 11 s the 10.26
 #: re-cut gives the pair (the 16 s in the paragraph above predates that re-cut, and
 #: ``test_ui_app``'s ceiling note carries the current split).
-TIME_BUDGET_S = 4.6
+#: The material editor grew a shading model picker, one widget row per authored parameter
+#: and the .T3D load door, so the panel is built four more times per run: five standalone
+#: runs of the finished file measured 4.32-5.00 s with 194 tests, 0 failures and 0 errors
+#: every time, and ``TestMaterialEditor`` accounts for 280 ms of it (it was 221 ms before).
+#: The spread between the fastest and slowest of those five is larger than the class cost,
+#: which is the same box noise the paragraphs above record, so the ceiling moves to 5.2 s
+#: rather than a case being cut.
+TIME_BUDGET_S = 5.2
 #: Live top level widgets after the suite.  Every fixture owns the windows it builds
 #: and destroys them through ``_destroy``, and the count is taken after a DeferredDelete
 #: flush, so nothing at all is allowed to survive.

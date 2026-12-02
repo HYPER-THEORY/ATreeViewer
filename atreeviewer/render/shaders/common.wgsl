@@ -14,7 +14,7 @@
 //   @group(2) @binding(0)  sampler                 linear, repeat
 //   @group(2) @binding(1)  texture_2d<f32>         base color map (RGBA8)
 //   @group(2) @binding(2)  texture_2d<f32>         normal map    (RGBA8)
-//   @group(2) @binding(3)  storage  Material        32 bytes
+//   @group(2) @binding(3)  storage  Material        256 bytes
 //
 // voxel_compute.wgsl reuses groups 0 and 2 unchanged and owns group 3 for the
 // voxel records, the cluster records, the screen cells and the indirect
@@ -24,8 +24,15 @@
 // Color space: every color produced below is authored in DISPLAY space, that is
 // the byte value you want in the final image divided by 255. finalize() turns
 // that into whatever the bound target format needs, so the same code is correct
-// on rgba8unorm (offscreen, exact bytes) and on bgra8unorm-srgb (a screen
-// canvas).
+// on rgba8unorm (offscreen, exact bytes) and on a bgra8unorm-srgb canvas.
+//
+// The Megaplant evaluation is the one exception and it is deliberate: the maps
+// are uploaded as rgba8unorm so a texel arrives verbatim, but the reference
+// material samples base color with sRGB enabled, so material_eval() linearizes
+// the texel, runs the equations in linear space like the reference does, and
+// each material channel re-encodes its result back to display before finalize().
+// Skipping that step makes a mid grey bark read as roughly twice as bright and
+// shifts every roughness and specular value derived from its red lane.
 
 struct FrameUniform {
     view: mat4x4<f32>,
@@ -61,25 +68,88 @@ struct DrawParams {
     pad1: u32,
 };
 
+/// One material row, 256 bytes, sixteen vec4 lanes.
+///
+/// The lane names are positional, not descriptive: ``leaves_0`` holds four
+/// unrelated leaves sliders and the shader reads ``.x``/``.y``/``.z``/``.w`` from
+/// it. This mirrors ``MATERIAL_SLOTS`` in ``render/geometry.py`` float for float,
+/// and ``tests/test_render_channels.py`` pins both sides by asserting that every
+/// slot index there lands on the lane and component named here. Renumbering one
+/// side alone therefore fails a test rather than silently tinting the bark.
+///
+/// ``tail.y`` and ``tail.z`` are unsigned integers carried in float lanes and
+/// read with bitcast<u32>, which costs no extra slot; the accessors below are the
+/// only places that do it.
 struct Material {
-    base_color: vec4<f32>,   // display space, a = opacity
-    alpha_clip: f32,         // negative: inherit FrameUniform.alpha_clip
-    has_base_color_map: u32,
-    has_normal_map: u32,
-    flags: u32,              // bit0 two sided
+    base_color: vec4<f32>,             // f0..f3   display space, a = opacity
+    standard: vec4<f32>,               // f4 alpha_clip, f5 metallic, f6 roughness, f7 specular_factor
+    base_color_controls: vec4<f32>,    // f8..f10  x saturation, y brightness, z power
+    translucency_controls: vec4<f32>,  // f12..f14 x saturation, y intensity, z power
+    leaves_0: vec4<f32>,               // f16 normal_strength, f17 roughness_contrast,
+                                       // f18 roughness_leaves_strength, f19 roughness_seeds_strength
+    leaves_1: vec4<f32>,               // f20 specular_leaves, f21 specular_seeds,
+                                       // f22 specular_max, f23 translucency_mask_threshold
+    trunk_0: vec4<f32>,                // f24 roughness_strength, f25 roughness_ao,
+                                       // f26 specular, f27 specular_ao
+    tail: vec4<f32>,                   // f28 ao_strength, f29 flags, f30 model, f31 spare
+    reserved: array<vec4<f32>, 8>,     // f32..f63 zeroed padding
 };
 
+const MODEL_STANDARD: u32 = 0u;
+const MODEL_LEAVES: u32 = 1u;
+const MODEL_TRUNK: u32 = 2u;
+
+const FLAG_TWO_SIDED: u32 = 1u;
+const FLAG_BASE_COLOR_MAP: u32 = 2u;
+const FLAG_NORMAL_MAP: u32 = 4u;
+
+fn mat_flags(mat: Material) -> u32 {
+    return bitcast<u32>(mat.tail.y);
+}
+
+fn mat_model(mat: Material) -> u32 {
+    return bitcast<u32>(mat.tail.z);
+}
+
+fn mat_has_base_color_map(mat: Material) -> u32 {
+    return (mat_flags(mat) & FLAG_BASE_COLOR_MAP) / FLAG_BASE_COLOR_MAP;
+}
+
+fn mat_has_normal_map(mat: Material) -> u32 {
+    return (mat_flags(mat) & FLAG_NORMAL_MAP) / FLAG_NORMAL_MAP;
+}
+
+fn mat_is_two_sided(mat: Material) -> bool {
+    return (mat_flags(mat) & FLAG_TWO_SIDED) != 0u;
+}
+
+fn mat_alpha_clip(mat: Material) -> f32 {
+    return mat.standard.x;
+}
+
 // Channel codes: keep aligned with atreeviewer/render/channels.py.
-const CH_SHADE: u32 = 0u;
-const CH_VERTEX_NORMAL: u32 = 1u;
-const CH_VERTEX_TANGENT: u32 = 2u;
-const CH_VERTEX_COLOR: u32 = 3u;
-const CH_UV0: u32 = 4u;
-const CH_UV1: u32 = 5u;
-const CH_UV2: u32 = 6u;
-const CH_UV3: u32 = 7u;
+const CH_VERTEX_NORMAL: u32 = 0u;
+const CH_VERTEX_TANGENT: u32 = 1u;
+const CH_VERTEX_COLOR: u32 = 2u;
+const CH_UV0: u32 = 3u;
+const CH_UV1: u32 = 4u;
+const CH_UV2: u32 = 5u;
+const CH_UV3: u32 = 6u;
+const CH_MATERIAL_ID: u32 = 7u;
 const CH_BASE_COLOR: u32 = 8u;
-const CH_DETAILED_NORMAL: u32 = 9u;
+const CH_WORLD_NORMAL: u32 = 9u;
+const CH_ROUGHNESS: u32 = 10u;
+const CH_METALLIC: u32 = 11u;
+const CH_SPECULAR: u32 = 12u;
+const CH_SUBSURFACE_COLOR: u32 = 13u;
+
+// The material_id palette, mirrored from channels.material_color so the pixels,
+// the editor swatch and the legend agree about which hue is which material. The
+// golden angle ramp separates twelve adjacent materials without a lookup table.
+const CHANNEL_HUE_START: f32 = 0.46;
+const CHANNEL_HUE_STEP: f32 = 0.6180339887498949;
+const CHANNEL_HUE_SATURATION: f32 = 0.62;
+const CHANNEL_HUE_VALUE: f32 = 0.95;
 
 // UV checkerboard, shared with channels.py under the same two names, which
 // contract 9.2 freezes: UV_TILE_N is the number of checker cells per UV period
@@ -120,6 +190,24 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     );
 }
 
+fn linear_to_srgb_scalar(v: f32) -> f32 {
+    let x = clamp(v, 0.0, 1.0);
+    if (x <= 0.0031308) {
+        return x * 12.92;
+    }
+    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+/// The inverse of srgb_to_linear(): the material channels are evaluated in linear
+/// space and re-encoded here so the viewer's display space contract still holds.
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        linear_to_srgb_scalar(c.x),
+        linear_to_srgb_scalar(c.y),
+        linear_to_srgb_scalar(c.z)
+    );
+}
+
 /// Turn a display-referred color into what must be written to the attachment so
 /// that the resulting bytes equal the requested color.
 fn finalize(c: vec4<f32>, srgb_target: u32) -> vec4<f32> {
@@ -131,14 +219,8 @@ fn finalize(c: vec4<f32>, srgb_target: u32) -> vec4<f32> {
 }
 
 // ---------------------------------------------------------------------------
-// Lighting and tangent space
+// Tangent space
 // ---------------------------------------------------------------------------
-
-fn lambert(normal_in: vec3<f32>, light_dir: vec3<f32>, light_color: vec3<f32>,
-           ambient: vec3<f32>) -> vec3<f32> {
-    let ndl = max(dot(normalize(normal_in), normalize(light_dir)), 0.0);
-    return ambient + light_color * ndl;
-}
 
 /// Pick the most stable axis to build an orthonormal tangent from a normal.
 fn ortho_axis(n: vec3<f32>) -> vec3<f32> {
@@ -153,7 +235,7 @@ fn ortho_axis(n: vec3<f32>) -> vec3<f32> {
 }
 
 /// Tangent -> world columns for a normal map. Uses the interpolated tangent when
-/// the asset has one, otherwise a deterministic frame, so detailed_normal still
+/// the asset has one, otherwise a deterministic frame, so world_normal still
 /// produces a visible perturbation without tangent data. A zero tangent (the
 /// padding value for assets without tangents) always takes the fallback branch.
 fn tangent_frame(in_normal: vec3<f32>, in_tangent: vec4<f32>) -> mat3x3<f32> {
@@ -220,6 +302,201 @@ fn uv_for_channel(channel: u32, v: Varyings) -> vec2<f32> {
     return v.uv3;
 }
 
+// ---------------------------------------------------------------------------
+// Megaplant surface evaluation
+//
+// A port of the two reference evaluations,
+//   ARP/Source/Arctic/Materials/Megaplant_Leaves/MegaplantLeavesCommon.slang
+//   ARP/Source/Arctic/Materials/Megaplant_Trunk/MegaplantTrunkCommon.slang
+// kept equation for equation, including the odd literals, because the point of
+// the material channels is that they read the same numbers the reference render
+// puts in the GBuffer. Where the two differ in spirit that is noted, and nothing
+// is clamped "for safety" that the reference leaves open: an unclamped normal
+// lerp and an unclamped specular top are visible features, not bugs.
+// ---------------------------------------------------------------------------
+
+/// Rec. 709 luminance weights, the same triple in both reference files.
+const MP_LUMA: vec3<f32> = vec3<f32>(0.21263900, 0.71516865, 0.07219232);
+/// The roughness gain the reference material multiplies the colour's red lane by.
+/// Not 2.1: the value is a float32 literal from the material graph.
+const MP_ROUGHNESS_GAIN: f32 = 2.0999999;
+
+/// Power with the reference's guard: a negative base to a fractional exponent is a
+/// NaN in WGSL and a clamped result in the material graph, so the base is floored.
+fn mp_pow(x: f32, e: f32) -> f32 {
+    return pow(max(x, 0.0), e);
+}
+
+fn mp_pow3(x: vec3<f32>, e: f32) -> vec3<f32> {
+    return pow(max(x, vec3<f32>(0.0)), vec3<f32>(e));
+}
+
+/// The GBuffer inputs one material produces, before any channel picks a field.
+struct MegaplantSurface {
+    tangent_normal: vec3<f32>,  // tangent space, deliberately not normalized
+    base_color: vec3<f32>,      // linear
+    specular: f32,              // dielectric F0 multiplier
+    roughness: f32,
+    subsurface_color: vec3<f32>,  // linear; zero for the trunk, which has none
+    metallic: f32,
+    ao: f32,
+};
+
+/// "Normal Strength": 1 as authored, 0 flat, above 1 exaggerates. The reference
+/// lerp is unclamped, and clamping here would quietly cap the slider. Its decoder
+/// is the contract 5.3 one: an 8 bit texel puts ``xy`` inside [-1, 1] anyway, so
+/// the reference's unclamped subtract and the clamped decode are the same value.
+fn mp_tangent_normal(normal_translucency: vec4<f32>, strength: f32) -> vec3<f32> {
+    let decoded = decode_normal_map(normal_translucency.rg);
+    return mix(decoded, vec3<f32>(0.0, 0.0, 1.0), 1.0 - strength);
+}
+
+/// x saturation, y brightness, z power, applied to a linear base colour.
+fn mp_base_color(linear: vec3<f32>, controls: vec3<f32>) -> vec3<f32> {
+    let luma = dot(linear, MP_LUMA);
+    let saturated = mix(linear, vec3<f32>(luma), 1.0 - controls.x);
+    return mp_pow3(saturated * controls.y, controls.z);
+}
+
+/// Translucency is a threshold test, not a smooth blend: above it the leaf values
+/// apply, below them the seed values do. The epsilon is the reference's, so a texel
+/// sitting exactly on the threshold picks the leaf branch rather than flickering.
+fn mp_leaves_mask(translucency: f32, threshold: f32) -> f32 {
+    if (abs(translucency - threshold) > 0.00001) {
+        return select(0.0, 1.0, translucency >= threshold);
+    }
+    return 1.0;
+}
+
+/// MegaplantLeavesCommon.evalMegaplantLeavesSurface.
+/// ``color_alpha`` and ``normal_translucency`` are linear texels; the B lane of the
+/// normal map is the translucency mask, not a normal Z.
+fn eval_megaplant_leaves(color_alpha: vec4<f32>, normal_translucency: vec4<f32>,
+                         mat: Material) -> MegaplantSurface {
+    var s: MegaplantSurface;
+    let translucency = normal_translucency.b;
+
+    s.tangent_normal = mp_tangent_normal(normal_translucency, mat.leaves_0.x);
+    s.base_color = mp_base_color(color_alpha.rgb, mat.base_color_controls.xyz);
+
+    // Subsurface color: the base colour tinted by the translucency channel, then
+    // given its own saturation and power pass through Translucency Controls.
+    let tc = mat.translucency_controls.xyz;
+    let sss = s.base_color * (translucency * tc.y);
+    let sss_luma = dot(sss, MP_LUMA);
+    s.subsurface_color = mp_pow3(mix(sss, vec3<f32>(sss_luma), 1.0 - tc.x), tc.z);
+
+    let mask = mp_leaves_mask(translucency, mat.leaves_1.w / 255.0);
+    let roughness_color = color_alpha.r * MP_ROUGHNESS_GAIN;
+    let roughness = mix(
+        roughness_color * mat.leaves_0.w,   // Roughness Seeds Strength
+        roughness_color * mat.leaves_0.z,   // Roughness Leaves Strength
+        mask);
+    s.roughness = clamp(mp_pow(roughness, mat.leaves_0.y), 0.0, 1.0);
+
+    // The leaves/seeds sliders are offsets in [-1, 1] on (1 - Color.R), and the
+    // result is floored at zero but only capped by Specular Max, which the authored
+    // instance sets to 0.55. min(max(...)) rather than a clamp to 1.
+    let specular_base = 1.0 - color_alpha.r;
+    let specular = mix(
+        specular_base + mix(-1.0, 1.0, mat.leaves_1.y),   // Specular Seeds
+        specular_base + mix(-1.0, 1.0, mat.leaves_1.x),   // Specular Leaves
+        mask);
+    s.specular = min(max(specular, 0.0), mat.leaves_1.z);
+
+    // Foliage is a dielectric: the reference writes metallic 0 and ao 1.
+    s.metallic = 0.0;
+    s.ao = 1.0;
+    return s;
+}
+
+/// MegaplantTrunkCommon.evalMegaplantTrunkSurface.
+/// Here the B lane of the normal map is ambient occlusion, which feeds roughness,
+/// specular and the GBuffer AO, and there is no subsurface term at all.
+fn eval_megaplant_trunk(color: vec4<f32>, normal_ao: vec4<f32>,
+                        mat: Material) -> MegaplantSurface {
+    var s: MegaplantSurface;
+    s.tangent_normal = mp_tangent_normal(normal_ao, mat.leaves_0.x);
+
+    let roughness_color = color.r * MP_ROUGHNESS_GAIN * mat.trunk_0.x;
+    let roughness_ao = (1.0 - normal_ao.b) * mat.trunk_0.y;
+    s.roughness = clamp(
+        mp_pow(roughness_color + roughness_ao, mat.leaves_0.y), 0.0, 1.0);
+
+    // Specular blends from (1 - Color.R) towards the AO channel, then halves: the
+    // reference's 0.5 is the dielectric F0 a default-lit surface starts from.
+    let specular_base = clamp(
+        mix(1.0 - color.r, normal_ao.b, mat.trunk_0.w), 0.0, 1.0) * 0.5;
+    s.specular = specular_base * mat.trunk_0.z;
+
+    s.base_color = mp_base_color(color.rgb, mat.base_color_controls.xyz);
+    s.ao = clamp(normal_ao.b * mat.tail.x, 0.0, 1.0);
+    s.subsurface_color = vec3<f32>(0.0);
+    s.metallic = 0.0;
+    return s;
+}
+
+/// The standard model, expressed as the same output struct: the constant colour
+/// times the map, the sliders taken verbatim, no AO and no subsurface. It has no
+/// reference material behind it, so unlike the two Megaplant models it stays in the
+/// viewer's own conventions.
+fn eval_standard(color_alpha: vec4<f32>, normal_map: vec4<f32>,
+                 mat: Material) -> MegaplantSurface {
+    var s: MegaplantSurface;
+    // ``color_alpha`` is already the linear texel when a map exists, so only the
+    // constant has to be brought into linear space; multiplying the display space
+    // value would leave the result in neither.
+    let linear_base = srgb_to_linear(mat.base_color.rgb);
+    var tint = linear_base;
+    if (mat_has_base_color_map(mat) > 0u) {
+        tint = linear_base * color_alpha.rgb;
+    }
+    s.base_color = tint;
+    if (mat_has_normal_map(mat) > 0u) {
+        s.tangent_normal = decode_normal_map(normal_map.xy);
+    } else {
+        s.tangent_normal = vec3<f32>(0.0, 0.0, 1.0);
+    }
+    s.roughness = mat.standard.z;
+    s.specular = mat.standard.w;
+    s.metallic = mat.standard.y;
+    s.subsurface_color = vec3<f32>(0.0);
+    s.ao = 1.0;
+    return s;
+}
+
+/// One dispatch over the shading models, in linear space on linear texels.
+///
+/// Everything below works in linear colour: the surface fields are documented that
+/// way and every material channel re-encodes with ``linear_to_srgb`` before it is
+/// written.  So the authored ``base_color`` has to be decoded on its way in as well,
+/// map or no map.  Skipping that was visible: a material with no texture put a
+/// display space number into a linear field, the re-encode brightened it, and the
+/// base color channel no longer returned the colour the table holds (0.5 came back as
+/// 0.73), which is what the voxel material split test measures.
+fn material_eval(bc_texel: vec4<f32>, nm_texel: vec4<f32>,
+                 mat: Material) -> MegaplantSurface {
+    // A missing map reads the neutral placeholder, so the flags decide whether the
+    // texel means anything; without one the leaves model evaluates the constant
+    // colour at zero translucency, which is flat but never blank.
+    var color = vec4<f32>(srgb_to_linear(mat.base_color.rgb), mat.base_color.a);
+    if (mat_has_base_color_map(mat) > 0u) {
+        color = vec4<f32>(srgb_to_linear(bc_texel.rgb), bc_texel.a);
+    }
+    var aux = vec4<f32>(0.5, 0.5, 0.0, 1.0);
+    if (mat_has_normal_map(mat) > 0u) {
+        aux = nm_texel;
+    }
+    let model = mat_model(mat);
+    if (model == MODEL_LEAVES) {
+        return eval_megaplant_leaves(color, aux, mat);
+    }
+    if (model == MODEL_TRUNK) {
+        return eval_megaplant_trunk(color, aux, mat);
+    }
+    return eval_standard(color, nm_texel, mat);
+}
+
 /// Shared channel dispatch. mesh.wgsl, voxel.wgsl and voxel_compute.wgsl all
 /// reach the same colour through this function so a voxel cluster renders
 /// identically no matter which backend drew it; only the way the varyings are
@@ -229,13 +506,18 @@ fn uv_for_channel(channel: u32, v: Varyings) -> vec2<f32> {
 /// The caller always samples (a 1x1 neutral placeholder texture is bound when a
 /// material has no map) and the flags decide whether the value is used.
 ///
-/// Contract 9.2 splits the ten channels into three groups and the whole clip
-/// rule keys on that split:
+/// The fourteen channels split in two, and the alpha and clip rules key on that
+/// split rather than on which channel happens to read a map:
 ///
-///   material channels   base_color, detailed_normal  sample a map, alpha clip applies
-///   shade               lambert of the vertex normal only, no map read, no clip
-///   attribute channels  vertex_normal, vertex_tangent, vertex_color, uv0..uv3
-///                       diagnostics, forced to full opacity
+///   vertex channels     vertex_normal, vertex_tangent, vertex_color, uv0..uv3,
+///                       material_id    diagnostics, full opacity, never clipped
+///   material channels   base_color, world_normal, roughness, metallic, specular,
+///                       subsurface_color   the evaluated surface
+///
+/// A Megaplant material discards nothing: the reference writes opacity 1 and lets
+/// the silhouette live in a channel the debug view is not drawing, so a leaf quad
+/// stays a full quad. Only the standard model honours alpha_clip, which is the
+/// frozen ``set_alpha_clip`` API and keeps working.
 ///
 /// The result carries a ``clipped`` flag instead of calling ``discard`` here
 /// because a compute entry point has no discard: every stage that wants the
@@ -245,31 +527,65 @@ struct Shaded {
     clipped: bool,      // true when the alpha clip rejected this texel
 };
 
-fn is_map_channel(channel: u32) -> bool {
-    return channel == CH_BASE_COLOR || channel == CH_DETAILED_NORMAL;
+fn is_material_channel(channel: u32) -> bool {
+    return channel >= CH_BASE_COLOR;
 }
 
 fn is_attribute_channel(channel: u32) -> bool {
-    return channel >= CH_VERTEX_NORMAL && channel <= CH_UV3;
+    return channel <= CH_MATERIAL_ID;
+}
+
+/// Hue to RGB for the material_id ramp. Kept in sync with the hand rolled
+/// equivalent in channels.material_color; see the note there for the mapping.
+fn hsv_to_rgb(hue: f32, saturation: f32, value: f32) -> vec3<f32> {
+    let sector = hue * 6.0;
+    let position = sector - floor(sector);
+    let chroma = value * saturation;
+    let floor_v = value - chroma;
+    let rising = chroma * position;
+    let falling = chroma - rising;
+    switch (u32(floor(sector)) % 6u) {
+        case 0u: { return vec3<f32>(value, floor_v + rising, floor_v); }
+        case 1u: { return vec3<f32>(floor_v + falling, value, floor_v); }
+        case 2u: { return vec3<f32>(floor_v, value, floor_v + rising); }
+        case 3u: { return vec3<f32>(floor_v, floor_v + falling, value); }
+        case 4u: { return vec3<f32>(floor_v + rising, floor_v, value); }
+        default: { return vec3<f32>(value, floor_v, floor_v + falling); }
+    }
+}
+
+/// The deterministic colour of one material index, mirroring
+/// ``channels.material_color`` lane for lane.
+fn material_id_color(index: i32) -> vec3<f32> {
+    let slot = select(f32(index), 0.0, index < 0);
+    let hue = fract(CHANNEL_HUE_START + slot * CHANNEL_HUE_STEP);
+    return hsv_to_rgb(hue, CHANNEL_HUE_SATURATION, CHANNEL_HUE_VALUE);
 }
 
 fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
                   mat: Material, bc_sample: vec4<f32>, nm_sample: vec4<f32>,
                   view_dir: vec3<f32>) -> Shaded {
+    let model = mat_model(mat);
+    let megaplant = model == MODEL_LEAVES || model == MODEL_TRUNK;
+    let material_channel = is_material_channel(frame.channel);
+
     let vertex_alpha = select(1.0, v.color.a, draw.has_color > 0u);
-    let map_alpha = select(1.0, bc_sample.a, mat.has_base_color_map > 0u);
-    let material_alpha = mat.base_color.a;
-    let maps = is_map_channel(frame.channel);
-    // Only the two map channels may let a map texel decide the opacity: shade
-    // does not read a map at all, so its alpha is geometry times material.
-    let alpha = select(vertex_alpha * material_alpha,
-                       vertex_alpha * map_alpha * material_alpha, maps);
+    let map_alpha = select(1.0, bc_sample.a, mat_has_base_color_map(mat) > 0u);
+    var alpha = vertex_alpha * mat.base_color.a;
+    if (material_channel) {
+        alpha *= map_alpha;
+    }
+    if (megaplant) {
+        // The evaluated surface ignores the silhouette channel entirely, so the
+        // debug view must not fade with it either.
+        alpha = 1.0;
+    }
 
     // A material threshold of 0.0 is a legal user value meaning "discard nothing",
     // so only a negative record inherits the frame threshold. Reading 0.0 as unset
     // here silently turned that request back into the frame default.
-    let clip = select(frame.alpha_clip, mat.alpha_clip, mat.alpha_clip >= 0.0);
-    if (maps && alpha < clip) {
+    let clip = select(frame.alpha_clip, mat_alpha_clip(mat), mat_alpha_clip(mat) >= 0.0);
+    if (material_channel && !megaplant && alpha < clip) {
         return Shaded(vec4<f32>(0.0, 0.0, 0.0, alpha), true);
     }
 
@@ -282,18 +598,21 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
         normal = normalize(normal);
     }
     let two_sided = select(frame.two_sided, draw.two_sided, draw.two_sided > 0u);
-    if (two_sided > 0u && dot(normal, view_dir) < 0.0) {
-        normal = -normal;
+    var shading_normal = normal;
+    // view_dir runs from the eye into the scene, so a front facing normal has a
+    // negative dot with it. Two sided means "turn the away facing ones around",
+    // which is the opposite test: reading dot < 0 here flipped every normal that
+    // already faced the viewer, and world_normal made that visible.
+    if (two_sided > 0u && dot(normal, view_dir) > 0.0) {
+        shading_normal = -normal;
     }
-
-    let light = normalize(frame.light_dir.xyz);
-    let lit = lambert(normal, light, frame.light_color.rgb, frame.ambient.rgb);
 
     var out = vec4<f32>(1.0, 1.0, 1.0, alpha);
 
-    if (frame.channel == CH_SHADE) {
-        out = vec4<f32>(lit, alpha);
-    } else if (frame.channel == CH_VERTEX_NORMAL) {
+    if (frame.channel == CH_VERTEX_NORMAL) {
+        // The stored attribute, before the two sided turn: an asset whose normals
+        // point away from the camera has to read that way here, or the channel
+        // cannot tell a bad bake apart from a double sided material.
         out = vec4<f32>(normal * 0.5 + 0.5, alpha);
     } else if (frame.channel == CH_VERTEX_TANGENT) {
         var tangent = v.tangent;
@@ -316,22 +635,39 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
         }
     } else if (frame.channel >= CH_UV0 && frame.channel <= CH_UV3) {
         out = vec4<f32>(uv_view(uv_for_channel(frame.channel, v)), alpha);
-    } else if (frame.channel == CH_BASE_COLOR) {
-        let tint = select(mat.base_color, mat.base_color * bc_sample,
-                          mat.has_base_color_map > 0u);
-        out = vec4<f32>(tint.rgb, alpha);
+    } else if (frame.channel == CH_MATERIAL_ID) {
+        // An unbound draw has no material index; the ramp starts at hue 0 for it so
+        // the difference from material 0 is the shape, not the colour.
+        out = vec4<f32>(material_id_color(draw.material_index), alpha);
     } else {
-        // CH_DETAILED_NORMAL: perturb the vertex normal with the normal map and
-        // light it. Without a map this collapses to plain lambert shading, so
-        // the channel is never blank.
-        var shaded = lit;
-        if (mat.has_normal_map > 0u) {
-            let tsn = decode_normal_map(nm_sample.xy);
-            let frame3 = tangent_frame(normal, v.tangent);
-            shaded = lambert(normalize(frame3 * tsn), light,
-                             frame.light_color.rgb, frame.ambient.rgb);
+        let surf = material_eval(bc_sample, nm_sample, mat);
+        if (frame.channel == CH_BASE_COLOR) {
+            out = vec4<f32>(linear_to_srgb(surf.base_color), alpha);
+        } else if (frame.channel == CH_WORLD_NORMAL) {
+            // The material's own normal: the evaluated tangent-space vector through
+            // the same tangent frame the reference uses, so a leaves material shows
+            // the unclamped Normal Strength exaggeration rather than the plain
+            // vertex normal. Without a map the tangent normal is (0,0,1) and this
+            // collapses to the shading normal, which is the honest answer.
+            let frame3 = tangent_frame(shading_normal, v.tangent);
+            let perturbed = frame3 * surf.tangent_normal;
+            var world = normalize(perturbed);
+            if (length(perturbed) < 1.0e-8) {
+                world = shading_normal;
+            }
+            out = vec4<f32>(world * 0.5 + 0.5, alpha);
+        } else if (frame.channel == CH_ROUGHNESS) {
+            out = vec4<f32>(vec3<f32>(surf.roughness), alpha);
+        } else if (frame.channel == CH_METALLIC) {
+            out = vec4<f32>(vec3<f32>(surf.metallic), alpha);
+        } else if (frame.channel == CH_SPECULAR) {
+            out = vec4<f32>(vec3<f32>(surf.specular), alpha);
+        } else {
+            // CH_SUBSURFACE_COLOR: zero for a trunk, which has no subsurface term,
+            // and for the standard model, so both read black instead of falling back
+            // to the base colour and pretending to have one.
+            out = vec4<f32>(linear_to_srgb(surf.subsurface_color), alpha);
         }
-        out = vec4<f32>(shaded, alpha);
     }
     if (is_attribute_channel(frame.channel)) {
         // The attribute channels are diagnostics: full opacity, so a partially

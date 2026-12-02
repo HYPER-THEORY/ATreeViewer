@@ -87,7 +87,12 @@ FROZEN_MEMBER_COPIES = {
     ("_fallback.py", "DEBUG_LAYERS"): 1,
     ("_fallback.py", "KINDS"): 2,
     ("_stub_renderer.py", "CHANNELS"): 6,
-    ("controller.py", "CHANNELS"): 6,
+    # Three, not six: ``shade`` left with requirement 3.3, and the material channels no
+    # longer appear in the controller's own sentences now that availability is the render
+    # layer's answer instead of a map gate it has to explain. What is left is the
+    # ``vertex_color`` command verb, the degraded ``channel`` guard that names the missing
+    # attribute, and the ``bc`` map slot spelling.
+    ("controller.py", "CHANNELS"): 3,
     ("controller.py", "COLOR_MODES"): 1,
     ("controller.py", "DEBUG_LAYERS"): 1,
     ("controller.py", "KINDS"): 2,

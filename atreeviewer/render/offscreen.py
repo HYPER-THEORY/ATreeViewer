@@ -26,6 +26,7 @@ from typing import Any, Optional, Sequence, Tuple
 import numpy as np
 
 from .device import get_device
+from .channels import DEFAULT_CHANNEL
 from .renderer import OFFSCREEN_FORMAT, ViewerRenderer
 
 #: Bytes per texture row required by wgpu to be a multiple of this.
@@ -85,7 +86,7 @@ def render_scene(
     width: int = 320,
     height: int = 240,
     camera: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
-    channel: str = "shade",
+    channel: str = DEFAULT_CHANNEL,
     materials: Any = None,
     device: Any = None,
     background: bool = True,
