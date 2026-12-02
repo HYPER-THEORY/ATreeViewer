@@ -5561,6 +5561,27 @@ class _GrabProbe(object):
             return False
         return widths == sorted(widths, reverse=True) and len(set(widths)) == len(widths)
 
+    def bbox(self, hexcolor: str):
+        """Tight ``(x0, y0, x1, y1)`` around ``hexcolor``, or ``None`` when there is none.
+
+        Geometry rather than a count: the questions this answers are where a painted thing
+        sits, not how much of it is there, which ``count`` already covers.
+        """
+        target = str(hexcolor).lower()
+        box = None
+        for y in range(self.height):
+            for x in range(self.width):
+                if self.value(x, y) != target:
+                    continue
+                if box is None:
+                    box = [x, y, x, y]
+                else:
+                    box[0] = min(box[0], x)
+                    box[1] = min(box[1], y)
+                    box[2] = max(box[2], x)
+                    box[3] = max(box[3], y)
+        return tuple(box) if box else None
+
     def summary(self, *hexcolors) -> str:
         return "probe %dx%d %s" % (
             self.width, self.height,
@@ -6039,6 +6060,89 @@ class TestThemedIcons(unittest.TestCase):
         self.assertGreaterEqual(_GrabProbe(after).count(ink), baseline,
                                 "the old properties hid the corner again")
         self.assertGreaterEqual(after.height(), 10, "%dx%d" % (after.width(), after.height()))
+
+
+class TestMenuCheckBoxInset(unittest.TestCase):
+    """Every dropdown check box is inset, not welded to the menu edge (the user's ruling).
+
+    The sheet had the box at 0 px from the menu's own 1px frame while its row gave it 5 px
+    above and below, so the two borders read as one line and the box looked cut off.  The bar
+    here is the relationship the ruling names -- left inset equals the inset above and below --
+    measured on pixels, in the same spirit as ``TestThemedIcons``: a stylesheet text match
+    cannot see where Qt actually parked the subcontrol.
+
+    The only thing the cases change about the committed sheet is the box's *fill*, to a colour
+    the sheet never uses, because the black 1px border of an unchecked box is the same black as
+    the menu frame and the label ink.  A fill colour moves no geometry.
+    """
+
+    #: Not in PALETTE, so every pixel of it is the box.
+    ISOLATE = "#ff00ff"
+
+    def setUp(self):
+        self.app = _app()
+        self.addCleanup(theme_module.apply_theme, self.app)
+        self.app.setStyleSheet(theme_module.build_qss() + (
+            " QMenu::indicator, QMenu::indicator:checked { background: %s; }" % self.ISOLATE))
+
+    def _gaps(self, menu):
+        """White pixels between the check box and the menu edge, its row top and its row bottom.
+
+        The menu draws a 1px frame, so the content area starts at 1 on every side; the box's
+        own 1px border sits one pixel outside the isolated fill.  Both are subtracted.
+        """
+        probe = _GrabProbe(menu)
+        box = probe.bbox(self.ISOLATE)
+        self.assertIsNotNone(box, "no check box was painted at all: %s"
+                             % probe.summary(self.ISOLATE, "#000000"))
+        x0, y0, x1, y1 = box
+        return {"left": x0 - 1 - 1, "top": y0 - 1 - 1,
+                "bottom": (probe.height - 2) - (y1 + 1), "box": box}
+
+    def _menu(self, *labels):
+        menu = QMenu()
+        for label in labels:
+            action = menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(label == labels[0])
+        self.addCleanup(_destroy, menu)
+        return menu
+
+    def test_a_checkable_row_insets_the_box_as_much_as_it_pads_it(self):
+        """Left, top and bottom insets agree, and none of them is zero."""
+        gaps = self._gaps(self._menu("Tabs", "Stacked"))
+        self.assertEqual(gaps["left"], gaps["top"],
+                         "the box is inset %d px at the left but %d px at the top: %r"
+                         % (gaps["left"], gaps["top"], gaps))
+        self.assertEqual(gaps["top"], gaps["bottom"],
+                         "the box is inset %d px at the top but %d px at the bottom: %r"
+                         % (gaps["top"], gaps["bottom"], gaps))
+        self.assertGreaterEqual(gaps["left"], 1,
+                                "the box still touches the menu frame: %r" % (gaps,))
+
+    def test_the_layout_menu_of_a_live_window_is_inset_too(self):
+        """The menu the ruling names, built by the window rather than by this file.
+
+        A menu owned by a live ``QMainWindow`` is polished through the window's style chain, so
+        this is the case that says the product's rows are inset rather than a detached ``QMenu``.
+        The other product menus were read the same way once by hand and agree: the Render
+        submenu and the HUD's layers menu, which carries a local ``QMenu`` block of its own on
+        the dark panel, both measure 5 / 5 / 5 (``cache/tmp/p16_menu_probe4.py``).
+        """
+        window = QMainWindow()
+        window.resize(420, 260)
+        self.addCleanup(_destroy, window)
+        menu = window.menuBar().addMenu("Layout")
+        self.addCleanup(_destroy, menu)
+        for label in ("Tabs", "Stacked"):
+            action = menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(label == "Tabs")
+        gaps = self._gaps(menu)
+        self.assertEqual(gaps["left"], gaps["top"],
+                         "the Layout menu box is inset %r" % (gaps,))
+        self.assertEqual(gaps["top"], gaps["bottom"],
+                         "the Layout menu box is inset %r" % (gaps,))
 
 
 class _EvidenceFacade(object):
