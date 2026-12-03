@@ -35,7 +35,7 @@ _TMP_DIR = os.path.join(_PKG_ROOT, "cache", "ui_selftest")
 from PySide6.QtCore import (  # noqa: E402
     QEvent, QMimeData, QPoint, QPointF, QRect, QSettings, Qt, QUrl,
 )
-from PySide6.QtGui import QColor, QImage, QWheelEvent  # noqa: E402
+from PySide6.QtGui import QColor, QImage, QMouseEvent, QWheelEvent  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QAbstractButton, QApplication, QCheckBox, QComboBox, QDockWidget, QGraphicsItem, QGroupBox,
@@ -189,6 +189,52 @@ def _send_middle_drag(view: QWidget, start: QPoint, end: QPoint) -> None:
     QTest.mousePress(view, Qt.MiddleButton, Qt.NoModifier, start)
     QTest.mouseMove(view, end)
     QTest.mouseRelease(view, Qt.MiddleButton, Qt.NoModifier, end)
+
+
+def _post_mouse(view: QWidget, kind, at: QPoint, button, held,
+                modifiers: Qt.KeyboardModifier = Qt.NoModifier) -> None:
+    """One raw mouse event at a viewport point, with the button state the OS would send.
+
+    ``QTest`` cannot say "the button is still down": its ``mouseMove`` carries ``NoButton``, so
+    an item view reads it as hovering.  A real hand never lets go cleanly between the press and
+    the release of a click, and the two pixels of travel that costs are a drag to
+    ``QAbstractItemView``, which is the difference these helpers exist to reproduce.
+    """
+    global_at = view.mapToGlobal(at)
+    QApplication.sendEvent(view, QMouseEvent(
+        kind, QPointF(at), QPointF(global_at), button, held, modifiers))
+
+
+def _send_click_with_drift(view: QWidget, point: QPoint, dx: int = 2, dy: int = 1,
+                           modifiers: Qt.KeyboardModifier = Qt.NoModifier) -> None:
+    """Press on ``point``, drift ``(dx, dy)``, release where the cursor ended up."""
+    end = QPoint(point.x() + dx, point.y() + dy)
+    _post_mouse(view, QEvent.MouseButtonPress, point, Qt.LeftButton, Qt.LeftButton, modifiers)
+    _post_mouse(view, QEvent.MouseMove, end, Qt.NoButton, Qt.LeftButton, modifiers)
+    _post_mouse(view, QEvent.MouseButtonRelease, end, Qt.LeftButton, Qt.NoButton, modifiers)
+    _pump(2)
+
+
+def _send_drag(view: QWidget, start: QPoint, end: QPoint) -> None:
+    """Press on ``start``, move to ``end`` with the button held, release there."""
+    _post_mouse(view, QEvent.MouseButtonPress, start, Qt.LeftButton, Qt.LeftButton)
+    _post_mouse(view, QEvent.MouseMove, end, Qt.NoButton, Qt.LeftButton)
+    _post_mouse(view, QEvent.MouseButtonRelease, end, Qt.LeftButton, Qt.NoButton)
+    _pump(2)
+
+
+def _send_double_click_with_drift(view: QWidget, point: QPoint, dx: int = 2, dy: int = 1) -> None:
+    """Qt's whole double click sequence, with the same tremor on both halves.
+
+    Press, release, double click, release: a second gesture the outliner answers for itself, so
+    the pair has to hold the rubber band twice rather than once.
+    """
+    end = QPoint(point.x() + dx, point.y() + dy)
+    for kind in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick):
+        _post_mouse(view, kind, point, Qt.LeftButton, Qt.LeftButton)
+        _post_mouse(view, QEvent.MouseMove, end, Qt.NoButton, Qt.LeftButton)
+        _post_mouse(view, QEvent.MouseButtonRelease, end, Qt.LeftButton, Qt.NoButton)
+    _pump(2)
 
 
 class _SilentMaterialController(object):
@@ -3160,6 +3206,85 @@ class TestHierarchyOutline(unittest.TestCase):
         _pump()
         self.assertEqual(sorted(self.controller.drawn_nodes()),
                          sorted(set(self.controller.subtree_of(4)) - {4}))
+
+    def test_a_glyph_click_holds_its_gesture_so_the_rows_between_stay_put(self):
+        """A click on a glyph must not sweep up the rows between it and the previous click.
+
+        ``QAbstractItemView`` rubber bands from ``pressedPosition``, and only the view's own press
+        handling writes it.  The fold triangle and the draw toggle answer their press themselves,
+        so the anchor stayed on the last row *body* the user had clicked, and the couple of pixels
+        a real click travels between press and release was enough to select every visible row
+        between the two -- visible, because the band is a screen rectangle, which is why the
+        folded branches were left out of it and why the report read as intermittent.
+        """
+        viewport = self.view.viewport()
+        for node, zone in ((1, "branch"), (1, "eye"), (4, "branch"), (4, "eye")):
+            for dx, dy in ((0, 0), (2, 1), (-5, 7), (14, 21)):
+                with self.subTest(node=node, zone=zone, drift=(dx, dy)):
+                    self.view.expand_all()
+                    self.tab.set_selected_nodes([0])
+                    _pump()
+                    self.assertEqual(self.tab.selected_nodes(), [0])
+                    row = self._row(node)
+                    point = self._zones(node)[zone].center()
+                    self.assertEqual(self.view.zone_at(row, point), zone,
+                                     "the gesture did not start on the glyph it means to")
+                    drawn = set(self.controller.drawn_nodes())
+                    was_open = self.view.is_row_open(row)
+                    _send_click_with_drift(viewport, point, dx, dy)
+                    self.assertEqual(
+                        self.view.selected_rows(), [self._row(0)],
+                        "the %s of node %d drifted (%d, %d) and moved the selection to %r"
+                        % (zone, node, dx, dy, self.view.selected_rows()))
+                    if zone == "eye":
+                        self.assertEqual(set(self.controller.drawn_nodes()), drawn ^ {node},
+                                         "holding the drag swallowed the toggle with it")
+                    else:
+                        self.assertEqual(self.view.is_row_open(row), not was_open,
+                                         "holding the drag swallowed the fold with it")
+
+    def test_alt_click_and_a_body_double_click_hold_their_gestures_too(self):
+        """The other two presses this view answers for itself, held for the same reason.
+
+        Alt+click picks one mip band of the branch (ruling 10.36) and a body double click folds
+        the row (ruling 10.42).  Neither reaches Qt's press handling, so neither may inherit the
+        rubber band anchor of an older gesture either, and the band a pick returns must not depend
+        on how far the hand moved while it was decided.
+        """
+        viewport = self.view.viewport()
+        self.view.expand_all()
+        expected = self.view.select_subtree(self._row(4))["nodes"]
+        self.assertGreater(len(expected), 1, "this stand-in's branch is too small to test")
+        for dx, dy in ((0, 0), (3, 5), (-6, 23)):
+            with self.subTest(drift=(dx, dy)):
+                self.view.expand_all()
+                self.tab.set_selected_nodes([0])
+                _pump()
+                _send_click_with_drift(viewport, self._zones(4)["name"].center(),
+                                       dx, dy, Qt.AltModifier)
+                self.assertEqual(self.tab.selected_nodes(), expected)
+        row = self._row(1)
+        self.view.expand_all()
+        self.tab.set_selected_nodes([0])
+        _pump()
+        _send_double_click_with_drift(viewport, self._zones(1)["name"].center(), 4, 3)
+        self.assertFalse(self.view.is_row_open(row), "the double click lost its fold")
+        self.assertEqual(self.tab.selected_nodes(), [1])
+
+    def test_a_drag_started_on_a_row_body_still_selects_a_range(self):
+        """What the hold must not cost: Qt's own rubber band over the row body.
+
+        A press on the body goes straight back to the base class, which anchors the drag where the
+        user actually pressed, so dragging across rows still selects the range between the points.
+        """
+        self.view.expand_all()
+        rows = sorted((self._row(1), self._row(4)))
+        _send_drag(self.view.viewport(), self._zones(1)["name"].center(),
+                   self._zones(4)["name"].center())
+        wanted = list(range(rows[0], rows[1] + 1))
+        self.assertEqual(self.view.selected_rows(), wanted)
+        self.assertEqual(self.tab.selected_nodes(),
+                         [self.model.node_at(r) for r in wanted])
 
     def test_clicking_empty_space_clears_the_selection_and_not_the_frame(self):
         """The P0 defect, pinned: a click that hits no row must undraw nothing.

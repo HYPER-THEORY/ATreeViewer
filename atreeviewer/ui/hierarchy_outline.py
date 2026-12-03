@@ -43,13 +43,15 @@ Interaction, as the user answered it in 10.42
     Click / Ctrl / Shift select rows the way every Qt view does, and selecting changes
     nothing on the frame.  Drawing is the row's toggle glyph: one click draws that node,
     Alt plus the click draws its whole branch.  Double click expands and collapses the row,
-    which is what every other tree in this application does.  Alt+click and Ctrl+Insert on
-    the body still select one *mip band* of the subtree under :data:`MAX_SELECT_DEFAULT` --
-    equal distance to the leaves, not equal distance below the clicked row, so the answer is
-    a property of the branch rather than of where the cursor landed (ruling 10.43).  A
-    subtree pick over a 2361 node asset must not be an act of faith, so the context menu
-    lists every band with its count.  The camera flies only when asked (Enter, the Locate
-    action, or the context menu).
+    which is what every other tree in this application does.  None of these gestures starts a
+    drag: a press the view answers for itself is held until the button comes up, or Qt's rubber
+    band would anchor on the previous click *it* handled and pick up the rows in between.
+    Alt+click and Ctrl+Insert on the body still select one *mip band* of the subtree under
+    :data:`MAX_SELECT_DEFAULT` -- equal distance to the leaves, not equal distance below the
+    clicked row, so the answer is a property of the branch rather than of where the cursor
+    landed (ruling 10.43).  A subtree pick over a 2361 node asset must not be an act of faith,
+    so the context menu lists every band with its count.  The camera flies only when asked
+    (Enter, the Locate action, or the context menu).
 """
 
 from __future__ import annotations
@@ -1088,6 +1090,12 @@ class HierarchyOutline(QTreeView):
     Expansion is owned here as a set of *node ids* rather than left to Qt: a model reset
     (which a filter change is) invalidates Qt's saved state, and node ids survive an asset
     reload as well, so the user's open branches are still open after a search or a draw.
+
+    The two glyph targets are not selection handles either, and a press this view answers for
+    itself owns its whole gesture until the button comes up: Qt anchors a rubber band on the last
+    press the *view* handled, and a gesture the view took back is deliberately not one of those,
+    so a couple of pixels of tremor below a selected row would otherwise select every visible row
+    between it and the row above (see :meth:`mouseMoveEvent`).
     """
 
     #: Node ids the outline now holds selected, in row order.
@@ -1138,6 +1146,10 @@ class HierarchyOutline(QTreeView):
         self._max_select = MAX_SELECT_DEFAULT
         self._match_cursor = -1
         self._draw_note = ""
+        #: True from the moment this view answers a press itself until the button comes up
+        #: again: the fold triangle, the draw toggle, Alt+click and a body double click.  The
+        #: reason it exists is :meth:`mouseMoveEvent`.
+        self._gesture_hold = False
         # True while the outline is writing the session's selection, so a controller that
         # reports back through the same path cannot turn one push into two.
         self._syncing = False
@@ -1670,14 +1682,58 @@ class HierarchyOutline(QTreeView):
         if event.button() == Qt.LeftButton:
             row = self._model.row_of_index(self.indexAt(self._event_point(event)))
             if row >= 0 and self._press_zones(row, event):
+                self._gesture_hold = True
+                event.accept()
                 return
             if row >= 0 and event.modifiers() & Qt.AltModifier:
                 # Alt is not a selection modifier to Qt, so the base class would quietly
                 # treat this as a plain click.  Ruling 10.36 gives it the subtree pick.
+                # It is still not a gesture Qt may drag from, hence the same hold.
+                self._gesture_hold = True
                 self.select_subtree(row)
                 event.accept()
                 return
+            self._gesture_hold = False
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        """Keep a gesture this view answered for itself out of Qt's rubber band.
+
+        ``QAbstractItemView::mouseMoveEvent`` ends with an unconditional "the left button is
+        down, so this is a drag selection": it asks for ``selectionCommand`` and selects the
+        rectangle from ``pressedPosition`` to the cursor.  ``pressedPosition`` is only written
+        by the base class's own press handling, which the gestures this view takes back never
+        reach, so it still holds the position of the last row *body* the user pressed.  A real
+        click travels a couple of pixels between press and release, which is why the report reads
+        "sometimes": holding the triangle or the toggle of a lower row with that much tremor
+        selected every visible row between it and the row above -- visible, because the rubber
+        band works on screen rectangles, so the folded branches in between contributed nothing.
+
+        A press handed straight back to Qt clears the hold, so Qt's own drag selection over the
+        row body is untouched, and a move with no button held clears it too: the release of a
+        gesture can be lost to a popup or an alt-tab, and a stuck hold would eat the next drag
+        as well.
+        """
+        if not (event.buttons() & Qt.LeftButton):
+            self._gesture_hold = False
+        elif self._gesture_hold:
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        if event.button() not in (Qt.NoButton, Qt.LeftButton):
+            # A right or middle release is not the end of this gesture, so it goes to Qt and
+            # leaves the hold alone; dropping it here would strand a left gesture's release.
+            super().mouseReleaseEvent(event)
+            return
+        hold, self._gesture_hold = self._gesture_hold, False
+        if hold:
+            # The press was the view's own, so the release is too: Qt's release path reads
+            # ``pressedIndex``, and that is the row of an older gesture it never forgot.
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def zone_at(self, row: int, point) -> str:
         """Which click target a point fell into, or ``""`` for the plain row body.
@@ -1715,10 +1771,18 @@ class HierarchyOutline(QTreeView):
         It used to select a subtree, which is the one gesture a user cannot undo by clicking
         again and cannot discover without a manual.  Ruling 10.42 gives the gesture back to
         expansion; the subtree pick lives on Alt+click, Ctrl+Insert and the context menu.
+
+        The Qt double click sequence is press, release, double click, release, so the second
+        gesture has to hold the rubber band the same way the first one does.
         """
         row = self._model.row_of_index(self.indexAt(self._event_point(event)))
-        if row >= 0 and event.button() == Qt.LeftButton and not self._press_zones(row, event):
-            if self._model.all_children_of(row):
+        if row >= 0 and event.button() == Qt.LeftButton:
+            if self._press_zones(row, event):
+                self._gesture_hold = True
+            elif self._model.all_children_of(row):
+                # The row body's own double click is folded here rather than by Qt, so this
+                # gesture never reaches the base press either and holds the same way.
+                self._gesture_hold = True
                 self.toggle_row(row)
                 event.accept()
                 return
