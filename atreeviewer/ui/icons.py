@@ -503,6 +503,107 @@ def reset_icon(color: str = BLACK, sizes: Sequence[int] = ICON_SIZES) -> QIcon:
     return _icon_for(lambda size, ink: reset_pixmap(size, ink), color, sizes)
 
 
+#: Stroke weight of the two file doors, in logical pixels.  The same air the reset ring
+#: keeps, because a door also sits at the end of a row of controls and has to read as
+#: quieter than the name it belongs to.
+DOOR_PEN = 1.25
+
+
+def _door_geometry(box: QRect) -> Tuple[float, float, float, float, float]:
+    """``(left, top, right, bottom, pen)`` of the square a door glyph may fill.
+
+    One place decides how much room a mark keeps inside its box, so the two doors are the
+    same size on the line and neither of them can grow into its neighbour's pixels.
+    """
+    side = float(min(box.width(), box.height()))
+    pen = max(1.0, min(DOOR_PEN, side / 11.0))
+    cx = float(box.center().x()) + 0.5
+    cy = float(box.center().y()) + 0.5
+    half = side * 0.32
+    return cx - half, cy - half, cx + half, cy + half, pen
+
+
+def paint_browse(target, box: QRect, color: str = BLACK) -> None:
+    """A page with a turned corner: the door that goes and picks a file.
+
+    The outline is one closed path and the fold is one short path inside it, so the mark is
+    a sheet rather than two rectangles that happen to overlap.  Vector for the same reason
+    the eye and the reset ring are (CONTRACT.md 10.46): a ``fillRect`` staircase at 14 px
+    reads as a low resolution bitmap on the 1.75x panel the app ships against.
+    """
+    left, top, right, bottom, pen = _door_geometry(box)
+    cut = (right - left) * 0.38
+    painter, owns = _vector_painter_for(target)
+    painter.save()
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.setPen(QPen(QColor(color), pen, Qt.SolidLine, Qt.FlatCap, Qt.MiterJoin))
+    painter.setBrush(Qt.NoBrush)
+    page = QPainterPath()
+    page.moveTo(left, top)
+    page.lineTo(right - cut, top)
+    page.lineTo(right, top + cut)
+    page.lineTo(right, bottom)
+    page.lineTo(left, bottom)
+    page.closeSubpath()
+    painter.drawPath(page)
+    fold = QPainterPath()
+    fold.moveTo(right - cut, top)
+    fold.lineTo(right - cut, top + cut)
+    fold.lineTo(right, top + cut)
+    painter.drawPath(fold)
+    painter.restore()
+    if owns:
+        painter.end()
+
+
+def paint_clear(target, box: QRect, color: str = BLACK) -> None:
+    """A crossed-out box: the door that takes the texture off the slot and leaves it empty.
+
+    The bare cross is :func:`close_pixmap` and belongs to a dock title bar, so this door
+    draws the cross inside the outline of the thing it empties: the mark says "nothing
+    here", which is what the slot ends up shading with, and not "go away".
+    """
+    left, top, right, bottom, pen = _door_geometry(box)
+    inner = (right - left) * 0.26
+    painter, owns = _vector_painter_for(target)
+    painter.save()
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.setPen(QPen(QColor(color), pen, Qt.SolidLine, Qt.FlatCap, Qt.MiterJoin))
+    painter.setBrush(Qt.NoBrush)
+    painter.drawRect(QRectF(left, top, right - left, bottom - top))
+    painter.drawLine(QPointF(left + inner, top + inner), QPointF(right - inner, bottom - inner))
+    painter.drawLine(QPointF(right - inner, top + inner), QPointF(left + inner, bottom - inner))
+    painter.restore()
+    if owns:
+        painter.end()
+
+
+def browse_pixmap(size: int = 14, color: str = BLACK,
+                  scale: float = PIXEL_SUPERSAMPLE) -> QPixmap:
+    """The file door on its own transparent square, at ``scale`` x its logical size."""
+    side = _square(size)
+    canvas = _high_res_canvas(side, scale)
+    paint_browse(canvas, QRect(0, 0, side, side), color)
+    return canvas
+
+
+def clear_pixmap(size: int = 14, color: str = BLACK,
+                 scale: float = PIXEL_SUPERSAMPLE) -> QPixmap:
+    """The emptying door on its own transparent square, at ``scale`` x its logical size."""
+    side = _square(size)
+    canvas = _high_res_canvas(side, scale)
+    paint_clear(canvas, QRect(0, 0, side, side), color)
+    return canvas
+
+
+def browse_icon(color: str = BLACK, sizes: Sequence[int] = ICON_SIZES) -> QIcon:
+    return _icon_for(lambda size, ink: browse_pixmap(size, ink), color, sizes)
+
+
+def clear_icon(color: str = BLACK, sizes: Sequence[int] = ICON_SIZES) -> QIcon:
+    return _icon_for(lambda size, ink: clear_pixmap(size, ink), color, sizes)
+
+
 #: Dock button object names Qt gives the two title bar buttons, with the glyph each one gets.
 CLOSE_BUTTON_NAME = "qt_dockwidget_closebutton"
 FLOAT_BUTTON_NAME = "qt_dockwidget_floatbutton"
@@ -642,12 +743,31 @@ class ThemedComboBox(QComboBox):
     #: overlay's black one.  Overridable per instance for a surface that wants ink.
     arrow_color = ACCENT
 
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        QComboBox.__init__(self, parent)
+        # ``QComboBox`` is born ``Qt.WheelFocus``, which is ``Qt.StrongFocus`` and one more bit:
+        # Qt's instruction to put the cursor in the box when the wheel rolls over it.  The notch
+        # itself is handed on by :meth:`wheelEvent` below, but a hover still focused the box --
+        # and ``dock_manager`` reads the focused widget to decide which panel ``Ctrl+W`` closes.
+        # StrongFocus keeps the tab order and the click and drops the wheel's bit (10.52).
+        self.setFocusPolicy(Qt.StrongFocus)
+
     def paintEvent(self, event):  # noqa: N802 - Qt naming
         super().paintEvent(event)
         rect = combo_arrow_rect(self)
         if rect.width() < 5 or rect.height() < 3:
             return
         paint_arrow(self, rect, self.arrow_color)
+
+    def wheelEvent(self, event):  # noqa: N802 - Qt naming
+        """Hand the wheel past the box instead of turning it (CONTRACT.md 10.52).
+
+        ``QComboBox`` moves one entry per notch that lands on it, so scrolling a long property
+        list with the pointer over the Shading Model row swapped the shading model and rebuilt
+        every parameter under it -- a hover rewrote the asset.  The arrow, the popup and the
+        keyboard stay the ways in.
+        """
+        event.ignore()
 
 
 def make_combo(parent: Optional[QWidget] = None) -> ThemedComboBox:

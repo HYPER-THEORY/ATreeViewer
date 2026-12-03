@@ -38,7 +38,8 @@ from PySide6.QtCore import (  # noqa: E402
 from PySide6.QtGui import QColor, QImage, QMouseEvent, QWheelEvent  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
-    QAbstractButton, QApplication, QCheckBox, QComboBox, QDockWidget, QGraphicsItem, QGroupBox,
+    QAbstractButton, QApplication, QCheckBox, QComboBox, QDockWidget, QDoubleSpinBox,
+    QGraphicsItem, QGroupBox,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QPushButton,
     QRadioButton, QSizeGrip, QSizePolicy, QSpinBox, QStyle, QTabBar, QToolButton, QTreeView, QWidget,
 )
@@ -68,8 +69,8 @@ from atreeviewer.ui.hierarchy_outline import (  # noqa: E402
 from atreeviewer.ui.main_window import MainWindow, _first_supported_file  # noqa: E402
 import atreeviewer.ui.main_window as ui_main  # noqa: E402  (for the dialog seams)
 from atreeviewer.ui.material_editor import (  # noqa: E402
-    DEFAULT_ALPHA_CLIP, MaterialEditorTab, authored_view, image_from_block,
-    normalize_kind, sanitize_path,
+    DEFAULT_ALPHA_CLIP, ROW_H, SWATCH_PX, MaterialEditorTab, _RowLabel,
+    authored_view, image_from_block, normalize_kind, sanitize_path,
 )
 from atreeviewer.ui.status_overlay import (  # noqa: E402
     READOUT_SLACK, StatusOverlay, readout_device_rect,
@@ -178,12 +179,19 @@ def _missing_texture(name: str) -> str:
     return os.path.join(_TMP_DIR, name).replace("\\", "/")
 
 
-def _send_wheel(widget: QWidget, pos: QPoint, steps: int) -> None:
+def _send_wheel(widget: QWidget, pos: QPoint, steps: int) -> QWheelEvent:
+    """Send one wheel notch at ``pos`` in ``widget`` coordinates and hand back the event.
+
+    The caller reads ``isAccepted()`` off the result, which is how a case tells a notch the
+    widget took from one the widget handed on: Qt sends an ignored notch to the parent, and
+    ``sendEvent`` is the one path that does not walk it (CONTRACT.md 10.52).
+    """
     global_pos = widget.mapToGlobal(pos)
     event = QWheelEvent(QPointF(pos), QPointF(global_pos), QPoint(0, 0),
                         QPoint(0, 120 * steps), Qt.NoButton, Qt.NoModifier,
                         Qt.NoScrollPhase, False)
     QApplication.sendEvent(widget, event)
+    return event
 
 
 def _send_middle_drag(view: QWidget, start: QPoint, end: QPoint) -> None:
@@ -5326,8 +5334,10 @@ class TestMaterialEditor(unittest.TestCase):
         self.assertAlmostEqual(self.controller.materials()[0]["alpha_clip"], 0.8,
                               places=6)
         self.assertEqual(self.tab.current_material()["index"], 0)
-        # The form is populated for the initially selected material too.
-        self.assertEqual(self.tab.name_label.text(),
+        # The form is populated for the initially selected material too.  Its name has no
+        # line of its own any more (ruling 10.51), so the readout that proves the form is
+        # filled is the picker's own item data, which carries the whole path.
+        self.assertEqual(self.tab.material_combo.itemData(0, Qt.ToolTipRole),
                          self.controller.materials()[0]["name"])
 
     def test_change_callback_fires(self):
@@ -5846,7 +5856,516 @@ class TestMaterialEditor(unittest.TestCase):
         self.assertEqual(self.tab._components_of(spins), (1.0, 0.5, 0.0),
                          "the chip must show the colour, clipped to 0..1")
         self.tab._paint_swatch("base_color_controls")
-        self.assertFalse(swatch.icon().isNull())
+        # The chip is painted by the widget now, not handed an icon, so the evidence is the
+        # pixels: an orange mark has to be on it, whatever the icon API used to report.
+        probe = _GrabProbe(swatch)
+        self.assertGreater(
+            sum(1 for y in range(probe.height) for x in range(probe.width)
+                if probe.value(x, y) == "#ff8000"), 0,
+            "the swatch painted no colour after a repaint: %r" % (probe.only_colors(),))
+
+
+# ---------------------------------------------------------------------------
+# material editor: the panel as one table
+# ---------------------------------------------------------------------------
+
+class TestMaterialEditorGrid(unittest.TestCase):
+    """CONTRACT.md 10.51: the panel is one table, and the pixels are asked whether it is.
+
+    The seven asks this pass answers are one complaint seen from seven edges: the panel read
+    as nested boxes whose columns did not agree.  A header parking its combo 43 px right of
+    the list's combos, a colour chip three px right of the fields beside it, row pitches
+    alternating 42 and 26 because a check box is shorter than a spin box, a frame drawn round
+    the list on top of the line above it, a path line repeating what the picker already
+    knows, dimmed parameter names next to a bright header, and a scrollbar settled on the
+    reset column -- all of them are the table failing to be one table.
+
+    Nothing here is a stylesheet text match.  Geometry is read off the widgets after a real
+    layout pass and the marks are read off an offscreen grab, so an edit that reintroduces a
+    border, an icon slot or a second column is caught by a case and not by a screenshot.
+    """
+
+    def setUp(self):
+        self.app = _app()
+        self.controller = FakeController(9, materials=2)
+        self.tab = MaterialEditorTab(controller=self.controller)
+        # Tall enough that the list does not overflow, so the first cases measure the
+        # ordinary columns; the overflowing case resizes the panel itself.
+        self.tab.resize(700, 640)
+        self.tab.show()
+        _pump()
+        self.tab.refresh()
+        # A model that declares parameters, so both hosts of the flat list have rows.
+        self.tab.set_model(0, "megaplant_leaves")
+        _pump()
+
+    def tearDown(self):
+        _pump()
+        _destroy(self.tab)
+
+    # ------------------------------------------------------------------ probes
+    def _rows(self):
+        """Every property row of the flat list, top to bottom.
+
+        A row is what carries a name column, which is the definition the panel itself uses.
+        The parameter host has to be named out of the walk because it holds rows without being
+        one, and the loader's refused-names label sits in the same layout on Qt's own
+        say-so.
+        """
+        rows = []
+        for host in (self.tab.props_host, self.tab.params_host):
+            for child in host.children():
+                if (isinstance(child, QWidget) and child.parent() is host
+                        and child is not self.tab.params_host
+                        and child.findChildren(_RowLabel)):
+                    rows.append(child)
+        self.assertTrue(rows)
+        rows.sort(key=self._top)
+        return rows
+
+    def _label_of(self, row):
+        """The row's name column, which is the one thing every row has."""
+        found = row.findChildren(_RowLabel)
+        self.assertEqual(len(found), 1,
+                         "row {0} has {1} name columns".format(row, len(found)))
+        return found[0]
+
+    def _mark_of(self, row):
+        """The row's way back: the reset mark, named and never a text button."""
+        found = [button for button in row.findChildren(QToolButton)
+                 if str(button.accessibleName()).startswith("Reset")]
+        self.assertEqual(len(found), 1,
+                         "row {0} has {1} reset marks".format(row, len(found)))
+        return found[0]
+
+    @staticmethod
+    def _origin(widget, host):
+        """Where ``widget`` starts inside ``host``, as an (x, y) pair of ints."""
+        point = widget.mapTo(host, QPoint(0, 0))
+        return int(point.x()), int(point.y())
+
+    def _left(self, widget) -> int:
+        return self._origin(widget, self.tab)[0]
+
+    def _right(self, widget) -> int:
+        return self._left(widget) + int(widget.width()) - 1
+
+    def _top(self, widget) -> int:
+        return self._origin(widget, self.tab)[1]
+
+    # ------------------------------------------------- one line, not a box (ask 1)
+    def test_the_list_is_divided_from_the_picker_by_one_rule(self):
+        """The scroll area wears no frame, and the rule is the only mark between the two.
+
+        ``QAbstractScrollArea`` draws the sheet's 1 px border on all four edges, and
+        ``setFrameShape(NoFrame)`` loses that argument to the stylesheet, which is why the
+        panel names the widget and takes the border back.  The evidence is the outer edge of
+        a grab of the scroll area itself: a frame would ink it on every side, and the only
+        thing allowed between the picker and the list is the one pixel row below.
+        """
+        scroll = self.tab.props_scroll
+        field = theme_module.PALETTE["bg"]
+        rows = self._rows()
+        origin = self._origin(scroll, self.tab)
+        below = (max(self._top(row) for row in rows) + ROW_H + 2) - origin[1]
+        probe = _GrabProbe(self.tab, QRect(scroll.geometry()))
+        self.assertLess(below, probe.height - 1,
+                        "the list filled its area, so the free edge cannot be read")
+        left = {probe.value(0, y) for y in range(below, probe.height)}
+        bottom = {probe.value(x, probe.height - 1) for x in range(probe.width)}
+        self.assertEqual(left, {field}, "the list still wears a frame on its left edge")
+        self.assertEqual(bottom, {field}, "the list still wears a frame on its bottom edge")
+        rule = self.tab.props_rule
+        self.assertEqual(int(rule.height()), 1, "the divider is not one pixel tall")
+        self.assertEqual(int(rule.width()), int(scroll.width()),
+                         "the divider does not span the list it divides")
+        self.assertLess(self._top(rule), self._top(scroll))
+        painted = _GrabProbe(rule)
+        self.assertEqual({painted.value(x, 0) for x in range(painted.width)},
+                         {theme_module.PALETTE["border"]})
+        # Positive control: put the sheet's own rule back on this very widget and the same two
+        # walks have to find the frame.  Without it, a passing assertion above would only be
+        # evidence that nothing black was measured, which is also what a blind probe reports.
+        stored = scroll.styleSheet()
+        scroll.setStyleSheet("")
+        scroll.style().unpolish(scroll)
+        scroll.style().polish(scroll)
+        _pump(4)
+        try:
+            control = _GrabProbe(self.tab, QRect(scroll.geometry()))
+            self.assertIn(theme_module.PALETTE["border"],
+                          {control.value(0, y) for y in range(below, control.height)},
+                          "this walk cannot see a frame, so its silence proves nothing")
+            self.assertLess(int(scroll.viewport().width()), int(control.width),
+                            "an inset viewport is the other half of the frame evidence")
+        finally:
+            scroll.setStyleSheet(stored)
+            scroll.style().unpolish(scroll)
+            scroll.style().polish(scroll)
+            _pump(6)
+        self.assertEqual(int(scroll.viewport().width()), int(scroll.width()),
+                         "taking the rule back did not put the list's edge back")
+
+    # --------------------------------------------- the chip on the control column (ask 2)
+    def test_a_colour_row_chips_its_colour_on_the_control_column(self):
+        """A ``QToolButton`` centres the icon it is given, so the chip stopped centring.
+
+        The square used to be an icon inside a wider button, which put its ink three pixels
+        right of the spin boxes on the same row and of the thumbnails above it.  The widget
+        now paints the square itself, so the first black column of a grab is column zero and
+        the widget starts where every other row's first control starts.
+        """
+        swatch = self.tab._swatches["base_color_controls"]
+        probe = _GrabProbe(swatch)
+        ink = [x for x in range(probe.width)
+               if any(probe.value(x, y) == theme_module.PALETTE["border"]
+                      for y in range(probe.height))]
+        self.assertEqual(ink[0], 0, "the chip is inset in its own button: %r" % (ink,))
+        self.assertEqual(ink[-1], SWATCH_PX - 1, "the chip is not the width it claims")
+        self.assertEqual(self._left(swatch), self._left(self.tab.clip_spin),
+                         "the chip left its column")
+
+    # -------------------------------------------------- one pitch for every row (ask 3)
+    def test_the_rows_all_take_the_same_height(self):
+        """A row's height is stated, because its content does not state one.
+
+        A check box is 14 px and a spin box is 36, so the list used to alternate between two
+        pitches and the distance between two names depended on which control sat between
+        them -- the measured series was 42, 42, 42, 42, 26, 42.  Pinning every row to ``ROW_H``
+        makes the pitch ``ROW_H + SPACING`` everywhere, fixed rows and parameters alike.
+        """
+        rows = self._rows()
+        self.assertGreaterEqual(len(rows), 6,
+                                "the list is too short for the pitch to prove anything")
+        self.assertEqual({int(row.height()) for row in rows}, {ROW_H})
+        tops = sorted(self._top(self._label_of(row)) for row in rows)
+        pitches = {later - earlier for earlier, later in zip(tops, tops[1:])}
+        self.assertEqual(pitches, {ROW_H + theme_module.SPACING},
+                         "the names do not walk at one pitch: %r" % (tops,))
+
+    # ------------------------------------------- the header is the table's first row (asks 4, 7)
+    def test_the_header_row_shares_the_list_columns(self):
+        """Three columns, and the header is their first entry rather than a caption above.
+
+        The header used to run its own layout with the sheet's default margins and spacing,
+        so its label started 11 px and its combo 43 px left of the rows beneath it.  It now
+        takes the row metrics -- the same name column, the same half spacing, the same reset
+        edge -- so one word describes what the panel is lined up against.
+        """
+        tab = self.tab
+        rows = self._rows()
+        labels = [self._label_of(row) for row in rows]
+        self.assertEqual({self._left(label) for label in labels}
+                         | {self._left(tab.material_label)},
+                         {self._left(tab.material_label)},
+                         "the names do not start under the word Material")
+        starts = set()
+        for row in rows:
+            label = self._label_of(row)
+            rest = [child for child in row.children()
+                    if isinstance(child, QWidget) and child is not label
+                    and int(child.width()) > 0]
+            self.assertTrue(rest, "row {0} has no control at all".format(row))
+            starts.add(min(self._left(child) for child in rest))
+        self.assertEqual(starts, {self._left(tab.material_combo)},
+                         "the header combo is not on the control column: %r" % (starts,))
+        rights = {self._right(self._mark_of(row)) for row in rows}
+        rights.add(self._right(tab.reset_all_button))
+        self.assertEqual(len(rights), 1,
+                         "the reset marks do not end on one edge: %r" % (rights,))
+
+    def test_a_scrolling_list_keeps_the_reset_column_out_of_the_bar(self):
+        """Ask 7, and the reason the header needs the list's gutter instead of a constant.
+
+        A row ends where the viewport ends, and the viewport is a scrollbar inside the area
+        once the list overflows.  Two defects were living there: the rows were wider than the
+        viewport, so the last column was cut off, and the header kept its own edge, so it
+        drifted a bar's width right of the rows it titles.  Both are measured here on a panel
+        too short for its content.
+        """
+        tab = self.tab
+        tab.resize(700, 240)
+        _pump(10)
+        scroll = tab.props_scroll
+        bar = scroll.verticalScrollBar()
+        self.assertTrue(bar.isVisible(), "the list did not overflow, so this proved nothing")
+        self.assertGreater(bar.maximum(), 0, "the bar can scroll to nothing")
+        gutter = int(scroll.width()) - int(scroll.viewport().width())
+        self.assertGreaterEqual(gutter, theme_module.SCROLL_W)
+        self.assertEqual(tab._header_gutter, gutter,
+                         "the header was not told the room the bar took")
+        rows = self._rows()
+        rights = {self._right(self._mark_of(row)) for row in rows}
+        rights.add(self._right(tab.reset_all_button))
+        self.assertEqual(len(rights), 1,
+                         "an overflowing list splits the reset column: %r" % (rights,))
+        (right,) = rights
+        self.assertLess(right, self._left(bar),
+                        "the bar is parked on the reset column again")
+
+    def test_a_texture_row_pays_for_its_doors_out_of_the_mark_column(self):
+        """Ask 7 takes back the overflow, so something on the row has to give -- and it is
+        not the file name.
+
+        Once a row ends inside the viewport, its pixels are all spoken for.  A ``QPushButton``
+        reading Browse measures 98 px and one reading Clear 86, and the two of them left the
+        texture name 55 px: six characters of a thirty character file name, painted and then
+        clipped by the widget too narrow to hold it.  The doors are marks on the same column
+        as the way back now, and the name field cuts until what it paints fits the box it was
+        given, so both halves are measured here at the panel's two extremes.
+        """
+        tab = self.tab
+        name = "T_Yoshino_Cherry_01_Bark_C.TGA"
+        tab.apply_map(0, "bc", _texture(name))
+        _pump(6)
+        row = tab.bc_edit.parentWidget()
+        doors = [button for button in row.findChildren(QToolButton)
+                 if str(button.accessibleName()).startswith(("Browse", "Clear"))]
+        self.assertEqual(len(doors), 2, "the texture row lost its two file doors")
+        marks = doors + [self._mark_of(row)]
+        self.assertEqual({int(mark.width()) for mark in marks},
+                         {int(self._mark_of(row).width())},
+                         "the row's marks are not one column: %r"
+                         % ([int(mark.width()) for mark in marks],))
+        self.assertLessEqual(int(doors[0].width()), theme_module.CONTROL_H,
+                             "a door is wider than the mark column it belongs to")
+        self.assertEqual([str(door.text()) for door in doors], ["", ""],
+                         "a door prints a word again, and the word costs 90 px")
+        for door in doors:
+            self.assertTrue(str(door.toolTip()).strip()
+                            and str(door.accessibleName()).strip(),
+                            "a glyph with no words behind it is not a control")
+        self.assertEqual(str(tab.bc_edit.text()), name,
+                         "a row with room for the whole tail cut it anyway")
+        self.assertLessEqual(int(tab.bc_edit.sizeHint().width()), int(tab.bc_edit.width()),
+                             "the name is clipped where the doors could be paid for")
+        # The other extreme: the tightest panel that still hands a texture row its whole
+        # width -- below the list's own floor the viewport clips every row for a reason that
+        # belongs to the widest row in it, not to this one.  At the floor the name paints a
+        # shorter tail, never a clipped one, and the row keeps its three marks on screen.
+        tight = int(tab.props_host.minimumWidth()) + 4 * theme_module.SPACING + 1
+        stored = int(tab.width())
+        tab.resize(tight, 640)
+        _pump(8)
+        try:
+            self.assertLessEqual(int(tab.props_host.width()),
+                                 int(tab.props_scroll.viewport().width()),
+                                 "the floor was measured wrong, so the row is clipped here")
+            self.assertTrue(str(tab.bc_edit.text()).startswith("~"),
+                            "a squeezed row printed the whole name: %r"
+                            % str(tab.bc_edit.text()))
+            self.assertLessEqual(int(tab.bc_edit.sizeHint().width()),
+                                 int(tab.bc_edit.width()),
+                                 "a squeezed row clips its name instead of shortening it")
+            for mark in marks:
+                self.assertLessEqual(self._right(mark),
+                                     self._right(tab.props_scroll.viewport()),
+                                     "a squeezed row pushed a mark past the list's edge")
+        finally:
+            tab.resize(stored, 640)
+            _pump(8)
+
+    # ------------------------------------------- the name is said once, in one color (asks 5, 6)
+    def test_the_full_path_is_the_picker_tooltip_and_nothing_else(self):
+        """The line under the list went away; the reachability it existed for did not.
+
+        The path was on screen twice -- once abbreviated in the entry, once in full on a
+        selectable line -- and the full copy cost a row, a frame's worth of vertical room and
+        the alignment of everything above it.  The whole name now rides on the entry as the
+        tooltip Qt shows for it, which is where a value that is already on screen belongs.
+        """
+        tab = self.tab
+        self.assertFalse(hasattr(tab, "name_label"), "the path line came back")
+        names = [str(row["name"]) for row in tab.materials()]
+        self.assertTrue(names)
+        self.assertEqual([label.text() for label in tab.findChildren(QLabel)
+                          if label.text() in names], [],
+                         "a label prints the material path again")
+        for position, name in enumerate(names):
+            self.assertEqual(tab.material_combo.itemData(position, Qt.ToolTipRole), name)
+
+    def test_a_parameter_name_is_inked_like_the_header(self):
+        """The names are one text, not two: no ``dim`` role on a row label.
+
+        ``QLabel`` carrying the sheet's ``dim`` role is the quiet voice, and it belongs to a
+        readout rather than to the name of the thing the user is being asked to edit -- next
+        to a black "Material" it only read as a row that could not be clicked.  Both are
+        grabbed and their ink compared, because asserting the stylesheet text would only prove
+        that the sheet still says it.
+        """
+        targets = [("header", self.tab.material_label)]
+        for index, row in enumerate(self._rows()):
+            targets.append(("row %d" % index, self._label_of(row)))
+        seen = {}
+        for name, widget in targets:
+            probe = _GrabProbe(widget)
+            seen[name] = {probe.value(x, y) for y in range(probe.height)
+                          for x in range(probe.width) if probe.value(x, y) != "clear"}
+        self.assertEqual(set(seen["header"]), {theme_module.PALETTE["fg"]})
+        for name, colors in seen.items():
+            self.assertNotIn(theme_module.PALETTE["fg_dim"], colors,
+                             "%s is dimmed where the header is not" % name)
+            self.assertEqual(colors, seen["header"], "%s inks another color" % name)
+
+
+# ---------------------------------------------------------------------------
+# the wheel edits nothing, and focuses nothing, it only passes over (10.52)
+# ---------------------------------------------------------------------------
+
+class TestWheelDoesNotEdit(unittest.TestCase):
+    """A notch meant for the list scrolls the list, whatever happens to be under it.
+
+    The property rows live inside a scroll area, and both of Qt's defaults there rewrote the
+    asset: one notch over the Alpha Clip field moved it from 0.333 to 0.343, and one over the
+    Shading Model dropdown changed the model, which rebuilds every parameter row under it.
+    Neither needed the control to have focus -- a hover was enough.  What the panel's controls
+    do now is hand the notch on: the value stays, nothing reaches the material, and the event
+    comes back unaccepted, which is Qt's condition for sending a wheel event to the parent --
+    the list in this case, whose scrollbar the notch was aimed at all along.  The follow-up ask
+    is the quieter half of the same hover: the field must not take the cursor either, which is
+    a focus-policy bit and not an event handler.
+    """
+
+    def setUp(self):
+        self.app = _app()
+        self.controller = FakeController(9, materials=2)
+        self.tab = MaterialEditorTab(controller=self.controller)
+        # The size a person reads a long model at: the list overflows, so the fields under
+        # the pointer are the ones a notch is really aimed past.
+        self.tab.resize(505, 300)
+        self.tab.show()
+        _pump()
+        self.tab.refresh()
+        self.tab.set_model(0, "megaplant_leaves")
+        _pump(8)
+
+    def tearDown(self):
+        _pump()
+        _destroy(self.tab)
+
+    def _centre(self, widget) -> QPoint:
+        return QPoint(int(widget.width()) // 2, int(widget.height()) // 2)
+
+    def test_a_notch_over_a_number_field_leaves_the_value_alone(self):
+        """Alpha Clip and every parameter field, focused or not.
+
+        The field is the one control a person scrolls past while reading the list, and it is
+        the one Qt lets the wheel turn.  Both the fixed row and the model's own rows are
+        checked, because they are built at different places in the panel.
+        """
+        tab = self.tab
+        fields = [tab.clip_spin]
+        fields.extend(field for field in tab.params_host.findChildren(type(tab.clip_spin))
+                      if field is not tab.clip_spin)
+        self.assertGreater(len(fields), 1,
+                           "the model declared no parameter fields, so half went unmeasured")
+        for field in fields:
+            for focused in (False, True):
+                if focused:
+                    field.setFocus()
+                    _pump(4)
+                before = float(field.value())
+                logged = len(tab.change_log)
+                event = _send_wheel(field, self._centre(field), 1)
+                _pump(4)
+                self.assertEqual(float(field.value()), before,
+                                 "a notch over %s stepped it to %.3f"
+                                 % ("focused" if focused else "hovered", field.value()))
+                self.assertEqual(len(tab.change_log), logged,
+                                 "the hover wrote the material through the %s field"
+                                 % ("focused" if focused else "hovered"))
+                self.assertFalse(event.isAccepted(),
+                                 "the field swallowed the notch instead of passing it on")
+                field.clearFocus()
+                _pump(4)
+
+    def test_a_notch_over_a_dropdown_leaves_the_choice_alone(self):
+        """The two dropdowns, including the one that redraws the whole list.
+
+        The shading model is not one value but the source of every row under it, so a hover
+        on that one line was the most destructive place in the panel.  The material picker is
+        checked as well, because it is the app's other combo and shares the rule.
+        """
+        tab = self.tab
+        for combo in (tab.model_combo, tab.material_combo):
+            before = int(combo.currentIndex())
+            logged = len(tab.change_log)
+            event = _send_wheel(combo, self._centre(combo), -1)
+            _pump(4)
+            self.assertEqual(int(combo.currentIndex()), before,
+                             "a notch over %s moved it to %r"
+                             % (str(combo.objectName()) or combo.__class__.__name__,
+                                combo.currentText()))
+            self.assertEqual(len(tab.change_log), logged,
+                             "the hover wrote the material through a dropdown")
+            self.assertFalse(event.isAccepted(), "the dropdown swallowed the notch")
+
+    def test_a_plain_control_takes_the_same_notch(self):
+        """The control that makes the two cases above evidence rather than blindness.
+
+        ``sendEvent`` reaches the widget it is handed to, and Qt walks an ignored notch up to
+        the parent only for an event that came off a real device, so a value that stayed put
+        could in principle mean the notch never arrived.  It arrives: the same delivery steps a
+        plain ``QDoubleSpinBox`` and moves a plain ``QComboBox``, which is just what the
+        panel's own field and dropdowns refused to do.
+        """
+        field = QDoubleSpinBox(self.tab)
+        field.setRange(0.0, 1.0)
+        field.setSingleStep(0.01)
+        field.setValue(0.5)
+        field.resize(60, theme_module.CONTROL_H)
+        field.show()
+        combo = QComboBox(self.tab)
+        combo.addItems(["alpha", "beta", "gamma"])
+        combo.setCurrentIndex(1)
+        combo.resize(120, theme_module.CONTROL_H)
+        combo.show()
+        _pump(4)
+        stepped = _send_wheel(field, self._centre(field), 1)
+        self.assertTrue(stepped.isAccepted(),
+                        "a plain field passed the notch on, so it was never delivered")
+        self.assertNotEqual(float(field.value()), 0.5,
+                            "a plain field took no step from this delivery: %.3f"
+                            % field.value())
+        moved = _send_wheel(combo, self._centre(combo), 1)
+        self.assertTrue(moved.isAccepted(), "a plain dropdown passed the notch on")
+        self.assertNotEqual(int(combo.currentIndex()), 1,
+                            "a plain dropdown took no notch either: %r" % combo.currentText())
+
+    def test_a_hover_takes_no_focus_either(self):
+        """The other half of the ask: the field under the pointer stopped lighting up.
+
+        ``Qt.WheelFocus`` is ``Qt.StrongFocus`` plus the bit that tells Qt to move the cursor
+        into a widget when the wheel rolls over it, and both a spin box and a combo box are born
+        with it -- so handing the notch on still left the caret in a number nobody meant to edit,
+        in a panel whose focused widget ``dock_manager`` reads to pick what ``Ctrl+W`` closes.
+        The two classes now declare StrongFocus, which is measured against the numbers Qt itself
+        names rather than a magic 11.
+        """
+        tab = self.tab
+        params = tab.params_host.findChildren(type(tab.clip_spin))
+        self.assertTrue(params, "the model left no parameter field to read")
+        targets = [("number field", tab.clip_spin),
+                   ("parameter field", params[0]),
+                   ("shading dropdown", tab.model_combo),
+                   ("material dropdown", tab.material_combo),
+                   ("the app's combo", icons.make_combo(tab))]
+        for label, widget in targets:
+            policy = int(widget.focusPolicy())
+            self.assertEqual(policy, int(Qt.StrongFocus),
+                             "%s answers focus policy %d" % (label, policy))
+            self.assertFalse(policy & (int(Qt.WheelFocus) & ~int(Qt.StrongFocus)),
+                             "%s still lets the wheel move the cursor" % label)
+        # A widget that could not be focused at all would pass the loop above, so the half that
+        # has to stay -- the keyboard -- is asked to do it.  ``hasFocus`` is read off the widget
+        # rather than compared against ``app.focusWidget()``, which names the focus of whichever
+        # window the platform last raised and not of this panel.
+        field = tab.clip_spin
+        tab.activateWindow()
+        _pump(4)
+        field.setFocus()
+        _pump(4)
+        self.assertTrue(field.hasFocus(), "the field lost its cursor with the bit")
 
 
 # ---------------------------------------------------------------------------
@@ -6355,18 +6874,21 @@ class TestControlTextHygiene(unittest.TestCase):
         the authoritative value rather than restating a control name, which is what keeps
         them out of :func:`_echoed_control_text`:
 
-        * the material detail line prints the name the table holds -- the full path, which
-          a list entry abbreviated to ``index  shortname`` cannot show, and which this line
-          exists to let the user select and copy;
+        * the material picker's item tooltip carries the name the table holds -- the full
+          path, which an entry abbreviated to ``index  shortname`` cannot show.  It used to
+          be spelled out again on a selectable line under the list; ruling 10.51 took that
+          line away, so the entry's own tooltip is the readout and the name is on screen
+          exactly once;
         * the HUD prints the active channel, because section 4.3 puts a channel readout in
           the top right corner, while the combo is the way that channel gets changed.
         """
         tab = self._material_panel(controller=_SilentMaterialController())
-        name = tab.name_label.text()
+        name = str(tab.materials()[0]["name"])
         self.assertTrue(name)
-        self.assertEqual(name, str(tab.materials()[0]["name"]))
-        self.assertTrue(tab.name_label.textInteractionFlags()
-                        & Qt.TextSelectableByMouse)
+        self.assertEqual(tab.material_combo.itemData(0, Qt.ToolTipRole), name)
+        self.assertFalse([label for label in tab.findChildren(QLabel)
+                          if label.text() == name],
+                         "a second line prints the material name again")
         hud = self._viewport_panel()
         # The row selects the id and prints its Title Case name, so the readback is the item's
         # data -- what the controller is switched with -- not the painted label.
@@ -7347,13 +7869,19 @@ class TestThemedIcons(unittest.TestCase):
         (``cache/p16_probe4.log`` measured a 14px pixmap at icon size 16 losing all of them).
         """
         ink = theme_module.PALETTE["fg"]
-        cases = ((icons.close_pixmap, ink), (icons.float_pixmap, ink),
-                 (icons.arrow_pixmap, icons.ACCENT))
+        # The two file doors of a texture row are here too (10.51): they replaced the words
+        # Browse and Clear, so a glyph that came back blank or grey would take a control off
+        # the panel with nothing left to point at.
+        cases = ((icons.close_pixmap, ink, icons.close_icon),
+                 (icons.float_pixmap, ink, icons.float_icon),
+                 (icons.arrow_pixmap, icons.ACCENT, icons.arrow_icon),
+                 (icons.browse_pixmap, ink, icons.browse_icon),
+                 (icons.clear_pixmap, ink, icons.clear_icon))
         # The per-pixel walk runs on the smallest and the largest size only: 12px is where a
         # drawn cross can vanish, 24px is where it can grow out of its box.  Every size still
         # has to come back at the requested width, which is the resampling guarantee.
         walked = (icons.ICON_SIZES[0], icons.ICON_SIZES[-1])
-        for factory, color in cases:
+        for factory, color, icon_factory in cases:
             name = factory.__name__
             for size in icons.ICON_SIZES:
                 pixmap = factory(size)
@@ -7373,7 +7901,7 @@ class TestThemedIcons(unittest.TestCase):
                 corner = (probe.value(0, 0), probe.value(probe.width - 1, probe.height - 1))
                 self.assertIn("clear", corner, "%s %d has no transparent corner: %r"
                               % (name, size, corner))
-            icon = icons.close_icon() if color == ink else icons.arrow_icon(color)
+            icon = icon_factory(color)
             self.assertFalse(icon.isNull(), name)
             self.assertGreater(_pixmap_ink(icon.pixmap(14, 14)) if color == ink
                                else 1, 0, name)

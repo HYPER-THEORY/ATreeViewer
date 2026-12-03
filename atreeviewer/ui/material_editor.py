@@ -39,12 +39,14 @@ from __future__ import annotations
 import os
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, Signal
+from PySide6.QtCore import (
+    QEvent, QObject, QRect, QRunnable, QSize, Qt, QThreadPool, Signal,
+)
 from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QColorDialog, QFrame,
-    QHBoxLayout, QLabel, QPushButton, QScrollArea, QToolButton, QVBoxLayout,
-    QWidget,
+    QHBoxLayout, QLabel, QLayout, QPushButton, QScrollArea, QSizePolicy,
+    QToolButton, QVBoxLayout, QWidget,
 )
 
 from . import icons, theme
@@ -63,6 +65,22 @@ _NAME_ELLIPSIS = "~"
 #: Width of the label column every property row shares.  Long enough for the longest
 #: ``PARAM_SPECS`` label, short enough that the control column keeps the room.
 ROW_LABEL_W = 150
+#: Height of one property row, and therefore of the header rows above the list.  The sheet
+#: gives an input ``min-height: CONTROL_H``, ``padding: SPACING`` and a one pixel border on
+#: each side, so 36 px is the height a spin box or a combo box actually takes.  A row that
+#: carries only a check box used to collapse to 20 and the distance between two parameter
+#: names then changed with the control sitting between them; pinning the row pins the pitch.
+ROW_H = theme.CONTROL_H + 2 * theme.SPACING + 2
+#: Narrowest a texture row's name field may be squeezed to.  The field shortens itself
+#: instead of pushing the row's two doors and its way back out of the panel, so this is where
+#: it stops being a name and the whole path stays in the tooltip.
+PATH_MIN_W = 40
+#: Fewest characters the name field will paint when the row leaves it less room than they
+#: need.  The field used to stop shortening at six, which left a row narrower than six
+#: monospace characters clipping its own text in silence -- the shape this widget exists to
+#: refuse.  Now it cuts until what is painted fits the box it was given, and only stops at
+#: what is still a tail rather than a fragment.
+PATH_MIN_CHARS = 2
 #: Edge of a texture thumbnail, and the size the decoder is asked for.  The two are
 #: separate because a 24 px mark wants a little more than 24 px of source to stay sharp
 #: when the widget is on a scaled screen.
@@ -268,6 +286,138 @@ class _RowLabel(QLabel):
             QLabel.setText(self, text + _NAME_ELLIPSIS)
 
 
+class _PathLabel(QLabel):
+    """One texture row's file name, shortened to whatever width the row actually gives it.
+
+    A texture in a real asset library carries an absolute path about 119 characters long and
+    the row gave it 182 pixels, so a plain ``setText`` clipped it in silence and a person could
+    not tell which map was assigned (state 09 of ``tools/visual_acceptance.py`` measured 785 px
+    of text in that row).  The file name is the identifying half, so that is what stays on
+    screen and the exact string moves to the tooltip.  If even the name is too long it loses
+    characters from the head, because the tail of a texture name is the part that differs.
+
+    The fit is re-run on every resize, which is what lets the row shrink instead of pushing its
+    doors and its way back out from under the scrollbar.  ``sizeHint`` is asked of the widget
+    rather than measured with ``QFontMetrics(label.font())``: the stylesheet gives this label a
+    mono font that ``font()`` does not report, and metrics from the wrong font elide too little.
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        QLabel.__init__(self, "(none)", parent)
+        self.setProperty("role", "mono")
+        self.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        # ``Ignored`` rather than a wide minimum: the layout may take this field to zero,
+        # which is the only way a narrow dock keeps the row's two file doors and its way back
+        # on screen.  The minimum below is where the shortening stops instead.
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setMinimumWidth(PATH_MIN_W)
+        self._path = ""
+        self._name = "(none)"
+
+    def set_full_path(self, path: Any) -> None:
+        self._path = str(path or "").strip()
+        if not self._path:
+            self.setToolTip("no texture assigned")
+            self.setText("(none)")
+            return
+        unified = self._path.replace("\\", "/")
+        self.setToolTip(unified)
+        self._name = unified.rsplit("/", 1)[-1] or unified
+        self._refit()
+
+    def full_path(self) -> str:
+        return self._path
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        QLabel.resizeEvent(self, event)
+        self._refit()
+
+    def _refit(self) -> None:
+        name = self._name
+        width = int(self.width())
+        self.setText(name)
+        if width <= 0:
+            return
+        # Cut from the head until the text fits the box, and stop only when what is left is
+        # no longer a tail.  A fixed character count used to be the bound, which meant that
+        # a row narrower than that count painted a clipped name instead of a shorter one.
+        for _ in range(max(0, len(name) - PATH_MIN_CHARS)):
+            if int(self.sizeHint().width()) <= width:
+                return
+            name = name[1:]
+            self.setText(_NAME_ELLIPSIS + name)
+
+
+class _SwatchButton(QToolButton):
+    """A colour row's chip, drawn flush with the column every other control starts on.
+
+    A ``QToolButton`` centres the icon it is given, and the button is wider than the chip, so
+    the square landed three pixels right of the spin boxes beside it and of the thumbnails
+    above it -- one column on screen that was two.  The chip is a value readout rather than a
+    glyph, so this widget states its own geometry instead of asking the style to agree: the
+    square starts at x 0 of the widget and the widget stays as wide as the reset marks, so the
+    click target does not shrink.
+    """
+
+    def __init__(self, components: Sequence[float], parent: Optional[QWidget] = None) -> None:
+        QToolButton.__init__(self, parent)
+        self.setAutoRaise(True)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setFixedSize(SWATCH_PX + 6, RESET_PX + 6)
+        self._rgb = (1.0, 1.0, 1.0)
+        self.set_components(components)
+
+    def set_components(self, components: Sequence[float]) -> None:
+        """Remember the row's values, clipped to what a colour can be."""
+        values = [max(0.0, min(1.0, float(v))) for v in list(components)[:3]]
+        while len(values) < 3:
+            values.append(1.0)
+        rgb = tuple(int(round(v * 255.0)) for v in values)
+        if rgb != self._rgb:
+            self._rgb = rgb
+            self.update()
+
+    def components(self) -> Tuple[int, int, int]:
+        return self._rgb
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        top = (self.height() - SWATCH_PX) // 2
+        rect = QRect(0, top, SWATCH_PX, SWATCH_PX)
+        painter.fillRect(rect, QColor(*self._rgb))
+        # The edge keeps the chip visible on a white panel, including when the colour is white.
+        painter.setPen(QPen(QColor(theme.PALETTE["border"]), 1))
+        painter.drawRect(rect.adjusted(0, 0, -1, -1))
+        painter.end()
+
+
+class _SpinBox(QDoubleSpinBox):
+    """A number field the wheel can neither turn nor step into.
+
+    The rows sit in a scroll area, so a notch meant for the list arrives at whatever is under
+    the pointer, and a plain ``QDoubleSpinBox`` answers it by stepping -- one notch moved the
+    Alpha Clip field from 0.333 to 0.343 and wrote the result to the material, focus or no
+    focus.  Passing the event on with ``ignore`` rather than swallowing it is what keeps the
+    notch useful: an ignored wheel event goes to the parent widget, and the parent here is the
+    list that was being scrolled (CONTRACT.md 10.52).
+
+    The focus policy is the other half of the same complaint.  A spin box is born
+    ``Qt.WheelFocus``, which is ``Qt.StrongFocus`` with one more bit, and that bit is Qt's
+    instruction to put the cursor in the field when the wheel rolls over it -- so the value was
+    safe while the caret still arrived in a number nobody meant to edit, and ``dock_manager``
+    reads that focus to decide which panel ``Ctrl+W`` closes.  StrongFocus keeps Tab and the
+    click and drops the wheel's bit.
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        QDoubleSpinBox.__init__(self, parent)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        event.ignore()
+
+
 class _DropRow(QWidget):
     """One property row that takes the file dropped on it.
 
@@ -421,9 +571,17 @@ class MaterialEditorTab(QWidget):
         root.setSpacing(theme.SPACING)
 
         header_host = QWidget(self)
+        header_host.setFixedHeight(ROW_H)
         header_row = QHBoxLayout(header_host)
-        header_row.setSpacing(theme.SPACING)
-        header_row.addWidget(QLabel("Material", header_host))
+        # The header is the first line of the same table, not a caption above it, so it takes
+        # the rows' own geometry: the rows' name column, the rows' gap to the control and the
+        # rows' right edge.  That edge is one scrollbar inside the panel whenever the list
+        # overflows, so the right margin belongs to _sync_header_gutter and not to a constant.
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(theme.SPACING // 2)
+        self.material_label = QLabel("Material", header_host)
+        self.material_label.setFixedWidth(ROW_LABEL_W)
+        header_row.addWidget(self.material_label)
         # icons.make_combo: the arrow is drawn by the widget, not by QSS (CONTRACT.md 10.32).
         self.material_combo = icons.make_combo(header_host)
         self.material_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
@@ -437,6 +595,9 @@ class MaterialEditorTab(QWidget):
         self.reset_all_button = _reset_button(TIP_RESET_ALL, "Reset all material values",
                                               header_host, self._on_reset_all)
         header_row.addWidget(self.reset_all_button)
+        self._header_row = header_row
+        #: The gutter the header was last given, so the sync stays quiet unless it changes.
+        self._header_gutter = -1
         root.addWidget(header_host)
 
         # The .T3D door stays above the property list because it is not a property: it
@@ -465,12 +626,37 @@ class MaterialEditorTab(QWidget):
         self.props_layout = QVBoxLayout(self.props_host)
         self.props_layout.setContentsMargins(0, 0, 0, 0)
         self.props_layout.setSpacing(theme.SPACING)
+        # Rows are pinned to ROW_H, so the list's height is the sum of its rows and this is
+        # what tells the scroll area about it.  Left unset, the host is squeezed to whatever
+        # the viewport happens to be and a short panel shows five pixel rows instead of the
+        # scrollbar the content has earned.
+        self.props_layout.setSizeConstraint(QLayout.SetMinimumSize)
+        # One line, not a box: the sheet's ``QAbstractScrollArea`` border drew a frame on all
+        # four sides, and ``setFrameShape(NoFrame)`` cannot switch a styled border off because
+        # a stylesheet wins the argument with the frame shape.  Naming the widget and taking
+        # the border back leaves the rule below as the only thing separating this list from
+        # the material selection above it.
         self.props_scroll = QScrollArea(self)
+        self.props_scroll.setObjectName("materialPropsScroll")
+        self.props_scroll.setStyleSheet(
+            "QScrollArea#materialPropsScroll { border: none; border-radius: 0; }")
         self.props_scroll.setWidget(self.props_host)
         self.props_scroll.setWidgetResizable(True)
         self.props_scroll.setFrameShape(QFrame.NoFrame)
         self.props_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.props_scroll.setMinimumHeight(theme.SPACING * 6)
+        # The rows' right edge is the viewport's right edge, and the viewport is where the
+        # scroll area takes a scrollbar's width away from them when the list overflows.  No
+        # signal says that it did; the viewport's own resize is the event that carries the
+        # answer, so the header follows it through a filter rather than a guess.
+        self.props_scroll.viewport().installEventFilter(self)
+        self.props_rule = QFrame(self)
+        self.props_rule.setObjectName("materialPropsRule")
+        self.props_rule.setFixedHeight(1)
+        self.props_rule.setStyleSheet(
+            "QFrame#materialPropsRule {{ background: {0}; border: none; "
+            "border-radius: 0; }}".format(theme.PALETTE["border"]))
+        root.addWidget(self.props_rule)
         root.addWidget(self.props_scroll, 1)
 
         self.model_combo = icons.make_combo(self.props_host)
@@ -487,7 +673,7 @@ class MaterialEditorTab(QWidget):
         self.bc_edit = _path_label(self.props_host)
         self.normal_thumb = _thumb_label(self.props_host)
         self.normal_edit = _path_label(self.props_host)
-        self.clip_spin = QDoubleSpinBox(self.props_host)
+        self.clip_spin = _SpinBox(self.props_host)
         self.clip_spin.setRange(0.0, 1.0)
         self.clip_spin.setSingleStep(0.01)
         self.clip_spin.setDecimals(3)
@@ -532,8 +718,11 @@ class MaterialEditorTab(QWidget):
             "Drop this row's own shading answer, so the answer comes from the asset and "
             "the material's name again", "Reset shading side", side_row,
             self._on_reset_side)
-        side_layout.addWidget(self.side_reset)
+        # The slack goes in front of the mark and not behind it: a stretch after the button
+        # leaves this one row's way back in the middle of the list instead of in the reset
+        # column every other row ends at.
         side_layout.addStretch(1)
+        side_layout.addWidget(self.side_reset)
         self.props_layout.addWidget(side_row)
 
         # Parameters are rows of the same list, so their host carries no heading and no
@@ -559,11 +748,6 @@ class MaterialEditorTab(QWidget):
         self.hint.setWordWrap(True)
         root.addWidget(self.hint)
 
-        self.name_label = QLabel("")
-        self.name_label.setProperty("role", "mono")
-        self.name_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        root.addWidget(self.name_label)
-
         self._set_enabled(False)
 
     # ------------------------------------------------------------------ rows
@@ -575,17 +759,21 @@ class MaterialEditorTab(QWidget):
         printer, and a panel that shares one grid across all rows asks it to compare every
         label in the panel against every button; one host per row keeps a repeated word a
         row level question.
+
+        The height is pinned because the row's own content is not a height: a check box is
+        14 px and a spin box is 36, so the list used to alternate between two pitches and the
+        distance between two parameter names depended on which control sat between them.
         """
         if dropper is None:
             row = QWidget(self.props_host)
         else:
             accept, drop = dropper
             row = _DropRow(accept, drop, self.props_host)
+        row.setFixedHeight(ROW_H)
         layout = QHBoxLayout(row)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(theme.SPACING // 2)
         text = _RowLabel(label, row)
-        text.setProperty("role", "dim")
         text.setToolTip(tip)
         layout.addWidget(text)
         return row, layout
@@ -598,22 +786,52 @@ class MaterialEditorTab(QWidget):
             dropper=(self._wants_image_file, lambda path: self._drop_map(kind, path)))
         layout.addWidget(thumb)
         layout.addWidget(display, 1)
-        browse = QPushButton("Browse", row)
-        browse.setToolTip("Pick a texture file for this slot")
-        browse.clicked.connect(lambda _checked=False, k=kind: self._on_browse(k))
-        clear = QPushButton("Clear", row)
-        clear.setToolTip("Unassign this slot; the material shades with no map")
-        clear.clicked.connect(lambda _checked=False, k=kind: self._on_clear(k))
-        layout.addWidget(browse)
-        layout.addWidget(clear)
+        name = describe_kind(key)
+        layout.addWidget(_mark_button(
+            "Pick a texture file for this slot", "Browse texture for {0}".format(name),
+            row, icons.browse_icon(icons.BLACK, (RESET_PX,)),
+            lambda k=kind: self._on_browse(k)))
+        layout.addWidget(_mark_button(
+            "Unassign this slot; the material shades with no map",
+            "Clear {0}".format(name), row, icons.clear_icon(icons.BLACK, (RESET_PX,)),
+            lambda k=kind: self._on_clear(k)))
         reset = _reset_button(
             "{0} back to the file the asset declared, or empty when it declared none".format(
-                describe_kind(key)),
-            "Reset {0}".format(describe_kind(key)), row,
+                name),
+            "Reset {0}".format(name), row,
             lambda k=kind: self._on_reset_map(k))
         layout.addWidget(reset)
         setattr(self, "{0}_reset".format(kind), reset)
         return row
+
+    # ----------------------------------------------------------------- columns
+    def eventFilter(self, watched, event) -> bool:
+        """Re-measure the list's gutter whenever the viewport moved its right edge."""
+        if watched is self.props_scroll.viewport() and event is not None:
+            if event.type() == QEvent.Resize:
+                self._sync_header_gutter()
+        return QWidget.eventFilter(self, watched, event)
+
+    def _sync_header_gutter(self) -> None:
+        """Hand the header row the room the list's scrollbar takes away from the rows.
+
+        A property row ends where the list's viewport ends, and the viewport is one scrollbar
+        inside the panel when the list overflows and at the panel's own edge when it does not.
+        The header lives outside that viewport, so without this its combo and its Reset All
+        mark sit a scrollbar's width off the columns below them.
+        """
+        scroll = self.props_scroll
+        # What the scroll area withheld from its own viewport on the right is exactly the
+        # column the rows lost, border included, and it is 0 while no bar is reserving room.
+        gutter = max(0, int(scroll.width()) - int(scroll.viewport().width()))
+        if gutter != self._header_gutter:
+            self._header_gutter = gutter
+            self._header_row.setContentsMargins(0, 0, gutter, 0)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt naming
+        """Re-measure the gutter the moment the panel gets a different amount of room."""
+        QWidget.resizeEvent(self, event)
+        self._sync_header_gutter()
 
     # ------------------------------------------------------------------ model
     def set_controller(self, controller: Any) -> None:
@@ -646,7 +864,14 @@ class MaterialEditorTab(QWidget):
         try:
             self.material_combo.clear()
             for material in self._materials:
+                # The entry abbreviates to "index  shortname" because the column is one line
+                # wide, and that is the whole name's only other home now that the panel's
+                # bottom line is gone: the exact string the table holds stays one hover away.
+                position = self.material_combo.count()
                 self.material_combo.addItem(_combo_text(material))
+                self.material_combo.setItemData(position,
+                                                str(material.get("name", "")),
+                                                Qt.ToolTipRole)
         finally:
             self._loading = False
         if self._materials:
@@ -663,7 +888,6 @@ class MaterialEditorTab(QWidget):
             self._show_path(self.bc_edit, "")
             self._show_path(self.normal_edit, "")
             self.clip_spin.setValue(DEFAULT_ALPHA_CLIP)
-            self.name_label.setText("")
             self.two_sided_label.setText("-")
             self.source_label.setText("")
             self._rebuild_params("standard", {})
@@ -708,35 +932,22 @@ class MaterialEditorTab(QWidget):
     def _show_path(self, label: QLabel, path: Any) -> None:
         """Paint one texture path into its row: the name visible, the whole path reachable.
 
-        A texture in a real asset library carries an absolute path about 119 characters
-        long and the row gave it 182 pixels, so a plain ``setText`` clipped it in silence
-        and a person could not tell which map was assigned (state 09 of
-        ``tools/visual_acceptance.py`` measured 785 px of text in that row).  The
-        file name is the identifying half, so that is what stays on screen and the exact
-        string moves to the tooltip.  If even the name is too long it loses characters from
-        the head, because the tail of a texture name is the part that differs.
-
-        The fit test asks the widget for its own ``sizeHint`` rather than measuring with
-        ``QFontMetrics(label.font())``: the stylesheet gives this label a mono font that
-        ``font()`` does not report, and metrics from the wrong font elide too little.
+        The row's widget owns the shortening (see :class:`_PathLabel`); this is the door the
+        older callers and the tests already reach, kept so the row and the panel cannot drift
+        into two different answers about what a texture row shows.
         """
+        setter = getattr(label, "set_full_path", None)
+        if callable(setter):
+            setter(path)
+            return
         raw = str(path or "").strip()
         if not raw:
             label.setToolTip("no texture assigned")
             label.setText("(none)")
             return
         unified = raw.replace("\\", "/")
-        name = unified.rsplit("/", 1)[-1] or unified
         label.setToolTip(unified)
-        label.setText(name)
-        width = int(label.width())
-        if width <= 0:
-            return
-        for _ in range(len(name)):
-            if len(name) <= 6 or int(label.sizeHint().width()) <= width:
-                return
-            name = name[1:]
-            label.setText(_NAME_ELLIPSIS + name)
+        label.setText(unified.rsplit("/", 1)[-1] or unified)
 
     def _show_current(self) -> None:
         material = self.current_material()
@@ -749,7 +960,6 @@ class MaterialEditorTab(QWidget):
         self.clip_spin.setValue(float(material.get("alpha_clip",
                                                    DEFAULT_ALPHA_CLIP)))
         self.clip_spin.blockSignals(False)
-        self.name_label.setText(str(material.get("name", "")))
         self._show_source(material)
         self._show_model(material)
         sided = read_double_sided(material)
@@ -953,8 +1163,9 @@ class MaterialEditorTab(QWidget):
                     lambda _value=False, n=name: self._on_color_changed(n))
                 layout.addWidget(spin, 1)
                 spins.append(spin)
-            swatch = _swatch_button(self._components_of(spins), row,
-                                    lambda n=name: self._on_pick_color(n))
+            swatch = _SwatchButton(self._components_of(spins), row)
+            swatch.clicked.connect(
+                lambda _checked=False, n=name: self._on_pick_color(n))
             swatch.setToolTip("The colour this row holds; click to pick it"
                               + (". " + tip if tip else ""))
             layout.insertWidget(1, swatch)
@@ -996,7 +1207,7 @@ class MaterialEditorTab(QWidget):
         swatch = self._swatches.get(name)
         if not entry or swatch is None:
             return
-        swatch.setIcon(_swatch_icon(self._components_of(entry[0])))
+        swatch.set_components(self._components_of(entry[0]))
 
     def _on_pick_color(self, name: str) -> None:
         """Let the picker own 0..1 and leave the fields the room above it.
@@ -1027,7 +1238,7 @@ class MaterialEditorTab(QWidget):
 
     def _make_spin(self, low: float, high: float, step: float,
                    decimals: int) -> QDoubleSpinBox:
-        spin = QDoubleSpinBox(self.params_host)
+        spin = _SpinBox(self.params_host)
         spin.setRange(low, high)
         spin.setSingleStep(step)
         spin.setDecimals(decimals)
@@ -1575,17 +1786,21 @@ def _model_label(model: str) -> str:
     return str(model).replace("_", " ").strip().title()
 
 
-def _reset_button(tip: str, name: str, parent: QWidget,
-                  slot: Callable[[], None]) -> QToolButton:
-    """One row's way back, drawn as a glyph and named to a screen reader.
+def _mark_button(tip: str, name: str, parent: QWidget, icon: QIcon,
+                 slot: Callable[[], None]) -> QToolButton:
+    """One row's mark: a glyph on the column every mark shares, named to a screen reader.
 
     The button carries no text on purpose.  The panel already prints the row's name, and a
     word on the mark too is the shape the hygiene sweep exists to refuse -- a control that
-    repeats its own label.  ``icons.reset_icon`` draws the turn, and ``accessibleName`` is
-    where the words go, so the button is still describable without being duplicated.
+    repeats its own label.  It is also the most expensive thing on the line: a
+    ``QPushButton`` reading Browse measures 98 px and one reading Clear 86, and the shipped
+    dock hands a row 450 px, so paying for the two words took the texture row's name column
+    down to 55 px -- six characters of a thirty character file name.  The words live in
+    ``toolTip`` and ``accessibleName`` instead, which is where the way back already keeps
+    them, and the row gets its name back.
     """
     button = QToolButton(parent)
-    button.setIcon(icons.reset_icon(icons.BLACK, (RESET_PX,)))
+    button.setIcon(icon)
     button.setIconSize(_square(RESET_PX))
     button.setAutoRaise(True)
     button.setFocusPolicy(Qt.NoFocus)
@@ -1596,53 +1811,19 @@ def _reset_button(tip: str, name: str, parent: QWidget,
     return button
 
 
+def _reset_button(tip: str, name: str, parent: QWidget,
+                  slot: Callable[[], None]) -> QToolButton:
+    """One row's way back: the turn glyph on :func:`_mark_button`'s box.
+
+    ``icons.reset_icon`` draws the turn and ``accessibleName`` carries the words, so the mark
+    stays describable without printing what the row's name column already printed.
+    """
+    return _mark_button(tip, name, parent, icons.reset_icon(icons.BLACK, (RESET_PX,)), slot)
+
+
 def _square(side: int) -> QSize:
     """An icon size that matches the mark's own edge, so nothing is resampled."""
     return QSize(int(side), int(side))
-
-
-def _swatch_pixmap(components: Sequence[float]) -> QPixmap:
-    """A chip of the row's own colour, edged with the theme's border.
-
-    Unlike the glyphs in :mod:`atreeviewer.ui.icons` this one is allowed a colour outside
-    the palette: 10.32 restricts the *icon* set, and this is a value readout -- the same
-    kind of thing a texture thumbnail is.  The edge keeps it visible on a light or a dark
-    surface, including when the colour itself is white.
-    """
-    side = SWATCH_PX
-    canvas = QPixmap(side, side)
-    canvas.fill(Qt.transparent)
-    painter = QPainter(canvas)
-    painter.setRenderHint(QPainter.Antialiasing, False)
-    values = list(components) + [1.0, 1.0, 1.0]
-    channels = [max(0, min(255, int(round(float(v) * 255.0)))) for v in values[:3]]
-    painter.setPen(QPen(QColor(theme.PALETTE["border"]), 1))
-    painter.setBrush(QColor(channels[0], channels[1], channels[2]))
-    painter.drawRect(0, 0, side - 1, side - 1)
-    painter.end()
-    return canvas
-
-
-def _swatch_icon(components: Sequence[float]) -> QIcon:
-    return QIcon(_swatch_pixmap(components))
-
-
-def _swatch_button(components: Sequence[float], parent: QWidget,
-                   slot: Callable[[], None]) -> QToolButton:
-    """The colour of a vector parameter, and the door to the picker.
-
-    A triple of numbers is not a colour to look at.  The chip shows what the row holds and
-    opens ``QColorDialog``; the fields stay, because a factor above one -- which this
-    asset family uses to brighten a map -- is something no picker can say.
-    """
-    button = QToolButton(parent)
-    button.setIcon(_swatch_icon(components))
-    button.setIconSize(_square(SWATCH_PX))
-    button.setAutoRaise(True)
-    button.setFocusPolicy(Qt.NoFocus)
-    button.setFixedSize(SWATCH_PX + 6, SWATCH_PX + 4)
-    button.clicked.connect(lambda _checked=False: slot())
-    return button
 
 
 def _thumb_label(parent: QWidget) -> QLabel:
@@ -1655,16 +1836,14 @@ def _thumb_label(parent: QWidget) -> QLabel:
 
 
 def _path_label(parent: QWidget) -> QLabel:
-    label = QLabel("(none)", parent)
-    label.setProperty("role", "mono")
-    label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-    # Wide enough for a real texture file name (T_Yoshino_Cherry_01_Bark_C.TGA is 30
-    # characters of monospace) so the row shows the name instead of an ellipsis.  The
-    # directory never fits and is not meant to: it lives in the tooltip.  Shorter than the
-    # 216 px the old form row asked for, because the same row now also carries the
-    # thumbnail, the row name and the way back, and a dock is allowed to be narrow.
-    label.setMinimumWidth(120)
-    return label
+    """One texture row's name field: it shortens itself, so the row never loses a button.
+
+    A real texture path is about 119 characters and the row gives this column a fraction of
+    that, so the widget -- not the panel -- decides what is cut (see :class:`_PathLabel`).
+    The old fixed 120 px minimum was the widest thing in the row and pushed its doors and its
+    way back past the edge of the list, where the scrollbar sits.
+    """
+    return _PathLabel(parent)
 
 
 def _combo_text(material: Dict[str, Any]) -> str:

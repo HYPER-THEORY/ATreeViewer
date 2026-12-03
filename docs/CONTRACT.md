@@ -419,6 +419,9 @@ Input bindings, per tab:
   panel method its button calls: Find `Ctrl+F`, Focus the outliner `Ctrl+Alt+H`, Draw the
   selection `Ctrl+D`, Undraw the selection `Ctrl+Shift+D`, Draw every root `Ctrl+Alt+D`, Clear
   the frame `Ctrl+Alt+X`, Fly to the selection `Ctrl+Alt+F`.
+- Material editor: the wheel scrolls the property list, edits nothing in it and focuses nothing in
+  it.  A field or a dropdown the pointer merely passes over keeps its value and keeps the cursor
+  where it was (10.52); the arrows, the popup, the buttons and the keyboard are the ways in.
 - Viewport: wheel dollies, middle drag pans the camera target, left drag orbits.
 - Right click opens a context menu; `Alt` + left drag is a pan fallback.
 - Viewport starts fitted to the asset bounds with up `+Y`, target at the bounds
@@ -3435,3 +3438,190 @@ they did before, and the controller's edit is the one keyword its thumbnail door
 is about these assets' origin convention, not about `.atree` in general:
 a future export that really did store `v = 0` at the top would need its own flag in the container, not
 a second compensating flip here.
+
+## 10.51 The material panel is one table: no box, one rule, one pitch, three columns
+
+**The ask.**  Seven pointed things about the panel 10.49 laid flat, all of them the same complaint
+from seven edges.  Take the box off the parameter list and let one horizontal line divide it from the
+material picker.  Put the colour chip on the column the other controls start on.  Make every row the
+same height, so the distance between two parameter names stops depending on which control sits
+between them.  Line the header up -- its word `Material`, its combo, its Reset All mark -- against the
+rows below it.  Delete the material path line at the bottom.  Stop dimming the parameter names next to
+a bright header.  And stop the list's scrollbar from sitting on the reset column.
+
+**A rule, not a frame.**  The sheet gives every `QAbstractScrollArea` a 1 px border, and
+`setFrameShape(QFrame.NoFrame)` cannot switch a styled border off, because a stylesheet wins that
+argument with the frame shape.  The panel therefore names the widget (`materialPropsScroll`) and hands
+it a local rule taking the border back, the same trick `viewport_tab` and `status_overlay` use, and puts a
+1 px `props_rule` between the picker and the list so the two are still divided.  Measured on a grab of
+the scroll area's own rectangle, themed, at 700x640: before, all four edges read `#000000` and the
+viewport sat one pixel inside (674x492 in a 676x494 area); after, the free left, right and bottom edges
+read `#ffffff` and the viewport is the area (676x525 -- taller, because the path line is gone).
+
+**One pitch.**  `ROW_H = CONTROL_H + 2 * SPACING + 2` is 36, and every row is pinned to it.  The row's
+own content is not a height: a check box is 14 px and a spin box is 36, so the list alternated and the
+name series measured `42, 42, 42, 42, 26, 42` -- the 26 being the shading side row.  Pinned, the pitch is
+`ROW_H + SPACING` everywhere, the fixed rows and the parameters alike.  The list's height is then the sum
+of its rows, which is why `props_layout` gets `QLayout.SetMinimumSize`: without it a short panel squeezes
+the rows into a scrollbar-less stub instead of earning the bar.
+
+**The header is the table's first row.**  It used to run its own layout with the style's default margins,
+so it measured 9 px on every side and started its combo at x 123 against the rows' 166.  It now takes the
+row metrics: `material_label` fixed to `ROW_LABEL_W`, `SPACING // 2` between the items, and a right margin
+handed to it by `_sync_header_gutter`.  That margin is not a constant, because the header lives outside the
+viewport the rows are cut by: the gutter is `props_scroll.width() - props_scroll.viewport().width()`, which
+is what the area actually withheld, and the event that carries the answer is the viewport's own `Resize`, so
+a filter watches it and a `resizeEvent` covers the panel's.  `bar.isHidden()` and `bar.width()` were the first
+guess and both lied -- the bar existed and was wide while reserving no room.
+
+**The chip is painted, not centred.**  A `QToolButton` centres the icon it is given, and the button is wider
+than the square, so the chip landed three pixels right of the fields on its own row and of the thumbnails
+above it -- one column on screen that was two.  `_SwatchButton` states its own geometry instead of asking
+the style to agree: 22x20 widget, 16 px square from x 0 with a 1 px edge, so the click target keeps the reset
+mark's size while the ink starts at column 0 and the widget starts where `clip_spin` and `model_combo` start.
+
+**The name is said once, in one colour.**  The path line at the bottom is deleted, and the whole name rides on
+the picker's entry as `material_combo.setItemData(position, name, Qt.ToolTipRole)` -- `setItemToolTip` does not
+exist in PySide6, which is why the write goes through the item data.  The row labels drop the sheet's `dim`
+role: a parameter's name is the thing the user is being asked to edit, and a grey one next to a black `Material`
+only read as a row that could not be clicked.
+
+**The reset column, and how wide a row may get.**  Rows were 515 px wide at their minimum, which is why an
+overflowing list was showing a clipped last column instead of a horizontal bar (`HorizontalScrollBarAlwaysOff`
+on purpose: one axis, the vertical one).  `_PathLabel` gives its row's slack: `QSizePolicy.Ignored` with a
+`PATH_MIN_W` floor and the visible text shortened to whatever the row really gives it, the whole path in the
+tooltip.  That takes the texture row's minimum to 295 px, under the 450 to 466 px the shipped window's dock
+hands the panel, so the bar and not the cut is what a full list reads as.
+
+**The two doors are marks, and the name is what the room buys.**  Ask 7 spends the pixels ask 7 wins back.  A
+`QPushButton` reading Browse measures 98 px and one reading Clear 86, and with the row no longer allowed to
+overflow, the two words left the texture name 55 px of a 450 px row -- the field then painted seven characters
+of a thirty character file name and clipped them, because its shortening used to stop at six characters whatever
+the box said.  Both halves are wrong for one reason: the words were being paid for out of the name.  So the doors
+become marks on the column the way back already owns (`_mark_button`, 22x20, `icons.browse_icon` and
+`icons.clear_icon`, the words kept in `toolTip` and `accessibleName` exactly as `_reset_button` keeps its turn),
+and `_PathLabel` cuts until what it paints fits the width it was given, stopping only at `PATH_MIN_CHARS` because
+a two character tail is still a tail.  The row now reads name 195 px, three marks 22 px each, ending at the
+viewport's own edge: `~y_01_Bark_C.TGA` in the shipped dock, and the whole 30 characters at a 700 px panel.
+`tools/visual_acceptance.py` step 09 is the gate that caught this -- it measured the name column against the
+label's own `sizeHint`, went red at `(84, 40)`, and is green again at `PASS ... shown {'~_Bark_C.TGA', ...}`.
+The glyphs are drawn as paths for the reason 10.46 gives the eye and the reset ring, and they join the
+`close`/`float`/`arrow` walk of theme colors at every size `ICON_SIZES` names.
+
+**Evidence.**  Eight cases in `TestMaterialEditorGrid` and three rewritten in `TestMaterialEditor`:
+the edges and the rule measured from a grab; the chip's first ink column and its x against the spin box;
+the row heights and the single name pitch; the header's three columns against every row's; an overflowing
+list whose header gutter, row edges and bar all agree; a texture row whose two doors are marks of the same
+box as its way back, whose name is whole when the row has room and shortened-but-never-clipped at the list's
+own floor, and whose marks stay inside the viewport at both widths; the absent path line with the name
+reachable as item data; and the label ink compared against the header's.  `tests.test_ui_docks` runs 243 cases,
+0 failures, 0 errors, 0 leaked widgets; the whole gate `tests/selftest.py --quiet` runs 986 cases, 0 failures,
+0 errors, 7 skips in 40.8 s with both of its load-witness samples inside the quiet band; 83 files ASCII clean and
+69 Python 3.10 clean.  `tools/visual_acceptance.py --allow-offscreen --only 02,09` on the shipped asset reports every
+step 09 behavior check PASS, including the two map rows' file names and the stored path reachable from its row;
+the five checks it still prints red are the offscreen ones that are red on the unmodified tree too (the square-frame
+check, three pixel baselines measured at 2x the archive's size, and their summary).  The frame case carries its own
+positive control -- the local rule cleared off the widget with `unpolish`/`polish` inside the case -- where the same
+walk finds the black edge again and the viewport sits 2 px inside the area, and where restoring it puts both back.
+The three rewritten cases are the two that read the deleted `name_label` and the one that asked an icon of a widget
+that now paints itself.  The one thing the dock run still prints red is its own clock: 5.6 s against the module's
+5.2 s budget here, where the same suite on the unmodified tree measures 5.4 to 5.7 s on this machine and the eight
+new cases are 0.14 s of it -- the budget is calibrated on a faster host, and nothing was cut or slowed down to buy
+the difference back.  A run of the whole gate while another process was reading the same asset measured 15 failures;
+all 15 were the load witness refusing to sample and the voxel counts of a decode that had not finished, and the quiet
+run above is what the same tree gives when nothing else is running.
+
+**Not claimed.**  The path line's other job -- selecting the text to copy it -- is not replaced: the full name
+is now readable on hover and not harvestable by drag.  The two doors lost their words on screen, which is what
+bought the name its column: a person who has never hovered a mark in this panel has to read a glyph, and the
+glyphs are new, so no older screen in the program teaches them.  A panel narrower than the list's own 357 px
+floor still clips its last column instead of wrapping or shrinking the fixed name column, which is the same
+trade 10.49 made when it fixed `ROW_LABEL_W`; below that floor the texture name keeps `PATH_MIN_W` and cuts
+shorter rather than pushing a mark out.  The pixel baseline for step 09 was not regenerated: it is measured at
+2x this machine's archive on the unmodified tree as well, so a fresh capture here would not be comparable to the
+one that ships.  Nothing outside the panel and its glyphs, this worktree's tests and this ledger changed: no
+container, controller or render path moved.
+
+## 10.52 The wheel scrolls a list; it does not edit the control it passed over
+
+**The ask.**  "When the mouse passes over an input box, the wheel changes the value by mistake.
+Make the input boxes stop responding to the wheel."  Asked of the material panel, and the panel is
+where the wheel has the most to break: its rows are the one long list in the program that you
+scroll past values.  The follow-up was the half the first answer left standing: the value stopped
+moving, but the field under the pointer took the keyboard cursor anyway.
+
+**What a hover was actually doing.**  Measured on the panel at 505x300 with `megaplant_leaves`
+carried by `FakeController(9, materials=2)`, one notch of 120 delivered to the widget under the
+pointer, none of it focused: the Alpha Clip field stepped 0.333 to 0.343, a parameter field
+stepped 1.000 to 1.010, and the Shading Model dropdown moved from index 1 "Megaplant Leaves" to
+index 0 "Standard", which is not one wrong value but the whole parameter list rebuilt under the
+row.  Giving the field focus changed nothing about the answer, and `material_combo` looked inert
+only because it was already sitting on its first entry.  Both defaults come from Qt
+(`QAbstractSpinBox::wheelEvent`, `QComboBox::wheelEvent`) and neither asks whether anyone meant
+it, so scrolling a ten slider model was one careless hover away from rewriting the asset.
+
+**Pass it on, do not swallow it.**  The override is one method and one statement in each of the
+two places: `material_editor._SpinBox` (used by `clip_spin` and by `_make_spin`, so by every
+parameter field and every colour component) and `icons.ThemedComboBox` both take the wheel event
+and call `ignore()` on it.  `ignore()` and not `accept()`, because Qt's rule for this event is
+"call ignore() if you do not handle the wheel event; this ensures that it will be sent to the
+parent widget" -- so the notch the field refuses arrives at the scroll area the field lives in, and
+the list moves the way the person meant.  The combo's half sits on `ThemedComboBox` rather than on
+the panel because that is where `theme.py` says every combo box in the app is built; the cost is
+that the HUD's two dropdowns inherited the rule too, which is the same accident one surface over --
+their card lies on top of the viewport, whose wheel dolly is what the pointer was asking for.
+
+**The cursor is a policy bit, not the event.**  Handing the notch on was only half of it, because
+the focus does not come from `wheelEvent` at all: `Qt.WheelFocus` is 15, which is `Qt.StrongFocus`
+(11) with bit 4 added, and bit 4 is Qt's instruction to move the cursor into the widget when the
+wheel rolls over it.  Measured on this Qt, that is the policy every one of the panel's value
+controls is born with -- `clip_spin` 15, `model_combo` 15, `material_combo` 15 -- so a hover left
+the caret blinking in a number nobody meant to edit even after the number itself went safe.  It is
+not only a caret: `dock_manager` asks `focusWidget()` which panel the user is working in, so the
+same hover moved what `Ctrl+W` closes.  Both classes now declare `Qt.StrongFocus` in their own
+`__init__` (`_SpinBox`, `ThemedComboBox`), which is Tab and the click and nothing else, and
+`HudComboBox` inherits it on the same path (measured 11 where it read 15).
+
+**What the harness can and cannot show.**  What is measurable here is that the control let the
+notch go: the value or index is unchanged, nothing was appended to `change_log`, and
+`isAccepted()` comes back false, which is the condition Qt requires before it walks the event up.
+What is not measurable here is the walk itself.  An event handed to `QApplication.sendEvent` stays
+on the widget it was given -- a filter installed on every widget of the chain
+(`_SpinBox <- QWidget <- QWidget <- QWidget <- QScrollArea <- MaterialEditorTab`) fires on the
+`_SpinBox` alone, and the scrollbar holds its value through notches aimed at a field inside the
+list.  The same is true of the focus: through that path the application's focus widget stayed
+`MaterialEditorTab` while a notch landed on the field, so no synthetic wheel can demonstrate the
+cursor moving in this repository.  PySide6 exposes no way to mark an event spontaneous
+(`QCoreApplication.sendSpontaneousEvent` is not bound), so the list-scrolling half rests on Qt's
+documented behavior and the focus half is gated on the bit Qt reads rather than on a caret
+observed.
+
+**Evidence.**  `TestWheelDoesNotEdit`, four cases in 0.08 s: every number field of the panel
+stepped at by a notch both unfocused and focused, both dropdowns notched, values and indices held,
+no write logged, event unaccepted; the policy of the five controls -- the fixed field, a parameter
+field, the two dropdowns and a fresh `icons.make_combo` -- equal to `Qt.StrongFocus`, with the
+wheel bit named out of `Qt.WheelFocus` and the keyboard half confirmed by an `activateWindow()`
+plus `setFocus()` that still lands the cursor; and the control case, which shows that the same
+delivery does step a plain `QDoubleSpinBox` and does move a plain `QComboBox` -- without it the two
+passing cases would be indistinguishable from a notch that never arrived.  Taking the three
+overrides off in a process only (`_SpinBox` back to `QDoubleSpinBox`, and `ThemedComboBox` back to
+`QComboBox` for both its event and its construction) turns three of the four cases red --
+`0.343 != 0.333`, `True is not false : the dropdown swallowed the notch` and
+`15 != 11 : number field answers focus policy 15` -- while the control case stays green, which is
+the shape a gate should have.  `tests.test_ui_docks` runs 247 cases, 0 failures, 0 errors, 0 leaked
+widgets in 5.8 s; the whole gate `tests/selftest.py --quiet` runs 990 cases, 0 failures, 0 errors,
+7 skips, twice, in 41.3 s and in 42.4 s -- with the load witness above its 1.60 quiet band on three
+of the four samples, so those seconds describe a busy machine rather than a slow tree; 83 files ASCII
+clean and 69 Python 3.10 clean.  `tools/visual_acceptance.py --allow-offscreen --only 02,09` prints
+red on the same five environment checks 10.51 left there (the square-frame check, the three pixel
+baselines measured at 2x this machine's archive, and their summary) and PASS on every behavior check
+of the two steps.
+
+**Not claimed.**  Wheeling a value is gone, not moved behind a modifier: the ways in are now the
+up and down buttons, the arrow keys, typing the number, and the popup.  Someone who used the wheel
+on a field has lost a shortcut, and the panel says so only by not doing what it did before.  The
+HUD's two dropdowns inherited both halves without being asked for, on the `ThemedComboBox` argument
+above.  Neither the viewport's dolly nor the outline's scroll and Ctrl+wheel text size changed, the
+hand-off from a field to its scroll area is quoted from Qt rather than measured here, and the
+focus case gates the policy bit, not an observed cursor, for the reasons just given.  A field you
+click still takes the cursor, as it should: that is the click bit, which this ruling keeps.
