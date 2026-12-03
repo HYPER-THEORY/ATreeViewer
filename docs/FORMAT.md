@@ -154,6 +154,16 @@ element exactly once.
 set. Sets at or beyond `num_tex_coords` are zero. Dequantization is
 `uv = bias + q * scale` with `q` the stored 16-bit value.
 
+No component is negated and no origin is moved: the stored `v` keeps the origin of
+the tool the asset was exported from, so `v = 0` is the *bottom* of the image and
+`v = 1` the top. That is the GL convention, and it is what the USD import path
+leaves behind too -- the reference sample gets it by baking the `UsdPreviewSurface`
+y-flip into the imported UVs. Nothing in a decoder should "correct" it: the viewer
+matches the reference by turning the decoded texture rows over once on the way to
+the GPU, in `render/materials_gpu.load_image_rgba` (contract 10.49), so the `uv0`
+channel can keep reporting the stored number and one map still lands correctly on
+both the mesh and the voxel path. Flipping `v` here would flip every map twice.
+
 ### PackedBrick (20 bytes)
 
 | Offset | Type | Field |
