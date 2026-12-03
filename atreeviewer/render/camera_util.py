@@ -24,6 +24,17 @@ import numpy as np
 #: Y is the up axis in the shipped assets (verified against the .atree bounds).
 DEFAULT_UP = np.array([0.0, 1.0, 0.0], np.float32)
 
+#: Depth policy, in the units :func:`depth_range` reads. ``NEAR_RATIO`` is a fraction
+#: of the eye to content gap and ``FAR_RATIO`` multiplies the content radius, so the
+#: range travels with the camera instead of being a property of one framed pose.
+#: ``MIN_NEAR`` keeps a degenerate gap off a singular projection and ``MAX_DEPTH_RATIO``
+#: caps how wide a range ``depth24plus`` is asked to resolve, which is what stops a
+#: close up from trading its depth resolution for banding.
+NEAR_RATIO = 0.005
+FAR_RATIO = 12.0
+MIN_NEAR = 1.0e-4
+MAX_DEPTH_RATIO = 1.0e4
+
 
 def look_at(
     eye: Sequence[float],
@@ -89,14 +100,45 @@ def bounds_center_radius(bounds: np.ndarray) -> Tuple[np.ndarray, float]:
     return center, radius
 
 
+def depth_range(
+    distance: float,
+    radius: float,
+    near_ratio: float = NEAR_RATIO,
+    far_ratio: float = FAR_RATIO,
+    min_near: float = MIN_NEAR,
+    max_ratio: float = MAX_DEPTH_RATIO,
+) -> Tuple[float, float]:
+    """Return ``(near, far)`` that holds a sphere of ``radius`` at ``distance``.
+
+    ``distance`` is the eye to sphere centre gap. That is an orbit camera's own
+    ``distance`` only while the camera looks at the sphere centre, so a caller whose
+    camera has been dollied or panned has to pass the measured gap rather than the
+    orbit number. The range grows with that gap and tightens again with it, which is
+    what keeps a scene inside the clip planes at every wheel position instead of only
+    at the pose it was framed from.
+
+    The sphere is contained for any ``distance``: the near plane sits at a fraction of
+    the gap and the far plane beyond its own radius, so the only geometry that can
+    fall outside is closer than ``near`` -- the sliver the eye has moved inside.
+    """
+    gap = max(float(distance), float(min_near))
+    reach = max(float(radius), 0.0)
+    near = max(gap * float(near_ratio), float(min_near))
+    far = max(gap + reach * float(far_ratio), near * 2.0)
+    ceiling = float(max_ratio) if float(max_ratio) > 1.0 else 0.0
+    if ceiling > 0.0 and far / near > ceiling:
+        near = far / ceiling
+    return near, far
+
+
 def fit_view(
     bounds: np.ndarray,
     aspect: float = 1.6,
     fov_y_deg: float = 50.0,
     direction: Sequence[float] = (0.65, 0.45, 0.62),
     margin: float = 1.15,
-    near_ratio: float = 0.005,
-    far_ratio: float = 12.0,
+    near_ratio: float = NEAR_RATIO,
+    far_ratio: float = FAR_RATIO,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
     """Frame ``bounds`` and return ``(view, proj, eye, near, far)``.
 
@@ -117,8 +159,7 @@ def fit_view(
     horizontal = float(np.sin(np.arctan(np.tan(fov * 0.5) * max(aspect, 1.0e-6))))
     distance = radius / max(min(vertical, horizontal), 1.0e-6) * float(margin)
     eye = center + direction_v * np.float32(distance)
-    near = max(distance * float(near_ratio), 1.0e-4)
-    far = max(distance + radius * float(far_ratio), near * 2.0)
+    near, far = depth_range(distance, radius, near_ratio=near_ratio, far_ratio=far_ratio)
     view = look_at(eye, center, DEFAULT_UP)
     proj = perspective(fov_y_deg, aspect, near, far)
     return view, proj, eye.astype(np.float32), near, far

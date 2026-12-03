@@ -184,7 +184,7 @@ def _send_wheel(widget: QWidget, pos: QPoint, steps: int) -> QWheelEvent:
 
     The caller reads ``isAccepted()`` off the result, which is how a case tells a notch the
     widget took from one the widget handed on: Qt sends an ignored notch to the parent, and
-    ``sendEvent`` is the one path that does not walk it (CONTRACT.md 10.52).
+    ``sendEvent`` is the one path that does not walk it (CONTRACT.md 10.53).
     """
     global_pos = widget.mapToGlobal(pos)
     event = QWheelEvent(QPointF(pos), QPointF(global_pos), QPoint(0, 0),
@@ -5335,7 +5335,7 @@ class TestMaterialEditor(unittest.TestCase):
                               places=6)
         self.assertEqual(self.tab.current_material()["index"], 0)
         # The form is populated for the initially selected material too.  Its name has no
-        # line of its own any more (ruling 10.51), so the readout that proves the form is
+        # line of its own any more (ruling 10.52), so the readout that proves the form is
         # filled is the picker's own item data, which carries the whole path.
         self.assertEqual(self.tab.material_combo.itemData(0, Qt.ToolTipRole),
                          self.controller.materials()[0]["name"])
@@ -5870,7 +5870,7 @@ class TestMaterialEditor(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class TestMaterialEditorGrid(unittest.TestCase):
-    """CONTRACT.md 10.51: the panel is one table, and the pixels are asked whether it is.
+    """CONTRACT.md 10.52: the panel is one table, and the pixels are asked whether it is.
 
     The seven asks this pass answers are one complaint seen from seven edges: the panel read
     as nested boxes whose columns did not agree.  A header parking its combo 43 px right of
@@ -5897,6 +5897,12 @@ class TestMaterialEditorGrid(unittest.TestCase):
         self.tab.refresh()
         # A model that declares parameters, so both hosts of the flat list have rows.
         self.tab.set_model(0, "megaplant_leaves")
+        # A model switch rebuilds the parameter grid, and a rebuild now hides each outgoing row
+        # before posting its delete -- deferred, because dropping the parent of a visible widget is
+        # what used to flash stray windows.  ``processEvents`` never runs a deferred delete, so
+        # without this drain the rows that already left the list are still children of the host,
+        # and their stale geometry reads to the probes below as a second column.
+        _flush_deletes()
         _pump()
 
     def tearDown(self):
@@ -6209,7 +6215,7 @@ class TestMaterialEditorGrid(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# the wheel edits nothing, and focuses nothing, it only passes over (10.52)
+# the wheel edits nothing, and focuses nothing, it only passes over (10.53)
 # ---------------------------------------------------------------------------
 
 class TestWheelDoesNotEdit(unittest.TestCase):
@@ -6237,6 +6243,9 @@ class TestWheelDoesNotEdit(unittest.TestCase):
         _pump()
         self.tab.refresh()
         self.tab.set_model(0, "megaplant_leaves")
+        # Drain the rows the model switch retired, so the sweep below walks the fields that are
+        # actually in the list and not the hidden ones awaiting their deferred delete.
+        _flush_deletes()
         _pump(8)
 
     def tearDown(self):
@@ -6876,7 +6885,7 @@ class TestControlTextHygiene(unittest.TestCase):
 
         * the material picker's item tooltip carries the name the table holds -- the full
           path, which an entry abbreviated to ``index  shortname`` cannot show.  It used to
-          be spelled out again on a selectable line under the list; ruling 10.51 took that
+          be spelled out again on a selectable line under the list; ruling 10.52 took that
           line away, so the entry's own tooltip is the readout and the name is on screen
           exactly once;
         * the HUD prints the active channel, because section 4.3 puts a channel readout in
@@ -7869,7 +7878,7 @@ class TestThemedIcons(unittest.TestCase):
         (``cache/p16_probe4.log`` measured a 14px pixmap at icon size 16 losing all of them).
         """
         ink = theme_module.PALETTE["fg"]
-        # The two file doors of a texture row are here too (10.51): they replaced the words
+        # The two file doors of a texture row are here too (10.52): they replaced the words
         # Browse and Clear, so a glyph that came back blank or grey would take a control off
         # the panel with nothing left to point at.
         cases = ((icons.close_pixmap, ink, icons.close_icon),

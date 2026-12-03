@@ -749,7 +749,7 @@ class ThemedComboBox(QComboBox):
         # Qt's instruction to put the cursor in the box when the wheel rolls over it.  The notch
         # itself is handed on by :meth:`wheelEvent` below, but a hover still focused the box --
         # and ``dock_manager`` reads the focused widget to decide which panel ``Ctrl+W`` closes.
-        # StrongFocus keeps the tab order and the click and drops the wheel's bit (10.52).
+        # StrongFocus keeps the tab order and the click and drops the wheel's bit (10.53).
         self.setFocusPolicy(Qt.StrongFocus)
 
     def paintEvent(self, event):  # noqa: N802 - Qt naming
@@ -760,7 +760,7 @@ class ThemedComboBox(QComboBox):
         paint_arrow(self, rect, self.arrow_color)
 
     def wheelEvent(self, event):  # noqa: N802 - Qt naming
-        """Hand the wheel past the box instead of turning it (CONTRACT.md 10.52).
+        """Hand the wheel past the box instead of turning it (CONTRACT.md 10.53).
 
         ``QComboBox`` moves one entry per notch that lands on it, so scrolling a long property
         list with the pointer over the Shading Model row swapped the shading model and rebuilt
