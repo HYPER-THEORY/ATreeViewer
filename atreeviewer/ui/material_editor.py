@@ -888,7 +888,14 @@ class MaterialEditorTab(QWidget):
                 slot = self.params_layout.takeAt(0)
                 widget = slot.widget()
                 if widget is not None:
-                    widget.setParent(None)
+                    # ``setParent(None)`` on a still-visible widget turns it into a
+                    # top-level window, and that window stays on screen until the
+                    # event loop gets around to the deferred delete.  Reset does
+                    # three rebuild passes back to back, so a six-parameter model
+                    # would flash eighteen stray windows before any of them is
+                    # cleaned up.  Hiding first keeps the row invisible for the
+                    # whole hand-off; the parent is dropped by the delete itself.
+                    widget.hide()
                     widget.deleteLater()
             self._param_widgets = {}
             self._swatches = {}
@@ -1307,17 +1314,41 @@ class MaterialEditorTab(QWidget):
             self.error.emit(message)
             return dict(material)
         position = self._position_of(index)
-        setter = getattr(self._facade, "set_material_map", None)
-        if callable(setter):
-            try:
-                setter(int(index), "bc" if key == "base_color_map" else "normal",
-                       stored)
-            except Exception as exc:
-                # The controller owns the texture table; if it refuses, the editor
-                # must not claim the slot holds the file.
-                self.last_map_error = "{0}: {1}".format(type(exc).__name__, exc)
-                self.error.emit(self.last_map_error)
-                return dict(material)
+        slot = "bc" if key == "base_color_map" else "normal"
+        if stored:
+            setter = getattr(self._facade, "set_material_map", None)
+            if callable(setter):
+                try:
+                    setter(int(index), slot, stored)
+                except Exception as exc:
+                    # The controller owns the texture table; if it refuses, the editor
+                    # must not claim the slot holds the file.
+                    self.last_map_error = "{0}: {1}".format(type(exc).__name__, exc)
+                    self.error.emit(self.last_map_error)
+                    return dict(material)
+        else:
+            # dev1's controller refuses an empty path on set_material_map and points
+            # at a dedicated clearing door instead.  A reset that only wants the slot
+            # back to "nothing" has to go through that door, or it fails silently and
+            # the picture the asset never declared stays on screen.  A session that
+            # has no such door (the stand-in) still takes "" through the plain setter.
+            clearer = getattr(self._facade, "clear_material_map", None)
+            if callable(clearer):
+                try:
+                    clearer(int(index), slot)
+                except Exception as exc:
+                    self.last_map_error = "{0}: {1}".format(type(exc).__name__, exc)
+                    self.error.emit(self.last_map_error)
+                    return dict(material)
+            else:
+                setter = getattr(self._facade, "set_material_map", None)
+                if callable(setter):
+                    try:
+                        setter(int(index), slot, "")
+                    except Exception as exc:
+                        self.last_map_error = "{0}: {1}".format(type(exc).__name__, exc)
+                        self.error.emit(self.last_map_error)
+                        return dict(material)
         self.last_map_error = ""
         material[key] = stored
         if position is not None:
