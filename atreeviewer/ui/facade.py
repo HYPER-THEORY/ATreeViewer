@@ -128,6 +128,27 @@ class ViewerFacade(Protocol):
     def load_material(self, index: int, path: str) -> Dict[str, Any]:
         ...
 
+    #: Three further material doors are optional in exactly the same way, and are
+    #: probed with ``getattr`` rather than required: ``reset_material`` hands back the
+    #: parameters the model declares, ``clear_double_sided`` drops one row's explicit
+    #: shading answer so the asset's own rule returns, and ``sync_materials`` pushes the
+    #: table to the renderer the next frame is about to be drawn with. A session without
+    #: one of them shows no reset button for it, draws the old frame and says so.
+    def reset_material(self, index: int) -> Dict[str, Any]:
+        ...
+
+    def clear_double_sided(self, index: int) -> Dict[str, Any]:
+        ...
+
+    def sync_materials(self) -> Dict[str, Any]:
+        ...
+
+    #: Also optional, and the answer is allowed to be ``None``: the decoded block behind
+    #: a texture path, asked for only to paint a thumbnail. ``atreeviewer/ui`` may not
+    #: import the render tier that reads a ``.TGA``, so the pixels come through a door.
+    def texture_pixels(self, path: str, max_size: int = 64) -> Optional[Dict[str, Any]]:
+        ...
+
     def set_selection(self, nodes: Sequence[int]) -> List[int]:
         ...
 
@@ -1628,6 +1649,8 @@ class FakeController:
         self._chosen: Dict[int, int] = {}
         self.draw_calls = 0
         self._cluster_seq = 0
+        #: Times the viewport asked for a material push, so the frame-path door is countable.
+        self.material_syncs = 0
         self.materials_list: List[Dict[str, Any]] = []
         if node_count > 0:
             self._build_tree(node_count)
@@ -1669,17 +1692,21 @@ class FakeController:
             {"name": "standard", "label": "Standard", "double_sided": None,
              "params": [
                  {"name": "roughness", "label": "Roughness", "kind": "float",
-                  "default": 0.5, "min": 0.0, "max": 1.0, "step": 0.01},
+                  "default": 0.5, "min": 0.0, "max": 1.0, "step": 0.01,
+                  "description": "Microsurface spread of the plain surface."},
                  {"name": "metallic", "label": "Metallic", "kind": "float",
-                  "default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01},
+                  "default": 0.0, "min": 0.0, "max": 1.0, "step": 0.01,
+                  "description": "Metal behaviour of the plain surface."},
              ]},
             {"name": "megaplant_leaves", "label": "Megaplant Leaves", "double_sided": True,
              "params": [
                  {"name": "base_color_controls", "label": "Base Color Controls",
                   "kind": "color", "default": [1.0, 1.0, 1.0], "min": 0.0, "max": 10.0,
-                  "step": 0.01},
+                  "step": 0.01,
+                  "description": "Tint multiplied into the base color map."},
                  {"name": "normal_strength", "label": "Normal Strength", "kind": "float",
-                  "default": 1.0, "min": 0.0, "max": 10.0, "step": 0.01},
+                  "default": 1.0, "min": 0.0, "max": 10.0, "step": 0.01,
+                  "description": "How far the normal map tilts the surface."},
              ]},
         ]
 
@@ -1722,6 +1749,57 @@ class FakeController:
         if model:
             self.set_material_model(int(index), str(model))
         return dict(self._material(index))
+
+    def reset_material(self, index: int) -> Dict[str, Any]:
+        """Stand in for ``MaterialTable.reset_params``: the model's defaults, re-keyed."""
+        material = self._material(index)
+        material["params"] = dict(self._model_params(str(material.get("model") or "standard")))
+        return {"index": int(index), "name": str(material.get("name") or ""),
+                "params": dict(material["params"])}
+
+    def clear_double_sided(self, index: int) -> Dict[str, Any]:
+        """Stand in for dev1's clear: the shading answer falls back to the name rule."""
+        material = self._material(index)
+        name = str(material.get("name") or "").lower().replace("/", "").replace("_", "")
+        stands = "twosided" in name
+        material["two_sided"] = stands
+        return {"index": int(index), "name": str(material.get("name") or ""),
+                "double_sided": None, "resolved": stands, "cleared": True}
+
+    def sync_materials(self) -> Dict[str, Any]:
+        """Record the push the viewport asks for before it draws the next frame.
+
+        The stand-in has no GPU, so ``pushed`` reports that it holds a table and the
+        count is what the UI would have handed over. :attr:`material_syncs` lets a test
+        assert the door was entered once per edit rather than once per tick.
+        """
+        self.material_syncs += 1
+        rows = len(self.materials_list)
+        return {"pushed": bool(rows), "rows": rows,
+                "reason": "" if rows else "no material table, load an asset first"}
+
+    def texture_pixels(self, path: str, max_size: int = 64) -> Optional[Dict[str, Any]]:
+        """A deterministic block of pixels, so a thumbnail path is testable without PIL.
+
+        Half the square is the file name's own colour band and half is transparent, which
+        is enough for the UI to prove it scaled, copied and showed what the session
+        answered. ``missing`` in the name keeps the door's refusal answer reachable.
+        """
+        text = str(path or "").strip()
+        if not text or "missing" in text.lower():
+            return None
+        side = max(4, min(int(max_size or 64), 64))
+        tone = (sum(ord(ch) for ch in text) % 200) + 28
+        row = bytearray()
+        for y in range(side):
+            for x in range(side):
+                if x < side // 2 and y < side // 2:
+                    row.extend((tone, 255 - tone, 128, 255))
+                else:
+                    row.extend((tone, tone, tone, 0 if (x + y) % 7 == 0 else 255))
+        return {"pixels": bytes(row), "width": side, "height": side,
+                "original_width": 1024, "original_height": 1024,
+                "path": text.replace("\\", "/")}
 
     def _new_cluster(self, kind: str) -> int:
         self._cluster_seq += 1
@@ -2746,6 +2824,26 @@ class ControllerBridge(object):
     def load_material(self, index: int, path: str) -> Dict[str, Any]:
         result = self._call(("load_material",), int(index), str(path))
         return result if isinstance(result, dict) else {}
+
+    def clear_double_sided(self, index: int) -> Optional[Dict[str, Any]]:
+        """Ask for the row's explicit shading answer to be dropped, index included."""
+        result = self._call_safe(("clear_double_sided",), int(index))
+        return result if isinstance(result, dict) else None
+
+    def sync_materials(self) -> Optional[Dict[str, Any]]:
+        """Ask the controller to hand its table to the renderer it draws with.
+
+        The controller owns both sides of that hand over, so the bridge carries the
+        request and no viewer logic. ``None`` means the session has no such door, which is
+        what a canvas routed around the controller's frame path reports instead of
+        pretending an edited parameter reached the GPU.
+        """
+        result = self._call_safe(("sync_materials",))
+        return result if isinstance(result, dict) else None
+
+    def texture_pixels(self, path: str, max_size: int = 64) -> Optional[Dict[str, Any]]:
+        result = self._call_safe(("texture_pixels",), str(path), int(max_size))
+        return result if isinstance(result, dict) else None
 
     # ------------------------------------- render switches (section 5 overlay)
     def voxel_backends(self) -> List[str]:

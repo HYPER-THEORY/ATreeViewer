@@ -185,6 +185,11 @@ class ViewportTab(QWidget):
         # True once the controller itself handed over a channel list, so the asset
         # capability fallback below stops overriding it.
         self._channels_from_controller = False
+        # Raised by :meth:`request_material_sync` and cleared by the frame that carries the
+        # answer, so a drag across a slider costs one table hand-off however many values it
+        # wrote.  See :meth:`_push_materials_once` for why a frame needs it at all.
+        self._materials_stale = False
+        self._material_syncs = 0
         # Why a frame source declined the canvas.  Reported, never fatal: the draw
         # handler path installed below still produces real frames.
         self._canvas_note = ""
@@ -1142,6 +1147,39 @@ class ViewportTab(QWidget):
             self.overlay.set_idle(False)
             self._pump.start_pump()
 
+    def request_material_sync(self) -> None:
+        """Ask for the material table to be re-read before the next frame.
+
+        The canvas aware route draws through ``render_to_canvas`` on the controller's own
+        renderer, which never passes the controller's per-frame material push, and the
+        library that binds the parameters caches its answer by content.  So an edited
+        material needs one explicit hand-off, and only one: the flag is raised here and
+        cleared by :meth:`_push_materials_once` in the frame that honours it, which is what
+        makes ten drags between two frames cost one push at the pump's own rate rather than
+        one per value or none until the next interaction.
+        """
+        if self._disposed:
+            return
+        self._materials_stale = True
+        self.mark_dirty()
+
+    def material_sync_count(self) -> int:
+        """How many table hand-offs a frame actually carried, so the merge is measurable."""
+        return int(self._material_syncs)
+
+    def _push_materials_once(self) -> None:
+        """Spend the standing material request, if there is one and the door exists."""
+        if not self._materials_stale:
+            return
+        self._materials_stale = False
+        if self._facade is None:
+            return
+        reply = facade_call(self._facade, ("sync_materials",))
+        # An injected renderer has no table to hand over and a controller that draws the
+        # frames itself already pushes them; only a reply saying the rows landed counts.
+        if isinstance(reply, dict) and reply.get("pushed"):
+            self._material_syncs += 1
+
     def _has_frame_source(self) -> bool:
         """A renderer, or a controller that can be asked for frames."""
         return self._renderer is not None or self._facade is not None
@@ -1441,6 +1479,9 @@ class ViewportTab(QWidget):
         frame, so it is reported instead of being counted.
         """
         canvas = self._canvas
+        # A material edit is a change to what the next frame is made of, so it is spent
+        # here, at the one place every route produces a frame, and not per value written.
+        self._push_materials_once()
         # One entry, one ask: the CONTRACT.md 10.20 obligation is discharged by a
         # presented frame, so a refusal has to be counted as an attempt and not as a
         # frame.
