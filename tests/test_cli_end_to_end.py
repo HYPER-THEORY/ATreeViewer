@@ -2362,6 +2362,87 @@ class ControllerBehaviourTest(unittest.TestCase):
         for index in range(3):
             self.assertAlmostEqual(float(eye[index]), state["eye"][index], places=3)
 
+    def test_the_wheel_cannot_scroll_the_model_behind_the_far_plane(self):
+        """The clip range belongs to the live camera, not to the pose that framed it.
+
+        ``camera fit`` hands near and far over once, from the box it framed, and the wheel
+        does not reframe: it dollies. Measured on the fixture at 640x400, that one-off range
+        ends at 77.5 while the eye already sits 17.9 from the asset centre, and one outward
+        notch grows the gap by ten per cent, so from the sixteenth notch the whole model is
+        behind a far plane nobody moved and the frame comes back empty -- with every command
+        still reporting success, because the draw really happened and the projection is what
+        threw it away. ``_focus_camera`` installs the same shape of snapshot for a flight, and
+        this case is the wheel; contract 10.51 holds the rule and the numbers.
+        """
+        import numpy as np
+
+        from atreeviewer.render import camera_util
+
+        self.controller.load(self.path)
+        self.controller.set_selection([2, 3, 4])
+        # Ruling 10.42: the frame is an explicit set, and this claim reads two of them.
+        self.controller.draw_nodes([2, 3, 4])
+        self.controller.drive_camera("fit", [])
+        bounds = np.asarray(self.controller.bounds(), np.float64)
+        center = (bounds[0] + bounds[1]) * 0.5
+        radius = float(np.linalg.norm(bounds[1] - bounds[0]) * 0.5)
+        fitted = harness.pixels_of(
+            render_reply(self.controller.render(640, 400)), "the fitted frame"
+        )
+        framed_far = float(self.controller.camera_state()["far"])
+        for _notch in range(20):
+            self.controller.drive_camera("zoom", [-120.0])
+        state = self.controller.camera_state()
+        gap = float(np.linalg.norm(np.asarray(state["eye"], np.float64) - center))
+        self.assertGreater(
+            gap, framed_far, "twenty notches have to travel past the range the fit pose gave"
+        )
+        self.assertGreater(float(state["far"]), gap + radius, "the far plane has to stay behind the model")
+        self.assertLess(float(state["near"]), max(gap - radius, 1.0e-9), "and the near plane in front of it")
+        self.assertLessEqual(
+            float(state["far"]) / float(state["near"]),
+            camera_util.MAX_DEPTH_RATIO,
+            "following the camera may not buy its room with depth resolution",
+        )
+        pixels = harness.pixels_of(render_reply(self.controller.render(640, 400)), "the dollied frame")
+        coverage = harness.assert_geometry_drawn(pixels, 5.0e-5, "the frame twenty notches out")
+        self.assertLess(
+            coverage, float(fitted["coverage"]), "the model has to shrink with the dolly, not vanish"
+        )
+
+    def test_a_focus_flight_still_holds_the_model_after_the_wheel(self):
+        """The flight door's range is right on arrival, and wrong for the travel after it.
+
+        Focusing a twig sends its box through ``camera_util.fit_view`` and takes that box's
+        range, which is what stopped a flight into a twig arriving clipped. It is also a
+        snapshot: the fixture twig hands over 10.7, so twenty notches out the model is
+        seventeen units from the eye and the frame is empty again. Both halves have to hold,
+        so this reads the arrival and the travel -- and once the camera moves, the asset
+        sphere rather than the twig box is what the range has to keep inside itself.
+        """
+        import numpy as np
+
+        self.controller.load(self.path)
+        self.controller.set_selection([2, 3, 4])
+        self.controller.draw_nodes([2, 3, 4])
+        self.controller.drive_camera("fit", [])
+        box = np.asarray(self.controller.node_info(4)["bounds"], np.float64)
+        self.controller.drive_camera("focus", [float(v) for v in list(box[0]) + list(box[1])])
+        arrived = harness.pixels_of(render_reply(self.controller.render(640, 400)), "the arrived frame")
+        near = harness.assert_geometry_drawn(arrived, 0.3, "the frame that arrived on the twig")
+        bounds = np.asarray(self.controller.bounds(), np.float64)
+        center = (bounds[0] + bounds[1]) * 0.5
+        radius = float(np.linalg.norm(bounds[1] - bounds[0]) * 0.5)
+        for _notch in range(20):
+            self.controller.drive_camera("zoom", [-120.0])
+        state = self.controller.camera_state()
+        gap = float(np.linalg.norm(np.asarray(state["eye"], np.float64) - center))
+        self.assertGreater(gap, float(radius), "the travel has to leave the twig's own range behind")
+        self.assertGreater(float(state["far"]), gap + radius, "and still hold the asset it flew through")
+        pixels = harness.pixels_of(render_reply(self.controller.render(640, 400)), "the scrolled out frame")
+        coverage = harness.assert_geometry_drawn(pixels, 0.002, "the frame twenty notches past a focus")
+        self.assertLess(coverage, near, "zooming out shrinks the model, it does not drop it")
+
     def test_render_items_use_part_transforms_only_for_part_space(self):
         import numpy as np
 
