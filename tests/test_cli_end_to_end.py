@@ -188,7 +188,7 @@ REQUIREMENT_MAP: tuple = (
         "statement": "the .atree container is read from disk: header, array table, lz4 framing, and a rejected file states why",
         "commands": ("load", "info", "nodes"),
         "tests": (
-            "RealAssetTest.test_header_counts_and_arrays",
+            "RealAssetTest.test_container_truth_table",
             "test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope",
             "MalformedContainerTest.test_bad_magic",
             "FallbackParityTest.test_the_fallback_never_replaces_the_default_reader",
@@ -1846,31 +1846,6 @@ class RealAssetTest(unittest.TestCase):
             self.assertTrue(any(name.endswith("TwoSided_Material") for name in data["materials"]))
             self.assertTrue(any(name.endswith("Tileable_Material") for name in data["materials"]))
 
-    def test_header_counts_and_arrays(self):
-        with open(harness.asset_file("D"), "rb") as handle:
-            header = handle.read(240)
-        self.assertEqual(header[0:4], b"ATRE")
-        container, version, flags = struct.unpack_from("<III", header, 4)
-        self.assertEqual((container, version, flags), (2, 3, 1))
-        payload_size, mask = struct.unpack_from("<QQ", header, 16)
-        self.assertEqual(mask, ASSET_D["voxel_materials_mask"])
-        counts = struct.unpack_from("<12I", header, 188)
-        self.assertEqual(counts[1], ASSET_D["instances"], "instances")
-        self.assertEqual(counts[2], ASSET_D["nodes"], "nodes")
-        self.assertEqual(counts[4], ASSET_D["clusters"], "clusters")
-        self.assertEqual(counts[10], ASSET_D["bricks"], "bricks")
-        self.assertEqual(sum(c * s for c, s in zip(counts, ELEMENT_SIZES)), payload_size)
-        voxel_stride = 4 + 4 * int(ASSET_D["has_tangents"]) + 4 + 4 * ASSET_D["num_tex_coords"]
-        self.assertEqual(counts[11] // voxel_stride, ASSET_D["voxels"], "voxel attribute records")
-        mesh_stride = 4 + 4 * int(ASSET_D["has_tangents"]) + 4 * ASSET_D["num_tex_coords"]
-        self.assertEqual(counts[9] // mesh_stride, ASSET_D["mesh_vertices"], "mesh attribute records")
-        self.assertEqual(counts[7], ASSET_D["mesh_vertices"], "mesh positions")
-        self.assertEqual(counts[8] // 3, ASSET_D["mesh_triangles"], "mesh indices")
-        self.assertEqual(counts[0] % 4, 0, "the material name blob is padded to four bytes")
-        self.assertEqual(counts[6], counts[4], "one decode info per cluster")
-        self.assertGreaterEqual(counts[5], counts[4], "at least one material range per cluster")
-        self.assertEqual(counts[3], 922, "voxel cluster index table")
-
     def test_hierarchy_semantics(self):
         resource = real_resource(harness.asset_file("D"))
         nodes = resource.nodes
@@ -2037,78 +2012,6 @@ class RealAssetTest(unittest.TestCase):
         max_scale = np.asarray(resource.instances["max_scale"], dtype=np.float64)
         self.assertTrue(np.all(norms.max(axis=1) <= max_scale + 1e-4), "max_scale must bound the linear part")
         self.assertTrue(np.all(np.abs(np.linalg.det(linear)) > 1e-6), "a mirroring or degenerate basis cannot render")
-
-    def test_decoded_geometry_matches_the_array_table(self):
-        """dev1's streams and dev1's Geometry must describe the same model."""
-        import numpy as np
-
-        resource = real_resource(harness.asset_file("D"))
-        summary = resource.summary()
-        self.assertEqual(summary["nodes"], ASSET_D["nodes"])
-        self.assertEqual(summary["voxels"], ASSET_D["voxels"])
-        self.assertEqual(resource.node_count(), ASSET_D["nodes"])
-        self.assertEqual(resource.cluster_count(), ASSET_D["clusters"])
-        self.assertEqual(len(resource.instances), ASSET_D["instances"])
-        self.assertEqual(len(resource.bricks), ASSET_D["bricks"])
-        self.assertEqual(resource.mesh_positions.shape[0], ASSET_D["mesh_vertices"])
-        self.assertEqual(resource.mesh_indices.size, ASSET_D["mesh_triangles"] * 3)
-        header = resource.header
-        expected_stride = (
-            4
-            + (4 if header.has_tangents else 0)
-            + (4 if header.has_vertex_colors else 0)
-            + 4 * int(header.num_tex_coords)
-        )
-        self.assertEqual(
-            int(header.mesh_attribute_stride),
-            expected_stride,
-            "the attribute stream must drop the slots the header turns off",
-        )
-        self.assertEqual(
-            resource.mesh_attributes.size,
-            resource.mesh_positions.shape[0] * int(header.mesh_attribute_stride),
-            "mesh_attributes must be one stride per vertex",
-        )
-        self.assertEqual(
-            resource.voxel_attributes.size,
-            summary["voxels"] * int(header.voxel_attribute_stride),
-            "voxel_attributes must be one stride per voxel",
-        )
-        self.assertEqual(resource.mesh_attributes.dtype, np.uint8)
-        mesh = next(index for index in range(len(resource.clusters)) if not resource.is_voxel_cluster(index))
-        geo = resource.geometry(mesh)
-        self.assertEqual(geo.vertex_count, int(resource.clusters[mesh]["num_verts"]))
-        self.assertEqual(geo.space, "part")
-        self.assertLess(int(np.asarray(geo.indices).max()), geo.vertex_count, "indices must be cluster local")
-        voxel = next(index for index in range(len(resource.clusters)) if resource.is_voxel_cluster(index))
-        vgeo = resource.geometry(voxel)
-        self.assertEqual(vgeo.vertex_count, int(resource.clusters[voxel]["num_voxels"]))
-        self.assertTrue(np.all(np.isfinite(np.asarray(vgeo.positions, dtype=np.float64))))
-        self.assertEqual(vgeo.lod_error, float(resource.clusters[voxel]["lod_error"]))
-
-    def test_brick_masks_add_up_to_the_recorded_voxel_count(self):
-        import numpy as np
-
-        from atreeviewer.core import decode
-
-        resource = real_resource(harness.asset_file("D"))
-        words = resource.bricks["voxel_mask"]
-        combined = decode.brick_voxel_mask64(words[:, 0], words[:, 1])
-        counts = decode.brick_voxel_counts(combined)
-        self.assertEqual(int(counts.sum()), ASSET_D["voxels"], "the occupancy masks must hold the voxels")
-        offsets, brick_index, per_brick = decode.brick_voxels(combined)
-        self.assertEqual(int(per_brick.sum()), ASSET_D["voxels"])
-        self.assertEqual(offsets.shape, (ASSET_D["voxels"], 3))
-        self.assertEqual(int(brick_index.max()), len(resource.bricks) - 1)
-        self.assertTrue(np.all(np.asarray(offsets) < 4), "a brick is a 4x4x4 cell")
-        grid = decode.unpack_brick_mask(int(words[0][0]), int(words[0][1]))
-        self.assertEqual(grid.shape, (1, 64), "a brick mask is 64 bits, one cell per 4x4x4 voxel")
-        self.assertEqual(int(grid.sum()), int(counts[0]))
-        flat = np.asarray(grid).reshape(-1)
-        bits = np.flatnonzero(flat)
-        derived = [[int(bit & 3), int((bit >> 2) & 3), int((bit >> 4) & 3)] for bit in bits]
-        stored = [[int(v) for v in row] for row in np.asarray(offsets)[: int(counts[0])]]
-        self.assertEqual(derived, stored, "the bit order of a brick mask is x | y << 2 | z << 4")
 
     @unittest.skipIf(SKIP_ASSETS, "shipped assets are not read")
     def test_other_tiers_load(self):

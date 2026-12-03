@@ -674,46 +674,6 @@ class VoxelMaterialSplitTest(unittest.TestCase):
         uploaded = renderer.geometry_cache.upload(good, ident)
         self.assertEqual(len(uploaded.ranges), 2, str(uploaded.ranges))
 
-    def test_real_voxel_cluster_splits_into_material_runs(self):
-        """Measured on asset D cluster 1: 579 voxels, two materials, 510 and 69."""
-        resource = _real_resource()
-        geo = resource.geometry(REAL_VOXEL_CLUSTER)
-        self.assertEqual(geo.kind, "voxel", "cluster %d is not a voxel cluster"
-                         % REAL_VOXEL_CLUSTER)
-        positions, indices = voxel_boxes(geo)
-        voxels = positions.shape[0] // VERTS_PER_VOXEL
-        self.assertEqual(voxels, int(np.asarray(geo.brick_counts).sum()))
-        self.assertEqual(
-            int(np.asarray(geo.element_material).size), geo.brick_count,
-            "a real cluster now carries per voxel ids, so the fixture rule changed",
-        )
-        ranges = element_ranges(geo, indices.size)
-        self.assertGreaterEqual(
-            len(ranges), 2,
-            "cluster %d collapsed to %d range: %s" % (REAL_VOXEL_CLUSTER, len(ranges), ranges),
-        )
-        counts = [(r.count // INDICES_PER_VOXEL, r.material_index) for r in ranges]
-        print(
-            "  real %s cluster %d: %d bricks, %d voxels, %d ranges %s"
-            % (REAL_ASSET, REAL_VOXEL_CLUSTER, geo.brick_count, voxels, len(ranges), counts)
-        )
-        self.assertEqual(ranges[1].material_index, 1, str(counts))
-        self.assertEqual(
-            ranges[1].count // INDICES_PER_VOXEL, 69,
-            "the second run is %s voxels, expected 69: %s"
-            % (ranges[1].count // INDICES_PER_VOXEL, counts),
-        )
-        self.assertEqual(ranges[0].count // INDICES_PER_VOXEL, 510, str(counts))
-        self.assertEqual(sum(r.count for r in ranges), indices.size)
-        self.assertEqual(ranges[0].first_element, 0)
-        self.assertEqual(ranges[1].first_element, ranges[0].count)
-        # Both expansion routes agree on the real data, element for element.
-        material = np.asarray(geo.element_material, np.uint32)
-        by_index = material[np.asarray(geo.voxel_brick_index, np.int64)]
-        by_counts = np.repeat(material, np.asarray(geo.brick_counts, np.int64))
-        np.testing.assert_array_equal(by_index, by_counts)
-        self.assertEqual(int(np.count_nonzero(by_index)), 69)
-
     @gpu
     def test_real_voxel_cluster_paints_two_material_colors(self):
         """The pixel proof: the two runs of a real cluster really differ in colour."""

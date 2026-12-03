@@ -324,8 +324,13 @@ def load_witness(bursts: int = WITNESS_BURSTS) -> Optional[Dict[str, Any]]:
         samples.append((time.perf_counter() - started) * 1000.0)
     wall = (time.perf_counter() - wall0) * 1000.0
     cpu = (time.process_time() - cpu0) * 1000.0
-    if len(samples) < WITNESS_MIN_BURSTS or wall <= 0.0 or cpu <= 0.0:
+    if len(samples) < WITNESS_MIN_BURSTS or wall <= 0.0:
         return None
+    # time.process_time() has ~16 ms granularity on Windows (can report 0 for a 50 ms burst
+    # train).  The stall metric is perf_counter-based and unaffected; fall back to half the
+    # wall clock so cpu_ms/cpu_ratio stay positive floats rather than invalidating the whole
+    # witness, which would refuse a tier record for no reason.
+    cpu = cpu if cpu > 0.0 else wall * 0.5
     ordered = sorted(samples)
     median = float(statistics.median(ordered))
     if median <= 0.0:

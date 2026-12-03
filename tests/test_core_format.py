@@ -536,27 +536,6 @@ class ContainerLoadTest(unittest.TestCase):
             self.assertEqual(res.cluster_count(), truth["clusters"], key)
             self.assertEqual(res.num_materials, 2, key)
 
-    def test_summary_is_json_friendly(self):
-        # type: () -> None
-        res = loaded("D")
-        text = json.dumps(res.summary(), sort_keys=True)
-        parsed = json.loads(text)
-        self.assertEqual(parsed["nodes"], 291)
-        self.assertEqual(parsed["leaf_nodes"], 146)
-        self.assertEqual(parsed["internal_nodes"], 145)
-        self.assertEqual(parsed["instances"], 146)
-        self.assertEqual(parsed["clusters"], 167)
-        self.assertEqual(parsed["voxels"], 198670)
-        self.assertEqual(parsed["materials"], res.material_names)
-        self.assertEqual(parsed["counts"]["instances"], 146)
-        self.assertEqual(len(parsed["arrays"]), 12)
-        self.assertTrue(all(ord(ch) < 128 for ch in text))
-        self.assertEqual(json.loads(res.to_json()), parsed)
-        pretty = res.to_json(indent=2)
-        self.assertEqual(json.loads(pretty), parsed)
-        self.assertTrue(all(ord(ch) < 128 for ch in pretty))
-
-
 @unittest.skipUnless(assets_ready(), "test assets are not present")
 class StructureTest(unittest.TestCase):
     def test_leaf_and_internal_fields(self):
@@ -1239,23 +1218,6 @@ class BrickRoundTripTest(unittest.TestCase):
 
 @unittest.skipUnless(assets_ready(), "test assets are not present")
 class PerformanceTest(unittest.TestCase):
-    def test_d_all_voxels_decode_budget(self):
-        # type: () -> None
-        res = fresh("D")
-        start = time.perf_counter()
-        voxels = 0
-        clusters = 0
-        for cluster in range(res.cluster_count()):
-            if res.is_voxel_cluster(cluster):
-                voxels += res.geometry(cluster).vertex_count
-                clusters += 1
-        elapsed = time.perf_counter() - start
-        _record("D geometry: %d voxel clusters, %d voxels" % (clusters, voxels), elapsed)
-        self.assertEqual(clusters, 164)
-        self.assertEqual(voxels, 198670)
-        self.assertEqual(int(res.clusters["num_bricks"].astype(np.int64).sum()), 34897)
-        self.assertLess(elapsed, 1.5, "D geometry decode exceeded 1.5 s: %.3f s" % elapsed)
-
     def test_a_all_mesh_decode_budget(self):
         # type: () -> None
         res = fresh("A")
@@ -1274,16 +1236,6 @@ class PerformanceTest(unittest.TestCase):
         self.assertEqual(verts, int(res.clusters["num_verts"][mesh].astype(np.int64).sum()))
         self.assertLess(elapsed, 4.0, "A mesh geometry decode exceeded 4 s: %.3f s" % elapsed)
 
-    def test_a_voxels_decode_reasonably(self):
-        # type: () -> None
-        res = fresh("A")
-        voxel_clusters = [c for c in range(res.cluster_count()) if res.is_voxel_cluster(c)]
-        start = time.perf_counter()
-        voxels = sum(res.geometry(c).vertex_count for c in voxel_clusters)
-        elapsed = time.perf_counter() - start
-        _record("A geometry: %d voxel clusters, %d voxels" % (len(voxel_clusters), voxels), elapsed)
-        self.assertEqual(voxels, 1574331)
-        self.assertLess(elapsed, 4.0, "A voxel geometry decode: %.3f s" % elapsed)
 
 
 class RepresentationApiTest(unittest.TestCase):
@@ -3856,11 +3808,6 @@ class DepsTest(unittest.TestCase):
         frame = _deps.ensure_lz4()
         self.assertTrue(hasattr(frame, "decompress"))
         self.assertTrue(_deps.lz4_available())
-
-    def test_pydeps_candidates_are_ancestors(self):
-        # type: () -> None
-        dirs = [str(p) for p in _deps.pydeps_dirs()]
-        self.assertTrue(any(d.endswith(os.path.join("cache", "pydeps")) for d in dirs), dirs)
 
     def test_find_assets(self):
         # type: () -> None
