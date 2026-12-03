@@ -378,11 +378,26 @@ Selection model rules (ruling 10.36 replaced the graph with an outliner; ruling
 - An undrawn node is not dimmed. It reads, selects and searches like any other row and shows
   a closed eye; the toggle is the only state glyph on the row, so a row answers one question
   per mark.
-- Both marks are painted strips, never `image:` icons (ruling 10.32), and both are congruent
-  between their two states: the fold triangle is one triangle drawn in two directions --
-  `paint_arrow` and `paint_right_arrow` share the loop with their axes swapped -- and the eye is
+- Both marks are painted by the program, never `image:` icons (ruling 10.32), and both are
+  congruent between their two states: the fold triangle is one triangle drawn in two directions --
+  `paint_arrow` and `paint_right_arrow` share the path with its axes turned -- and the eye is
   two shapes rather than one shape with a line across it, nothing above the lid seam while the
-  node is off the frame. Ruling 10.44 fixes the measures: `FOLD_STEP` 2 and `FOLD_SPAN` 5.
+  node is off the frame. Ruling 10.44 fixes the measures and 10.47 gives the triangle its three
+  equal sides: `FOLD_STEP` 2 bounds how many rows may share a width, `FOLD_SPAN` 5 is half of the
+  widest base, and `FOLD_RISE` is `sqrt(3) / 2`, which is how tall that base makes the mark.
+  Ruling 10.46 turns both fills into anti-aliased paths, so every *shape* rule above still holds
+  and 10.44's exact pixel counts became coverage bounds.  Ruling 10.48 settles the last of it: the
+  closed eye is *one* lid drawn with the open eye's own pen, so the two states differ in what they
+  draw and never in how thickly -- neither a fused band of two nor a second line under the first.
+- A mark is drawn in an ink its own surface is not (ruling 10.47). A selected row is filled with
+  the accent, so its fold triangle and its eye take `fg_on_accent`; an unpicked row takes
+  `fg_dim` and `fg`. The triangle used to take the accent on a selected row, which is the row's
+  own background, and the control that folds a branch disappeared the moment the row was picked.
+- Every label a person reads is written by one function, `theme.title_case` or its underscore
+  eating sibling `theme.option_label` (ruling 10.46): `Find in the Outliner`, `Vertex Normal`,
+  `BVH Box`, `Load atree...`. What an entry *is* stays an id -- `QAction.data()`,
+  `addItem(label, userData)`, `currentData()` -- and the CLI, the protocol and the controller route
+  on the id and never on the label. A reported sentence is not a label and keeps its own case.
 - The camera ask is always explicit -- Enter, the row menu, the toolbar's locate action, or
   `camera focus` -- and the viewport flies `FLY_STEPS` frames to the box instead of writing
   the camera once.
@@ -3007,3 +3022,241 @@ rather than averaged.  The renumbered rulings still describe `dev/2`'s measureme
 evidence paragraphs, and the last of them says so where it matters: the window they measured had
 no wave A sky under it.  What the merged run reports again is the shape, not the archive -- a
 737x738 frame beside a 542 column, the outliner the tab in front, and every row menu entry named.
+
+## 10.46 Labels are Title Case, the marks are paths, the HUD is one widget: five things pointed at in the shipped window
+
+**The ask.**  Five items, in the order they were raised: the row menu's `Select Mip N` and `Select
+Subtree` should read `Draw`.  Every label in the menu bar, the context menus and the buttons should
+be capitalized, including the ones the product was printing lowercase and underscore-joined.  The
+fold triangle and the eye in the Hierarchy Outliner should be high resolution or vector.  The three
+dropdowns in the top right of the viewport should look the same as each other.  And the `...` beside
+`Clear` has a menu triangle overlapping it, which is two glyphs for one affordance.
+
+**One function decides a capital.**  `theme.title_case` is the product's only capitalization rule and
+`theme.option_label` is its underscore-eating sibling; the three sets they read -- `LOWER_WORDS`,
+`UPPER_WORDS`, `AS_IS_WORDS` -- are the whole vocabulary, so a second component cannot invent a
+second style.  A small word keeps its case in the middle of a label and loses it at the front, which
+is what makes `fly to the selection` read `Fly to the Selection`.  `_split_word` peels punctuation
+before it looks a word up, so `cap: 4096 rows` lands on `Cap: 4096 Rows` and `- over the ceiling of
+2` on `- Over the Ceiling of 2` rather than capitalizing a hyphen.  `UPPER_WORDS` carries an optional
+numeric tail, which is how the format spells its own channels: `bvh_box` -> `BVH Box`, `uv0` ->
+`UV0`, `lod` -> `LOD`, `copy node id` -> `Copy Node ID`.  `AS_IS_WORDS` hands back `atree`, so File
+still says `Load atree...` the way the extension is written everywhere else.  The map is idempotent,
+which is what lets a caller run a string through it without knowing whether the literal or the
+controller wrote it.
+
+**A sentence is not a label.**  The status line, the tooltips and the disabled representation entry
+are reports, not commands, and they keep their own case.  This was found by a gate rather than by
+reading: `test_tuple_at_the_boundary_is_reported_and_survived` pins `node 0: no representation
+reported` verbatim, and the first pass of this ruling ran it through the label function and turned a
+quotation of the session into a product phrase.  Renaming what the app *reports* is a different
+change from renaming what it *offers*, and the suite is the only reason the difference survived.
+
+**The label is display, the id is wiring.**  Every entry carries both: `QAction.setData()` for a
+menu action, `addItem(label, userData)` for a combo box, read back with `currentData()`.  Nothing
+that is routed on changed -- `vertex_normal`, `hardware`, `compute`, `raw`, `semantic`, `split_h`,
+`split_v`, the cap presets, the mip index, the cluster id and every CLI verb and protocol name are
+the same strings they were, and `values()` on the HUD still answers `{'backend': 'hardware',
+'channel': 'subsurface_color', ...}`.  Three consumers had been reading the label as the value and
+had to move to the data first: `OverlayControls.backend()/channel()/layer_state()/values()`, four
+`str(item.text()) == target` menu matches in `tests/test_ui_app.py`, which now go through one
+`entry_id()` helper, and `hud_channel_id()` in `tools/visual_acceptance.py`.  `_fill` keeps a text
+fallback because a controller is allowed to name a channel the way it spells it, and a combo that
+answers `-1` for an id nobody can see is the failure that fallback exists to report loudly.
+
+**`Draw Mip N` draws.**  10.43 made a mip band the unit of selection and 10.42 made the draw set the
+only thing the viewport holds, so an entry called `Select Mip 1` was describing half of what it did
+and none of what the user wanted.  The band entries now read `Draw Mip 0 (6 Nodes)` and the subtree
+entry `Draw Subtree (Best Mip)`, and both go through `HierarchyOutlineTab.draw_subtree`, which
+selects the band *and* puts it on the frame; the ask said `Draw N Mip`, and the count was left where
+10.43's band identity reads best -- one `label("draw mip {0} ({1} node{2})".format(mip, count,
+plural))` call site, if the other order is wanted.  What the entries route on is
+`action.setData(mip)`, and the overflow suffix `- Over the Ceiling of 2` is the same 10.43 sentence,
+labeled.
+
+**The marks are paths now, so 10.44's counts became bounds.**  Both `paint_arrow` and `paint_eye` go
+through `_vector_painter_for`, which turns antialiasing on when it is handed a canvas it does not own
+and off when it is handed a standalone pixmap, and `arrow_pixmap`/`eye_pixmap` render at
+`PIXEL_SUPERSAMPLE` 3 with `setDevicePixelRatio` so one canvas serves a 1x, 1.75x or 2x screen
+without `QIcon` resampling it.  `FOLD_STEP` stays at 2 as the *bound* on how many rows may share a
+width, which is what `tapering` needs and what a filled box violates.  Measured after the change:
+the fold box `QRect(2, 3, 12, 14)` puts 41 pixels of the exact ink and 49 of coverage on a
+transparent canvas, its exact row series `[9, 7, 7, 5, 5, 3, 3, 1, 1]` is the right form's exact
+column series, so congruence still holds without reaching for coverage, and the mark's colors are
+`{#5a5a5a, #5c5c5c, clear}` -- one ink and the seam a premultiplied canvas reads back two units off
+it.  The eye box `QRect(0, 0, 18, 20)` measures 96 inked pixels open and 58 closed, 43 of the open
+ones above the centre row and none of the closed ones, and the 3x3 pupil fills 9 of 9 either way;
+`#000000` premultiplies to itself, so the eye is still a two-color set.  On a live row the same mark
+over a `#f2f2f2` background scores 3 exact and 58 covered undrawn, 7 exact and 107 covered drawn,
+with the pupil 5 exact against the 9 it covers, and identical pixels selected and unselected, which
+is 10.42's rule that a selection is not a frame measured rather than asserted.  The gates therefore
+ask `count(..., coverage=True)` where 10.44 asked for an exact color, `stray_colors(ink) == {}`
+where it asked for `only_colors() == {clear, ink}`, a one-pixel tolerance on the almond's mirrored
+columns (the open eye measures `[1, 3, 5, 6, 6, 5, 9, 9, 9, 9, 9, 4, 6, 6, 5, 3, 1]`, symmetric but
+for one pair), `width() / devicePixelRatio() == size` where it asked `width() == size`, and a height
+bounded to the base plus one where it asked for equality (the combo's taller strip emits its widest
+row twice: `[9, 9, 7, 7, 5, 5, 3, 3, 1, 1]`).  Every one of those is still a count of pixels, which
+is what 10.32 asks for; the number a shape is allowed to land on is what changed.
+
+**Three rows, one paint routine.**  Before: the two combos came back 231x24 from the sheet while the
+self-painted `QToolButton` settled at 231x22, because 22 was its *minimum* height and nothing else
+asked, and their arrow separators landed on x 213 and x 215.  Now `_paint_hud_row` is the only
+painter for all three -- `HudComboBox.paintEvent` and `_HudMenuButton.paintEvent` both call it -- and
+`setFixedHeight(CONTROL_HEIGHT)` with `CONTROL_HEIGHT` 24 removes the choice.  One routine makes the
+alignment a construction property instead of a measurement: the same `bg_dark` fill, the same
+`theme.ACCENT` frame, the text column at `CONTROL_TEXT_COLUMN` 5 with a bearing correction so the
+glyphs start at the same pixel, the same elision budget against `ARROW_RESERVE` 16, and the
+separator drawn at `width - 16` before `icons.paint_arrow` fills the strip.  Measured after: all
+three 231x24 with min height equal to max, first inked column 3, and full-height verticals at
+[0, 215, 230].  Focus is carried as a color (`accent_dim` stroke against the accent) rather than as
+the 2 px frame Qt adds on top of a painted border, which was the third geometry difference and the
+reason the rows cannot be aligned by tweaking the sheet alone.
+
+**Clear keeps one glyph.**  The toolbar's `...` is a `QToolButton` with a menu, so Qt drew its own
+`menu-indicator` triangle behind the three dots that are the label.  The theme now carries
+`QToolButton::menu-indicator { image: none; width: 0px; }`, which removes the drawing and the space
+it reserved, and the arrow the button needs is `icons.paint_arrow` where the product puts it.
+
+**Evidence.**  `tools/check_ascii.py` clean over 83 files, `tools/check_py310.py` clean over 69.
+`tests.test_ui_docks` 219 OK in 5.948 s, `tests.test_ui_app` with `tests.test_static_rules` and
+`tests.test_static_checks` 157 OK in 12.843 s -- the two groups that hold every literal this ruling
+moves and every glyph count it re-pins.  A full discovery run over all seventeen suites reports 966
+tests, 16 failures and 7 skips, and none of the 16 is in a file this ruling edits: eight are
+`LoadWitnessTest`, whose `harness.load_witness()` answers `None` on this shell because it is a
+scheduler probe and `None` is its documented failure mode, and the rest compare a shipped `.atree`
+decoder table against itself (198,463 voxels against 198,670, 34,866 bricks against 34,897) or
+assert `_deps` path shape.  They are recorded as not-reproduced-at-baseline rather than resolved:
+`assets/` is untracked here, so no clean worktree can be run against the same files.
+
+**Not claimed.**  No label text was changed by hand in a call site: everything goes through the two
+functions, so a future renaming is a vocabulary edit and not a sweep, and the suites that quote
+shipped strings were updated to quote them rather than to expect them.  The internal ids are
+unchanged, which means a screenshot names a channel differently from a log line and that is the
+intended division, not an oversight.  The vector marks cost antialiasing, so "one theme color" from
+10.32 is now "one theme color and its own blends with the surface it sits on"; a second hue on a mark
+is still a defect and `stray_colors` still says so.  The HUD rows are aligned to the pixel that the
+offscreen grab reports, not to a font-independent guarantee: `CONTROL_TEXT_COLUMN` and
+`ARROW_RESERVE` are the two numbers a different Consolas metric would move, and the alignment gates
+are the ones that would report it.  `tools/visual_acceptance.py` was read and updated, not run: it
+needs a visible desktop and a real controller, so its step 06 channel readback and its five pixel
+baselines are unverified against this change and the baselines will drift on the first capture run.
+
+## 10.47 The fold triangle is equilateral, and it is not painted in the color of the row it sits on
+
+**The ask.**  Two things, both about the outliner's expand/collapse mark: the triangle should be an
+equilateral one, and picking a row makes it disappear.
+
+**Three equal sides.**  `_fold_path` took its apex from the same `half` it took its base from, which
+is an isosceles right triangle -- a flat top `2 * half` wide with the point `2 * half` below it.
+It now puts the point `2 * half * FOLD_RISE` below, `FOLD_RISE` being `sqrt(3) / 2` as a literal, and
+that is the same statement three ways: each slant runs `half` across and `half * sqrt(3)` down, so
+its length is `sqrt(half ** 2 + 3 * half ** 2)` = `2 * half`, which is the base.  Measured over every
+span the module hands out -- 2, 3, 4, 5, so bases of 5, 7, 9 and 11 -- the three sides come back
+equal to 1e-9 and the height over the base is 0.8660 exactly.  The box stays centred on the origin on
+both axes, which is what 10.46's quarter turn needs: the rotated path is the same polygon on the same
+pixel grid rather than the same shape half a pixel away.
+
+**What 10.44 pinned had to move.**  It pinned a square mark -- as many rows as the base is wide --
+and an equilateral triangle is 0.866 of that tall, so the fold box `QRect(2, 3, 12, 14)` now measures
+seven rows of exact ink over a nine pixel base, `[9, 7, 6, 5, 4, 2, 1]`, against 10.46's nine rows
+`[9, 7, 7, 5, 5, 3, 3, 1, 1]`.  Congruence moved to coverage, where it is exact in both directions:
+the down form's covered rows `[9, 9, 9, 7, 5, 5, 3, 3, 1]` are the right form's covered columns, its
+covered columns `[3, 4, 6, 8, 9, 8, 6, 4, 3]` are the other's covered rows, and both marks cover 51
+pixels.  The exact cores are 34 and 33 -- the rotated path lands its edges on different rows -- so
+that pair became a one pixel bound.  The antialiased ramp widened with the steeper slant, from
+`{#5a5a5a, #5c5c5c, clear}` to six values, all of them within five units of the asked-for gray, so
+`only_colors()` is bounded at six and `stray_colors(ink) == {}` carries the rule 10.32 actually
+states.  The combo strip, which is tall enough to take the widest base, emits `[9, 7, 7, 5, 5, 3, 1,
+1]`: eight rows of nine, so its bound is `round(base * FOLD_RISE) +/- 1` instead of `base +/- 1`.
+
+**The triangle was painted in the color it had to stand out from.**  A selected row is filled with
+`palette["selection"]` (10.42) and the shipped sheet has `selection == accent == #00e5a0`, while the
+delegate answered the same state by drawing its fold mark in `palette["accent"]`: accent on accent.
+The root row's branch zone `QRect(4, 0, 16, 20)` measured 319 pixels of exactly the accent and one
+pixel that differed from its own field, which is the control gone invisible.  One line carries the
+fix -- `mark = palette["fg_on_accent"] if selected else palette["fg_dim"]`, the value the row already
+keeps in `soft` for its secondary ink -- and the same zone then measures 53 covered pixels in
+`[9, 9, 9, 7, 7, 5, 3, 3, 1]`, 22 of them exactly `fg_on_accent`, over a field of `#00e5a0`.  The
+series is identical picked and unpicked, so selection changes the row's background and not its glyph.
+The combo and the HUD rows are unaffected and keep the accent: they sit on `bg_alt` and `bg_dark`,
+never on a field that can be their own ink.
+
+**Evidence.**  `covered_rows()` joins `_GrabProbe` because the existing helper cannot ask this
+question: `count(color, coverage=True)` returns an exact match of the color *before* it compares
+against the field, so an accent mark on an accent row came back as 320 covered pixels of a 320 pixel
+zone -- the bug measured as its own proof.  Two gates are new and both were run against a revert.
+`test_the_fold_triangle_has_three_equal_sides` reads the three vertices back off the path, and putting
+10.44's square apex back fails it at `5.0 != 5.5901699437494745`; the same revert fails
+`test_the_fold_marks_are_one_triangle_turned_a_quarter` (`[9, 7, 7, 5, 5, 3, 3, 1, 1] !=
+[9, 7, 6, 5, 4, 2, 1]`) and the combo gate (10 rows against a bound of 9).  Forcing `fg_on_accent`
+to the accent collapses a selected row's covered series to one pixel and fails
+`test_a_selected_row_still_paints_its_fold_mark`.  `tests.test_ui_docks` reports 221 OK in 6.393 s
+and `tests.test_ui_app` with `tests.test_static_rules` and `tests.test_static_checks` 157 OK in
+13.277 s.
+
+**Not claimed.**  The equilateral mark is smaller than the one it replaces: the same base, 0.866 of
+the height, because `_fold_span` still clamps to the box and the base is what it measures -- a wider
+triangle would need a bigger `FOLD_SPAN`, which is a different ask.  The five archives under
+`tools/pixel_baseline` were not recaptured, so the outliner screenshot in them shows the square mark
+and the vanished one; the next capture run moves both.  Nothing here re-measures the eye, which 10.46
+already pinned at coverage, and no other `paint_arrow` call site was audited for the accent-on-accent
+shape beyond the three that exist -- the delegate, `ThemedComboBox.paintEvent` and
+`status_overlay._paint_hud_row` -- which is the whole of it.
+
+## 10.48 The closed eye was not a thicker line than the open one; it was two of them fused
+
+**The ask.**  Two, in two rounds, about the same line.  First: the closed eye's line is heavier than
+the open eye's line, and the two should be the same weight.  Then, of the fix for the first: it drew
+two lines where one was wanted -- "double eyelid" -- and the single line must still not be thicker.
+
+**The pen was never the difference.**  `paint_eye` builds one `QPen` from one `pen` and hands it to
+every stroke in both states -- the almond, its two lids and the closed lid.  `_eye_geometry`
+derives that pen from the box (`EYE_PEN` 1.3, clamped by `half_w / 9 + 0.6` against `EYE_MIN_PEN`
+1.1) and the 18x20 row box resolves it to 1.300.  Asking the painter for one weight and getting two
+is not what happened.  What happened is that the closed branch drew *two* arcs whose apexes were
+closer than that pen: `half_h * 0.55` and `half_h * 0.8` over the same two corners at the same
+`SEAM_OFFSET`, which at `half_h` 4.67 is 2.57 and 3.73 -- 1.17 pixels apart, inside the 1.3 pixel
+stroke.  The rasterizer merged them, and the mark measured one continuous run of four inked pixels
+down its centre column against the open eye's `[2, 5, 2]`.  Two lines of 1.3 inside a band of four
+is exactly what a person reads as a line twice as thick.
+
+**The first fix answered the measurement and not the eye.**  Holding the pair apart -- both arcs on
+one rise, the lower one translated two pens down -- made every column read `[2, 2]`, which is one
+line of the right weight twice over, and it is what the second round of the ask was about.  Two
+parallel curves across the middle of an 18x20 box are an eyelid crease.  Nothing in the first ask
+asked for a second line, and nothing in it should have cost one.
+
+**One line, one pen.**  The closed state now draws one arc: `_lid(half_w, half_h * SEAM_RISE, True,
+SEAM_OFFSET)`, `SEAM_RISE` 0.45 kept from the first fix and `LASH_GAP` deleted with the stroke it
+described.  The measurement the first ask wanted is unchanged by that -- one arc is one pen thick by
+construction, and there is no second stroke left to fuse with it or to stand beside it.  Down the
+centre column and the three either side of it the closed form reads `[2]`, and the open eye's
+`[2, 5, 2]` says what one line of this pen costs: two pixels, the same two.  Its covered row widths
+are `[6, 10, 13, 9]`, its column widths `[2, 2, 3, 2, 3, 2, 2, 2, 2, 2, 2, 2, 3, 2, 3, 2, 2]` (a
+strict palindrome, no skew), its ink sits in rows 9 to 12 of the box, and the only colors on the
+canvas are `#000000` and `clear`.  The box measures 38 inked pixels against the open eye's 96, which
+is 10.44's "undrawn is the lighter form" carried further than either earlier version did: the fused
+pair scored 58 and the separated pair 74.
+
+**Evidence.**  `runs_at()` joins `_GrabProbe`: it walks one column and returns the lengths of its ink
+runs, which is the shape of both asks -- how many lines, how thick each.  The gate is
+`test_the_two_eye_states_are_two_shapes_not_one_fill`, which now pins `[2, 5, 2]` open, `[2]` closed
+and `[2]` in each of the six columns either side of the centre, next to the 10.44 rules that still
+hold there (nothing above the seam closed, the pupil filled open and not closed, mirrored columns).
+Both earlier marks were run against it and both failed: the fused pair reported one band of four and
+the separated pair `[2, 2]`, and the shipped single arc is the only one of the three that passes.
+On a live row over `#f2f2f2` the undrawn eye scores 2 pixels of the exact ink and 42 of coverage with
+nothing above the seam -- 3 and 58 fused, 6 and 88 separated -- while the drawn side is untouched at
+7 exact, 107 covered, 48 above and the pupil at 5 exact over the 9 it covers, and un-drawing returns
+the row to 42.  `tests.test_ui_docks` reports 221 OK in 5.692 s and the ui and static groups together
+408 OK in 18.669 s, with 83 files ASCII clean and 69 Python 3.10 clean.
+
+**Not claimed.**  One line means one line: the closed eye no longer carries a lower lid at all, so
+the description 10.44 and 10.46 gave of it -- "the seam across the middle with the lower arc under
+it" -- is superseded here, and the two states are now distinguished by an almond plus a pupil versus
+a single arc.  The arc's rise, 0.45 of the almond's half height, is the one that measured right at
+the row's own box and is not a claim about how closed eyes look.  The boxes still bound it: sizes
+12, 14, 16, 20 and 24 keep their ink inside the requested square, at bboxes `(0,5,10,7)`,
+`(1,6,11,8)`, `(0,7,14,10)`, `(1,9,17,12)` and `(3,11,19,14)`, and every one of them reads `[2]`
+down its middle.  `EYE_PEN`, `EYE_MIN_PEN`, `SEAM_OFFSET` and the pen clamp are unchanged, the open
+state is byte for byte what it was, and no other call site of `paint_eye` was touched.

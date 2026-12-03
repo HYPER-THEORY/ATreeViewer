@@ -806,19 +806,22 @@ class TestMainWindow(unittest.TestCase):
         # render knob.  A reordered menu is a changed product decision, not a cosmetic diff.
         self.assertEqual([a.text().replace("&", "") or "--"
                           for a in file_menu.actions()],
-                         ["Load atree...", "Reload current", "--",
-                          "Save render image...", "--", "Close active tab", "--",
+                         ["Load atree...", "Reload Current", "--",
+                          "Save Render Image...", "--", "Close Active Tab", "--",
                           "Quit"])
         layout_menu = self._menu("Layout")
+        # Title Case on what a person reads (ruling 10.46); the mode id a layout is saved under
+        # stays ``split_h``/``split_v`` on the action's data, which is what the assertion on
+        # ``layout_mode()`` below reads back.
         self.assertEqual([a.text() for a in layout_menu.actions()],
-                         ["Tabs", "Split horizontal", "Split vertical", "Grid"])
+                         ["Tabs", "Split Horizontal", "Split Vertical", "Grid"])
         help_menu = self._menu("Help")
         self.assertIn("About", [a.text() for a in help_menu.actions()])
 
         render_menu = self._menu("Render")
         self.assertEqual([a.text() for a in render_menu.actions()],
-                         ["Fit view", "Channel", "Voxel backend", "Vertex color",
-                          "Debug layers", "Stop rendering when still", ""])
+                         ["Fit View", "Channel", "Voxel Backend", "Vertex Color",
+                          "Debug Layers", "Stop Rendering When Still", ""])
         self.assertTrue(render_menu.actions()[0].isEnabled())
 
         layout_menu.actions()[2].trigger()
@@ -835,11 +838,11 @@ class TestMainWindow(unittest.TestCase):
         _load(self.window, "C:/data/Tree_D.atree")
         menu = self._menu("Hierarchy")
         self.assertEqual([a.text().replace("&", "") or "--" for a in menu.actions()],
-                         ["Find in the outliner", "Focus the outliner", "--",
-                          "Draw the selection", "Undraw the selection", "Draw every root",
-                          "Clear the frame", "--", "Fly to the selection",
-                          "Open every branch", "Close every branch",
-                          "Fold to %d deep" % EXPAND_DEPTH])
+                         ["Find in the Outliner", "Focus the Outliner", "--",
+                          "Draw the Selection", "Undraw the Selection",
+                          "Draw Every Root", "Clear the Frame", "--",
+                          "Fly to the Selection", "Open Every Branch",
+                          "Close Every Branch", "Fold to %d Deep" % EXPAND_DEPTH])
         self.assertTrue(all(a.isEnabled() for a in menu.actions()),
                         [a.text() for a in menu.actions() if not a.isEnabled()])
         for action, keys in ((self.window.action_outline_find, "Ctrl+F"),
@@ -2438,6 +2441,43 @@ class TestHierarchyOutline(unittest.TestCase):
         self.assertEqual(_GrabProbe(self.view.viewport(), leaf).count(ink), 0,
                          "a leaf carries a fold mark")
 
+    def test_a_selected_row_still_paints_its_fold_mark(self):
+        """CONTRACT.md 10.47: the triangle may not be drawn in its row's own background.
+
+        Selecting a row fills it with the accent (10.42), and the delegate used to answer that
+        state by painting the fold mark in the accent as well, so the control that folds the
+        branch disappeared on exactly the row the user had just picked.  The row's covered series
+        is the measurement that sees it: every pixel that differs from the field under it, which
+        is 53 of them in ``[9, 9, 9, 7, 7, 5, 3, 3, 1]`` whether the row is picked or not, and one
+        pixel when the ink and the field are the same color.
+        """
+        palette = theme_module.PALETTE
+        row = self._row(0)
+        box = self._zones(0)["branch"]
+        self.assertGreater(box.bottom(), 0, box)
+        self.assertLess(box.bottom(), self.view.viewport().height(), box)
+        before = _GrabProbe(self.view.viewport(), box)
+        # Root row, so no depth guide can be counted as ink, and an unpicked row, so the field
+        # below the mark is the row's own background rather than the selection.
+        self.assertEqual(before.surface(), palette["bg"], before.summary(palette["fg"]))
+        series = before.covered_rows()
+        self.assertEqual([value for value in series if value],
+                         [9, 9, 9, 7, 7, 5, 3, 3, 1], series)
+        self.assertGreaterEqual(before.count(palette["fg_dim"]), 20,
+                                before.summary(palette["fg_dim"]))
+        self.view.set_selected_rows([row])
+        _pump()
+        self.assertEqual(self.view.selected_rows(), [row])
+        picked = _GrabProbe(self.view.viewport(), box)
+        self.assertEqual(picked.surface(), palette["selection"],
+                         "selection never repainted the row: %s" % picked.summary(palette["fg"]))
+        # Same shape, same size: the background changed and the glyph did not.
+        self.assertEqual(picked.covered_rows(), series,
+                         "the fold mark vanished with the row's background: %r" % series)
+        # And it is ink rather than the field, which is the part that was wrong.
+        self.assertGreaterEqual(picked.count(palette["fg_on_accent"]), 20,
+                                picked.summary(palette["fg_on_accent"]))
+
     def test_the_eye_mark_follows_the_frame_and_not_the_selection(self):
         """The one control 10.42 rules, in the two shapes 10.44 draws, on the live row.
 
@@ -2445,6 +2485,12 @@ class TestHierarchyOutline(unittest.TestCase):
         ink where an undrawn row has none: above the seam, and in the 3x3 the pupil fills.  Both
         are counted inside the eye zone alone, so the name and the count cannot stand in for a
         glyph that stopped painting.
+
+        Every one of those counts is a coverage count (ruling 10.46): the mark is a stroked path
+        now, so an undrawn eye scores 2 pixels of the exact ink and 42 of coverage, an open lid 1
+        exact against 48 covered, and the pupil 5 exact against the 9 it covers.  Asking "is this
+        pixel different from the row it was painted on" is the same question the shapes were drawn
+        to answer, and it is the only one both states and both row backgrounds can pass.
         """
         ink = theme_module.PALETTE["fg"]
         row = self._row(1)
@@ -2460,26 +2506,32 @@ class TestHierarchyOutline(unittest.TestCase):
         pupil = local(QRect(center.x() - 1, center.y() - 1, 3, 3))
         self.assertFalse(self.model.drawn_rows(), "the fixture started with a filled frame")
         undrawn = _GrabProbe(self.view.viewport(), box)
-        self.assertEqual(undrawn.count_in(ink, above), 0,
+        self.assertEqual(undrawn.count_in(ink, above, coverage=True), 0,
                          "an undrawn eye painted an upper lid: %r" % undrawn.row_widths(ink))
-        self.assertGreaterEqual(undrawn.count(ink), 16, undrawn.summary(ink))
+        # The closed mark is one stroked arc, so most of its pixels are the ink mixed with the
+        # row's own background: 2 exact, 42 covered (rulings 10.46 and 10.48, the second of which
+        # took the weight off the line by taking the second line away).  Coverage is the honest
+        # unit for "the row paints a glyph here", and it is still the eye zone alone, so a mark
+        # that stopped painting scores 0.
+        self.assertGreaterEqual(undrawn.count(ink, coverage=True), 16, undrawn.summary(ink))
         self.view.set_selected_rows([row])
         _pump()
         self.assertEqual(self.view.selected_rows(), [row])
         picked = _GrabProbe(self.view.viewport(), box)
-        self.assertEqual(picked.count_in(ink, above), 0,
+        self.assertEqual(picked.count_in(ink, above, coverage=True), 0,
                          "selection alone opened the eye: %r" % picked.row_widths(ink))
         self.view.set_draw([row], True)
         _pump(2)
         drawn = _GrabProbe(self.view.viewport(), box)
-        self.assertGreaterEqual(drawn.count_in(ink, above), 8,
+        self.assertGreaterEqual(drawn.count_in(ink, above, coverage=True), 8,
                                 "a drawn eye has no upper lid: %r" % drawn.row_widths(ink))
-        self.assertEqual(drawn.count_in(ink, pupil), 9,
+        self.assertEqual(drawn.count_in(ink, pupil, coverage=True), 9,
                          "a drawn eye has no pupil: %r" % drawn.row_widths(ink))
         self.view.set_draw([row], False)
         _pump(2)
-        self.assertEqual(_GrabProbe(self.view.viewport(), box).count_in(ink, above), 0,
-                         "undrawing left the lid painted")
+        self.assertEqual(
+            _GrabProbe(self.view.viewport(), box).count_in(ink, above, coverage=True), 0,
+            "undrawing left the lid painted")
 
     def test_the_projection_shaped_bundle_paints_what_the_row_has(self):
         """The text composer, on a bundle that carries what dev1's projection carries."""
@@ -2858,15 +2910,18 @@ class TestHierarchyOutline(unittest.TestCase):
         self.assertEqual(self.tab.cap(), 3)
         self.assertEqual(self.tab.scene_stats()["max_select"], 3)
         # The overflow menu is where the choice is visible, and its tick follows the number.
+        # The number is what the tick matches on (``action.data()``), the Title Case text is what
+        # a person reads, so a wording change here cannot unstick a tick.
         caps = [a for a in self.tab.more_button.menu().actions() if a.isCheckable()]
         self.assertEqual([a.text() for a in caps],
-                         ["cap: %d rows" % value for value in CAP_PRESETS])
+                         ["Cap: %d Rows" % value for value in CAP_PRESETS])
+        self.assertEqual([a.data() for a in caps], list(CAP_PRESETS))
         self.assertEqual([a for a in caps if a.isChecked()], [], "3 is not a preset")
         caps[CAP_PRESETS.index(MAX_SELECT_DEFAULT)].trigger()
         _pump()
         self.assertEqual(self.view.max_select(), MAX_SELECT_DEFAULT)
         self.assertEqual([a.text() for a in caps if a.isChecked()],
-                         ["cap: %d rows" % MAX_SELECT_DEFAULT])
+                         ["Cap: %d Rows" % MAX_SELECT_DEFAULT])
         self.tab.set_cap(MAX_SELECT_DEFAULT)
 
     def test_the_ceiling_gates_the_selection_only(self):
@@ -3201,13 +3256,17 @@ class TestHierarchyOutline(unittest.TestCase):
         # the interactive wrapper are two methods.
         self.assertFalse(menu.isVisible())
         checkable = [a for a in menu.actions() if a.isCheckable()]
-        self.assertEqual([a.text() for a in checkable], [r["label"] for r in reps])
+        # The label a person reads is Title Case; the representation name the controller
+        # reported is what the entry is *about*, so the comparison runs through the same rule the
+        # menu does rather than one side being spelled two ways (ruling 10.46).
+        self.assertEqual([a.text() for a in checkable],
+                         [theme_module.option_label(r["label"]) for r in reps])
         self.assertEqual([a.data() for a in checkable],
                          [int(r["cluster"]) for r in reps])
         self.assertEqual([a for a in checkable if a.isChecked()], [checkable[-1]],
                          "the tick must sit on the cluster the session shows")
         self.assertEqual(checkable[-1].data(), self.model.representation_ref(row))
-        self.assertIn("controller default", [a.text() for a in menu.actions()])
+        self.assertIn("Controller Default", [a.text() for a in menu.actions()])
         # It is reachable from the row: the context menu carries exactly one submenu.
         subs = [a for a in self.view.build_context_menu(row).actions() if a.menu()]
         self.assertEqual(len(subs), 1, [a.text() for a in subs])
@@ -3312,8 +3371,9 @@ class TestHierarchyOutline(unittest.TestCase):
         self.assertNotIn(self._row(5), self.model.visible_rows())
         self.tab.mode_button.setChecked(True)
         _pump()
-        self.assertEqual(self.tab.mode_button.text(), MODE_LOCATE)
-        self.assertEqual(self.tab.next_button.text(), "next")
+        self.assertEqual(self.tab.mode_button.text(),
+                         theme_module.title_case(MODE_LOCATE))
+        self.assertEqual(self.tab.next_button.text(), "Next")
         self.assertEqual(self.tab.scene_stats()["visible"], 20,
                          "locate mode hid rows, which is filter mode")
         self.assertEqual(self.model.filter_mode(), MODE_LOCATE)
@@ -3364,12 +3424,15 @@ class TestHierarchyOutline(unittest.TestCase):
         self.assertIsInstance(menu, QMenu)
         self.assertFalse(menu.isVisible())
         texts = _menu_texts(menu)
-        for wanted in ("draw this node", "flip this node", "draw this branch",
-                       "clear the frame", "fly to this node",
-                       "locate this row", "select subtree (best mip)",
-                       "copy node id", "select mip 0 (6 nodes)",
-                       "select mip 1 (3 nodes)", "select mip 2 (2 nodes)",
-                       "select mip 3 (1 node)"):
+        # The band entries draw (ruling 10.46): the verb is what the click does -- select the band
+        # *and* put it on the frame -- and the count in parentheses is what makes it a decision
+        # instead of a discovery.
+        for wanted in ("Draw This Node", "Flip This Node", "Draw This Branch",
+                       "Clear the Frame", "Fly to This Node",
+                       "Locate This Row", "Draw Subtree (Best Mip)",
+                       "Copy Node ID", "Draw Mip 0 (6 Nodes)",
+                       "Draw Mip 1 (3 Nodes)", "Draw Mip 2 (2 Nodes)",
+                       "Draw Mip 3 (1 Node)"):
             self.assertIn(wanted, texts, texts)
         self.assertTrue(all(text.isascii() for text in texts), texts)
         # Every entry the user sees says something, submenus included: the representation chooser
@@ -3384,15 +3447,17 @@ class TestHierarchyOutline(unittest.TestCase):
         # taking its first rows in row order would be a truncation nobody asked for.
         self.view.set_max_select(2)
         over = [a for a in self.view.build_context_menu(self._row(1)).actions()
-                if (a.text() or "").startswith("select mip")]
+                if (a.text() or "").startswith("Draw Mip")]
         self.assertEqual([a.text() for a in over],
-                         ["select mip 0 (6 nodes) - over the ceiling of 2",
-                          "select mip 1 (3 nodes) - over the ceiling of 2",
-                          "select mip 2 (2 nodes)",
-                          "select mip 3 (1 node)"], over)
+                         ["Draw Mip 0 (6 Nodes) - Over the Ceiling of 2",
+                          "Draw Mip 1 (3 Nodes) - Over the Ceiling of 2",
+                          "Draw Mip 2 (2 Nodes)",
+                          "Draw Mip 3 (1 Node)"], over)
         self.assertEqual([a.text() for a in over if not a.isEnabled()],
-                         ["select mip 0 (6 nodes) - over the ceiling of 2",
-                          "select mip 1 (3 nodes) - over the ceiling of 2"], over)
+                         ["Draw Mip 0 (6 Nodes) - Over the Ceiling of 2",
+                          "Draw Mip 1 (3 Nodes) - Over the Ceiling of 2"], over)
+        # The band number rides on the action, so the routing does not read the wording.
+        self.assertEqual([a.data() for a in over], [0, 1, 2, 3], over)
         self.view.set_max_select(MAX_SELECT_DEFAULT)
 
     def test_a_drawn_row_menu_offers_the_way_back(self):
@@ -3400,14 +3465,14 @@ class TestHierarchyOutline(unittest.TestCase):
         self.view.set_draw([row], True, subtree=True)
         _pump()
         texts = [a.text() for a in self.view.build_context_menu(row).actions() if a.text()]
-        self.assertIn("undraw this node", texts, texts)
-        self.assertIn("undraw this branch", texts, texts)
-        self.assertNotIn("draw this node", texts, texts)
+        self.assertIn("Undraw This Node", texts, texts)
+        self.assertIn("Undraw This Branch", texts, texts)
+        self.assertNotIn("Draw This Node", texts, texts)
         # The same menu on a neighbour still offers the draw verb: the state is read per row,
         # not guessed from whatever the last click did.
         near = [a.text() for a in self.view.build_context_menu(self._row(3)).actions()
                 if a.text()]
-        self.assertIn("draw this node", near, near)
+        self.assertIn("Draw This Node", near, near)
         self.view.clear_frame()
 
     # -- the doors the shell uses ---------------------------------------
@@ -3463,19 +3528,19 @@ class TestHierarchyOutline(unittest.TestCase):
             self.assertIsInstance(widget, kind, name)
         self.assertIsNone(self.tab.findChild(QSpinBox, "hierarchyCeiling"),
                           "the cap is a menu choice, not a fourth number on the line")
-        for button, label in ((self.tab.draw_button, "draw"),
-                              (self.tab.undraw_button, "undraw"),
-                              (self.tab.all_button, "all"),
-                              (self.tab.clear_button, "clear"),
+        for button, shown in ((self.tab.draw_button, "Draw"),
+                              (self.tab.undraw_button, "Undraw"),
+                              (self.tab.all_button, "All"),
+                              (self.tab.clear_button, "Clear"),
                               (self.tab.more_button, "...")):
-            self.assertEqual(button.text(), label)
-            self.assertTrue(button.toolTip(), label)
+            self.assertEqual(button.text(), shown)
+            self.assertTrue(button.toolTip(), shown)
             self.assertTrue(button.toolTip().isascii())
         texts = [a.text() for a in self.tab.more_button.menu().actions() if a.text()]
         self.assertEqual(texts,
-                         ["open every branch", "close every branch",
-                          "%d deep (default)" % EXPAND_DEPTH, "locate the selection"]
-                         + ["cap: %d rows" % value for value in CAP_PRESETS])
+                         ["Open Every Branch", "Close Every Branch",
+                          "%d Deep (Default)" % EXPAND_DEPTH, "Locate the Selection"]
+                         + ["Cap: %d Rows" % value for value in CAP_PRESETS])
         self.assertTrue(all(text.isascii() for text in texts), texts)
         self.assertEqual(self.tab.counts.sizePolicy().horizontalPolicy(),
                          QSizePolicy.Ignored,
@@ -4009,9 +4074,15 @@ class TestViewportTab(unittest.TestCase):
 
     def test_channel_dropdown_only_lists_available(self):
         self.tab.set_available_channels(["vertex_normal", "uv0", "base_color"])
-        listed = [self.tab.channel_combo.itemText(i)
+        # The dropdown *selects* an id and *prints* a name (ruling 10.46), so the list a person
+        # reads is the Title Case form and the list the renderer is handed is the id.  Both are
+        # pinned: a label that stopped carrying its data would silently switch to nothing here.
+        listed = [self.tab.channel_combo.itemData(i)
                   for i in range(self.tab.channel_combo.count())]
         self.assertEqual(listed, ["vertex_normal", "uv0", "base_color"])
+        self.assertEqual([self.tab.channel_combo.itemText(i)
+                          for i in range(self.tab.channel_combo.count())],
+                         ["Vertex Normal", "UV0", "Base Color"])
         # A channel the table does not have at all, and one the asset cannot feed, are
         # both refused: the dropdown is the promise, and the renderer must be able to
         # keep it.
@@ -4559,7 +4630,7 @@ class TestImageExportMenu(unittest.TestCase):
     def test_the_file_menu_offers_the_export(self):
         texts = [action.text().replace("&", "")
                  for action in self._file_menu().actions()]
-        self.assertIn("Save render image...", texts)
+        self.assertIn("Save Render Image...", texts)
         # A common function belongs in the menu bar (requirement 6), which means it is
         # reachable by keyboard as well as by mouse.
         self.assertEqual(self.window.action_save_image.shortcut().toString(),
@@ -5933,7 +6004,9 @@ class TestControlTextHygiene(unittest.TestCase):
         self.assertTrue(tab.name_label.textInteractionFlags()
                         & Qt.TextSelectableByMouse)
         hud = self._viewport_panel()
-        self.assertEqual(hud.channel(), hud.channel_combo.currentText())
+        # The row selects the id and prints its Title Case name, so the readback is the item's
+        # data -- what the controller is switched with -- not the painted label.
+        self.assertEqual(hud.channel(), hud.channel_combo.currentData())
         self.assertIn("CHANNEL", hud.overlay.status_text())
         self.assertIn(hud.channel(), hud.overlay.status_text())
 
@@ -6572,6 +6645,7 @@ class _GrabProbe(object):
         self.image = image
         self.width = image.width()
         self.height = image.height()
+        self._surface = None
 
     def value(self, x: int, y: int) -> str:
         color = self.image.pixelColor(int(x), int(y))
@@ -6579,38 +6653,101 @@ class _GrabProbe(object):
             return "clear"
         return "#%06x" % (color.rgb() & 0xFFFFFF)
 
-    def count(self, hexcolor: str) -> int:
-        return sum(1 for y in range(self.height)
-                   for x in range(self.width) if self.value(x, y) == hexcolor)
+    def surface(self) -> str:
+        """The color this surface is painted over, which is what "no ink" has to mean.
 
-    def row_widths(self, hexcolor: str) -> list:
+        An anti-aliased glyph (ruling 10.46) spends most of its edge on blend colors that are
+        nobody's theme constant, so an exact color match reports a fraction of the mark -- the
+        closed eye measured 26 exact pixels as a block fill and 3 as a stroked curve.  Coverage
+        asks the question the shape rules actually need: is this pixel different from the field
+        it was drawn on.  The field is measured as the most common value here rather than typed,
+        because a glyph on a transparent pixmap, on a white combo and on a selected tree row all
+        sit on a different one, and a constant would have to be kept in sync with all three.
+        """
+        if self._surface is None:
+            seen: dict = {}
+            for y in range(self.height):
+                for x in range(self.width):
+                    value = self.value(x, y)
+                    seen[value] = seen.get(value, 0) + 1
+            self._surface = max(seen.items(), key=lambda item: item[1])[0] if seen else "clear"
+        return self._surface
+
+    def on(self, x: int, y: int, hexcolor: str, coverage: bool = False) -> bool:
+        """Whether one pixel belongs to ``hexcolor``'s mark, core exact and edge optional."""
+        value = self.value(x, y)
+        if value == str(hexcolor).lower():
+            return True
+        if not coverage:
+            return False
+        # The blended ring is the glyph's own outline mixing with the field, so anything that is
+        # neither the field nor an untouched corner of the surface counts as its ink.
+        return value != "clear" and value != self.surface()
+
+    def count(self, hexcolor: str, coverage: bool = False) -> int:
+        return sum(1 for y in range(self.height) for x in range(self.width)
+                   if self.on(x, y, hexcolor, coverage))
+
+    def row_widths(self, hexcolor: str, coverage: bool = False) -> list:
         """How many pixels of ``hexcolor`` each row holds, empty rows included."""
-        target = str(hexcolor).lower()
-        return [sum(1 for x in range(self.width) if self.value(x, y) == target)
+        return [sum(1 for x in range(self.width)
+                    if self.on(x, y, hexcolor, coverage))
                 for y in range(self.height)]
 
-    def col_widths(self, hexcolor: str) -> list:
+    def col_widths(self, hexcolor: str, coverage: bool = False) -> list:
         """The same walk turned through a quarter: pixels of ``hexcolor`` per column.
 
         A glyph drawn twice with its axes swapped -- the outline's expanded and collapsed fold
         marks -- has one series as rows and the other as columns, so this is what lets a case say
         "congruent" instead of trusting that both look triangular.
         """
-        target = str(hexcolor).lower()
-        return [sum(1 for y in range(self.height) if self.value(x, y) == target)
+        return [sum(1 for y in range(self.height)
+                    if self.on(x, y, hexcolor, coverage))
                 for x in range(self.width)]
 
-    def count_in(self, hexcolor: str, box: QRect) -> int:
+    def count_in(self, hexcolor: str, box: QRect, coverage: bool = False) -> int:
         """Pixels of ``hexcolor`` inside ``box``, for a feature at a known place.
 
         "There is ink above the middle row" is a claim about a half of the glyph, and a total
         count cannot make it: the closed eye and the open one differ by where their pixels sit
         as much as by how many there are.
         """
-        target = str(hexcolor).lower()
         return sum(1 for y in range(max(0, box.top()), min(self.height, box.bottom() + 1))
                    for x in range(max(0, box.left()), min(self.width, box.right() + 1))
-                   if self.value(x, y) == target)
+                   if self.on(x, y, hexcolor, coverage))
+
+    def covered_rows(self) -> list:
+        """How many pixels of each row differ from the field underneath them.
+
+        No color is asked for, because the question is whether a mark is there at all: an ink
+        painted in the same color as its own background scores a flat zero (ruling 10.47 found
+        that on a selected outliner row, where the fold triangle was drawn in the accent across
+        the accent).  ``count(color, coverage=True)`` cannot answer it, because an exact match of
+        the field color counts as the mark.
+        """
+        field = self.surface()
+        return [sum(1 for x in range(self.width)
+                    if self.value(x, y) not in ("clear", field))
+                for y in range(self.height)]
+
+    def runs_at(self, x: int, hexcolor: str, coverage: bool = False) -> list:
+        """The lengths of the vertical ink runs down one column, top to bottom.
+
+        A column that crosses a glyph reads one run per line it meets, and the length of a run is
+        that line's thickness where it is nearly horizontal -- which is what tells "one stroke of
+        this pen" apart from "two strokes fused into one band" (ruling 10.48).
+        """
+        runs = []
+        run = 0
+        for y in range(self.height):
+            if self.on(x, y, hexcolor, coverage):
+                run += 1
+            elif run:
+                runs.append(run)
+                run = 0
+        if run:
+            runs.append(run)
+        return runs
 
     def only_colors(self) -> set:
         """Every distinct color on the surface, ``clear`` included.
@@ -6625,7 +6762,7 @@ class _GrabProbe(object):
         return seen
 
     def filled_block(self, hexcolor: str, min_width: int = 5,
-                     min_rows: int = 3) -> bool:
+                     min_rows: int = 3, coverage: bool = False) -> bool:
         """True when ``min_rows`` consecutive rows all hold the *same* ``min_width`` pixels.
 
         Equal widths are the point.  A box repeats its width on every row; a tapered arrow
@@ -6633,7 +6770,7 @@ class _GrabProbe(object):
         """
         run = 0
         previous = None
-        for width in self.row_widths(hexcolor):
+        for width in self.row_widths(hexcolor, coverage):
             if width >= min_width and width == previous:
                 run += 1
             else:
@@ -6644,7 +6781,7 @@ class _GrabProbe(object):
         return False
 
     def tapering(self, hexcolor: str, min_rows: int = 3,
-                 max_repeat: Optional[int] = None) -> bool:
+                 max_repeat: Optional[int] = None, coverage: bool = False) -> bool:
         """True when the color's rows shrink from base to point and never grow back.
 
         That is the drawn arrow: widest at one edge, one pixel wide at the other.  The step is
@@ -6654,7 +6791,7 @@ class _GrabProbe(object):
         which is what the two negative controls in this class measure.
         """
         repeat = icons.FOLD_STEP if max_repeat is None else max_repeat
-        widths = [value for value in self.row_widths(hexcolor) if value]
+        widths = [value for value in self.row_widths(hexcolor, coverage) if value]
         if len(widths) < min_rows:
             return False
         if widths != sorted(widths, reverse=True) or widths[0] <= widths[-1]:
@@ -6666,17 +6803,16 @@ class _GrabProbe(object):
                 return False
         return True
 
-    def bbox(self, hexcolor: str):
+    def bbox(self, hexcolor: str, coverage: bool = False):
         """Tight ``(x0, y0, x1, y1)`` around ``hexcolor``, or ``None`` when there is none.
 
         Geometry rather than a count: the questions this answers are where a painted thing
         sits, not how much of it is there, which ``count`` already covers.
         """
-        target = str(hexcolor).lower()
         box = None
         for y in range(self.height):
             for x in range(self.width):
-                if self.value(x, y) != target:
+                if not self.on(x, y, hexcolor, coverage):
                     continue
                 if box is None:
                     box = [x, y, x, y]
@@ -6686,6 +6822,30 @@ class _GrabProbe(object):
                     box[2] = max(box[2], x)
                     box[3] = max(box[3], y)
         return tuple(box) if box else None
+
+    def stray_colors(self, hexcolor: str, tol: int = 8) -> set:
+        """Pixels in no shade of ``hexcolor`` and not the field: a color that snuck in.
+
+        10.32 lets these glyphs carry one color, and 10.46 keeps that promise for a *shape*
+        instead of for a raster.  A stroked, anti-aliased path painted onto a premultiplied
+        canvas reads its own edge back a few units off the asked-for color -- the fold triangle
+        requested ``#5a5a5a`` and its seam measures ``#5c5c5c`` -- so a raw distinct-color set
+        reports the rasterizer rather than a defect.  A second hue still lands here, which is
+        the thing the rule is guarding against.
+        """
+        want = QColor(str(hexcolor))
+        field = self.surface()
+        seen = set()
+        for y in range(self.height):
+            for x in range(self.width):
+                value = self.value(x, y)
+                if value == "clear" or value == field:
+                    continue
+                got = QColor(value)
+                if max(abs(got.red() - want.red()), abs(got.green() - want.green()),
+                       abs(got.blue() - want.blue())) > tol:
+                    seen.add(value)
+        return seen
 
     def summary(self, *hexcolors) -> str:
         return "probe %dx%d %s" % (
@@ -6833,7 +6993,12 @@ class TestThemedIcons(unittest.TestCase):
             name = factory.__name__
             for size in icons.ICON_SIZES:
                 pixmap = factory(size)
-                self.assertEqual(pixmap.width(), size, name)
+                # The vector arrow is drawn at ``icons.PIXEL_SUPERSAMPLE`` x its size and hands
+                # the extra pixels back through the device pixel ratio, so the pixmap still
+                # covers the requested logical square and ``QIcon`` resamples nothing -- the
+                # guarantee this line records, in the unit a scaled pixmap answers in (10.46).
+                self.assertEqual(pixmap.width() / pixmap.devicePixelRatio(), size, name)
+                self.assertEqual(pixmap.height() / pixmap.devicePixelRatio(), size, name)
                 if size not in walked:
                     continue
                 probe = _GrabProbe.from_pixmap(pixmap)
@@ -6872,11 +7037,17 @@ class TestThemedIcons(unittest.TestCase):
         widths = [value for value in probe.row_widths(icons.ACCENT) if value]
         self.assertLess(max(widths), rect.width(),
                         "the arrow spans the whole strip: %s" % probe.summary(icons.ACCENT))
-        # The point is one pixel wide and the mark is as tall as it is wide, which is what lets the
-        # outline turn the same triangle sideways for a collapsed branch instead of drawing a flat
-        # wedge twice (10.44).
+        # The point is one pixel wide and the mark is sqrt(3)/2 as tall as its base, which is what
+        # lets the outline turn the same triangle sideways for a collapsed branch instead of
+        # drawing a flat wedge twice (10.44, and 10.47 for the ratio).  The row count is bounded
+        # rather than equated: the combo strip measured [9, 7, 7, 5, 5, 3, 1, 1] against the fold
+        # canvas's [9, 7, 6, 5, 4, 2, 1] -- one triangle, one rasterizer apart -- and a flat wedge
+        # is what ``tapering`` and ``filled_block`` above catch.
         self.assertEqual(widths[-1], 1, widths)
-        self.assertEqual(len(widths), max(widths), widths)
+        self.assertEqual(widths[0], max(widths), widths)
+        rise = int(round(max(widths) * icons.FOLD_RISE))
+        self.assertGreaterEqual(len(widths), rise - 1, widths)
+        self.assertLessEqual(len(widths), rise + 1, widths)
 
     def test_the_transparent_border_rule_is_what_made_a_black_square(self):
         """The revert control: put the old rule back and the same probe reports a block.
@@ -7185,37 +7356,89 @@ class TestThemedIcons(unittest.TestCase):
         draw(canvas, box, color, **kwargs)
         return _GrabProbe.from_pixmap(canvas)
 
+    def test_the_fold_triangle_has_three_equal_sides(self):
+        """CONTRACT.md 10.47: the mark is equilateral, and that is a claim about the path.
+
+        Every surface that draws a fold reaches :func:`icons._fold_path` through ``_paint_fold``
+        -- the outline's two states, the combo's affordance, the HUD's three rows and
+        ``arrow_pixmap`` -- so the three sides being one length is checked where it is decided,
+        exactly, rather than inferred from a raster that can only land a 7.79 pixel height on
+        whole rows.  The centering is here too, because it is what makes the quarter turn land
+        the shape back on its own grid instead of off by half a pixel.
+        """
+        for span in range(2, icons.FOLD_SPAN + 1):
+            half = float(span) + 0.5
+            path = icons._fold_path(half)
+            points = [(path.elementAt(index).x, path.elementAt(index).y)
+                      for index in range(3)]
+            sides = [
+                ((points[index][0] - points[(index + 1) % 3][0]) ** 2 +
+                 (points[index][1] - points[(index + 1) % 3][1]) ** 2) ** 0.5
+                for index in range(3)]
+            self.assertAlmostEqual(sides[0], sides[1], delta=1e-9, msg=span)
+            self.assertAlmostEqual(sides[1], sides[2], delta=1e-9, msg=span)
+            self.assertAlmostEqual(sides[0], 2.0 * half, delta=1e-9, msg=span)
+            rise = points[2][1] - points[0][1]
+            self.assertAlmostEqual(rise / (2.0 * half), icons.FOLD_RISE, places=9, msg=span)
+            # Centred on the origin on both axes, which is the half turn the fold mark keeps.
+            self.assertAlmostEqual((points[0][1] + points[2][1]) / 2.0, 0.0, places=9, msg=span)
+            self.assertAlmostEqual((points[0][0] + points[1][0]) / 2.0, 0.0, places=9, msg=span)
+            self.assertAlmostEqual(points[2][0], 0.0, places=9, msg=span)
+
     def test_the_fold_marks_are_one_triangle_turned_a_quarter(self):
-        """CONTRACT.md 10.44: the two fold states carry the same mark at the same size.
+        """CONTRACT.md 10.44 and 10.47: the two fold states carry the same mark at the same size.
 
         The outline used to taper one pixel per row, which makes a triangle twice as wide as it is
         tall: the open branch read as a smudge and the closed one as a different, smaller shape, so
-        folding changed the bulk of the control.  A two-row step gives ``2 * span + 1`` on both
-        axes, and that is measurable as congruence -- the down form's rows are the right form's
-        columns, pixel for pixel, on the delegate's own rectangle.
+        folding changed the bulk of the control.  10.47 then squared the mark on its three sides,
+        so its height is ``sqrt(3) / 2`` of its base rather than the base again, and a path turned
+        through a quarter is congruent by construction -- which is measurable as coverage, the
+        pixels the mark leaves on its field, in both orientations at once.
         """
         ink = theme_module.PALETTE["fg_dim"]
         box = QRect(0, 0, BRANCH_W, row_height(theme_module.FONT_SIZE)).adjusted(2, 3, -2, -3)
         self.assertGreaterEqual(box.width(), 5, box)
         down = self._canvas_probe(icons.paint_arrow, box, ink)
         right = self._canvas_probe(icons.paint_right_arrow, box, ink)
-        down_rows = [value for value in down.row_widths(ink) if value]
-        right_cols = [value for value in right.col_widths(ink) if value]
+        down_rows = [value for value in down.row_widths(ink, coverage=True) if value]
+        right_cols = [value for value in right.col_widths(ink, coverage=True) if value]
         self.assertEqual(down_rows, right_cols,
-                         "%r vs %r" % (down.row_widths(ink), right.col_widths(ink)))
-        self.assertEqual(down.count(ink), right.count(ink), down.summary(ink))
+                         "%r vs %r" % (down.row_widths(ink, coverage=True),
+                                       right.col_widths(ink, coverage=True)))
+        self.assertEqual(
+            [value for value in down.col_widths(ink, coverage=True) if value],
+            [value for value in right.row_widths(ink, coverage=True) if value],
+            "%r vs %r" % (down.col_widths(ink, coverage=True),
+                          right.row_widths(ink, coverage=True)))
+        self.assertEqual(down.count(ink, coverage=True), right.count(ink, coverage=True),
+                         down.summary(ink))
+        self.assertGreaterEqual(down.count(ink, coverage=True), 20, down.summary(ink))
+        # The exact core comes out one pixel apart -- 34 down, 33 right -- because the rotated
+        # path lands its edges on different rows.  Coverage is the congruent half (10.46).
+        self.assertLessEqual(abs(down.count(ink) - right.count(ink)), 1,
+                             "%d / %d" % (down.count(ink), right.count(ink)))
         self.assertGreaterEqual(down.count(ink), 20, down.summary(ink))
-        # Square extent: as many rows as the base is wide, one pixel at the point.
-        self.assertEqual(len(down_rows), max(down_rows), down_rows)
-        self.assertEqual(down_rows[0], max(down_rows))
+        # Equilateral, and the raster says so: nine pixels of base, seven rows of exact ink to the
+        # point, where 10.44's square mark measured nine rows of [9, 7, 7, 5, 5, 3, 3, 1, 1].
+        exact = [value for value in down.row_widths(ink) if value]
+        self.assertEqual(exact, [9, 7, 6, 5, 4, 2, 1], down.row_widths(ink))
+        self.assertLess(len(exact), max(exact), exact)
+        self.assertEqual(down_rows[0], max(down_rows), down_rows)
         self.assertEqual(down_rows[-1], 1, down_rows)
         self.assertTrue(down.tapering(ink), down.summary(ink))
         self.assertFalse(down.filled_block(ink), down.summary(ink))
         self.assertFalse(right.filled_block(ink), right.summary(ink))
-        # One color, and the box's corners left clear: no blend, no frame (10.32).
+        # One color, and the box's corners left clear: no second hue, no frame (10.32).  The set
+        # equality is what the raster glyph could afford; the path is judged by ``stray_colors``,
+        # which still reports an accent that wandered onto an ink mark and still bounds how far
+        # the blending reaches.
         for probe in (down, right):
-            self.assertEqual(probe.only_colors(), set(["clear", ink.lower()]),
-                             probe.summary(ink))
+            self.assertEqual(probe.stray_colors(ink), set(), probe.summary(ink))
+            # Six values and all of them this ink: the asked-for gray, the shades the
+            # anti-aliasing mixed with the field, and the clear corners.  10.46 bounded it at
+            # three; the steeper slant leaves more half-covered pixels, and ``stray_colors`` is
+            # the assertion that still means "one color" rather than a count of them.
+            self.assertLessEqual(len(probe.only_colors()), 6, probe.summary(ink))
             self.assertEqual(probe.value(0, 0), "clear")
 
     def test_the_two_eye_states_are_two_shapes_not_one_fill(self):
@@ -7223,11 +7446,16 @@ class TestThemedIcons(unittest.TestCase):
 
         The old mark was a lid with a square inside it, and the square was the only difference
         between the states, so the toggle that says what is on the frame looked the same either
-        way.  The closed form is the seam across the middle with the lower arc under it; the open
-        form is the almond with a 3x3 pupil, which is the heavier mark because "drawn" is the state
-        worth seeing at the end of a long row.  Where the pixels sit is the claim, so the case
-        counts halves of the box rather than totals, and mirrors the columns because an
-        asymmetric arc is the way this shape breaks.
+        way.  The closed form is one lid across the lower half of the box; the open form is the
+        almond with a 3x3 pupil, which is the heavier mark because "drawn" is the state worth
+        seeing at the end of a long row.  Where the pixels sit is the claim, so the case counts
+        halves of the box rather than totals, and mirrors the columns because an asymmetric arc is
+        the way this shape breaks.
+
+        Both states draw with one pen and one line at a time (ruling 10.48).  The closed form used
+        to carry a second arc 0.9 pixels under the first, which fused into a band of four and read
+        as the open eye's outline drawn twice as thick; separating them fixed the weight and drew an
+        eyelid crease instead, so the second arc went away.
         """
         ink = theme_module.PALETTE["fg"]
         box = QRect(0, 0, EYE_W, row_height(theme_module.FONT_SIZE))
@@ -7247,10 +7475,29 @@ class TestThemedIcons(unittest.TestCase):
         self.assertGreater(opened.count(ink), closed.count(ink),
                            "%s / %s" % (opened.summary(ink), closed.summary(ink)))
         self.assertGreater(closed.count(ink), 8, closed.summary(ink))
+        # The weight, measured down the middle column and six columns either side of it, where a
+        # lid runs horizontally: the almond crosses its upper lid, the pupil and the lower lid --
+        # [2, 5, 2] -- and the closed form crosses its one lid -- [2].  Two pixels of ink per line
+        # in both states and one line in the lighter one, which is the whole claim: the fused pair
+        # this replaced reported one band of four, and the pair held apart reported [2, 2].
+        opened_runs = opened.runs_at(center.x(), ink, coverage=True)
+        closed_runs = closed.runs_at(center.x(), ink, coverage=True)
+        self.assertEqual(opened_runs, [2, 5, 2], opened.summary(ink))
+        self.assertEqual(closed_runs, [2], closed.summary(ink))
+        for step in range(-3, 4):
+            if step:
+                self.assertEqual(closed.runs_at(center.x() + step, ink, coverage=True), [2],
+                                 "column %+d of the closed lid is not one line" % step)
         for probe in (opened, closed):
             columns = [value for value in probe.col_widths(ink) if value]
-            self.assertEqual(columns, columns[::-1],
-                             "the almond is lopsided: %r" % probe.col_widths(ink))
+            # Mirrored, but only to the pixel the rasterizer could reach: an almond built from two
+            # arcs lands each of its columns on one of two candidate pixels, and the closed eye
+            # came back exactly symmetric while the open one differed by one -- ``[... 6, 5, 9 ...]``
+            # against ``[... 9, 4, 6 ...]``.  A lopsided arc, which is the way this shape actually
+            # breaks, steps by more than that.
+            skew = [abs(first - second) for first, second in zip(columns, columns[::-1])]
+            self.assertLessEqual(max(skew), 1,
+                                 "the almond is lopsided: %r" % probe.col_widths(ink))
             widths = [value for value in probe.row_widths(ink) if value]
             self.assertLess(max(widths), box.width(), "the glyph spans its whole zone")
             self.assertEqual(probe.only_colors(), set(["clear", ink.lower()]),

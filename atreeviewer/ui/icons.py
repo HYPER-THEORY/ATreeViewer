@@ -37,14 +37,24 @@ Three measurements on this machine are why the drawing happens here instead of i
 Colors are chosen per surface, and both are theme colors: a dock title bar is the light
 ``bg_alt`` panel, so its glyphs are ink; a combo arrow has to read on that panel and on
 the overlay's black one, so it uses the single saturated color of the theme.
+
+The fold triangle and the eye are vector paths (CONTRACT.md 10.46, the user's item 3).  They
+used to be a per-row ``fillRect`` staircase, which is what 10.44 measured to the pixel and
+which reads as a low resolution bitmap on the 1.75x panel the app ships against: every step
+of the taper is a whole logical pixel, so the diagonal is a diagonal of squares.  Both marks
+are now a ``QPainterPath`` rasterized with antialiasing, and a standalone pixmap is rendered
+three times its logical size and tagged with that device pixel ratio, so nothing has to be
+resampled on the way to the screen.  What survived the change is the part of 10.32 that was
+never about pixels: no image file, no font glyph, one color per mark, and the rectangle-only
+rule for the two dock title buttons, which are still drawn block for block above.
 """
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Sequence
+from typing import Dict, Optional, Sequence, Tuple
 
-from PySide6.QtCore import QObject, QEvent, QRect, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PySide6.QtCore import QObject, QEvent, QPointF, QRect, Qt
+from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractButton, QComboBox, QStyle, QStyleOptionComboBox, QWidget,
 )
@@ -146,60 +156,137 @@ def float_pixmap(size: int = 14, color: str = TITLE_INK) -> QPixmap:
     return canvas
 
 
-#: Rows (or columns) one step of the fold triangle's taper costs.  Two is what stands the mark
-#: up: one pixel of taper per row makes a triangle twice as wide as it is tall, which is the flat
-#: wedge the outline used to paint, and it cannot be turned a quarter turn into the collapsed form
-#: without changing size.  With a two-row step the glyph is ``2 * span + 1`` on both axes, so the
-#: expanded and collapsed marks are the same triangle in two orientations.
+#: Rows (or columns) one step of the old fold triangle's taper cost.  Kept as the record of the
+#: raster glyph, and as the bound the acceptance case still uses for how many rows may share a
+#: width: the mark is a path now, so the taper is continuous and only the rasterizer decides.
 FOLD_STEP = 2
 
-#: Largest fold triangle this module draws.  Five gives an 11x11 mark, which is as much arrow as
-#: a combo strip or a dock corner has room for; the outline's 16px box asks for less on its own.
+#: Largest fold triangle this module draws: half of its base.  Five gives an 11 px wide mark,
+#: which is as much arrow as a combo strip or a dock corner has room for; the outline's 16px box
+#: asks for less on its own.
 FOLD_SPAN = 5
+
+#: The rise of an equilateral triangle over its own base, ``sqrt(3) / 2``.  The fold mark is
+#: square on its three sides (CONTRACT.md 10.47) rather than the ``2 * span + 1`` box on both axes
+#: 10.44 measured, so the height is this times the width and a quarter turn keeps the shape.
+FOLD_RISE = 0.8660254037844386
+
+#: Pen weight of the eye's lids, in logical pixels.  One is a hairline a 1.75x panel turns into a
+#: shimmer, two fills the 18 px zone and reads as a block (10.44's shape, at vector weight).
+EYE_PEN = 1.3
+EYE_MIN_PEN = 1.1
+
+#: How far below the eye box's centre line the closed lid starts, in logical pixels, so the pen's
+#: weight stays out of the row above and "undrawn inks nothing above the seam" is measurable.
+SEAM_OFFSET = 0.5
+
+#: The closed lid's rise, as a fraction of the almond's half height.  The closed state is one arc
+#: drawn with the open state's pen, which is what makes the two lines the same weight: it used to
+#: carry a second arc 0.9 pixels under the first, fusing into a band of double weight, and holding
+#: the pair apart read as two lids instead of one (CONTRACT.md 10.48).
+SEAM_RISE = 0.45
+
+#: How much bigger than its logical size a standalone pixmap is rendered, so one canvas serves a
+#: 1x, 1.75x or 2x screen without ``QIcon`` resampling it.  ``setDevicePixelRatio`` is what keeps
+#: the widget side asking for ``size`` and getting it.
+PIXEL_SUPERSAMPLE = 3
 
 
 def _fold_span(box: QRect) -> int:
     """Half the fold triangle's base, in pixels, for the ``box`` it has to sit inside.
 
     One number feeds both orientations, which is the whole point of the shape: the triangle is
-    ``2 * span + 1`` wide and ``2 * span + 1`` tall, so turning it through a quarter does not
-    resize it and a branch that folds keeps the mark it had.
+    ``2 * span + 1`` wide and :data:`FOLD_RISE` of that tall, so turning it through a quarter does
+    not resize it and a branch that folds keeps the mark it had.
     """
     return max(2, min((box.width() - 3) // 2, (box.height() - 3) // 2, FOLD_SPAN))
 
 
-def paint_arrow(target, box: QRect, color: str = ACCENT) -> None:
-    """Fill a down arrow inside ``box`` of ``target`` with exact ``color`` pixels.
+def _fold_path(half: float) -> QPainterPath:
+    """The fold triangle: a flat base across the top, the point one edge below it.
 
-    ``target`` is anything Qt can open a painter on, because the same taper has to land in
-    a pixmap (:func:`arrow_pixmap`), directly on a widget
-    (:meth:`ThemedComboBox.paintEvent`) and on the painter a delegate was handed
-    (:meth:`atreeviewer.ui.hierarchy_outline.HierarchyOutlineDelegate.paint`).  Rows of
-    decreasing width rather than a polygon: the row loop says exactly which pixels the
-    acceptance gate then counts, and it cannot anti-alias.
+    Three equal sides (CONTRACT.md 10.47).  The base is ``2 * half`` and the point sits
+    ``2 * half * FOLD_RISE`` under it, which makes each slant ``sqrt(half ** 2 + (half * sqrt(3))
+    ** 2)`` -- the same ``2 * half`` -- and the box is centred on the origin on both axes so the
+    quarter turn lands it back on the same grid it started on.
 
-    The taper steps once per :data:`FOLD_STEP` rows and stops at a single pixel, so the base is
-    flat, the point is one pixel wide, and the two axes come out equal (:func:`paint_right_arrow`
-    is this loop with the axes swapped).  A triangle that is wider than it is tall reads as a
-    smudge in a 22px row, which is what the old one-step-per-row taper produced.
+    :func:`paint_right_arrow` reaches its shape by turning this one through a quarter about the
+    same origin, so the two states of a branch are congruent by construction rather than by two
+    hand written vertex lists that can drift.
     """
-    painter, owns = _painter_for(target)
-    ink = QColor(color)
-    span = _fold_span(box)
-    steps = FOLD_STEP * span + 1
-    center = box.center().x()
-    top = box.center().y() - steps // 2
-    for row in range(steps):
-        half = span - row // FOLD_STEP
-        painter.fillRect(QRect(center - half, top + row, half * 2 + 1, 1), ink)
+    rise = half * FOLD_RISE
+    path = QPainterPath()
+    path.moveTo(-half, -rise)
+    path.lineTo(half, -rise)
+    path.lineTo(0.0, rise)
+    path.closeSubpath()
+    return path
+
+
+def _vector_painter_for(target):
+    """``(painter, owns_it)`` for a path draw, reusing an open painter when there is one.
+
+    The same argument as :func:`_painter_for`, minus the render hint: antialiasing is switched on
+    inside a ``save``/``restore`` block by the caller that sets it, so a delegate that hands this
+    module the painter it is drawing the rest of the row with never passes the hint on to its text
+    or its guide lines.
+    """
+    if isinstance(target, QPainter):
+        return target, False
+    painter = QPainter(target)
+    painter.setPen(Qt.NoPen)
+    return painter, True
+
+
+def _paint_fold(target, box: QRect, color: str, turn: float) -> None:
+    """Fill the fold triangle inside ``box``, turned ``turn`` degrees about its centre.
+
+    ``target`` is anything Qt can open a painter on, because one routine has to land in a pixmap
+    (:func:`arrow_pixmap`), on a widget (:meth:`ThemedComboBox.paintEvent`,
+    :meth:`atreeviewer.ui.status_overlay._HudMenuButton.paintEvent`) and on the painter a delegate
+    was handed (:meth:`atreeviewer.ui.hierarchy_outline.HierarchyOutlineDelegate.paint`).
+
+    The origin goes on the centre of the centre pixel rather than on the pixel's corner, which is
+    what makes a quarter turn land the shape on the same grid it started on: the down form's
+    covered rows are the right form's covered columns, pixel for pixel, and folding a branch
+    turns one mark instead of swapping two.
+    """
+    painter, owns = _vector_painter_for(target)
+    half = float(_fold_span(box)) + 0.5
+    center = box.center()
+    painter.save()
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor(color))
+    painter.translate(float(center.x()) + 0.5, float(center.y()) + 0.5)
+    if turn:
+        painter.rotate(turn)
+    painter.drawPath(_fold_path(half))
+    painter.restore()
     if owns:
         painter.end()
 
 
-def arrow_pixmap(size: int = 12, color: str = ACCENT) -> QPixmap:
-    """A down pointing triangle as a standalone pixmap."""
+def paint_arrow(target, box: QRect, color: str = ACCENT) -> None:
+    """Fill a down arrow inside ``box`` of ``target``: an open branch, a combo's affordance."""
+    _paint_fold(target, box, color, 0.0)
+
+
+def _high_res_canvas(size: int, scale: float) -> QPixmap:
+    """A transparent pixmap of ``size`` logical pixels on a side, at ``scale`` x resolution."""
     side = _square(size)
-    canvas = _transparent(side)
+    factor = max(1.0, float(scale))
+    canvas = QPixmap(int(round(side * factor)), int(round(side * factor)))
+    canvas.setDevicePixelRatio(factor)
+    canvas.fill(Qt.transparent)
+    return canvas
+
+
+def arrow_pixmap(size: int = 12, color: str = ACCENT,
+                 scale: float = PIXEL_SUPERSAMPLE) -> QPixmap:
+    """A down pointing triangle as a standalone pixmap, drawn at ``scale`` x its logical size."""
+    side = _square(size)
+    canvas = _high_res_canvas(side, scale)
     paint_arrow(canvas, QRect(0, 0, side, side), color)
     return canvas
 
@@ -207,82 +294,100 @@ def arrow_pixmap(size: int = 12, color: str = ACCENT) -> QPixmap:
 def paint_right_arrow(target, box: QRect, color: str = BLACK) -> None:
     """Fill a right pointing triangle inside ``box``: a collapsed branch marker.
 
-    The same taper as :func:`paint_arrow`, turned a quarter turn by running the loop over
-    columns instead of rows -- the identical span, so the two states of a branch are one
-    glyph in two orientations rather than two shapes that happen to point differently.
-    CONTRACT.md 10.32 rules out ``image:`` for this, the style's own ``::branch`` indicator
-    is one of the transparent-border subcontrols that measurably paint as a filled box, and
-    a `QTreeView` delegate has to know the glyph's rectangle anyway to hit-test it, so the
-    outline draws its own fold marker here.
+    :func:`paint_arrow` turned a quarter turn -- the identical path, the identical span, so the
+    two states of a branch are one glyph in two orientations rather than two shapes that happen
+    to point differently.  CONTRACT.md 10.32 rules out ``image:`` for this, the style's own
+    ``::branch`` indicator is one of the transparent-border subcontrols that measurably paint as
+    a filled box, and a `QTreeView` delegate has to know the glyph's rectangle anyway to hit-test
+    it, so the outline draws its own fold marker here.
     """
-    painter, owns = _painter_for(target)
-    ink = QColor(color)
-    span = _fold_span(box)
-    steps = FOLD_STEP * span + 1
-    center = box.center().y()
-    left = box.center().x() - steps // 2
-    for column in range(steps):
-        half = span - column // FOLD_STEP
-        painter.fillRect(QRect(left + column, center - half, 1, half * 2 + 1), ink)
-    if owns:
-        painter.end()
+    _paint_fold(target, box, color, -90.0)
+
+
+def _eye_geometry(box: QRect) -> Tuple[float, float, float, float, float]:
+    """``(cx, cy, half_w, half_h, pen)`` for the eye ``box`` asks for.
+
+    The width is the box's minus the corner padding the hit test already leaves, clamped to the
+    9..15 range 10.44 measured, and the height is two thirds of the half width -- the flattest
+    almond that still closes at both corners and leaves the pupil room between the lids.
+
+    ``pen`` is the one stroke weight both states draw with (CONTRACT.md 10.48): the almond, its two
+    lids and the closed lid are all the same line, and only the shape differs.
+    """
+    center = box.center()
+    cx = float(center.x()) + 0.5
+    cy = float(center.y()) + 0.5
+    half_w = max(9.0, min(float(box.width() - 4), 15.0)) / 2.0
+    half_h = float(max(2, min(max(3.0, (half_w * 2.0) / 3.0),
+                             float((box.height() - 3) // 2))))
+    pen = max(EYE_MIN_PEN, min(EYE_PEN, half_w / 9.0 + 0.6))
+    return cx, cy, half_w, half_h, pen
+
+
+def _lid(half_w: float, half_h: float, lower: bool,
+         offset: float = 0.0) -> QPainterPath:
+    """One lid, corner to corner at ``offset`` below the seam, bulging ``half_h`` further down.
+
+    A quadratic curve reaches half of its control offset, so the control point sits at twice the
+    wanted rise: that is where the lid's apex actually lands.
+    """
+    path = QPainterPath()
+    path.moveTo(-half_w, offset)
+    path.quadTo(0.0, offset + (2.0 if lower else -2.0) * half_h, half_w, offset)
+    return path
 
 
 def paint_eye(target, box: QRect, color: str = BLACK, open: bool = True) -> None:
-    """Fill the outliner's draw toggle inside ``box``: an open eye, or a closed lid.
+    """Draw the outliner's draw toggle inside ``box``: an open eye, or a closed lid.
 
-    The glyph used to be a rectangular lid with a square pupil, which read as a box with
-    something in it -- and since the two states differed only by that middle fill, "drawn" and
-    "not drawn" were the same square either way filled.  Ruling 10.42 makes this the one control
-    that says what the frame holds, so the two states are now two shapes a person can tell apart
-    at the end of a long row: an open eye is the almond with a pupil inside it, and a closed one
-    is the lid seam across the middle with the lower arc under it and nothing above.  Undrawn is
-    the ordinary state of a freshly loaded asset, so it is the half-inked form; the mark that
-    means "this one is on the frame" is the one that carries the most.
+    The two states are two shapes a person can tell apart at the end of a long row, which is what
+    ruling 10.42 asks of the one control that says what the frame holds: an open eye is the almond
+    with a pupil inside it, and a closed one is one lid across the lower half of the box and nothing
+    above it.  Undrawn is the ordinary state of a freshly loaded asset, so it is the lighter mark;
+    the mark that means "this one is on the frame" carries the most.  "Lighter" is the shape and not
+    the stroke (10.48): the closed lid is one line of the open eye's own pen, and the two states
+    differ in what they draw, never in how thickly.
 
-    Still rectangles, still one color, still no anti-aliasing, which is what 10.32 allows and
-    what keeps the acceptance gate's exact byte counts meaningful: every fill is at an integer
-    height off the row's centre, so the same input paints the same pixels forever.
+    The arcs are stroked rather than filled, so the eye stays an outline at every font size and the
+    row's name keeps the width it needs.  Round caps and joins are what keep the two corners from
+    breaking into blobs once the path is anti-aliased.
     """
-    painter, owns = _painter_for(target)
+    painter, owns = _vector_painter_for(target)
+    cx, cy, half_w, half_h, pen = _eye_geometry(box)
     ink = QColor(color)
-    width = box.width() - 4
-    if width % 2 == 0:
-        width -= 1
-    width = max(9, min(width, 15))
-    half_w = width // 2
-    # Two thirds of the half width is the flattest arc that still closes at both corners and
-    # leaves room for the pupil between the lids; three is the least rise an eye can have and
-    # still read as an eye at the smallest icon size.
-    half_h = max(2, min(max(3, (half_w * 2) // 3), (box.height() - 3) // 2))
-    center = box.center()
-    left = center.x() - half_w
-    for column in range(width):
-        offset = (column - half_w) / float(half_w)
-        inside = 1.0 - offset * offset
-        # The rise never falls below one, which keeps neighbouring columns one pixel apart: the
-        # lid is then a continuous 45 degree staircase instead of the broken dotted arc an
-        # unclamped curve produces at the corners, where the rise drops from two to nothing.
-        half = max(1, int((half_h * half_h * inside) ** 0.5 + 0.5)) if inside > 0.0 else 1
-        bottom = center.y() + half
-        rows = [center.y() - half, bottom] if open else [center.y(), bottom]
-        if half == 1:
-            rows.append(center.y())
-        for y in sorted(set(rows)):
-            painter.fillRect(QRect(left + column, y, 1, 1), ink)
+    painter.save()
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.translate(cx, cy)
+    painter.setBrush(Qt.NoBrush)
+    painter.setPen(QPen(ink, pen, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
     if open:
-        side = 3 if half_h >= 3 else max(1, half_h)
-        half_side = side // 2
-        painter.fillRect(QRect(center.x() - half_side, center.y() - half_side,
-                               side, side), ink)
+        path = _lid(half_w, half_h, lower=False)
+        path.quadTo(0.0, 2.0 * half_h, -half_w, 0.0)
+        path.closeSubpath()
+        painter.drawPath(path)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(ink)
+        radius = max(1.2, min(2.0, half_h * 0.62))
+        painter.drawEllipse(QPointF(0.0, 0.0), radius, radius)
+    else:
+        # One arc, one pen, nothing above it.  The curve starts half a pixel under the centre line
+        # and bows down, so the closed form inks no upper lid -- the half pixel is not decoration, a
+        # lid drawn exactly on the line puts its pen weight, and nothing else, into the row above.
+        # There used to be a second arc here, and both ways of drawing that pair were wrong: at
+        # 0.55 and 0.8 of the half height their apexes lay 1.17 pixels apart inside a 1.3 pixel
+        # stroke, so they fused into one band twice as thick as the open eye's outline, and moving
+        # one of them clear of the other drew a crease where an eyelid should be (CONTRACT.md 10.48).
+        painter.drawPath(_lid(half_w, half_h * SEAM_RISE, True, SEAM_OFFSET))
+    painter.restore()
     if owns:
         painter.end()
 
 
-def eye_pixmap(size: int = 14, color: str = BLACK, open: bool = True) -> QPixmap:
+def eye_pixmap(size: int = 14, color: str = BLACK, open: bool = True,
+               scale: float = PIXEL_SUPERSAMPLE) -> QPixmap:
     """The eye glyph on its own transparent square, for a button that needs an icon."""
     side = _square(size)
-    canvas = _transparent(side)
+    canvas = _high_res_canvas(side, scale)
     paint_eye(canvas, QRect(0, 0, side, side), color, open=open)
     return canvas
 

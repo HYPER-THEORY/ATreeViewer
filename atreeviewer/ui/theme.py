@@ -213,6 +213,7 @@ QPushButton[role="primary"] {
     font-weight: bold;
 }
 QPushButton[role="primary"]:pressed { background: {accent_dim}; }
+QToolButton::menu-indicator { image: none; width: 0px; }
 """,
     # ---- inputs -----------------------------------------------------------
     # No ``QComboBox::down-arrow`` rule here, deliberately, and the shape is drawn by
@@ -566,6 +567,95 @@ def _assert_square(qss: str) -> None:
         if value not in ("0", "0px"):
             raise ValueError("theme must not round corners, found: {0}".format(
                 match.group(0)))
+
+
+# ---------------------------------------------------------------------------
+# display labels
+# ---------------------------------------------------------------------------
+
+#: Words a Title Case label keeps lowercase, unless one of them opens the label.
+LOWER_WORDS = frozenset((
+    "a", "an", "and", "as", "at", "but", "by", "for", "if", "in", "nor", "of",
+    "on", "or", "per", "the", "to", "up", "via", "with", "yet", "so",
+))
+
+#: Short forms that are written in capitals, so ``bvh_box`` becomes ``BVH Box`` and
+#: ``copy node id`` becomes ``Copy Node ID``.  A trailing digit is part of the short
+#: form (``uv0`` -> ``UV0``), which is how the format names its channels.
+UPPER_WORDS = frozenset(("bvh", "id", "uv", "lod", "rgb", "3d", "2d"))
+
+#: Words handed back untouched.  ``atree`` is the file extension the app is named for and
+#: is written lower case everywhere it is spelled out, including in ``File > Load atree``.
+AS_IS_WORDS = frozenset(("atree", "usd", "wgsl", "t3d"))
+
+#: Punctuation that may sit in front of a word without becoming part of it, so the word
+#: behind an opening bracket is still the one that decides a capital.
+_HEAD_PUNCT = "-([{"
+_TAIL_PUNCT = "),;:.!?"
+
+
+def _split_word(word: str):
+    """``word`` -> (leading punctuation, core, trailing punctuation)."""
+    start = 0
+    while start < len(word) and word[start] in _HEAD_PUNCT:
+        start += 1
+    end = len(word)
+    while end > start and word[end - 1] in _TAIL_PUNCT:
+        end -= 1
+    return word[:start], word[start:end], word[end:]
+
+
+def _is_short_form(core: str) -> bool:
+    """Whether ``core`` is one of :data:`UPPER_WORDS`, with an optional numeric suffix."""
+    key = core.lower()
+    if key in UPPER_WORDS:
+        return True
+    for short in UPPER_WORDS:
+        tail = key[len(short):]
+        if key.startswith(short) and tail and tail.isdigit():
+            return True
+    return False
+
+
+def title_case(text: str) -> str:
+    """The display form of a label: real words capitalized, small words left alone.
+
+    ``Find in the Outliner``, ``Fly to the Selection``, ``Cap: 4096 Rows``.  Only display
+    strings go through here -- the ids the CLI, the protocol and the controller route on are
+    never renamed by it, because every caller passes the text it shows a person and keeps its
+    own value for the wiring.  The function is idempotent, so a label that is already written
+    this way comes back unchanged.
+    """
+    out = []
+    started = False
+    for word in str(text).split():
+        head, core, tail = _split_word(word)
+        if not core:
+            out.append(word)
+            continue
+        key = core.lower()
+        if key in AS_IS_WORDS:
+            body = key
+        elif _is_short_form(core):
+            body = core.upper()
+        elif not started or key not in LOWER_WORDS:
+            body = core[0].upper() + core[1:]
+        else:
+            body = key
+        out.append(head + body + tail)
+        started = started or bool(core[0].isalpha())
+    return " ".join(out)
+
+
+def option_label(name) -> str:
+    """The display form of an internal option name: ``vertex_normal`` -> ``Vertex Normal``.
+
+    The underscore is a syntax marker for the shell and the protocol; on a menu it reads as a
+    typo.  The value stays the underscored one everywhere -- combo boxes carry it as
+    ``userData`` and actions carry it as ``QAction.data()`` -- so this is a one way map from an
+    id to a label, never a map back.
+    """
+    return title_case(str(name).replace("_", " "))
 
 
 # ---------------------------------------------------------------------------

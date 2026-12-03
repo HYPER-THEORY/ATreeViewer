@@ -1062,6 +1062,25 @@ def hud_shown_text(widget) -> str:
     return "" if not callable(reader) else str(reader() or "")
 
 
+def hud_channel_id(widget) -> str:
+    """The channel id the HUD row stands for, however it spells it.
+
+    Ruling 10.46 puts a readable name in the row's text and keeps the controller id on the
+    item's data, so the row selecting ``subsurface_color`` is the row printing ``Subsurface
+    Color``.  A readback that only knows how to compare printed characters would call the
+    active channel missing, and a check that cannot tell "renamed" from "broken" is the kind
+    of gate this tool is not supposed to ship: ask the widget for its id.
+    """
+    if widget is None:
+        return ""
+    reader = getattr(widget, "currentData", None)
+    if callable(reader):
+        value = reader()
+        if value is not None:
+            return str(value)
+    return hud_shown_text(widget)
+
+
 def _overlay_clips_text(overlay) -> dict:
     """Whether the HUD box is wide enough for the strings it just painted.
 
@@ -3250,6 +3269,7 @@ class Capture:
             action = self.channel_action(name)
             hud = self.hud()
             namer = hud_channel_namer(tab)
+            shown = hud_shown_text(namer)
             entry = {"state": {
                 "channel": name, "via_menu": via_menu,
                 "menu_checked": bool(action.isChecked()) if action is not None else False,
@@ -3259,8 +3279,11 @@ class Capture:
                 "presented": hud.get("presented"),
                 "overlay_text": hud.get("overlay_text"),
                 "hud_namer": _ascii(type(namer).__name__) if namer is not None else "none",
-                "overlay_channel_label": _label_elision(namer, [name]),
-                "overlay_shows_name": bool(name in hud_shown_text(namer)),
+                # Both strings are measured for clipping: the id state 5 reads back and the
+                # name the row actually paints, which ruling 10.46 made different things.
+                "overlay_channel_label": _label_elision(namer, [name, shown]),
+                "overlay_shown_text": _ascii(shown),
+                "overlay_shows_name": bool(name in shown or name == hud_channel_id(namer)),
                 "switch_error": _ascii(tab.switch_error())}}
             self.shot("06_channel_%s" % name, self.host(), "widget",
                       "channel %s" % name, entry["state"], record=entry)

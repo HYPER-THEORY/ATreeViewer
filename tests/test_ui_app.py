@@ -854,6 +854,18 @@ _MENU_ATTRS = {"channel": "channel_menu", "backend": "backend_menu",
                "color": "color_menu", "layers": "layers_menu"}
 
 
+def entry_id(action) -> str:
+    """The controller id one menu entry switches, however its text is spelled.
+
+    Ruling 10.46 title-cases what a person reads, so ``str(action.text())`` is no longer the id
+    a submenu was built from: the entries carry it in ``setData`` and the label is display only.
+    The text stays as the fallback, because a group whose controller already reports the name it
+    shows (the debug layers) needs no data, and an entry without either is the bug worth naming.
+    """
+    data = action.data()
+    return str(data) if data is not None else str(action.text())
+
+
 def layers_state_map(session) -> dict:
     """The controller's own on/off answer for every layer it offers (section 10.2).
 
@@ -1771,7 +1783,7 @@ class TestRealAssetLaunch(unittest.TestCase):
         else:
             target = next((name for name in names if name != current), names[0])
         action = next((item for item in menu.actions()
-                       if str(item.text()) == target), None)
+                       if entry_id(item) == target), None)
         self.assertIsNotNone(action,
                              "%s: menu %r lacks the controller entry %r (%r)"
                              % (key, [str(a.text()) for a in menu.actions()],
@@ -1826,7 +1838,7 @@ class TestRealAssetLaunch(unittest.TestCase):
                                    % (key, refreshed))
                 return
             second_action = next((item for item in menu.actions()
-                                  if str(item.text()) == second), None)
+                                  if entry_id(item) == second), None)
             self.assertIsNotNone(second_action,
                                  "%s: %r is not a menu action (%r)"
                                  % (key, second, [str(a.text()) for a in menu.actions()]))
@@ -4370,7 +4382,7 @@ def _child_menu_evidence(window, tab, qt) -> None:
         action = None
         if menu is not None and target:
             action = next((item for item in menu.actions()
-                           if str(item.text()) == target), None)
+                           if entry_id(item) == target), None)
         print("menu_%s entries=%i target=%s action=%s checked=%s"
               % (key, len(entries), target or "none", action is not None,
                  ",".join(checked_before) or "none"))
@@ -4420,7 +4432,7 @@ def _child_layers_multi(window, qt, after, first_target) -> None:
         print("layers_multi skip=no_second checked=%s count=%i"
               % (",".join(checked) or "none", len(checked)))
         return
-    action = next((item for item in menu.actions() if str(item.text()) == second), None)
+    action = next((item for item in menu.actions() if entry_id(item) == second), None)
     print("layers_multi second=%s action=%s checked=%s"
           % (second, action is not None,
              ",".join(sorted(n for n, on in entries.items() if on)) or "none"))

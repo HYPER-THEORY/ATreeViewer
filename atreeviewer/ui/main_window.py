@@ -48,8 +48,19 @@ from .facade import (
 )
 from .hierarchy_outline import EXPAND_DEPTH, HierarchyOutlineTab
 from .material_editor import MaterialEditorTab
-from . import status_text
+from . import status_text, theme
 from .viewport_tab import ViewportTab
+
+
+def _label(text: str) -> str:
+    """The Title Case form of a menu bar string, from the one rule in :mod:`.theme`.
+
+    Item 2 of the label ruling: what a person reads is capitalized, and what the app routes on
+    is not.  Every call here passes display text; the layout mode, the channel name and the
+    cluster id travel on the action as data, so the shell's spelling is untouched.
+    """
+    return theme.title_case(text)
+
 
 #: File extensions accepted by the drop target and the load dialog.
 SUPPORTED_SUFFIXES = (".atree",)
@@ -154,20 +165,20 @@ class MainWindow(QMainWindow):
             "Open an .atree file, or drop one anywhere on this window")
         self.action_load.triggered.connect(self._on_load_clicked)
 
-        self.action_reload = QAction("Reload current", self)
+        self.action_reload = QAction(_label("reload current"), self)
         self.action_reload.setShortcut(QKeySequence("Ctrl+R"))
         self.action_reload.triggered.connect(self._on_reload_clicked)
 
         # Requirement 6 puts the common functions in the menu bar, and an export is a
         # file operation, so it lives beside the load rather than in the Render menu
         # (which holds switches that change what is drawn, not what leaves the app).
-        self.action_save_image = QAction("Save render image...", self)
+        self.action_save_image = QAction(_label("save render image..."), self)
         self.action_save_image.setShortcut(QKeySequence("Ctrl+Shift+S"))
         self.action_save_image.setToolTip(
             "Write the viewport's current frame to a PNG file")
         self.action_save_image.triggered.connect(self._on_save_image)
 
-        self.action_close_tab = QAction("Close active tab", self)
+        self.action_close_tab = QAction(_label("close active tab"), self)
         self.action_close_tab.setShortcut(QKeySequence("Ctrl+W"))
         self.action_close_tab.triggered.connect(self._on_close_active_tab)
 
@@ -189,7 +200,7 @@ class MainWindow(QMainWindow):
         if first is not None:
             first.setChecked(True)
 
-        self.action_reset_layout = QAction("Reset layout", self)
+        self.action_reset_layout = QAction(_label("reset layout"), self)
         self.action_reset_layout.triggered.connect(self._on_reset_layout)
 
         # Outliner commands (ruling 10.42).  Every one of these is the same method the panel's
@@ -197,53 +208,53 @@ class MainWindow(QMainWindow):
         # toolbar cannot drift into three slightly different behaviours.  The shortcuts are all
         # Ctrl-modified: a bare letter is what a person types into the search field, and a
         # window-wide shortcut would be the one thing standing between them and the letter F.
-        self.action_outline_find = QAction("Find in the outliner", self)
+        self.action_outline_find = QAction(_label("find in the outliner"), self)
         self.action_outline_find.setShortcut(QKeySequence("Ctrl+F"))
         self.action_outline_find.triggered.connect(self._on_outline_find)
 
-        self.action_outline_focus = QAction("Focus the outliner", self)
+        self.action_outline_focus = QAction(_label("focus the outliner"), self)
         self.action_outline_focus.setShortcut(QKeySequence("Ctrl+Alt+H"))
         self.action_outline_focus.triggered.connect(lambda: self.focus_outline())
 
-        self.action_outline_draw = QAction("Draw the selection", self)
+        self.action_outline_draw = QAction(_label("draw the selection"), self)
         self.action_outline_draw.setShortcut(QKeySequence("Ctrl+D"))
         self.action_outline_draw.setToolTip(
             "put the selected rows on the frame (Space on the current row does the same)")
         self.action_outline_draw.triggered.connect(
             lambda: self._outline_command("draw_selection"))
 
-        self.action_outline_undraw = QAction("Undraw the selection", self)
+        self.action_outline_undraw = QAction(_label("undraw the selection"), self)
         self.action_outline_undraw.setShortcut(QKeySequence("Ctrl+Shift+D"))
         self.action_outline_undraw.triggered.connect(
             lambda: self._outline_command("undraw_selection"))
 
-        self.action_outline_all = QAction("Draw every root", self)
+        self.action_outline_all = QAction(_label("draw every root"), self)
         self.action_outline_all.setShortcut(QKeySequence("Ctrl+Alt+D"))
         self.action_outline_all.setToolTip(
             "one row per root: the session picks the level, the whole asset is on the frame")
         self.action_outline_all.triggered.connect(
             lambda: self._outline_command("draw_everything"))
 
-        self.action_outline_clear = QAction("Clear the frame", self)
+        self.action_outline_clear = QAction(_label("clear the frame"), self)
         self.action_outline_clear.setShortcut(QKeySequence("Ctrl+Alt+X"))
         self.action_outline_clear.setToolTip("draw nothing; the selection stays where it is")
         self.action_outline_clear.triggered.connect(
             lambda: self._outline_command("clear_frame"))
 
-        self.action_outline_locate = QAction("Fly to the selection", self)
+        self.action_outline_locate = QAction(_label("fly to the selection"), self)
         self.action_outline_locate.setShortcut(QKeySequence("Ctrl+Alt+F"))
         self.action_outline_locate.triggered.connect(
             lambda: self._outline_command("locate_selection"))
 
-        self.action_outline_open = QAction("Open every branch", self)
+        self.action_outline_open = QAction(_label("open every branch"), self)
         self.action_outline_open.triggered.connect(
             lambda: self._outline_command("open_every_branch"))
 
-        self.action_outline_close = QAction("Close every branch", self)
+        self.action_outline_close = QAction(_label("close every branch"), self)
         self.action_outline_close.triggered.connect(
             lambda: self._outline_command("close_every_branch"))
 
-        self.action_outline_default = QAction("Fold to %d deep" % EXPAND_DEPTH, self)
+        self.action_outline_default = QAction(_label("fold to %d deep" % EXPAND_DEPTH), self)
         self.action_outline_default.triggered.connect(
             lambda: self._outline_command("expand_default"))
 
@@ -290,15 +301,15 @@ class MainWindow(QMainWindow):
             layout_menu.addAction(self.action_layouts[mode])
 
         self.render_menu = bar.addMenu("Render")
-        self.action_fit_view = QAction("Fit view", self)
+        self.action_fit_view = QAction(_label("fit view"), self)
         self.action_fit_view.setShortcut(QKeySequence("F"))
         self.action_fit_view.triggered.connect(self._on_fit_view)
         self.render_menu.addAction(self.action_fit_view)
-        self.channel_menu = self.render_menu.addMenu("Channel")
-        self.backend_menu = self.render_menu.addMenu("Voxel backend")
-        self.color_menu = self.render_menu.addMenu("Vertex color")
-        self.layers_menu = self.render_menu.addMenu("Debug layers")
-        self.action_continuous = QAction("Stop rendering when still", self)
+        self.channel_menu = self.render_menu.addMenu(_label("channel"))
+        self.backend_menu = self.render_menu.addMenu(_label("voxel backend"))
+        self.color_menu = self.render_menu.addMenu(_label("vertex color"))
+        self.layers_menu = self.render_menu.addMenu(_label("debug layers"))
+        self.action_continuous = QAction(_label("stop rendering when still"), self)
         self.action_continuous.setCheckable(True)
         self.action_continuous.setChecked(True)
         self.action_continuous.triggered.connect(self._on_idle_stop)
@@ -311,7 +322,7 @@ class MainWindow(QMainWindow):
 
         tab_menu = bar.addMenu("Tabs")
         for kind in ("hierarchy", "viewport", "material"):
-            action = QAction("New {0}".format(kind), self)
+            action = QAction(_label("new {0}".format(kind)), self)
             action.triggered.connect(
                 lambda _checked=False, k=kind: self.add_tab(k, TAB_KINDS[k][1]))
             tab_menu.addAction(action)
@@ -430,7 +441,7 @@ class MainWindow(QMainWindow):
                           ("layers", self.layers_menu)):
             menu.clear()
             if tab is None:
-                menu.addAction("(no viewport)").setEnabled(False)
+                menu.addAction(_label("(no viewport)")).setEnabled(False)
                 unavailable[key] = "viewport"
                 continue
             names, current, state = self._render_options(key, tab)
@@ -439,19 +450,23 @@ class MainWindow(QMainWindow):
                 # nothing: an empty menu cannot be told apart from a broken one
                 # by a person, and a test must be able to tell "the controller
                 # exposes no such accessor" from "the menu was never built".
-                menu.addAction("(not offered by controller)").setEnabled(False)
+                menu.addAction(_label("(not offered by controller)")).setEnabled(False)
                 unavailable[key] = "controller"
                 continue
             for name in names:
-                text = str(name)
-                action = QAction(text, menu)
+                # ``name`` is the controller's own id (``vertex_normal``, ``compute``,
+                # ``bvh_box``).  It goes on the action as data and only the text is Title
+                # Cased, so the switch still routes on the underscored spelling and
+                # :meth:`render_menu_state` keeps reporting ids rather than labels.
+                action = QAction(theme.option_label(name), menu)
+                action.setData(str(name))
                 action.setCheckable(True)
                 if key == "layers":
-                    action.setChecked(bool(state.get(text, False)))
+                    action.setChecked(bool(state.get(str(name), False)))
                 else:
-                    action.setChecked(text == str(current))
+                    action.setChecked(str(name) == str(current))
                 action.triggered.connect(
-                    lambda _checked=False, key=key, name=text:
+                    lambda _checked=False, key=key, name=str(name):
                     self._apply_render_option(key, name))
                 menu.addAction(action)
             groups[key] = list(menu.actions())
@@ -494,7 +509,8 @@ class MainWindow(QMainWindow):
         """
         out: Dict[str, Any] = {}
         for key, actions in self._render_actions.items():
-            out[key] = {str(action.text()): bool(action.isChecked())
+            out[key] = {str(action.data() if action.data() is not None
+                                else action.text()): bool(action.isChecked())
                         for action in actions}
         for key in ("channel", "backend", "color", "layers"):
             out.setdefault(key, {})
@@ -1646,12 +1662,13 @@ def _first_supported_file(event, existence_check: bool = True) -> str:
 
 
 def _layout_label(mode: str) -> str:
-    return {
+    """The Layout menu's text for one mode.  ``mode`` itself stays the routing value."""
+    return _label({
         "tabs": "Tabs",
-        "split_h": "Split horizontal",
-        "split_v": "Split vertical",
+        "split_h": "split horizontal",
+        "split_v": "split vertical",
         "grid": "Grid",
-    }.get(mode, ascii_slug(mode, mode))
+    }.get(mode, ascii_slug(mode, mode)))
 
 
 def _menu_items(names: Any) -> List[str]:

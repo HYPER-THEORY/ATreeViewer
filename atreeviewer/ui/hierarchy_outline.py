@@ -129,7 +129,21 @@ MODE_LOCATE = "locate"
 CAP_PRESETS = (64, MAX_SELECT_DEFAULT, 1024, 4096)
 #: The entry the representation chooser takes in the row's menu.  A submenu added without a
 #: title is an empty row in the parent, which reads as a broken menu rather than as a choice.
-REPRESENTATION_MENU_TITLE = "representation"
+#: Title Cased like every other label the user reads (item 2 of the label ruling); the value
+#: the shell and the tests route on is the cluster id, carried in ``QAction.setData``.
+REPRESENTATION_MENU_TITLE = "Representation"
+
+
+def label(text: str) -> str:
+    """The Title Case form of a label this module shows a person.
+
+    One call site per string and one rule in :func:`atreeviewer.ui.theme.title_case`, so the
+    capitalization can change in a sentence rather than in forty menu entries.  Nothing here
+    renames a value: mip numbers, cluster ids, cap numbers and mode names are handed to the
+    wiring separately, which is why ``filter``/``locate`` stay lower case in the model.
+    """
+    return theme.title_case(text)
+
 
 #: Roles the delegate reads.  DisplayRole and ToolTipRole stay real so a test, an
 #: accessibility client and a screen reader all get the row's text without painting.
@@ -1028,12 +1042,15 @@ class HierarchyOutlineDelegate(QStyledItemDelegate):
         if model.children_of(row) or model.all_children_of(row):
             box = zones["branch"].adjusted(2, 3, -2, -3)
             if box.width() >= 5 and box.height() >= 3:
+                # The row's secondary ink, and never the accent: a selected row is *filled* with
+                # the accent (10.42), so an accent triangle was invisible on exactly the row the
+                # user had just picked -- the control that folds the branch vanished on selection
+                # (CONTRACT.md 10.47).
+                mark = palette["fg_on_accent"] if selected else palette["fg_dim"]
                 if opened:
-                    icons.paint_arrow(painter, box, palette["accent"] if selected
-                                      else palette["fg_dim"])
+                    icons.paint_arrow(painter, box, mark)
                 else:
-                    icons.paint_right_arrow(painter, box, palette["accent"] if selected
-                                            else palette["fg_dim"])
+                    icons.paint_right_arrow(painter, box, mark)
         # The draw toggle.  Bright or dim is *not* what it encodes -- an undrawn row is the
         # normal case now and reads at full strength -- only the glyph changes.
         eye = zones["eye"]
@@ -1476,6 +1493,20 @@ class HierarchyOutline(QTreeView):
                     len(applied), len(wanted), ceiling))
         return len(applied)
 
+    def band_rows(self, row: int, mip: Optional[int] = None) -> Tuple[int, List[int]]:
+        """The mip band a subtree pick takes, as ``(mip, rows)``.
+
+        Split out of :meth:`select_subtree` because the menu now asks for two things with it --
+        the selection and the frame -- and both have to land on the same band rather than on two
+        answers that happen to agree.
+        """
+        if not 0 <= row < self._model.rows:
+            return (-1, [])
+        if mip is None:
+            return self._model.best_subtree_mip(row, self._max_select)
+        used = int(mip)
+        return (used, list(self._model.mip_band(row, used)))
+
     def select_subtree(self, row: int, mip: Optional[int] = None) -> Dict[str, Any]:
         """Alt+click / Ctrl+Insert / menu: pick one mip band of a subtree.
 
@@ -1486,11 +1517,7 @@ class HierarchyOutline(QTreeView):
         """
         if not 0 <= row < self._model.rows:
             return {"mip": -1, "rows": 0, "total": 0, "nodes": []}
-        if mip is None:
-            mip, band = self._model.best_subtree_mip(row, self._max_select)
-        else:
-            mip = int(mip)
-            band = self._model.mip_band(row, mip)
+        mip, band = self.band_rows(row, mip)
         capped = band[:self._max_select]
         applied = self.set_selected_rows(capped)
         self.status_message.emit(
@@ -1499,6 +1526,24 @@ class HierarchyOutline(QTreeView):
         return {"mip": mip, "rows": len(applied),
                 "total": self._model.subtree_size_of(row),
                 "nodes": [self._model.node_at(r) for r in applied]}
+
+    def draw_subtree(self, row: int, mip: Optional[int] = None) -> Dict[str, Any]:
+        """``Draw Mip N`` / ``Draw Subtree``: select one band of a subtree and put it on the frame.
+
+        The entry used to be called ``select``, and that was the truth of it -- it moved the
+        selection and nothing else, so a menu whose six rows all said "select" looked like it had
+        done nothing at all to the picture.  It is the draw verb now, which is what the band list
+        in this menu is for: choose the level, get it on the frame.  The selection still moves
+        with it, because the count in the status line, ``Fly to the Selection`` and the draw
+        buttons all read the selection, and a band nobody can see they have is a worse answer than
+        one they can.
+        """
+        used, band = self.band_rows(row, mip)
+        picked = self.select_subtree(row, used if used >= 0 else None)
+        if not band:
+            return picked
+        picked["draw"] = self._draw_action("draw", band[:self._max_select], False)
+        return picked
 
     # ---------------------------------------------------------------- draw set
     def toggle_draw(self, rows: Sequence[int], subtree: bool = False) -> Dict[str, Any]:
@@ -1767,14 +1812,19 @@ class HierarchyOutline(QTreeView):
         menu = QMenu(REPRESENTATION_MENU_TITLE, self)
         menu.setObjectName("outlineRepMenu")
         if not rows:
-            action = menu.addAction("node {0}: no representation reported".format(node))
+            # A report, not a command: ruling 10.46 title-cases the words a person can pick, and
+            # this disabled line quotes what the session answered instead.
+            action = menu.addAction(
+                "node {0}: no representation reported".format(node))
             action.setEnabled(False)
         current = self._model.representation_ref(row)
         for rep in rows:
             cluster = int(rep.get("cluster", -1)) if isinstance(rep, dict) else -1
-            label = str(rep.get("label") or "%s %s" % (rep.get("kind", "?"), cluster)) \
+            label_text = str(rep.get("label") or "%s %s" % (rep.get("kind", "?"), cluster)) \
                 if isinstance(rep, dict) else str(rep)
-            action = menu.addAction(label)
+            # The label is display text; the cluster id in ``setData`` is what the choice is
+            # routed on, so the underscored form the session reports can be read as a name.
+            action = menu.addAction(theme.option_label(label_text))
             action.setData(cluster)
             action.setCheckable(True)
             action.setChecked(cluster == current)
@@ -1782,7 +1832,7 @@ class HierarchyOutline(QTreeView):
                 lambda _checked=False, ref=cluster, target=row:
                 self._on_choice(target, ref))
         if len(rows) > 1:
-            default = menu.addAction("controller default")
+            default = menu.addAction(label("controller default"))
             default.triggered.connect(
                 lambda _checked=False, target=row: self._on_choice(target, None))
         return menu
@@ -1802,53 +1852,54 @@ class HierarchyOutline(QTreeView):
         menu.setObjectName("outlineMenu")
         node = self._model.node_at(row) if 0 <= row < self._model.rows else -1
         if node < 0:
-            action = menu.addAction("no node under the cursor")
+            action = menu.addAction(label("no node under the cursor"))
             action.setEnabled(False)
             return menu
         if self._model.is_drawn(row):
-            menu.addAction("undraw this node", lambda: self.set_draw([row], False))
-            menu.addAction("flip this node", lambda: self.toggle_draw([row]))
+            menu.addAction(label("undraw this node"), lambda: self.set_draw([row], False))
+            menu.addAction(label("flip this node"), lambda: self.toggle_draw([row]))
         else:
-            menu.addAction("draw this node", lambda: self.set_draw([row], True))
-            menu.addAction("flip this node", lambda: self.toggle_draw([row]))
+            menu.addAction(label("draw this node"), lambda: self.set_draw([row], True))
+            menu.addAction(label("flip this node"), lambda: self.toggle_draw([row]))
         if self._model.all_children_of(row):
             if self._model.is_drawn(row):
-                menu.addAction("undraw this branch",
+                menu.addAction(label("undraw this branch"),
                                lambda: self.set_draw([row], False, subtree=True))
             else:
-                menu.addAction("draw this branch",
+                menu.addAction(label("draw this branch"),
                                lambda: self.set_draw([row], True, subtree=True))
         menu.addSeparator()
         menu.addMenu(self.build_representation_menu(row))
-        menu.addAction("clear the frame", self.clear_frame)
+        menu.addAction(label("clear the frame"), self.clear_frame)
         menu.addSeparator()
-        menu.addAction("fly to this node",
+        menu.addAction(label("fly to this node"),
                        lambda: self.request_focus([row], reason="menu"))
         if self.selected_rows():
-            menu.addAction("fly to the selection", lambda: self.fly_selection("menu"))
-        menu.addAction("locate this row", lambda: self.focus_row(row, reason="menu"))
+            menu.addAction(label("fly to the selection"), lambda: self.fly_selection("menu"))
+        menu.addAction(label("locate this row"), lambda: self.focus_row(row, reason="menu"))
         menu.addSeparator()
-        # Every band of this subtree, with its count, which is what makes "select the subtree"
+        # Every band of this subtree, with its count, which is what makes "draw the subtree"
         # something a user can decide instead of discover.  Mip 0 is listed: the leaves are the
         # band a user usually means, and 1181 of them against a ceiling of 256 is what explains
         # the 149 two entries further down.  A band that cannot fit is shown and disabled --
         # taking its first 256 rows in row order would be a truncation nobody asked for.
         profile = self._model.subtree_mips(row)
         for mip, count in profile:
-            label = "select mip {0} ({1} node{2})".format(
-                mip, count, "" if count == 1 else "s")
+            text = label("draw mip {0} ({1} node{2})".format(
+                mip, count, "" if count == 1 else "s"))
             if count > self._max_select:
-                label += " - over the ceiling of {0}".format(self._max_select)
-            action = menu.addAction(label)
+                text += " " + label("- over the ceiling of {0}".format(self._max_select))
+            action = menu.addAction(text)
             action.setEnabled(count <= self._max_select)
+            action.setData(mip)
             action.triggered.connect(
                 lambda _checked=False, target=row, at_mip=mip:
-                self.select_subtree(target, at_mip))
+                self.draw_subtree(target, at_mip))
         if profile:
-            menu.addAction("select subtree (best mip)",
-                           lambda: self.select_subtree(row))
+            menu.addAction(label("draw subtree (best mip)"),
+                           lambda: self.draw_subtree(row))
         menu.addSeparator()
-        menu.addAction("copy node id", lambda: self._copy_node(node))
+        menu.addAction(label("copy node id"), lambda: self._copy_node(node))
         return menu
 
     def context_menu(self, row: int, at) -> QMenu:
@@ -1942,14 +1993,14 @@ class HierarchyOutlineTab(QWidget):
         self.search.textChanged.connect(self._on_search)
         self.search.returnPressed.connect(self._on_search_enter)
         search_row.addWidget(self.search, 1)
-        self.mode_button = QPushButton("filter", bar)
+        self.mode_button = QPushButton(label(MODE_FILTER), bar)
         self.mode_button.setObjectName("hierarchyMode")
         self.mode_button.setCheckable(True)
         self.mode_button.setToolTip(
             "filter: hide what does not match.  locate: keep the tree and walk matches")
         self.mode_button.toggled.connect(self._on_mode)
         search_row.addWidget(self.mode_button)
-        self.next_button = QPushButton("next", bar)
+        self.next_button = QPushButton(label("next"), bar)
         self.next_button.setObjectName("hierarchyNext")
         self.next_button.setToolTip("jump to the next match")
         self.next_button.clicked.connect(lambda: self.view.locate_next(False))
@@ -2011,7 +2062,8 @@ class HierarchyOutlineTab(QWidget):
 
     # ------------------------------------------------------------------ build
     def _button(self, text: str, tip: str, parent: QWidget) -> QPushButton:
-        button = QPushButton(text, parent)
+        """One toolbar verb: the label is Title Case, ``text`` is the command's own name."""
+        button = QPushButton(label(text), parent)
         button.setToolTip(tip)
         button.setProperty("role", "outline")
         return button
@@ -2024,14 +2076,17 @@ class HierarchyOutlineTab(QWidget):
         """
         menu = QMenu(parent)
         menu.setObjectName("hierarchyMoreMenu")
-        menu.addAction("open every branch", self.open_every_branch)
-        menu.addAction("close every branch", self.close_every_branch)
-        menu.addAction("%d deep (default)" % EXPAND_DEPTH, self.expand_default)
+        menu.addAction(label("open every branch"), self.open_every_branch)
+        menu.addAction(label("close every branch"), self.close_every_branch)
+        menu.addAction(label("%d deep (default)" % EXPAND_DEPTH), self.expand_default)
         menu.addSeparator()
-        menu.addAction("locate the selection", self.locate_selection)
+        menu.addAction(label("locate the selection"), self.locate_selection)
         menu.addSeparator()
         for value in CAP_PRESETS:
-            action = menu.addAction("cap: %d rows" % value)
+            action = menu.addAction(label("cap: %d rows" % value))
+            # The number travels on the action, so the tick below survives a rename of the text
+            # and a label rule that puts a comma in ``4096 rows``.
+            action.setData(value)
             action.setCheckable(True)
             action.setChecked(value == self._cap)
             action.triggered.connect(
@@ -2048,7 +2103,7 @@ class HierarchyOutlineTab(QWidget):
         self._cap = self.view.set_max_select(value)
         for action in self.more_button.menu().actions():
             if action.isCheckable():
-                action.setChecked(action.text() == "cap: %d rows" % self._cap)
+                action.setChecked(action.data() == self._cap)
         self._update_counts(self.view.stats())
         return self._cap
 
@@ -2168,7 +2223,7 @@ class HierarchyOutlineTab(QWidget):
         # neighbour from "find" to "next" on the same click, so the button you had just
         # pressed renamed the button you had not, and neither word described what pressing
         # the second one would do.
-        self.mode_button.setText(MODE_LOCATE if checked else MODE_FILTER)
+        self.mode_button.setText(label(MODE_LOCATE if checked else MODE_FILTER))
         self.view.set_filter(self.search.text(), self._mode())
         self._update_counts(self.view.stats())
 

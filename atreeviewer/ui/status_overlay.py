@@ -47,19 +47,20 @@ _BOX_INSET = 4
 #: Width of the strip reserved on the right of a control for its drop-down indicator.
 ARROW_RESERVE = 16
 
-#: Minimum pixel height every row of the control stack shares.  The channel,
-#: backend and debug-layers widgets sit side by side in the same column, so a
-#: pixel-per-row mismatch is what makes the corner look uneven.  22 px is the
-#: sizeHint of a Consolas-9 combo plus the 1 px border the sheet adds, pinned
-#: here so a change to the font fallback cannot silently reflow the stack.
-CONTROL_HEIGHT = 22
+#: Pixel height every row of the control stack shares, as a *fixed* height.
+#: 24 px is what a Consolas-9 combo measures here once the sheet's border and padding are
+#: counted (measured on this tree: both combos come out 24 px tall while the self-painted
+#: tool button, which only had this number as a *minimum*, settled at 22).  A minimum lets
+#: each widget class answer the question for itself, which is how the stack grew two rows of
+#: one height and one of another; pinning the number removes the question.
+CONTROL_HEIGHT = 24
 
 #: Widget-relative column where every row of the control stack starts its
-#: label.  ``QStyleSheetStyle`` does not delegate ``QToolButton`` icon spacing,
-#: so a native tool button parks its text near column 32 while the combo's
-#: ``CE_ComboBoxLabel`` puts the dropdown's text near column 5.  The
-#: :class:`_HudMenuButton` below paints its own label at this column, which is
-#: the same column the two combos already use, so the three rows line up.
+#: label.  ``QStyleSheetStyle`` does not delegate ``QToolButton`` icon spacing, so a native
+#: tool button parks its text near column 32 while the combo's ``CE_ComboBoxLabel`` puts the
+#: dropdown's text near column 5.  Every row of the stack now goes through
+#: :func:`_paint_hud_row`, which places the label at this column and nothing else places it,
+#: so the three rows agree by construction instead of by a measured correction factor.
 CONTROL_TEXT_COLUMN = 5
 
 #: How far left of the card the frame-time row's exclusion band reaches, in
@@ -428,30 +429,34 @@ class OverlayControls(QWidget):
         self.channel_combo = _make_combo("visualization channel", self)
         self._on_layer = None
         self.layers_button = _HudMenuButton(self)
-        self.layers_button.setText("debug layers")
+        # Item 2 of the label ruling: what a person reads is capitalized.  The layer *ids*
+        # the controller answers with stay exactly as they arrive (``set_layers`` carries them
+        # as action data), so this is the row's name, not a renamed switch.
+        self.layers_button.setText(theme.title_case("debug layers"))
         self.layers_button.setFont(mono)
         self.layers_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.layers_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.layers_menu = QMenu(self.layers_button)
         self.layers_button.setMenu(self.layers_menu)
 
-        # One height so the three rows line up. ``_make_combo`` already pins
-        # the combo minimum height; the tool button needs the same number or
-        # it reads two pixels shorter next to its neighbours.
+        # One height so the three rows line up, and it has to be the *same* call on all
+        # three: with only a minimum, the two combos answered 24 px from the sheet and the
+        # self-painted button answered 22 px, which is the uneven corner this pins out.
         for widget in (self.backend_combo, self.channel_combo,
                        self.layers_button):
-            widget.setMinimumHeight(CONTROL_HEIGHT)
+            widget.setFixedHeight(CONTROL_HEIGHT)
             row.addWidget(widget)
 
-        # The drop-down strip is styled on purpose.  With only the outer rules Qt paints
-        # its native indicator: a light grey box with a black blob for the combo arrow, and
-        # on the tool button an arrow sitting on top of the last character of the label.
-        # Both showed up in the state 05 screenshot.  The strip keeps a reservation of its
-        # own so nothing overlaps, and the arrow inside it is drawn by
-        # atreeviewer/ui/icons.py:ThemedComboBox.  The transparent-border triangle that
-        # used to sit here painted a filled 8x5 black rectangle instead of a triangle
-        # (CONTRACT.md 10.32), and the accent is the one theme color that reads on the
-        # overlay's black panel.
+        # The sheet still owns what the shared painter cannot reach: the popups (the combo
+        # view, the layer menu) and the width hint the layout gives each row.  It no longer
+        # owns the row's chrome.  Both combos and the button now paint their frame, label and
+        # drop-down strip through :func:`_paint_hud_row`, because as long as two of the three
+        # rows asked ``QStyleSheetStyle`` for a frame and one drew its own, the rows could not
+        # agree -- the sheet's ``QComboBox:focus { border: 2px }`` alone made a focused row two
+        # pixels wider than its neighbours, and the separator rule landed on column 213 for a
+        # combo against 215 for the button.  The arrow inside the strip is drawn by
+        # atreeviewer/ui/icons.py:paint_arrow (10.32: no asset, no QSS triangle -- the
+        # transparent-border trick painted a filled 8x5 black rectangle, state 05).
         palette = theme.PALETTE
         self.setStyleSheet(
             "OverlayControls {{ background: transparent; border: none; }}"
@@ -486,6 +491,15 @@ class OverlayControls(QWidget):
 
     def _fill(self, combo: QComboBox, names: Sequence[str], current: str,
               empty_tip: str) -> None:
+        """Populate one row: the reader sees Title Case, the app routes on the id.
+
+        Item 2 of the label ruling and the reason both halves are kept in the same call.  The
+        display string is ``vertex_normal`` written the way a menu should read it
+        (``Vertex Normal``, from :func:`atreeviewer.ui.theme.option_label`); the value that
+        reaches the controller is the id untouched, carried as the item's data.  Every readback
+        below goes through that data, so nothing in the app can pick up the display spelling by
+        accident -- ``values()`` and ``backend()`` still answer what the controller answered.
+        """
         self._refreshing = True
         try:
             combo.blockSignals(True)
@@ -496,9 +510,12 @@ class OverlayControls(QWidget):
                 combo.setEnabled(False)
                 combo.setToolTip(empty_tip)
             else:
-                combo.addItems(items)
+                for name in items:
+                    combo.addItem(theme.option_label(name), name)
                 combo.setEnabled(True)
-                index = combo.findText(str(current))
+                index = combo.findData(str(current))
+                if index < 0:
+                    index = combo.findText(str(current))
                 combo.setCurrentIndex(index if index >= 0 else 0)
                 combo.setToolTip(combo.currentText())
             combo.blockSignals(False)
@@ -513,7 +530,8 @@ class OverlayControls(QWidget):
             self.layers_menu.clear()
             self._layers = [str(name) for name in names or ()]
             for name in self._layers:
-                action = self.layers_menu.addAction(name)
+                action = self.layers_menu.addAction(theme.option_label(name))
+                action.setData(name)
                 action.setCheckable(True)
                 action.setChecked(bool(state.get(name, False)))
                 action.toggled.connect(
@@ -540,35 +558,60 @@ class OverlayControls(QWidget):
 
     # ----------------------------------------------------------------- getters
     def backend(self) -> str:
-        return self.backend_combo.currentText() if self.backend_combo.isEnabled() else ""
+        return _item_value(self.backend_combo)
 
     def channel(self) -> str:
-        return self.channel_combo.currentText() if self.channel_combo.isEnabled() else ""
+        return _item_value(self.channel_combo)
 
     def layer_names(self) -> List[str]:
         return list(self._layers)
 
     def layer_state(self) -> Dict[str, bool]:
+        """On/off per layer id -- the id the controller used, never the display label."""
         out: Dict[str, bool] = {}
         for action in self.layers_menu.actions():
-            out[str(action.text())] = bool(action.isChecked())
+            data = action.data()
+            out[str(data if data is not None else action.text())] = bool(action.isChecked())
         return out
 
     def values(self) -> Dict[str, Any]:
         return {
             "backend": self.backend(),
-            "backends": [self.backend_combo.itemText(i)
-                         for i in range(self.backend_combo.count())],
+            "backends": _item_values(self.backend_combo),
             "channel": self.channel(),
-            "channels": [self.channel_combo.itemText(i)
-                         for i in range(self.channel_combo.count())],
+            "channels": _item_values(self.channel_combo),
             "layers": self.layer_state(),
             "layer_names": self.layer_names(),
         }
 
 
+def _item_value(combo: QComboBox) -> str:
+    """The id ``combo`` currently selects, or ``""`` when the row is disabled.
+
+    ``itemData`` first, ``itemText`` as the fallback: a row that was filled before this
+    existed, and the ``-`` placeholder of a controller with nothing to offer, both carry no
+    data, and an empty answer is what the callers already treat as "no choice made".
+    """
+    if not combo.isEnabled():
+        return ""
+    index = combo.currentIndex()
+    data = combo.itemData(index)
+    if data is None:
+        return str(combo.currentText() or "")
+    return str(data)
+
+
+def _item_values(combo: QComboBox) -> List[str]:
+    """Every id ``combo`` offers, in the order it offers them."""
+    out: List[str] = []
+    for index in range(combo.count()):
+        data = combo.itemData(index)
+        out.append(str(data if data is not None else combo.itemText(index)))
+    return out
+
+
 def _make_combo(tip: str, parent: QWidget) -> QComboBox:
-    combo = icons.make_combo(parent)
+    combo = HudComboBox(parent)
     combo.setObjectName("overlayCombo")
     combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
     combo.setToolTip(tip)
@@ -579,6 +622,100 @@ def _make_combo(tip: str, parent: QWidget) -> QComboBox:
     return combo
 
 
+def _row_text(widget: QWidget) -> str:
+    """What ``widget`` prints as its own label: a combo's current item, a button's text."""
+    if isinstance(widget, QComboBox):
+        return str(widget.currentText() or "")
+    return str(widget.text() or "")
+
+
+def _paint_hud_row(widget: QWidget) -> None:
+    """Paint one row of the corner control stack: frame, label, separator, arrow.
+
+    The three rows of :class:`OverlayControls` are one widget in appearance or they are not one
+    stack, and two sources of chrome cannot be argued into pixel agreement.  Measured on this
+    tree while only the button drew itself: the two combos came out 24 px tall against the
+    button's 22, their separator rule sat on column 213 against the button's 215, and the
+    committed sheet's ``QComboBox:focus { border: 2px }`` widened a focused row by a pixel on
+    every side while neither neighbour moved.  All three rows now come through here, so the
+    geometry is a property of this function rather than of whichever style a widget class uses.
+
+    The label's origin carries two corrections, which is what the button used to do alone and is
+    now what every row does:
+
+    * ``leftBearing(text[0])`` -- where the first glyph's ink starts relative to the pen, so a
+      change of wording (``Auto`` for one row, ``Subsurface Color`` for the next) cannot slide
+      this row's first pixel one column sideways.
+    * ``+2`` -- the residual gap between ``QPainter.drawText`` and the ink this font actually
+      lays down.  Measured on the corner: with only the bearing subtracted the first pixel lands
+      on column 7 while :data:`CONTROL_TEXT_COLUMN` asks for 5, visible as a broken left edge.
+    """
+    painter = QPainter(widget)
+    palette = theme.PALETTE
+    enabled = widget.isEnabled()
+    ink = QColor(theme.ACCENT if enabled else palette["disable"])
+    # Focus is a color here, never a thicker frame: an extra pixel column is exactly the
+    # misalignment this routine exists to remove, while the same rectangle drawn dimmer still
+    # says where the keyboard is.  ``accent_dim`` is #00b37d against the accent's #00e5a0.
+    frame = QColor(palette["disable"] if not enabled else (
+        palette["accent_dim"] if widget.hasFocus() else theme.ACCENT))
+    width = widget.width()
+    height = widget.height()
+    painter.fillRect(widget.rect(), QColor(palette["bg_dark"]))
+    painter.setPen(frame)
+    painter.drawRect(0, 0, width - 1, height - 1)
+    painter.setFont(widget.font())
+    metrics = painter.fontMetrics()
+    baseline = (height - metrics.height()) // 2 + metrics.ascent()
+    text = _row_text(widget)
+    # Everything left of the strip belongs to the label; ``-3`` keeps a final glyph off the rule
+    # and an elision keeps the row the same width as its neighbours when a controller offers a
+    # longer id than the card was measured against.
+    available = max(0, width - ARROW_RESERVE - CONTROL_TEXT_COLUMN - 3)
+    if text and metrics.horizontalAdvance(text) > available:
+        text = metrics.elidedText(text, Qt.ElideRight, available)
+    bearing = (metrics.leftBearing(text[0]) if text else 0) + 2
+    painter.setPen(ink)
+    painter.drawText(CONTROL_TEXT_COLUMN - bearing, baseline, text)
+    # Reserve the strip the drop-down lives in and separate it with a 1 px rule, so the arrow
+    # has a box to sit in and never touches the label even when the card is narrow.
+    strip_left = width - ARROW_RESERVE
+    painter.setPen(frame)
+    painter.drawLine(strip_left, 1, strip_left, height - 2)
+    painter.end()
+    # ``icons.paint_arrow`` opens its own painter, so end the one above first.  The strip is the
+    # widget-relative box between the vertical rule and the border on the right, and 10.32 is
+    # why the arrow is drawn by the widget: QSS cannot reach it (``QStyleSheetStyle`` does not
+    # delegate the combo arrow), and an asset directory is forbidden.
+    icons.paint_arrow(
+        widget, QRect(strip_left + 1, 1, ARROW_RESERVE - 2, height - 2),
+        theme.ACCENT if enabled else palette["disable"],
+    )
+
+
+class HudComboBox(icons.ThemedComboBox):
+    """A combo box that paints the corner's own row instead of asking the style for one.
+
+    :class:`atreeviewer.ui.icons.ThemedComboBox` leaves the frame to ``QStyleSheetStyle`` and
+    draws only the arrow on top.  That is right for the material editor, where the combo sits
+    among other style-drawn widgets, and wrong for the HUD, where the same corner holds a button
+    that has to draw itself (see :func:`_paint_hud_row` for what the disagreement measured).
+
+    Subclassing the themed combo rather than ``QComboBox`` keeps CONTRACT.md 10.32's gate honest:
+    ``tests/test_ui_docks.py`` fails the live tree if a plain ``QComboBox`` survives in it, and a
+    combo that paints no arrow shows no affordance at all.  Only the closed row is painted here;
+    the popup view still comes from the sheet.
+    """
+
+    def paintEvent(self, event):  # noqa: N802 - Qt naming
+        _paint_hud_row(self)
+
+    def sizeHint(self):  # noqa: N802 - Qt naming
+        hint = super().sizeHint()
+        hint.setHeight(CONTROL_HEIGHT)
+        return hint
+
+
 class _HudMenuButton(QToolButton):
     """Corner-HUD tool button that paints its own label.
 
@@ -586,11 +723,11 @@ class _HudMenuButton(QToolButton):
     and QSS cannot reach it: measured on this desktop, ``text-align: left``,
     ``padding-left: 0px``, ``qproperty-iconSize: 0px 0px`` and
     ``setToolButtonStyle(Qt.ToolButtonTextOnly)`` all leave the label at column
-    ~32 while the neighbouring combos sit at column 5.  Drawing the button here
-    fixes the alignment by construction: the border, the background, the label
-    at :data:`CONTROL_TEXT_COLUMN` (the exact column the two combos already
-    use), and the drop-down arrow are all painted by the widget itself so
-    nothing the platform style adds can shift the row out of line.
+    ~32 while the neighbouring combos sit at column 5.  Drawing the row is what
+    fixes the alignment by construction, and :class:`HudComboBox` draws the same
+    row for the two dropdowns, so this button no longer has to guess where its
+    neighbours ended up -- frame, label, rule and arrow all come from
+    :func:`_paint_hud_row`.
 
     The rest of ``QToolButton`` -- the popup mode, the menu, ``setText`` /
     ``setMenu`` -- is untouched, so :class:`OverlayControls` still owns the
@@ -599,50 +736,12 @@ class _HudMenuButton(QToolButton):
     """
 
     def paintEvent(self, event):  # noqa: N802 - Qt naming
-        painter = QPainter(self)
-        palette = theme.PALETTE
-        enabled = self.isEnabled()
-        accent = QColor(theme.ACCENT if enabled else palette["disable"])
-        background = QColor(palette["bg_dark"])
-        width = self.width()
-        height = self.height()
-        painter.fillRect(self.rect(), background)
-        painter.setPen(accent)
-        painter.drawRect(0, 0, width - 1, height - 1)
-        painter.setFont(self.font())
-        metrics = painter.fontMetrics()
-        baseline = (height - metrics.height()) // 2 + metrics.ascent()
-        # Two corrections on the pen origin so this row's first ink pixel
-        # shares a column with the combo rows above it.
-        #
-        # ``leftBearing(text[0])`` is where the first glyph's ink starts
-        # relative to the pen.  Subtracting it means a change of label --
-        # ``debug layers`` for the button, ``auto`` / ``opengl`` / ``wgpu``
-        # for whichever combo the controller last filled -- cannot drag this
-        # row's first pixel one column left or right.
-        #
-        # ``+2`` is the residual gap between ``QPainter.drawText`` and the
-        # combo's ``CE_ComboBoxLabel`` paint in this font.  Measured on the
-        # corner: with only the bearing subtracted the button's ink lands at
-        # column 7 while the combo's sits at column 5, which is small but
-        # visible as a broken left edge on the card.
-        text = self.text()
-        bearing = (metrics.leftBearing(text[0]) if text else 0) + 2
-        painter.drawText(CONTROL_TEXT_COLUMN - bearing, baseline, text)
-        # Reserve the same strip the combo's drop-down uses and separate it
-        # with a 1 px rule, so the arrow has a box to sit in and never touches
-        # the label even when the button is narrow.
-        strip_left = width - ARROW_RESERVE
-        painter.drawLine(strip_left, 1, strip_left, height - 2)
-        painter.end()
-        # ``icons.paint_arrow`` opens its own painter, so end the one above
-        # first.  The strip is the widget-relative box between the vertical
-        # rule and the border on the right.
-        arrow_box = QRect(strip_left + 1, 1, ARROW_RESERVE - 2, height - 2)
-        icons.paint_arrow(
-            self, arrow_box,
-            theme.ACCENT if enabled else palette["disable"],
-        )
+        _paint_hud_row(self)
+
+    def sizeHint(self):  # noqa: N802 - Qt naming
+        hint = super().sizeHint()
+        hint.setHeight(CONTROL_HEIGHT)
+        return hint
 
 
 def _make_label(text: str, font: QFont, parent: QWidget) -> QLabel:
