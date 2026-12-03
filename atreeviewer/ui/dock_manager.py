@@ -70,12 +70,15 @@ _KEY_VERSION = "dock/version"
 #: would put the user back on the arrangement they reported as wrong, and the new default could
 #: never be seen.  The stored version is replaced on the next persist, so only the one launch
 #: after a bump is rebuilt from defaults, which is what View > Reset layout does by hand.
-LAYOUT_VERSION = 2
+LAYOUT_VERSION = 3
 
-#: Least room the panel column keeps when the frame asks for a square (``_frame_shares``).  The
+#: Least room the panel column keeps regardless of viewport ratio (``_frame_shares``).  The
 #: outliner's row zones need 178px unfolded at depth 0 and 274px at depth 8, and its toolbar
 #: holds eight buttons, so this floor is what keeps a wide frame from starving the panel.
 MIN_COLUMN_W = 360
+
+#: Default width ratio of the 3D Viewport to the Hierarchy Outliner panel column.
+VIEWPORT_RATIO = 1.7
 
 #: How long :meth:`DockManager._balance` waits for its last pass.  Qt activates a changed dock
 #: arrangement after the pass that asked for it, so a zero timer can still read the pre-layout
@@ -562,27 +565,29 @@ class DockManager(QObject):
         QTimer.singleShot(SETTLE_MS, apply_sizes)
 
     def _frame_shares(self, panels: List[TabPanel], side: int) -> List[int]:
-        """The frame asks for a square: its width is the height it already has.
+        """The frame width is ``VIEWPORT_RATIO`` times the panel column width.
 
-        An equal split made the viewport exactly as wide as the tabbed column beside it, which
-        is the wrong trade at the shipped window size: the frame is the thing being looked at,
-        and a 638px square of it cost the same room as a panel that only needs its name column.
-        Asking for the frame's own height (758px at a 1280x800 window) leaves the column
-        :data:`MIN_COLUMN_W`, still wider than the outliner's row zones.  The frame never gets
-        less than the equal share, so a window too narrow for the square keeps the old split.
+        The viewport is the thing being looked at, so it gets the larger share.  The panel
+        column still respects :data:`MIN_COLUMN_W` as a floor so the outliner's row zones
+        remain usable at narrow window sizes.
         """
         equal = max(120, int(side / len(panels)))
         if len(panels) != 2:
             return [equal] * len(panels)
         frame = next((panel for panel in panels
                       if str(panel.tab_id).split(":", 1)[0] == "viewport"), None)
-        if frame is None or frame.height() <= 0:
+        if frame is None:
             return [equal] * len(panels)
-        wanted = max(equal, int(frame.height()))
-        room = side - MIN_COLUMN_W
-        if wanted > room:
-            wanted = max(equal, room)
-        return [wanted, side - wanted] if panels[0] is frame else [side - wanted, wanted]
+        # viewport_width = VIEWPORT_RATIO * column_width
+        # viewport_width + column_width = side
+        # => column_width = side / (1 + VIEWPORT_RATIO)
+        column_w = max(MIN_COLUMN_W, int(side / (1.0 + VIEWPORT_RATIO)))
+        wanted = side - column_w
+        # Ensure the viewport never gets less than the equal share.
+        if wanted < equal:
+            wanted = equal
+            column_w = side - wanted
+        return [wanted, column_w] if panels[0] is frame else [column_w, wanted]
 
     # ---- persistence ------------------------------------------------------
     def _window_alive(self) -> bool:

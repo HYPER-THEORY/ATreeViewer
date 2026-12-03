@@ -48,7 +48,8 @@ from atreeviewer.ui import icons  # noqa: E402
 from atreeviewer.ui import status_text  # noqa: E402
 from atreeviewer.ui import theme as theme_module  # noqa: E402
 from atreeviewer.ui.dock_manager import (  # noqa: E402
-    DockManager, LAYOUT_MODES, LAYOUT_VERSION, MIN_COLUMN_W, SETTLE_MS, TabPanel, ascii_slug,
+    DockManager, LAYOUT_MODES, LAYOUT_VERSION, MIN_COLUMN_W, SETTLE_MS, TabPanel, VIEWPORT_RATIO,
+    ascii_slug,
 )
 from atreeviewer.ui.facade import (  # noqa: E402
     FallbackOrbitCamera, FakeController, FakeRenderer, HIERARCHY_BUNDLE_KEYS,
@@ -572,7 +573,7 @@ class TestDockManager(unittest.TestCase):
         keys = self.settings.allKeys()
         self.assertIn("dock/version", keys, keys)
         self.assertEqual(self.settings.value("dock/version"), str(LAYOUT_VERSION))
-        self.assertEqual(LAYOUT_VERSION, 2,
+        self.assertEqual(LAYOUT_VERSION, 3,
                          "bump only with a ruling that moves a shipped default, then re-archive")
         self.docks.clear_persisted()
         self.assertNotIn("dock/version", self.settings.allKeys())
@@ -598,14 +599,13 @@ class TestDockManager(unittest.TestCase):
         laid_out = [p.geometry().getRect() for p in self.docks.panels()]
         self.assertGreater(len([r for r in laid_out if r[0] >= 0 and r[1] >= 0]), 1, laid_out)
 
-    def test_the_frame_share_is_a_square_and_the_column_keeps_its_floor(self):
-        """CONTRACT.md 10.44: the viewport asks for its own height, not for half the window.
+    def test_the_frame_share_uses_viewport_ratio_and_the_column_keeps_its_floor(self):
+        """The viewport width is VIEWPORT_RATIO times the panel column width.
 
         Arithmetic on :meth:`DockManager._frame_shares` rather than on live geometry, because the
-        promise is about the shape of the pair at any window size: at the shipped 1280 the frame
-        takes a square of the height it has, a narrower window still leaves the panel column
-        :data:`MIN_COLUMN_W`, and a window too small for either falls back to the equal split
-        rather than starving one side.
+        promise is about the shape of the pair at any window size: the column gets
+        ``side / (1 + VIEWPORT_RATIO)`` at wide windows, respects :data:`MIN_COLUMN_W` at narrow
+        ones, and falls back to the equal split when even the floor would starve the viewport.
         """
         self.docks.add_tab("viewport", "3D viewport", _content("frame"), tab_id="viewport:1")
         self.docks.add_tab("hierarchy", "Hierarchy outliner", _content("column"),
@@ -613,17 +613,16 @@ class TestDockManager(unittest.TestCase):
         _pump()
         frame = self.docks.panel("viewport:1")
         column = self.docks.panel("hierarchy:2")
-        frame.resize(758, 758)
-        self.assertEqual(frame.height(), 758, frame.size())
-        self.assertEqual(self.docks._frame_shares([frame, column], 1280), [758, 522])
+        # At 1280: column = max(360, 1280//2.7) = 474, frame = 806
+        self.assertEqual(self.docks._frame_shares([frame, column], 1280), [806, 474])
         # Which head is the frame is read from the pair, not assumed from its position.
-        self.assertEqual(self.docks._frame_shares([column, frame], 1280), [522, 758])
-        # The square shrinks before the column's floor does.
-        self.assertEqual(self.docks._frame_shares([frame, column], 1058), [698, MIN_COLUMN_W])
-        # Below the floor the old equal split comes back: a frame wider than the window has is
-        # not what the panel deserves for being a panel.
+        self.assertEqual(self.docks._frame_shares([column, frame], 1280), [474, 806])
+        # At 1058: column = max(360, 1058//2.7) = 391, frame = 667
+        self.assertEqual(self.docks._frame_shares([frame, column], 1058), [667, 391])
+        # Below the floor the equal split comes back.
+        # At 600: column = max(360, 600//2.7) = 360, frame = 240 < 300(equal) -> [300, 300]
         self.assertEqual(self.docks._frame_shares([frame, column], 600), [300, 300])
-        # No frame in the pair, no preference; and a group of three is nobody's square.
+        # No frame in the pair, no preference; and a group of three is nobody's ratio.
         self.assertEqual(self.docks._frame_shares([column, column], 1280), [640, 640])
         self.assertEqual(self.docks._frame_shares([frame, column, column], 1280),
                          [426, 426, 426])
@@ -6004,13 +6003,13 @@ class TestWindowWiring(unittest.TestCase):
         outline = self.window.hierarchy_tab()
         self.assertGreaterEqual(outline.view.width(), row_minimum(4),
                                 "the outliner is too narrow to read at the default layout")
-        # And the frame gets a square of the window rather than half of it (CONTRACT.md 10.44).
+        # And the frame gets VIEWPORT_RATIO times the column (ruling: default width ratio).
         # Qt treats what it is given as a weight, so the width only travels toward the ask; the
         # request is what is pinned exactly, and the surface only that it left the equal split.
         frame = docks.panel(tabs["viewport"])
         column = docks.panel(tabs["hierarchy"])
         wanted = docks._frame_shares([frame, column], self.window.width())
-        self.assertEqual(wanted[0], frame.height(), (wanted, frame.size()))
+        self.assertEqual(wanted[0] + wanted[1], self.window.width(), wanted)
         self.assertGreater(wanted[0], wanted[1], wanted)
         self.assertGreater(frame.width(), column.width(),
                            "%dx%d beside %dx%d" % (frame.width(), frame.height(),
