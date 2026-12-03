@@ -90,6 +90,9 @@ _COLLABORATORS: Tuple[Tuple[str, str, str, str], ...] = (
     ("geometry", "atreeviewer.render.geometry", "RenderItem", "dev2"),
     ("renderer", "atreeviewer.render.renderer", "ViewerRenderer", "dev2"),
     ("offscreen", "atreeviewer.render.offscreen", "save_png", "dev2"),
+    # The one image reader that handles the shipped ``.TGA`` files. Reached only for a
+    # material thumbnail, never on the frame path.
+    ("image_loader", "atreeviewer.render.materials_gpu", "load_image_rgba", "dev2"),
 )
 
 
@@ -2243,6 +2246,9 @@ class HeadlessController(object):
                     "min": float(spec.minimum),
                     "max": float(spec.maximum),
                     "step": float(spec.step),
+                    # What the value does, from the same row that states its range, so a
+                    # parameter cannot reach the editor as a slider with no sentence.
+                    "description": str(getattr(spec, "description", "") or ""),
                 })
             rows.append({
                 "name": str(model),
@@ -2409,6 +2415,94 @@ class HeadlessController(object):
         if self._materials is not None:
             return self._materials
         return self.materials()
+
+    def sync_materials(self) -> Dict[str, Any]:
+        """Hand the material table to the renderer that is about to draw.
+
+        ``_push_to_renderer`` already does this inside the controller's own frame path,
+        but the desktop viewport takes the documented canvas door
+        (``ViewerRenderer.render_to_canvas``), which never enters it. An edit made in the
+        material panel is therefore visible in the next frame only when somebody pushes
+        the table, and after an edit the UI asks here. The renderer's own sync gate
+        (contract 10.32) drops a table that resolves to what it already bound, so the ask
+        costs no texture work when nothing moved.
+
+        Reporting is honest rather than optimistic: ``pushed`` says whether a table
+        reached a live renderer, and ``reason`` names the gap when it did not.
+        """
+        renderer = self.renderer
+        if renderer is None:
+            return {"pushed": False, "rows": 0, "reason": "no renderer is built yet"}
+        setter = getattr(renderer, "set_materials", None)
+        if not callable(setter):
+            return {"pushed": False, "rows": 0,
+                    "reason": "%s has no set_materials" % type(renderer).__name__}
+        if self._materials is None:
+            return {"pushed": False, "rows": 0, "reason": "no material table, load an asset first"}
+        try:
+            rows = self.renderer_materials()
+            setter(rows)
+        except Exception as exc:
+            return {"pushed": False, "rows": 0,
+                    "reason": "%s: %s" % (type(exc).__name__, self._one_line(exc))}
+        return {"pushed": True, "rows": len(self.materials()), "reason": ""}
+
+    def clear_double_sided(self, index: int) -> Dict[str, Any]:
+        """Drop one row's explicit shading answer so the asset's own rule returns.
+
+        dev1's ``MaterialTable.set_double_sided`` documents ``None`` as clearing the
+        explicit value, which makes the name rule answer that row again. That is what a
+        reset of the shading switch has to mean: not the opposite of the tick, and not a
+        viewer-invented default, but the answer the material carried before it was edited.
+        """
+        row = self._material_row(index)
+        setter = getattr(self._materials, "set_double_sided", None) if self._materials is not None else None
+        if not callable(setter):
+            probe = self.double_sided_gap()
+            raise CommandError(
+                "the shading answer cannot be cleared: %s is missing (owner dev1)"
+                % (" or ".join(probe["gap"]) or "%s.set_double_sided" % probe["table"])
+            )
+        try:
+            stands = setter(int(index), None)
+        except Exception as exc:
+            raise CommandError("MaterialTable.set_double_sided: %s" % self._one_line(exc))
+        self._invalidate_frame()
+        payload = {"index": row["index"], "name": row["name"],
+                   "double_sided": None, "resolved": bool(stands), "cleared": True}
+        self.notify("material", payload)
+        return payload
+
+    def texture_pixels(self, path: str, max_size: int = 64) -> Optional[Dict[str, Any]]:
+        """Decode one texture small enough to be shown as a thumbnail.
+
+        The pixels live behind dev2's loader, which is the only reader for the shipped
+        ``.TGA`` files; the UI tier may not import the render layer, so this door hands
+        over the decoded block, its size and the native size and nothing else. ``None``
+        is the answer that says the session cannot serve a thumbnail at all -- no loader,
+        no file, undecodable image -- which the panel reads as "draw no thumbnail", the
+        same way it reads a model catalog it cannot ask.
+        """
+        module = _optional("image_loader")
+        if module is None:
+            return None
+        text = str(path or "").strip()
+        if not text:
+            return None
+        resolved = os.path.abspath(text.replace("/", os.sep))
+        if not os.path.isfile(resolved):
+            return None
+        try:
+            pixels, size, original = module.load_image_rgba(resolved, int(max_size))
+        except Exception:
+            return None
+        try:
+            data = bytes(bytearray(pixels.tobytes()))
+        except Exception:
+            return None
+        return {"pixels": data, "width": int(size[0]), "height": int(size[1]),
+                "original_width": int(original[0]), "original_height": int(original[1]),
+                "path": resolved.replace("\\", "/")}
 
     def _invalidate_frame(self) -> None:
         self._last_frame = {}

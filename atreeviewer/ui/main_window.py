@@ -712,8 +712,25 @@ class MainWindow(QMainWindow):
             return self._materials
         tab = MaterialEditorTab(controller=self._controller)
         tab.error.connect(self._on_editor_error)
+        # A material is not a panel-private note: it is an input to the next frame.  Both
+        # signals reach the same slot because loading a .T3D changes rows the editor never
+        # exposed, and the viewport decides when to spend the request, so a slider drag
+        # between two frames costs one hand-off instead of one per value.
+        tab.material_changed.connect(self._on_material_edited)
+        tab.material_loaded.connect(self._on_material_edited)
         self._materials = tab
         return tab
+
+    def _on_material_edited(self, *_args: Any) -> None:
+        """Tell the viewport its next frame has to be drawn from the edited table."""
+        tab = self._viewport
+        if tab is None:
+            # No viewport built yet: it reads the controller when it is, so there is
+            # nothing stale to mark and no reason to build a tab the user has not asked for.
+            return
+        asker = getattr(tab, "request_material_sync", None)
+        if callable(asker):
+            asker()
 
     def hierarchy_tab(self) -> Optional[HierarchyOutlineTab]:
         return self._outline

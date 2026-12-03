@@ -3260,3 +3260,82 @@ the row's own box and is not a claim about how closed eyes look.  The boxes stil
 `(1,6,11,8)`, `(0,7,14,10)`, `(1,9,17,12)` and `(3,11,19,14)`, and every one of them reads `[2]`
 down its middle.  `EYE_PEN`, `EYE_MIN_PEN`, `SEAM_OFFSET` and the pen clamp are unchanged, the open
 state is byte for byte what it was, and no other call site of `paint_eye` was touched.
+
+## 10.49 The material editor is one list of properties: the maps and the numbers are the same kind of thing
+
+**The ask.**  Three decisions and five visual doors, all about the panel 10.41 built.
+First, the parameter block was a second scroll buried inside a capped form row, so a model
+with ten sliders was unusable and the two things an artist compares -- the texture and the
+value that tints it -- sat furthest apart; the ask was to cancel the "parameter section" as a
+concept and lay the maps and the parameters out as **one list at one level**, maps first.
+Second, an edit had to reach the viewport on the **next frame, merged** -- not per keystroke
+and not on a 120 ms debounce.  Third, the undo was to be **whole-item**, with no bidirectional
+locate and no dock-layout churn.  The five doors were: a thumbnail of the texture itself, a
+colour chip beside the vector fields, a per-row way back next to a whole-material Reset All,
+per-row drag and drop, and a refused-name report that stays on screen.
+
+**One column, one level.**  The panel is now a single `QScrollArea` (`props_scroll`) whose host
+carries the shading model row, both map rows, the alpha clip, the shading side and the parameter
+host as siblings -- the parameter host has no heading and no box of its own, because a parameter
+is a property of the material exactly as its texture is.  Every row shares one label column
+(`ROW_LABEL_W`, fixed, not minimum: a minimum lets a 27-character parameter name grow its own
+label and the map rows and the parameter rows stop lining up), and a name that does not fit is
+elided from the tail by `_RowLabel` with the same `~` the texture rows and the status overlay
+use, the whole string kept in the tooltip.
+
+**The next frame, merged.**  `material_changed` and `material_loaded` reach
+`MainWindow._on_material_edited`, which asks the viewport to `request_material_sync()`; that only
+flags the panel stale and `mark_dirty()`s it.  The push happens once, at the head of `_draw_once`,
+through `sync_materials` -- so any number of edits inside one `DEFAULT_PUMP_MS` frame becomes one
+handover.  The reason it is a door and not a direct call is the render route: the headless
+controller's `render_to_canvas` bypasses `set_materials`, so the viewport has to be told to
+re-sync the table it already holds.
+
+**Two authorities for the way back.**  A texture path, the alpha clip, the shading answer and the
+model are facts the asset stated, so Reset All returns them to the snapshot `authored_view` took
+when the list was first read -- which is why a reset needs no reload.  The parameters have no
+per-asset statement (a `.T3D` carries any subset), so they go to what the shading model declares,
+dev1's `MaterialTable.reset_params` relayed through the controller's `reset_material`.  Dropping
+the shading answer is not re-checking the box: when the asset declared nothing, only the
+clearing door (`clear_double_sided`) restores "the answer comes from the name again", and the row
+calls it and logs a `cleared` write rather than a boolean one.
+
+**Pictures the panel does not own.**  The shipped bark map is 4096 px, so a thumbnail is decoded
+off the GUI thread: `_ThumbTask` (a `QRunnable`) asks the facade's optional `texture_pixels` and
+emits a `QImage` back (never a `QPixmap`, which is not reentrant); the panel converts and caches
+by path and remembers the paths that answered with nothing so it asks once.  A colour chip is a
+value readout, not an icon, so it is allowed a colour outside the palette; `QColorDialog` owns
+0..1 but the fields keep the spec's full 0..10, because this asset family brightens a map with a
+factor above one and a field that refused it would lose a real value.  Both the catalog's
+parameter `description` (the tooltip) and the pixels come through facade doors: `atreeviewer/ui`
+still imports no core, render or cli at module level, and a session that cannot answer shows no
+slider and no picture rather than an invented one.
+
+**Drop where the pointer lands.**  Each row is its own `_DropRow` and accepts by extension, so a
+`.TGA` cannot land on the `.T3D` door and the other way round, and no mode switch or "which slot?"
+dialog stands between the drag and the write.  The `.T3D` loader drops the parameters the viewer
+has no shader for and lists them: `last_ignored` and its row outlive the load, the row states the
+count and the tooltip carries every refused name, because a material that half applied has to
+read as half.
+
+**Evidence.**  `TestMaterialEditor` grows to 31 cases, eight of them new: the flat list (one
+`QScrollArea`, no nested `params_scroll`, the parameter host inside it), the merged sync (three
+`request_material_sync` calls become one `sync_materials` per frame), Reset All back to both
+authorities, the single-row reset moving only its own row, `clear_shading` handing the answer to
+the asset, the decoded thumbnail reaching its row and the optional door yielding nothing, the
+per-row extension filter and drop, the resident ignored report, and the colour field keeping 2.0
+while the chip shows it clipped.  `tests.test_ui_docks` with the two static groups reports 303 OK,
+the visual acceptance step 09 behaviour checks all pass (alpha clip off default, both maps
+accepted with a reason, each map row painting the file name without clipping, the whole path
+reachable in its tooltip, one `.T3D` door and no preset door, Load Material reaching its row), and
+83 files stay ASCII clean with 69 Python 3.10 clean.
+
+**Not claimed.**  The whole-item undo is a Reset All button, not a history stack; nothing here
+locates a parameter in the asset or moves a dock.  The label column is fixed at `ROW_LABEL_W` and
+elides -- a name longer than the column is shortened on screen and kept whole in the tooltip, not
+wrapped.  The thumbnail is shown as stored, not as the decoded normal vectors.  The pixel baseline
+for step 09 is compared only where a visible desktop exists; an offscreen capture is not archived
+against a desktop baseline.  The RealAsset voxel and brick counts (`198463 != 198670`,
+`34866 != 34897`) that fail in `test_core_format`, `test_render_voxel` and `test_cli_end_to_end`
+are the worktree's asset environment and predate this change: they reproduce with every edit here
+stashed, and none of them is a material-editor path.

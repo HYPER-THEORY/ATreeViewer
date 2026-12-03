@@ -2,11 +2,18 @@
 
 Editing surface required by the brief:
     Shading Model     standard, Megaplant Leaves, Megaplant Trunk
-    Model Parameters  every slider and color the selected model exposes
     Base Color Map    RGB = colour, A = opacity
     Normal Map        RG = normal XY, Z reconstructed from XY, BA ignored
     Alpha Clip        cutout threshold, default 0.333, range 0..1
+    Shading Side      the double sided answer, from the material table
+    Model Parameters  every slider and color the selected model exposes
     Load Material     one .T3D material instance applied to the selected row
+
+The rows are **one list at one level**: the maps, the fixed switches and the model
+parameters all get the same row shape, because a parameter is a property of the
+material exactly as its texture is. The old panel buried them inside a capped
+sub-scroll, which made a model with ten sliders unusable and put the two things an
+artist compares furthest apart.
 
 Material names come from the asset and are USD paths such as
 ``/Tree_.../Materials/TwoSided_Material``.  Nothing here parses ``.atree`` or a
@@ -17,9 +24,11 @@ controller is a stub.
 The parameter widgets are built from ``controller.material_models()``, which is
 dev1's ``PARAM_SPECS`` relayed through the CLI.  A copy of that table here would be
 a second authority, so a session whose controller cannot answer shows no sliders
-rather than invented ones.
+rather than invented ones.  The same rule covers the pictures: a texture's pixels
+come from ``controller.texture_pixels`` (dev2 owns the only reader that handles
+``.TGA``), and a session that cannot answer draws no thumbnail.
 
-The file dialogs are only reached from the browse and load buttons;
+The file dialogs are only reached from the browse, swatch and load buttons;
 :meth:`apply_map`, :meth:`set_param` and :meth:`load_material_file` do the real
 work, which is what the tests and the CLI call so nothing ever blocks on a modal
 dialog in offscreen runs.
@@ -28,12 +37,14 @@ dialog in offscreen runs.
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, Signal
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
-    QHBoxLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QColorDialog, QFrame,
+    QHBoxLayout, QLabel, QPushButton, QScrollArea, QToolButton, QVBoxLayout,
+    QWidget,
 )
 
 from . import icons, theme
@@ -49,11 +60,49 @@ MATERIAL_FILTER = "Materials (*.T3D *.t3d);;All files (*)"
 #: tooltip.  Same marker the status overlay uses, so one glyph means one thing.
 _NAME_ELLIPSIS = "~"
 
+#: Width of the label column every property row shares.  Long enough for the longest
+#: ``PARAM_SPECS`` label, short enough that the control column keeps the room.
+ROW_LABEL_W = 150
+#: Edge of a texture thumbnail, and the size the decoder is asked for.  The two are
+#: separate because a 24 px mark wants a little more than 24 px of source to stay sharp
+#: when the widget is on a scaled screen.
+THUMB_PX = 24
+THUMB_DECODE = 64
+#: Edge of the reset and colour marks.  Both are inside :data:`icons.ICON_SIZES`.
+RESET_PX = 14
+SWATCH_PX = 16
+#: Suffixes a row will take from a drag, split so a ``.TGA`` map cannot land on the
+#: ``.T3D`` door and the other way round.
+MAP_SUFFIXES = (".tga", ".png", ".jpg", ".jpeg", ".bmp", ".exr")
+MATERIAL_SUFFIXES = (".t3d",)
+
 BC_KEYS = ("bc", "base", "base_color", "base_color_map")
 NORMAL_KEYS = ("n", "normal", "normal_map")
 
 #: The parameter kinds ``PARAM_SPECS`` uses; anything else gets no widget.
 COLOR_KIND = "color"
+
+#: What each row is, in the row's own words.  They live here rather than beside the
+#: widgets because the tooltip and the reset mark's tooltip have to say the same thing
+#: twice, and a sentence written once cannot drift from itself.
+TIP_MODEL = ("Which shading equations the renderer runs for this material. Switching "
+             "it re-keys every parameter row below: the names that survive are the ones "
+             "the new model declares.")
+TIP_BC = ("RGB is the albedo, A is opacity multiplied into the alpha clip. Drag a "
+          "texture onto this row or browse for one; the picture beside the name is the "
+          "file itself, downsampled.")
+TIP_NORMAL = ("RG is the tangent space normal, Z is rebuilt from them, BA is ignored. "
+              "The picture is shown as stored, not as the decoded vectors.")
+TIP_CLIP = ("How opaque a texel has to be before it is drawn at all. Below it the "
+            "surface is cut away, so this is the edge quality of a leaf silhouette.")
+TIP_SIDE = ("Whether the back face of the geometry is shaded. An asset usually declares "
+            "nothing and the answer comes from the material's name; writing this box "
+            "replaces that answer for this row only.")
+TIP_LOAD = "Apply a .T3D material instance to the selected material"
+TIP_RESET_ALL = ("Put this material back: the parameters to what the shading model "
+                 "declares, the two texture rows, the alpha clip, the shading model and "
+                 "the shading answer to what the asset declared when it loaded.")
+TIP_ROW_BACK = "Back to what the asset declared, taken when this material list was read"
 
 
 def normalize_kind(kind: str) -> str:
@@ -158,6 +207,176 @@ def model_catalog(controller: Any) -> List[Dict[str, Any]]:
     return out
 
 
+def authored_view(material: Dict[str, Any]) -> Dict[str, Any]:
+    """The subset of a row that a reset mark gives back.
+
+    Taken when the controller's list is first read, before the panel has edited
+    anything, so "back to what the asset declared" survives every later write
+    without a reload.  Parameters are not carried here: their authority is
+    ``PARAM_SPECS``, relayed by the controller, and a second default chosen from a
+    snapshot would be a default the renderer never agreed to.
+    """
+    return {
+        "base_color_map": str(material.get("base_color_map") or ""),
+        "normal_map": str(material.get("normal_map") or ""),
+        "alpha_clip": float(material.get("alpha_clip", DEFAULT_ALPHA_CLIP)),
+        "double_sided": read_double_sided(material),
+        "model": str(material.get("model") or "standard"),
+    }
+
+
+class _RowLabel(QLabel):
+    """A row name that shortens itself instead of being cut off by the row's edge.
+
+    The property list is one column wide and the longest parameter name is 27
+    characters, so a fixed label column either clips the tail in silence or takes the
+    room the numbers need.  Cutting from the tail is the half that survives: the first
+    word says which family the value belongs to.  The whole string stays in the
+    tooltip, and the mark that says characters were dropped is the same ``~`` the
+    texture rows and the status overlay use.
+    """
+
+    def __init__(self, text: str, parent: Optional[QWidget] = None) -> None:
+        QLabel.__init__(self, text, parent)
+        self._full = str(text)
+        # Fixed, not minimum: the value column of every row has to start at the same x,
+        # and a minimum lets a long parameter name grow the label to its own sizeHint so
+        # the map rows and the parameter rows no longer line up.  A name that does not fit
+        # is elided by ``_refit`` instead, which is the whole point of this label.
+        self.setFixedWidth(ROW_LABEL_W)
+
+    def set_full_text(self, text: str) -> None:
+        self._full = str(text)
+        self._refit()
+
+    def full_text(self) -> str:
+        return self._full
+
+    def resizeEvent(self, event) -> None:
+        QLabel.resizeEvent(self, event)
+        self._refit()
+
+    def _refit(self) -> None:
+        width = int(self.width())
+        if width <= 0:
+            QLabel.setText(self, self._full)
+            return
+        text = self._full
+        QLabel.setText(self, text)
+        while len(text) > 6 and int(self.sizeHint().width()) > width:
+            text = text[:-1].rstrip()
+            QLabel.setText(self, text + _NAME_ELLIPSIS)
+
+
+class _DropRow(QWidget):
+    """One property row that takes the file dropped on it.
+
+    The row, not the panel, is the drop target, so where the pointer is released picks
+    the slot: no mode switch, no dialog asking which of the three file doors was meant,
+    and a ``.T3D`` cannot land on a texture because ``accept`` is asked by extension.
+    A row that refuses the drag leaves it unaccepted, which is what makes the pointer
+    show the prohibited mark rather than promising a write that will not happen.
+    """
+
+    def __init__(self, accept: Callable[[str], bool],
+                 drop: Callable[[str], None],
+                 parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._accept_fn = accept
+        self._drop_fn = drop
+        self.setAcceptDrops(True)
+
+    def _path_of(self, event) -> str:
+        data = event.mimeData()
+        if data is None or not data.hasUrls():
+            return ""
+        for url in data.urls():
+            if url.isLocalFile():
+                return str(url.toLocalFile())
+        return ""
+
+    def dragEnterEvent(self, event) -> None:
+        if self._accept_fn(self._path_of(event)):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:
+        if self._accept_fn(self._path_of(event)):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event) -> None:
+        path = self._path_of(event)
+        if not path or not self._accept_fn(path):
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        self._drop_fn(path)
+
+
+class _ThumbSignals(QObject):
+    """Carries one decoded texture back to the GUI thread."""
+
+    ready = Signal(str, object)
+
+
+def image_from_block(payload: Any) -> Optional[QImage]:
+    """``{pixels, width, height}`` -> an owning ``QImage``, or ``None``.
+
+    ``QImage`` is reentrant and ``QPixmap`` is not, so the worker thread builds the one it
+    may build and the panel converts it.  ``copy()`` detaches it from the bytes the caller
+    handed over, which go out of scope as soon as this returns.
+    """
+    if not isinstance(payload, dict):
+        return None
+    try:
+        width = int(payload.get("width") or 0)
+        height = int(payload.get("height") or 0)
+        data = payload.get("pixels")
+        if width <= 0 or height <= 0 or not data:
+            return None
+        image = QImage(bytes(data), width, height, width * 4,
+                       QImage.Format_RGBA8888)
+        if image.isNull():
+            return None
+        return image.copy()
+    except (TypeError, ValueError):
+        return None
+
+
+class _ThumbTask(QRunnable):
+    """Decode one texture small enough to be a thumbnail, off the GUI thread.
+
+    The shipped bark map is 4096 px; reading it on the panel thread stopped the dock
+    painting for as long as the file took.  The reader is dev2's, reached through the
+    facade's optional ``texture_pixels`` door, so this module still imports no render
+    code and a session that cannot answer simply yields no picture.
+    """
+
+    def __init__(self, facade: Any, path: str, size: int) -> None:
+        super().__init__()
+        self.path = str(path)
+        self.signals = _ThumbSignals()
+        self._facade = facade
+        self._size = int(size)
+        # The panel holds the task until its signal lands; the pool deleting it under a
+        # pending queued emit would drop the answer.
+        self.setAutoDelete(False)
+
+    def run(self) -> None:  # pragma: no cover - runs on a pool thread
+        from .facade import facade_call
+        image = None
+        try:
+            payload = facade_call(self._facade, ("texture_pixels",),
+                                  self.path, self._size)
+            image = image_from_block(payload)
+        except Exception:
+            image = None
+        self.signals.ready.emit(self.path, image)
+
+
 class MaterialEditorTab(QWidget):
     """Editing panel for every material in the loaded asset."""
 
@@ -183,107 +402,162 @@ class MaterialEditorTab(QWidget):
         self._param_widgets: Dict[str, Tuple[List[QWidget], Dict[str, Any]]] = {}
         #: Guards the rebuild: a re-parented spin box emits valueChanged on its own.
         self._rebuilding = False
+        #: parameter name -> swatch button, for the model on screen now.
+        self._swatches: Dict[str, QToolButton] = {}
+        #: authored row values, refreshed with the material list and read by every reset.
+        self._authored: Dict[int, Dict[str, Any]] = {}
+        #: path -> decoded thumbnail, and the paths that came back with no pixels.
+        self._thumbs: Dict[str, QPixmap] = {}
+        self._thumb_miss: List[str] = []
+        self._thumb_tasks: Dict[str, _ThumbTask] = {}
+        self._thumb_pool = QThreadPool(self)
+        self._thumb_pool.setMaxThreadCount(2)
+        #: the last .T3D loader's refused names, kept so the report outlives the load
+        self.last_ignored: List[str] = []
 
         root = QVBoxLayout(self)
         root.setContentsMargins(theme.SPACING * 2, theme.SPACING * 2,
                                theme.SPACING * 2, theme.SPACING * 2)
         root.setSpacing(theme.SPACING)
 
-        header_row = QHBoxLayout()
+        header_host = QWidget(self)
+        header_row = QHBoxLayout(header_host)
         header_row.setSpacing(theme.SPACING)
-        header_row.addWidget(QLabel("Material"))
+        header_row.addWidget(QLabel("Material", header_host))
         # icons.make_combo: the arrow is drawn by the widget, not by QSS (CONTRACT.md 10.32).
-        self.material_combo = icons.make_combo(self)
+        self.material_combo = icons.make_combo(header_host)
         self.material_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.material_combo.setToolTip(
+            "Which material row every row below is reading and writing")
         self.material_combo.currentIndexChanged.connect(self._on_material_selected)
         header_row.addWidget(self.material_combo, 1)
-        root.addLayout(header_row)
+        # One button replaces the old preset pair's save half and the whole of its load
+        # half: it goes back to what the asset declared, which is what a preset was
+        # always reaching for.  Icon only on purpose -- see the hygiene sweep note below.
+        self.reset_all_button = _reset_button(TIP_RESET_ALL, "Reset all material values",
+                                              header_host, self._on_reset_all)
+        header_row.addWidget(self.reset_all_button)
+        root.addWidget(header_host)
 
-        # One button replaces the old preset pair: a .T3D material instance is the
-        # format an artist actually has, and a viewer-private JSON preset of three
-        # fields was a second thing to keep in sync for no extra capability.
-        # The row is its own container on purpose: the hygiene sweep reads a repeated
-        # word per line, and a "Load Material" button sitting in the same container as
-        # the "Material" row label reads as one line echoing itself.
-        self.load_row_host = QWidget(self)
+        # The .T3D door stays above the property list because it is not a property: it
+        # replaces most of the rows below at once.  Its own container keeps the row out of
+        # the hygiene sweep's reading of the header -- a "Load Material" button sharing a
+        # container with a "Material" label is one line echoing itself.
+        self.load_row_host = _DropRow(self._wants_material_file,
+                                      self._drop_material_file, self)
         load_row = QHBoxLayout(self.load_row_host)
         load_row.setContentsMargins(0, 0, 0, 0)
         load_row.setSpacing(theme.SPACING)
-        self.load_button = QPushButton("Load Material")
-        self.load_button.setToolTip(
-            "Apply a .T3D material instance to the selected material")
+        self.load_button = QPushButton("Load Material", self.load_row_host)
+        self.load_button.setToolTip(TIP_LOAD)
         self.load_button.clicked.connect(self._on_load_material)
         load_row.addWidget(self.load_button)
-        self.source_label = QLabel("")
+        self.source_label = QLabel("", self.load_row_host)
         self.source_label.setProperty("role", "dim")
         load_row.addWidget(self.source_label, 1)
         root.addWidget(self.load_row_host)
 
-        form = QFormLayout()
-        form.setContentsMargins(0, theme.SPACING, 0, theme.SPACING)
-        form.setSpacing(theme.SPACING)
-        form.setLabelAlignment(Qt.AlignLeft)
+        # One scrolling list, one level: the maps, the fixed switches and the model
+        # parameters are all properties of the same material, so they get the same row and
+        # the same column. The old panel put the parameters behind a second scroll inside a
+        # capped form row, which made a ten slider model unusable.
+        self.props_host = QWidget(self)
+        self.props_layout = QVBoxLayout(self.props_host)
+        self.props_layout.setContentsMargins(0, 0, 0, 0)
+        self.props_layout.setSpacing(theme.SPACING)
+        self.props_scroll = QScrollArea(self)
+        self.props_scroll.setWidget(self.props_host)
+        self.props_scroll.setWidgetResizable(True)
+        self.props_scroll.setFrameShape(QFrame.NoFrame)
+        self.props_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.props_scroll.setMinimumHeight(theme.SPACING * 6)
+        root.addWidget(self.props_scroll, 1)
 
-        self.model_combo = icons.make_combo(self)
-        self.model_combo.setToolTip("Which shading equations the renderer runs")
+        self.model_combo = icons.make_combo(self.props_host)
+        self.model_combo.setToolTip(TIP_MODEL)
         self.model_combo.currentIndexChanged.connect(self._on_model_selected)
-        form.addRow("Shading Model", self.model_combo)
+        self._model_row, model_layout = self._new_row("Shading Model", TIP_MODEL)
+        model_layout.addWidget(self.model_combo, 1)
+        model_layout.addWidget(_reset_button(
+            "The shading model the asset declared for this material", "Reset shading model",
+            self._model_row, self._on_reset_model))
+        self.props_layout.addWidget(self._model_row)
 
-        # Parameters move with the model, so their rows live in one container that is
-        # thrown away and rebuilt. The height bound keeps Alpha Clip and the shading
-        # switch reachable when a model carries every slider at once.
-        self.params_host = QWidget(self)
-        self.params_layout = QVBoxLayout(self.params_host)
-        self.params_layout.setContentsMargins(0, 0, 0, 0)
-        self.params_layout.setSpacing(theme.SPACING)
-        self.params_scroll = QScrollArea(self)
-        self.params_scroll.setWidget(self.params_host)
-        self.params_scroll.setWidgetResizable(True)
-        self.params_scroll.setFrameShape(QFrame.NoFrame)
-        self.params_scroll.setMinimumHeight(theme.SPACING * 4)
-        self.params_scroll.setMaximumHeight(260)
-        form.addRow("Parameters", self.params_scroll)
-
-        self.bc_edit = _path_label(self)
-        self.normal_edit = _path_label(self)
-        self.clip_spin = QDoubleSpinBox(self)
+        self.bc_thumb = _thumb_label(self.props_host)
+        self.bc_edit = _path_label(self.props_host)
+        self.normal_thumb = _thumb_label(self.props_host)
+        self.normal_edit = _path_label(self.props_host)
+        self.clip_spin = QDoubleSpinBox(self.props_host)
         self.clip_spin.setRange(0.0, 1.0)
         self.clip_spin.setSingleStep(0.01)
         self.clip_spin.setDecimals(3)
         self.clip_spin.setValue(DEFAULT_ALPHA_CLIP)
+        self.clip_spin.setToolTip(TIP_CLIP)
         self.clip_spin.valueChanged.connect(self._on_clip_changed)
 
-        form.addRow(describe_kind("base_color_map"), self._map_row("bc", self.bc_edit))
-        form.addRow(describe_kind("normal_map"), self._map_row("n", self.normal_edit))
-        form.addRow("Alpha Clip", self.clip_spin)
-        # The shading side is a switch, not a read-only note: section 5 asks for a
-        # double sided toggle whose initial value comes from the material table.
-        self.two_sided_check = QCheckBox("Two sided", self)
+        # The shading side is a switch, not a read-only note: section 5 asks for a double
+        # sided toggle whose initial value comes from the material table.
+        self.two_sided_check = QCheckBox("Two sided", self.props_host)
         # Pinned separately from the visible text: the state annotation next to this box
         # used to print the same words again (the ``31_09_material_editor`` acceptance shot
         # showed "Two sided" twice on one row), and an accessible name that merely happens to
         # equal the visible label is what makes that wording safe to change.
         self.two_sided_check.setAccessibleName("Two sided")
-        self.two_sided_check.setToolTip(
-            "Double sided shading, from the controller's material table")
+        self.two_sided_check.setToolTip(TIP_SIDE)
         self.two_sided_check.toggled.connect(self._on_two_sided)
-        self.two_sided_label = QLabel("-")
+        self.two_sided_label = QLabel("-", self.props_host)
         self.two_sided_label.setProperty("role", "dim")
-        side_row = QHBoxLayout()
-        side_row.setSpacing(theme.SPACING)
-        side_row.addWidget(self.two_sided_check)
-        side_row.addWidget(self.two_sided_label)
-        side_row.addStretch(1)
-        side = QWidget(self)
-        side.setLayout(side_row)
-        form.addRow("Shading", side)
-        root.addLayout(form)
+
+        self.props_layout.addWidget(
+            self._map_row("base_color_map", self.bc_thumb, self.bc_edit, TIP_BC))
+        self.props_layout.addWidget(
+            self._map_row("normal_map", self.normal_thumb, self.normal_edit, TIP_NORMAL))
+
+        clip_row, clip_layout = self._new_row("Alpha Clip", TIP_CLIP)
+        clip_layout.addWidget(self.clip_spin, 1)
+        self.clip_reset = _reset_button(
+            "Alpha clip back to {0}, the contract's cutout threshold".format(
+                DEFAULT_ALPHA_CLIP),
+            "Reset alpha clip", clip_row, self._on_reset_clip)
+        clip_layout.addWidget(self.clip_reset)
+        self.props_layout.addWidget(clip_row)
+
+        # The column name says what the row is without repeating the switch's own words:
+        # "Two Sided" here and "Two sided" on the box is one line printing one flag twice,
+        # which is the defect the hygiene sweep was written for.
+        side_row, side_layout = self._new_row("Shading Side", TIP_SIDE)
+        side_layout.addWidget(self.two_sided_check)
+        side_layout.addWidget(self.two_sided_label)
+        self.side_reset = _reset_button(
+            "Drop this row's own shading answer, so the answer comes from the asset and "
+            "the material's name again", "Reset shading side", side_row,
+            self._on_reset_side)
+        side_layout.addWidget(self.side_reset)
+        side_layout.addStretch(1)
+        self.props_layout.addWidget(side_row)
+
+        # Parameters are rows of the same list, so their host carries no heading and no
+        # box of its own; it is a sibling of the map rows, not a child of a form label.
+        self.params_host = QWidget(self.props_host)
+        self.params_layout = QVBoxLayout(self.params_host)
+        self.params_layout.setContentsMargins(0, 0, 0, 0)
+        self.params_layout.setSpacing(theme.SPACING)
+        self.props_layout.addWidget(self.params_host)
+
+        # The .T3D loader drops the parameters the viewer has no math for instead of
+        # guessing a mapping. That list is a fact about the loaded file, so it stays on
+        # screen until the next load rather than living in a status bar that moves on.
+        self.ignored_label = QLabel("", self.props_host)
+        self.ignored_label.setProperty("role", "dim")
+        self.ignored_label.setWordWrap(True)
+        self.ignored_label.setVisible(False)
+        self.props_layout.addWidget(self.ignored_label)
+        self.props_layout.addStretch(1)
 
         self.hint = QLabel("No asset loaded - material editing is unavailable.")
         self.hint.setProperty("role", "dim")
         self.hint.setWordWrap(True)
         root.addWidget(self.hint)
-        root.addStretch(1)
 
         self.name_label = QLabel("")
         self.name_label.setProperty("role", "mono")
@@ -293,18 +567,52 @@ class MaterialEditorTab(QWidget):
         self._set_enabled(False)
 
     # ------------------------------------------------------------------ rows
-    def _map_row(self, kind: str, display: QLabel) -> QWidget:
-        row = QWidget(self)
+    def _new_row(self, label: str, tip: str,
+                 dropper: Any = None) -> Tuple[QWidget, QHBoxLayout]:
+        """Start one property row: its name on the shared column, room for the value.
+
+        Every row is its own container on purpose.  The hygiene sweep asks who owns a
+        printer, and a panel that shares one grid across all rows asks it to compare every
+        label in the panel against every button; one host per row keeps a repeated word a
+        row level question.
+        """
+        if dropper is None:
+            row = QWidget(self.props_host)
+        else:
+            accept, drop = dropper
+            row = _DropRow(accept, drop, self.props_host)
         layout = QHBoxLayout(row)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(theme.SPACING)
+        layout.setSpacing(theme.SPACING // 2)
+        text = _RowLabel(label, row)
+        text.setProperty("role", "dim")
+        text.setToolTip(tip)
+        layout.addWidget(text)
+        return row, layout
+
+    def _map_row(self, key: str, thumb: QLabel, display: QLabel, tip: str) -> QWidget:
+        """One texture row: picture, stored name, the two file doors and the way back."""
+        kind = "bc" if key == "base_color_map" else "normal"
+        row, layout = self._new_row(
+            describe_kind(key), tip,
+            dropper=(self._wants_image_file, lambda path: self._drop_map(kind, path)))
+        layout.addWidget(thumb)
         layout.addWidget(display, 1)
-        browse = QPushButton("Browse")
+        browse = QPushButton("Browse", row)
+        browse.setToolTip("Pick a texture file for this slot")
         browse.clicked.connect(lambda _checked=False, k=kind: self._on_browse(k))
-        clear = QPushButton("Clear")
+        clear = QPushButton("Clear", row)
+        clear.setToolTip("Unassign this slot; the material shades with no map")
         clear.clicked.connect(lambda _checked=False, k=kind: self._on_clear(k))
         layout.addWidget(browse)
         layout.addWidget(clear)
+        reset = _reset_button(
+            "{0} back to the file the asset declared, or empty when it declared none".format(
+                describe_kind(key)),
+            "Reset {0}".format(describe_kind(key)), row,
+            lambda k=kind: self._on_reset_map(k))
+        layout.addWidget(reset)
+        setattr(self, "{0}_reset".format(kind), reset)
         return row
 
     # ------------------------------------------------------------------ model
@@ -327,6 +635,13 @@ class MaterialEditorTab(QWidget):
                                                     DEFAULT_ALPHA_CLIP))
             merged["params"] = dict(merged.get("params") or {})
             self._materials.append(merged)
+        # The reset marks answer "what did the asset say", and this is the only moment the
+        # panel is sure it is reading the asset rather than its own edits: the controller
+        # has not been written to since the load.  Every later write leaves this snapshot
+        # alone, so a reset works without reloading the file.
+        self._authored = {int(row["index"]): authored_view(row)
+                          for row in self._materials}
+        self._show_ignored()
         self._loading = True
         try:
             self.material_combo.clear()
@@ -429,6 +744,7 @@ class MaterialEditorTab(QWidget):
             return
         self._show_path(self.bc_edit, material.get("base_color_map"))
         self._show_path(self.normal_edit, material.get("normal_map"))
+        self._show_thumbs(material)
         self.clip_spin.blockSignals(True)
         self.clip_spin.setValue(float(material.get("alpha_clip",
                                                    DEFAULT_ALPHA_CLIP)))
@@ -468,6 +784,76 @@ class MaterialEditorTab(QWidget):
         self.source_label.setText(unified.rsplit("/", 1)[-1])
         self.source_label.setToolTip(unified)
 
+    def _show_ignored(self) -> None:
+        """Keep the refused parameter names of the last .T3D on screen.
+
+        A loader that silently drops half of a material is worse than one that says so:
+        the file looks applied and the picture disagrees.  The row states the count, which
+        is what fits, and the tooltip carries every name, which is what the person needs
+        in order to decide whether the viewer is wrong or the file is.
+        """
+        names = [str(item) for item in self.last_ignored if str(item)]
+        if not names:
+            self.ignored_label.setText("")
+            self.ignored_label.setToolTip("")
+            self.ignored_label.setVisible(False)
+            return
+        head = names[:2]
+        rest = len(names) - len(head)
+        listed = ", ".join(head) + (" and {0} more".format(rest) if rest else "")
+        self.ignored_label.setText("Ignored {0} name(s) from the material file: {1}"
+                                  .format(len(names), listed))
+        self.ignored_label.setToolTip("; ".join(names))
+        self.ignored_label.setVisible(True)
+
+    # ----------------------------------------------------------- thumbnails
+    def _show_thumbs(self, material: Dict[str, Any]) -> None:
+        """Paint the two texture rows' pictures, asking for what is not decoded yet."""
+        for key, widget in (("base_color_map", self.bc_thumb),
+                           ("normal_map", self.normal_thumb)):
+            path = str(material.get(key) or "")
+            pixmap = self._thumbs.get(path)
+            if pixmap is None:
+                widget.clear()
+                widget.setToolTip("no picture yet" if path else "no texture assigned")
+                if path:
+                    self._request_thumb(path)
+                continue
+            widget.setPixmap(pixmap)
+            widget.setToolTip(path)
+
+    def _request_thumb(self, path: str) -> None:
+        """Queue one decode, at most once per path, and never on this thread."""
+        text = str(path or "").strip()
+        if not text or text in self._thumbs or text in self._thumb_miss:
+            return
+        if text in self._thumb_tasks:
+            return
+        if not callable(getattr(self._facade, "texture_pixels", None)):
+            # The door is optional: a session that cannot hand back pixels gets no
+            # picture, which is the same rule that keeps an unanswered parameter catalog
+            # from drawing invented sliders.
+            return
+        task = _ThumbTask(self._facade, text, THUMB_DECODE)
+        task.signals.ready.connect(self._on_thumb_ready)
+        self._thumb_tasks[text] = task
+        self._thumb_pool.start(task)
+
+    def _on_thumb_ready(self, path: str, image: Any) -> None:
+        self._thumb_tasks.pop(str(path), None)
+        if image is None:
+            self._thumb_miss.append(str(path))
+            return
+        try:
+            self._thumbs[str(path)] = QPixmap.fromImage(image)
+        except (RuntimeError, TypeError):
+            self._thumb_miss.append(str(path))
+            return
+        material = self.current_material()
+        if material is not None and str(path) in (str(material.get("base_color_map")),
+                                                 str(material.get("normal_map"))):
+            self._show_thumbs(material)
+
     def _show_model(self, material: Dict[str, Any]) -> None:
         model = str(material.get("model") or "standard")
         self._rebuild_params(model, material.get("params") or {})
@@ -505,6 +891,7 @@ class MaterialEditorTab(QWidget):
                     widget.setParent(None)
                     widget.deleteLater()
             self._param_widgets = {}
+            self._swatches = {}
             specs = self._model_specs(model)
             self.model_combo.blockSignals(True)
             try:
@@ -516,7 +903,7 @@ class MaterialEditorTab(QWidget):
             finally:
                 self.model_combo.blockSignals(False)
             if not specs:
-                note = QLabel("No parameters for this model")
+                note = QLabel("No parameters for this model", self.params_host)
                 note.setProperty("role", "dim")
                 self.params_layout.addWidget(note)
             for spec in specs:
@@ -531,20 +918,26 @@ class MaterialEditorTab(QWidget):
         return []
 
     def _add_param_row(self, spec: Dict[str, Any], value: Any) -> None:
+        """Build one property row out of one ``PARAM_SPECS`` entry.
+
+        The row is the spec: its label, its range, its meaning as the tooltip and the
+        default it declares as the reset target.  Nothing here is written by hand, which
+        is what keeps a slider from shipping with no sentence next to it.
+        """
         name = str(spec["name"])
         label = str(spec.get("label") or name)
         low = float(spec.get("min", 0.0))
         high = float(spec.get("max", 1.0))
         step = float(spec.get("step", 0.01)) or 0.01
         decimals = 0 if step >= 1.0 else (2 if step >= 0.01 else 3)
+        # The explanation belongs to the parameter, so the spec carries it and the panel
+        # relays it.  An empty description shows no tooltip rather than an invented one.
+        tip = str(spec.get("description") or "")
         if str(spec.get("kind")) == COLOR_KIND:
-            row_widget = QWidget(self.params_host)
-            row = QHBoxLayout(row_widget)
-            row.setContentsMargins(0, 0, 0, 0)
-            row.setSpacing(theme.SPACING // 2)
-            spins: List[QDoubleSpinBox] = []
             components = list(value) if isinstance(value, (list, tuple)) else list(
                 spec.get("default") or [low, low, low])
+            row, layout = self._new_row(label, tip)
+            spins: List[QDoubleSpinBox] = []
             for axis in ("R", "G", "B"):
                 spin = self._make_spin(low, high, step, decimals)
                 spin.setPrefix(axis + " ")
@@ -554,11 +947,23 @@ class MaterialEditorTab(QWidget):
                         spin.setValue(float(components[index]))
                     except (TypeError, ValueError):
                         pass
+                spin.setToolTip("{0} of {1}{2}".format(
+                    axis, label.lower(), ", " + tip if tip else ""))
                 spin.valueChanged.connect(
                     lambda _value=False, n=name: self._on_color_changed(n))
-                row.addWidget(spin, 1)
+                layout.addWidget(spin, 1)
                 spins.append(spin)
-            self.params_layout.addWidget(_param_row(label, row_widget))
+            swatch = _swatch_button(self._components_of(spins), row,
+                                    lambda n=name: self._on_pick_color(n))
+            swatch.setToolTip("The colour this row holds; click to pick it"
+                              + (". " + tip if tip else ""))
+            layout.insertWidget(1, swatch)
+            self._swatches[name] = swatch
+            layout.addWidget(_reset_button(
+                "{0} back to the value the shading model declares".format(label),
+                "Reset {0}".format(label), row,
+                lambda n=name: self._on_reset_param(n)))
+            self.params_layout.addWidget(row)
             self._param_widgets[name] = (list(spins), spec)
             return
         spin = self._make_spin(low, high, step, decimals)
@@ -569,9 +974,56 @@ class MaterialEditorTab(QWidget):
             spin.setValue(float(value))
         except (TypeError, ValueError):
             pass
+        spin.setToolTip(tip or "{0} in {1}..{2}".format(label, low, high))
         spin.valueChanged.connect(lambda _value=False, n=name: self._on_param_changed(n))
-        self.params_layout.addWidget(_param_row(label, spin))
+        row, layout = self._new_row(label, tip or "A value of the selected shading model")
+        layout.addWidget(spin, 1)
+        layout.addWidget(_reset_button(
+            "{0} back to the value the shading model declares".format(label),
+            "Reset {0}".format(label), row,
+            lambda n=name: self._on_reset_param(n)))
+        self.params_layout.addWidget(row)
         self._param_widgets[name] = ([spin], spec)
+
+    @staticmethod
+    def _components_of(spins: Sequence[QDoubleSpinBox]) -> Tuple[float, float, float]:
+        return tuple(max(0.0, min(1.0, float(spin.value()))) for spin in spins[:3]) \
+            if len(spins) >= 3 else (1.0, 1.0, 1.0)
+
+    def _paint_swatch(self, name: str) -> None:
+        """Redraw one colour row's chip from the values its spin boxes hold."""
+        entry = self._param_widgets.get(name)
+        swatch = self._swatches.get(name)
+        if not entry or swatch is None:
+            return
+        swatch.setIcon(_swatch_icon(self._components_of(entry[0])))
+
+    def _on_pick_color(self, name: str) -> None:
+        """Let the picker own 0..1 and leave the fields the room above it.
+
+        ``QColorDialog`` cannot say 2.0, and a material in this asset family does use
+        factors above one to brighten a map, so the dialog writes three of the values and
+        the fields keep taking anything the spec's range allows.
+        """
+        entry = self._param_widgets.get(name)
+        if entry is None or self._current is None:
+            return
+        spins = entry[0]
+        initial = QColor()
+        initial.setRgbF(*self._components_of(spins), 1.0)
+        picked = QColorDialog.getColor(initial, self, "Pick {0}".format(
+            str(entry[1].get("label") or name)))
+        if not picked.isValid():
+            return
+        values = (picked.redF(), picked.greenF(), picked.blueF())
+        self._rebuilding = True
+        try:
+            for spin, component in zip(spins, values):
+                spin.setValue(float(component))
+        finally:
+            self._rebuilding = False
+        self._paint_swatch(name)
+        self.set_param(int(self._current), name, tuple(float(v) for v in values))
 
     def _make_spin(self, low: float, high: float, step: float,
                    decimals: int) -> QDoubleSpinBox:
@@ -580,6 +1032,10 @@ class MaterialEditorTab(QWidget):
         spin.setSingleStep(step)
         spin.setDecimals(decimals)
         spin.setProperty("role", "param")
+        # Three of these share a row with a name and a colour chip, and the dock is allowed
+        # down to a narrow column: the field has to stay usable rather than push the reset
+        # mark out of the panel.
+        spin.setMinimumWidth(48)
         return spin
 
     def _on_param_changed(self, name: str) -> None:
@@ -596,6 +1052,7 @@ class MaterialEditorTab(QWidget):
         widgets = self._param_widgets.get(name)
         if not widgets:
             return
+        self._paint_swatch(name)
         value = tuple(float(spin.value()) for spin in widgets[0])
         self.set_param(int(self._current), name, value)
 
@@ -612,16 +1069,223 @@ class MaterialEditorTab(QWidget):
             self.set_model(int(self._current), str(model))
 
     def _set_enabled(self, enabled: bool) -> None:
-        for widget in (self.material_combo, self.bc_edit, self.normal_edit,
-                       self.clip_spin, self.two_sided_check, self.load_button,
-                       self.model_combo, self.params_scroll):
-            widget.setEnabled(bool(enabled))
+        flag = bool(enabled)
+        for widget in (self.material_combo, self.model_combo, self.bc_edit,
+                       self.normal_edit, self.clip_spin, self.two_sided_check,
+                       self.load_button, self.reset_all_button, self.bc_reset,
+                       self.normal_reset, self.clip_reset, self.side_reset,
+                       self.props_scroll):
+            widget.setEnabled(flag)
         if not enabled:
             self.two_sided_check.setChecked(False)
             self.two_sided_label.setText("-")
+        # ``findChildren`` takes one type on this PySide6, not a tuple, so the two button
+        # classes are walked separately.  Everything built after the fixed rows -- the
+        # parameter rows and their marks -- comes and goes with the model, so it is reached
+        # by the walk rather than remembered in a list that would go stale on a rebuild.
         for button in self.findChildren(QPushButton):
-            if button.text() in ("Browse", "Clear"):
-                button.setEnabled(bool(enabled))
+            button.setEnabled(flag)
+        for button in self.findChildren(QToolButton):
+            if button is not self.reset_all_button:
+                button.setEnabled(flag)
+        for spin in self.findChildren(QDoubleSpinBox):
+            if spin is not self.clip_spin:
+                spin.setEnabled(flag)
+
+    # ------------------------------------------------------------- resets
+    def _authored_for(self, index: int) -> Dict[str, Any]:
+        return dict(self._authored.get(int(index)) or {})
+
+    def _on_reset_map(self, kind: str) -> None:
+        if self._current is None:
+            return
+        key = normalize_kind(kind)
+        wanted = str(self._authored_for(self._current).get(key) or "")
+        try:
+            self.apply_map(int(self._current), kind, wanted)
+        except (ValueError, KeyError) as exc:
+            self.error.emit(str(exc))
+
+    def _on_reset_clip(self) -> None:
+        if self._current is None:
+            return
+        wanted = float(self._authored_for(self._current).get(
+            "alpha_clip", DEFAULT_ALPHA_CLIP))
+        self.set_alpha_clip(int(self._current), wanted)
+
+    def _on_reset_model(self) -> None:
+        if self._current is None:
+            return
+        wanted = str(self._authored_for(self._current).get("model") or "standard")
+        self.set_model(int(self._current), wanted)
+
+    def _on_reset_side(self) -> None:
+        """Give the shading answer back to the asset.
+
+        The authored state is usually "the table declared nothing", and re-checking a box
+        cannot restore that: only dropping the explicit answer can.  So the row calls the
+        controller's clearing door when it declared nothing and the plain setter when it
+        declared a value.
+        """
+        if self._current is None:
+            return
+        declared = self._authored_for(self._current).get("double_sided")
+        if declared is None:
+            self.clear_shading(int(self._current))
+        else:
+            self.set_double_sided(int(self._current), bool(declared))
+
+    def clear_shading(self, index: int) -> Dict[str, Any]:
+        """Drop one row's own shading answer, asking the controller to do it.
+
+        A session that cannot clear is told so: the alternative is a mark that looks like
+        it did something while the checkbox keeps an answer the asset never gave.
+        """
+        material = self.material(index)
+        if material is None:
+            raise KeyError("no material {0}".format(index))
+        clearer = getattr(self._facade, "clear_double_sided", None)
+        if not callable(clearer):
+            message = "this session cannot drop the shading answer"
+            self.last_map_error = message
+            self.error.emit(message)
+            return {}
+        try:
+            reply = dict(clearer(int(index)) or {})
+        except Exception as exc:
+            self.last_map_error = "{0}: {1}".format(type(exc).__name__, exc)
+            self.error.emit(self.last_map_error)
+            self._show_current()
+            return {}
+        stands = reply.get("resolved")
+        position = self._position_of(index)
+        if position is not None and stands is not None:
+            self._materials[position]["double_sided"] = bool(stands)
+        self.change_log.append((int(index), "double_sided", "cleared"))
+        if self._current == int(index):
+            self._show_current()
+        fresh = self.material(index) or material
+        self.material_changed.emit(int(index), dict(fresh))
+        return dict(fresh)
+
+    def _on_reset_param(self, name: str) -> None:
+        entry = self._param_widgets.get(name)
+        if entry is None or self._current is None:
+            return
+        widgets, spec = entry
+        default = spec.get("default")
+        if str(spec.get("kind")) == COLOR_KIND:
+            values = [float(v) for v in (default or (0.0, 0.0, 0.0))][:3]
+            self._rebuilding = True
+            try:
+                for spin, component in zip(widgets, values):
+                    spin.setValue(float(component))
+            finally:
+                self._rebuilding = False
+            self._paint_swatch(name)
+            self.set_param(int(self._current), name, tuple(values))
+            return
+        self._rebuilding = True
+        try:
+            widgets[0].setValue(float(default if default is not None else 0.0))
+        finally:
+            self._rebuilding = False
+        self.set_param(int(self._current), name, float(default if default is not None
+                                                        else 0.0))
+
+    def _on_reset_all(self) -> None:
+        if self._current is None:
+            return
+        try:
+            self.reset_all(int(self._current))
+        except KeyError as exc:
+            self.error.emit(str(exc))
+
+    def reset_all(self, index: Optional[int] = None) -> Dict[str, Any]:
+        """Put one material back: authored rows to the asset, parameters to the model.
+
+        Two authorities, because the panel has two kinds of value.  A texture path, the
+        alpha clip and the shading answer are facts the asset stated, so the snapshot taken
+        at load is what "back" means.  The parameters have no per-asset statement -- a
+        ``.T3D`` can carry any subset -- so they go to what the shading model declares,
+        which is dev1's ``MaterialTable.reset_params`` and the only default the renderer
+        agrees with.
+        """
+        target = int(self._current if index is None else index)
+        material = self.material(target)
+        if material is None:
+            raise KeyError("no material {0}".format(target))
+        authored = self._authored_for(target)
+        declared = authored.get("double_sided")
+        if declared is None:
+            self.clear_shading(target)
+        else:
+            self.set_double_sided(target, bool(declared))
+        wanted_model = str(authored.get("model") or self.model(target))
+        if wanted_model != self.model(target):
+            self.set_model(target, wanted_model)
+        for kind, key in (("bc", "base_color_map"), ("normal", "normal_map")):
+            wanted = str(authored.get(key) or "")
+            if str(material.get(key) or "") != wanted:
+                self.apply_map(target, kind, wanted)
+        self.set_alpha_clip(target, float(authored.get("alpha_clip",
+                                                      DEFAULT_ALPHA_CLIP)))
+        params = self._reset_params(target)
+        fresh = self.material(target) or material
+        fresh["params"] = params
+        position = self._position_of(target)
+        if position is not None:
+            self._materials[position]["params"] = dict(params)
+        self.change_log.append((target, "reset_all", dict(params)))
+        if self._current == target:
+            self._show_current()
+        self.material_changed.emit(target, dict(fresh))
+        return dict(fresh)
+
+    def _reset_params(self, index: int) -> Dict[str, Any]:
+        """Hand the parameter reset to the controller, or to the spec defaults.
+
+        ``reset_material`` is the door dev1's table puts its own defaults behind; when a
+        session has no such door the spec's own default is still an authority the panel is
+        allowed to write, because it is the same number relayed by ``material_models``.
+        """
+        resetter = getattr(self._facade, "reset_material", None)
+        if callable(resetter):
+            try:
+                reply = dict(resetter(int(index)) or {})
+            except Exception as exc:
+                self.error.emit("{0}: {1}".format(type(exc).__name__, exc))
+                return dict((self.material(index) or {}).get("params") or {})
+            if isinstance(reply.get("params"), dict):
+                return dict(reply["params"])
+            return dict((self.material(index) or {}).get("params") or {})
+        return {
+            str(spec["name"]): spec.get("default")
+            for spec in self._model_specs(self.model(index))
+        }
+
+    # --------------------------------------------------------------- drops
+    def _wants_image_file(self, path: str) -> bool:
+        return bool(path) and str(path).lower().endswith(MAP_SUFFIXES)
+
+    def _wants_material_file(self, path: str) -> bool:
+        return bool(path) and str(path).lower().endswith(MATERIAL_SUFFIXES)
+
+    def _drop_map(self, kind: str, path: str) -> None:
+        if self._current is None:
+            return
+        try:
+            self.apply_map(int(self._current), kind, path)
+        except (ValueError, KeyError) as exc:
+            self.error.emit(str(exc))
+
+    def _drop_material_file(self, path: str) -> None:
+        if self._current is None:
+            return
+        try:
+            self.load_material_file(int(self._current), path)
+        except (ValueError, KeyError) as exc:
+            self.error.emit(str(exc))
 
     # ------------------------------------------------------------------ edits
     def apply_map(self, index: int, kind: str, path: str) -> Dict[str, Any]:
@@ -834,6 +1498,11 @@ class MaterialEditorTab(QWidget):
             self.error.emit(self.last_map_error)
             return dict(material)
         self.last_map_error = ""
+        # The loader refuses the names the viewer has no shader for and says which. That
+        # list is shown, not logged: a material that half applied has to read as half.
+        refused = reply.get("ignored") if isinstance(reply, dict) else None
+        self.last_ignored = [str(item) for item in (refused or []) if str(item)]
+        self._show_ignored()
         position = self._position_of(index)
         # Read the row back from the controller when it can be asked: the loader set
         # the model, the parameters and possibly two texture paths in one call.
@@ -906,17 +1575,83 @@ def _model_label(model: str) -> str:
     return str(model).replace("_", " ").strip().title()
 
 
-def _param_row(label: str, widget: QWidget) -> QWidget:
-    """One parameter row: the spec label beside the control it names."""
-    row = QWidget(widget.parent())
-    layout = QHBoxLayout(row)
-    layout.setContentsMargins(0, 0, 0, 0)
-    layout.setSpacing(theme.SPACING)
-    text = QLabel(label, row)
-    text.setProperty("role", "dim")
-    layout.addWidget(text, 1)
-    layout.addWidget(widget, 2)
-    return row
+def _reset_button(tip: str, name: str, parent: QWidget,
+                  slot: Callable[[], None]) -> QToolButton:
+    """One row's way back, drawn as a glyph and named to a screen reader.
+
+    The button carries no text on purpose.  The panel already prints the row's name, and a
+    word on the mark too is the shape the hygiene sweep exists to refuse -- a control that
+    repeats its own label.  ``icons.reset_icon`` draws the turn, and ``accessibleName`` is
+    where the words go, so the button is still describable without being duplicated.
+    """
+    button = QToolButton(parent)
+    button.setIcon(icons.reset_icon(icons.BLACK, (RESET_PX,)))
+    button.setIconSize(_square(RESET_PX))
+    button.setAutoRaise(True)
+    button.setFocusPolicy(Qt.NoFocus)
+    button.setFixedSize(RESET_PX + 8, RESET_PX + 6)
+    button.setToolTip(tip)
+    button.setAccessibleName(name)
+    button.clicked.connect(lambda _checked=False: slot())
+    return button
+
+
+def _square(side: int) -> QSize:
+    """An icon size that matches the mark's own edge, so nothing is resampled."""
+    return QSize(int(side), int(side))
+
+
+def _swatch_pixmap(components: Sequence[float]) -> QPixmap:
+    """A chip of the row's own colour, edged with the theme's border.
+
+    Unlike the glyphs in :mod:`atreeviewer.ui.icons` this one is allowed a colour outside
+    the palette: 10.32 restricts the *icon* set, and this is a value readout -- the same
+    kind of thing a texture thumbnail is.  The edge keeps it visible on a light or a dark
+    surface, including when the colour itself is white.
+    """
+    side = SWATCH_PX
+    canvas = QPixmap(side, side)
+    canvas.fill(Qt.transparent)
+    painter = QPainter(canvas)
+    painter.setRenderHint(QPainter.Antialiasing, False)
+    values = list(components) + [1.0, 1.0, 1.0]
+    channels = [max(0, min(255, int(round(float(v) * 255.0)))) for v in values[:3]]
+    painter.setPen(QPen(QColor(theme.PALETTE["border"]), 1))
+    painter.setBrush(QColor(channels[0], channels[1], channels[2]))
+    painter.drawRect(0, 0, side - 1, side - 1)
+    painter.end()
+    return canvas
+
+
+def _swatch_icon(components: Sequence[float]) -> QIcon:
+    return QIcon(_swatch_pixmap(components))
+
+
+def _swatch_button(components: Sequence[float], parent: QWidget,
+                   slot: Callable[[], None]) -> QToolButton:
+    """The colour of a vector parameter, and the door to the picker.
+
+    A triple of numbers is not a colour to look at.  The chip shows what the row holds and
+    opens ``QColorDialog``; the fields stay, because a factor above one -- which this
+    asset family uses to brighten a map -- is something no picker can say.
+    """
+    button = QToolButton(parent)
+    button.setIcon(_swatch_icon(components))
+    button.setIconSize(_square(SWATCH_PX))
+    button.setAutoRaise(True)
+    button.setFocusPolicy(Qt.NoFocus)
+    button.setFixedSize(SWATCH_PX + 6, SWATCH_PX + 4)
+    button.clicked.connect(lambda _checked=False: slot())
+    return button
+
+
+def _thumb_label(parent: QWidget) -> QLabel:
+    """The picture a texture row is holding, so the name is not the only evidence."""
+    label = QLabel(parent)
+    label.setFixedSize(THUMB_PX, THUMB_PX)
+    label.setAlignment(Qt.AlignCenter)
+    label.setToolTip("no picture yet")
+    return label
 
 
 def _path_label(parent: QWidget) -> QLabel:
@@ -925,8 +1660,10 @@ def _path_label(parent: QWidget) -> QLabel:
     label.setTextInteractionFlags(Qt.TextSelectableByMouse)
     # Wide enough for a real texture file name (T_Yoshino_Cherry_01_Bark_C.TGA is 30
     # characters of monospace) so the row shows the name instead of an ellipsis.  The
-    # directory never fits and is not meant to: it lives in the tooltip.
-    label.setMinimumWidth(216)
+    # directory never fits and is not meant to: it lives in the tooltip.  Shorter than the
+    # 216 px the old form row asked for, because the same row now also carries the
+    # thumbnail, the row name and the way back, and a dock is allowed to be narrow.
+    label.setMinimumWidth(120)
     return label
 
 

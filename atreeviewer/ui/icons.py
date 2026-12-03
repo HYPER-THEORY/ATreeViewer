@@ -51,9 +51,10 @@ rule for the two dock title buttons, which are still drawn block for block above
 
 from __future__ import annotations
 
+import math
 from typing import Dict, Optional, Sequence, Tuple
 
-from PySide6.QtCore import QObject, QEvent, QPointF, QRect, Qt
+from PySide6.QtCore import QObject, QEvent, QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractButton, QComboBox, QStyle, QStyleOptionComboBox, QWidget,
@@ -415,6 +416,91 @@ def float_icon(color: str = TITLE_INK, sizes: Sequence[int] = ICON_SIZES) -> QIc
 
 def arrow_icon(color: str = ACCENT, sizes: Sequence[int] = ICON_SIZES) -> QIcon:
     return _icon_for(arrow_pixmap, color, sizes)
+
+
+#: Stroke weight of the reset glyph's ring, in logical pixels. Lighter than the eye's,
+#: because the mark sits at the end of a row of controls and has to read as the least
+#: important thing on the line until it is hovered.
+RESET_PEN = 1.25
+
+#: Where the reset ring starts and how far it travels, in degrees. Qt measures angles in
+#: sixteenths of a degree, counter clockwise, zero at three o'clock. Sweeping 270 degrees
+#: from 120 leaves a 90 degree gap across the top right, and the head lands in that gap
+#: pointing along the travel: one open circle with an arrow on it, the shape everyone
+#: already reads as "put this back".
+RESET_START = 120.0
+RESET_SPAN = 270.0
+
+
+def _reset_geometry(box: QRect) -> Tuple[float, float, float, float]:
+    """``(cx, cy, radius, pen)`` for the reset ring ``box`` has room for.
+
+    The radius keeps one pen width of air inside the box on every side, so the glyph never
+    touches a neighbouring control's pixels, and it is clamped to what a 12 px mark can carry
+    without turning into a disc.
+    """
+    center = box.center()
+    cx = float(center.x()) + 0.5
+    cy = float(center.y()) + 0.5
+    pen = max(1.0, min(RESET_PEN, float(min(box.width(), box.height())) / 11.0))
+    radius = max(3.0, min((float(box.width()) - 2.0 * pen - 2.0) / 2.0,
+                          (float(box.height()) - 2.0 * pen - 2.0) / 2.0))
+    return cx, cy, radius, pen
+
+
+def paint_reset(target, box: QRect, color: str = BLACK) -> None:
+    """Draw the reset glyph inside ``box``: an open ring with a head on its end.
+
+    Stroked rather than filled for the same reason the eye is (CONTRACT.md 10.44): a ring
+    stays a ring at 12 px, and the row's label keeps the width it needs. The head is a
+    filled triangle on the ring's own radius, so the mark is one line with a point on it
+    and not two shapes that happen to overlap.
+    """
+    painter, owns = _vector_painter_for(target)
+    cx, cy, radius, pen = _reset_geometry(box)
+    ink = QColor(color)
+    start = RESET_START
+    end = RESET_START + RESET_SPAN
+    painter.save()
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.translate(cx, cy)
+    painter.setBrush(Qt.NoBrush)
+    painter.setPen(QPen(ink, pen, Qt.SolidLine, Qt.FlatCap, Qt.RoundJoin))
+    rect = QRectF(-radius, -radius, 2.0 * radius, 2.0 * radius)
+    painter.drawArc(rect, int(round(start * 16.0)), int(round(RESET_SPAN * 16.0)))
+    # Qt's y axis points down, so a point at angle ``a`` sits at (cos a, -sin a) and the
+    # counter clockwise tangent there is (-sin a, -cos a). The head is drawn at the sweep's
+    # end, one pen width of base either side of the ring, reaching forward into the gap.
+    reach = max(2.4, radius * 0.62)
+    half = max(1.6, radius * 0.42)
+    ax = math.cos(math.radians(end))
+    ay = -math.sin(math.radians(end))
+    tx = -math.sin(math.radians(end))
+    ty = -math.cos(math.radians(end))
+    head = QPainterPath()
+    head.moveTo(ax * radius + tx * reach, ay * radius + ty * reach)
+    head.lineTo(ax * (radius + half), ay * (radius + half))
+    head.lineTo(ax * (radius - half), ay * (radius - half))
+    head.closeSubpath()
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(ink)
+    painter.drawPath(head)
+    painter.restore()
+    if owns:
+        painter.end()
+
+
+def reset_pixmap(size: int = 14, color: str = BLACK,
+                 scale: float = PIXEL_SUPERSAMPLE) -> QPixmap:
+    """The reset glyph on its own transparent square, at ``scale`` x its logical size."""
+    side = _square(size)
+    canvas = _high_res_canvas(side, scale)
+    paint_reset(canvas, QRect(0, 0, side, side), color)
+    return canvas
+
+
+def reset_icon(color: str = BLACK, sizes: Sequence[int] = ICON_SIZES) -> QIcon:
+    return _icon_for(lambda size, ink: reset_pixmap(size, ink), color, sizes)
 
 
 #: Dock button object names Qt gives the two title bar buttons, with the glyph each one gets.

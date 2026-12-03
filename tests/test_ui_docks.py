@@ -68,7 +68,8 @@ from atreeviewer.ui.hierarchy_outline import (  # noqa: E402
 from atreeviewer.ui.main_window import MainWindow, _first_supported_file  # noqa: E402
 import atreeviewer.ui.main_window as ui_main  # noqa: E402  (for the dialog seams)
 from atreeviewer.ui.material_editor import (  # noqa: E402
-    DEFAULT_ALPHA_CLIP, MaterialEditorTab, normalize_kind, sanitize_path,
+    DEFAULT_ALPHA_CLIP, MaterialEditorTab, authored_view, image_from_block,
+    normalize_kind, sanitize_path,
 )
 from atreeviewer.ui.status_overlay import (  # noqa: E402
     READOUT_SLACK, StatusOverlay, readout_device_rect,
@@ -5483,6 +5484,244 @@ class TestMaterialEditor(unittest.TestCase):
             empty.set_param(0, "roughness", 0.5)
         with self.assertRaises(KeyError):
             empty.load_material_file(0, "anything.T3D")
+
+    # ------------------------------------------------------- P0: one flat list
+    def test_the_rows_are_one_flat_scroll_list(self):
+        """P0-1: the maps and the parameters are one list, not a form plus a sub-scroll.
+
+        The old panel buried the parameters behind a second scroll inside a capped form
+        row, which made a ten-slider model unusable and put the two things an artist
+        compares furthest apart.  The rewrite is a single :class:`QScrollArea` whose host
+        holds the fixed rows and the parameter host as siblings, so a nested params scroll
+        must be gone and the parameter rows must live under the same scroll.
+        """
+        self.assertEqual(type(self.tab.props_scroll).__name__, "QScrollArea")
+        self.assertFalse(hasattr(self.tab, "params_scroll"),
+                         "a second scrolling list came back beside the flat one")
+        # The parameter host is a child of the scroll's content, not its own viewport.
+        self.assertIs(self.tab.props_scroll.widget(), self.tab.props_host)
+        parent = self.tab.params_host.parent()
+        seen = []
+        while parent is not None:
+            seen.append(parent)
+            parent = parent.parent()
+        self.assertIn(self.tab.props_host, seen,
+                      "the parameter rows are not inside the one flat list")
+        # The fixed rows and the parameter host share the one vertical layout.
+        self.assertGreaterEqual(self.tab.props_layout.indexOf(self.tab._model_row), 0,
+                                "the shading model row is not in the flat list")
+        self.assertGreaterEqual(self.tab.props_layout.indexOf(self.tab.params_host), 0,
+                                "the parameter host is not in the flat list")
+        self.assertGreaterEqual(self.tab.props_layout.count(), 5)
+
+    # ------------------------------------------------------- P0: next-frame sync
+    def test_editing_a_material_asks_the_viewport_to_sync_once_per_frame(self):
+        """P0-2: many edits in one frame collapse to a single material push.
+
+        The contract is "next frame, merged", not "immediately per keystroke" and not a
+        120 ms debounce.  :meth:`ViewportTab.request_material_sync` only flags the panel
+        dirty; the push happens once, at the head of the next draw, however many edits
+        asked for it.
+        """
+        tab = ViewportTab(controller=self.controller, renderer=FakeRenderer())
+        self.addCleanup(_destroy, tab)
+        tab.resize(320, 240)
+        tab.show()
+        _pump()
+        start = tab.material_sync_count()
+        tab.request_material_sync()
+        tab.request_material_sync()
+        tab.request_material_sync()
+        self.assertTrue(tab._materials_stale,
+                        "a request must mark the panel for one push")
+        self.assertEqual(tab.material_sync_count(), start,
+                         "the request pushed before the frame was drawn")
+        tab._push_materials_once()
+        self.assertEqual(tab.material_sync_count(), start + 1,
+                         "three edits have to become exactly one push")
+        self.assertFalse(tab._materials_stale)
+        tab._push_materials_once()
+        self.assertEqual(tab.material_sync_count(), start + 1,
+                         "a clean panel must not push again")
+
+    # ------------------------------------------------------- P1: reset, one row
+    def test_reset_all_goes_back_to_the_asset_and_the_model(self):
+        """P0-3 / P1: Reset All returns the authored rows and the model defaults.
+
+        Two authorities: a texture, the clip and the shading answer go back to what the
+        asset declared at load (the snapshot), while the parameters go to what the shading
+        model declares (the controller's ``reset_material``), because a ``.T3D`` can carry
+        any subset and there is no per-asset statement to fall back to.
+        """
+        real = _texture("reset_bc.TGA")
+        self.tab.set_alpha_clip(0, 0.9)
+        self.tab.set_model(0, "megaplant_leaves")
+        self.tab.set_param(0, "normal_strength", 5.0)
+        self.tab.apply_map(0, "bc", real)
+        authored = self.tab._authored[0]
+        self.assertAlmostEqual(authored["alpha_clip"], DEFAULT_ALPHA_CLIP, places=6)
+        self.assertEqual(authored["model"], "standard")
+        self.tab.reset_all(0)
+        _pump()
+        self.assertAlmostEqual(self.tab.alpha_clip(0), DEFAULT_ALPHA_CLIP, places=6)
+        self.assertEqual(self.tab.model(0), "standard")
+        self.assertEqual(self.tab.material(0)["base_color_map"], "")
+        # The parameters are the standard model's defaults, re-keyed by the controller.
+        params = self.tab.material(0)["params"]
+        self.assertAlmostEqual(float(params["roughness"]), 0.5, places=6)
+        self.assertAlmostEqual(float(params["metallic"]), 0.0, places=6)
+        self.assertNotIn("normal_strength", params,
+                         "reset to standard must drop the leaves-only parameter")
+        self.assertIn("reset_all", [key for _i, key, _v in self.tab.change_log])
+
+    def test_a_single_row_reset_moves_only_its_own_row(self):
+        """P1: the per-row mark resets one value and leaves the rest of the row alone."""
+        self.tab.set_alpha_clip(0, 0.9)
+        self.tab.set_model(0, "megaplant_leaves")
+        before_model = self.tab.model(0)
+        self.tab._on_reset_clip()
+        _pump()
+        self.assertAlmostEqual(self.tab.alpha_clip(0), DEFAULT_ALPHA_CLIP, places=6)
+        self.assertEqual(self.tab.model(0), before_model,
+                         "the clip mark reached into the model row")
+
+    def test_clearing_the_shading_answer_hands_it_back_to_the_asset(self):
+        """P1: dropping the shading answer is not the same as re-checking the box.
+
+        The authored state is usually "the table declared nothing", which a checkbox cannot
+        restore -- only the controller's clearing door can.  ``clear_shading`` enters that
+        door and records a ``cleared`` write rather than a boolean one.
+        """
+        self.tab.set_double_sided(0, True)
+        self.tab.change_log.clear()
+        seen = []
+        self.tab.material_changed.connect(lambda i, p: seen.append(i))
+        reply = self.tab.clear_shading(0)
+        _pump()
+        self.assertIn((0, "double_sided", "cleared"), self.tab.change_log)
+        self.assertEqual(seen, [0], "the viewport has to be told to redraw")
+        self.assertIsInstance(reply, dict)
+
+    # ------------------------------------------------------- P1: thumbnails
+    def test_a_decoded_thumbnail_reaches_its_row(self):
+        """P1: the texture row shows the file itself, decoded off the GUI thread.
+
+        The shipped bark map is 4096 px; reading it on the panel thread froze the dock, so
+        the pixels come back through the facade's optional door and the panel only converts
+        them.  This drives the conversion and paint path directly, which is what the pool
+        worker's signal reaches on the GUI thread.
+        """
+        real = _texture("thumb_probe.TGA")
+        payload = self.controller.texture_pixels(real, 64)
+        self.assertIsInstance(payload, dict)
+        image = image_from_block(payload)
+        self.assertIsNotNone(image)
+        self.assertFalse(image.isNull())
+        self.tab.apply_map(0, "bc", real)
+        self.tab._on_thumb_ready(real, image)
+        self.assertIn(real, self.tab._thumbs)
+        self.tab._show_thumbs(self.tab.current_material())
+        self.assertIsNotNone(self.tab.bc_thumb.pixmap(),
+                             "the decoded picture never reached the row")
+
+    def test_a_thumbnail_that_cannot_be_decoded_is_not_requeued(self):
+        """P1: a decode that answers with nothing is remembered, so it is asked once."""
+        self.tab._on_thumb_ready("missing_probe.tga", None)
+        self.assertIn("missing_probe.tga", self.tab._thumb_miss)
+        self.tab._request_thumb("missing_probe.tga")
+        self.assertNotIn("missing_probe.tga", self.tab._thumb_tasks,
+                         "a refused decode was queued again")
+
+    def test_the_thumbnail_door_is_optional(self):
+        """A session that cannot hand back pixels gets no picture, never an invented one.
+
+        Same rule that keeps an unanswered parameter catalog from drawing sliders: the
+        thumbnail reads the pixels through the facade's optional door and a controller that
+        has no such door simply yields no task.
+        """
+        quiet = MaterialEditorTab(controller=_SilentMaterialController())
+        self.addCleanup(_destroy, quiet)
+        quiet.refresh()
+        quiet._request_thumb("anything.tga")
+        self.assertEqual(quiet._thumb_tasks, {})
+
+    # ------------------------------------------------------- P1: per-row drops
+    def test_a_row_takes_only_the_file_kind_it_means(self):
+        """P1: where the pointer is released picks the slot, by extension.
+
+        A ``.TGA`` cannot land on the ``.T3D`` door and the other way round, so the accept
+        predicate is split per row and the drop reaches the same method the button calls.
+        """
+        self.assertTrue(self.tab._wants_image_file("x.TGA"))
+        self.assertTrue(self.tab._wants_image_file("/a/b/c.png"))
+        self.assertFalse(self.tab._wants_image_file("x.t3d"))
+        self.assertTrue(self.tab._wants_material_file("x.T3D"))
+        self.assertFalse(self.tab._wants_material_file("x.png"))
+        real = _texture("drop_bc.TGA")
+        self.tab._drop_map("bc", real)
+        _pump()
+        self.assertEqual(self.tab.material(0)["base_color_map"], real)
+        target = os.path.join(_TMP_DIR, "drop_probe_foliage.T3D").replace("\\", "/")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        try:
+            with open(target, "w", encoding="ascii") as handle:
+                handle.write("MaterialInstanceCustomizedProperties {\n}")
+            self.tab._drop_material_file(target)
+            _pump()
+            self.assertEqual(self.tab.material(0)["source_material"], target)
+            self.assertEqual(self.tab.material(0)["model"], "megaplant_leaves")
+        finally:
+            if os.path.isfile(target):
+                os.remove(target)
+
+    # ------------------------------------------------------- P1: ignored report
+    def test_ignored_names_stay_on_screen_after_a_load(self):
+        """P1: a loader that drops names says which, and the report outlives the load.
+
+        A material that half applied has to read as half: the row states the count and the
+        tooltip carries every refused name, and the row stays until the next load rather
+        than living in a status bar that moves on.
+        """
+        self.tab.last_ignored = ["SubsurfaceColor", "Roughness", "Metallic", "Anisotropy"]
+        self.tab._show_ignored()
+        self.assertTrue(self.tab.ignored_label.isVisibleTo(self.tab))
+        self.assertIn("4", self.tab.ignored_label.text())
+        for name in ("SubsurfaceColor", "Anisotropy"):
+            self.assertIn(name, self.tab.ignored_label.toolTip())
+        self.tab.last_ignored = []
+        self.tab._show_ignored()
+        self.assertFalse(self.tab.ignored_label.isVisibleTo(self.tab))
+
+    # ------------------------------------------------------- P1: colour swatch
+    def test_a_colour_row_has_a_swatch_and_the_fields_keep_above_one(self):
+        """P1: the chip shows 0..1, but the number fields still take a factor above one.
+
+        ``QColorDialog`` cannot say 2.0 and this asset family brightens a map with factors
+        above one, so the swatch clamps what it paints while the spin boxes keep the spec
+        range.  The two must not be conflated: a field that refused 2.0 would lose a real
+        material value.
+        """
+        self.tab.set_model(0, "megaplant_leaves")
+        _pump()
+        self.assertIn("base_color_controls", self.tab._swatches)
+        swatch = self.tab._swatches["base_color_controls"]
+        self.assertIsInstance(swatch, QToolButton)
+        spins = self.tab._param_widgets["base_color_controls"][0]
+        # Drive the field itself: writing through the widget is the user's edit, and the
+        # spin has to accept a factor above one rather than clamp it away.
+        spins[0].setValue(2.0)
+        spins[1].setValue(0.5)
+        spins[2].setValue(0.0)
+        _pump()
+        self.assertAlmostEqual(spins[0].value(), 2.0, places=6,
+                               msg="the field clamped a real above-one factor")
+        self.assertEqual(tuple(self.tab.param(0, "base_color_controls")),
+                         (2.0, 0.5, 0.0),
+                         "the above-one value never reached the stored parameter")
+        self.assertEqual(self.tab._components_of(spins), (1.0, 0.5, 0.0),
+                         "the chip must show the colour, clipped to 0..1")
+        self.tab._paint_swatch("base_color_controls")
+        self.assertFalse(swatch.icon().isNull())
 
 
 # ---------------------------------------------------------------------------
