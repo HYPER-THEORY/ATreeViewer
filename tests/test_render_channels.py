@@ -1906,6 +1906,133 @@ class RenderChannelTest(unittest.TestCase):
         self.assertGreater(bind_ms, 0.0)
         _STATE["material_timing"] = (decode_ms, bind_ms, first)
 
+    def test_map_row_order_reaches_the_frame(self):
+        """The authored top of a map draws at the top of the frame, not the bottom.
+
+        This is the report no other case in this file could see: a map that sampled
+        mirrored still drew fully shaded, plausible colour, because every fixture map
+        was either flat or symmetric. ``_write_banded_map`` breaks the symmetry, and
+        the geometry underneath makes the expected answer exact rather than a matter of
+        taste -- ``uv_plane_geometry`` puts ``v = 0`` on the bottom edge of the quad, the
+        plane camera looks down -Z with +Y up, so the bottom rows of the frame are
+        precisely the texels ``v = 0`` reads. A top down upload, which is the bug,
+        paints the red band there instead of the blue one.
+
+        ``base_color`` is the channel to read it from: the standard model multiplies the
+        texel by a white tint inside ``srgb_to_linear`` and re-encodes with
+        ``linear_to_srgb``, so the returned bytes are the map's own.
+        """
+        path = _write_banded_map(_STATE.get("tmpdir"))
+        materials = _fake.material_table(count=1, base_color_map_path=path,
+                                         color=(1.0, 1.0, 1.0, 1.0))
+        if not materials.materials[0].base_color_map_path:
+            self.skipTest("no material map fixture available")
+        pixels = render_plane("base_color", background=False, materials=materials)
+        # Eight rows in, to stay off the quad edge where interpolation reaches outside
+        # the 0..1 uv range, and away from the band boundary at the middle.
+        top = pixels[8, WIDTH // 2, :3].astype(np.int16)
+        bottom = pixels[HEIGHT - 9, WIDTH // 2, :3].astype(np.int16)
+        for label, row, want in (
+            ("top", top, BAND_TOP[:3]), ("bottom", bottom, BAND_BOTTOM[:3])
+        ):
+            self.assertLessEqual(
+                int(np.max(np.abs(row - np.asarray(want, np.int16)))), 2,
+                "the %s of the frame reads %s, not the authored %s band %s -- a map "
+                "uploaded in decode order mirrors exactly like this"
+                % (label, row.tolist(), label, list(want)),
+            )
+
+
+class TextureRowOrderTest(unittest.TestCase):
+    """``load_image_rgba`` hands back rows reversed against the decode. Device free.
+
+    That single function is where a map file becomes a texture, and the reversal in it
+    is the whole fix for the report that material maps read mirrored on both the mesh
+    and the voxel path. The reason is a convention mismatch, not a broken decode:
+    ``.atree`` keeps the UV origin of the tool it was exported from, ``v = 0`` at the
+    bottom of the image, and ``docs/FORMAT.md`` states the stored value as
+    ``uv = bias + q * scale`` with no transform on top, while wgpu puts ``v = 0`` on the
+    first uploaded row. PIL decodes top down for both containers the assets ship, so the
+    rows have to be turned over once, here, before the upload and before the mip chain is
+    derived from them.
+
+    The reference sample reaches the same picture from the other side, baking the
+    ``UsdPreviewSurface`` y-flip into the imported UVs (``Showcase_Tree.cpp``), which is
+    why texel for texel the two agree and why the flip must not be applied twice.
+
+    These four asserts are the half that has to keep holding on a machine with no
+    device -- which is exactly where a regression would otherwise go unnoticed.
+    """
+
+    def test_rows_are_reversed_against_the_decode(self):
+        from atreeviewer.render.materials_gpu import load_image_rgba
+
+        path = _write_banded_map(_STATE.get("tmpdir"))
+        pixels, size, original = load_image_rgba(path, max_size=0)
+        self.assertEqual(pixels.shape, (64, 64, 4))
+        self.assertEqual(size, (64, 64))
+        self.assertEqual(original, (64, 64), "the flip was read as a resize")
+        self.assertTrue(pixels.flags["C_CONTIGUOUS"], "write_texture needs C order rows")
+        # Row 0 is the texel ``v = 0`` reads, so it is the authored bottom band.
+        self.assertEqual(pixels[0, 0].tolist(), list(BAND_BOTTOM))
+        self.assertEqual(pixels[31, 0].tolist(), list(BAND_BOTTOM))
+        self.assertEqual(pixels[32, 0].tolist(), list(BAND_TOP))
+        self.assertEqual(pixels[63, 0].tolist(), list(BAND_TOP))
+
+    def test_png_and_tga_land_in_the_same_order(self):
+        """The flip belongs to the upload, not to one container.
+
+        Both files come from the same array and both decode top down -- the TGA leaves
+        the descriptor origin bit clear, which is what the shipped ``.TGA`` maps do -- so
+        they must come back identical. A per format special case would break the real
+        assets, which are all TGA, while every synthetic case here is PNG.
+        """
+        from atreeviewer.render.materials_gpu import load_image_rgba
+
+        png = load_image_rgba(_write_banded_map(ext="png"), max_size=0)[0]
+        tga = load_image_rgba(_write_banded_map(ext="tga"), max_size=0)[0]
+        self.assertTrue(
+            np.array_equal(png, tga),
+            "PNG and TGA of one image upload different rows",
+        )
+
+    def test_the_flag_hands_back_the_files_own_rows(self):
+        """``flip_rows=False`` is the thumbnail answer, and it is not a second flip.
+
+        One reversal moves between the two consumers of this loader rather than being
+        applied by both: the bind wants the upload order pinned above, and
+        ``cli.controller.texture_pixels`` wants the file as a person sees it, because the
+        material editor puts those bytes into a ``QImage`` where row 0 is the top.  Leaving
+        the default there would mirror every thumbnail in that panel while the viewport
+        stayed right, which is the shape of the report this ruling came from.
+        """
+        from atreeviewer.render.materials_gpu import load_image_rgba
+
+        path = _write_banded_map(_STATE.get("tmpdir"))
+        stored = load_image_rgba(path, max_size=0, flip_rows=False)[0]
+        uploaded = load_image_rgba(path, max_size=0)[0]
+        self.assertEqual(stored[0, 0].tolist(), list(BAND_TOP))
+        self.assertEqual(stored[-1, 0].tolist(), list(BAND_BOTTOM))
+        self.assertTrue(
+            np.array_equal(stored, uploaded[::-1]),
+            "the two orders are not one reversal of each other",
+        )
+
+    def test_downscaling_keeps_the_same_order(self):
+        """The resize happens on the decode, so a smaller mip mirrors too."""
+        from atreeviewer.render.materials_gpu import load_image_rgba
+
+        pixels, size, original = load_image_rgba(
+            _write_banded_map(ext="tga"), max_size=16
+        )
+        self.assertEqual(size, (16, 16))
+        self.assertEqual(original, (64, 64))
+        self.assertGreater(
+            int(pixels[-1, 0, 0]), int(pixels[0, 0, 0]),
+            "the downscaled map lost the authored top band at its last row: %s %s"
+            % (pixels[0, 0].tolist(), pixels[-1, 0].tolist()),
+        )
+
 
 class _StubBuffer:
     """A buffer that records whether anything called ``destroy`` on it."""
@@ -4315,6 +4442,31 @@ def _write_base_color_map(_unused=None):
         array[..., 1] = 40
         array[..., 2] = 60
         array[..., 3] = 255
+        PIL.Image.fromarray(array, "RGBA").save(path)
+    return path
+
+
+#: The two halves of ``_write_banded_map``, in authored file order: ``BAND_TOP`` is the
+#: row a colour picker calls y = 0, which is not the row ``v = 0`` samples.
+BAND_TOP = (240, 30, 30, 255)
+BAND_BOTTOM = (30, 60, 240, 255)
+
+
+def _write_banded_map(_unused=None, ext="png"):
+    """A 64x64 map that is red on its top half and blue on its bottom half.
+
+    Row asymmetry is the whole point. Every other map fixture here is flat or
+    symmetric enough that an upside down upload still draws the same picture, so none
+    of them can tell a mirrored map from a correct one.
+    """
+    import PIL.Image
+
+    directory = _tmp_dir()
+    path = os.path.join(directory, "banded_rows.%s" % ext)
+    if not os.path.isfile(path):
+        array = np.zeros((64, 64, 4), np.uint8)
+        array[:32] = BAND_TOP
+        array[32:] = BAND_BOTTOM
         PIL.Image.fromarray(array, "RGBA").save(path)
     return path
 

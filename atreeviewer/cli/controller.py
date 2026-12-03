@@ -2482,6 +2482,12 @@ class HeadlessController(object):
         is the answer that says the session cannot serve a thumbnail at all -- no loader,
         no file, undecodable image -- which the panel reads as "draw no thumbnail", the
         same way it reads a model catalog it cannot ask.
+
+        ``flip_rows=False`` because a thumbnail is a picture of the file and not a
+        texture: the panel puts these bytes straight into a ``QImage``, whose row 0 is the
+        top of the image, while the loader's default order exists to satisfy a GPU that
+        reads ``v = 0`` off the first uploaded row (contract 10.50).  Leaving the default
+        here would mirror every map in the material editor.
         """
         module = _optional("image_loader")
         if module is None:
@@ -2493,7 +2499,9 @@ class HeadlessController(object):
         if not os.path.isfile(resolved):
             return None
         try:
-            pixels, size, original = module.load_image_rgba(resolved, int(max_size))
+            pixels, size, original = module.load_image_rgba(
+                resolved, int(max_size), flip_rows=False
+            )
         except Exception:
             return None
         try:

@@ -2810,6 +2810,36 @@ class ControllerBehaviourTest(unittest.TestCase):
         finally:
             probe.dispose()
 
+    def test_the_thumbnail_door_answers_with_the_files_own_rows(self):
+        """Contract 10.50: a thumbnail is a picture of the file, not an upload.
+
+        The loader reverses rows for the GPU, because wgpu reads ``v = 0`` off the first
+        uploaded row while a ``.atree`` stores ``v = 0`` at the bottom of the image.  This
+        door feeds ``material_editor.image_from_block``, which builds a ``QImage`` whose row
+        0 is the top of the picture, so the two consumers need opposite orders and the
+        panel would otherwise show every map mirrored while the viewport looked right.
+        The bytes are read back rather than compared through a widget: the promise is about
+        the door's answer, and the widget only copies what it is given.
+        """
+        import numpy as np
+        from PIL import Image
+
+        path = harness.unique_path("row_order_probe.png", "maps")
+        array = np.zeros((4, 2, 4), np.uint8)
+        array[:2] = (240, 30, 30, 255)
+        array[2:] = (30, 60, 240, 255)
+        Image.fromarray(array, "RGBA").save(path)
+        payload = self.controller.texture_pixels(path.replace("\\", "/"), 64)
+        self.assertIsInstance(payload, dict, self.controller.last_error)
+        width, height = int(payload["width"]), int(payload["height"])
+        self.assertEqual((width, height), (2, 4), "the door resized what it was asked for")
+        block = np.frombuffer(bytes(payload["pixels"]), np.uint8).reshape(height, width, 4)
+        self.assertEqual(
+            block[0, 0].tolist(), [240, 30, 30, 255],
+            "the door handed back upload order, so the panel mirrors the file",
+        )
+        self.assertEqual(block[-1, 0].tolist(), [30, 60, 240, 255])
+
 
 class MalformedContainerTest(CliSessionCase):
     """A file that looks close enough must be refused with a precise reason."""

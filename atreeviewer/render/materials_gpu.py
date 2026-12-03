@@ -148,14 +148,37 @@ def _as_color(value: Any) -> Tuple[float, float, float, float]:
 
 
 def load_image_rgba(
-    path: str, max_size: int = DEFAULT_MAX_SIZE
+    path: str,
+    max_size: int = DEFAULT_MAX_SIZE,
+    flip_rows: bool = True,
 ) -> Tuple[np.ndarray, Tuple[int, int], Tuple[int, int]]:
-    """Decode an image file to contiguous ``(H, W, 4)`` uint8 RGBA.
+    """Decode an image file to contiguous ``(H, W, 4)`` uint8 RGBA, ready to upload.
 
     Returns ``(pixels, (width, height), (original_width, original_height))``.
     ``max_size`` of 0 or None keeps the native resolution. Downsampling uses
     ``Image.BOX`` (true area average) rather than ``BILINEAR`` so a half size
     mip is not an aliased point sample.
+
+    With ``flip_rows``, which is the default because an upload is what this reader
+    exists for, the rows come back **reversed** against what PIL decoded. A
+    ``.atree`` keeps the UV origin of the DCC tool it was exported from: ``v = 0`` is
+    the bottom of the image, the OpenGL convention, and ``docs/FORMAT.md`` states the
+    stored value as ``uv = bias + q * scale`` with no transform on top. wgpu puts
+    ``v = 0`` on the first uploaded row, so a top-down decode lands the whole map
+    upside down and every leaf card samples the island mirrored across the atlas.
+    Reversing the rows here is the same single flip the reference sample gets by
+    baking the ``UsdPreviewSurface`` y-flip into the imported UVs
+    (``Showcase_Tree.cpp``, "Its UVs already carry the UsdPreviewSurface y-flip,
+    which SceneBuilder baked in from the imported material's texture transform"),
+    so the two agree texel for texel on the colour map and on the normal map
+    alike, and the ``uv0`` channel keeps reporting the stored value. Contract 10.50.
+
+    ``flip_rows=False`` hands back the file in the order a person sees it, which is the
+    right answer for a caller that paints the block rather than binds it: the material
+    editor's thumbnail door (``cli.controller.texture_pixels``) builds a ``QImage``, where
+    row 0 is the top of the picture, and taking the flip there too would show every
+    texture in that panel upside down.  The default stays the upload's order: the flag
+    moves the one reversal between the two consumers, it never adds a second one.
     """
     from PIL import Image
 
@@ -183,7 +206,7 @@ def load_image_rgba(
         ) from exc
     if array.ndim == 2:
         array = np.repeat(array[:, :, None], 4, axis=2)
-    pixels = np.ascontiguousarray(array, dtype=np.uint8)
+    pixels = np.ascontiguousarray(array[::-1] if flip_rows else array, dtype=np.uint8)
     return pixels, (int(pixels.shape[1]), int(pixels.shape[0])), original
 
 

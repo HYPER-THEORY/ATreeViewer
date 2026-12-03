@@ -3339,3 +3339,99 @@ against a desktop baseline.  The RealAsset voxel and brick counts (`198463 != 19
 `34866 != 34897`) that fail in `test_core_format`, `test_render_voxel` and `test_cli_end_to_end`
 are the worktree's asset environment and predate this change: they reproduce with every edit here
 stashed, and none of them is a material-editor path.
+
+## 10.50 A map that samples mirrored is one row order, and the row order is the texture's
+
+**The report.**  After a material is loaded, the visualization channels show textures that are
+completely wrong -- on the voxel path and on the mesh path alike.  That second half is the
+constraint, not a detail: the two paths share no buffer, no shader entry point, no record layout and
+no lod selection.  They share exactly three things in the sampling chain -- the `uv0` value, the
+bound group that carries the two maps, and the sampler -- so no per path bug explains the pair, and
+only the UV or the texel can be bad.
+
+**What was ruled out, with the measurement that rules it out.**  The material table resolves
+material 0 to `TwoSided_Material` and material 1 to `Tileable_Material`, the same two names
+`Showcase_Tree.cpp` swaps its Megaplant rows in for, onto the same two slot pairs, and the
+`material_id` channel paints leaves on 0 and branches on 1.  The UV *data* is sound: 1 set, 16 bits,
+and plotting cluster 28's `uv0` as points reproduces the atlas layout island for island, with 92447
+of its 92595 vertices inside 0..1 (57756 of 57782 on 42, 30305 of 30315 on 49, the rest being the
+intentional `v > 1` tiling of the trunk).  Both record layouts match their own shader struct, the
+bind group is the documented four entries at the documented offsets, and `eval_megaplant_leaves` /
+`eval_megaplant_trunk` agree line for line with `MegaplantLeavesCommon.slang`.  Nothing there was
+broken, and every one of those dead ends cost a probe.
+
+**Where it actually was.**  Rasterizing each cluster's UV triangles into a mask and scoring it
+against the atlas alpha by vertical position: cluster 49 reads 0.5086 unflipped against 0.3509
+flipped, cluster 42 0.5718 against 0.3888.  Sweeping the mask up and down instead of only mirroring
+it puts the single peak at shift zero (0.5207 for 42, against the best flipped score of 0.3789 at
+minus sixteen), so the error is a pure mirror and not a scale, a stride or a half texel.  A `.atree`
+keeps the UV origin of the tool it was exported from -- `v = 0` at the bottom of the image, exactly
+what `docs/FORMAT.md` states as `uv = bias + q * scale` with nothing on top -- while wgpu reads
+`v = 0` from the first uploaded row, and PIL hands every decode back top down.  The maps were being
+uploaded in the order they were decoded.
+
+**The A/B that settled it.**  Same node, same cluster, same camera, one variable: pointing
+`material 0 map bc` at the foliage atlas as PIL decodes it draws pink and green mush crossed by black
+bands where the transparent margin lands inside an island; pointing it at the same file flipped
+top-to-bottom first draws a cherry blossom with no black in it at all.  The header of all four
+shipped `.TGA` maps leaves descriptor bit 5 clear, which is why PIL normalizes them to top down, and
+the probe confirms it does the same for PNG, so the fix cannot be per container.
+
+**One flip, in one place, before the mips.**  `render/materials_gpu.load_image_rgba` returns
+`array[::-1]`, and the mip loop resizes the array this function returned, so all levels inherit the
+order rather than disagreeing with level 0.  The one is the rule, so the function takes `flip_rows`,
+defaults to it, and a caller that must not flip says so rather than reversing afterwards.  The loader's
+only GPU caller, `MaterialLibrary.texture`, takes the default.  The material editor's thumbnail door
+`cli.controller.texture_pixels` passes `flip_rows=False`, because its bytes go straight into a
+`QImage`, where row 0 is the top of the picture, and the order that satisfies a GPU reads every map
+in that panel upside down.  dev1 landed that door while this ruling was being written, which is why
+the second caller turned up after the first commit instead of before it: the flag moves the single
+reversal between two consumers that need opposite answers, and it is what keeps this at one flip.
+`core/decode.py` was rejected on purpose: `tests/test_channels_synthetic.py` pins `geo.uv_sets[i]`
+to `quantized * scale + bias` at `atol 1e-7`, `tests/test_core_format.py` pins the function itself,
+and the `uv0` channel would stop reporting the stored number -- a diagnostic that quietly
+re-projects its own value is worse than the bug.  The reference sample reaches the same picture from
+the other side, baking the `UsdPreviewSurface` y-flip into the imported UVs
+(`Showcase_Tree.cpp`: "Its UVs already carry the UsdPreviewSurface y-flip, which SceneBuilder baked
+in from the imported material's texture transform"), which is why the two agree texel for texel on
+the colour map and the normal map alike, and why a second flip anywhere -- in the decode, in
+`decode_normal_map`, in a G channel negate -- would put the bug back.
+
+**Evidence.**  Six cases.  Three of them fail on the unpatched tree with the message they were
+written to print: `test_map_row_order_reaches_the_frame` reports `the top of the frame reads
+[30, 60, 240], not the authored top band [240, 30, 30]`, `test_rows_are_reversed_against_the_decode`
+`[240, 30, 30, 255] != [30, 60, 240, 255]`, `test_downscaling_keeps_the_same_order` `30 not greater
+than 240`.  A fourth, `test_png_and_tga_land_in_the_same_order`, passes either way on purpose -- it
+pins cross container agreement, not direction, and saying so is what keeps it from reading as an
+accident.  The GPU case needed a fixture no other case had: every existing map here is flat or
+symmetric, so an upside down upload drew the same picture and no assertion could see the bug.  That
+is `_write_banded_map`, red above and blue below.  The last two cases guard the merge rather than the
+bug: `test_the_flag_hands_back_the_files_own_rows` asks the loader for `flip_rows=False` and wants the
+file's own first row back, and `test_the_thumbnail_door_answers_with_the_files_own_rows` drives that
+answer through the real controller.  Both are red on the commit before the flag, where the flip that
+straightened the viewport had tipped the material editor over, and green here.  `test_render_channels`
+goes 100 pass and 0 fail on `main` to 105 pass and 0 fail here, the five new cases being the whole
+difference, and `test_cli_end_to_end` goes 97 pass, 3 fail and 1 error to 99 pass, 3 fail and 0 error
+for the one new case plus the witness case that stopped erroring.  The whole suite on both trees under
+`--budget 160`, both runs with the load witness inside the 1.60 quiet band at the start and at the end
+(main 1.41x then 1.20x, this branch 1.20x then 1.06x): `main` at 7bd7e36 971 pass, 8 fail, 1 error,
+7 skip in 52.36 s, this branch 978 pass, 8 fail, 0 error, 7 skip in 41.82 s.  Seven more passes and
+the eight failing case names identical on either side -- three `RealAssetTest` count mismatches,
+`ContainerLoadTest.test_summary_is_json_friendly`, `DepsTest.test_pydeps_candidates_are_ancestors`,
+both `PerformanceTest` decode budgets and
+`VoxelMaterialSplitTest.test_real_voxel_cluster_splits_into_material_runs` -- the worktree asset
+environment 10.49 already names, which no edit here touches.  The single case that changed colour is
+`LoadWitnessTest.test_the_witness_measures_a_bounded_deterministic_workload`, erroring on `main` and
+passing here, which is the witness reading the machine and not a claim about this branch.  No case
+green on `main` is red here.  83 files ASCII clean, 69 Python 3.10 clean.
+
+**Not claimed.**  The shipped asset is what was looked at, through the CLI's own channel renders; no
+pixel baseline was regenerated and none is owed, because the five archived shots are the empty
+gradient, the frame 10.42 makes deliberately blank after a load, one drawn node, the outliner and the
+material panel as a widget -- and `visual_acceptance.py` loads its `.T3D` after every viewport shot,
+so no archived picture shows a mapped surface.  That tool needs a live window and was not run.
+Nothing in `core/` changed, so the arrays, the `uv0` channel and the CLI readouts report exactly what
+they did before, and the controller's edit is the one keyword its thumbnail door passes.  The claim
+is about these assets' origin convention, not about `.atree` in general:
+a future export that really did store `v = 0` at the top would need its own flag in the container, not
+a second compensating flip here.
