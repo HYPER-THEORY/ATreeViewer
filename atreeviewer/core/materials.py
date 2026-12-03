@@ -114,12 +114,20 @@ COLOR = "color"
 
 
 class ParamSpec(object):
-    """One editable material parameter: its label, range and default."""
+    """One editable material parameter: its label, range, default and meaning.
 
-    __slots__ = ("name", "label", "kind", "default", "minimum", "maximum", "step", "models")
+    ``description`` is part of the spec and not a UI string: the table is the only
+    place a parameter is explained, so the editor relays it as a tooltip instead of
+    keeping a second set of sentences that can drift from the math.  A spec may leave
+    it empty, and the editor then shows no tooltip rather than inventing one.
+    """
 
-    def __init__(self, name, label, kind, default, minimum, maximum, step, models):
-        # type: (str, str, str, object, float, float, float, Sequence[str]) -> None
+    __slots__ = ("name", "label", "kind", "default", "minimum", "maximum", "step",
+                 "models", "description")
+
+    def __init__(self, name, label, kind, default, minimum, maximum, step, models,
+                 description=""):
+        # type: (str, str, str, object, float, float, float, Sequence[str], str) -> None
         self.name = name
         self.label = label
         self.kind = kind
@@ -128,18 +136,22 @@ class ParamSpec(object):
         self.maximum = maximum
         self.step = step
         self.models = tuple(models)
+        self.description = str(description or "")
 
 
-def _f(name, label, default, minimum, maximum, step, models):
-    # type: (str, str, float, float, float, float, Sequence[str]) -> ParamSpec
+# The two builders below take an optional ``desc``: one to two sentences on what the
+# value does in the shader, written where the range is written so a slider cannot
+# ship without an explanation for the person editing it.
+def _f(name, label, default, minimum, maximum, step, models, desc=""):
+    # type: (str, str, float, float, float, float, Sequence[str], str) -> ParamSpec
     return ParamSpec(name, label, FLOAT, float(default), float(minimum), float(maximum),
-                     float(step), models)
+                     float(step), models, desc)
 
 
-def _c(name, label, default, models):
-    # type: (str, str, Sequence[float], Sequence[str]) -> ParamSpec
+def _c(name, label, default, models, desc=""):
+    # type: (str, str, Sequence[float], Sequence[str], str) -> ParamSpec
     return ParamSpec(name, label, COLOR, tuple(float(v) for v in default),
-                     0.0, 10.0, 0.01, models)
+                     0.0, 10.0, 0.01, models, desc)
 
 
 _BOTH = (MODEL_LEAVES, MODEL_TRUNK)
@@ -157,24 +169,59 @@ _ALL = MODELS
 #: unbounded multiplier on a computed base, the standard model uses it as the
 #: finished value, and a single 0..1 slider could not express both.
 PARAM_SPECS = (
-    _c("base_color_controls", "Base Color Controls", (1.0, 1.0, 1.0), _ALL),
-    _f("normal_strength", "Normal Strength", 1.0, 0.0, 10.0, 0.01, _ALL),
-    _f("roughness_contrast", "Roughness Contrast", 1.0, 0.01, 10.0, 0.01, _ALL),
-    _c("translucency_controls", "Translucency Controls", (1.0, 1.0, 1.0), _LEAVES),
-    _f("roughness_leaves_strength", "Roughness Leaves Strength", 1.0, 0.0, 10.0, 0.01, _LEAVES),
-    _f("roughness_seeds_strength", "Roughness Seeds Strength", 1.0, 0.0, 10.0, 0.01, _LEAVES),
-    _f("specular_leaves", "Specular Leaves", 0.5, 0.0, 1.0, 0.01, _LEAVES),
-    _f("specular_seeds", "Specular Seeds", 0.5, 0.0, 1.0, 0.01, _LEAVES),
-    _f("specular_max", "Specular Max", 1.0, 0.0, 1.0, 0.01, _LEAVES),
-    _f("translucency_mask_threshold", "Translucency Mask Threshold", 0.0, 0.0, 255.0, 1.0, _LEAVES),
-    _f("roughness_strength", "Roughness Strength", 1.0, 0.0, 10.0, 0.01, _TRUNK),
-    _f("roughness_ao", "Roughness AO", 0.0, 0.0, 10.0, 0.01, _TRUNK),
-    _f("specular", "Specular", 1.0, 0.0, 10.0, 0.01, _TRUNK),
-    _f("specular_ao", "Specular AO", 0.0, 0.0, 1.0, 0.01, _TRUNK),
-    _f("ao_strength", "AO Strength", 1.0, 0.0, 10.0, 0.01, _TRUNK),
-    _f("metallic", "Metallic", 0.0, 0.0, 1.0, 0.01, (MODEL_STANDARD,)),
-    _f("roughness", "Roughness", 0.5, 0.0, 1.0, 0.01, (MODEL_STANDARD,)),
-    _f("specular_factor", "Specular", 0.5, 0.0, 1.0, 0.01, (MODEL_STANDARD,)),
+    _c("base_color_controls", "Base Color Controls", (1.0, 1.0, 1.0), _ALL,
+       "Tint multiplied into the base color map, or the flat color when the row has "
+       "no map. The range runs past one, so a texture can be brightened as well as darkened."),
+    _f("normal_strength", "Normal Strength", 1.0, 0.0, 10.0, 0.01, _ALL,
+       "How far the normal map is allowed to tilt the surface away from the vertex "
+       "normal. Zero leaves the shading flat no matter what the map holds."),
+    _f("roughness_contrast", "Roughness Contrast", 1.0, 0.01, 10.0, 0.01, _ALL,
+       "Contrast pushed around the mid point of whatever drives roughness. Above one "
+       "the surface splits into glossy and matte patches, below one it evens out."),
+    _c("translucency_controls", "Translucency Controls", (1.0, 1.0, 1.0), _LEAVES,
+       "Color of the light that passes through the leaf and lights it from behind, "
+       "masked by the blue channel of the normal map."),
+    _f("roughness_leaves_strength", "Roughness Leaves Strength", 1.0, 0.0, 10.0, 0.01, _LEAVES,
+       "Weight of the leaf part of the roughness source, taken from the red channel "
+       "of the base color map because the foliage has no separate roughness texture."),
+    _f("roughness_seeds_strength", "Roughness Seeds Strength", 1.0, 0.0, 10.0, 0.01, _LEAVES,
+       "Weight of the seed term of the same roughness source, so seeds can be made "
+       "glossier or duller than the leaf they sit on."),
+    _f("specular_leaves", "Specular Leaves", 0.5, 0.0, 1.0, 0.01, _LEAVES,
+       "Strength of the highlight on the leaf surface, used as the finished value."),
+    _f("specular_seeds", "Specular Seeds", 0.5, 0.0, 1.0, 0.01, _LEAVES,
+       "Strength of the highlight where the seed mask applies, blended against "
+       "Specular Leaves by the same mask."),
+    _f("specular_max", "Specular Max", 1.0, 0.0, 1.0, 0.01, _LEAVES,
+       "Ceiling the computed specular is clamped to, so a bright seed cannot outrun "
+       "the rest of the foliage."),
+    _f("translucency_mask_threshold", "Translucency Mask Threshold", 0.0, 0.0, 255.0, 1.0, _LEAVES,
+       "Cut-off the blue channel of the normal map is compared against before it "
+       "masks the translucency, measured in 0..255 texture units rather than in the "
+       "0..1 the shader multiplies with."),
+    _f("roughness_strength", "Roughness Strength", 1.0, 0.0, 10.0, 0.01, _TRUNK,
+       "How far the bark's roughness source moves it away from the flat value the "
+       "surface would have with no texture."),
+    _f("roughness_ao", "Roughness AO", 0.0, 0.0, 10.0, 0.01, _TRUNK,
+       "Amount of the normal map's occlusion channel folded into roughness, so "
+       "sheltered bark scatters more than exposed bark."),
+    _f("specular", "Specular", 1.0, 0.0, 10.0, 0.01, _TRUNK,
+       "Multiplier on the specular the bark computes from its occlusion channel. It "
+       "is a scale rather than a finished strength, which is why it is not capped at one."),
+    _f("specular_ao", "Specular AO", 0.0, 0.0, 1.0, 0.01, _TRUNK,
+       "Amount of the occlusion channel taken back out of the specular, so crevices "
+       "lose their highlight as well as their light."),
+    _f("ao_strength", "AO Strength", 1.0, 0.0, 10.0, 0.01, _TRUNK,
+       "How much the ambient occlusion darkens the diffuse term of the bark."),
+    _f("metallic", "Metallic", 0.0, 0.0, 1.0, 0.01, (MODEL_STANDARD,),
+       "Metal behaviour of the plain surface: zero is dielectric, one tints the "
+       "highlight with the base color and removes the diffuse term."),
+    _f("roughness", "Roughness", 0.5, 0.0, 1.0, 0.01, (MODEL_STANDARD,),
+       "Microsurface spread of the plain surface, used directly because the standard "
+       "model has no roughness channel to read."),
+    _f("specular_factor", "Specular", 0.5, 0.0, 1.0, 0.01, (MODEL_STANDARD,),
+       "Finished highlight strength of the plain surface. The trunk spells the same "
+       "word as a multiplier with its own range, so the two are separate parameters."),
 )
 
 #: Name -> spec, the only place a parameter is looked up by name.

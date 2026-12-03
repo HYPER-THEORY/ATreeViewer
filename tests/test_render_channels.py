@@ -1960,7 +1960,7 @@ class TextureRowOrderTest(unittest.TestCase):
     ``UsdPreviewSurface`` y-flip into the imported UVs (``Showcase_Tree.cpp``), which is
     why texel for texel the two agree and why the flip must not be applied twice.
 
-    These three asserts are the half that has to keep holding on a machine with no
+    These four asserts are the half that has to keep holding on a machine with no
     device -- which is exactly where a regression would otherwise go unnoticed.
     """
 
@@ -1994,6 +1994,28 @@ class TextureRowOrderTest(unittest.TestCase):
         self.assertTrue(
             np.array_equal(png, tga),
             "PNG and TGA of one image upload different rows",
+        )
+
+    def test_the_flag_hands_back_the_files_own_rows(self):
+        """``flip_rows=False`` is the thumbnail answer, and it is not a second flip.
+
+        One reversal moves between the two consumers of this loader rather than being
+        applied by both: the bind wants the upload order pinned above, and
+        ``cli.controller.texture_pixels`` wants the file as a person sees it, because the
+        material editor puts those bytes into a ``QImage`` where row 0 is the top.  Leaving
+        the default there would mirror every thumbnail in that panel while the viewport
+        stayed right, which is the shape of the report this ruling came from.
+        """
+        from atreeviewer.render.materials_gpu import load_image_rgba
+
+        path = _write_banded_map(_STATE.get("tmpdir"))
+        stored = load_image_rgba(path, max_size=0, flip_rows=False)[0]
+        uploaded = load_image_rgba(path, max_size=0)[0]
+        self.assertEqual(stored[0, 0].tolist(), list(BAND_TOP))
+        self.assertEqual(stored[-1, 0].tolist(), list(BAND_BOTTOM))
+        self.assertTrue(
+            np.array_equal(stored, uploaded[::-1]),
+            "the two orders are not one reversal of each other",
         )
 
     def test_downscaling_keeps_the_same_order(self):

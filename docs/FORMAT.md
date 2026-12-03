@@ -160,7 +160,7 @@ the tool the asset was exported from, so `v = 0` is the *bottom* of the image an
 leaves behind too -- the reference sample gets it by baking the `UsdPreviewSurface`
 y-flip into the imported UVs. Nothing in a decoder should "correct" it: the viewer
 matches the reference by turning the decoded texture rows over once on the way to
-the GPU, in `render/materials_gpu.load_image_rgba` (contract 10.49), so the `uv0`
+the GPU, in `render/materials_gpu.load_image_rgba` (contract 10.50), so the `uv0`
 channel can keep reporting the stored number and one map still lands correctly on
 both the mesh and the voxel path. Flipping `v` here would flip every map twice.
 

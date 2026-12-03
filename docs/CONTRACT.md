@@ -3261,7 +3261,86 @@ the row's own box and is not a claim about how closed eyes look.  The boxes stil
 down its middle.  `EYE_PEN`, `EYE_MIN_PEN`, `SEAM_OFFSET` and the pen clamp are unchanged, the open
 state is byte for byte what it was, and no other call site of `paint_eye` was touched.
 
-## 10.49 A map that samples mirrored is one row order, and the row order is the texture's
+## 10.49 The material editor is one list of properties: the maps and the numbers are the same kind of thing
+
+**The ask.**  Three decisions and five visual doors, all about the panel 10.41 built.
+First, the parameter block was a second scroll buried inside a capped form row, so a model
+with ten sliders was unusable and the two things an artist compares -- the texture and the
+value that tints it -- sat furthest apart; the ask was to cancel the "parameter section" as a
+concept and lay the maps and the parameters out as **one list at one level**, maps first.
+Second, an edit had to reach the viewport on the **next frame, merged** -- not per keystroke
+and not on a 120 ms debounce.  Third, the undo was to be **whole-item**, with no bidirectional
+locate and no dock-layout churn.  The five doors were: a thumbnail of the texture itself, a
+colour chip beside the vector fields, a per-row way back next to a whole-material Reset All,
+per-row drag and drop, and a refused-name report that stays on screen.
+
+**One column, one level.**  The panel is now a single `QScrollArea` (`props_scroll`) whose host
+carries the shading model row, both map rows, the alpha clip, the shading side and the parameter
+host as siblings -- the parameter host has no heading and no box of its own, because a parameter
+is a property of the material exactly as its texture is.  Every row shares one label column
+(`ROW_LABEL_W`, fixed, not minimum: a minimum lets a 27-character parameter name grow its own
+label and the map rows and the parameter rows stop lining up), and a name that does not fit is
+elided from the tail by `_RowLabel` with the same `~` the texture rows and the status overlay
+use, the whole string kept in the tooltip.
+
+**The next frame, merged.**  `material_changed` and `material_loaded` reach
+`MainWindow._on_material_edited`, which asks the viewport to `request_material_sync()`; that only
+flags the panel stale and `mark_dirty()`s it.  The push happens once, at the head of `_draw_once`,
+through `sync_materials` -- so any number of edits inside one `DEFAULT_PUMP_MS` frame becomes one
+handover.  The reason it is a door and not a direct call is the render route: the headless
+controller's `render_to_canvas` bypasses `set_materials`, so the viewport has to be told to
+re-sync the table it already holds.
+
+**Two authorities for the way back.**  A texture path, the alpha clip, the shading answer and the
+model are facts the asset stated, so Reset All returns them to the snapshot `authored_view` took
+when the list was first read -- which is why a reset needs no reload.  The parameters have no
+per-asset statement (a `.T3D` carries any subset), so they go to what the shading model declares,
+dev1's `MaterialTable.reset_params` relayed through the controller's `reset_material`.  Dropping
+the shading answer is not re-checking the box: when the asset declared nothing, only the
+clearing door (`clear_double_sided`) restores "the answer comes from the name again", and the row
+calls it and logs a `cleared` write rather than a boolean one.
+
+**Pictures the panel does not own.**  The shipped bark map is 4096 px, so a thumbnail is decoded
+off the GUI thread: `_ThumbTask` (a `QRunnable`) asks the facade's optional `texture_pixels` and
+emits a `QImage` back (never a `QPixmap`, which is not reentrant); the panel converts and caches
+by path and remembers the paths that answered with nothing so it asks once.  A colour chip is a
+value readout, not an icon, so it is allowed a colour outside the palette; `QColorDialog` owns
+0..1 but the fields keep the spec's full 0..10, because this asset family brightens a map with a
+factor above one and a field that refused it would lose a real value.  Both the catalog's
+parameter `description` (the tooltip) and the pixels come through facade doors: `atreeviewer/ui`
+still imports no core, render or cli at module level, and a session that cannot answer shows no
+slider and no picture rather than an invented one.
+
+**Drop where the pointer lands.**  Each row is its own `_DropRow` and accepts by extension, so a
+`.TGA` cannot land on the `.T3D` door and the other way round, and no mode switch or "which slot?"
+dialog stands between the drag and the write.  The `.T3D` loader drops the parameters the viewer
+has no shader for and lists them: `last_ignored` and its row outlive the load, the row states the
+count and the tooltip carries every refused name, because a material that half applied has to
+read as half.
+
+**Evidence.**  `TestMaterialEditor` grows to 31 cases, eight of them new: the flat list (one
+`QScrollArea`, no nested `params_scroll`, the parameter host inside it), the merged sync (three
+`request_material_sync` calls become one `sync_materials` per frame), Reset All back to both
+authorities, the single-row reset moving only its own row, `clear_shading` handing the answer to
+the asset, the decoded thumbnail reaching its row and the optional door yielding nothing, the
+per-row extension filter and drop, the resident ignored report, and the colour field keeping 2.0
+while the chip shows it clipped.  `tests.test_ui_docks` with the two static groups reports 303 OK,
+the visual acceptance step 09 behaviour checks all pass (alpha clip off default, both maps
+accepted with a reason, each map row painting the file name without clipping, the whole path
+reachable in its tooltip, one `.T3D` door and no preset door, Load Material reaching its row), and
+83 files stay ASCII clean with 69 Python 3.10 clean.
+
+**Not claimed.**  The whole-item undo is a Reset All button, not a history stack; nothing here
+locates a parameter in the asset or moves a dock.  The label column is fixed at `ROW_LABEL_W` and
+elides -- a name longer than the column is shortened on screen and kept whole in the tooltip, not
+wrapped.  The thumbnail is shown as stored, not as the decoded normal vectors.  The pixel baseline
+for step 09 is compared only where a visible desktop exists; an offscreen capture is not archived
+against a desktop baseline.  The RealAsset voxel and brick counts (`198463 != 198670`,
+`34866 != 34897`) that fail in `test_core_format`, `test_render_voxel` and `test_cli_end_to_end`
+are the worktree's asset environment and predate this change: they reproduce with every edit here
+stashed, and none of them is a material-editor path.
+
+## 10.50 A map that samples mirrored is one row order, and the row order is the texture's
 
 **The report.**  After a material is loaded, the visualization channels show textures that are
 completely wrong -- on the voxel path and on the mesh path alike.  That second half is the
@@ -3299,8 +3378,15 @@ shipped `.TGA` maps leaves descriptor bit 5 clear, which is why PIL normalizes t
 the probe confirms it does the same for PNG, so the fix cannot be per container.
 
 **One flip, in one place, before the mips.**  `render/materials_gpu.load_image_rgba` returns
-`array[::-1]`.  It has exactly one caller, `MaterialLibrary.texture`, and the mip loop resizes the
-array this function returned, so all levels inherit the order rather than disagreeing with level 0.
+`array[::-1]`, and the mip loop resizes the array this function returned, so all levels inherit the
+order rather than disagreeing with level 0.  The one is the rule, so the function takes `flip_rows`,
+defaults to it, and a caller that must not flip says so rather than reversing afterwards.  The loader's
+only GPU caller, `MaterialLibrary.texture`, takes the default.  The material editor's thumbnail door
+`cli.controller.texture_pixels` passes `flip_rows=False`, because its bytes go straight into a
+`QImage`, where row 0 is the top of the picture, and the order that satisfies a GPU reads every map
+in that panel upside down.  dev1 landed that door while this ruling was being written, which is why
+the second caller turned up after the first commit instead of before it: the flag moves the single
+reversal between two consumers that need opposite answers, and it is what keeps this at one flip.
 `core/decode.py` was rejected on purpose: `tests/test_channels_synthetic.py` pins `geo.uv_sets[i]`
 to `quantized * scale + bias` at `atol 1e-7`, `tests/test_core_format.py` pins the function itself,
 and the `uv0` channel would stop reporting the stored number -- a diagnostic that quietly
@@ -3311,27 +3397,33 @@ in from the imported material's texture transform"), which is why the two agree 
 the colour map and the normal map alike, and why a second flip anywhere -- in the decode, in
 `decode_normal_map`, in a G channel negate -- would put the bug back.
 
-**Evidence.**  Four cases, and three of them fail on the unpatched tree with the message they were
+**Evidence.**  Six cases.  Three of them fail on the unpatched tree with the message they were
 written to print: `test_map_row_order_reaches_the_frame` reports `the top of the frame reads
 [30, 60, 240], not the authored top band [240, 30, 30]`, `test_rows_are_reversed_against_the_decode`
 `[240, 30, 30, 255] != [30, 60, 240, 255]`, `test_downscaling_keeps_the_same_order` `30 not greater
-than 240`.  The fourth, `test_png_and_tga_land_in_the_same_order`, passes either way on purpose -- it
+than 240`.  A fourth, `test_png_and_tga_land_in_the_same_order`, passes either way on purpose -- it
 pins cross container agreement, not direction, and saying so is what keeps it from reading as an
 accident.  The GPU case needed a fixture no other case had: every existing map here is flat or
 symmetric, so an upside down upload drew the same picture and no assertion could see the bug.  That
-is `_write_banded_map`, red above and blue below.  `test_render_channels` goes 100 pass and 0 fail on
-`main` to 104 pass and 0 fail here, and the four new cases are the whole difference.  The suite
-across both trees under `--budget 160`, the witness putting this machine at 1.56x stall at the start
-of the second run and 1.97x at its end: `main` 960 pass, 8 fail, 1 error, 7 skip in 61.92 s, this
-branch 964 pass, 9 fail, 0 error, 7 skip in 64.30 s -- four more passes, the same nine failing case
-names on either side, and the only difference between them being the load witness case erroring on
-one tree and failing on the other.  A second run of this same tree shortly after, taken while the
-desktop was busier, reported 957 pass, 15 fail, 1 error, 7 skip in 48.63 s, and all six extra red
-lines sit in `LoadWitnessTest`, the group that refuses to publish a tier number rather than publish a
-lie about a loaded machine; the four cases above stayed green in that run too, and so did the rest of
-their suite.  Nothing here claims the branch made the suite quieter -- 10.26 already owns the guard
-wanting a still desktop as the standing defect -- only that no case green on `main` is red here.
-83 files ASCII clean, 69 Python 3.10 clean.
+is `_write_banded_map`, red above and blue below.  The last two cases guard the merge rather than the
+bug: `test_the_flag_hands_back_the_files_own_rows` asks the loader for `flip_rows=False` and wants the
+file's own first row back, and `test_the_thumbnail_door_answers_with_the_files_own_rows` drives that
+answer through the real controller.  Both are red on the commit before the flag, where the flip that
+straightened the viewport had tipped the material editor over, and green here.  `test_render_channels`
+goes 100 pass and 0 fail on `main` to 105 pass and 0 fail here, the five new cases being the whole
+difference, and `test_cli_end_to_end` goes 97 pass, 3 fail and 1 error to 99 pass, 3 fail and 0 error
+for the one new case plus the witness case that stopped erroring.  The whole suite on both trees under
+`--budget 160`, both runs with the load witness inside the 1.60 quiet band at the start and at the end
+(main 1.41x then 1.20x, this branch 1.20x then 1.06x): `main` at 7bd7e36 971 pass, 8 fail, 1 error,
+7 skip in 52.36 s, this branch 978 pass, 8 fail, 0 error, 7 skip in 41.82 s.  Seven more passes and
+the eight failing case names identical on either side -- three `RealAssetTest` count mismatches,
+`ContainerLoadTest.test_summary_is_json_friendly`, `DepsTest.test_pydeps_candidates_are_ancestors`,
+both `PerformanceTest` decode budgets and
+`VoxelMaterialSplitTest.test_real_voxel_cluster_splits_into_material_runs` -- the worktree asset
+environment 10.49 already names, which no edit here touches.  The single case that changed colour is
+`LoadWitnessTest.test_the_witness_measures_a_bounded_deterministic_workload`, erroring on `main` and
+passing here, which is the witness reading the machine and not a claim about this branch.  No case
+green on `main` is red here.  83 files ASCII clean, 69 Python 3.10 clean.
 
 **Not claimed.**  The shipped asset is what was looked at, through the CLI's own channel renders; no
 pixel baseline was regenerated and none is owed, because the five archived shots are the empty
@@ -3339,6 +3431,7 @@ gradient, the frame 10.42 makes deliberately blank after a load, one drawn node,
 material panel as a widget -- and `visual_acceptance.py` loads its `.T3D` after every viewport shot,
 so no archived picture shows a mapped surface.  That tool needs a live window and was not run.
 Nothing in `core/` changed, so the arrays, the `uv0` channel and the CLI readouts report exactly what
-they did before.  The claim is about these assets' origin convention, not about `.atree` in general:
+they did before, and the controller's edit is the one keyword its thumbnail door passes.  The claim
+is about these assets' origin convention, not about `.atree` in general:
 a future export that really did store `v = 0` at the top would need its own flag in the container, not
 a second compensating flip here.
