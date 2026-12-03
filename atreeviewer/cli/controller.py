@@ -317,6 +317,10 @@ class HeadlessController(object):
         self.near: float = 0.01
         self.far: float = 1000.0
         self.camera_revision: int = 0
+        #: ``(resource, (center, radius))`` for the content sphere the clip range is
+        #: measured against, kept so a camera drag does not re-read the asset bounds.
+        #: Keyed by the resource, so a load of another file misses and re-reads.
+        self._depth_sphere: Optional[Tuple[Any, Tuple[Any, float]]] = None
 
         # bookkeeping -------------------------------------------------------
         self._materials: Optional[Any] = None
@@ -1923,6 +1927,70 @@ class HeadlessController(object):
         return [[target[i] - half for i in range(3)],
                 [target[i] + half for i in range(3)]]
 
+    def _content_sphere(self) -> Optional[Tuple[Any, float]]:
+        """``(center, radius)`` of everything this session may be asked to draw.
+
+        The asset bounds are what the viewport can ever hold, so they, and not the box
+        the camera happens to frame, are what the clip range has to be measured against:
+        a range fitted to a twig leaves the rest of the tree outside it. Cached per
+        resource because the wheel and the drag ask for the range on every frame.
+        ``None`` for an empty session or a bounds block the read layer will not give.
+        """
+        resource = self.resource
+        if resource is None:
+            self._depth_sphere = None
+            return None
+        cached = self._depth_sphere
+        if cached is not None and cached[0] is resource:
+            return cached[1]
+        util = _optional("camera_util")
+        bounds = self.bounds()
+        value: Optional[Tuple[Any, float]] = None
+        if util is not None and bounds is not None:
+            try:
+                center, radius = util.bounds_center_radius(np.asarray(bounds, np.float32))
+                value = (np.asarray(center, np.float64).reshape(3), float(radius))
+            except Exception as exc:
+                self.last_error = "bounds_center_radius: %s" % self._one_line(exc)
+        self._depth_sphere = (resource, value)
+        return value
+
+    def refresh_depth_range(self) -> Tuple[float, float]:
+        """Put ``near``/``far`` where the camera actually is, and return them.
+
+        ``camera fit`` and ``camera focus`` hand the depth range over once, from the pose
+        that framed the box, and the wheel does not reframe: it dollies. Once the orbit
+        distance passes that one-off ``far`` the whole model sits behind the far plane, and
+        the viewport answers a couple of extra notches with an empty frame. ``_focus_camera``
+        was written against the same shape -- the box's own range is what stopped a flight
+        into a twig arriving clipped -- and it fixed the arrival, not the travel. So the
+        range is re-derived per frame from the live eye to content gap through dev2's policy
+        (:meth:`camera_matrices` is the only door a projection reaches the renderer through,
+        and this runs behind it).
+        A session with no asset, or with a dev2 module that predates ``depth_range``, keeps
+        the framed values instead of failing the frame.
+        """
+        util = _optional("camera_util")
+        sphere = self._content_sphere()
+        if util is None or sphere is None:
+            return float(self.near), float(self.far)
+        center, radius = sphere
+        try:
+            eye = np.asarray(self.camera.eye, np.float64).reshape(3)
+        except Exception:
+            return float(self.near), float(self.far)
+        gap = float(np.linalg.norm(eye - center))
+        if not bool(np.isfinite(gap)):
+            return float(self.near), float(self.far)
+        try:
+            near, far = util.depth_range(gap, radius)
+        except Exception as exc:
+            self.last_error = "depth_range: %s" % self._one_line(exc)
+            return float(self.near), float(self.far)
+        self.near = float(near)
+        self.far = float(far)
+        return self.near, self.far
+
     def drive_camera(self, action: str, args: Sequence[float]) -> Dict[str, Any]:
         # An empty session is a state, not an error (CONTRACT.md 10.22), and the camera
         # belongs to that state: requirement 4.3's gradient is anchored to world up, so the
@@ -1961,8 +2029,11 @@ class HeadlessController(object):
 
         Contract section 9.1.2: ``OrbitCamera`` is view matrix only, so the CLI
         builds the description itself instead of asking the camera to serialize.
+        The clip pair is refreshed first, so a reply never reports a range an earlier
+        pose was framed with while the frame is drawn with another one.
         """
         camera = self.camera
+        self.refresh_depth_range()
         state: Dict[str, Any] = {"backend": self.camera_backend, "revision": int(self.camera_revision)}
         for key in ("target", "up"):
             try:
@@ -1992,6 +2063,7 @@ class HeadlessController(object):
             raise CommandError("no projection source: atreeviewer.render.camera_util is missing (owner dev2)")
         aspect = float(width) / float(max(1, int(height)))
         self.aspect = aspect
+        self.refresh_depth_range()
         view = np.asarray(camera.view_matrix(), np.float32)
         proj = np.asarray(util.perspective(self.fov_deg, aspect, self.near, self.far), np.float32)
         eye = np.asarray(np.zeros(3, np.float32) if camera.eye is None else camera.eye, np.float32)
@@ -3499,6 +3571,7 @@ class HeadlessController(object):
         self._materials = None
         self._material_sources = {}
         self._drawn = set()
+        self._depth_sphere = None
         self.resource = None
         self._listeners = []
         self._selection_listeners = []

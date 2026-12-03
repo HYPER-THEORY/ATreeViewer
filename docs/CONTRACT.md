@@ -423,6 +423,10 @@ Input bindings, per tab:
 - Right click opens a context menu; `Alt` + left drag is a pan fallback.
 - Viewport starts fitted to the asset bounds with up `+Y`, target at the bounds
   center and distance equal to the bounds diagonal times 1.7.
+- The clip range belongs to the camera, not to the pose that framed it: every frame
+  re-derives `near`/`far` from the live eye to asset bounds sphere through
+  `render.camera_util.depth_range`, so a wheel can dolly out as far as the user turns it
+  without the model falling behind a far plane nobody moved (section 10.51).
 
 Default arrangement (ruling 10.42): the viewport owns the left dock area and the outliner and
 the material editor share the right one as a single tabbed group with the outliner raised. A
@@ -3435,3 +3439,102 @@ they did before, and the controller's edit is the one keyword its thumbnail door
 is about these assets' origin convention, not about `.atree` in general:
 a future export that really did store `v = 0` at the top would need its own flag in the container, not
 a second compensating flip here.
+
+## 10.51 A far plane measured for one pose deletes the model a dozen wheel notches later
+
+**The report.**  Scrolling the wheel outward past some threshold does not shrink the tree, it removes
+it: the viewport answers with the empty background ramp and every command in between reports success.
+On shipped asset A the picture falls from `coverage 0.00158` to exactly `0.0` between the fifteenth
+and the sixteenth outward notch and stays there for the rest of the sweep; the same travel on the
+fixture empties the frame at its sixteenth notch. "A couple of notches too far" is the whole margin,
+so this is not an extreme pose and nothing in the reply says anything went wrong.
+
+**What was ruled out, with the measurement that rules it out.**  Not the draw set: the sequence is
+`node draw all` followed by one `camera zoom -120` per notch, coverage declines smoothly for fifteen
+steps, and the frame goes empty on one of them, so geometry was reaching the renderer right up to the
+step where it stopped. Not the CPU cull: `render/voxel_compute.frustum_planes` builds its six planes
+from the same `proj @ view` the frame is drawn with, and `render/renderer.frustum_planes_for` answering
+`None` means cull nothing -- the cull cannot be the half that disagrees with the projection. Not the
+camera: `core/camera.OrbitCamera.zoom` multiplies `distance` by 1.1 per outward notch from 32.599, and
+the sweep reads 57.75, 123.79, 149.79, 321.09 -- finite and monotonic, so the eye neither teleported
+nor crossed the model. Not the frame path: an empty session dollies the same way and keeps its ramp,
+because there is no bounds sphere to measure.
+
+**Where it actually was.**  The depth range is a snapshot. `_fit_camera` and `_focus_camera` each call
+`camera_util.fit_view` once and copy the `near`/`far` it hands back, `drive_camera("zoom")` touches
+only the orbit distance, and `camera_matrices()` goes on building `perspective(fov, aspect, near, far)`
+from whatever an earlier pose chose. Asset A's fit hands over `0.1304/141.144` and the sixteenth
+outward notch puts the eye at 149.79, so the entire model sits behind a far plane nobody moved. The
+fixture shows both doors of the same defect: a fit gives `0.0716/77.5` and the frame dies at notch 16,
+a focus on a twig gives `0.0099/10.7` and it dies at notch 20. The second door has its history in the
+code rather than in a ruling: 10.36 puts the flight on `camera focus` as a list of boxes, and both
+`_focus_camera` and `ui/facade.focus_camera` record that the answer to a twig arriving clipped was to
+send the box through `fit_view` so the range came from the box. That fixed the arrival. It left the
+range a snapshot of the pose, which is what the notch 20 reading above is.
+
+**The rule.**  The clip range is a property of the live camera, so it is derived per frame from two
+numbers the controller did not use before: the eye to centre gap, and the asset bounds sphere.
+`render/camera_util.depth_range(distance, radius)` owns the policy -- `fit_view` delegates to it with
+the arithmetic unchanged, so there is still exactly one place that decides, which is what the contract's
+`9.1.2` shorthand for section 9.1 item 2 means -- and the policy is `near = gap * 0.005` with a `1e-4`
+floor and `far = gap + radius * 12`, so the range travels with the camera and tightens again with it.
+
+Three parts of that sentence are the actual content. The **gap**, not `OrbitCamera.distance`, because
+the two differ whenever the camera is not looking at the sphere centre -- which is after every pan and
+after every focus, and on the fixture the fit pose disagrees by 17.9 against 14.32. The **asset**
+sphere, not the box the camera happens to frame, because a range measured against the framed box only
+has to hold what that box encloses -- and the twig box above spans a radius of 0.73 against the asset's
+5.27, which is the whole tree excluded. And `MAX_DEPTH_RATIO = 1e4`, which caps how wide a
+range `depth24plus` is asked to resolve, so following the camera does not buy its room back as depth
+banding; the fixture's worst reading in the whole sweep is 1248.
+
+**Where the door is.**  `camera_matrices()` is the only path a projection takes to the renderer, so
+the refresh runs there and no caller can bypass it by moving the camera object itself -- which is
+exactly what `ui/viewport_tab.py` and `ui/facade.py` do, and the reason the fix is not in the wheel
+handler. `camera_state()` refreshes before it composes its reply, so a reply cannot report one pose's
+range while the frame is drawn with another's. The range is written back to the session's `near` and
+`far` rather than applied to a local: the pin `test_camera_state_is_composed_from_public_attributes`
+already holds is that `camera_matrices()` equals `perspective(state.near, state.far)`, and a refresh
+that only edited the matrix would break it.
+`_content_sphere()` caches the sphere per resource, so a drag does not re-read the array table, and
+`dispose()` drops the cache with the resource it describes.
+
+**Evidence.**  Asset A at 320x200, one `camera zoom -120` per notch: before, the range is pinned at
+`0.1304/141.144` for the entire sweep and coverage reads 0.02691, 0.00197, 0.00158, then 0.0 at
+notches 0, 14, 15 and 16; after, the range travels to `1.6054/436.14` and coverage reads the same
+0.02691, 0.00197, 0.00158 where the old range still held and then 0.00128, 0.00055, 0.00022 as the
+tree shrinks instead of vanishing. The fixture at 640x400 draws the identical table and the identical
+covered counts up to notch 15, then 68 pixels against 0 at 16 and 34 against 0 at 20; from a focus the
+same travel gives 1692 pixels against 0 at notch 20.
+
+The default picture does not move. Signature parity between the shipped behaviour and this branch, same
+camera and same draw set, only the range different: the fitted pose, the focus arrival and the twig
+flight all three report an identical frame signature, and `focus_then_zoom_4` differs in nought of
+256000 pixels. The two poses whose range genuinely had to grow differ in 1 and 11 pixels of 256000,
+with the covered pixel count identical in both -- reading the pair shows a normal that swapped with
+its neighbour across an occlusion boundary, which is the depth tie a wider range re-solves, not a
+silhouette that moved.
+
+Two cases in `ControllerBehaviourTest` hold the rule: `test_the_wheel_cannot_scroll_the_model_behind_the_far_plane`
+and `test_a_focus_flight_still_holds_the_model_after_the_wheel`. Both were confirmed red
+against the shipped behaviour rather than assumed: neutralising the refresh on this branch's own tree
+fires the far plane claim and the pixel claim in each case, and the two frames come back with nought
+covered pixels against the 34 and 1692 they measure here.
+
+**Not claimed.**  The near plane does not follow the model into the eye: geometry nearer than
+`gap * 0.005` is still cut, which is the sliver a close up flies through and has always cut. A pan far
+enough to leave the tree outside the frustum still renders an empty frame, before and after -- the
+model is off screen, not clipped, and no assertion here claims otherwise. The extreme dollies (gap
+1475 and 3826 on asset A) read nought coverage because the tree is sub pixel there; drawing the same
+pose against a fixed `1e-3/1e7` range returns the same coverage, which is the measurement that says
+the range was not the cause. No pixel baseline was regenerated, and `visual_acceptance.py` was not run:
+it needs a live window, and 10.50's note about its load order still applies. `ui/` and `app.py` are
+untouched, so the Qt side inherits the rule rather than growing its own copy -- which is what 9.6 forbids
+it from doing.
+
+**Owners.**  dev3 landed this on `dev3`, and it edits `render/camera_util.py` [dev2] and
+`cli/controller.py` plus `tests/test_cli_end_to_end.py` [dev4], which section 1 assigns elsewhere. The
+split is deliberate: the policy lives in dev2's module so that 9.1.2's single source survives the fix,
+and the controller only measures the gap it can see. Nothing in `core/` changed and no signature in 9.2
+moved, so the branches stay independently importable; keeping or reassigning these two files is the
+project manager's at merge time.
