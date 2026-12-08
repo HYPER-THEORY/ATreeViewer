@@ -1372,21 +1372,37 @@ class HierarchyOutline(QTreeView):
         return [self._model.node_at(r) for r in self.selected_rows()]
 
     def set_selected_rows(self, rows: Sequence[int], emit: bool = True) -> List[int]:
-        """Select bundle rows, skipping the ones the current filter has removed."""
+        """Select bundle rows, skipping the ones the current filter has removed.
+
+        A bulk pick is one intention, so it is announced once: holding the sync flag over the
+        loop keeps Qt's per-row ``selectionChanged`` from re-running the session mirror and the
+        window forward once for every row, which made a 200-row Ctrl+A freeze the panel for
+        seconds while it re-read a selection that was still half built.  :meth:`refresh` settles
+        the rows it restores the same way, for the same reason.
+        """
         target = self._model
         selection = self.selectionModel()
-        selection.clearSelection()
         accepted = []
+        indexes = []
         for row in rows:
             if row not in range(target.rows):
                 continue
             index = target.index_for_row(row)
             if not index.isValid():
                 continue
-            selection.select(index, QItemSelectionModel.Select)
+            indexes.append(index)
             accepted.append(row)
+        held = self._syncing
+        self._syncing = True
+        try:
+            selection.clearSelection()
+            for index in indexes:
+                selection.select(index, QItemSelectionModel.Select)
+        finally:
+            self._syncing = held
         if not emit:
             return accepted
+        self._push_to_session()
         self.selection_changed.emit([target.node_at(r) for r in accepted])
         return accepted
 

@@ -23,10 +23,10 @@ What it refuses to do
   :data:`EXIT_NO_ENVIRONMENT`.  No exception, and no bitmap pretending a person
   could have seen it.
 * Overrun its own clock.  One :class:`Deadline` is shared by every wait loop, so
-  the run ends inside ``--budget`` seconds (:data:`DEFAULT_BUDGET_S` by default;
-  section 10.8's 60 s ceiling is the self test's process, not this program) and
-  still writes the manifest.  A step that cannot fit in what is left is recorded
-  in ``missing`` with the reason instead of being started and killed.
+  the run ends inside ``--budget`` seconds (:data:`DEFAULT_BUDGET_S` by default, kept
+  under section 10.8's 60 s ceiling) and still writes the manifest.  A step that
+  cannot fit in what is left is recorded in ``missing`` with the reason instead of
+  being started and killed.
 * Hang on failure.  Each step is wrapped, and the only long waits are bounded
   polls of a state (``load_state()["phase"]``, frame counters) per CONTRACT.md
   section 10.10 -- no fixed spin counts, no unbounded ``waitFor*``.
@@ -138,14 +138,15 @@ EXIT_NO_ASSET = 4
 EXIT_BUDGET = 5
 EXIT_CAPTURE_FAILED = 6
 
-#: Total wall clock ceiling for the whole tool.  This is not the self test's process, so
-#: section 10.8's 60 s ceiling does not bind it; the number is the run's own cost.  Four
-#: full passes on the delivery desktop (visible window, device pixel ratio 1.75, 60 shots,
-#: 93 checks) read 55.5 s, 55.7 s, 58.6 s and 60.0 s, and the step that grew is the channel
-#: sweep: wave A's material channels replace the single ``shade`` shot with eight more.
-#: The guard sits five seconds above the worst sample, so a step that starts waiting for
-#: something it used to get for free still shows up here.  10.45 records the merge.
-DEFAULT_BUDGET_S = 65.0
+#: Total wall clock ceiling for the whole tool.  A person waits on this program with a
+#: visible window on the desktop, so 10.8's 60 s envelope binds it as it binds the self
+#: test.  10.45 lifted the guard to 65.0 because four passes on the delivery desktop
+#: read 55.5 s, 55.7 s, 58.6 s and 60.0 s, and the run was spending a third of that inside
+#: the outliner: a bulk pick announced itself once per row, so Ctrl+A at the 256-row
+#: ceiling re-read the half-built selection and mirrored it to the session once per row.
+#: Announcing it once (10.54) brings the same pass to 46-47.5 s, so the number goes back to
+#: 55.0: 12.5 s inside the ceiling, and 7.5 s above the worst sample this tree gives.
+DEFAULT_BUDGET_S = 55.0
 #: No single wait may eat more than this, however much budget is left.
 STEP_CAP_S = 12.0
 #: CONTRACT.md section 5 puts decoding on a worker thread; this is how long the tool
