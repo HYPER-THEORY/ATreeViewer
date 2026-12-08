@@ -966,5 +966,34 @@ class VoxelSpaceRuleTest(unittest.TestCase):
         self.assertIn("from .voxel import INDICES_PER_VOXEL", source)
 
 
+class VoxelAxisNormalTest(unittest.TestCase):
+    """A voxel's stored normal is an NDF principal axis, so its sign is not orientation.
+
+    ``docs/CONTRACT.md`` 10.54 and ``docs/FORMAT.md`` section 5.1: with the builder's
+    ``voxel_ndf`` setting the interpolated mesh normal is overwritten by the axis
+    ``SGGX::fitIsotropic`` hands back, and an eigenvector is defined only up to sign.
+    Measured on asset A, 0.58 of the trustworthy voxels point along the surface normal
+    and 0.36 against it, while neighbours agree with each other 0.86 of the time -- a
+    smooth field with no orientation. So the viewer turns a voxel normal toward the eye
+    whatever the material's double sided flag says, and one ``DrawParams`` word carries
+    that decision from ``pack_draw_params`` to ``shade_fragment``. This case pins the
+    word; ``test_render_channels.MaterialReadingTest`` pins the pixels.
+    """
+
+    def test_axis_normal_lands_in_the_slot_the_shader_reads(self):
+        eye = np.eye(4, dtype=np.float32)
+        for value, want in ((0, 0), (1, 1)):
+            view = pack_draw_params(eye, axis_normal=value).view(np.uint32)
+            self.assertEqual(int(view[30]), want, str(view[28:32]))
+        # The default is the mesh answer, so a caller that forgets the argument cannot
+        # turn a part's own normals around.
+        self.assertEqual(int(pack_draw_params(eye).view(np.uint32)[30]), 0)
+        # Still 32 slots, and the word after the flag is still padding: the record is
+        # the shader's struct, and a silent overrun would read as a second flag.
+        block = pack_draw_params(eye, axis_normal=1)
+        self.assertEqual(block.shape, (32,))
+        self.assertEqual(int(block.view(np.uint32)[31]), 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

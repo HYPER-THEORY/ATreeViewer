@@ -3728,3 +3728,94 @@ above.  Neither the viewport's dolly nor the outline's scroll and Ctrl+wheel tex
 hand-off from a field to its scroll area is quoted from Qt rather than measured here, and the
 focus case gates the policy bit, not an observed cursor, for the reasons just given.  A field you
 click still takes the cursor, as it should: that is the click bit, which this ruling keeps.
+
+## 10.54 A voxel normal is an axis: the sign of an eigenvector is not surface orientation
+
+**The report.**  Pick one leaf node and switch its representation between the mesh and any of its
+voxel LODs and the picture does not blur, it changes colour family.  On asset A, node 11, camera
+focused on that node's own box at 400x300, the mesh's `vertex_normal` foreground averages RGB
+(84, 154, 147) and the voxel's (144, 147, 71): cyan against yellow.  Run both back through the
+channel's own `n * 0.5 + 0.5` and the two mean directions are 113 degrees apart, with a *negative*
+dot product -- on average the voxels point away from the surface the mesh says they lie on.
+`world_normal` shows the same defect at another strength, 55 degrees apart, and the user reported
+both.
+
+**What was ruled out, with the measurement that rules it out.**  Not the octahedral decoder: a
+sweep over the plausible variants (the fold's sign, which corner `(0, 0)` lands on, the divisor at
+`normal_bits = 8`, rounding versus truncation) leaves `decode.octahedron_decode_xy` best on every
+bucket, so the bytes are being read as the builder wrote them.  Not the order of voxels inside a
+brick: re-sorting the stored cells under each of the 48 signed bit-field permutations keeps identity
+ahead of the best alternative by a factor of four on `frac |dot| > 0.9`.  Not a global axis
+permutation either, and not the occupancy exposure axis as a replacement normal, which agrees with
+the mesh 0.15 of the time.  Not per-face box normals as a fallback: the expansion shares eight
+corners per voxel across twelve triangles, so a face normal costs 24 vertices per voxel in the
+hardware path, and the compute path stores exactly one normal per voxel record and cannot express one
+per face at all.
+
+**Where it actually was.**  In the builder, and it is a fact about the format rather than a bug in
+these bytes.  `Builder/Representation.cpp` 543-580 calls `lerpAttributes`, which writes the true
+interpolated mesh normal, and then, `if (settings.voxelNDF)`, overwrites it with the principal axis
+returned by `sampledVoxel.ndf.fitIsotropic` and moves the anisotropy into `color.a`.
+`SGGX::fitIsotropic` reduces the area weighted normal second moment tensor to its most isotropic
+eigen pair and hands back the leftover axis -- and an eigenvector is defined only up to sign, so what
+is stored is an axis with a solver's sign attached, not a direction.  `voxel_ndf` is 1 in all four
+shipped assets.  Measured offline against the mesh normals the voxels were built from, on the voxels
+whose anisotropy byte says the axis is trustworthy: 0.58 of them point along the surface normal and
+0.36 against it, while two neighbouring voxels agree with each other 0.855 to 0.862 of the time.  The
+field is smooth, deterministic, and orientation free.  The viewer read that sign as orientation, so
+roughly a third of every voxel leaf rendered in the opposite hemisphere from the same leaf drawn as a
+mesh -- in coherent patches, which is why it looked like a different material rather than like noise.
+
+**The rule.**  A voxel draw's vertex normal is an axis, so it is turned toward the eye whatever the
+material's double sided flag says, and because that turn is part of decoding the attribute rather
+than a display choice, the attribute channels show the turned value too.  One new `DrawParams` slot
+carries it: slot 30, `axis_normal`, written from `geo.is_voxel` at the single production pack site
+and read by `shade_fragment()`.  The mesh path is untouched -- with `axis_normal` 0, `vertex_normal`
+still shows the stored sign, which is the entire point of that channel: a bad normal bake has to look
+different from a double sided material.  `docs/FORMAT.md` section 5.1 now states the format fact,
+including the part of it this viewer cannot fix.
+
+**Where the door is.**  `shade_fragment()` in `common.wgsl` is the only place a channel colour is
+produced, and every shader file is prefixed with `common.wgsl` at load time, so one condition covers
+the mesh, the hardware voxels and the compute voxels.  The compute backend needs a second half: it encodes
+its precomputed flip decision by passing plus or minus `nref` as `view_dir`, and the code that
+classifies the footprint was gated on `two_sided` alone, so an axis draw with a single sided material
+arrived at `shade_fragment()` already holding the wrong sign for the pixel it covered.  Naming the
+slot in the struct rather than reusing `pad0` is deliberate: `geometry.py` and `common.wgsl` are the
+two halves of one ABI and both have to read.
+
+**Evidence.**  A/B in one session, same camera, same node, only `axis_normal` changed.
+`vertex_normal`: mean angle to the mesh 105.9 degrees falling to 27.2, mean dot from -0.18 to -0.39
+before against +0.86 to +0.91 after.  `world_normal`: 52.7 to 17.6.  Per LOD, six voxel levels
+against the mesh: 24.9 to 31.2 degrees and 15.9 to 20.1 degrees, every one in the mesh's own colour
+family instead of the opposite one.  The two voxel backends are pixel identical over every overlapping
+foreground pixel of all twelve voxel images, mean absolute RGB difference 0.0 and identical fraction
+1.000, which is the check the paragraph above exists to pass.  `tests/selftest.py` answers 994 pass,
+0 fail, 0 error, 7 skip in 41.87 s against the 992 the branch had before the two cases below.
+
+**The gate.**  Two cases, one per half of the rule.  `test_render_voxel.VoxelAxisNormalTest` pins
+the word: `pack_draw_params(..., axis_normal=1)` sets slot 30, leaves 31 as padding, and defaults to
+0 so a caller that forgets the argument cannot turn a part's own normals around.
+`test_render_channels.MaterialReadingTest.test_voxel_normal_ignores_the_double_sided_flag` pins the
+pixels: a fixture whose stored normal points away from the eye reads as -Z on a mesh with a single
+sided material, which is the control that keeps `vertex_normal` able to show a bad bake, and as +Z on
+the same fixture shaped as voxels with either material setting, which is the axis rule.  Both rows
+also check the other two lanes stay at their half value, so a turn written into the wrong axis cannot
+pass.  Reverting the one pack site to `axis_normal=0` turns the pixel case red on its second assert
+with "the voxel kept an axis sign it cannot know the meaning of" while the slot case stays green,
+which is the split a gate should have: the ABI test does not know what the flag is for, and the pixel
+test does not care how it is carried.
+
+**Not claimed.**  The residual 25 degrees is not closed and is not a viewer defect.  About 0.45 of
+voxels carry a degenerate NDF axis that lies systematically *in* the surface plane -- their
+anisotropy byte averages 0.129 absolute dot against the surface, far under the 0.5 a random direction
+would average -- and no byte in the record recovers their normal, so a voxel view of the normal
+channels keeps that gap against a mesh view for as long as `voxel_ndf` is on.  Also not claimed:
+`axis_normal` is set from `geo.is_voxel` rather than read from `voxel_ndf`.  An asset built with the
+setting off stores the interpolated mesh normal, for which the forced turn is wrong in the attribute
+channels; the flag stays unconditional because every shipped asset has the setting on and honouring
+it would cross four layers (`core/model.Geometry`, `render/geometry.GpuGeometry`, the pack site, and
+the header) for a configuration no file on disk exercises.  Recorded here so the next person finds
+the assumption instead of rediscovering it.  And the voxel boxes still shade with one axis shared over
+eight corners rather than a flat normal per face, so a leaf reads as a blurred box; that is a look
+question this ruling does not touch.

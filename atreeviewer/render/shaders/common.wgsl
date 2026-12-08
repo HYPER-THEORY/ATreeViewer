@@ -64,7 +64,7 @@ struct DrawParams {
     index_count: u32,
     node: i32,
     cluster: i32,
-    pad0: u32,
+    axis_normal: u32,        // 1 when the vertex normal is an axis, not a direction
     pad1: u32,
 };
 
@@ -603,8 +603,21 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     // negative dot with it. Two sided means "turn the away facing ones around",
     // which is the opposite test: reading dot < 0 here flipped every normal that
     // already faced the viewer, and world_normal made that visible.
-    if (two_sided > 0u && dot(normal, view_dir) > 0.0) {
+    //
+    // A voxel cluster's normal is an axis rather than a direction, so it is always
+    // turned: the builder replaces the interpolated mesh normal with the principal
+    // axis of the voxel's normal distribution function (see docs/FORMAT.md section 5
+    // and the voxel_ndf header field), and the sign of an eigenvector is an
+    // artefact of the solver, not surface orientation. Reading that sign as if it
+    // meant something put a third of every voxel leaf in the opposite hemisphere
+    // from the same leaf drawn as a mesh.
+    if ((two_sided > 0u || draw.axis_normal > 0u) && dot(normal, view_dir) > 0.0) {
         shading_normal = -normal;
+    }
+    if (draw.axis_normal > 0u) {
+        // The turn is part of decoding the attribute, so the attribute channels,
+        // which show the stored value untouched for a mesh, show it here too.
+        normal = shading_normal;
     }
 
     var out = vec4<f32>(1.0, 1.0, 1.0, alpha);
@@ -612,7 +625,8 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     if (frame.channel == CH_VERTEX_NORMAL) {
         // The stored attribute, before the two sided turn: an asset whose normals
         // point away from the camera has to read that way here, or the channel
-        // cannot tell a bad bake apart from a double sided material.
+        // cannot tell a bad bake apart from a double sided material. A voxel draw
+        // is exempt: for it the turn above is the decode, not a display choice.
         out = vec4<f32>(normal * 0.5 + 0.5, alpha);
     } else if (frame.channel == CH_VERTEX_TANGENT) {
         var tangent = v.tangent;
