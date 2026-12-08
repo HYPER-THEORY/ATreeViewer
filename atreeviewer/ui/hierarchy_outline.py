@@ -59,7 +59,8 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from PySide6.QtCore import (
-    QModelIndex, QAbstractItemModel, QItemSelectionModel, QRect, QSize, Qt, Signal,
+    QModelIndex, QAbstractItemModel, QItemSelection, QItemSelectionModel, QRect, QSize,
+    Qt, Signal,
 )
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter
 from PySide6.QtWidgets import (
@@ -1327,10 +1328,11 @@ class HierarchyOutline(QTreeView):
         if self._syncing:
             # A rebuild is putting the rows back; the caller announces the settled selection.
             return
-        self._push_to_session()
-        self.selection_changed.emit(self.selected_nodes())
+        nodes = self.selected_nodes()
+        self._push_to_session(nodes)
+        self.selection_changed.emit(nodes)
 
-    def _push_to_session(self) -> List[int]:
+    def _push_to_session(self, nodes: Optional[Sequence[int]] = None) -> List[int]:
         """Mirror the row selection onto the session.
 
         Ruling 10.42 broke the link that made this the most consequential line in the file:
@@ -1339,13 +1341,19 @@ class HierarchyOutline(QTreeView):
         editor and the CLI read -- but it no longer decides what is on screen, and a refusal
         is still reported rather than swallowed, because a stale selection otherwise looks
         exactly like a view that stopped listening.
+
+        ``nodes`` is the settled selection a caller already read.  The signal handler has it,
+        and re-deriving it here would cost a second sweep of the tree for one change.
         """
         if self._syncing:
-            return self.selected_nodes()
+            return list(nodes) if nodes is not None else self.selected_nodes()
         setter = getattr(self._controller, "set_selection", None)
         if not callable(setter):
-            return self.selected_nodes()
-        nodes = self.selected_nodes()
+            return list(nodes) if nodes is not None else self.selected_nodes()
+        if nodes is None:
+            nodes = self.selected_nodes()
+        else:
+            nodes = list(nodes)
         self._syncing = True
         try:
             setter(nodes)
@@ -1372,10 +1380,20 @@ class HierarchyOutline(QTreeView):
         return [self._model.node_at(r) for r in self.selected_rows()]
 
     def set_selected_rows(self, rows: Sequence[int], emit: bool = True) -> List[int]:
-        """Select bundle rows, skipping the ones the current filter has removed."""
+        """Select bundle rows, skipping the ones the current filter has removed.
+
+        The band reaches Qt as one :class:`QItemSelection` in one ``select`` call rather than
+        one call per row.  Every ``select`` emits ``selectionChanged``, and this view answers
+        that signal by reading the *settled* selection back through the model, so a per row
+        loop cost one full sweep of the tree per row: the 295 row ``Draw Mip 2`` band of tier A
+        was 295 sweeps over 2361 rows, measured at 22.7 s of the 23 s the menu took.  Folded
+        into one command the sweep happens once, and ``_syncing`` keeps even that quiet while
+        the command is in flight so the announcement carries the settled band, in the order a
+        real click takes it: the session is told, then the signal goes out.
+        """
         target = self._model
         selection = self.selectionModel()
-        selection.clearSelection()
+        wanted = QItemSelection()
         accepted = []
         for row in rows:
             if row not in range(target.rows):
@@ -1383,11 +1401,17 @@ class HierarchyOutline(QTreeView):
             index = target.index_for_row(row)
             if not index.isValid():
                 continue
-            selection.select(index, QItemSelectionModel.Select)
+            wanted.select(index, index)
             accepted.append(row)
-        if not emit:
-            return accepted
-        self.selection_changed.emit([target.node_at(r) for r in accepted])
+        self._syncing = True
+        try:
+            selection.select(wanted, QItemSelectionModel.ClearAndSelect)
+        finally:
+            self._syncing = False
+        nodes = [target.node_at(r) for r in sorted(set(accepted))]
+        self._push_to_session(nodes)
+        if emit:
+            self.selection_changed.emit(nodes)
         return accepted
 
     def set_selected_nodes(self, nodes: Sequence[int], emit: bool = True) -> List[int]:
@@ -1988,10 +2012,14 @@ class HierarchyOutline(QTreeView):
     def stats(self) -> Dict[str, Any]:
         """Model plus view state, for the status line, the tests and the acceptance run."""
         out = dict(self._model.stats())
+        # One read of the selection for both of its entries: each ``selected_rows`` asks Qt
+        # to resolve every selected index back through the model, so answering the count from
+        # the list the nodes were already built from keeps a status update to one sweep.
+        rows = self.selected_rows()
         out.update({
             "shown": len(self.shown_rows()),
-            "selected": self.selected_nodes(),
-            "selected_count": len(self.selected_rows()),
+            "selected": [self._model.node_at(r) for r in rows],
+            "selected_count": len(rows),
             "open_nodes": len(self._open_nodes),
             "max_select": self._max_select,
             "font_px": self.pixel_size(),
