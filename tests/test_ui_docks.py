@@ -897,7 +897,7 @@ class TestMainWindow(unittest.TestCase):
                           "Draw the Selection", "Undraw the Selection",
                           "Draw Every Root", "Clear the Frame", "--",
                           "Fly to the Selection", "Open Every Branch",
-                          "Close Every Branch", "Fold to %d Deep" % EXPAND_DEPTH])
+                          "Close Every Branch"])
         self.assertTrue(all(a.isEnabled() for a in menu.actions()),
                         [a.text() for a in menu.actions() if not a.isEnabled()])
         for action, keys in ((self.window.action_outline_find, "Ctrl+F"),
@@ -934,10 +934,6 @@ class TestMainWindow(unittest.TestCase):
         _pump()
         every = len(outline.view.open_nodes())
         self.assertGreater(every, 3)
-        self.window.action_outline_default.trigger()
-        _pump()
-        self.assertLess(len(outline.view.open_nodes()), every,
-                        "fold to %d deep left the tree wide open" % EXPAND_DEPTH)
         self.window.action_outline_close.trigger()
         _pump()
         self.assertEqual(outline.view.open_nodes(), [])

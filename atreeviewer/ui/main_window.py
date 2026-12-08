@@ -46,7 +46,7 @@ from .facade import (
     render_triples, reset_boundary_shape_note, start_async_load,
     supports_async_load, wrap_controller,
 )
-from .hierarchy_outline import EXPAND_DEPTH, HierarchyOutlineTab
+from .hierarchy_outline import HierarchyOutlineTab
 from .material_editor import MaterialEditorTab
 from . import status_text, theme
 from .viewport_tab import ViewportTab
@@ -254,10 +254,6 @@ class MainWindow(QMainWindow):
         self.action_outline_close.triggered.connect(
             lambda: self._outline_command("close_every_branch"))
 
-        self.action_outline_default = QAction(_label("fold to %d deep" % EXPAND_DEPTH), self)
-        self.action_outline_default.triggered.connect(
-            lambda: self._outline_command("expand_default"))
-
     def _build_menus(self) -> None:
         bar = self.menuBar()
         file_menu = bar.addMenu("File")
@@ -293,7 +289,6 @@ class MainWindow(QMainWindow):
         outline_menu.addAction(self.action_outline_locate)
         outline_menu.addAction(self.action_outline_open)
         outline_menu.addAction(self.action_outline_close)
-        outline_menu.addAction(self.action_outline_default)
         self.outline_menu = outline_menu
 
         layout_menu = bar.addMenu("Layout")
@@ -419,8 +414,7 @@ class MainWindow(QMainWindow):
         for action in (self.action_outline_focus, self.action_outline_draw,
                        self.action_outline_undraw, self.action_outline_all,
                        self.action_outline_clear, self.action_outline_locate,
-                       self.action_outline_open, self.action_outline_close,
-                       self.action_outline_default):
+                       self.action_outline_open, self.action_outline_close):
             action.setEnabled(available)
 
     # ---------------------------------------------------------- render menu
