@@ -65,7 +65,7 @@ struct DrawParams {
     node: i32,
     cluster: i32,
     axis_normal: u32,        // 1 when the vertex normal is an axis, not a direction
-    pad1: u32,
+    attribute_alpha: u32,    // 1 when color.a holds attribute data, not opacity
 };
 
 /// One material row, 256 bytes, sixteen vec4 lanes.
@@ -569,7 +569,15 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     let megaplant = model == MODEL_LEAVES || model == MODEL_TRUNK;
     let material_channel = is_material_channel(frame.channel);
 
-    let vertex_alpha = select(1.0, v.color.a, draw.has_color > 0u);
+    // A mesh's color.a is opacity. A voxel's is the NDF anisotropy byte, whose
+    // median over the shipped assets is 0.329 against a default alpha_clip of
+    // 0.333, so reading it here discarded half of every voxel surface in the
+    // material channels -- and discarded the trustworthy normals first, a low
+    // anisotropy being the case where the stored axis is the surface normal.
+    // See docs/FORMAT.md section 5.2.
+    let vertex_alpha = select(
+        1.0, v.color.a, draw.has_color > 0u && draw.attribute_alpha == 0u
+    );
     let map_alpha = select(1.0, bc_sample.a, mat_has_base_color_map(mat) > 0u);
     var alpha = vertex_alpha * mat.base_color.a;
     if (material_channel) {

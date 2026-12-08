@@ -988,11 +988,28 @@ class VoxelAxisNormalTest(unittest.TestCase):
         # The default is the mesh answer, so a caller that forgets the argument cannot
         # turn a part's own normals around.
         self.assertEqual(int(pack_draw_params(eye).view(np.uint32)[30]), 0)
-        # Still 32 slots, and the word after the flag is still padding: the record is
-        # the shader's struct, and a silent overrun would read as a second flag.
-        block = pack_draw_params(eye, axis_normal=1)
-        self.assertEqual(block.shape, (32,))
-        self.assertEqual(int(block.view(np.uint32)[31]), 0)
+
+    def test_attribute_alpha_lands_in_the_slot_the_shader_reads(self):
+        """``docs/FORMAT.md`` section 5: a voxel reuses ``color.a`` for the NDF
+        anisotropy, so the material channels' ``alpha_clip`` must not treat that
+        byte as opacity. One ``DrawParams`` word says which of the two it is, and
+        the mesh default has to stay 0 or a part's own vertex alpha stops working.
+        """
+        eye = np.eye(4, dtype=np.float32)
+        for value, want in ((0, 0), (1, 1)):
+            view = pack_draw_params(eye, attribute_alpha=value).view(np.uint32)
+            self.assertEqual(int(view[31]), want, str(view[28:32]))
+        self.assertEqual(int(pack_draw_params(eye).view(np.uint32)[31]), 0)
+        # The two voxel flags are separate words: one is about the normal's sign,
+        # the other about the alpha byte, and a future asset could carry one
+        # without the other.
+        both = pack_draw_params(eye, axis_normal=1, attribute_alpha=1).view(np.uint32)
+        self.assertEqual((int(both[30]), int(both[31])), (1, 1), str(both[28:32]))
+        one = pack_draw_params(eye, attribute_alpha=1).view(np.uint32)
+        self.assertEqual((int(one[30]), int(one[31])), (0, 1), str(one[28:32]))
+        # Still 32 slots: the record is the shader's struct, and an extra word
+        # would be read as the next draw's transform.
+        self.assertEqual(pack_draw_params(eye, axis_normal=1).shape, (32,))
 
 
 if __name__ == "__main__":

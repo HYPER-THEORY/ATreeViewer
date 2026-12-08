@@ -270,6 +270,22 @@ recovers their directions. They are the residual a voxel view of the normal
 channels keeps against a mesh view, which is a property of the asset and not of
 the reader.
 
+### 5.2 The same byte means two different things in two streams
+
+A mesh color is RGBA8 and its alpha is opacity, so `alpha_clip` fades a part out. A voxel color reuses
+that byte for the NDF anisotropy, and the two uses are not merely unrelated, they are inverted: the
+low end of the scale is the *trustworthy* case. Measured on asset A against the mesh normals the voxels
+were built from, restricted to the voxels within 2.5 voxel widths of a mesh vertex -- the shell a camera
+sees -- the records below 0.10 average 0.9865 absolute dot with the surface and those above 0.85 average
+0.0764, while the median over that shell is 0.116 against a `DEFAULT_ALPHA_CLIP` of 0.333.
+
+So a reader that treats the byte as opacity discards most of the visible surface in every material
+channel, and discards the voxels whose normal is right first. `world_normal` and `base_color` are
+material channels and `vertex_normal` is not, which is why the two normal channels can disagree with
+each other over one asset. The viewer therefore marks a voxel draw with `attribute_alpha` in
+`DrawParams` and keeps vertex alpha at 1.0 for it; the material editor's opacity still applies, because
+that is the channel the rule points at. See `docs/CONTRACT.md` 10.55.
+
 ## 6. Spaces: part versus assembly
 
 This is the rule the renderer must never get wrong:

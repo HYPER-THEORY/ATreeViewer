@@ -2824,6 +2824,67 @@ class MaterialReadingTest(unittest.TestCase):
             "double sided rule are one rule",
         )
 
+    def test_voxel_anisotropy_byte_is_not_opacity(self):
+        """A voxel's ``color.a`` is the NDF anisotropy, so it must not clip.
+
+        ``docs/FORMAT.md`` section 5 says that byte carries the anisotropy or the
+        coverage "and not opacity, so the viewer's own opacity comes from the
+        material editor instead". Reading it as opacity anyway costs the material
+        channels half of every voxel surface, and it costs the good normals first:
+        asset A's shipped anisotropy bytes have median 0.329 against a default
+        ``alpha_clip`` of 0.333, and a *low* anisotropy is the isotropic case where
+        the stored axis really is the surface normal. ``world_normal`` is a material
+        channel and ``vertex_normal`` is not, which is why one of the two looked
+        broken and the other did not.
+
+        The mesh row is the control. For a part the same byte *is* opacity and the
+        clip has to keep working, so a change that simply stopped reading vertex
+        alpha everywhere fails here rather than passing by deleting the feature.
+        """
+        renderer = _STATE["renderer"]
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        aspect = float(WIDTH) / float(HEIGHT)
+        materials = _fake.material_table(alpha_clip=DEFAULT_ALPHA_CLIP, count=1)
+
+        anisotropic = _fake.brick_voxel_geometry(cluster=12, lod_error=0.12)
+        anisotropic.colors[:, 3] = 0.05
+        voxel_item = RenderItem(
+            geo=renderer.geometry_cache.upload(anisotropic, ident),
+            node=12, cluster=12,
+        )
+
+        faded = _fake.uv_plane_geometry(cluster=10, half_x=aspect, half_y=1.0)
+        faded.colors[:, 3] = 0.05
+        mesh_item = RenderItem(
+            geo=renderer.geometry_cache.upload(faded, ident), node=10, cluster=10
+        )
+
+        def drawn(item, camera):
+            frame = render_plane(
+                "world_normal", background=False, camera=camera,
+                materials=materials, items=[item],
+            )
+            mask = frame[..., 3] > 0
+            return int(np.count_nonzero(mask)), frame, mask
+
+        vox_count, vox_frame, vox_mask = drawn(voxel_item, _STATE["voxel_camera"])
+        self.assertGreater(
+            vox_count, 2000,
+            "the anisotropy byte was used as opacity, so the material channels "
+            "discarded a voxel surface that is completely covered",
+        )
+        self.assertGreater(
+            int(np.median(vox_frame[..., 2][vox_mask])), 247,
+            "the voxel survived but its normal was rewritten along the way",
+        )
+
+        mesh_count, _, _ = drawn(mesh_item, _STATE["plane_camera"])
+        self.assertEqual(
+            mesh_count, 0,
+            "vertex alpha stopped being opacity for a mesh, so the alpha clip can "
+            "no longer fade a part out",
+        )
+
     def test_renderer_two_sided_default_reaches_a_silent_material(self):
         renderer = _STATE["renderer"]
         aspect = float(WIDTH) / float(HEIGHT)

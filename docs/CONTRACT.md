@@ -3794,8 +3794,10 @@ foreground pixel of all twelve voxel images, mean absolute RGB difference 0.0 an
 0 fail, 0 error, 7 skip in 41.87 s against the 992 the branch had before the two cases below.
 
 **The gate.**  Two cases, one per half of the rule.  `test_render_voxel.VoxelAxisNormalTest` pins
-the word: `pack_draw_params(..., axis_normal=1)` sets slot 30, leaves 31 as padding, and defaults to
-0 so a caller that forgets the argument cannot turn a part's own normals around.
+the word: `pack_draw_params(..., axis_normal=1)` sets slot 30 and defaults to
+0 so a caller that forgets the argument cannot turn a part's own normals around.  Slot 31 was padding
+here and is `attribute_alpha` since 10.55, so this case also checks that the two flags stay separate
+words.
 `test_render_channels.MaterialReadingTest.test_voxel_normal_ignores_the_double_sided_flag` pins the
 pixels: a fixture whose stored normal points away from the eye reads as -Z on a mesh with a single
 sided material, which is the control that keeps `vertex_normal` able to show a bad bake, and as +Z on
@@ -3806,7 +3808,12 @@ with "the voxel kept an axis sign it cannot know the meaning of" while the slot 
 which is the split a gate should have: the ABI test does not know what the flag is for, and the pixel
 test does not care how it is carried.
 
-**Not claimed.**  The residual 25 degrees is not closed and is not a viewer defect.  About 0.45 of
+**Not claimed.**  The residual is not closed and most of it is not a viewer defect.  The mean angle
+numbers above are an aggregate over a whole image and they flatter the result: measured per pixel,
+where both representations cover the same sample, `vertex_normal` still differed from the mesh by a
+median of 87.9 degrees after this ruling, and the 25 degree figure that was written here first was an
+artefact of averaging colours before taking the angle.  The per pixel measurement is what found 10.55.
+About 0.45 of
 voxels carry a degenerate NDF axis that lies systematically *in* the surface plane -- their
 anisotropy byte averages 0.129 absolute dot against the surface, far under the 0.5 a random direction
 would average -- and no byte in the record recovers their normal, so a voxel view of the normal
@@ -3819,3 +3826,73 @@ the header) for a configuration no file on disk exercises.  Recorded here so the
 the assumption instead of rediscovering it.  And the voxel boxes still shade with one axis shared over
 eight corners rather than a flat normal per face, so a leaf reads as a blurred box; that is a look
 question this ruling does not touch.
+
+## 10.55 A voxel's color.a is the anisotropy byte, so it cannot be the opacity too
+
+**The report.**  After 10.54 was merged, the answer to "the normals still disagree" was measured per
+pixel rather than as a mean colour, and that change of method is what found this.  Node 11 of asset A
+at 900x700, its mesh cluster 28 against its coarsest voxel level, comparing only the samples both
+representations cover: `vertex_normal` differed by a median of 87.9 degrees, and `world_normal` by a
+median of 89.5 with 2.3 percent of its pixels inside 20.  The number that localised it was not an
+angle.  The mesh covered 10302 pixels in both channels; the voxel covered 9552 in `vertex_normal` and
+5765 in `world_normal`.  One representation, one surface, two different coverages, and the smaller one
+was the channel that is a *material* channel.
+
+**What was ruled out.**  The axis sign, because 10.54 fixed it and the checkout being measured already
+contained the fix.  A bad octahedral decode, because the mesh's own stored normals are unit length and
+average +0.991 absolute dot against smooth geometric normals computed from its triangles, with none
+pointing the wrong way.  A transform disagreement between the two representations, because a rotation
+survives folding the sign out and the folded median was 32.8 degrees with 46.7 percent inside 20 --
+nearly half the surface already agreed, so no global frame was wrong.  A degenerate NDF axis explained
+the tail and could not explain a coverage difference: nothing about which axis a voxel stores decides
+how many pixels it paints.
+
+**Where it actually was.**  `shade_fragment()` took its vertex opacity from `v.color.a` whenever the
+draw had colours, which is right for a mesh and wrong for a voxel.  `docs/FORMAT.md` section 5 had
+already said so: "The alpha channel of a voxel color carries the NDF anisotropy or the coverage, not
+opacity, so the viewer's own opacity comes from the material editor instead."  The discard that reads
+that alpha sits behind `is_material_channel()`, and `CH_WORLD_NORMAL` is 9 while `CH_BASE_COLOR` is 8,
+so the material channels clip and the attribute channels do not.  That is the entire coverage gap, and
+it was throwing away the good data: asset A's 1572873 voxel attribute records have anisotropy percentiles
+0.094, 0.329 and 0.796 at the quartiles against a `DEFAULT_ALPHA_CLIP` of 0.333, so 50.3 percent of the
+bytes fall under the threshold, and restricted to the voxels that lie within 2.5 voxel widths of a mesh
+vertex -- the shell a camera actually sees -- the median is 0.116, so most of what is visible was being
+discarded.  The bias is the worse half.  A *low* anisotropy is the isotropic case, where the stored axis
+really is the surface normal (mean absolute dot 0.9865 for the records below 0.10), while a high one is
+the degenerate case whose axis lies in the surface plane (0.0764 above 0.85).  Clipping on that byte
+removes the trustworthy normals first and keeps the useless ones.
+
+**The rule.**  A voxel draw says so through `DrawParams.attribute_alpha`, and `shade_fragment()` leaves
+vertex alpha at 1.0 for it.  A mesh keeps reading `color.a` as opacity, because that is what the material
+editor's opacity and `alpha_clip` are for and the control row in the gate is what keeps it that way.  The
+flag rides in slot 31, which was padding; `axis_normal` stays in slot 30 and the two are separate words
+because they describe different bytes and a future asset could carry one without the other.
+
+**Evidence.**  Same asset, same node, same camera, only `attribute_alpha` changed.  `world_normal` voxel
+coverage 5765 to 9552 pixels, which is exactly the `vertex_normal` coverage, so the channel difference is
+gone.  Median angle 89.5 to 37.2 degrees, inside 20 degrees 2.3 to 46.4 percent.  The folded statistic for
+`world_normal` becomes identical to `vertex_normal`'s to the tenth of a degree -- median 32.8, p90 89.6,
+46.7 percent inside 20 -- which is the property worth having: the two normal channels now disagree with
+the mesh by the same amount, so what is left is one fact about the asset instead of two separate viewer
+defects.  `tests/selftest.py` answers 996 pass, 0 fail, 0 error, 7 skip in 41.95 s against the 994 the
+branch had, inside the 50 s budget.
+
+**The gate.**  Two cases, one per half, split the way 10.54 splits its own.
+`test_render_voxel.VoxelAxisNormalTest.test_attribute_alpha_lands_in_the_slot_the_shader_reads` pins the
+ABI: slot 31 tracks the argument, defaults to 0, stays separate from slot 30, and the record stays 32
+words.  `test_render_channels.MaterialReadingTest.test_voxel_anisotropy_byte_is_not_opacity` pins the
+pixels and carries the control: a voxel fixture whose color.a is 0.05 still paints `world_normal`, while a
+mesh fixture whose color.a is 0.05 paints nothing.  Setting the pack site back to `attribute_alpha=0`
+fails the pixel case with "the anisotropy byte was used as opacity" and leaves the slot case green;
+deleting the `attribute_alpha` test from the shader's `select` altogether fails the mesh control instead.
+
+**Not claimed.**  The folded 32.8 degree median is not closed and most of it is not a viewer defect.  It
+is the two facts 10.54 recorded, now measured honestly instead of averaged away.  About 0.40 of the
+visible shell carries a degenerate axis that lies in the surface plane, so a stem's box is shaded with the
+stem's direction and reads close to 90 degrees from the mesh's radial normals; closing that needs a
+per-face normal, and the boxes do not have one -- eight vertices share a single normal, and
+`voxel_compute.wgsl:46-50` states as design that a footprint is shaded from one normal and one colour.
+The rest is that `vertex_normal` shows a voxel axis turned toward the eye while a mesh shows its stored
+normal untouched, so a back-facing part is 180 degrees away by construction.  Also not claimed:
+`attribute_alpha` is set from `geo.is_voxel` rather than from anything the header says about the color
+stream, for the four layer reason 10.54 already records about `voxel_ndf`.

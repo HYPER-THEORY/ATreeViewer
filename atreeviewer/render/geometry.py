@@ -610,6 +610,7 @@ def pack_draw_params(
     node: int = -1,
     cluster: int = -1,
     axis_normal: int = 0,
+    attribute_alpha: int = 0,
 ) -> np.ndarray:
     """Pack one ``DrawParams`` record as ``(32,)`` float32.
 
@@ -622,6 +623,13 @@ def pack_draw_params(
     ``voxel_ndf`` setting the stored normal is the principal axis of the voxel's
     normal distribution function, and the sign of an eigenvector carries no
     surface orientation. See ``docs/FORMAT.md`` section 5.
+
+    ``attribute_alpha`` marks a draw whose ``color.a`` holds attribute data rather
+    than opacity, which the viewer sets for every voxel cluster. A mesh color is
+    RGBA8 with A as opacity; a voxel color reuses that byte for the NDF anisotropy,
+    so multiplying it into alpha makes the material channels' ordinary
+    ``alpha_clip`` discard voxels for a reason that has nothing to do with coverage.
+    See ``docs/FORMAT.md`` section 5.
     """
     matrix = np.asarray(transform, dtype=np.float32)
     if matrix.shape != (4, 4):
@@ -643,6 +651,7 @@ def pack_draw_params(
     view[28] = np.int32(node).astype(np.uint32)
     view[29] = np.int32(cluster).astype(np.uint32)
     view[30] = int(axis_normal) & 1
+    view[31] = int(attribute_alpha) & 1
     return block
 
 
