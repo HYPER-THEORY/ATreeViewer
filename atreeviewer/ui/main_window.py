@@ -1371,7 +1371,6 @@ class MainWindow(QMainWindow):
         return (
             "ATreeViewer\n"
             "Interactive viewer for AssemblyTree (.atree) assets.\n"
-            "PySide6 interface, wgpu viewport, Nanite inspired voxel path.\n"
         )
 
     def _on_about(self) -> None:
