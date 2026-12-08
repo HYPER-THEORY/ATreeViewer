@@ -1385,11 +1385,14 @@ class HierarchyOutline(QTreeView):
         The band reaches Qt as one :class:`QItemSelection` in one ``select`` call rather than
         one call per row.  Every ``select`` emits ``selectionChanged``, and this view answers
         that signal by reading the *settled* selection back through the model, so a per row
-        loop cost one full sweep of the tree per row: the 295 row ``Draw Mip 2`` band of tier A
+        loop cost a full sweep of the tree per row: the 295 row ``Draw Mip 2`` band of tier A
         was 295 sweeps over 2361 rows, measured at 22.7 s of the 23 s the menu took.  Folded
-        into one command the sweep happens once, and ``_syncing`` keeps even that quiet while
-        the command is in flight so the announcement carries the settled band, in the order a
-        real click takes it: the session is told, then the signal goes out.
+        into one command the sweep happens once, and the sync flag held over it keeps the
+        announcement to one per intention -- a 200 row Ctrl+A used to freeze the panel for
+        seconds re-reading a selection that was still half built.  The flag is saved rather
+        than cleared because :meth:`refresh` restores its rows through here with it already
+        up.  The settled band then reaches the session and the signal in the order a real
+        click takes it: the session is told, then the signal goes out.
         """
         target = self._model
         selection = self.selectionModel()
@@ -1403,15 +1406,17 @@ class HierarchyOutline(QTreeView):
                 continue
             wanted.select(index, index)
             accepted.append(row)
+        held = self._syncing
         self._syncing = True
         try:
             selection.select(wanted, QItemSelectionModel.ClearAndSelect)
         finally:
-            self._syncing = False
+            self._syncing = held
+        if not emit:
+            return accepted
         nodes = [target.node_at(r) for r in sorted(set(accepted))]
         self._push_to_session(nodes)
-        if emit:
-            self.selection_changed.emit(nodes)
+        self.selection_changed.emit(nodes)
         return accepted
 
     def set_selected_nodes(self, nodes: Sequence[int], emit: bool = True) -> List[int]:

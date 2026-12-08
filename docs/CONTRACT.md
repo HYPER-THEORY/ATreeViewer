@@ -2902,11 +2902,15 @@ Measured on the acceptance window: the frame laid out 737 wide by 738 tall, the 
 it 542 wide -- one pixel off the square, and both halves have a step 02 check of their own.  The
 unit pins stay exact about the *request* and loose about the *result* (wider than the column,
 column at or above its floor), because an offscreen window never fully converges and a test that
-pinned 639 px would be measuring the harness.
+pinned 639 px would be measuring the harness.  **The split moved after this ruling**, and 10.55
+records where it went: a person asked for the frame wider still, so `_frame_shares` now asks for
+`VIEWPORT_RATIO = 1.7` times the column and the square numbers above are the history of the rule
+rather than its measure.  The floor, the two clamps and the three passes are untouched.
 
-**The stored arrangement has a version now.**  `LAYOUT_VERSION = 2`.  A state written before this
-ruling puts the panels back at the equal split and on the tab that were both reported as wrong, and
-no change to a shipped default can be seen from inside a restored session, so `restore()` drops
+**The stored arrangement has a version now.**  `LAYOUT_VERSION = 2`, 3 since the split 10.55
+records.  A state written before this ruling puts the panels back at the equal split and on the tab
+that were both reported as wrong, and no change to a shipped default can be seen from inside a
+restored session, so `restore()` drops
 `_KEY_STATE` when the stamped version differs and keeps the mode.  Keeping the mode means building
 it: that branch calls `apply_layout_mode(self._mode, persist=False)`, because a window that answers
 "grid" while still showing the tabbed group it was assembled with is the arrangement lying about
@@ -2936,7 +2940,8 @@ suite 135 OK in 35.393 s, `tools/check_ascii.py` clean over 83 files.  Acceptanc
 desktop at scale 1.75, measured on this branch before wave A landed: 52 shots, 0 failed, 0
 blocked, 0 steps missing, 0 checks failed, 45.4 s of 55.0 s, exit 0, with the four new checks
 passing -- `02 the frame is the wider half and the
-column keeps its floor`, `02 the frame is as wide as it is tall`, `02 the outliner is the tab on
+column keeps its floor`, `02 the frame takes its share of the width from the column` (named `02 the
+frame is as wide as it is tall` until the split 10.55 records), `02 the outliner is the tab on
 top after a load` and `04 every entry of the row menu says what it is`.  All five baseline
 entries were then re-archived from that run and a clean compare run afterwards reads 5 compared, 0
 drifted, 0 errors, exit 0: `02_hierarchy_outliner` is 949x1174 device px against the 2240x1239 it
@@ -3003,7 +3008,10 @@ instead: 65.0 s, five seconds above the worst of the four samples.  The first of
 five baselines and both passes after it compare at 5, 0 drifted, 0 errors; the pass that closes
 this merge ran under the new guard at 60.0 s and exits 0.  The comment that justified 55.0 as "under
 section 10.8's 60 s" is wrong for this tool either way -- the ceiling in 10.8 is the self
-test's process, and this is a separate program a person runs on a desktop.
+test's process, and this is a separate program a person runs on a desktop.  **That last sentence is
+the part 10.55 withdraws:** the user's 60 s ceiling was never authorised for this tool,
+`DEFAULT_BUDGET_S` is back at 55.0, and the four samples above are met by shortening the run instead
+of raising the guard.
 
 **The merged gates, all of them run on the merge.**  `tools/check_ascii.py` clean over 84 files
 and `tools/check_py310.py` clean over 69.  `tests.test_ui_docks` 219 tests OK in 4.558 s, which is
@@ -3819,3 +3827,140 @@ the header) for a configuration no file on disk exercises.  Recorded here so the
 the assumption instead of rediscovering it.  And the voxel boxes still shade with one axis shared over
 eight corners rather than a flat normal per face, so a leaf reads as a blurred box; that is a look
 question this ruling does not touch.
+
+## 10.55 The acceptance tool reports its own tree: a menu id, a parked dock, a no-op switch, a popup that ate the next one, and a 60 s ceiling it had talked itself out of
+
+**The ask.**  "Fix the errors `tools/visual_acceptance.py` produces."  On this tree the tool ran a
+real window, wrote its sixty pictures, and came back with ten failed checks and exit 6 (57.4 s);
+under a 55 s guard it also cut step 10 and exited 5.  Nothing raised: `errors` stayed empty, so every
+one of those tens was a claim the tool makes about the product that the product no longer agrees
+with, or a claim the tool makes about itself that the tool does not keep.  Four of the six kinds were
+measurement bugs in the tool, one was a rule the product had moved without writing down, and the last
+was the clock -- which turned out to be spent half in the tool's waits and half in the outliner's
+selection plumbing.
+
+**The menu never had the item it was looking for.**  `channel_action` matched `QAction.text()`
+against the controller's channel id -- `world_normal` against the entry a person reads, which 10.46
+made `World Normal`.  It found nothing, for any of the nine channels, on any asset.  The damage is
+wider than the red line: `apply_channel` treats that miss as "this menu does not offer it" and falls
+through to `tab.set_channel`, so the channel *did* become active, the *next* check (`06 every
+captured channel became the active one`) passed, and the one check whose whole subject is that a
+person can switch channels from Render had exercised the menu zero times out of nine.  The id is
+looked up on `QAction.data()` now, which is where 10.46 says the product keeps it
+(`theme.option_label` is a one way map, "never a map back"), with the painted text as a fallback for
+an action built without data; the fallback label is asked of `theme` rather than spelled out here, so
+a fourth capitalisation change cannot reopen the hole.  9 of 9 switch through the menu, and
+`menu_checked` is a real observation instead of a permanent False.
+
+**A tabified dock is not a dock on screen.**  Ruling 10.44's floor is measured on "the panel a person
+can see", which `_arrangement_facts` filtered with `isVisible()`.  That filter does not filter: in
+`tabs` mode the material editor behind the outliner answers True at `[-777, -1201, 277, 701]`,
+because Qt parks a hidden dock group window off the coordinates instead of hiding the panel.
+`MIN_COLUMN_W` was therefore being demanded of a rectangle outside the window, and step 02's floor
+check was red on an arrangement that was correct.  Each panel now carries a second answer, `seen` --
+`isVisible()` and `_rect_on_desktop` -- and only `seen` panels are measured.  `visible` stays in the
+manifest untouched, because what Qt said is evidence too.
+
+**A switch to what is already showing draws nothing, by design.**  `set_channel` marks the frame
+dirty only when the name changed, and with the idle stop in force an undirty tab draws nothing at
+all; `ensure_frame`'s forced `step(1)` runs the same tick body, so it does not draw either.  The
+first channel of `available_channels()` is the channel the session is already showing, so the loop's
+first entry had `new_frames == 0` for the same reason the other eight did not: nothing was asked of
+the renderer.  The entry now records `already_active`, taken before the switch, and the check fails
+on a switch that *changed* something and drew nothing -- a dead channel -- rather than on the no-op
+that opens the list.
+
+**One popup's teardown closes the next one.**  `close_menu` hid a menu and settled 80 ms; Qt posts
+the override window's teardown, and a `popup()` issued before that lands is dismissed by it.  Which
+menu lost depended on what else the machine was doing: step 11's grabbability check passed on one
+pass and failed on the next with `View` reporting `visible: false`, and the detail named only the
+four menus it had opened, not the one it lost.  `open_menu` now waits on `menu.isVisible()` and
+`close_menu` waits for `QApplication.activePopupWidget()` to drain, both through the bounded
+`wait_for` -- zero cost when the state already holds -- and the failure detail names the menu that
+was hidden when grabbed.  The Channel submenu and the Render menu, which had been hiding themselves
+inline, go through `close_menu` like the rest.
+
+**The frame's split had moved and nobody had written it down.**  `95f487d` replaced 10.44's "the
+frame asks for its own height" with `VIEWPORT_RATIO = 1.7` times the column, moved `LAYOUT_VERSION`
+to 3, and re-pinned `tests/test_ui_docks.py` -- without a ruling, and without the tool, which kept
+demanding a square and reported an `805x738` frame against a 738 px ask as a defect.  That check is
+now `02 the frame takes its share of the width from the column`: the same column width the floor
+check reads, multiplied by the `VIEWPORT_RATIO` the *product* exports, with the same 24 px of slack
+(`FRAME_RATIO_TOLERANCE_PX`) that replaces the square's, and the column-at-its-floor case accepted as
+the ruling's own clamp rather than as a miss.  Nothing in `atreeviewer/` moved *for the split*: the
+1.7 ratio is what ships, so the ledger and the tool were corrected to it, and 10.44's paragraph now
+points here.  One product file did move for the clock, and that is its own paragraph below.
+
+**The 60 s ceiling was never lifted, and the tool went back under it.**  The user's standing rule for
+a process a person waits on is 60 s (10.8 states it for the self test), and 10.45 read it as binding
+only on the test harness, not on `tools/visual_acceptance.py`, because that program is a separate run
+with sixty pictures in it.  It lifted `DEFAULT_BUDGET_S` from 55.0 to 65.0 to cover four passes of
+55.5-60.0 s.  That reading is withdrawn: a number chosen above the ceiling is not a guard, it is the
+absence of one, so 65.0 is reverted and the run had to get genuinely shorter rather than be allowed
+to get longer.  Two things paid for it.  The first is in the tool: `ensure_frame` polled 350 ms for a
+frame and then, when the pump had stopped for idleness -- the normal state between two things asked
+of the renderer -- paid `step` and 150 ms more; thirty-one calls, most of them in a row in step 06.
+A stopped pump is not a slow pump, so the wait is skipped when `tab.is_idle()` says so and the forced
+tick is the door: 57.4 s to 53.0 s.  The second is in the product, and it is the bigger half.
+
+**A bulk pick announced itself once per row.**  `set_selected_rows` looped `QItemSelectionModel.select`
+over the rows it was given, and each `select` fires `selectionChanged`, so every row of a bulk
+selection re-ran `_on_selection_changed`: a full `selectedRows()` scan of the half-built selection, a
+`set_selection` mirror to the session, and the window's forward.  Profiling step 03 on this tree put
+12.1 s of its 17.0 s inside `set_selected_rows` -- six calls, 300 `select`s, 1309 `selectedRows()`
+reads costing 10.8 s, because 2651570 model `parent()` calls went through them.  Ctrl+A at the 256-row
+ceiling and an Alt+click subtree were each worth 6 s on their own, which is a panel that stops
+answering for the length of the gesture that asked for it.  The rebuild path (`refresh`) already had
+the answer: hold `_syncing` while it puts rows back and announce the settled selection once.
+`set_selected_rows` does the same now, saving and restoring the flag so a nested call cannot clear an
+outer one, and pushes to session before it emits -- the two things `_on_selection_changed` was doing
+256 times, done once.  Intermediate "nothing selected yet" announcements go with the change, and
+nothing in the shipped behaviour depends on them: the selection a person sees at the end of a bulk
+pick is the same set, and 10.42's point that a stray click must not clear the frame is served better
+by not announcing a selection that is still half empty.
+
+**The five archived pictures were stale in two different ways.**  Four failed on size alone: the 1.7
+split widened the frame, so `02_hierarchy_outliner` came back 830x1174 against 949x1174, both
+viewport shots 1409x1239 against 1290x1239, and `09_material_editor` 767x1239 against 805x1239 --
+10.52 and 10.53 both recorded the size errors and left them, on the argument that a capture taken
+here would not be comparable to the one that ships.  The fifth, `01_empty_viewport`, matched at
+2240x1239 and drifted 0.309 per cent of its pixels against a 0.200 per cent allowance, and the drift
+is one rectangle: x 2009-2229, y 11-192, the HUD card in the top right, whose frame-time row the
+comparer already excludes and whose labels 10.46 rewrote.  Both halves are the archive remembering a
+rule the tree no longer has, so the subset was re-archived with `--update-baseline`, which is the
+only door that touches it.
+
+**Evidence.**  `tools/visual_acceptance.py` at its defaults on a visible desktop at scale 1.75, six
+passes in a row: 60 shots, 0 failed, 0 blocked, 0 steps missing, 101 checks, 0 failed, `errors` empty,
+exit 0 every time, and 46.3, 46.3, 46.6, 46.8, 47.3 and 47.5 s against the 55.0 s guard -- 12.5 to
+13.7 s inside the user's 60 s.  The baseline summary on the tree the archive came from: 5 compared,
+0 drifted, 0 errors.
+`tools/check_ascii.py` clean over 83 files and `tools/check_py310.py` clean over 69.  A product file
+did move this time, so the gate is the whole suite and not the two files that cite the contract:
+`tests/selftest.py` 992 pass, 0 fail, 0 error, 7 skip (0 blocked) on both of its passes, in 40.6 s and
+43.2 s of the 50 s guard, with `tests.test_static_rules` and `tests.test_ui_docks` in it -- 300 cases
+in 6.6 s run on their own for the contract citations.  Per step, same machine, same window: step
+03 went from 17.0 s to 10.4 s of the run and is no longer the heaviest thing in it -- step 10's
+layouts at 7.0 s and step 03 are the top two of a 44.2 s sum inside a 46.2 s wall.
+
+**Not claimed.**  The 55.0 s guard is this desktop's number, quoted with the six samples that produced
+it; a machine that renders the layout sweep slower will report `EXIT_BUDGET` on a run that lost
+nothing, which is the property 10.45 and 10.31 both record and the reason the passes are listed
+instead of averaged.  One pass under the profiler reported `04 the menu opens at the row it belongs to`
+as failed; six uninstrumented passes and the timed run above did not reproduce it, so it stays in the
+ledger as a sampling artefact of the profiler's own delay rather than as a resolved flake.
+The batched announcement is a claim about the *settled* selection, not about the
+gesture: a drag that rubber-bands across rows still arrives as Qt's single range change, and a person
+who watches the session watch the selection would see one answer instead of a count-up.  Nothing in
+`atreeviewer/` was measured for that here beyond the suites above, so if a later ruling wants the
+intermediate values published, it has to add them back deliberately rather than find them missing.
+`06 every captured channel became the active one` passing next to a red menu check
+is the reason 10.46's "a test that reads a label the product no longer writes" warning is in the
+ledger twice: a fallback that quietly succeeds is worse than a door that fails loudly, and this tool
+had one.  The no-op channel still draws nothing -- its picture is of the channel that was already on
+screen, which is the same pixels, so the shot is honest and the frame counter for it is not a claim.
+A dock parked off screen is still reported `visible`, so a reader who wants Qt's answer and not this
+tool's still has it.  The popup drains are bounded at 400 ms, so a Qt that keeps an override window
+alive past `hide()` now costs the full bound instead of a flat 80 ms -- slower, not wrong.  And the
+re-archived baselines are this machine's device pixel ratio, exactly as 10.52 said: they compare
+against runs taken here, not against a laptop at 1.0.

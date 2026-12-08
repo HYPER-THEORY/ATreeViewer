@@ -23,10 +23,10 @@ What it refuses to do
   :data:`EXIT_NO_ENVIRONMENT`.  No exception, and no bitmap pretending a person
   could have seen it.
 * Overrun its own clock.  One :class:`Deadline` is shared by every wait loop, so
-  the run ends inside ``--budget`` seconds (55 by default, under the 60 s process
-  ceiling of section 10.8) and still writes the manifest.  A step that cannot fit
-  in what is left is recorded in ``missing`` with the reason instead of being
-  started and killed.
+  the run ends inside ``--budget`` seconds (:data:`DEFAULT_BUDGET_S` by default, kept
+  under section 10.8's 60 s ceiling) and still writes the manifest.  A step that
+  cannot fit in what is left is recorded in ``missing`` with the reason instead of
+  being started and killed.
 * Hang on failure.  Each step is wrapped, and the only long waits are bounded
   polls of a state (``load_state()["phase"]``, frame counters) per CONTRACT.md
   section 10.10 -- no fixed spin counts, no unbounded ``waitFor*``.
@@ -138,14 +138,15 @@ EXIT_NO_ASSET = 4
 EXIT_BUDGET = 5
 EXIT_CAPTURE_FAILED = 6
 
-#: Total wall clock ceiling for the whole tool.  This is not the self test's process, so
-#: section 10.8's 60 s ceiling does not bind it; the number is the run's own cost.  Four
-#: full passes on the delivery desktop (visible window, device pixel ratio 1.75, 60 shots,
-#: 93 checks) read 55.5 s, 55.7 s, 58.6 s and 60.0 s, and the step that grew is the channel
-#: sweep: wave A's material channels replace the single ``shade`` shot with eight more.
-#: The guard sits five seconds above the worst sample, so a step that starts waiting for
-#: something it used to get for free still shows up here.  10.45 records the merge.
-DEFAULT_BUDGET_S = 65.0
+#: Total wall clock ceiling for the whole tool.  A person waits on this program with a
+#: visible window on the desktop, so 10.8's 60 s envelope binds it as it binds the self
+#: test.  10.45 lifted the guard to 65.0 because four passes on the delivery desktop
+#: read 55.5 s, 55.7 s, 58.6 s and 60.0 s, and the run was spending a third of that inside
+#: the outliner: a bulk pick announced itself once per row, so Ctrl+A at the 256-row
+#: ceiling re-read the half-built selection and mirrored it to the session once per row.
+#: Announcing it once (10.55) brings the same pass to 46-47.5 s, so the number goes back to
+#: 55.0: 12.5 s inside the ceiling, and 7.5 s above the worst sample this tree gives.
+DEFAULT_BUDGET_S = 55.0
 #: No single wait may eat more than this, however much budget is left.
 STEP_CAP_S = 12.0
 #: CONTRACT.md section 5 puts decoding on a worker thread; this is how long the tool
@@ -162,14 +163,14 @@ REP_SCAN_LIMIT = 400
 #: the door the retired graph popup was measured against and it is kept for the row's menu.
 PLACEMENT_TOLERANCE_PX = 8
 
-#: How far the shipped frame may sit from the square it asks for (ruling 10.44).  The ask is the
-#: panel's own height, so the two dimensions are the same number in the request -- 758 against a
-#: 522 column at a 1280x800 window -- while what Qt hands back is only close: ``resizeDocks`` is
-#: read as relative weights and converges across passes, which is why ``DockManager._balance``
-#: asks a third time after its settle delay, and why the achieved pair is measured loosely here
-#: and exactly in ``tests/test_ui_docks.py``.  The slack covers a splitter handle and the
-#: rounding a converged layout leaves behind.
-FRAME_SQUARE_TOLERANCE_PX = 24
+#: How far the shipped frame may sit from the width it asks for (ruling 10.44 as amended by the
+#: 1.7 ratio split).  The ask is ``VIEWPORT_RATIO`` times the panel column, so the two numbers are
+#: fixed by the request -- 806 against a 474 column at a 1280x800 window -- while what Qt hands
+#: back is only close: ``resizeDocks`` is read as relative weights and converges across passes,
+#: which is why ``DockManager._balance`` asks a third time after its settle delay, and why the
+#: achieved pair is measured loosely here and exactly in ``tests/test_ui_docks.py``.  The slack
+#: covers a splitter handle and the rounding a converged layout leaves behind.
+FRAME_RATIO_TOLERANCE_PX = 24
 
 DEFAULT_OUT = os.path.join(REPO_ROOT, "cache", "visual_acceptance")
 DEFAULT_ASSET_NAME = "Tree_Yoshino_Cherry_01_D.atree"
@@ -693,6 +694,19 @@ def find_material_file() -> str:
             if name.lower().endswith(".t3d"):
                 return _fwd(os.path.join(root, name))
     return ""
+
+
+def _channel_label(name: str) -> str:
+    """What the Render menu paints for channel id ``name``, read from the product.
+
+    ``theme.option_label`` is the one way map the menu uses; asking it here keeps the
+    tool from keeping its own copy of the capitalisation rule.
+    """
+    try:
+        from atreeviewer.ui import theme
+        return str(theme.option_label(name))
+    except Exception:
+        return str(name)
 
 
 def channel_universe() -> dict:
@@ -1498,7 +1512,14 @@ class Capture:
         if tab is None:
             return 0
         before = int(tab.frame_count())
-        if self.wait_frames(1, 350.0) <= 0:
+        if tab.is_idle():
+            # A stopped pump is not a slow pump.  With the idle stop in force nothing is coming
+            # until something is asked for, so the 350 ms poll only spends the run's budget --
+            # and ``step`` is the forced-draw door the tab documents for exactly this.
+            delta = 0
+        else:
+            delta = self.wait_frames(1, 350.0)
+        if delta <= 0:
             tab.step(1)
             self.settle(150.0)
         return int(tab.frame_count()) - before
@@ -2214,7 +2235,7 @@ class Capture:
         # a panel that paints one row per node may not ask the session about every node in
         # order to fill it.  So the bundle read is timed here, and the answer the bundle gives
         # about its own source is checked rather than trusted.
-        from atreeviewer.ui.dock_manager import MIN_COLUMN_W
+        from atreeviewer.ui.dock_manager import MIN_COLUMN_W, VIEWPORT_RATIO
         from atreeviewer.ui.facade import hierarchy_bundle
         from atreeviewer.ui.hierarchy_outline import (EXPAND_DEPTH, MAX_SELECT_DEFAULT,
                                                       row_minimum)
@@ -2331,34 +2352,43 @@ class Capture:
                    "%r rows on the frame out of %r, with %r items in the viewport"
                    % (summary["outline_drawn"], summary["outline_rows"],
                       len(self.viewport().render_items())))
-        # Ruling 10.44's two layout claims, measured on the arrangement the load actually landed in.
-        # The frame wants its own height as its width, which makes the picture square and leaves the
-        # panel column its floor; the widths are read off the widgets because ``resizeDocks`` hands
-        # back the weights it was given, not the split Qt ended up with.  Only the panel a person can
-        # see is measured: the tab behind it keeps the geometry of whatever mode last showed it.
+        # Ruling 10.44's two layout claims, measured on the arrangement the load actually landed
+        # in.  The frame asks for ``VIEWPORT_RATIO`` times the panel column, which keeps the
+        # picture the thing being looked at and leaves the column its floor; the widths are read
+        # off the widgets because ``resizeDocks`` hands back the weights it was given, not the
+        # split Qt ended up with.  Only the panel a person can see is measured: the tab behind it
+        # keeps the geometry of whatever mode last showed it, parked off screen.
         frame = next((one for one in arrange["left"] + arrange["right"]
                       if one["kind"] == "viewport"), None)
         column = [one for one in arrange["right"] if one["kind"] != "viewport"]
-        shown_column = [one for one in column if one["visible"]]
+        shown_column = [one for one in column if one["seen"]]
         self.check("02 the frame is the wider half and the column keeps its floor",
                    frame is not None and bool(shown_column)
                    and all(frame["geometry"][2] > one["geometry"][2] for one in column)
                    and all(one["geometry"][2] >= MIN_COLUMN_W for one in shown_column),
-                   "window %r, frame %r, panel column %r -- the frame asks for a square of its own "
-                   "height and the panel on top of the column keeps %d px, which is wider than the "
-                   "outliner row needs at depth 8 (%d px)"
+                   "window %r, frame %r, panel column %r (seen: %r) -- the frame asks for "
+                   "%s times the column and the panel on top of the column keeps %d px, which "
+                   "is wider than the outliner row needs at depth 8 (%d px)"
                    % (arrange["window"], frame and frame["geometry"],
-                      [one["geometry"] for one in column], MIN_COLUMN_W, row_minimum(8)))
-        # The ask is a square of the panel's own height, which is the shape a person asked for when
-        # the frame and the panel beside it were the same width.  Measured on the widget rather than
-        # on the request because the request is a weight list, not a geometry.
-        self.check("02 the frame is as wide as it is tall",
-                   frame is not None
-                   and abs(frame["geometry"][2] - frame["geometry"][3])
-                   <= FRAME_SQUARE_TOLERANCE_PX,
-                   "frame %r, window %r -- the width has to come within %d px of the height it "
-                   "asks for" % (frame and frame["geometry"], arrange["window"],
-                                 FRAME_SQUARE_TOLERANCE_PX))
+                      [one["geometry"] for one in column],
+                      [one["geometry"] for one in shown_column], VIEWPORT_RATIO,
+                      MIN_COLUMN_W, row_minimum(8)))
+        # The two halves are checked against the split the shipped ``_frame_shares`` asks for, so
+        # the claim is about the arrangement rather than about a number this tool keeps.  A column
+        # at its floor is the one case where the ratio cannot be reached, and the floor is the
+        # ruling's own other half.
+        asked = max([one["geometry"][2] for one in shown_column] or [0])
+        self.check("02 the frame takes its share of the width from the column",
+                   frame is not None and bool(shown_column)
+                   and (frame["geometry"][2]
+                        >= asked * VIEWPORT_RATIO - FRAME_RATIO_TOLERANCE_PX
+                        or asked <= MIN_COLUMN_W + FRAME_RATIO_TOLERANCE_PX),
+                   "frame %r, column %r, window %r -- the ask is %s times the column width, so "
+                   "%r was wanted; %d px of slack covers a splitter handle and the rounding a "
+                   "converged layout leaves"
+                   % (frame and frame["geometry"], asked, arrange["window"],
+                      VIEWPORT_RATIO, int(asked * VIEWPORT_RATIO),
+                      FRAME_RATIO_TOLERANCE_PX))
         # The tab a person is shown after a load is the tree, not whatever the last session left
         # raised: the load is the moment the panel that says what arrived is asked for.  The bar's
         # own current index is the claim, because ``active_tab`` follows the keyboard focus -- a run
@@ -3222,13 +3252,26 @@ class Capture:
         ``refresh_render_menu()`` calls ``QMenu.clear()``, which destroys the C++
         side of the actions it built last time, so the action is looked up fresh at
         every use instead of being cached across the loop.
+
+        The entry a person reads is ``theme.option_label(name)`` ("World Normal"), while
+        ``name`` is the controller id ("world_normal"), so the id is matched on
+        ``QAction.data()`` -- the door the product documents for it -- and the painted
+        text is only the fallback for an action built without data.  Comparing the text
+        to the id silently found nothing, every switch fell through to the tab setter,
+        and the menu path this check exists to prove was never exercised at all.
         """
         self.window.refresh_render_menu()
         menu = getattr(self.window, "channel_menu", None)
         if menu is None:
             return None
-        for action in menu.actions():
-            if str(action.text()) == str(name):
+        actions = [one for one in menu.actions() if not one.isSeparator()]
+        wanted = str(name)
+        for action in actions:
+            if action.data() is not None and str(action.data()) == wanted:
+                return action
+        label = _channel_label(wanted)
+        for action in actions:
+            if _ascii(action.text()).replace("&", "").strip() == label:
                 return action
         return None
 
@@ -3263,6 +3306,11 @@ class Capture:
                 self.missing("06", "budget exhausted at channel %s" % name)
                 break
             before = self.frames()
+            # The first offered channel is the one the session is already showing, and a
+            # switch to what is already on screen dirties nothing (viewport_tab's
+            # ``changed`` guard), so no frame is owed for it.  Recording that here is what
+            # tells a quiet picture apart from a dead switch.
+            already_active = str(tab.channel()) == str(name)
             via_menu = self.apply_channel(name)
             self.settle(180.0)
             delta = max(0, self.frames() - before) or self.ensure_frame()
@@ -3272,6 +3320,7 @@ class Capture:
             shown = hud_shown_text(namer)
             entry = {"state": {
                 "channel": name, "via_menu": via_menu,
+                "already_active": already_active,
                 "menu_checked": bool(action.isChecked()) if action is not None else False,
                 "active": str(tab.channel()) == name,
                 "new_frames": int(delta),
@@ -3305,9 +3354,15 @@ class Capture:
             "universe_count": len(universe["names"]),
             "hud_text_width": hud_limit,
         })
+        quiet = [item for item in results
+                 if not item["new_frames"] and not item["already_active"]]
         self.check("06 every offered channel was captured with a frame",
-                   bool(results) and all(item["new_frames"] > 0 for item in results),
-                   "captured %d channels" % len(results))
+                   bool(results) and not quiet,
+                   "captured %d channels, %d of which drew nothing for a switch that "
+                   "changed something: %r (a channel already on screen is a no-op and "
+                   "owes no frame, so it is still photographed but not counted as a "
+                   "dead switch)" % (len(results), len(quiet),
+                                     [item["channel"] for item in quiet]))
         self.check("06 every offered channel is a Render menu item",
                    bool(results) and all(item["via_menu"] for item in results),
                    "switched through the menu: %d of %d"
@@ -4200,6 +4255,10 @@ class Capture:
             menu.popup(position)
         except Exception:
             menu.show()
+        # ``popup`` is asynchronous: the grab used to land on a menu still folding open, or on
+        # one already dismissed by the previous menu's teardown, and the run called that an
+        # ungrabbable menu.  Waiting for the state itself costs nothing when it is already true.
+        self.wait_for(lambda: bool(menu.isVisible()), 400.0)
         self.settle(280.0)
 
     def close_menu(self, menu) -> None:
@@ -4207,7 +4266,11 @@ class Capture:
             menu.hide()
         except Exception:
             pass
-        self.settle(80.0)
+        # The teardown a hidden popup posts is queued, and a menu opened before it lands is
+        # dismissed by it, so the next opener would find a closed menu on the same run.
+        from PySide6.QtWidgets import QApplication
+        self.wait_for(lambda: QApplication.activePopupWidget() is None, 400.0)
+        self.settle(60.0)
 
     def menu_info(self, menu, parent_widget, action) -> dict:
         geometry = menu.geometry()
@@ -4285,10 +4348,8 @@ class Capture:
                                     "the Channel submenu open over the window",
                                     info)
                 opened["Channel"] = info
-                channel_menu.hide()
-                self.settle(60.0)
-            render_menu.hide()
-            self.settle(80.0)
+                self.close_menu(channel_menu)
+            self.close_menu(render_menu)
         self.data("menus_open", opened)
         self.check("11 the File menu offers a load action",
                    any("load" in entry["text"].lower()
@@ -4299,10 +4360,12 @@ class Capture:
                    len(structure.get("View", [])) > 0,
                    "View entries %r" % [entry["text"]
                                         for entry in structure.get("View", [])][:8])
+        ungrabbable = sorted(key for key, value in opened.items()
+                             if isinstance(value, dict) and "visible" in value
+                             and not value["visible"])
         self.check("11 every menu that should open was grabbable",
-                   all(bool(value.get("visible")) for key, value in opened.items()
-                       if isinstance(value, dict) and "visible" in value),
-                   "opened %r" % sorted(opened))
+                   not ungrabbable,
+                   "opened %r, hidden when grabbed: %r" % (sorted(opened), ungrabbable))
         # Requirement 6 puts the common functions in the menu bar, and the export is the one
         # whose whole product is a file: it is driven here through the menu action and judged
         # on the PNG that action leaves on disk.
@@ -4565,6 +4628,19 @@ def _visible_tab_bars(win) -> list:
     return [bar for bar in win.findChildren(QTabBar) if bar.isVisible()]
 
 
+def _rect_on_desktop(geometry: list, win) -> bool:
+    """Whether ``[x, y, w, h]``, in the dock area the panel sits in, is a rectangle on show.
+
+    Qt parks the dock group window of a tabified panel at negative coordinates instead of hiding
+    the panel, so a corner below zero is the layout remembering an arrangement nobody is looking
+    at rather than one that left the screen.
+    """
+    if len(geometry) != 4 or geometry[2] <= 0 or geometry[3] <= 0:
+        return False
+    x, y = int(geometry[0]), int(geometry[1])
+    return 0 <= x < int(win.width()) and 0 <= y < int(win.height())
+
+
 def _arrangement_facts(win) -> dict:
     """Panel geometry and the front tab, read from the widgets rather than from what is asked for.
 
@@ -4579,11 +4655,17 @@ def _arrangement_facts(win) -> dict:
             on_right = win.dockWidgetArea(panel) == _right_area()
         except Exception:
             on_right = False
+        geometry = _rect(panel.geometry())
         (right if on_right else left).append({
             "kind": _ascii(str(panel.tab_id).split(":", 1)[0]),
             "title": _ascii(panel.title_text()),
             "visible": bool(panel.isVisible()),
-            "geometry": _rect(panel.geometry()),
+            # A tabified panel behind the raised one still answers ``isVisible()`` with True
+            # while Qt parks its group window off the screen at negative coordinates.  "A person
+            # can see this" therefore needs the rect as well as the flag, or a width floor is
+            # measured against a picture nobody is looking at.
+            "seen": bool(panel.isVisible()) and _rect_on_desktop(geometry, win),
+            "geometry": geometry,
         })
     return {
         "mode": _ascii(win.layout_mode()),
