@@ -333,7 +333,9 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     // footprint whose normal is nearly edge on to the camera needs both.
     let two_sided = select(Frame.two_sided, draw.two_sided, draw.two_sided > 0u);
     var flip = 0u;
-    if (two_sided > 0u) {
+    // An axis normal is turned toward the eye by shade_fragment() whatever the
+    // material says, so the footprint has to be classified for it too.
+    if (two_sided > 0u || draw.axis_normal > 0u) {
         let gx = nview.x * tan_x;
         let gy = nview.y * tan_y;
         let base = gx * (f32(x0 + x1 + 1) * ScreenInfo.inv_size.x - 1.0)

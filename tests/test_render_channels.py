@@ -2755,6 +2755,75 @@ class MaterialReadingTest(unittest.TestCase):
         self.assertEqual(single_pixels, 0, "a culled back face still painted")
         self.assertGreater(double_pixels, WIDTH * HEIGHT * 0.9)
 
+    def test_voxel_normal_ignores_the_double_sided_flag(self):
+        """A voxel's normal is an axis, so its stored sign is not surface orientation.
+
+        ``docs/CONTRACT.md`` 10.54: the builder writes the principal axis of the
+        voxel's normal distribution function in place of the interpolated mesh
+        normal, and an eigenvector is only defined up to sign. Reading that sign as
+        orientation put a third of every voxel leaf in the opposite hemisphere from
+        the same leaf drawn as a mesh, which is the report this case gates.
+
+        The mesh rows are the control, not decoration: ``vertex_normal`` is the one
+        channel that has to keep showing the stored attribute for a part, because a
+        bad bake and a double sided material are different facts and that channel is
+        how a person tells them apart. So the voxel answer must not depend on the
+        material flag, and the mesh answer must not be dragged along with it.
+        """
+        renderer = _STATE["renderer"]
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        aspect = float(WIDTH) / float(HEIGHT)
+
+        # Front facing winding carrying an attribute that points away from the eye:
+        # the bad bake shape, so nothing here depends on culling to be visible.
+        baked = _fake.uv_plane_geometry(cluster=10, half_x=aspect, half_y=1.0)
+        baked.normals[:, 2] = -1.0
+        mesh_item = RenderItem(
+            geo=renderer.geometry_cache.upload(baked, ident), node=10, cluster=10
+        )
+
+        # brick_voxel_geometry authors +Z, which already faces this camera; -Z is the
+        # case the ruling is about, an axis whose sign happens to point away.
+        away = _fake.brick_voxel_geometry(cluster=12, lod_error=0.12)
+        away.normals[:, 2] = -1.0
+        voxel_item = RenderItem(
+            geo=renderer.geometry_cache.upload(away, ident), node=12, cluster=12
+        )
+
+        def blue(item, camera, two_sided):
+            frame = render_plane(
+                "vertex_normal", background=False, camera=camera,
+                materials=_fake.material_table(count=1, two_sided=two_sided),
+                items=[item],
+            )
+            mask = frame[..., 3] > 0
+            self.assertGreater(int(mask.sum()), 2000, "drew nothing")
+            # The turn flips one axis, so the other two stay at their half value in
+            # every row: a case that only watched blue would pass on a wrong axis too.
+            for axis in (0, 1):
+                self.assertLessEqual(
+                    abs(int(np.median(frame[..., axis][mask])) - 127), 2,
+                    "axis %d moved, so the whole normal was rewritten" % axis,
+                )
+            return int(np.median(frame[..., 2][mask]))
+
+        mesh_camera = _STATE["plane_camera"]
+        voxel_camera = _STATE["voxel_camera"]
+        self.assertLess(
+            blue(mesh_item, mesh_camera, False), 8,
+            "vertex_normal turned a single sided mesh's stored normal, so a bad bake "
+            "and a double sided material became the same picture",
+        )
+        self.assertGreater(
+            blue(voxel_item, voxel_camera, False), 247,
+            "the voxel kept an axis sign it cannot know the meaning of",
+        )
+        self.assertGreater(
+            blue(voxel_item, voxel_camera, True), 247,
+            "the voxel answer moved with the material flag, so the axis rule and the "
+            "double sided rule are one rule",
+        )
+
     def test_renderer_two_sided_default_reaches_a_silent_material(self):
         renderer = _STATE["renderer"]
         aspect = float(WIDTH) / float(HEIGHT)

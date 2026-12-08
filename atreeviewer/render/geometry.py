@@ -609,12 +609,19 @@ def pack_draw_params(
     index_count: int = 0,
     node: int = -1,
     cluster: int = -1,
+    axis_normal: int = 0,
 ) -> np.ndarray:
     """Pack one ``DrawParams`` record as ``(32,)`` float32.
 
     ``transform`` uses the usual column vector convention, world = M @ p. WGSL
     reads a mat4x4 column first, so the transpose is uploaded and the shader can
     write ``Draw.transform * vec4(p, 1.0)``.
+
+    ``axis_normal`` marks a draw whose vertex attribute is an axis rather than a
+    direction, which the viewer sets for every voxel cluster: under the builder's
+    ``voxel_ndf`` setting the stored normal is the principal axis of the voxel's
+    normal distribution function, and the sign of an eigenvector carries no
+    surface orientation. See ``docs/FORMAT.md`` section 5.
     """
     matrix = np.asarray(transform, dtype=np.float32)
     if matrix.shape != (4, 4):
@@ -635,6 +642,7 @@ def pack_draw_params(
     view[27] = int(index_count) & 0xFFFFFFFF
     view[28] = np.int32(node).astype(np.uint32)
     view[29] = np.int32(cluster).astype(np.uint32)
+    view[30] = int(axis_normal) & 1
     return block
 
 

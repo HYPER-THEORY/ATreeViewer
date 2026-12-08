@@ -235,6 +235,41 @@ Colors normalize by 255. The alpha channel of a voxel color carries the NDF
 anisotropy or the coverage, not opacity, so the viewer's own opacity comes from
 the material editor instead.
 
+### 5.1 A voxel normal is an axis, not a direction
+
+`voxel_ndf` is 1 in every shipped asset, and when it is the builder overwrites
+each voxel's interpolated mesh normal with the principal axis of that voxel's
+normal distribution function: the area weighted second moment tensor of the
+normals inside the cell, reduced to its most isotropic eigen pair, and the
+leftover axis is what gets stored. See `Builder/Representation.cpp`
+(`voxelsToVertices`) and `Builder/SGGX.cpp` (`fitIsotropic`). An axis has no
+agreed sign, and that changes what a reader may conclude from the bytes.
+
+The **sign carries nothing**. An eigenvector is defined only up to sign, so the
+stored direction faces the surface or away from it according to the solver rather
+than the geometry. Measured on asset A against the mesh normals the voxels were
+built from, restricted to the voxels whose anisotropy byte says the axis is
+trustworthy: 0.94 to 0.95 of them agree with the surface to within 0.9 absolute
+dot product, and of those 0.58 point along the surface normal and 0.36 against
+it -- while two neighbouring voxels agree with each other 0.86 of the time. So
+the field is smooth and orientation free. A
+reader that takes the sign for surface orientation puts a third of every voxel
+leaf in the opposite hemisphere from the same leaf drawn as a mesh. The viewer
+turns a voxel normal toward the eye whatever the material's double sided flag
+says, in `shade_fragment()`, and carries that decision in the `axis_normal` slot
+of `DrawParams`.
+
+The **axis can be degenerate**. Where the distribution is close to isotropic the
+stored axis is not the surface normal at all, and the anisotropy byte predicts
+it: bucketed the same way, `color.a` below 0.10 averages 0.984 absolute dot
+product with 0.97 of its voxels above 0.9, while `color.a` above 0.85 averages
+0.129 with 0.008. That second group is about 0.45 of all voxels, and 0.129 is far
+under the 0.5 a random direction would average, so those axes lie systematically
+*in* the surface plane rather than at random. Nothing else in the record
+recovers their directions. They are the residual a voxel view of the normal
+channels keeps against a mesh view, which is a property of the asset and not of
+the reader.
+
 ## 6. Spaces: part versus assembly
 
 This is the rule the renderer must never get wrong:
