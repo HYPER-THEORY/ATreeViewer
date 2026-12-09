@@ -85,6 +85,15 @@ GROUND_BOTTOM = np.array([44, 62, 80], np.int16)
 #: Bytes allowed by the "within 2 LSB" acceptance rule.
 LSB_TOLERANCE = 2
 
+#: The anisotropy byte of a voxel cluster whose stored axis *is* its normal, and the
+#: one whose axis is the plane the normals spread around (contract 10.56, and
+#: docs/FORMAT.md 5.1). ``_fake.brick_voxel_geometry`` authors 1.0, which reads as a
+#: perfect disc, so a case that wants the plain axis has to lower it. Both stay above
+#: the fake table's 0.333 alpha clip, because the same byte is vertex alpha on a
+#: material channel and a clipped voxel paints no pixels at all.
+NEEDLE_BYTE = 0.4
+DISC_BYTE = 1.0
+
 #: Longest edge used for the shared offscreen target. 480 keeps a row exactly
 #: two 256 byte aligned readback rows wide, and 300 is not a multiple of 64, so
 #: the padding path in offscreen.py is exercised by every frame.
@@ -1199,6 +1208,12 @@ class RenderChannelTest(unittest.TestCase):
         dense = _fake.brick_voxel_geometry(
             cluster=22, lod_error=0.12, bricks=[((0, 0, 0), offsets)]
         )
+        # The default fake byte is 1.0, which contract 10.56 reads as a perfect disc:
+        # the axis would then name the plane the normals spread in rather than the
+        # normal itself, and every texel would shade with the facing member of that
+        # plane. This case is about the attributes surviving box expansion, so it
+        # authors the needle byte, where the stored axis is the normal.
+        dense.colors[:, 3] = NEEDLE_BYTE
         self.assertEqual(dense.positions.shape[0], 8)
         item = RenderItem(
             geo=_STATE["renderer"].geometry_cache.upload(dense, ident),
@@ -2783,9 +2798,12 @@ class MaterialReadingTest(unittest.TestCase):
         )
 
         # brick_voxel_geometry authors +Z, which already faces this camera; -Z is the
-        # case the ruling is about, an axis whose sign happens to point away.
+        # case the ruling is about, an axis whose sign happens to point away. The
+        # needle byte keeps it that case: with the disc byte the axis would be read as
+        # a plane and rewritten entirely, which is 10.56's own subject.
         away = _fake.brick_voxel_geometry(cluster=12, lod_error=0.12)
         away.normals[:, 2] = -1.0
+        away.colors[:, 3] = NEEDLE_BYTE
         voxel_item = RenderItem(
             geo=renderer.geometry_cache.upload(away, ident), node=12, cluster=12
         )
@@ -2854,6 +2872,173 @@ class MaterialReadingTest(unittest.TestCase):
         finally:
             renderer.set_two_sided(False)
             render_plane("vertex_normal", background=True, items=[])
+
+
+class VoxelNdfByteTest(unittest.TestCase):
+    """Contract 10.56: the anisotropy byte says what the stored axis means.
+
+    ``docs/FORMAT.md`` 5.1 records that a voxel's normal is the leftover eigenvector
+    of its normal distribution function, and 10.54 turned its sign toward the eye.
+    What neither says is that ``Builder/SGGX.cpp:fitIsotropic`` returns *two* numbers
+    and ``Builder/Representation.cpp:voxelsToVertices`` folds both into one byte:
+
+        a = Alpha.X > Alpha.Y ? 1 - 0.5*Alpha.Y/Alpha.X : 0.5*Alpha.X/Alpha.Y
+
+    ``Alpha.X`` is the mean of the two eigen scales judged most alike, ``Alpha.Y`` the
+    leftover. So the byte is a switch, not a scalar confidence:
+
+        a <= 0.5  the leftover is the odd one out, so the axis is the mean normal.
+        a  > 0.5  the isotropic pair is the larger one, so the axis is perpendicular
+                  to every normal in the cell: it names a plane.
+
+    On the shipped asset 0.45 of the voxels are in that second group, and their axes
+    average 0.129 absolute dot product with the mesh normal they stand for, which is
+    why a voxel leaf read as a colour ramp instead of the leaf's own family. The plane
+    still fixes the normal up to one angle, and the eye resolves it: the member of a
+    disc that faces the viewer is the normal of the surface the cell stands for.
+    """
+
+    def setUp(self):
+        if not _runnable(None):
+            self.skipTest(_STATE.get("skip", "no device"))
+
+    def _slab(self, cluster, offsets, axes, aniso, origin=(0, 0, 0)):
+        renderer = _STATE["renderer"]
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        geo = _fake.brick_voxel_geometry(
+            cluster=cluster, lod_error=0.12, bricks=[(origin, offsets)]
+        )
+        geo.normals[:] = np.asarray(axes, np.float32).reshape(-1, 3)
+        geo.colors[:, 3] = np.float32(aniso)
+        item = RenderItem(
+            geo=renderer.geometry_cache.upload(geo, ident), node=cluster, cluster=cluster
+        )
+        return item, geo
+
+    def _lanes(self, item, camera, min_pixels=2000):
+        frame = render_plane("vertex_normal", background=False, items=[item],
+                             camera=camera)
+        mask = frame[..., 3] > 0
+        self.assertGreater(
+            int(mask.sum()), min_pixels, "the voxel slab drew only %d pixels"
+            % int(mask.sum())
+        )
+        return [np.median(frame[..., axis][mask]) for axis in (0, 1, 2)]
+
+    def test_a_disc_byte_puts_an_in_plane_axis_back_on_the_surface(self):
+        """A flat slab whose cells store in plane axes has to read as its normal.
+
+        The axes are the (cos, sin, 0) family, which is what a flat leaf's cells
+        hold: the fit is degenerate there, the two zero scales win the isotropic
+        pair, and the leftover axis is an in plane direction the solver happened to
+        return. Looking straight down the surface, the facing member of every one of
+        those planes is +Z, so the whole slab must land on the mesh's colour.
+        """
+        offsets = [
+            (x, y, z)
+            for x in range(4) for y in range(4) for z in (0, 1)
+        ]
+        angles = np.linspace(0.0, np.pi, len(offsets), endpoint=False)
+        axes = np.stack(
+            [np.cos(angles), np.sin(angles), np.zeros_like(angles)], axis=1
+        )
+        aspect = float(WIDTH) / float(HEIGHT)
+        straight_down = _plane_camera(0.2, aspect)
+        disc, _geo = self._slab(41, offsets, axes, DISC_BYTE, origin=(-2, -2, -1))
+        needle, _other = self._slab(42, offsets, axes, NEEDLE_BYTE, origin=(-2, -2, -1))
+
+        lanes = self._lanes(disc, straight_down)
+        self.assertGreater(
+            lanes[2], 240.0,
+            "the disc byte was read as a direction, so an in plane axis stayed in "
+            "the plane: %s" % lanes,
+        )
+        self.assertLess(abs(lanes[0] - 127.5), 12.0, str(lanes))
+        self.assertLess(abs(lanes[1] - 127.5), 12.0, str(lanes))
+        # The needle byte keeps 10.54: the axis is the normal, so the slab shows the
+        # axes it stores, and none of them point at the camera.
+        control = self._lanes(needle, straight_down)
+        self.assertLess(
+            control[2], 140.0,
+            "the needle byte stopped trusting the stored axis: %s" % control,
+        )
+
+    def test_a_disc_byte_lays_a_branch_axis_down(self):
+        """The same axis, the opposite reading: a branch stores its own length.
+
+        A cell on a branch has its normals spread around the branch axis, so the
+        leftover eigenvector *is* that axis and the byte is high. Read as a normal it
+        paints the whole branch one colour; read as a plane it paints the facing
+        member of the disc, which is sideways to the axis and toward the viewer.
+        """
+        offsets = [
+            (x, y, z)
+            for x in (0, 1) for y in (0, 1) for z in range(4)
+        ]
+        axes = np.zeros((len(offsets), 3), np.float32)
+        axes[:, 2] = 1.0
+        aspect = float(WIDTH) / float(HEIGHT)
+        disc, geo = self._slab(43, offsets, axes, DISC_BYTE, origin=(-1, -1, -2))
+        needle, _other = self._slab(44, offsets, axes, NEEDLE_BYTE, origin=(-1, -1, -2))
+        # fit_view puts the eye at +(0.65, 0.45, 0.62) of the bounds center, so the
+        # facing member of the XY plane has to lean into both positive lanes.
+        along = camera_util.fit_view(geo.bounds, aspect)[:3]
+
+        lanes = self._lanes(disc, along)
+        self.assertLess(
+            abs(lanes[2] - 127.5), 3.0,
+            "the branch axis survived as a normal, so the cell kept the tube's own "
+            "direction: %s" % lanes,
+        )
+        self.assertGreater(lanes[0], 140.0, str(lanes))
+        self.assertGreater(lanes[1], 140.0, str(lanes))
+        control = self._lanes(needle, along)
+        self.assertGreater(
+            control[2], 240.0,
+            "the needle byte projected instead of turning: %s" % control,
+        )
+
+    def test_looking_down_a_disc_shows_the_cap(self):
+        """Dead ahead, the plane holds nothing, and the axis is the honest answer.
+
+        Straight down a branch the visible surface is its end, so the projected eye
+        direction has to give up and return the axis. The two frames are the same
+        eight voxels two degrees apart: end on the slab reads the cap, and a twelve
+        degree tilt puts it back on the tube. That pair is what proves the fallback
+        is a limit of the projection rather than the byte being ignored.
+        """
+        offsets = [
+            (x, y, z)
+            for x in range(4) for y in range(4) for z in (0, 1)
+        ]
+        axes = np.zeros((len(offsets), 3), np.float32)
+        axes[:, 2] = 1.0
+        aspect = float(WIDTH) / float(HEIGHT)
+        item, _geo = self._slab(45, offsets, axes, DISC_BYTE, origin=(-2, -2, 0))
+
+        def along(z_tilt_deg):
+            """A far camera, so every footprint sees one direction to first order."""
+            tilt = math.radians(z_tilt_deg)
+            eye = np.array(
+                [6.0 * math.sin(tilt), 0.0, 6.0 * math.cos(tilt)], np.float32
+            )
+            view = camera_util.look_at(eye, [0.0, 0.0, 0.1])
+            proj = camera_util.perspective(50.0, aspect, 0.6, 60.0)
+            return view, proj, eye
+
+        end_on = self._lanes(item, along(0.0), min_pixels=200)
+        self.assertGreater(
+            end_on[2], 240.0,
+            "the degenerate projection fell somewhere other than on the axis: %s"
+            % end_on,
+        )
+        self.assertLess(abs(end_on[0] - 127.5), 12.0, str(end_on))
+        tilted = self._lanes(item, along(12.0), min_pixels=200)
+        self.assertLess(
+            tilted[2], 150.0,
+            "twelve degrees off the axis still read the cap, so the plane was never "
+            "used: %s" % tilted,
+        )
 
 
 class _RecordingQueue:

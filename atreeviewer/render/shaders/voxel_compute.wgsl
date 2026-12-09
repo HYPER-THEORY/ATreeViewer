@@ -299,7 +299,7 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     // channel looks at the world position or the clip coordinate, so a voxel that
     // carries one normal, one tangent, one colour and one uv over its whole
     // footprint needs no vary beyond those.
-    let normal_world = (model * vec4<f32>(v.normal.xyz, 0.0)).xyz;
+    var normal_world = (model * vec4<f32>(v.normal.xyz, 0.0)).xyz;
     vary.normal = normal_world;
     let tangent_world = (model * vec4<f32>(v.tangent.xyz, 0.0)).xyz;
     vary.tangent = vec4<f32>(tangent_world, v.tangent.w);
@@ -324,35 +324,62 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     if (dot(normal_world, normal_world) < 1.0e-12) {
         nref = vec3<f32>(0.0, 0.0, 1.0);
     }
-    let nview = mat3x3<f32>(view[0].xyz, view[1].xyz, view[2].xyz) * nref;
-    // dot(normal, ray) over this footprint: the ray through a pixel is
-    // (ndc.x*tan_x, ndc.y*tan_y, -1), so the sign is a linear function of ndc and
-    // its range over the rectangle is base +- span. A footprint that keeps one side
-    // for every ray needs one shading pass and no per pixel test at all, which is
-    // the case for the overwhelming majority of sub pixel tree leaves; only a
-    // footprint whose normal is nearly edge on to the camera needs both.
-    let two_sided = select(Frame.two_sided, draw.two_sided, draw.two_sided > 0u);
+    // An axis normal whose anisotropy byte says "disc" stores a plane, not a
+    // direction: the normal is the member of that plane that faces the viewer, and
+    // shade_fragment() recovers it from its view_dir argument. The probes below are
+    // reference normals, not rays, so the disc group is decoded here instead, from
+    // the one direction a footprint shares. That also retires the side test for it:
+    // a decoded disc normal faces the eye by construction, and letting the two
+    // sided probe turn it again would split a large footprint across a seam the
+    // hardware path does not have.
+    var d = draw;
+    var probe = nref;
     var flip = 0u;
-    // An axis normal is turned toward the eye by shade_fragment() whatever the
-    // material says, so the footprint has to be classified for it too.
-    if (two_sided > 0u || draw.axis_normal > 0u) {
-        let gx = nview.x * tan_x;
-        let gy = nview.y * tan_y;
-        let base = gx * (f32(x0 + x1 + 1) * ScreenInfo.inv_size.x - 1.0)
-                 + gy * (f32(y0 + y1 + 1) * ScreenInfo.inv_size.y - 1.0)
-                 - nview.z;
-        let span = abs(gx) * f32(x1 - x0) * ScreenInfo.inv_size.x
-                 + abs(gy) * f32(y1 - y0) * ScreenInfo.inv_size.y;
-        if (base - span > 0.0) {
-            flip = 0u;
-        } else if (base + span < 0.0) {
-            flip = 2u;
-        } else {
-            flip = 1u;
+    let to_view = mat3x3<f32>(view[0].xyz, view[1].xyz, view[2].xyz);
+    var nview = vec3<f32>(0.0, 0.0, 0.0);
+    if (draw.axis_normal > 0u && v.color.a > 0.5) {
+        let center_world = (model * vec4<f32>(center, 1.0)).xyz;
+        let offset = Frame.eye.xyz - center_world;
+        let reach = dot(offset, offset);
+        var to_eye = vec3<f32>(0.0, 0.0, 1.0);
+        if (reach > 1.0e-24) {
+            to_eye = offset / sqrt(reach);
         }
+        nref = voxel_ndf_normal(normalize(nref), v.color.a, to_eye);
+        vary.normal = nref;
+        d.axis_normal = 0u;
+        probe = -to_eye;
+        nview = to_view * nref;
+    } else {
+        nview = to_view * nref;
+        let two_sided = select(Frame.two_sided, draw.two_sided, draw.two_sided > 0u);
+        // An axis normal is turned toward the eye by shade_fragment() whatever the
+        // material says, so the footprint has to be classified for it too.
+        // dot(normal, ray) over this footprint: the ray through a pixel is
+        // (ndc.x*tan_x, ndc.y*tan_y, -1), so the sign is a linear function of ndc and
+        // its range over the rectangle is base +- span. A footprint that keeps one side
+        // for every ray needs one shading pass and no per pixel test at all, which is
+        // the case for the overwhelming majority of sub pixel tree leaves; only a
+        // footprint whose normal is nearly edge on to the camera needs both.
+        if (two_sided > 0u || draw.axis_normal > 0u) {
+            let gx = nview.x * tan_x;
+            let gy = nview.y * tan_y;
+            let base = gx * (f32(x0 + x1 + 1) * ScreenInfo.inv_size.x - 1.0)
+                     + gy * (f32(y0 + y1 + 1) * ScreenInfo.inv_size.y - 1.0)
+                     - nview.z;
+            let span = abs(gx) * f32(x1 - x0) * ScreenInfo.inv_size.x
+                     + abs(gy) * f32(y1 - y0) * ScreenInfo.inv_size.y;
+            if (base - span > 0.0) {
+                flip = 0u;
+            } else if (base + span < 0.0) {
+                flip = 2u;
+            } else {
+                flip = 1u;
+            }
+        }
+        probe = select(nref, -nref, flip == 2u);
     }
-    let probe = select(nref, -nref, flip == 2u);
-    let front = shade_fragment(vary, Frame, draw, mat, bc, nm, probe);
+    let front = shade_fragment(vary, Frame, d, mat, bc, nm, probe);
     if (front.clipped) {
         return rec;
     }
@@ -361,7 +388,7 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     if (flip == 1u) {
         // The sign genuinely changes inside this footprint, so the other side has to
         // be shaded as well and picked per pixel.
-        let back = shade_fragment(vary, Frame, draw, mat, bc, nm, -nref);
+        let back = shade_fragment(vary, Frame, d, mat, bc, nm, -probe);
         packed_back = rgba_pack(finalize(back.color, Frame.srgb_target));
     }
 

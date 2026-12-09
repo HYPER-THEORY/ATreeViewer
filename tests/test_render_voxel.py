@@ -383,6 +383,61 @@ class VoxelComputePixelTest(unittest.TestCase):
             print("  image %s %s bytes %s" % (path, size, shape))
 
     @gpu
+    def test_the_ndf_byte_decodes_the_same_way_in_both_backends(self):
+        """Contract 10.56 parity: a disc is decoded per footprint here, per pixel there.
+
+        The hardware path rasterizes a box and recovers the facing member of the
+        stored plane from each pixel's own ray. This backend shades a footprint once,
+        from the one direction its box center sees, and the two answers can only agree
+        to the accuracy of that substitution. So the case pins both halves: the medians
+        have to land on the same reading, which proves the rule reached this shader
+        rather than both backends quietly ignoring it, and they have to stay inside the
+        consistency tolerance the channel matrix already enforces.
+        """
+        renderer = _STATE["renderer"]
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        rows = []
+        for label, aniso in (("needle", 0.4), ("disc", 1.0)):
+            # A fresh geometry per row: the cache keys the uploaded object, so a
+            # mutated and re uploaded fixture would keep the bytes of the first one.
+            geo = _fake.brick_voxel_geometry(cluster=14, lod_error=0.12)
+            self.assertTrue(bool(np.all(np.abs(geo.normals[:, 2] - 1.0) < 1e-6)))
+            geo.colors[:, 3] = np.float32(aniso)
+            item = RenderItem(
+                geo=renderer.geometry_cache.upload(geo, ident), node=14, cluster=14
+            )
+            frames = {}
+            for backend in ("hardware", "compute"):
+                frames[backend], _ms = shoot("vertex_normal", backend, items=[item])
+            mask = coverage(frames["hardware"]) & coverage(frames["compute"])
+            self.assertGreater(int(mask.sum()), 400, "%s painted nothing" % label)
+            mad, _samples = centre_half_mad(
+                frames["hardware"], frames["compute"], mask
+            )
+            lanes = dict(
+                (backend, float(np.median(frames[backend][..., 2][mask])))
+                for backend in ("hardware", "compute")
+            )
+            rows.append((label, lanes["hardware"], lanes["compute"], mad))
+            if label == "needle":
+                self.assertGreater(
+                    lanes["compute"], 240.0,
+                    "the needle byte stopped turning the axis: %s" % rows,
+                )
+            else:
+                self.assertLess(
+                    lanes["compute"], 150.0,
+                    "the disc byte was still read as a direction: %s" % rows,
+                )
+            self.assertLess(
+                abs(lanes["hardware"] - lanes["compute"]),
+                float(MAX_CENTRE_MAD_LSB),
+                "the two backends disagree on the reading: %s" % rows,
+            )
+            self.assertLessEqual(mad, float(MAX_CENTRE_MAD_LSB), rows)
+        print("  ndf byte blue medians (hardware, compute, mad): %s" % rows)
+
+    @gpu
     def test_cell_buffer_is_only_reallocated_on_resize(self):
         """Nine frames at one size, then a new size: exactly two allocations."""
         renderer = _STATE["renderer"]

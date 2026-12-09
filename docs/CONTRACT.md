@@ -3818,7 +3818,10 @@ test does not care how it is carried.
 voxels carry a degenerate NDF axis that lies systematically *in* the surface plane -- their
 anisotropy byte averages 0.129 absolute dot against the surface, far under the 0.5 a random direction
 would average -- and no byte in the record recovers their normal, so a voxel view of the normal
-channels keeps that gap against a mesh view for as long as `voxel_ndf` is on.  Also not claimed:
+channels keeps that gap against a mesh view for as long as `voxel_ndf` is on.  **That clause is
+withdrawn by 10.56**: the same byte that marks the degeneracy also states that the axis names a plane,
+and the eye completes the normal within it, so the gap was recoverable and this ruling wrote off as an
+asset property a defect that was in the reader.  Also not claimed:
 `axis_normal` is set from `geo.is_voxel` rather than read from `voxel_ndf`.  An asset built with the
 setting off stores the interpolated mesh normal, for which the forced turn is wrong in the attribute
 channels; the flag stays unconditional because every shipped asset has the setting on and honouring
@@ -3964,3 +3967,194 @@ tool's still has it.  The popup drains are bounded at 400 ms, so a Qt that keeps
 alive past `hide()` now costs the full bound instead of a flat 80 ms -- slower, not wrong.  And the
 re-archived baselines are this machine's device pixel ratio, exactly as 10.52 said: they compare
 against runs taken here, not against a laptop at 1.0.
+
+## 10.56 The anisotropy byte is a switch: a disc voxel stores a plane, and the eye picks the normal out of it
+
+**The report.**  10.54 closed most of the mesh against voxel gap and not all of it.  The user came
+back with both channels still wrong -- the `vertex_normal` colours of a part drawn as a mesh and the
+same part drawn as voxels do not match, and neither do the `world_normal` colours.  Measured per
+pixel this time, which is the metric that shows the defect: asset A, node 11, its finest voxel level,
+camera fit to the mesh cluster's box at 400x300, one mask of pixels foreground in every frame.  The
+tree 10.54 left behind averages **61.9 degrees** from the mesh, median 70.4, with 0.16 of pixels
+inside 30.  Same node, side camera: 61.3, 71.2, 0.19.  `world_normal` measures the same because with
+no normal map bound it *is* the same vector (the clip at 0.333 that made its earlier rows differ is a
+coverage artefact of the test material table, not a second defect -- a megaplant material forces
+`alpha` to 1 and never shows it).
+
+**Why this reads worse than 10.54's own 27.2 degrees.**  Different statistic, not a regression.  10.54
+compared the two frames' *mean colour vectors*; averaging a plane's worth of in-plane eigenvectors
+reconstructs something close to the plane's normal, so the number comes out small.  The identical pair
+of frames here measures 35.6 degrees as a mean vector against 61.9 per pixel.  Both are honest about
+different things: the mean vector is the colour family a person notices, and the per-pixel angle is
+whether a leaf reads as a leaf.  This ruling moves both -- node 11's mean vector goes from 35.6 to
+**5.9** (front) and from 40.5 to **2.3** (side), and the per-pixel mean from 61.9 to 41.2.
+
+**Where it was.**  In the same three lines of the builder 10.54 cites, in the half of them 10.54 did
+not read.  `SGGX::fitIsotropic` (`F:/ARP/Source/AssemblyTree/Builder/SGGX.cpp` 141-174) diagonalises
+the cell's second moment tensor, picks the eigen *pair* whose two scales are most alike, and returns
+`center = vectors[k2]` -- the leftover vector -- together with `alpha[0] = 0.5*(scale[k0]+scale[k1])`
+and `alpha[1] = scale[k2]`.  `Builder/Representation.cpp` 563-574 then writes
+`a = alpha.x > alpha.y ? 1 - 0.5*alpha.y/alpha.x : 0.5*alpha.x/alpha.y`, which is a comparison of
+those two scales in disguise: `alpha` is a root mean square, so a *large* scale means the cell's
+normals vary along that direction and a small one means they do not.
+
+* `X > Y` puts `a` above one half: the leftover is the direction the normals vary **least** along, so
+  it is perpendicular to all of them.  The voxel stores a plane.
+* `X <= Y` puts `a` at or below one half: the leftover is the direction they concentrate **along**.
+  The voxel stores the mean normal, and 10.54's turn is the whole decode.
+
+A perfectly isotropic cell has `X == Y`, lands on exactly 0.5, and takes the needle branch -- which is
+right, because a cell with no preferred plane has no plane to reconstruct.  A perfectly *flat* cell
+reaches byte 1 through the tie-break instead: `maxRatio` starts at `0.0f` and only a strict improvement
+displaces it, and the ratio of two zero scales is `0/0`, which is NaN and compares false against
+everything, so index 0 is kept and the axis handed back is whichever eigenvector the solver produced
+for a zero eigenvalue -- an arbitrary member of the plane.  Same reading, which is why one branch
+covers both.  `docs/FORMAT.md` section 5.1 states this and its measured buckets: byte below 0.10
+averages 0.984 absolute dot product with the mesh normal, byte above 0.85 averages 0.129, and the
+second group is 0.45 of the voxels in a shipped asset.
+
+**What Unreal does with the same bytes.**  The builder rule above is a line for line port --
+`Engine/Source/Developer/NaniteBuilder/Private/Cluster.cpp` 2153-2165 is the same `if (Alpha.X >
+Alpha.Y)` and the same two expressions.  The read side is `NaniteVertexFactory.ush` 915-943, and it
+splits on the same half:
+
+    if( PixelAttributes.Color.Value.a > 0.5 )  Alpha.z = 2 - 2 * a;   // thin along the stored axis
+    else                                       Alpha.xy = 2 * a;      // spread along it
+
+-- the tangent frame's third axis *is* the stored vector (`Result.NormalDistribution =
+PixelAttributes.TangentToWorld[2]`, line 913) -- and then the normal that gets shaded with is not the
+stored axis at all but a visible-direction sample, `SGGX_DvisSample(Noise, Alpha, TangentV)` (line
+939) with `TangentV = -normalize(WorldPosition_CamRelative)`, the direction from the surface to the
+eye.  In `SGGX.ush` 69-77 that sample is `normalize(CosineSampleHemisphere(E, normalize(V*a)) * a)`,
+which for a disc (`a = (1, 1, ~0)`) collapses onto the plane perpendicular to the stored axis and
+concentrates on the member of it nearest `V`.  Take the noise out and take the disc to its limit and
+what is left is `normalize(to_eye - axis * dot(to_eye, axis))`.  That is the whole rule: UE draws a
+dithered normal from the plane, and this viewer draws the plane's eye-facing member directly.
+
+**The rule.**  One decode, in `voxel_ndf_normal(axis, aniso, to_eye)` in `common.wgsl`, called from
+`shade_fragment()` under the `axis_normal` flag 10.54 introduced:
+
+    turned = axis faces the eye ? axis : -axis          (unchanged from 10.54)
+    if (aniso <= 0.5) return turned;                   (needle: the axis is the normal)
+    facing = to_eye - axis * dot(to_eye, axis);        (disc: the normal is in the plane)
+    if (dot(facing, facing) < 1e-2) return turned;     (looking down the axis: the cap)
+    return normalize(facing);
+
+The threshold of 1e-2 on a squared unit length is a 5.7 degree cone.  Inside it the projection is
+shorter than 0.1 and normalizing it would swing the answer across the whole plane for a pixel of view
+change, so the axis is kept -- and there the reading is also *correct*, because straight down a
+cylinder the visible surface is its cap, whose normal is the axis.  Because the turn and the
+projection both happen where the attribute is decoded, the attribute channels show the decoded vector,
+which is what makes a voxel `vertex_normal` comparable to a mesh one at all; 10.54 already ruled that
+the voxel is exempt from the stored sign, and `vertex_normal` keeps its ability to show a bad bake for
+a mesh, where `axis_normal` is 0.
+
+**Where the door is.**  The hardware voxel path needs nothing beyond the shared function: `voxel.wgsl`
+calls `shade_fragment()` with a real per pixel view ray, so each pixel projects onto its own plane
+member and a branch lights as a tube.  The compute path cannot call it the same way.  Its
+`view_dir` argument is not a ray, it is one of two reference normals chosen for a whole screen
+footprint (10.54's "door" paragraph is about exactly this mismatch), and the projection needs the
+direction from the *cell* to the eye, which the footprint does have and the probes do not.  So
+`setup_voxel()` decodes the disc group itself, once, from `Frame.eye - model * center`, writes the
+result into `vary.normal`, hands `shade_fragment()` the eye direction as the probe, and clears
+`axis_normal` on its own copy of the `DrawParams` so the shared decode does not run a second time.
+Clearing the flag also retires the two sided probe for that group: a decoded disc normal faces the eye
+by construction, so a footprint classified as "both sides" would shade a second, back-facing copy of
+it and pick between them along a seam the hardware path does not have.  A needle footprint keeps the
+10.54 path unchanged, including the `base +- span` sign test, because a turned axis genuinely does
+change side across a footprint.
+
+**Evidence.**  The same session, the same camera, the same node, one common pixel mask, the shipped
+byte against the byte pinned into the needle half (which is the 10.54 reading), 400x300.  29 rows
+printed across assets A and B -- three nodes each, finest and coarsest voxel level, front and side
+camera, both normal channels -- and **the byte rule wins every row**: mean angle down 10.8 to 20.2
+degrees, fraction inside 30 degrees up 0.10 to 0.18.  A few rows, mean/median/fraction:
+
+    asset A node 11   lvl 0 vertex_normal  front   41.2/ 39.1/0.39   was 61.9/ 70.4/0.16
+    asset A node 11   lvl 5 vertex_normal  front   30.0/ 23.2/0.58   was 55.2/ 75.2/0.34
+    asset A node 1578 lvl 5 vertex_normal  front   23.0/  9.1/0.69   was 36.7/ 13.8/0.56
+    asset B node  10  lvl 0 vertex_normal  side    42.2/ 40.2/0.38   was 56.7/ 63.6/0.23
+    asset B node 1052 lvl 7 world_normal   side    25.9/ 14.7/0.64   was 41.4/ 28.8/0.50
+
+Backend parity, scored the way 9.2 scores it -- `centre_half_mad` between the hardware and the compute
+frame -- is **0.00 LSB in every row** of a separate run over assets A and B: three nodes each, two
+cameras, both normal channels, the finest and the coarsest voxel level, every row scored twice (the
+shipped byte and the byte pinned into the needle half), so 48 rows and 96 comparisons, all of them
+0.00.  It is the same statistic 10.54 quotes.  Over every overlapping foreground pixel including
+the silhouette, where 9.2 deliberately does not score, the worst-channel mean is 1.0 to 10.1 LSB with
+at least 60 per cent of pixels exactly equal, and that is *better* than the same statistic on the 10.54
+reading of those frames (1.2 to 37.8).  The fake brick, where the two readings can be pinned exactly,
+gives `('needle', 255.0, 255.0, 0.5)` and `('disc', 127.0, 128.0, 1.0)` -- blue lane 255 against 127.5,
+one LSB apart between backends.  `tests/selftest.py --suite render_channels` answers 114 pass 0 fail
+and `--suite render_voxel` 35 pass 0 fail; those totals are five demo-session cases above the 109 and
+30 the tier ledger prints for the two files, because a narrow run always pays for the demo.  Because
+product files moved, the gate is both whole tiers: 998 pass, 0 fail, 0 error, 7 skip in 43.03 s of the
+50 s guard on the default tier, and 1005 pass, 0
+fail, 0 error, 0 skip in 60.70 s of the 120 s guard on the full tier -- 998 against the 994 10.54
+delivered, the four new cases being the three of `VoxelNdfByteTest` and the cross-backend parity case.
+
+**One archived picture moved.**  `tools/visual_acceptance.py` came back 60 shots ok, 0 failed, 0
+blocked, 0 steps missing, 46.5 s of the 55 s guard, and two failed checks, both the same fact:
+`03_selection_single_viewport` drifted 2.65 per cent of its pixels against a 0.200 per cent allowance,
+mean absolute 2.35 over the frame, 151.4 over the changed ones, worst byte 229, inside one connected
+rectangle at x 403-1325, y 25-868 -- the model, not the chrome.  The other four subset shots came
+back `mean_abs 0.0, shift_ratio 0.0`, which is the proof this is the voxel decode and nothing else: the
+mesh path did not move a pixel.  The shot drifted because the tool captures the *default* channel, and
+since `shade` was retired the default channel is `vertex_normal`, which is the picture this ruling
+changes.  It was re-archived with `--update-baseline`, the only door 10.55 leaves for the archive, and
+the run after it reports 5 compared, 0 drifted, 0 errors, checks failed 0, exit 0, 46.2 s.  Two of the
+five files came out byte different with pixels identical (the PNG encoder's own churn), so they were
+restored rather than committed; only the shot that genuinely moved is in the diff.
+
+**The gate.**  Four cases.  `test_render_channels.VoxelNdfByteTest` builds slabs and rods whose cells
+carry one authored byte and a chosen axis, and reads only the blue lane, because a disc axis laid in
+the viewing plane is exactly the case the old code could not represent:
+`test_a_disc_byte_puts_an_in_plane_axis_back_on_the_surface` (a flat slab, axes `(cos, sin, 0)` with a
+straight down camera, so the correct answer is +Z: the disc row reads blue above 240 and the needle
+control below 140), `test_a_disc_byte_lays_a_branch_axis_down` (a rod along +Z with a fitted off axis
+camera, so the correct answer is perpendicular to +Z: the disc row reads blue at 127.5 plus or minus 3
+with both other lanes above 140, the needle control above 240), and `test_looking_down_a_disc_shows_the_cap`
+(camera 6 units out on the axis: end on, blue above 240; tilted 12 degrees, blue below 150).  Reverting
+the branch in `voxel_ndf_normal` turns the first two red on the disc row and leaves the needle controls
+green, which is the split that matters -- the needle half of 10.54's behaviour is still pinned, so this
+ruling cannot be satisfied by deleting the byte test.
+`test_render_voxel.VoxelComputePixelTest.test_the_ndf_byte_decodes_the_same_way_in_both_backends`
+builds a fresh brick per row (the geometry cache keys the uploaded object, so one brick authored twice
+is one brick), authors 0.4 and 1.0 into its byte, shoots `vertex_normal` from both backends, and asserts
+the two bytes land on *different* readings and that each pair is inside `MAX_CENTRE_MAD_LSB` -- the
+compute backend cannot pass by having decoded nothing, nor by decoding only when the hardware one does.
+Two cases that 10.54 wrote needed their fixture authored, not their assertion loosened:
+`_fake.brick_voxel_geometry` authors `colors = ones`, which is byte 1.0 and therefore a perfect disc, so
+`RenderChannelTest.test_voxel_cluster_renders_and_matches_mesh` and
+`MaterialReadingTest.test_voxel_normal_ignores_the_double_sided_flag` now set `NEEDLE_BYTE` (0.4) on the
+cluster they build.  Both keep the claim each was making -- the axis surviving box expansion, and the
+sign being the axis question rather than the plane question -- and both bytes sit above the fake
+material table's 0.333 clip on purpose: 0.25 also reads as a needle and silently clipped every voxel out
+of the material channels, which is how the first attempt failed with "0 != 114813 channel base_color
+changed the covered pixel count".
+
+**Not claimed.**  The gap is closed, not erased: 23 to 47 degrees of mean angle survive on a shipped
+asset.  That is the spread of the cell's own normals *within* the plane, and no byte orders them --
+UE's answer to the same residual is a per pixel stochastic sample (`SGGX_DvisSample` with PCG noise),
+which this viewer does not have and this ruling does not add.  The decode keys on `v.color.a`, which
+for a voxel is also the vertex alpha the material channels clip against: an asset built with
+`voxel_ndf = 0`, where that byte is coverage rather than anisotropy, would have its interpolated mesh
+normal projected onto a plane wherever the coverage exceeded one half.  That is the same unconditional
+assumption 10.54 recorded about `axis_normal` coming from `geo.is_voxel` instead of `voxel_ndf`, now
+carried one step further, and it still stands because every shipped asset has the setting on.  The
+compute backend resolves the plane from the cell centre once per footprint, so within one large
+footprint its disc normals are a constant where the hardware path's sweep across the plane, bounded by
+the footprint's own angular size -- the 9.2 centre half measurement above is what contains that.  The
+boxes still shade one axis over eight corners (10.54's note), and a voxel with a normal map bound still
+perturbs `world_normal` through the fallback tangent frame, which this ruling leaves alone.  Two timing
+gates are this desktop's, in the 10.55 sense: a default-tier run whose load witness ended at 1.74x
+against the 1.60 quiet band reported
+`test_ui_app.TestAsyncLoad.test_the_event_loop_keeps_answering_through_a_long_load` failed (24 ticks
+inside a 309.4 ms window against a 26 tick floor), and an earlier one at 1.72x reported
+`test_core_format.HierarchyProjectionAssetTest.test_fifty_cache_hits_stay_below_one_build` failed
+(1.089 ms of cache hits against a 0.665 ms build).  Neither reproduces -- the delivered run above
+passed both with its own witnesses at 1.68x and 1.72x, and the second also passed alone in
+`--suite core_format` at 186 pass 0 fail in 3.52 s -- and neither measures anything this ruling
+touches, so they stay in the ledger as
+artefacts of a loaded machine rather than as flakes this ruling resolved.
+

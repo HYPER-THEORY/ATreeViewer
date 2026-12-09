@@ -562,6 +562,47 @@ fn material_id_color(index: i32) -> vec3<f32> {
     return hsv_to_rgb(hue, CHANNEL_HUE_SATURATION, CHANNEL_HUE_VALUE);
 }
 
+/// Decode the normal attribute of one voxel of an NDF cluster.
+///
+/// A voxel does not carry the mesh normal it covers. The builder overwrites it
+/// with the leftover eigenvector of the cell's normal distribution function and
+/// folds the other two eigen scales into the alpha byte of the colour stream
+/// (`Builder/SGGX.cpp:fitIsotropic` and `Builder/Representation.cpp:voxelsToVertices`,
+/// and docs/FORMAT.md section 5.1). The byte is
+/// `a = Alpha.X > Alpha.Y ? 1 - 0.5*Alpha.Y/Alpha.X : 0.5*Alpha.X/Alpha.Y` where
+/// `Alpha.X` is the mean of the two scales judged most alike and `Alpha.Y` the
+/// leftover, so it says which of two readings applies:
+///
+///   a <= 0.5  needle. The leftover axis is the odd one out, so it *is* the mean
+///             normal. Only its sign is a solver artefact, hence the turn.
+///   a  > 0.5  disc. The isotropic pair is the larger one, so the leftover axis is
+///             perpendicular to the spread: it names a plane, not a direction.
+///
+/// Reading a disc axis as a normal shows every branch and every flat cell sideways,
+/// which is most of a leaf: measured on asset A, 0.45 of the voxels, and their axes
+/// average 0.129 absolute dot product with the mesh normal they stand for. For a
+/// disc the normal is still recoverable, because the eye completes it: the visible
+/// member of that plane is the one that faces the viewer. Look down a branch and
+/// that is the radial normal of the visible tube; look at a flat cell and the plane
+/// contains its normal, so the projection returns it. Straight down the axis the
+/// projection vanishes, and there the visible surface is the cap of the
+/// distribution, whose normal is the axis itself.
+///
+/// `axis` and `to_eye` must both be unit, and run from the surface toward the eye.
+fn voxel_ndf_normal(axis: vec3<f32>, aniso: f32, to_eye: vec3<f32>) -> vec3<f32> {
+    let turned = select(axis, -axis, dot(axis, to_eye) < 0.0);
+    if (aniso <= 0.5) {
+        return turned;
+    }
+    let facing = to_eye - axis * dot(to_eye, axis);
+    // Under 0.1 the projection is 5.7 degrees from the axis, and normalizing it
+    // would swing the answer across the whole plane for a pixel of view change.
+    if (dot(facing, facing) < 1.0e-2) {
+        return turned;
+    }
+    return normalize(facing);
+}
+
 fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
                   mat: Material, bc_sample: vec4<f32>, nm_sample: vec4<f32>,
                   view_dir: vec3<f32>) -> Shaded {
@@ -604,20 +645,18 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     // which is the opposite test: reading dot < 0 here flipped every normal that
     // already faced the viewer, and world_normal made that visible.
     //
-    // A voxel cluster's normal is an axis rather than a direction, so it is always
-    // turned: the builder replaces the interpolated mesh normal with the principal
-    // axis of the voxel's normal distribution function (see docs/FORMAT.md section 5
-    // and the voxel_ndf header field), and the sign of an eigenvector is an
-    // artefact of the solver, not surface orientation. Reading that sign as if it
-    // meant something put a third of every voxel leaf in the opposite hemisphere
-    // from the same leaf drawn as a mesh.
-    if ((two_sided > 0u || draw.axis_normal > 0u) && dot(normal, view_dir) > 0.0) {
-        shading_normal = -normal;
-    }
+    // A voxel draw is exempt from the material's say so entirely. Its stored
+    // normal is an eigenvector, so its sign means nothing and half of the asset's
+    // voxels store it sideways; both are properties of the decode, not of the
+    // double sided flag, and 10.54 fixed the sign while the plane was still being
+    // read as a direction. See voxel_ndf_normal().
     if (draw.axis_normal > 0u) {
-        // The turn is part of decoding the attribute, so the attribute channels,
+        // The decode is part of reading the attribute, so the attribute channels,
         // which show the stored value untouched for a mesh, show it here too.
-        normal = shading_normal;
+        normal = voxel_ndf_normal(normal, v.color.a, -view_dir);
+        shading_normal = normal;
+    } else if (two_sided > 0u && dot(normal, view_dir) > 0.0) {
+        shading_normal = -normal;
     }
 
     var out = vec4<f32>(1.0, 1.0, 1.0, alpha);

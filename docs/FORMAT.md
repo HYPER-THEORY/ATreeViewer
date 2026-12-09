@@ -259,16 +259,53 @@ turns a voxel normal toward the eye whatever the material's double sided flag
 says, in `shade_fragment()`, and carries that decision in the `axis_normal` slot
 of `DrawParams`.
 
-The **axis can be degenerate**. Where the distribution is close to isotropic the
-stored axis is not the surface normal at all, and the anisotropy byte predicts
-it: bucketed the same way, `color.a` below 0.10 averages 0.984 absolute dot
-product with 0.97 of its voxels above 0.9, while `color.a` above 0.85 averages
-0.129 with 0.008. That second group is about 0.45 of all voxels, and 0.129 is far
-under the 0.5 a random direction would average, so those axes lie systematically
-*in* the surface plane rather than at random. Nothing else in the record
-recovers their directions. They are the residual a voxel view of the normal
-channels keeps against a mesh view, which is a property of the asset and not of
-the reader.
+The **byte says whether the axis is the normal or the plane it lies in**.
+`fitIsotropic` hands back the leftover eigenvector together with two scales:
+`Alpha.X`, the mean of the retained pair, and `Alpha.Y`, the leftover. A scale is
+the root mean square of the cell's normals along its direction, so a large scale
+means the normals *do* vary along it. The builder then writes
+
+    a = Alpha.X > Alpha.Y ? 1 - 0.5 * Alpha.Y / Alpha.X : 0.5 * Alpha.X / Alpha.Y
+
+which is a plain comparison of the two, folded onto one byte: `X > Y` puts `a` in
+the upper half and means the leftover direction is the one the normals *least*
+vary along, so it names the plane they all lie in -- a disc. `X <= Y` puts `a` in
+the lower half and means the leftover is the direction they concentrate along --
+a needle, and that direction is the mean normal. `Alpha.X == Alpha.Y`, which is
+what a perfectly isotropic cell gives, lands on exactly 0.5 and takes the needle
+branch. So the reading is:
+
+* `a <= 0.5` -- the stored axis *is* the cell's normal. Only the sign is missing.
+* `a  > 0.5` -- the stored axis is perpendicular to every normal in the cell. It
+  is not a direction to shade with, it is the normal of a plane to shade within.
+
+Measured on asset A against the mesh normals the voxels were built from, bucketed
+the same way: `color.a` below 0.10 averages 0.984 absolute dot product with the
+surface normal, with 0.97 of its voxels above 0.9, while `color.a` above 0.85
+averages 0.129, with 0.008 above 0.9. 0.129 is far under the 0.5 a random
+direction would average, so those axes lie systematically *in* the surface plane
+rather than at random. That second group is about 0.45 of all voxels.
+
+A perfectly flat cell reaches the same byte through the tie-break. `fitIsotropic`
+starts its search at `maxRatio = 0.0` and only replaces it on a strict
+improvement, and the ratio of two zero scales is `0 / 0`, which is NaN and
+compares false against everything. So when the isotropic pair is exactly
+degenerate nothing wins, index 0 is kept, and the axis handed back is whichever
+eigenvector the solver returned for a zero eigenvalue -- an arbitrary member of
+the plane -- while `Alpha.Y` is 0, so the byte is 1. That is the disc reading
+again, which is why one rule covers both cases.
+
+What a reader cannot recover from a disc is *which* member of the plane. Nothing
+in the record names it, and the surface does not care much: the visible member is
+the one that faces the viewer, so `normalize(to_eye - axis * dot(to_eye, axis))`
+reconstructs it. Look down a branch and that is the radial normal of the near
+side of the tube; look at a flat cell and the plane holds its normal, so the
+projection returns it. Straight down the axis the projection vanishes, and there
+the visible surface is the cap of the distribution, whose normal is the axis.
+`voxel_ndf_normal()` in `common.wgsl` is that rule, and the `axis_normal` slot of
+`DrawParams` is what tells the shader to apply it. The residual against a mesh
+view is then the spread of the normals *within* each cell, which is a property of
+the asset and not of the reader.
 
 ## 6. Spaces: part versus assembly
 

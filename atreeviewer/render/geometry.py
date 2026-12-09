@@ -621,7 +621,9 @@ def pack_draw_params(
     direction, which the viewer sets for every voxel cluster: under the builder's
     ``voxel_ndf`` setting the stored normal is the principal axis of the voxel's
     normal distribution function, and the sign of an eigenvector carries no
-    surface orientation. See ``docs/FORMAT.md`` section 5.
+    surface orientation. The colour alpha that rides with it says whether the axis
+    *is* the cell's normal or the normal of the plane its normals lie in, which is
+    what ``voxel_ndf_normal()`` decodes. See ``docs/FORMAT.md`` section 5.1.
     """
     matrix = np.asarray(transform, dtype=np.float32)
     if matrix.shape != (4, 4):
