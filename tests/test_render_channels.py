@@ -1199,6 +1199,11 @@ class RenderChannelTest(unittest.TestCase):
         dense = _fake.brick_voxel_geometry(
             cluster=22, lod_error=0.12, bricks=[((0, 0, 0), offsets)]
         )
+        # Isotropic, so the box keeps its stored axis and one color over all eight
+        # corners: what this case is checking is that the attributes survived the
+        # expansion. A degenerate distribution paints faces instead, which is the
+        # next case's business.
+        dense.colors[:, 3] = 0.0
         self.assertEqual(dense.positions.shape[0], 8)
         item = RenderItem(
             geo=_STATE["renderer"].geometry_cache.upload(dense, ident),
@@ -1245,6 +1250,88 @@ class RenderChannelTest(unittest.TestCase):
                 "channel %s changed the covered pixel count of the voxel cluster"
                 % channel,
             )
+
+    def test_a_degenerate_voxel_normal_is_shown_by_its_box_face(self):
+        """A flat distribution has no surface normal, so the surface shows its face.
+
+        ``docs/FORMAT.md`` section 5: for a thin sheet the eigenvector the container
+        stores lies in the sheet, so the sign of a leaf's blue channel is a coincidence
+        of the builder's frame choice. The case above (``dense.colors[:, 3] = 0.0``) is
+        the other half: an isotropic distribution keeps its stored axis and paints one
+        color, which is what makes the axes here identifiable as box faces rather than
+        as noise.
+
+        Three of the eight corners of a box face the camera, so a cluster of eight
+        boxes shows up to three colors. Which ones, and how many pixels each owns, is
+        what both voxel backends have to agree on: the hardware pass resolves a face
+        from the fragment's offset from its own box centre, the compute pass from the
+        slab a ray enters through.
+        """
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        offsets = [(x, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)]
+        dense = _fake.brick_voxel_geometry(
+            cluster=24, lod_error=0.12, bricks=[((0, 0, 0), offsets)]
+        )
+        # Degenerate on purpose: alpha is the anisotropy byte, and one is the flattest
+        # sheet the format can describe. The authored attribute stays +Z, so anything
+        # that is not +Z here came from the face rule.
+        dense.colors[:, 3] = 1.0
+        item = RenderItem(
+            geo=_STATE["renderer"].geometry_cache.upload(dense, ident),
+            node=24, cluster=24,
+        )
+        scene = [item]
+        camera = camera_util.fit_view(dense.bounds, WIDTH / HEIGHT)[:3]
+        pixels = self._render_scene(scene, camera, channel="vertex_normal",
+                                    background=False)
+        painted = pixels[..., 3] > 0
+        self.assertGreater(int(painted.sum()), WIDTH * HEIGHT * 0.20)
+        faces = [
+            (127, 127, 255),   # +Z, the authored axis as well
+            (127, 255, 127),   # +Y
+            (255, 127, 127),   # +X
+        ]
+        values = np.unique(pixels[painted][:, :3], axis=0)
+        self.assertGreater(
+            int(values.shape[0]), 1,
+            "a degenerate voxel painted one color, so the face rule never ran: %s"
+            % values.tolist(),
+        )
+        for row in values:
+            self.assertTrue(
+                any(max(abs(int(row[k]) - faces[j][k]) for k in range(3)) <= 2
+                    for j in range(3)),
+                "a voxel face was not a box axis: %s" % row.tolist(),
+            )
+        counts = self._face_counts(pixels, painted)
+        renderer = _STATE["renderer"]
+        renderer.set_voxel_backend("compute")
+        try:
+            other = self._render_scene(scene, camera, channel="vertex_normal",
+                                       background=False)
+        finally:
+            renderer.set_voxel_backend("hardware")
+        other_painted = other[..., 3] > 0
+        self.assertGreater(int(other_painted.sum()), WIDTH * HEIGHT * 0.20)
+        other_counts = self._face_counts(other, other_painted)
+        total = max(sum(counts), sum(other_counts), 1)
+        self.assertGreater(
+            sum(1 for c in other_counts if c > 0), 1,
+            "the compute backend showed one face where the hardware showed several",
+        )
+        for axis in range(3):
+            self.assertLessEqual(
+                abs(counts[axis] - other_counts[axis]) / float(total), 0.05,
+                "face axis %d: hardware %s compute %s of %d pixels"
+                % (axis, counts, other_counts, total),
+            )
+
+    @staticmethod
+    def _face_counts(pixels, painted):
+        """Pixels nearest each box axis, ignoring which side of it they are on."""
+        normal = (pixels[painted][:, :3].astype(np.float64) / 255.0 - 0.5) * 2.0
+        longest = np.argmax(np.abs(normal), axis=-1)
+        return [int(np.count_nonzero(longest == k)) for k in range(3)]
 
     # -- timing, sizing, lifetime ----------------------------------------
 
@@ -2783,9 +2870,13 @@ class MaterialReadingTest(unittest.TestCase):
         )
 
         # brick_voxel_geometry authors +Z, which already faces this camera; -Z is the
-        # case the ruling is about, an axis whose sign happens to point away.
+        # case the ruling is about, an axis whose sign happens to point away. The
+        # anisotropy byte goes to zero as well: a degenerate distribution is drawn by
+        # its box face instead of by this axis, and then the material flag would be
+        # deciding which face is lit rather than which sign the axis has.
         away = _fake.brick_voxel_geometry(cluster=12, lod_error=0.12)
         away.normals[:, 2] = -1.0
+        away.colors[:, 3] = 0.0
         voxel_item = RenderItem(
             geo=renderer.geometry_cache.upload(away, ident), node=12, cluster=12
         )

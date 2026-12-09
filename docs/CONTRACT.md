@@ -3896,3 +3896,126 @@ The rest is that `vertex_normal` shows a voxel axis turned toward the eye while 
 normal untouched, so a back-facing part is 180 degrees away by construction.  Also not claimed:
 `attribute_alpha` is set from `geo.is_voxel` rather than from anything the header says about the color
 stream, for the four layer reason 10.54 already records about `voxel_ndf`.
+
+## 10.56 A degenerate axis is shown by the face of the box that stands for it
+
+**The report.**  10.55 closed the coverage half of the complaint and named the rest as the asset's, in
+its own "Not claimed": about 0.40 of the visible shell carries an axis that lies in the surface plane,
+"and closing that needs a per-face normal, and the boxes do not have one".  That sentence was wrong about
+the boxes.  They have six faces, drawn as twelve triangles whose normals are already pinned per corner --
+`build_box_vertices` writes (0,0,1) into the +z quad -- and `voxel.wgsl` ignored them by forwarding the
+record's axis to all eight corners.  What a box lacks is not a face normal, it is a way for a fragment to
+find out which face it is on.  The design change was therefore taken up rather than deferred again.
+
+**What decides the case, per voxel.**  Two facts from 10.54 and from `docs/FORMAT.md` section 5:
+`color.a` *is* the stored NDF anisotropy, and it predicts how far the stored axis is from the surface.
+Calibrated on the shipped asset against the mesh normals the voxels were built from -- cluster 1 of node
+11, 10693 voxels, each matched to the mesh vertices within 1.6 times the voxel size, 0.99 of them matched
+-- the axis scores a median of 6.4 degrees (p90 19.9) where `color.a` is below 0.30 and 80.0 degrees (p90
+85.4) where it is at or above, while the box face scores 31.6 degrees (p90 62.9) in every bucket.  So the
+byte decides which normal is worth showing, and it is present in the record rather than invented by the
+viewer.  The crossover sits at `NDF_ISOTROPIC` in `common.wgsl`, in the middle of the measured transition.
+That is the entire mechanism: **below 0.30 the record's axis, at or above it the face under the
+fragment** -- and the face is the better normal precisely in the half of the data where the stored one is
+useless, which is what turns the bimodal histogram of 10.54 into one population.  `docs/FORMAT.md`
+section 5.3 records the same rule for a reader of the format.
+
+**How a fragment names its face.**  Two rejected routes first, because both look free.  Deriving the sign
+triple of the provoking corner from `@builtin(vertex_index)` is exact at the vertex stage -- a readout of
+`vindex % 8` over a whole canopy returned only {0, 4}, the two corners whose three incident faces are the
+visible ones -- but a `vec3` varying carrying it reaches the fragment stage interpolated, and an
+interpolated corner sign is meaningless: 10017 distinct colours on a still frame and about half the pixels
+with no component at |1|.  Screen space derivatives of `v.world` mix the two halves of a pixel quad, which
+for a leaf a few pixels wide yields a different plane per quad.  What is left is exact and cheap: the
+voxel's own centre.  `geometry.build_vertex_block` copies it into `uv1.xyz` of all eight corners (the
+compute record's `uv1.xy` and `uv2.x`, because uv slots there are vec2 pairs), so the interpolated value is
+constant across the box rather than a value that has to survive interpolation, and the fragment projects
+`world - center` on the three columns of `Draw.transform` to
+recover the cluster space coordinates of the point it is shading.  A box face is where one of those
+coordinates is at half the edge length and the other two are within it, so **the face is the axis of
+largest magnitude and its sign is that coordinate's sign**.  `pack_voxel_records` mirrors the packing into
+`uv1.xyz` of the compute records.  Nothing is added to the layout and nothing dead is left: the earlier
+`box_corner` varying is gone from `Varyings`, from both fragment entry points and from the compute
+records, and the centre rides in slots a voxel cluster cannot otherwise use because its decoded `uv_sets`
+is empty, which is also what keeps the uv display channels unaffected.
+
+**The same rule on both sides, and what that costs.**  `slab_hit` already returns the axis a ray entered
+through, and entering a slab along an axis means that axis' coordinate is at its limit there -- so the
+rasterizer's argmax and the compute's slab entry agree by construction rather than by mirroring, which is
+why one `NDF_ISOTROPIC` governs both.  `Rec.faces` additionally carries the colours of the three faces a
+footprint's box can be entered through -- the CPU expansion lights exactly -x, -y and +z, and 10.54 showed
+the axis sign carries nothing, so all six are as correct -- and `cs_raster` picks among them per cell by
+the entry axis instead of per footprint in `setup_voxel`.  A full six face expansion was built and
+measured first (24 corners, twelve quads, one flat normal each) and is not what is committed: on the dense
+canopy it widened the dual backend difference and bought no accuracy the centre rule does not already have.
+The three channels that draw a normal are unchanged in meaning: `normal_flip` still turns a mesh normal,
+and `double_sided` still folds one toward the eye, while neither touches a voxel axis (10.54) or a box face
+(whose outward sign is exact and whose flip is already keyed into `Mat.normal_flip.x`).  So the rule moves
+voxels from "a mesh normal" to "a box normal", and the two flag tests were updated rather than relaxed: an
+isotropic (color.a = 0) voxel still ignores both flags, and the degenerate one still shows the face.
+
+**Evidence.**  Node 11 of asset A at 900x700, its mesh cluster 28 against every voxel level, comparing only
+samples both representations cover, raw and folded the way `seam_metrics.angle_stats` reports them:
+
+| level | raw median | inside 20 deg | folded median | folded inside 20 |
+|-------|-----------|---------------|---------------|------------------|
+| 0 (40 mm) | 44.0 | 59.1% | 25.6 | 78.6% |
+| 1 | 42.2 | 58.0% | 23.6 | 77.3% |
+| 2 | 35.9 | 62.3% | 20.0 | 76.7% |
+| 3 | 26.1 | 71.8% | 15.1 | 78.8% |
+| 4 | 21.0 | 79.7% | 13.0 | 85.4% |
+| 5 (600 mm) | 18.9 | 83.1% | 12.9 | 89.6% |
+
+Against the same build measured at 10.55, the coarsest level goes from 20.7 to 18.9 degrees raw and the
+fraction of pixels more than 90 degrees apart -- the population the degenerate axis produced -- goes from
+0.173 to exactly 0.000 at every level.  Folded medians for `vertex_normal` and `world_normal` stay
+identical, which is the property 10.55 established and this rule had to not break.
+
+Dual backend, the same node and camera: 59 pixels of 10395 differ at LOD0 (0.57%) rising to 612 of 9549
+(6.41%) at LOD5, `world_normal` tracks `vertex_normal` through it (57 at LOD0, 577 at LOD5), foreground
+coverage agrees to within five pixels at every level, and the shares of the three face classes agree to
+0.004 at LOD0 and to 0.007 on the part space cluster the gate measures.  Where the differing pixels are
+says what is left: at LOD0 every one of the 59 lies within one pixel of the colour the other backend
+painted, so the two disagree only about a boundary, and at LOD5 only 149 of the 612 do -- the other 463 are
+cells where a different box won the pixel outright.  That is the failure the compute backend shows against
+*itself*: two renders of this very still frame differ by 2 pixels at LOD0 and 105 at LOD5 (1 to 134
+observed), because coplanar boxes tie on a bit exact `atomicMax` key and the tie resolves by arrival order.
+Quantising that key and breaking ties by record index was built and measured worse (57 differing pixels
+became 143), because the hardware path keeps more than 24 bits, so it is reported as noise here and not
+patched.
+
+**The gate.**  Three new cases and three narrowed ones.
+`test_render_channels.RenderChannelTest.test_a_degenerate_voxel_normal_is_shown_by_its_box_face` is the
+pixel half: a fixture whose `color.a` is 1.0 has to show several distinct normal colours, each within two
+LSB of one of the box's own face colours, and the compute backend shot at the same fixture has to agree on
+the share of pixels each axis owns to within 0.05.  Deleting the `faces_mode` branch fails it with "127 not
+greater than 247", i.e. the box collapses back to one flat colour; deleting the centre packing fails it
+with "127 not equal to 255", i.e. the hardware backend loses the rule while the compute one keeps it.
+`test_render_voxel.VoxelComputeLogicTest.test_the_voxel_center_reaches_both_backends_in_their_own_slots`
+is the same rule without a device, pinning floats 20..22 of an expanded corner and 18..20 of a record, and
+that the centre spills into neither the uv1 lane's own w nor any lane a uv channel could read.
+`test_render_voxel.VoxelMaterialSplitTest.test_real_asset_box_faces_agree_between_backends` is the
+aggregate version on the shipped canopy: coverage XOR, differing fraction, face class shares, plus two
+premises that say the fixture is measuring anything -- the cluster really is mostly degenerate (0.53 of its
+voxels) and the box really shows more than one face (share spread above 0.02).  Three cases had baked "one
+normal per box" into an assertion and now state which half of the crossover they test instead:
+`test_render_channels.RenderChannelTest.test_voxel_cluster_renders_and_matches_mesh` and
+`test_render_voxel.VoxelMaterialSplitTest.test_real_asset_backends_agree_on_all_six_channels` set `color.a`
+to 0, which is the isotropic half of the byte range they already claimed, and
+`test_render_channels.MaterialReadingTest.test_voxel_normal_ignores_the_double_sided_flag` does the same
+because a degenerate voxel would otherwise vary its colour by face and read like a flag response.
+`tests/selftest.py` answers 999
+pass, 0 fail, 0 error, 7 skip in 43.33 s against the 994 at 10.55, inside the 50 s budget.
+
+**Not claimed.**  The 31.6 degree median of a box face against a smooth mesh normal is the geometry of
+drawing a leaf as a box and is not closed here; only the axis half was a shading choice.  The dual backend
+gap is now stated as statistics (6.41% of pixels at LOD5, coverage exact to five) rather than the zero it
+was while one axis per voxel made the two paths agree by being equally wrong, and the parity claim is
+therefore weaker in form: whole faces agreeing, not individual pixels.  Most of the residual is attributed
+above to which box a cell hands to a fragment, and the half of it that is not -- the 463 interior pixels at
+LOD5 -- is not proven to be that rather than a face named differently, only shown to be the same kind of
+cell level disagreement the compute backend produces against itself on one frame.  The crossover is a constant chosen from one asset's measured transition, and a reader
+comparing two assets cannot separate a shifted transition from a different voxel size.  `uv1` carrying the
+centre is a viewer convention riding on a format field, so a third party reader of the same buffer would
+read uv coordinates and get nothing; the format itself is unchanged.
+

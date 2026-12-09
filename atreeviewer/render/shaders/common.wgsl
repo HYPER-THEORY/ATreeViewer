@@ -562,9 +562,17 @@ fn material_id_color(index: i32) -> vec3<f32> {
     return hsv_to_rgb(hue, CHANNEL_HUE_SATURATION, CHANNEL_HUE_VALUE);
 }
 
+/// Anisotropy below this and the voxel's stored NDF axis is the surface normal;
+/// above it the axis lies in the surface plane and the box face is the better
+/// answer. Calibrated on asset A against the mesh normals the voxels were built
+/// from: bucketed, the axis averages 6.4 degrees of error below 0.10 and 19.9
+/// below 0.30, but 80.0 and 85.4 above 0.70, while a box face averages 31 to 32
+/// degrees in every bucket. See docs/FORMAT.md section 5.3.
+const NDF_ISOTROPIC: f32 = 0.30;
+
 fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
                   mat: Material, bc_sample: vec4<f32>, nm_sample: vec4<f32>,
-                  view_dir: vec3<f32>) -> Shaded {
+                  view_dir: vec3<f32>, face: vec3<f32>) -> Shaded {
     let model = mat_model(mat);
     let megaplant = model == MODEL_LEAVES || model == MODEL_TRUNK;
     let material_channel = is_material_channel(frame.channel);
@@ -606,7 +614,21 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
         normal = normalize(normal);
     }
     let two_sided = select(frame.two_sided, draw.two_sided, draw.two_sided > 0u);
+    var axis = draw.axis_normal > 0u;
     var shading_normal = normal;
+    // A voxel whose distribution is close to isotropic stores an axis that really
+    // is the surface normal, and the rules below are about that axis. A voxel whose
+    // distribution is degenerate stores an axis that lies in the surface plane, so
+    // its own direction lights a stem along its length; there the caller hands in
+    // the face of the box under this fragment, which is a surface normal of the
+    // thing actually being drawn. The face arrives already signed toward the eye,
+    // because which of the two sides of a face is "out" is decided by which face is
+    // visible, not by a winding the expansion does not have.
+    if (axis && v.color.a >= NDF_ISOTROPIC && dot(face, face) > 0.25) {
+        normal = normalize(face);
+        shading_normal = normal;
+        axis = false;
+    } else
     // view_dir runs from the eye into the scene, so a front facing normal has a
     // negative dot with it. Two sided means "turn the away facing ones around",
     // which is the opposite test: reading dot < 0 here flipped every normal that
@@ -619,10 +641,10 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     // artefact of the solver, not surface orientation. Reading that sign as if it
     // meant something put a third of every voxel leaf in the opposite hemisphere
     // from the same leaf drawn as a mesh.
-    if ((two_sided > 0u || draw.axis_normal > 0u) && dot(normal, view_dir) > 0.0) {
+    if ((two_sided > 0u || axis) && dot(normal, view_dir) > 0.0) {
         shading_normal = -normal;
     }
-    if (draw.axis_normal > 0u) {
+    if (axis) {
         // The turn is part of decoding the attribute, so the attribute channels,
         // which show the stored value untouched for a mesh, show it here too.
         normal = shading_normal;

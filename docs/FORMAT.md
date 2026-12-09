@@ -286,6 +286,23 @@ each other over one asset. The viewer therefore marks a voxel draw with `attribu
 `DrawParams` and keeps vertex alpha at 1.0 for it; the material editor's opacity still applies, because
 that is the channel the rule points at. See `docs/CONTRACT.md` 10.55.
 
+### 5.3 The anisotropy byte picks which normal a voxel carries
+
+The same byte that section 5.2 refuses as opacity answers a second question: whether the record's axis
+is a normal at all. Calibrated against the mesh normals the voxels were built from (asset A, node 11
+cluster 1, 10693 voxels matched to the mesh vertices within 1.6 voxel widths), the stored axis averages
+6.4 degrees from the surface where `color.a` is below 0.30 and 80.0 degrees where it is at or above, while
+the axis of the box face standing for that voxel averages 31.6 degrees in both halves. So an isotropic
+distribution leaves a usable normal in the record and a degenerate one leaves an axis lying in the surface
+plane, and the byte says which case a record is -- which is the only statement about direction that a
+degenerate voxel record supports.
+
+A viewer may therefore split on the byte, and this one does, at `NDF_ISOTROPIC` in
+`render/shaders/common.wgsl`: below it a voxel is shaded with its stored axis, turned toward the eye as
+section 5.1 requires, and at or above it with the face of the box that stands for it. Nothing in the
+format records that second normal; it belongs to the drawing the reader chooses. `docs/CONTRACT.md` 10.56
+measures what the split buys and what it leaves open.
+
 ## 6. Spaces: part versus assembly
 
 This is the rule the renderer must never get wrong:
