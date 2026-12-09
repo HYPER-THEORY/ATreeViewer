@@ -3959,12 +3959,16 @@ samples both representations cover, raw and folded the way `seam_metrics.angle_s
 
 | level | raw median | inside 20 deg | folded median | folded inside 20 |
 |-------|-----------|---------------|---------------|------------------|
-| 0 (40 mm) | 44.0 | 59.1% | 25.6 | 78.6% |
+| 0 (13.6 mm) | 44.0 | 59.1% | 25.6 | 78.6% |
 | 1 | 42.2 | 58.0% | 23.6 | 77.3% |
 | 2 | 35.9 | 62.3% | 20.0 | 76.7% |
 | 3 | 26.1 | 71.8% | 15.1 | 78.8% |
 | 4 | 21.0 | 79.7% | 13.0 | 85.4% |
-| 5 (600 mm) | 18.9 | 83.1% | 12.9 | 89.6% |
+| 5 (1.8 mm) | 18.9 | 83.1% | 12.9 | 89.6% |
+
+(The two millimetre labels were written the wrong way round and at the wrong size: the `voxel_size` of
+node 11's six voxel clusters runs 0.0136, 0.0084, 0.0058, 0.0039, 0.0027, 0.0018, so level 0 is the
+coarsest and 13.6 mm, not the finest and 600 mm.  10.57 corrected them; the angles are as measured.)
 
 Against the same build measured at 10.55, the coarsest level goes from 20.7 to 18.9 degrees raw and the
 fraction of pixels more than 90 degrees apart -- the population the degenerate axis produced -- goes from
@@ -4018,4 +4022,150 @@ cell level disagreement the compute backend produces against itself on one frame
 comparing two assets cannot separate a shifted transition from a different voxel size.  `uv1` carrying the
 centre is a viewer convention riding on a format field, so a third party reader of the same buffer would
 read uv coordinates and get nothing; the format itself is unchanged.
+
+## 10.57 A degenerate axis is lit by the plane it spans, and the box face rule is undone
+
+**The report.**  The user checked dev3 and said the normal colours were still wrong.  10.56 was merged and
+the two representations still did not look alike.  Every number that ruled it in was an average over a
+canopy, and the complaint is about one leaf, so the measurement that decided this one was a screenshot of
+node 11 at a zoom where a voxel is about thirty pixels across, its mesh cluster beside it.  At that size a
+box face is visible for what it is: the leaf comes in as a checkerboard of six flat colours, cyan against
+green against violet, while the same leaf drawn as a mesh is one smooth gradient.  The average angle had
+been 41.8 degrees, which sounds like a rule that half works and is in fact a rule that quantises a field
+into six bins.
+
+**What was measured, and against what.**  Two targets, because they answer different questions.  The first
+is the picture: the mesh cluster rendered at the same camera and the same pixels, compared only where both
+representations cover.  That is the target the complaint is made against and the one a colour can be wrong
+about.  The second is the geometry: for each voxel, the area weighted mean of the mesh normals whose
+triangle centroids fall within two voxel sides -- the sum the builder actually made the axis from, where
+10.54 and 10.56 had been comparing one voxel to its single nearest mesh vertex, which is the wrong target
+because a voxel stands for a patch and not for a point.  Node 11's finest cluster, 37798 voxels, 0.896 of
+them with a triangle within reach and 0.475 at or above the crossover:
+
+| set | n | unsigned median | unsigned inside 20 deg | stored sign against the target |
+|-----|-------|-----------------|------------------------|--------------------------------|
+| isotropic, coherence above 0.95 | 12232 | 1.6 | 99.8% | 34.3% antipodal |
+| isotropic, coherence 0.8 to 0.95 | 2013 | 4.2 | 93.8% | 40.0% antipodal |
+| isotropic, coherence below 0.8 | 5416 | 13.1 | 67.8% | 25.4% antipodal |
+| degenerate | 14190 | 87.0 | 4.7% | -- |
+
+Coherence is the length of that mean as a fraction of the area folded into it, and over the isotropic set
+its median is 0.977 with 0.622 of the voxels above 0.95.  Where it is high the axis agrees with the patch to
+1.6 degrees unsigned -- which says the axis *is* the surface normal, exactly as 10.54 claimed -- while 34.3
+percent of those same voxels carry its antipode and only 0.656 put the axis and the mesh normal on the same
+side of the surface, which reproduces the 0.58 along / 0.36 against of section 5.1 on a target that section
+5.1 never had.  Where the byte is high the coherence is low: a thin sheet folds two sets of opposite normals
+into one sum and they cancel, so the 87.0 degrees a degenerate axis measures there is a comparison against a
+residual, not against a surface.  No rule can be scored against it, which is the reason 10.56's "the face
+scores 31.6 degrees" was never a defence of the face.
+
+**The three candidates, on the picture.**  Node 11, `CENTER (-4.633, 4.503, -2.135)`, halo 0.05, the mesh
+image as the target, signed after the 10.54 fold; `rep 5` is the finest voxel level and `rep 3` the fifth
+coarsest of six:
+
+| rule | level | median | inside 20 deg | over 160 deg | unsigned median | distinct directions |
+|------|-------|--------|---------------|--------------|-----------------|---------------------|
+| box face at 0.21 | 5 | 41.8 | 0.399 | 0.148 | 13.5 | 695 |
+| plane facing the eye | 5 | 28.4 | 0.451 | 0.150 | 10.5 | 729 |
+| box face at 0.21 | 3 | 45.6 | 0.342 | 0.112 | 25.3 | 532 |
+| plane facing the eye | 3 | 35.4 | 0.385 | 0.115 | 20.0 | 594 |
+
+The last column is the one that predicted the screenshot: the face rule reaches its 41.8 degrees by drawing
+six directions where the mesh draws seven hundred, and the plane rule is closer on the average *and* keeps
+the field continuous.  The population over 160 degrees does not move, 0.148 to 0.150: those are the sheets
+seen edge on, where the plane the axis spans is nearly the plane of the screen and any direction in it is
+wrong, and neither rule claims to fix that.
+
+**The crossover, swept.**  `NDF_ISOTROPIC` moves from 10.56's 0.30 to 0.21, because the decile calibration
+above puts the transition between 0.106 and 0.212 with nothing in between, not at 0.30.  The value is not
+what the sweep found to matter -- face at 0.21, 0.30 and 0.40 score 41.8, 41.2 and 41.2 -- and what does
+matter is which rule sits on which side of it: the stored axis everywhere scores 75.1 degrees, the box face
+everywhere 62.0, and the fold that 10.54 added is worth 48.9 raw against 41.8 folded on the same face rule.
+So the crossover is kept because it is where the byte changes meaning, it is set at the measured number, and
+it is not the lever anyone should be pulling.
+
+**The rule.**  Above the crossover a voxel is lit by the member of the plane at right angles to its stored
+axis that faces the eye: `voxel_plane_axis()` in `common.wgsl`, the view direction minus its own projection
+on the axis, negated and normalised.  The axis lies in the surface there, so the plane perpendicular to it
+is the surface, and the only thing the eye can be faced by is a direction inside it.  Two properties make
+it the answer rather than a better score: it is a *direction*, so it carries its own side and the 10.54 turn
+has nothing left to decide -- the branch feeds through that turn anyway, one dot, so the exemption lives in
+one place instead of in the order of two branches; and it moves with the fragment, so a degenerate branch
+draws a gradient instead of one colour.  That second property is what killed both earlier rules.  One
+perpendicular axis per cluster -- the rule 10.56 named and rejected, and the one that had measured twelve
+degrees *better* than the face against the patch average -- paints an entire branch one colour because an
+entire branch shares one stored axis, and the box face paints it in six because a box has six faces.  An
+average angle cannot see a field that does not vary, and this channel is a picture of a field.  The rule is
+undefined only where the eye looks straight down the stored axis, and there the surface is edge on and the
+axis itself is returned, which is as good an answer as any and cannot be reached by accident, the guard
+being a squared length under `1.0e-4` on a unit vector.
+
+**What 10.56 bought is given back.**  The face needed a per fragment payload and the plane needs nothing, so
+the whole route is deleted rather than left behind: `Varyings.box_offset` and its `@location(8)`, the
+assignment from `in.uv1.xyz` in `voxel.wgsl` and the matching zero in `mesh.wgsl`, `voxel.box_offsets()`,
+`geometry.VOXEL_OFFSET_UV_SLOT`, the three component write in `pack_vertices` (it is back to two, because
+the only thing that ever reached a fragment through a uv slot was a uv), the offset injection in
+`_expand_voxel_attributes`, and -- against 10.56 itself -- the copy of the voxel centre into floats 20..22
+of an expanded corner and its mirror into 18..20 of a compute record.  `uv1` means uv coordinates again,
+which is what makes the six channel consistency gate read `mad=0.00 LSB` on it without the mirroring 10.56
+needed to claim the same thing.  Nothing in the layout grew, and nothing dead was left: the only fields
+10.56 added are gone, not deprecated.  `VOXEL_NORMAL_MODE` still names a `"face"` mode that no code reads,
+as it did before 10.56.
+
+**Both backends, one rule.**  The compute path had grown `Rec.faces`, three packed face colours per
+footprint and an entry axis out of `slab_hit` for the face rule; all three are gone and `slab_hit` returns
+its distance alone.  What replaces them is one direction per footprint, taken from the ray through the
+centre of the box: `setup_voxel` rotates that view space centre into world space with the rows of the view
+matrix -- this wgpu build ships no `inverse`, and the rotation is orthonormal, so the transpose is a
+transpose of a `mat3` built from three columns -- and hands the same pair to `shade_fragment()` that the
+hardware path hands per fragment.  The two therefore agree exactly at the footprint centre and differ
+elsewhere by the angular size of the box, which is a fraction of a degree for the voxels a canopy puts on
+screen and tens of degrees for the eight boxes a unit test blows up to fill a frame.  The front and back
+packed colours needed care: a rule that reads the *direction* of the eye cannot be probed by the old trick
+of passing the axis itself as a stand in for its sign, and because the plane rule returns the member of the
+plane facing whichever direction it is given, the front proxy has to be the negated centre ray for the
+degenerate case and the axis for the other.  Getting that backwards is silent and swaps the two colours;
+the sign convention is stated where the proxy is built.
+
+**Evidence.**  Asset D cluster 1, fitted to the frame, 0.73 of its voxels above the crossover, the two
+backends against each other over 5350 shared pixels: `vertex_normal` median 0.0 degrees, p95 1.7, worst
+90.1; `world_normal` median 0.0, p95 1.6.  The worst pixel is a seam between two touching boxes, which is
+the arrival order tie 10.56 measured against the compute backend's own reruns, and the p95 is the number
+the gate reads.  On the blown up unit fixture the same comparison runs against the surface's own swing
+rather than against a constant: the hardware path fans 61.4 degrees across the frame, the two backends
+differ by 12.7 median and 30.2 at p95, and the mean direction of the whole field is 2.66 degrees apart.
+Node 11 at the screenshot above is what the rule was chosen for and is not a gate; the numbers in the table
+are reproducible from `cache/probe/plane.py`, which is scratch and untracked.
+
+**The gate.**  `test_render_channels.RenderChannelTest.test_a_degenerate_voxel_normal_is_shown_by_its_own_plane`
+replaces 10.56's box face case.  The fixture authors +Z and sets the byte to 1.0, so the plane it spans is
+XY and the case asserts three things: no pixel leaves it (the blue channel stays within 0.05 of one half,
+which a box face would break by putting whole regions at 255 and at 0), the direction swings more than
+fifteen degrees from the fifth to the ninety fifth percentile of its azimuth (which one perpendicular axis
+per cluster would break by drawing one colour), and the compute backend's field is within 6 degrees of the
+hardware one in the mean while its per pixel difference stays inside the swing.  Relative gates, because the
+difference between the backends *is* a fraction of the swing and an absolute bound on it would be a bound on
+the camera.  `test_render_voxel.VoxelMaterialSplitTest.test_real_asset_degenerate_normals_agree_between_backends`
+replaces the face class share gate with the angle gate above and moves its own premise from 0.30 to the
+constant the shader uses.  `test_the_voxel_center_reaches_both_backends_in_their_own_slots` is deleted with
+the payload it pinned.  Two comments that had learned to say "box face" about the degenerate case -- the
+isotropic half of `test_voxel_cluster_renders_and_matches_mesh` and the byte zeroing in
+`test_voxel_normal_ignores_the_double_sided_flag` -- now say plane, and both still set the byte to 0 for the
+same reason 10.56 gave: a degenerate voxel varies its colour with the fragment, and a case that reads one
+channel's median would otherwise attribute the variation to the flag it is testing.
+`tests/selftest.py` answers 998 pass, 0 fail, 0 error, 7 skip in 43.54 s against the 999 at 10.56 -- one
+case fewer, the one whose subject was the payload the rule no longer needs -- inside the 50 s budget.
+
+**Not claimed.**  The plane rule does not recover the surface normal, because for a degenerate voxel the
+format does not contain it; it recovers a direction that is *on* the surface, which is what makes the
+channel read as the mesh does, and 0.150 of the pixels still sit over 160 degrees away from the mesh image
+where a sheet is seen edge on.  The crossover is still one asset's measured transition, and the sweep says
+its value barely matters while the rule above it does, which is a weaker claim than 10.56's "the byte
+decides" only in the choice of number.  The compute backend is now provably a centre sample of the hardware
+path rather than a bit exact copy of it for this one case, and the tolerance that states is relative to a
+spread measured on the same frame; a fixture with a different camera would show different numbers, and the
+gate would still be the same statement.  `docs/FORMAT.md` 5.3 was rewritten to say the second normal comes
+from the drawing and not from the data, which is the honest version of what 10.56's 31.6 degrees was
+measuring.
 

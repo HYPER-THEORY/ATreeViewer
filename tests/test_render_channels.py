@@ -375,6 +375,17 @@ def _banding_stats(pixels: np.ndarray) -> dict:
     }
 
 
+def _unit_rows(rgb: np.ndarray) -> np.ndarray:
+    """Decode 8 bit display normals to the directions the channel encodes.
+
+    ``vertex_normal`` and ``world_normal`` store ``n * 0.5 + 0.5``, the mapping the
+    isotropic case above reads back as ``128`` for zero and ``255`` for +Z, so the
+    angle between two of these rows is what two pictures of the same model disagree by.
+    """
+    normal = np.asarray(rgb, np.float64) / 255.0 * 2.0 - 1.0
+    return normal / np.maximum(np.linalg.norm(normal, axis=-1, keepdims=True), 1.0e-9)
+
+
 class RenderChannelTest(unittest.TestCase):
     """Contract section 4 acceptance cases."""
 
@@ -1201,8 +1212,8 @@ class RenderChannelTest(unittest.TestCase):
         )
         # Isotropic, so the box keeps its stored axis and one color over all eight
         # corners: what this case is checking is that the attributes survived the
-        # expansion. A degenerate distribution paints faces instead, which is the
-        # next case's business.
+        # expansion. A degenerate distribution is lit by its plane instead, which is
+        # the next case's business.
         dense.colors[:, 3] = 0.0
         self.assertEqual(dense.positions.shape[0], 8)
         item = RenderItem(
@@ -1251,21 +1262,28 @@ class RenderChannelTest(unittest.TestCase):
                 % channel,
             )
 
-    def test_a_degenerate_voxel_normal_is_shown_by_its_box_face(self):
-        """A flat distribution has no surface normal, so the surface shows its face.
+    def test_a_degenerate_voxel_normal_is_shown_by_its_own_plane(self):
+        """A flat distribution has no surface normal, so the plane it spans shows.
 
         ``docs/FORMAT.md`` section 5: for a thin sheet the eigenvector the container
-        stores lies in the sheet, so the sign of a leaf's blue channel is a coincidence
-        of the builder's frame choice. The case above (``dense.colors[:, 3] = 0.0``) is
-        the other half: an isotropic distribution keeps its stored axis and paints one
-        color, which is what makes the axes here identifiable as box faces rather than
-        as noise.
+        stores lies in the sheet, so lighting a voxel by it paints a stem along its
+        length. The rule that replaced it -- one perpendicular axis, chosen once for
+        the cluster -- painted a whole branch one color, which is the failure this
+        case is written against: the answer has to move with the fragment. What it
+        moves with is the eye, so the direction shown is the member of the plane at
+        right angles to the stored axis that faces the eye.
 
-        Three of the eight corners of a box face the camera, so a cluster of eight
-        boxes shows up to three colors. Which ones, and how many pixels each owns, is
-        what both voxel backends have to agree on: the hardware pass resolves a face
-        from the fragment's offset from its own box centre, the compute pass from the
-        slab a ray enters through.
+        The authored axis is +Z, so that plane is XY and every pixel has to come back
+        with a blue channel at one half; and the eye directions of a perspective camera
+        fan out across the frame, so the azimuth has to swing. The case above
+        (``dense.colors[:, 3] = 0.0``) is the other half: an isotropic distribution
+        keeps its stored axis and paints one color, so the spread here is the rule and
+        not the fixture.
+
+        The compute backend answers once per footprint, at its centre, where the
+        hardware path answers per fragment. The two agree at that centre and differ
+        elsewhere by the angular size of the box, so the gate on their difference is in
+        degrees and it is set against the spread the hardware path itself shows.
         """
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
         offsets = [(x, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)]
@@ -1273,8 +1291,8 @@ class RenderChannelTest(unittest.TestCase):
             cluster=24, lod_error=0.12, bricks=[((0, 0, 0), offsets)]
         )
         # Degenerate on purpose: alpha is the anisotropy byte, and one is the flattest
-        # sheet the format can describe. The authored attribute stays +Z, so anything
-        # that is not +Z here came from the face rule.
+        # sheet the format can describe. The authored attribute stays +Z, so a blue
+        # channel away from one half means the plane rule never ran.
         dense.colors[:, 3] = 1.0
         item = RenderItem(
             geo=_STATE["renderer"].geometry_cache.upload(dense, ident),
@@ -1286,24 +1304,20 @@ class RenderChannelTest(unittest.TestCase):
                                     background=False)
         painted = pixels[..., 3] > 0
         self.assertGreater(int(painted.sum()), WIDTH * HEIGHT * 0.20)
-        faces = [
-            (127, 127, 255),   # +Z, the authored axis as well
-            (127, 255, 127),   # +Y
-            (255, 127, 127),   # +X
-        ]
-        values = np.unique(pixels[painted][:, :3], axis=0)
-        self.assertGreater(
-            int(values.shape[0]), 1,
-            "a degenerate voxel painted one color, so the face rule never ran: %s"
-            % values.tolist(),
+        normal = (pixels[painted][:, :3].astype(np.float64) / 255.0 - 0.5) * 2.0
+        self.assertLess(
+            float(np.max(np.abs(normal[:, 2]))), 0.05,
+            "a degenerate voxel was lit out of the plane perpendicular to its axis: "
+            "the stored axis is +Z and blue reaches %+.3f"
+            % float(normal[:, 2][int(np.argmax(np.abs(normal[:, 2])))]),
         )
-        for row in values:
-            self.assertTrue(
-                any(max(abs(int(row[k]) - faces[j][k]) for k in range(3)) <= 2
-                    for j in range(3)),
-                "a voxel face was not a box axis: %s" % row.tolist(),
-            )
-        counts = self._face_counts(pixels, painted)
+        azimuth = np.degrees(np.arctan2(normal[:, 1], normal[:, 0]))
+        spread = float(np.percentile(azimuth, 95) - np.percentile(azimuth, 5))
+        self.assertGreater(
+            spread, 15.0,
+            "the displayed direction did not move across the surface: %.1f degrees "
+            "from the fifth to the ninety fifth percentile" % spread,
+        )
         renderer = _STATE["renderer"]
         renderer.set_voxel_backend("compute")
         try:
@@ -1313,25 +1327,45 @@ class RenderChannelTest(unittest.TestCase):
             renderer.set_voxel_backend("hardware")
         other_painted = other[..., 3] > 0
         self.assertGreater(int(other_painted.sum()), WIDTH * HEIGHT * 0.20)
-        other_counts = self._face_counts(other, other_painted)
-        total = max(sum(counts), sum(other_counts), 1)
-        self.assertGreater(
-            sum(1 for c in other_counts if c > 0), 1,
-            "the compute backend showed one face where the hardware showed several",
+        both = painted & other_painted
+        self.assertGreater(int(both.sum()), WIDTH * HEIGHT * 0.15)
+        a = _unit_rows(pixels[both][:, :3])
+        b = _unit_rows(other[both][:, :3])
+        delta = np.degrees(np.arccos(np.clip(np.einsum("ij,ij->i", a, b), -1.0, 1.0)))
+        mean_a = a.mean(axis=0)
+        mean_b = b.mean(axis=0)
+        bias = float(np.degrees(np.arccos(np.clip(
+            float(np.dot(mean_a, mean_b))
+            / max(float(np.linalg.norm(mean_a) * np.linalg.norm(mean_b)), 1.0e-9),
+            -1.0, 1.0))))
+        print("  degenerate plane: hardware spread %.1f degrees, backend delta med "
+              "%.1f p95 %.1f, field bias %.2f"
+              % (spread, float(np.median(delta)),
+                 float(np.percentile(delta, 95)), bias))
+        # The field agrees. Averaging over the pixels a footprint owns gives the
+        # centre direction back, so a bias here would mean the two are answering
+        # different questions rather than the same question at different resolutions.
+        # The tolerance is not tight because the mean of a spread of unit vectors is
+        # not their mean direction: measured 2.7 degrees on this fixture against the
+        # 61 degrees the surface swings.
+        self.assertLessEqual(
+            bias, 6.0,
+            "the two backends light the model in different mean directions: %.2f "
+            "degrees apart" % bias,
         )
-        for axis in range(3):
-            self.assertLessEqual(
-                abs(counts[axis] - other_counts[axis]) / float(total), 0.05,
-                "face axis %d: hardware %s compute %s of %d pixels"
-                % (axis, counts, other_counts, total),
-            )
-
-    @staticmethod
-    def _face_counts(pixels, painted):
-        """Pixels nearest each box axis, ignoring which side of it they are on."""
-        normal = (pixels[painted][:, :3].astype(np.float64) / 255.0 - 0.5) * 2.0
-        longest = np.argmax(np.abs(normal), axis=-1)
-        return [int(np.count_nonzero(longest == k)) for k in range(3)]
+        # The resolution does not, and that is the design. What has to hold is that
+        # the disagreement stays inside the swing the surface itself shows, so that
+        # switching backends is a coarser picture of the same field.
+        self.assertLessEqual(
+            float(np.median(delta)), 0.5 * spread,
+            "half the pixels differ by %.1f degrees against a surface spread of %.1f"
+            % (float(np.median(delta)), spread),
+        )
+        self.assertLessEqual(
+            float(np.percentile(delta, 95)), spread,
+            "a twentieth of the pixels differ by more than the whole spread: %.1f "
+            "against %.1f degrees" % (float(np.percentile(delta, 95)), spread),
+        )
 
     # -- timing, sizing, lifetime ----------------------------------------
 
@@ -2871,9 +2905,9 @@ class MaterialReadingTest(unittest.TestCase):
 
         # brick_voxel_geometry authors +Z, which already faces this camera; -Z is the
         # case the ruling is about, an axis whose sign happens to point away. The
-        # anisotropy byte goes to zero as well: a degenerate distribution is drawn by
-        # its box face instead of by this axis, and then the material flag would be
-        # deciding which face is lit rather than which sign the axis has.
+        # anisotropy byte goes to zero as well: a degenerate distribution is lit by
+        # the plane at right angles to this axis instead of by the axis, and then the
+        # material flag would be deciding a direction that never had a sign to turn.
         away = _fake.brick_voxel_geometry(cluster=12, lod_error=0.12)
         away.normals[:, 2] = -1.0
         away.colors[:, 3] = 0.0

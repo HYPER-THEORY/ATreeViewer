@@ -51,9 +51,12 @@
 //     a two sided one shades twice, and the pixel picks between the packed
 //     results. This is bit identical to per pixel shading because the sign of that
 //     dot is invariant under the rigid view transform. One exception: a voxel whose
-//     NDF is degenerate is lit by the face of its box instead of by its stored axis,
-//     and the face genuinely varies across a footprint, so that case shades three
-//     times and the pixel picks by the slab its ray entered through.
+//     NDF is degenerate is lit by the direction in the plane at right angles to its
+//     stored axis that faces the eye, and which way the eye is from there is a
+//     question about the ray, so hardware shading answers it per fragment. This
+//     answers it once, for the ray through the footprint centre: the two agree
+//     exactly there and differ elsewhere by the angular size of the box, a fraction
+//     of a degree for the voxels a tree canopy puts on screen.
 //   4 Publish with atomicMax on an inverted depth key, so the nearest voxel wins
 //     without a lock and a cell buffer cleared to zero means "nothing here". That
 //     is what lets the whole cell buffer be reset with encoder.clear_buffer
@@ -123,16 +126,14 @@ fn slab_reciprocal(d: f32) -> f32 {
 /// along the axis, ``inv`` the reciprocal of the ray direction along it, ``ext``
 /// the half extent, so the slab is [-ext, ext] and the two crossings are
 /// (-ext - o) * inv and (ext - o) * inv. Widens [t0, t1] in place, writes this
-/// axis's own entry crossing to ``enter`` and returns true when the intervals
-/// stopped overlapping.
+/// axis's own crossing and returns true when the intervals stopped overlapping.
 fn slab_axis(o: f32, inv: f32, ext: f32, t0: ptr<function, f32>,
-             t1: ptr<function, f32>, enter: ptr<function, f32>) -> bool {
+             t1: ptr<function, f32>) -> bool {
     let ei = ext * inv;
     let oi = o * inv;
     let lo = -(ei + oi);
     let hi = ei - oi;
-    *enter = min(lo, hi);
-    *t0 = max(*t0, *enter);
+    *t0 = max(*t0, min(lo, hi));
     *t1 = min(*t1, max(lo, hi));
     return *t0 > *t1;
 }
@@ -141,35 +142,23 @@ fn slab_axis(o: f32, inv: f32, ext: f32, t0: ptr<function, f32>,
 /// scaled) axes, or -1 when it misses. ``origin`` is the camera position measured
 /// from the box centre in cluster axis units, already projected onto the axes, so
 /// the only per ray work is three dots and three reciprocals.
-///
-/// The y component is the axis the ray came in through, coded 0, 1, 2. Distance and
-/// face travel together: a box has no other surface than its faces, and a voxel whose
-/// NDF is degenerate stores no normal that is one, so it borrows the face under the
-/// pixel (NDF_ISOTROPIC in common.wgsl, section 5.3 of docs/FORMAT.md). The largest
-/// crossing is the slab the ray is held at, hence the face it meets first. An all
-/// negative triple would mean the eye sits inside the box, which the near plane test
-/// in setup_voxel rejects before any ray is cast, so a hit always names a face that
-/// lies in front of the camera and therefore points away from it.
 fn slab_hit(origin: vec3<f32>, dir: vec3<f32>, ax0: vec3<f32>, ax1: vec3<f32>,
-            ax2: vec3<f32>, ext: vec3<f32>) -> vec2<f32> {
+            ax2: vec3<f32>, ext: vec3<f32>) -> f32 {
     var t0 = 0.0;
     var t1 = 1.0e30;
-    var e0 = 0.0;
-    var e1 = 0.0;
-    var e2 = 0.0;
-    if (slab_axis(origin.x, slab_reciprocal(dot(dir, ax0)), ext.x, &t0, &t1, &e0)) {
-        return vec2<f32>(-1.0, 0.0);
+    if (slab_axis(origin.x, slab_reciprocal(dot(dir, ax0)), ext.x, &t0, &t1)) {
+        return -1.0;
     }
-    if (slab_axis(origin.y, slab_reciprocal(dot(dir, ax1)), ext.y, &t0, &t1, &e1)) {
-        return vec2<f32>(-1.0, 0.0);
+    if (slab_axis(origin.y, slab_reciprocal(dot(dir, ax1)), ext.y, &t0, &t1)) {
+        return -1.0;
     }
-    if (slab_axis(origin.z, slab_reciprocal(dot(dir, ax2)), ext.z, &t0, &t1, &e2)) {
-        return vec2<f32>(-1.0, 0.0);
+    if (slab_axis(origin.z, slab_reciprocal(dot(dir, ax2)), ext.z, &t0, &t1)) {
+        return -1.0;
     }
     if (t1 < 0.0) {
-        return vec2<f32>(-1.0, 0.0);
+        return -1.0;
     }
-    return vec2<f32>(t0, f32(select(select(0u, 1u, e1 > e0), 2u, e2 > max(e0, e1))));
+    return t0;
 }
 
 /// Everything one voxel needs to rasterize: the screen rectangle, the box in view
@@ -184,7 +173,6 @@ struct Rec {
     ext: vec4<f32>,     // xyz half extent along each axis
     nview: vec4<f32>,   // xyz reference normal in view space
     flags: vec4<u32>,   // x front colour, y back colour, z skip, w two sided
-    faces: vec4<u32>,   // xyz colour per entry axis, w 1 when those replace flags
     near: vec4<u32>,    // x cell key no hit of this footprint can beat
 };
 
@@ -208,8 +196,10 @@ var<workgroup> Painted: array<u32, VOXELS_PER_GROUP>;
 /// What varies across a box is which of those a pixel shows. For an axis lit voxel
 /// it is only the side a two sided material lights, a sign test, so the shading runs
 /// twice here at most and the pixel loop picks between two packed colours. For a
-/// voxel lit by its box face it is the face, so three candidates are packed instead
-/// and the pixel loop picks by the slab its ray entered through.
+/// voxel whose distribution is degenerate the lighting direction itself moves with
+/// the ray, so it is taken once, for the centre of the footprint, and the same two
+/// packed colours serve: the direction and its antipode are the only two answers a
+/// pixel can get.
 fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     let view = Frame.view;
     let proj = Frame.proj;
@@ -344,30 +334,31 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     if (dot(normal_world, normal_world) < 1.0e-12) {
         nref = vec3<f32>(0.0, 0.0, 1.0);
     }
-    let nview = mat3x3<f32>(view[0].xyz, view[1].xyz, view[2].xyz) * nref;
-    // A voxel whose distribution is degenerate is lit by the face of its box rather
-    // than by the axis it stores, the same rule shade_fragment() applies (see
-    // NDF_ISOTROPIC in common.wgsl and section 5.3 of docs/FORMAT.md). Which face
-    // changes across a footprint that shows more than one, so this backend cannot get
-    // by with a single shade either: it packs one candidate per axis and the pixel
-    // loop picks by the slab the ray entered through, which is the compute side
-    // equivalent of the derivatives the hardware path reads.
-    let faces_mode = draw.axis_normal > 0u && v.color.a >= NDF_ISOTROPIC;
-    // Outward face of each axis, in world space, since that is the space the shaded
-    // colour is a function of. A box that survives the near plane test above has the
-    // camera outside it, so the sign of the camera's offset along an axis names the
-    // face of that axis the eye sees. An axis the camera is level with is never the
-    // entry axis, so its candidate is shaded and then ignored: three unconditional
-    // shades beat a test that is true for a third of the voxels anyway.
-    let mx = model[0].xyz;
-    let my = model[1].xyz;
-    let mz = model[2].xyz;
+    let nview0 = mat3x3<f32>(view[0].xyz, view[1].xyz, view[2].xyz);
     let ocx = dot(from_center, axis0);
     let ocy = dot(from_center, axis1);
     let ocz = dot(from_center, axis2);
-    let face_x = select(-mx, mx, ocx > 0.0) / max(length(mx), 1.0e-6);
-    let face_y = select(-my, my, ocy > 0.0) / max(length(my), 1.0e-6);
-    let face_z = select(-mz, mz, ocz > 0.0) / max(length(mz), 1.0e-6);
+    // A voxel whose distribution is degenerate is lit by the direction in the plane
+    // at right angles to the axis it stores that faces the eye, the same rule
+    // shade_fragment() applies (NDF_ISOTROPIC in common.wgsl and section 5.3 of
+    // docs/FORMAT.md). The hardware path asks per fragment; the question is which
+    // way the eye lies from inside that plane, and across one box that is a spread
+    // of rays. Asking it of the ray through the footprint centre keeps this backend
+    // one direction per voxel, so the two packed colours below still cover every
+    // pixel, and it agrees with the hardware path exactly at that centre.
+    //
+    // eye_dir is that centre ray in world space, which is the space shade_fragment()
+    // works in: the view matrix rows applied to the normalised view space centre,
+    // since this build ships no matrix inverse.
+    let perp_mode = draw.axis_normal > 0u && v.color.a >= NDF_ISOTROPIC;
+    var eye_dir = vec3<f32>(0.0, 0.0, 1.0);
+    if (perp_mode) {
+        let centre = normalize(box_view);
+        eye_dir = vec3<f32>(dot(nview0[0], centre), dot(nview0[1], centre),
+                            dot(nview0[2], centre));
+    }
+    let lit = select(nref, voxel_plane_axis(nref, eye_dir), perp_mode);
+    let nview = nview0 * lit;
     // dot(normal, ray) over this footprint: the ray through a pixel is
     // (ndc.x*tan_x, ndc.y*tan_y, -1), so the sign is a linear function of ndc and
     // its range over the rectangle is base +- span. A footprint that keeps one side
@@ -377,10 +368,11 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     let two_sided = select(Frame.two_sided, draw.two_sided, draw.two_sided > 0u);
     var flip = 0u;
     // An axis normal is turned toward the eye by shade_fragment() whatever the
-    // material says, so the footprint has to be classified for it too. A face normal
-    // needs no classification: the entry face faces the eye by construction, which is
-    // the whole reason borrowing it also settles the sign.
-    if (!faces_mode && (two_sided > 0u || draw.axis_normal > 0u)) {
+    // material says, and the plane direction of a degenerate voxel is an axis for
+    // this purpose too: the pixel's answer is it or its antipode, whichever the sign
+    // of the same dot puts nearer the eye. So the footprint is classified against
+    // whichever of the two lights it.
+    if (two_sided > 0u || draw.axis_normal > 0u) {
         let gx = nview.x * tan_x;
         let gy = nview.y * tan_y;
         let base = gx * (f32(x0 + x1 + 1) * ScreenInfo.inv_size.x - 1.0)
@@ -396,42 +388,31 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
             flip = 1u;
         }
     }
-    let probe = select(nref, -nref, flip == 2u);
+    // The direction shade_fragment() is asked through. For an axis lit voxel it is
+    // the axis itself: only the sign of its dot with the ray matters, and passing it
+    // makes that dot exactly +-1, the sign the footprint was classified by. A
+    // degenerate voxel's rule reads the direction rather than its sign, so the
+    // centre ray is what has to be passed here, and negated: the plane rule returns
+    // the member of the plane that faces the eye direction it is given, and the
+    // front of a footprint is the colour of the pixels whose ray points against
+    // ``lit``, which is the antipode of the direction the rule gives at the centre.
+    let front_dir = select(lit, -eye_dir, perp_mode);
+    let probe = select(front_dir, -front_dir, flip == 2u);
     var packed_front = 0u;
     var packed_back = 0u;
-    var packed_faces = vec4<u32>(0u, 0u, 0u, 0u);
-    if (faces_mode) {
-        // shade_fragment() reads view_dir for one thing only, the turn that decides
-        // which side of an axis to light, and a face normal never needs it. Passing the
-        // probe keeps the call identical to the axis side apart from the face.
-        let a = shade_fragment(vary, Frame, draw, mat, bc, nm, probe, face_x);
-        if (a.clipped) {
-            // Nothing about the alpha depends on the normal, so if one face clips the
-            // whole footprint does, exactly as on the axis side below.
-            return rec;
-        }
-        let b = shade_fragment(vary, Frame, draw, mat, bc, nm, probe, face_y);
-        let c = shade_fragment(vary, Frame, draw, mat, bc, nm, probe, face_z);
-        packed_faces = vec4<u32>(
-            rgba_pack(finalize(a.color, Frame.srgb_target)),
-            rgba_pack(finalize(b.color, Frame.srgb_target)),
-            rgba_pack(finalize(c.color, Frame.srgb_target)), 1u);
-        packed_front = packed_faces.x;
-    } else {
-        let front = shade_fragment(vary, Frame, draw, mat, bc, nm, probe,
-                                   vec3<f32>(0.0));
-        if (front.clipped) {
-            return rec;
-        }
-        packed_front = rgba_pack(finalize(front.color, Frame.srgb_target));
-        packed_back = packed_front;
-        if (flip == 1u) {
-            // The sign genuinely changes inside this footprint, so the other side has to
-            // be shaded as well and picked per pixel.
-            let back = shade_fragment(vary, Frame, draw, mat, bc, nm, -nref,
-                                      vec3<f32>(0.0));
-            packed_back = rgba_pack(finalize(back.color, Frame.srgb_target));
-        }
+    let front = shade_fragment(vary, Frame, draw, mat, bc, nm, probe);
+    if (front.clipped) {
+        // Nothing about the alpha depends on the normal, so if one side clips the
+        // whole footprint does.
+        return rec;
+    }
+    packed_front = rgba_pack(finalize(front.color, Frame.srgb_target));
+    packed_back = packed_front;
+    if (flip == 1u) {
+        // The sign genuinely changes inside this footprint, so the other side has to
+        // be shaded as well and picked per pixel.
+        let back = shade_fragment(vary, Frame, draw, mat, bc, nm, -front_dir);
+        packed_back = rgba_pack(finalize(back.color, Frame.srgb_target));
     }
 
     rec.rect = vec4<f32>(f32(x0), f32(y0), f32(x1), f32(y1));
@@ -443,7 +424,6 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     rec.nview = vec4<f32>(nview, 0.0);
     rec.near = vec4<u32>(near_key, 0u, 0u, 0u);
     rec.flags = vec4<u32>(packed_front, packed_back, 0u, flip);
-    rec.faces = packed_faces;
     return rec;
 }
 
@@ -544,14 +524,14 @@ fn cs_raster(@builtin(global_invocation_id) gid: vec3<u32>,
                 // normalize().
                 let dir = vec3<f32>(ndc.x * r.ax0.w, ndc.y * r.ax1.w, -1.0);
                 let hit = slab_hit(origin, dir, axis0, axis1, axis2, ext);
-                if (hit.x < 0.0) {
+                if (hit < 0.0) {
                     continue;
                 }
                 // The depth is the same clip.z / clip.w the vertex stages divide, so
                 // what lands in the cell is directly comparable with the hardware path
                 // in the shared depth buffer.
-                let cz = dot(proj_z, dir) * hit.x + proj_zw;
-                let cw = dot(proj_w, dir) * hit.x + proj_ww;
+                let cz = dot(proj_z, dir) * hit + proj_zw;
+                let cw = dot(proj_w, dir) * hit + proj_ww;
                 if (cw <= 1.0e-6) {
                     continue;
                 }
@@ -567,13 +547,7 @@ fn cs_raster(@builtin(global_invocation_id) gid: vec3<u32>,
                 // space and the unnormalised ray replaces hit - eye, so the side costs
                 // one dot.
                 var painted = r.flags.x;
-                if (r.faces.w == 1u) {
-                    // A degenerate NDF is lit by the face this ray entered through, and
-                    // the axis was carried out of the slab test with the distance.
-                    let axis = u32(hit.y);
-                    painted = select(
-                        select(r.faces.x, r.faces.y, axis == 1u), r.faces.z, axis == 2u);
-                } else if (r.flags.w == 1u && dot(r.nview.xyz, dir) < 0.0) {
+                if (r.flags.w == 1u && dot(r.nview.xyz, dir) < 0.0) {
                     painted = r.flags.y;
                 }
                 let old = atomicMax(&Cells[idx], key);

@@ -64,14 +64,8 @@ fn vs_main(in: VoxelVertex) -> Varyings {
     out.tangent = vec4<f32>(tangent_xyz, in.tangent.w);
     out.color = in.color;
     out.uv0 = in.uv0.xy;
-    // render/geometry.py packs the voxel's own centre, in cluster space, into the
-    // uv1 and uv2 lanes of every corner of its box. Those eight corners share it, so
-    // what the rasterizer interpolates is a constant rather than a value that has to
-    // survive interpolation, and the fragment stage gets the point a face is measured
-    // from. It is turned with the box, so the fragment can compare it with world.
-    let center_world = Draw.transform * vec4<f32>(in.uv1.xyz, 1.0);
-    out.uv1 = center_world.xy;
-    out.uv2 = vec2<f32>(center_world.z, 0.0);
+    out.uv1 = in.uv1.xy;
+    out.uv2 = in.uv2.xy;
     out.uv3 = in.uv3.xy;
     out.clip = Frame.proj * Frame.view * world;
     return out;
@@ -84,51 +78,23 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
     let nm = textureSampleLevel(NormalMap, MapSampler, in.uv0, level);
     let eye = Frame.eye.xyz;
     let view_dir = normalize(in.world - eye);
-    // The surface a voxel fragment stands on is a box face, and a box face is the
-    // plane on which one cluster space coordinate is already at its limit. So the
-    // face under a fragment is the box axis along which the fragment sits furthest
-    // from its own centre, measured in that axis' own units, and its outward normal
-    // is that axis signed by the side the fragment lies on. Nothing here depends on
-    // vertex order: render/voxel.py numbers the eight corners so a face pins one
-    // axis, but @builtin(vertex_index) is not documented to be the index buffer
-    // value and the triples it yields were not constant across a face on this
-    // device, and a screen space derivative mixes the two pixel halves of a quad,
-    // which for a leaf a few pixels wide is a different plane per quad.
+    // Which normal a voxel of this cluster is lit by is decided by its own
+    // anisotropy byte, in shade_fragment(): the stored axis while the distribution
+    // is isotropic, and once it is degenerate the direction in the plane at right
+    // angles to that axis which faces this fragment's eye. The stored axis of a
+    // degenerate voxel is only a line through the surface, and the surface it lies
+    // in is what the channel has to show.
     //
-    // The compute backend reaches the same vector from the other direction: its slab
-    // test keeps the face a ray enters through, which is the same axis at the same
-    // side. One rule expressed in a rasterizer and in a ray is what leaves the two
-    // voxel backends one picture (NDF_ISOTROPIC in common.wgsl, section 5.3 of
-    // docs/FORMAT.md).
-    let model = Draw.transform;
-    let mx = model[0].xyz;
-    let my = model[1].xyz;
-    let mz = model[2].xyz;
-    let d = in.world - vec3<f32>(in.uv1.x, in.uv1.y, in.uv2.x);
-    // Divide by the squared column length because the coordinate of a world offset on
-    // a scaled axis is dot(v, column) / |column|^2, and the face is reached when that
-    // coordinate, in cluster units, hits the same half edge on every axis. The half
-    // edge is common to the three, so it drops out of the comparison.
-    let sx = dot(d, mx) / max(dot(mx, mx), 1.0e-12);
-    let sy = dot(d, my) / max(dot(my, my), 1.0e-12);
-    let sz = dot(d, mz) / max(dot(mz, mz), 1.0e-12);
-    let ux = mx / max(length(mx), 1.0e-6);
-    let uy = my / max(length(my), 1.0e-6);
-    let uz = mz / max(length(mz), 1.0e-6);
-    // The comparisons and their strictness mirror the argmax over the three slab
-    // entries in slab_hit(), so a fragment that sits exactly between two faces names
-    // the same one there and here.
-    let ax = abs(sx);
-    let ay = abs(sy);
-    let az = abs(sz);
-    var face = select(-ux, ux, sx > 0.0);
-    if (ay > ax) {
-        face = select(-uy, uy, sy > 0.0);
-    }
-    if (az > max(ax, ay)) {
-        face = select(-uz, uz, sz > 0.0);
-    }
-    let shaded = shade_fragment(in, Frame, Draw, Mat, bc, nm, view_dir, face);
+    // The rule before this one took the box axis most perpendicular to the stored
+    // axis, because over the whole canopy that measured twelve degrees closer to the
+    // mesh's own average normal than the box face did. It was wrong anyway, and the
+    // number was why it survived: a branch is degenerate from end to end and shares
+    // one stored axis, so one perpendicular axis made the whole branch a single
+    // colour where the mesh path paints it as a gradient. An average angle cannot
+    // see a field that does not vary, and the channel is a picture of a field. That
+    // is also why the view direction is a per fragment quantity here and not a per
+    // vertex one: the answer has to move across the box. See docs/CONTRACT.md 10.57.
+    let shaded = shade_fragment(in, Frame, Draw, Mat, bc, nm, view_dir);
     if (shaded.clipped) {
         discard;
     }

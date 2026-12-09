@@ -371,11 +371,6 @@ def pack_voxel_records(geo: Any) -> Tuple[np.ndarray, float]:
     block[:, 12:16] = colors
     for index, pairs in enumerate(uv_sets):
         block[:, 16 + index * 2:18 + index * 2] = pairs
-    # Mirrors the voxel branch of ``build_vertex_block``: the centre in the uv1 and
-    # uv2 lanes, which is where an expanded box corner carries it. The compute
-    # backend needs no copy of it (``Voxel.center`` is the same number) and reads
-    # none, so this only keeps the two buffers describing one voxel alike.
-    block[:, 18:21] = centers
     return np.ascontiguousarray(block), float(side)
 
 
@@ -457,17 +452,6 @@ def build_vertex_block(geo: Any) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]
         )
 
     block = pack_vertices(positions, normals, tangents, colors, uv_sets)
-    if getattr(geo, "kind", "mesh") == "voxel":
-        # A box face is the only surface a voxel has, and a fragment can only name
-        # it relative to the voxel centre, so the centre travels with the corners.
-        # Eight corners of one voxel share one centre, which makes the interpolant
-        # constant over a face and therefore exact; uv1.xyz holds it (the hardware
-        # layout gives each uv set a vec4 slot) because a voxel cluster carries no uv
-        # sets past uv0 and no channel can ask for a uv slot the geometry does not
-        # have (``channels.uv_channel_available`` counts sets, not buffer bytes).
-        # ``pack_voxel_records`` mirrors the packing so the two voxel backends read
-        # the same centre for the same voxel.
-        block[:, 20:23] = np.repeat(centers, 8, axis=0)
     return block, indices, meta
 
 

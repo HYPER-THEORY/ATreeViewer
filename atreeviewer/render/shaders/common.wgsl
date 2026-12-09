@@ -563,16 +563,57 @@ fn material_id_color(index: i32) -> vec3<f32> {
 }
 
 /// Anisotropy below this and the voxel's stored NDF axis is the surface normal;
-/// above it the axis lies in the surface plane and the box face is the better
-/// answer. Calibrated on asset A against the mesh normals the voxels were built
-/// from: bucketed, the axis averages 6.4 degrees of error below 0.10 and 19.9
-/// below 0.30, but 80.0 and 85.4 above 0.70, while a box face averages 31 to 32
-/// degrees in every bucket. See docs/FORMAT.md section 5.3.
-const NDF_ISOTROPIC: f32 = 0.30;
+/// above it the axis lies in the surface plane and something else has to say
+/// which way the surface faces. Calibrated on asset A against the area weighted
+/// mean of the mesh normals around each voxel -- the sum the builder reduced to
+/// make this axis, so the only target that answers the question -- and bucketed by
+/// decile of the byte: the axis averages 2 to 13 degrees below 0.21 and 80 to 89
+/// above, unsigned, and the jump happens between 0.106 and 0.212 with no bucket in
+/// between, which is why the crossover is where it is rather than at the
+/// alpha_clip default. The value itself barely matters: scoring the visible pixels
+/// against the mesh image at the same zoom gave 41.2 degrees at 0.30 and 41.8 at
+/// 0.21. Which rule sits above it matters enormously -- lighting every voxel by
+/// its stored axis moves that median to 75.1, and lighting every voxel by its box
+/// face, below the crossover as well, to 62.0. What matters is that the two cases
+/// are not the same question.
+/// Above the knee two rules were tried before the one below. The box axis most
+/// perpendicular to the stored axis measured twelve degrees closer to the mesh
+/// than the box face did -- 48 against 60 -- and was used for exactly that reason
+/// until it was looked at: a whole branch is degenerate and shares one stored
+/// axis, so one perpendicular axis paints the entire branch a single colour while
+/// the same branch drawn as a mesh is a gradient from green to cyan. Average angle
+/// is not what the channel is for. The box face under the fragment does vary
+/// across the surface and was tried next, but it measures 41.8 degrees from the
+/// mesh at the finest voxel level and 45.6 at the third, where the plane rule
+/// below measures 28.4 and 35.4. See docs/FORMAT.md section 5.3 and
+/// docs/CONTRACT.md 10.57.
+const NDF_ISOTROPIC: f32 = 0.21;
+
+/// The direction a degenerate voxel is lit by at this fragment: of the directions
+/// at right angles to the axis the voxel stores, the one that faces the eye. The
+/// stored axis lies in the surface plane there, so the plane perpendicular to it
+/// is the surface, and the eye can only be reached by a direction in it. view_dir
+/// runs from the eye into the scene, hence the negation.
+///
+/// The answer is a direction, not an axis, so it carries its own side and the turn
+/// in shade_fragment() has nothing left to decide; and it moves with the fragment
+/// rather than staying fixed over the voxel, which is what lets a degenerate
+/// branch read as the gradient the mesh path paints. It is undefined only where
+/// the eye looks straight down the stored axis, and there the surface is edge on
+/// and the axis itself is as good an answer as any.
+fn voxel_plane_axis(axis: vec3<f32>, view_dir: vec3<f32>) -> vec3<f32> {
+    let a = axis / max(length(axis), 1.0e-6);
+    let p = view_dir - a * dot(view_dir, a);
+    let q = length(p);
+    if (q < 1.0e-4) {
+        return a;
+    }
+    return -p / q;
+}
 
 fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
                   mat: Material, bc_sample: vec4<f32>, nm_sample: vec4<f32>,
-                  view_dir: vec3<f32>, face: vec3<f32>) -> Shaded {
+                  view_dir: vec3<f32>) -> Shaded {
     let model = mat_model(mat);
     let megaplant = model == MODEL_LEAVES || model == MODEL_TRUNK;
     let material_channel = is_material_channel(frame.channel);
@@ -619,16 +660,18 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     // A voxel whose distribution is close to isotropic stores an axis that really
     // is the surface normal, and the rules below are about that axis. A voxel whose
     // distribution is degenerate stores an axis that lies in the surface plane, so
-    // its own direction lights a stem along its length; there the caller hands in
-    // the face of the box under this fragment, which is a surface normal of the
-    // thing actually being drawn. The face arrives already signed toward the eye,
-    // because which of the two sides of a face is "out" is decided by which face is
-    // visible, not by a winding the expansion does not have.
-    if (axis && v.color.a >= NDF_ISOTROPIC && dot(face, face) > 0.25) {
-        normal = normalize(face);
+    // its own direction lights a stem along its length; there the plane the axis
+    // spans speaks instead, and the member of it that faces the eye is what the
+    // surface is made of there. See NDF_ISOTROPIC above for what was tried first
+    // and for the numbers that settled it.
+    //
+    // That direction is already turned toward this fragment's eye, so the turn
+    // below has nothing to change here; feeding it through anyway costs a dot and
+    // keeps the exemption in one place rather than in the order of two branches.
+    if (axis && v.color.a >= NDF_ISOTROPIC) {
+        normal = voxel_plane_axis(normal, view_dir);
         shading_normal = normal;
-        axis = false;
-    } else
+    }
     // view_dir runs from the eye into the scene, so a front facing normal has a
     // negative dot with it. Two sided means "turn the away facing ones around",
     // which is the opposite test: reading dot < 0 here flipped every normal that

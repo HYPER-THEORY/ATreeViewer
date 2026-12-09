@@ -42,7 +42,6 @@ from atreeviewer.render.geometry import (  # noqa: E402
     VOXEL_RECORD_SIZE,
     GeometryUploadError,
     RenderItem,
-    build_vertex_block,
     element_ranges,
     pack_draw_params,
     pack_voxel_records,
@@ -299,47 +298,14 @@ class VoxelComputeLogicTest(unittest.TestCase):
             np.allclose(extents, extents[:, :1], atol=1.0e-5),
             "the expanded boxes are not cubes of edge %s: %s" % (side, extents[:3]),
         )
-        # Attribute slots: what the vertex stages interpolate over a box face has to
-        # be the record value, because the expansion repeats it per corner.
+        # Attribute slots: what the vertex stages interpolate has to be the record
+        # value, because the expansion repeats it over the eight corners.
         self.assertTrue(np.allclose(records[:, 4:7], normals, atol=1.0e-6))
 
     def test_mesh_clusters_have_no_records(self):
         records, side = pack_voxel_records(_fake.cube_geometry(cluster=1))
         self.assertEqual(records.shape, (0, VOXEL_RECORD_FLOATS))
         self.assertEqual(side, 0.0)
-
-    def test_the_voxel_center_reaches_both_backends_in_their_own_slots(self):
-        """Both face rules read the centre of their own box, so both packers ship it.
-
-        ``voxel.wgsl`` measures a fragment against ``in.uv1.xyz`` of the expanded
-        corner and ``voxel_compute.wgsl`` splits a footprint's face colours by the slab
-        a ray enters, which needs the same number. The layouts differ: a hardware uv
-        slot is a vec4 (so the centre is floats 20..22) while a record packs uv pairs
-        as vec2 (so it is 18..20). Nothing else occupies either lane -- a voxel cluster
-        has no uv sets past uv0, which ``test_draws_uv1_and_uv2_return_0_for_a_mesh_and_a_voxel_cluster``
-        in ``test_render_channels`` is the control for.
-        """
-        geo = _fake.brick_voxel_geometry(
-            cluster=7, lod_error=0.12,
-            bricks=[((0.0, 0.0, 0.0), [(0, 0, 0), (1, 0, 0), (0, 1, 0)])],
-        )
-        centers = np.asarray(geo.positions, np.float32).reshape(-1, 3)
-        self.assertGreater(centers.shape[0], 1, "the fixture holds one voxel")
-        block, _indices, _meta = build_vertex_block(geo)
-        self.assertTrue(
-            np.array_equal(block[:, 20:23],
-                           np.repeat(centers, VERTS_PER_VOXEL, axis=0)),
-            "an expanded corner lost the centre its box face is measured from",
-        )
-        self.assertTrue(
-            np.all(block[:, 23] == 0.0) and np.all(block[:, 24:32] == 0.0),
-            "the centre ran past the uv1 slot into the lanes a uv channel would read",
-        )
-        records, _side = pack_voxel_records(geo)
-        self.assertTrue(
-            np.array_equal(records[:, 18:21], centers),
-            "a compute record lost the centre its face colours are picked with",
-        )
 
     def test_backend_table_stays_importable_without_a_device(self):
         """channels.voxel_backends() may not need wgpu, so it must not import it."""
@@ -762,32 +728,40 @@ class VoxelMaterialSplitTest(unittest.TestCase):
                 % (backend, covered, groups[0], groups[1], worst, share * 100.0)
             )
 
-    def test_real_asset_box_faces_agree_between_backends(self):
-        """On a shipped cluster the two backends split each voxel the same way.
+    def test_real_asset_degenerate_normals_agree_between_backends(self):
+        """On a shipped cluster the two backends light each voxel at the same angle.
 
         The deterministic case above can only prove equality where one voxel is one
-        color, because then nothing about how a pixel was resolved shows in the pixel.
-        A face lit voxel varies across its own footprint, so the order in which the two
-        rasterizers resolve coincident surfaces becomes visible: the compute pass
-        publishes with an atomic over a depth key, and for two touching boxes that key
-        is a tie whose winner is whichever lane lands first. Measured on this cluster,
-        a rerun of the compute pass alone moves a handful of pixels of a still frame,
-        which is the floor any cross backend comparison here has to sit above.
+        color, because then nothing about how a pixel was resolved shows in the pixel. A
+        degenerate voxel is lit by a direction that moves with the ray through it, so the
+        hardware path resolves it per fragment and the compute path once per footprint, at
+        its centre, and the order in which the two rasterizers resolve coincident surfaces
+        becomes visible as well: the compute pass publishes with an atomic over a depth
+        key, and for two touching boxes that key is a tie whose winner is whichever lane
+        lands first. Measured on this cluster, a rerun of the compute pass alone moves a
+        handful of pixels of a still frame, which is the floor any cross backend
+        comparison here has to sit above.
 
-        So this is an aggregate gate rather than a byte gate: the covered area agrees,
-        the pixels that differ stay inside the model's own seams, and the share of
-        pixels on each of the three face axes agrees. The byte level statement lives in
-        ``docs/CONTRACT.md``.
+        So this is an aggregate gate rather than a byte gate: the covered area agrees, and
+        the angle between the two directions at a covered pixel stays small. It is small
+        because this cluster is fitted to the frame, so a voxel is a few pixels wide and
+        the centre answer is the fragment answer to within the quantisation the channel
+        can show; ``test_a_degenerate_voxel_normal_is_shown_by_its_own_plane`` in
+        ``test_render_channels.py`` is the case where the two are deliberately far apart.
         """
         resource = _real_resource()
         renderer = _STATE["renderer"]
         geo = resource.geometry(REAL_VOXEL_CLUSTER)
         colors = np.asarray(geo.colors, np.float32).reshape(-1, 4)
-        degenerate = float(np.mean(colors[:, 3] >= 0.30))
+        degenerate = float(np.mean(colors[:, 3] >= 0.21))
         ident = np.eye(4, dtype=np.float32)
         uploaded = renderer.geometry_cache.upload(geo, ident)
         item = RenderItem(geo=uploaded, node=0, cluster=REAL_VOXEL_CLUSTER)
         camera = camera_util.fit_view(uploaded.bounds, float(WIDTH) / float(HEIGHT))[:3]
+        self.assertGreater(
+            degenerate, 0.05,
+            "no voxel of this cluster is degenerate, so nothing here tests that rule",
+        )
         for channel in ("vertex_normal", "world_normal"):
             frames = {}
             for backend in ("hardware", "compute"):
@@ -806,48 +780,32 @@ class VoxelMaterialSplitTest(unittest.TestCase):
                 "the two backends covered different pixels: %d and %d"
                 % (int(mask_a.sum()), int(mask_b.sum())),
             )
-            delta = np.abs(first[..., :3].astype(np.int32)
-                           - second[..., :3].astype(np.int32)).max(-1)
-            differs = overlap & (delta > 2)
-            shares_a = _face_shares(first, overlap)
-            shares_b = _face_shares(second, overlap)
+            a = _unit_normals(first[overlap])
+            b = _unit_normals(second[overlap])
+            delta = np.degrees(np.arccos(np.clip(np.einsum("ij,ij->i", a, b), -1.0, 1.0)))
             print(
-                "  real faces %s: degenerate=%.2f overlap=%d differing=%d (%.2f%%) "
-                "worst=%d LSB faces=%s vs %s"
-                % (channel, degenerate, int(overlap.sum()), int(differs.sum()),
-                   100.0 * differs.sum() / max(int(overlap.sum()), 1),
-                   int(delta[overlap].max()),
-                   ["%.3f" % s for s in shares_a],
-                   ["%.3f" % s for s in shares_b])
-            )
-            self.assertGreater(
-                degenerate, 0.05,
-                "no voxel of this cluster is degenerate, so nothing tests the face rule",
+                "  real degenerate %s: degenerate=%.2f overlap=%d delta med %.1f "
+                "p95 %.1f max %.1f"
+                % (channel, degenerate, int(overlap.sum()), float(np.median(delta)),
+                   float(np.percentile(delta, 95)), float(delta.max()))
             )
             self.assertLessEqual(
-                float(differs.sum()) / max(int(overlap.sum()), 1), 0.12,
-                "the backends disagree across whole faces, not at their seams",
+                float(np.median(delta)), 8.0,
+                "%s: half the pixels differ by more than a voxel's own quantisation"
+                % channel,
             )
-            for axis in range(3):
-                self.assertLessEqual(
-                    abs(shares_a[axis] - shares_b[axis]), 0.05,
-                    "face axis %d share %.3f versus %.3f at %s"
-                    % (axis, shares_a[axis], shares_b[axis], channel),
-                )
-            # The face rule has to be visible in the numbers, or the equality above is
-            # the old single color equality and proves nothing new.
-            self.assertGreater(
-                max(shares_a) - min(shares_a), 0.02,
-                "no voxel showed a second face: %s" % (shares_a,),
+            self.assertLessEqual(
+                float(np.percentile(delta, 95)), 25.0,
+                "%s: a twentieth of the pixels differ by %.1f degrees, which is a "
+                "different direction, not a different resolution of one"
+                % (channel, float(np.percentile(delta, 95))),
             )
 
 
-def _face_shares(pixels, mask):
-    """Share of the covered pixels whose displayed normal is longest on each axis."""
-    normal = (pixels[mask][:, :3].astype(np.float64) / 255.0 - 0.5) * 2.0
-    longest = np.argmax(np.abs(normal), axis=-1)
-    total = max(int(longest.size), 1)
-    return [int(np.count_nonzero(longest == k)) / float(total) for k in range(3)]
+def _unit_normals(rgb):
+    """Decode the ``n * 0.5 + 0.5`` of a normal channel to unit rows."""
+    normal = np.asarray(rgb, np.float64) / 255.0 * 2.0 - 1.0
+    return normal / np.maximum(np.linalg.norm(normal, axis=-1, keepdims=True), 1.0e-9)
 
 
 class VoxelSpaceRuleTest(unittest.TestCase):

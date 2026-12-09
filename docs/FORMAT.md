@@ -289,19 +289,28 @@ that is the channel the rule points at. See `docs/CONTRACT.md` 10.55.
 ### 5.3 The anisotropy byte picks which normal a voxel carries
 
 The same byte that section 5.2 refuses as opacity answers a second question: whether the record's axis
-is a normal at all. Calibrated against the mesh normals the voxels were built from (asset A, node 11
-cluster 1, 10693 voxels matched to the mesh vertices within 1.6 voxel widths), the stored axis averages
-6.4 degrees from the surface where `color.a` is below 0.30 and 80.0 degrees where it is at or above, while
-the axis of the box face standing for that voxel averages 31.6 degrees in both halves. So an isotropic
-distribution leaves a usable normal in the record and a degenerate one leaves an axis lying in the surface
-plane, and the byte says which case a record is -- which is the only statement about direction that a
-degenerate voxel record supports.
+is a normal at all. Bucketed by decile against the mesh normals the voxels were built from -- each voxel
+scored against the area weighted mean of the mesh normals around it, which is what the builder had in
+hand when it made the axis -- the stored axis averages 2 to 13 degrees from that target in the deciles
+below `color.a` 0.21 and 80 to 89 in those above, and the transition happens between 0.106 and 0.212 with
+no bucket in between. On asset A's node 11 that puts the crossover near 0.21, well below the 0.30 a coarse
+bucketing had suggested. So an isotropic distribution leaves a usable normal in the record and a
+degenerate one leaves an axis lying in the surface plane, and the byte says which case a record is.
 
-A viewer may therefore split on the byte, and this one does, at `NDF_ISOTROPIC` in
-`render/shaders/common.wgsl`: below it a voxel is shaded with its stored axis, turned toward the eye as
-section 5.1 requires, and at or above it with the face of the box that stands for it. Nothing in the
-format records that second normal; it belongs to the drawing the reader chooses. `docs/CONTRACT.md` 10.56
-measures what the split buys and what it leaves open.
+What a reader does with the degenerate half is its own choice, because nothing in the format records a
+second normal there. Scoring it against that same target is not even a well posed question: a thin sheet
+holds two sets of opposite mesh normals, they cancel in the area weighted mean, and what survives is a
+residual whose length as a fraction of the area folded into it -- its coherence -- is low exactly where the
+byte is high. The stored axis of a degenerate voxel measures 87 to 90 degrees from that residual, which is
+what a direction lying in the plane of a surface whose average normal points elsewhere looks like, but the
+comparison is against noise. So the second normal has to come from the drawing, not from the data.
+
+This viewer takes it from the eye. At or above `NDF_ISOTROPIC` in `render/shaders/common.wgsl` a voxel is
+lit by the direction in the plane at right angles to its stored axis that faces the eye: the axis spans
+the surface, and the eye can only be faced by a direction inside it. Below the crossover the record's axis
+is used, turned toward the eye as section 5.1 requires. `docs/CONTRACT.md` 10.57 measures that rule
+against the two it replaced, the box face under the fragment and one perpendicular axis per cluster, and
+10.56 records why a rule was needed at all.
 
 ## 6. Spaces: part versus assembly
 
