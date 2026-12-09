@@ -233,7 +233,10 @@ builder's encoder produces for an axis aligned normal.
 
 Colors normalize by 255. The alpha channel of a voxel color carries the NDF
 anisotropy or the coverage, not opacity, so the viewer's own opacity comes from
-the material editor instead.
+the material editor instead. That sentence is about the product, not about the
+reader's taste: a shader that multiplies the byte into alpha is reading it as
+opacity, and it discards the solid voxels whose distribution happens to be tight.
+See `docs/CONTRACT.md` 10.56 and section 5.1 below for what the byte does state.
 
 ### 5.1 A voxel normal is an axis, not a direction
 
@@ -259,16 +262,38 @@ turns a voxel normal toward the eye whatever the material's double sided flag
 says, in `shade_fragment()`, and carries that decision in the `axis_normal` slot
 of `DrawParams`.
 
-The **axis can be degenerate**. Where the distribution is close to isotropic the
-stored axis is not the surface normal at all, and the anisotropy byte predicts
-it: bucketed the same way, `color.a` below 0.10 averages 0.984 absolute dot
-product with 0.97 of its voxels above 0.9, while `color.a` above 0.85 averages
-0.129 with 0.008. That second group is about 0.45 of all voxels, and 0.129 is far
-under the 0.5 a random direction would average, so those axes lie systematically
-*in* the surface plane rather than at random. Nothing else in the record
-recovers their directions. They are the residual a voxel view of the normal
-channels keeps against a mesh view, which is a property of the asset and not of
-the reader.
+The **axis can be degenerate**, and the same byte that records the spread says
+so. `Builder/Cluster.cpp` 2153-2164 writes it from the two spreads
+`SGGX::FitIsotropic` returns:
+
+    a = 0.5 * X / Y        when X <= Y
+    a = 1 - 0.5 * Y / X    when X > Y
+
+which side of `0.5` the byte falls on selects the branch, and the branch states
+what the stored axis *is*. At or below `0.5` it is the dominant direction of the
+distribution, so it is the surface normal. Above `0.5` it is one of the
+directions that are not: an axis lying in the surface plane.
+
+Measured on asset A against the mesh normals the voxels were built from, node
+1979's finest cluster sorts on that line almost without error. `a <= 0.5` is 0.678
+of its voxels and averages 0.975 absolute dot with the surface, 0.010 of them
+under 0.5; `a > 0.5` is 0.322 and averages 0.094, 0.957 of them under 0.5. Across
+all 1230 voxel clusters of the asset, `a > 0.5` is 0.414 of all voxels. 0.094 is
+far under the 0.5 a random direction would average, so those axes lie
+systematically *in* the surface plane rather than at random. Nothing else in the
+record recovers their directions, and the byte cannot be read as a magnitude
+alone: it was never a confidence, it is a branch.
+
+A reader therefore has three options, not two. It can paint the axis as though it
+were a normal, which shows a tangent eighty five degrees off the surface it
+belongs to. It can hide those voxels, which deletes a third of the picture. Or it
+can state that the channel has no answer there, which is what
+`docs/CONTRACT.md` 10.56 rules: a voxel draw whose byte is above `0.5` shows the
+placeholder the tangent channel already uses for an asset with no tangents, in
+`vertex_normal` and `world_normal` and in nothing else. The residual a voxel view
+of those two channels keeps against a mesh view is then the disagreement among the
+voxels that do make a claim, which is a property of the asset and not of the
+reader, rather than a column of tangents.
 
 ## 6. Spaces: part versus assembly
 

@@ -569,9 +569,17 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     let megaplant = model == MODEL_LEAVES || model == MODEL_TRUNK;
     let material_channel = is_material_channel(frame.channel);
 
-    let vertex_alpha = select(1.0, v.color.a, draw.has_color > 0u);
+    // A voxel's color.a is not opacity. The builder overwrote it with the NDF
+    // anisotropy (or the coverage), see docs/FORMAT.md section 5, so the opacity
+    // of a voxel draw comes from the material alone. Reading the byte as opacity
+    // clipped the wrong half of every cluster: on node 1979 of asset A it left
+    // 5967 of 14025 voxel pixels standing in world_normal, and the survivors were
+    // biased towards the anisotropic voxels whose axis lies in the surface plane,
+    // which is why that channel disagreed with the mesh by 33 degrees while
+    // vertex_normal disagreed by 11.
+    let voxel_alpha = select(1.0, v.color.a, draw.has_color > 0u && draw.axis_normal == 0u);
     let map_alpha = select(1.0, bc_sample.a, mat_has_base_color_map(mat) > 0u);
-    var alpha = vertex_alpha * mat.base_color.a;
+    var alpha = voxel_alpha * mat.base_color.a;
     if (material_channel) {
         alpha *= map_alpha;
     }
@@ -614,20 +622,46 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     if ((two_sided > 0u || draw.axis_normal > 0u) && dot(normal, view_dir) > 0.0) {
         shading_normal = -normal;
     }
-    if (draw.axis_normal > 0u) {
-        // The turn is part of decoding the attribute, so the attribute channels,
-        // which show the stored value untouched for a mesh, show it here too.
+    // The same byte says whether the axis is a normal at all. The builder wrote
+    // a = 0.5 * X / Y when the leftover axis spreads at least as much as the
+    // isotropic pair it was reduced against and a = 1 - 0.5 * Y / X when it
+    // spreads less (Cluster.cpp 2161-2164 over SGGX.h FitIsotropic), so a <= 0.5
+    // marks the dominant direction of the distribution, which is the surface
+    // normal, and a > 0.5 marks one of the directions that are not: an axis lying
+    // in the surface plane, which sits near ninety degrees from the normal the
+    // mesh carries for the same patch whatever the sign. Measured on node 1979 of
+    // asset A against the mesh normals the voxels were built from, a <= 0.5
+    // averages 0.975 absolute dot product with 0.010 of its voxels under 0.5,
+    // while a > 0.5 averages 0.094 with 0.957 under 0.5. A normal channel that
+    // ignores that statement paints a tangent as a normal: 0.32 of the voxels of
+    // that node, including the whole trunk, which is the green column in the
+    // voxel frames against the blue one in the mesh. Those pixels get the same
+    // no data placeholder the tangent channel gives an asset with no tangents,
+    // because that is exactly what the record says they are.
+    let axis_is_tangent = draw.axis_normal > 0u && draw.has_color > 0u && v.color.a > 0.5;
+    if (draw.axis_normal > 0u || two_sided > 0u) {
+        // The attribute channels show the normal this surface presents to the
+        // camera rather than the bytes it was baked with, in exactly the two
+        // cases where the two differ for a reason the viewer cannot act on: a
+        // voxel, whose axis sign is solver noise, and a two sided material, whose
+        // back faces already shade as if turned. Anywhere else the stored sign is
+        // the only answer the channel can give, and a bad bake stays visible.
+        //
+        // Sharing the rule matters because the two representations are read
+        // against each other. On node 11 of asset A 0.24 of the mesh pixels sat
+        // in the opposite hemisphere from the same branch drawn as voxels, which
+        // put 25 to 31 degrees between the two vertex_normal frames while the
+        // world_normal frames, which do share the turn, sat 18 degrees apart.
         normal = shading_normal;
     }
 
     var out = vec4<f32>(1.0, 1.0, 1.0, alpha);
 
     if (frame.channel == CH_VERTEX_NORMAL) {
-        // The stored attribute, before the two sided turn: an asset whose normals
-        // point away from the camera has to read that way here, or the channel
-        // cannot tell a bad bake apart from a double sided material. A voxel draw
-        // is exempt: for it the turn above is the decode, not a display choice.
-        out = vec4<f32>(normal * 0.5 + 0.5, alpha);
+        // The normal as presented, after the turn of the block above: for a single
+        // sided draw nothing was turned, so this is still the stored attribute and
+        // an asset whose normals point away from the camera reads that way here.
+        out = vec4<f32>(select(normal * 0.5 + 0.5, vec3<f32>(0.5), axis_is_tangent), alpha);
     } else if (frame.channel == CH_VERTEX_TANGENT) {
         var tangent = v.tangent;
         if (draw.has_tangent == 0u) {
@@ -669,7 +703,7 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
             if (length(perturbed) < 1.0e-8) {
                 world = shading_normal;
             }
-            out = vec4<f32>(world * 0.5 + 0.5, alpha);
+            out = vec4<f32>(select(world * 0.5 + 0.5, vec3<f32>(0.5), axis_is_tangent), alpha);
         } else if (frame.channel == CH_ROUGHNESS) {
             out = vec4<f32>(vec3<f32>(surf.roughness), alpha);
         } else if (frame.channel == CH_METALLIC) {

@@ -2856,6 +2856,237 @@ class MaterialReadingTest(unittest.TestCase):
             render_plane("vertex_normal", background=True, items=[])
 
 
+class VoxelNormalByteTest(unittest.TestCase):
+    """What a voxel's colour byte is allowed to decide.
+
+    ``docs/FORMAT.md`` section 5 says the alpha of a voxel colour "carries the NDF
+    anisotropy or the coverage, not opacity", and section 5.1 says the same byte
+    also states whether the stored axis is the surface normal at all. The pipeline
+    honoured neither sentence. It multiplied the byte into alpha, so the alpha clip
+    threw away the voxels whose distribution happened to be tight -- the ordinary
+    flat leaf -- and it painted the axes that are tangents as though they were
+    normals. Either way the voxel representation of a part stopped matching the mesh
+    representation of that same part in the two normal channels, which is the report
+    this class gates.
+
+    The three cases are one per decision, and each keeps a control on the other
+    side of its rule: the byte stops being opacity without stopping opacity from
+    being opacity, the two normal channels meet without erasing the difference a
+    single sided draw is there to show, and the placeholder appears for a voxel
+    axis that is not a normal without appearing for a mesh or for a byte that is.
+    """
+
+    IDENT = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+
+    def setUp(self):
+        self._geometries = []
+        if not _runnable(None):
+            self.skipTest(_STATE.get("skip", "no device"))
+
+    def tearDown(self):
+        # The geometry cache keys on id(geo), which CPython recycles as soon as a
+        # fixture is dropped, so an entry left here would be handed to the next
+        # case's unrelated object.
+        self._geometries = []
+
+    def _voxel(self, byte, cluster, away_share=0):
+        """A voxel fixture whose colour alpha is ``byte`` on every voxel.
+
+        The rgb stays white because ``geometry`` only raises ``has_color`` when a
+        colour carries a non zero channel, and the byte rule is written to stay
+        silent for a draw that has no colours at all. ``away_share`` of the axes
+        are negated, which is the shape a solver produces: an axis, not a direction.
+        """
+        geo = _fake.brick_voxel_geometry(cluster=cluster, lod_error=0.12)
+        geo.colors[:, 3] = np.float32(byte)
+        count = int(geo.normals.shape[0] * away_share)
+        if count:
+            geo.normals[:count, 2] = -1.0
+        self._geometries.append(geo)
+        return geo
+
+    def _mesh(self, sign, cluster, byte=None):
+        """A plane whose stored normal is ``sign`` along Z, optionally coloured."""
+        aspect = float(WIDTH) / float(HEIGHT)
+        geo = _fake.uv_plane_geometry(cluster=cluster, half_x=aspect, half_y=1.0)
+        geo.normals[:, 2] = np.float32(sign)
+        if byte is not None:
+            geo.colors = np.ones((geo.vertex_count, 4), np.float32)
+            geo.colors[:, 3] = np.float32(byte)
+        self._geometries.append(geo)
+        return geo
+
+    def _frame(self, channel, geo, camera, materials=None, alpha_clip=None):
+        item = RenderItem(
+            geo=_STATE["renderer"].geometry_cache.upload(geo, self.IDENT),
+            node=int(geo.cluster),
+            cluster=int(geo.cluster),
+        )
+        return render_plane(
+            channel,
+            background=False,
+            items=[item],
+            camera=camera,
+            materials=materials if materials is not None else _material_row(),
+            alpha_clip=alpha_clip,
+        )
+
+    @staticmethod
+    def _painted(frame):
+        return int(np.count_nonzero(frame[..., 3] > 0))
+
+    def test_voxel_colour_byte_is_not_opacity(self):
+        """A tight distribution must not clip a voxel out of a material channel.
+
+        The byte measures the spread of a normal distribution function, so it runs
+        over the whole interval while the voxels it describes are exactly as solid
+        as any others. Multiplying it into alpha let a threshold that was never
+        about them decide whether they were drawn: on node 1979 of asset A the
+        finest voxel level lost 0.57 of its pixels that way in ``world_normal`` and
+        kept ``vertex_normal`` whole, because the attribute channels are exempt from
+        the clip. That asymmetry is the whole of why the two channels of one voxel
+        branch looked like two different branches.
+        """
+        camera = _STATE["voxel_camera"]
+        counts = {}
+        for byte in (0.02, 0.25, 0.5, 0.9, 1.0):
+            counts[byte] = self._painted(
+                self._frame("world_normal", self._voxel(byte, 41), camera)
+            )
+        self.assertGreater(
+            counts[1.0], 2000, "the voxel drew nothing, so nothing was compared"
+        )
+        for byte in sorted(counts):
+            self.assertEqual(
+                counts[byte], counts[1.0],
+                "a byte of %s painted %d pixels against %d for a byte of 1.0, so the "
+                "spread of the distribution is still being read as opacity"
+                % (byte, counts[byte], counts[1.0]),
+            )
+        # Removing the byte from the product is not the same as removing the
+        # product: the material's own opacity still has to clear the threshold.
+        translucent = _material_row(base_color=(0.3, 0.6, 0.9, 0.2))
+        self.assertEqual(
+            self._painted(
+                self._frame("world_normal", self._voxel(1.0, 42), camera,
+                            materials=translucent)
+            ),
+            0,
+            "a voxel with a translucent material stopped being clipped at all",
+        )
+        # And the exemption is the voxel's, not a general distrust of vertex alpha.
+        mesh_byte = self._mesh(1.0, 43, byte=0.25)
+        self.assertEqual(
+            self._painted(self._frame("world_normal", mesh_byte,
+                                      _STATE["plane_camera"])),
+            0,
+            "a mesh's vertex alpha stopped clipping, so the rule was applied to "
+            "every draw instead of to the one kind of record that is not opacity",
+        )
+
+    def test_the_two_normal_channels_agree_without_a_normal_map(self):
+        """One surface, one camera, one answer whichever channel is asked for.
+
+        ``vertex_normal`` shows the attribute and ``world_normal`` shows the frame
+        the material shades against, so the two only part company when a normal map
+        bends one of them. Without a map they are the same direction, and a viewer
+        that puts colour between them is showing an artefact of its own decode. Two
+        artefacts did that here: the clip above, which made the two channels cover
+        different pixels, and a sign rule that turned a voxel axis toward the eye but
+        left a mesh attribute alone, so 0.24 of the mesh pixels of node 11 sat in the
+        opposite hemisphere from the same branch drawn as voxels.
+
+        The single sided mesh rows are the control. That pair has to stay
+        interchangeable for a reason other than being turned: neither is turned, so
+        this case cannot be satisfied by making every draw two sided.
+        """
+        cases = [
+            ("mesh facing the eye, single sided", self._mesh(1.0, 44),
+             _STATE["plane_camera"], None),
+            ("mesh facing away, single sided", self._mesh(-1.0, 45),
+             _STATE["plane_camera"], None),
+            ("mesh facing away, two sided", self._mesh(-1.0, 46),
+             _STATE["plane_camera"], _fake.material_table(count=1, two_sided=True)),
+            ("voxel axes, half written backwards", self._voxel(0.25, 47, away_share=0.6),
+             _STATE["voxel_camera"], None),
+            ("voxel axes the byte calls tangents", self._voxel(0.75, 48),
+             _STATE["voxel_camera"], None),
+        ]
+        for label, geo, camera, materials in cases:
+            stored = self._frame("vertex_normal", geo, camera, materials=materials)
+            shaded = self._frame("world_normal", geo, camera, materials=materials)
+            mask = stored[..., 3] > 0
+            self.assertGreater(
+                int(mask.sum()), 2000, "%s: nothing was drawn" % label
+            )
+            self.assertEqual(
+                self._painted(shaded), int(mask.sum()),
+                "%s: the two normal channels cover different pixels, so one of them "
+                "is being clipped by something the other is not" % label,
+            )
+            delta = np.abs(
+                stored[..., :3].astype(np.int16) - shaded[..., :3].astype(np.int16)
+            )
+            self.assertLessEqual(
+                int(delta[mask].max()), 1,
+                "%s: vertex_normal and world_normal differ by %d LSB"
+                % (label, int(delta[mask].max())),
+            )
+
+    def test_degenerate_voxel_axis_paints_the_no_data_placeholder(self):
+        """An axis that is not a normal has no normal to show, and says so.
+
+        ``Builder/Cluster.cpp`` writes the byte as ``0.5 * X / Y`` when the leftover
+        axis spreads at least as much as the isotropic pair it was reduced against,
+        and ``1 - 0.5 * Y / X`` when it spreads less, so a byte above 0.5 is the
+        builder stating that the stored axis is one of the directions that are *not*
+        the dominant one: it lies in the surface plane. Measured against the mesh
+        normals the voxels were built from, that group averages 0.094 absolute dot
+        product -- eighty five degrees off the surface -- and it is 0.32 of the
+        voxels of node 1979 of asset A, the whole trunk among them. Painting it as a
+        normal is what put a green column in the voxel frames where the mesh frames
+        have a blue one.
+
+        The record holds nothing that recovers the direction, so the honest answer is
+        the placeholder the tangent channel already uses for an asset with no
+        tangents. What this case must not let happen is the byte becoming a general
+        mute button: a mesh colour alpha is not a statement about axes, and a voxel
+        byte at or below the threshold still has a normal to show.
+        """
+        camera = _STATE["voxel_camera"]
+        placeholder = self._voxel(0.75, 51)
+        real = self._voxel(0.25, 52)
+        for channel in ("vertex_normal", "world_normal"):
+            frame = self._frame(channel, placeholder, camera)
+            mask = frame[..., 3] > 0
+            self.assertGreater(int(mask.sum()), 2000, "%s drew nothing" % channel)
+            flat = frame[..., :3][mask].astype(np.int16)
+            self.assertLessEqual(
+                int(np.abs(flat - 128).max()), 1,
+                "%s painted a tangent axis as a direction: %s"
+                % (channel, np.unique(flat, axis=0)[:4].tolist()),
+            )
+            shown = self._frame(channel, real, camera)
+            self.assertGreater(
+                int((shown[..., 2] > 200)[shown[..., 3] > 0].mean()), 0.9,
+                "%s greyed out a byte that says the axis is the normal" % channel,
+            )
+        # The threshold is a statement about the axis, not about the voxel: the same
+        # draw still carries its colour in a channel that is not about normals.
+        coloured = self._frame("base_color", placeholder, camera)
+        self.assertGreater(
+            int(np.abs(coloured[..., :3][coloured[..., 3] > 0].astype(np.int16)
+                       - 128).max()), 20,
+            "the placeholder leaked into a channel that has a real answer",
+        )
+        mesh_byte = self._frame("vertex_normal", self._mesh(1.0, 53, byte=0.9),
+                                _STATE["plane_camera"])
+        self.assertGreater(
+            int((mesh_byte[..., 2] > 200)[mesh_byte[..., 3] > 0].mean()), 0.9,
+            "a mesh colour alpha was read as an anisotropy byte",
+        )
+
+
 class _RecordingQueue:
     """Forwards to the real queue and counts frame uniform uploads.
 

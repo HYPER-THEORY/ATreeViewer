@@ -3818,7 +3818,10 @@ test does not care how it is carried.
 voxels carry a degenerate NDF axis that lies systematically *in* the surface plane -- their
 anisotropy byte averages 0.129 absolute dot against the surface, far under the 0.5 a random direction
 would average -- and no byte in the record recovers their normal, so a voxel view of the normal
-channels keeps that gap against a mesh view for as long as `voxel_ndf` is on.  Also not claimed:
+channels keeps that gap against a mesh view for as long as `voxel_ndf` is on.  **This paragraph moved
+in 10.56**: the byte is a branch and not a magnitude, the line is 0.5 rather than 0.85, the share is
+0.41 of all voxels of asset A rather than 0.45 at 0.85, and the group is now shown as no data instead
+of being kept as a gap a reader has to average through.  Also not claimed:
 `axis_normal` is set from `geo.is_voxel` rather than read from `voxel_ndf`.  An asset built with the
 setting off stores the interpolated mesh normal, for which the forced turn is wrong in the attribute
 channels; the flag stays unconditional because every shipped asset has the setting on and honouring
@@ -3964,3 +3967,127 @@ tool's still has it.  The popup drains are bounded at 400 ms, so a Qt that keeps
 alive past `hide()` now costs the full bound instead of a flat 80 ms -- slower, not wrong.  And the
 re-archived baselines are this machine's device pixel ratio, exactly as 10.52 said: they compare
 against runs taken here, not against a laptop at 1.0.
+
+
+## 10.56 The anisotropy byte is not opacity, and it is not always a normal either
+
+**The report.**  "The Vertex Normal of the mesh representation and the Vertex Normal of the voxel
+representation do not match at all, and World Normal does not match either."  10.54 ruled on the
+second half of that sentence and closed part of the first, and the picture on this tree still did not
+agree, so the report was re-measured rather than re-argued.  Asset A, node 1979, camera focused on
+that node's own box at 800x600, every representation of the node drawn alone, one channel at a time.
+Two numbers per row: the angle between the mean foreground direction of the mesh frame and of a voxel
+frame, and the histogram of the angle measured at each pixel both representations paint.
+
+| channel | voxel pixels of 13651 to 14025 | mean direction angle | per pixel median | within 20 degrees |
+| --- | --- | --- | --- | --- |
+| `vertex_normal` before | all of them | 5.7 to 11.2 deg | 21.5 to 56.0 deg | 0.332 to 0.496 |
+| `world_normal` before | 5967 to 7658 | 29.4 to 37.1 deg | 82.9 to 87.9 deg | 0.031 to 0.048 |
+| `vertex_normal` after | all of them | 1.6 to 6.8 deg | 5.4 to 16.9 deg | 0.558 to 0.814 |
+| `world_normal` after | all of them | 1.6 to 6.8 deg | 5.4 to 16.9 deg | 0.558 to 0.814 |
+
+The two rows of "after" are not similar, they are identical: the same pixel count, the same mean RGB
+to the third decimal, the same histogram, for all five voxel levels.  That is the shape of the answer
+this ruling records, and it took three separate decisions to reach it.
+
+**The first was in the alpha, and it was already written down.**  `docs/FORMAT.md` section 5 says the
+alpha of a voxel colour "carries the NDF anisotropy or the coverage, not opacity".  `shade_fragment()`
+multiplied it into alpha anyway, in the one term shared by every draw kind:
+
+    let vertex_alpha = select(1.0, v.color.a, draw.has_color > 0u);
+
+For a mesh that is the documented reading of a vertex colour.  For a voxel it is a discard decision
+made by the spread of a normal distribution, and the frame threshold is 0.333, so every voxel whose
+distribution was *tight* -- a flat leaf, the most ordinary thing in the asset -- was thrown out of
+every material channel.  `vertex_normal` is an attribute channel and is exempt from the clip, which is
+why the two channels of one voxel disagreed with each other before they disagreed with the mesh:
+5967 of 14025 pixels survived into `world_normal` on the finest level, and the survivors were the
+anisotropic ones, biased towards the axes that lie in the surface plane.  That selection is the whole
+of the 87 degree median in the row above.  The term now reads
+`draw.has_color > 0u && draw.axis_normal == 0u`, so the exemption follows the record type and not the
+channel.
+
+**The second was a sign rule that applied to one representation and not the other.**  10.54 turned
+voxel axes toward the eye and deliberately left mesh attributes alone, and the asymmetry that left
+behind was invisible in the ruling's own measurement because that measurement compared a voxel against
+itself.  This node's material is double sided, so its back faces already shade as if turned while
+`vertex_normal` went on showing the bytes: 0.181 of the mesh frame's foreground faced away from the
+camera in the stored answer and none of the voxel frame did.  A person reading the two representations
+against each other sees exactly that as "the colours do not match" -- a coherent band of every leaf
+rendered in the opposite hemisphere, cyan where the other picture has yellow.  The attribute channels
+now apply the same turn the shading path applies wherever the turn is not a display choice: for a
+voxel, because the sign is solver noise, and for a double sided material, because the back face is
+already being shaded that way.  A single sided mesh keeps showing the stored sign, which is the one
+thing 10.54 insisted that channel is for, and the gate keeps that row: the away facing normal of a
+single sided bake still reads away, in both channels, identically.
+
+**The third was the residual, and it is not a residual of the same kind.**  10.54 recorded that about
+0.45 of voxels carry an axis that is not the surface normal, bucketed the byte at 0.85, and closed
+with "nothing else in the record recovers their directions".  The last clause stands.  The bucket was
+wrong, and reading the byte as a magnitude is what made the group look like a soft tail rather than
+like a statement.  `Builder/Cluster.cpp` 2153-2164 writes
+
+    a = 0.5 * X / Y        when X <= Y
+    a = 1 - 0.5 * Y / X    when X > Y
+
+so the byte's *side of 0.5* selects the branch that was taken, and the branch says what the stored
+axis is: at or below 0.5 it is the dominant direction of the distribution, above it the leftover axis
+is one of the directions that are not, an axis lying in the surface plane.  Measured against the mesh
+normals the voxels were built from, on the 12279 voxels of this node's finest cluster, that line sorts
+the population almost without error: `a <= 0.5` is 0.678 of them and averages 0.975 absolute dot with
+the surface, 0.010 of them under 0.5; `a > 0.5` is 0.322 and averages 0.094, 0.957 of them under 0.5.
+Across all 1230 voxel clusters of asset A, `a > 0.5` is 0.414 of 1.57M voxels.  0.094 is not a noisy
+normal, it is eighty five degrees off one, and the trunk of this node is entirely in that group.
+
+Painting a tangent as a normal is a wrong answer with a confident colour, and hiding those voxels
+deletes a third of the picture to say something about normals that the reader cannot check.  The
+placeholder is the third option and the honest one: a voxel draw whose byte is above 0.5 writes the
+same `vec3(0.5)` the tangent channel writes for an asset with no tangents, in `vertex_normal` and
+`world_normal` and in no other channel.  It is 0.252 to 0.293 of the pixels the two representations
+share on this node, reported by the measurement as `nodata` and excluded from the histogram above,
+because a pixel that makes no claim is not a disagreement.  What remains in the tail is the
+disagreement among the voxels that do claim one: 0.558 to 0.814 within 20 degrees, with a p90 of 68 to
+97 degrees that is the box shell standing in front of the surface it approximates rather than a
+direction read wrongly.
+
+**The gate.**  `tests/test_render_channels.py` `VoxelNormalByteTest`, three cases, one per decision.
+`test_voxel_colour_byte_is_not_opacity` sweeps the byte over 0.02, 0.25, 0.5, 0.9 and 1.0 and requires
+the painted pixel count of `world_normal` to be the same for all five, then keeps two controls: a voxel
+whose *material* is translucent is still clipped, and a *mesh* whose vertex alpha is 0.25 is still
+clipped, so the exemption is the record's and not a general distrust of alpha.
+`test_the_two_normal_channels_agree_without_a_normal_map` requires the two channels to be the same
+picture, to the pixel and to one LSB, for five shapes -- a single sided mesh facing the eye, a single
+sided mesh facing away, a double sided mesh facing away, a voxel whose axes are half written backwards,
+and a voxel whose byte calls them tangents -- which is the pair the report was about, and it cannot be
+satisfied by making everything double sided because the single sided rows have to stay unturned
+together.  `test_degenerate_voxel_axis_paints_the_no_data_placeholder` requires the grey in both normal
+channels for a byte of 0.75, the real direction for a byte of 0.25, no grey in `base_color` for the
+same draw, and no grey for a mesh whose colour alpha is 0.9.  Each case was run against the shader at
+`HEAD` and fails there on its own assertion, with the message that names its own defect: "a byte of
+0.02 painted 0 pixels against 5978", "mesh facing away, two sided: vertex_normal and world_normal
+differ by 255 LSB", "vertex_normal painted a tangent axis as a direction: [[127, 127, 255]]".
+`_fake.brick_voxel_geometry` now authors 0.25 in that byte, because the fixture writes real directions
+and a byte that contradicts them would make every synthetic voxel frame grey.
+
+**Evidence.**  `tools/_nvab.py` renders every representation of one node in both normal channels and
+prints the table above beside the share of each frame whose displayed normal faces away from the eye,
+rebuilding the per pixel view direction from the same matrices the frame used.  `tools/_nvdata.py`
+sorts the stored axes against the mesh normals they were built from on the CPU and prints the byte
+split.  Both produced the numbers here and both are kept so the next person can re-run them.
+`tests/selftest.py` passes with all three decisions in: 994 cases, exit 0, 49.18 s of the 60 s
+ceiling.  The two cases 10.54 added are in the full tier and were run directly, and they pass -- the
+mesh row of the first and the slot row of the second are the controls this ruling had to keep.
+
+**Not claimed.**  The 0.5 threshold is read under `axis_normal`, which `renderer.py` sets from
+`geo.is_voxel` and not from the `voxel_ndf` header field; 10.54 recorded that assumption and this
+ruling inherits it, so an asset built with the NDF off would have its interpolated mesh normals
+turned, tested against a byte that carries no meaning for them, and greyed.  The byte is also
+documented as possibly carrying *coverage* rather than anisotropy, and the two are indistinguishable
+in the record: a voxel whose coverage is 0.6 is now read as a tangent and greyed.  No shipped asset is
+built that way, `Builder/Cluster.cpp` writes coverage to `Color.B` and not to `Color.A`, and the
+material editor still owns opacity, so the reading follows the builder this repo actually mirrors --
+but it is a reading of one branch of one sentence in FORMAT.md, and a builder that put coverage in
+`Color.A` would break it silently.  The grey is also not a claim that the direction is unknowable in
+principle: the brick's neighbours and the exposure axes carry information a solver could use, and this
+viewer does not solve.  And the p90 of 68 to 97 degrees among the claiming pixels is not closed here
+either; it is the box shell, and 10.54 already declined the per face normal that would fix it.
