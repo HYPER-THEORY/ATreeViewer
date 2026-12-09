@@ -2943,6 +2943,129 @@ class MaterialReadingTest(unittest.TestCase):
             "draw as an opaque one",
         )
 
+    def test_a_degenerate_voxel_axis_prints_a_normal_across_it(self):
+        """Where the distribution was isotropic the axis is a tangent, so the eye names
+        the normal out of the plane perpendicular to it.
+
+        ``docs/CONTRACT.md`` 10.57 and ``docs/FORMAT.md`` section 5.1: the builder
+        stores the leftover eigenvector of the voxel's normal distribution, and for a
+        curved patch that leftover runs along the surface rather than off it. Measured
+        against the mesh the voxels were sampled from, the agreement collapses with the
+        anisotropy byte: below 0.1 the stored axis is 3.0 degrees from the true normal,
+        above 0.9 it is 71.9 degrees from it, and 0.29 of asset A's ground truth voxels
+        sit in that upper band. Bark is the band -- at the fine LODs 0.705 of its
+        voxels carry ``color.a >= 0.85``, against 0.141 of foliage -- which is why a
+        twig drew as one flat hue: the 19 bark voxels of one straight run out of
+        cluster 18 printed normals averaging 26 degrees from the run's own direction,
+        0 percent of the pixels surface like. With the rule the same pixels average 79
+        degrees and 100 percent are surface like, identically on both voxel backends.
+        The control rows are the point: an axis that still carries a normal (low
+        anisotropy), a coverage asset (``voxel_ndf`` off) and a mesh must all keep the
+        vector they were given, because guessing where nothing is stored is wrong
+        wherever something was.
+        """
+        renderer = _STATE["renderer"]
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        keep = []
+
+        def twig(anisotropy, ndf):
+            vox = _fake.brick_voxel_geometry(cluster=12, lod_error=0.12)
+            vox.normals[:, 2] = 1.0
+            vox.colors[:, 3] = anisotropy
+            vox.voxel_ndf = ndf
+            keep.append(vox)
+            return RenderItem(
+                geo=renderer.geometry_cache.upload(vox, ident), node=12, cluster=12
+            )
+
+        centre = np.asarray(_STATE["voxels"].positions, np.float64).mean(0)
+        direction = np.array([0.65, 0.45, 0.62], np.float64)
+        direction /= float(np.linalg.norm(direction))
+        eye = centre + direction * 1.5
+        camera = (
+            camera_util.look_at(eye.astype(np.float32), centre.astype(np.float32)),
+            camera_util.perspective(50.0, float(WIDTH) / float(HEIGHT), 0.05, 20.0),
+            eye.astype(np.float32),
+        )
+        # The answer the rule has to produce for this camera: the stored axis is +Z, so
+        # the normal is the eye direction with its +Z part taken out.
+        wanted = direction - np.array([0.0, 0.0, 1.0]) * direction[2]
+        wanted /= float(np.linalg.norm(wanted))
+
+        def median_normal(item, channel="vertex_normal"):
+            frame = render_plane(
+                channel, background=False, camera=camera,
+                materials=_fake.material_table(count=1, two_sided=True),
+                items=[item],
+            )
+            mask = frame[..., 3] > 0
+            self.assertGreater(int(mask.sum()), 2000, "the twig stopped drawing")
+            n = np.median(frame[..., :3].astype(np.float64)[mask], axis=0) / 255.0
+            v = (n - 0.5) * 2.0
+            return v / max(float(np.linalg.norm(v)), 1e-9)
+
+        def degrees(a, b):
+            return math.degrees(math.acos(max(-1.0, min(1.0, float(np.dot(a, b))))))
+
+        axis = np.array([0.0, 0.0, 1.0])
+        tangent = median_normal(twig(1.0, 1))
+        print("degenerate axis: %.1f deg from the wanted normal, %.1f deg from the axis"
+              % (degrees(tangent, wanted), degrees(tangent, axis)))
+        self.assertLess(
+            degrees(tangent, wanted), 12.0,
+            "the isotropic voxel did not print the eye chosen member of the plane "
+            "across its axis",
+        )
+        self.assertGreater(
+            degrees(tangent, axis), 75.0,
+            "the printed normal kept a piece of the axis it is supposed to be across",
+        )
+        for channel in ("vertex_normal", "world_normal"):
+            self.assertLess(
+                degrees(median_normal(twig(1.0, 1), channel), wanted), 12.0,
+                "%s disagreed with the ruling on the same pixels" % channel,
+            )
+
+        stored = median_normal(twig(0.0, 1))
+        self.assertLess(
+            degrees(stored, axis), 5.0,
+            "an anisotropic axis still carries the normal and was rewritten anyway",
+        )
+        coverage = median_normal(twig(1.0, 0))
+        self.assertLess(
+            degrees(coverage, axis), 5.0,
+            "a coverage asset had its A lane read as anisotropy, so normals were "
+            "invented where the builder stored them",
+        )
+
+        mesh = _fake.uv_plane_geometry(
+            cluster=10, half_x=float(WIDTH) / float(HEIGHT), half_y=1.0
+        )
+        mesh.colors[:, 3] = 1.0
+        keep.append(mesh)
+        mesh_item = RenderItem(
+            geo=renderer.geometry_cache.upload(mesh, ident), node=10, cluster=10
+        )
+        mesh_normal = median_normal(mesh_item)
+        self.assertLess(
+            degrees(mesh_normal, axis), 5.0,
+            "the rule reached a mesh draw, whose vertex alpha is an opacity and whose "
+            "normal is its own",
+        )
+
+        both = {}
+        was = renderer.voxel_backend()
+        for backend in ("hardware", "compute"):
+            renderer.set_voxel_backend(backend)
+            try:
+                both[backend] = median_normal(twig(1.0, 1))
+            finally:
+                renderer.set_voxel_backend(was)
+        self.assertLess(
+            degrees(both["hardware"], both["compute"]), 5.0,
+            "the two voxel backends answer the same record differently",
+        )
+
     def test_renderer_two_sided_default_reaches_a_silent_material(self):
         renderer = _STATE["renderer"]
         aspect = float(WIDTH) / float(HEIGHT)

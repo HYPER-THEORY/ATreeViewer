@@ -4087,3 +4087,87 @@ there ever classified as mixed.  Closing it means a per pixel facing test in the
 compute rasterizer's own work and not this one.  And no measurement here isolated a cluster whose material is
 *only* single sided: `Tileable_Material` is the second material of a two material part, so the single sided
 half of the rule rests on the culling argument plus the fixture control rows rather than on a real trunk.
+
+## 10.57 A leftover eigenvector is a tangent, so where the distribution was isotropic the eye names the normal out of the plane
+
+**The report.**  10.56 made the leaves agree and the branches still do not agree with anything.
+
+**What the picture said.**  A twig prints one flat colour.  Cut the bark voxels of one straight run out of
+cluster 18 of asset A -- 19 of them, the run whose stored axes agree with its own direction to 0.891 mean
+absolute dot -- rebuild them as a record of their own and draw them alone on `vertex_normal`: of the 28870
+foreground pixels 0.000 are perpendicular to that direction, 0.233 sit within 20 degrees of running along it,
+and the mean angle to it is 26.2 degrees.  The twig is one hue because every voxel in it shares one direction,
+and that direction is the direction of the twig.  It is not a corner of the asset: at the fine LODs 0.705 of
+bark voxels carry `color.a >= 0.85` against 0.141 of foliage voxels, and the bark lane averages 0.852 over
+214570 voxels.  Bark is the band.
+
+A local stick fitted over bark in general is not the measurement to trust, and it is worth saying why this
+entry does not lean on one.  A ball six voxel widths across a thin twig wraps most of the way round it, so its
+principal direction reports the circumference as readily as the length: sampled over the fine clusters, 3225
+such neighbourhoods answer 0.543 mean absolute dot and 0.201 within 32 degrees, which proves nothing either way.
+The claim rests on the mesh ground truth below, which needs no fitting at all.
+
+**The cause, from the builder's side.**  `SGGX::fitIsotropic` reduces the voxel's second moment tensor to its
+most isotropic eigen pair and `voxelsToVertices` stores the leftover.  Over a leaf card the pair is the two
+directions the patch is flat in and the leftover is the face normal.  Over a cylinder the normals spread around
+a cone, the equal eigenvalues are the two directions *across* the stick and the leftover is the stick itself,
+which is what `docs/FORMAT.md` section 5.1 measures as 0.129 mean absolute dot with the true normal above 0.85.
+10.56 called that group "the residual a voxel view of the normal channels keeps against a mesh view, which is a
+property of the asset and not of the reader" and stopped there.  It is the asset's property and the reader's
+problem: the byte already says the axis is not a normal, and a reader that prints it as one is drawing a tangent
+and calling it a surface.
+
+**The rule.**  One block inside `shade_fragment()`, after the 10.54 facing turn and before the 10.56
+write back: when the draw is an axis draw, its colour lane says anisotropy, and `color.a >= 0.85`, the normal is
+the member of the plane perpendicular to the axis that faces the eye, `normalize(eye_dir - axis * dot(axis,
+eye_dir))`, and where the eye looks straight down the axis so that member does not exist the turned axis is
+kept.  Three sentences keep the rest of the format honest.  *An axis that still means something is not
+touched*: below the band the stored vector wins by 3.0 degrees against 88.1, so the byte is the only thing that
+moves the normal and no geometric guess is.  *A coverage asset is never reinterpreted*: the band applies only
+when `DrawParams.color_a_data` says the lane holds anisotropy, which comes from the header's `voxel_ndf` bit
+rather than from the numbers themselves, because an asset that stores coverage has high bytes for a different
+reason and its normals are real.  *A mesh keeps its own normal*: the block hangs on `axis_normal`, which only a
+voxel draw sets, and a part's vertex alpha stays an opacity.
+
+**Where the door is.**  `shade_fragment()` again, and one block covers all three shaders because every shader
+file is prefixed with `common.wgsl` at load time.  The rule needs the direction from the surface back to the
+eye, which the mesh and the hardware voxel shaders have as `-view_dir` but the compute shader does not: it hands
+`shade_fragment()` a synthetic `probe` whose sign already carries the facing turn, so reading the eye out of
+that would take the turn twice.  `shade_fragment()` therefore gained an eighth parameter, `eye_dir`, and
+`voxel_compute.wgsl` computes it in `setup_voxel` from `Frame.eye` and the model placed centre.  No new
+`DrawParams` lane was needed: slot 31 became a three value code -- `A_DATA_OPACITY`, `A_DATA_COVERAGE`,
+`A_DATA_ANISOTROPY`, mirrored by `COLOR_A_*` in `render/geometry.py` -- because a 33rd lane overflows the 128
+byte storage binding exactly the way 10.56 recorded.  The bit travels `header.voxel_ndf` into
+`Geometry.voxel_ndf`, from there into `GpuGeometry.voxel_ndf` at upload, and from there into the pack; the
+decoder had parsed the header field since the beginning and nothing had ever read it.
+
+**Evidence.**  The 19 voxel run: mean angle to its own direction 26.2 degrees falling to 79.2, pixels that read
+as a surface normal of the stick 0.000 rising to 1.000, identical on the hardware and compute backends (28870
+pixels each) and identical on `vertex_normal` and `world_normal`.  Ground truth over the 668012 voxels that have
+a mesh twin, in the table `docs/FORMAT.md` section 5.1 now carries: mean error 28.4 degrees falling to 23.3 with
+the band at 0.85, and in the top bucket 71.9 falling to 50.9.  The band is not tuned -- thresholds from 0.3 to
+0.85 answer 23.3 to 24.4 degrees mean error, and the two candidates cross at about 0.8 -- so the value taken is
+the one section 5.1 already named rather than a new one.
+
+**The gate.**  `test_render_channels.MaterialReadingTest.test_a_degenerate_voxel_axis_prints_a_normal_across_it`
+draws a voxel fixture whose axis is +Z with `color.a` at 1.0 and `voxel_ndf` at 1, seen from the diagonal
+camera, and requires the median foreground direction to be 2.8 degrees from the analytic in plane answer and
+90.2 degrees from the axis; the control rows are the ones that keep the gate honest, an anisotropic axis at
+`color.a` 0.0, a coverage record at `voxel_ndf` 0 with the same high byte, and a *mesh* with `color.a` 1.0, all
+three required to keep the vector they were given to within 5 degrees, plus the two voxel backends to within 5
+degrees of each other and both normal channels to agree.
+`test_render_voxel.VoxelAxisNormalTest.test_the_a_lane_codes_are_the_same_three_numbers_in_both_languages`
+pins the three codes and the 0.85 band against the WGSL source,
+`test_a_voxel_ndf_reaches_the_record_that_shapes_its_normal` pins the bit onto the uploaded record, and
+`test_color_a_data_lands_in_the_slot_the_shader_reads` now packs the third value.
+
+**Not claimed.**  The eye picked normal is a plausible member of the right plane, not the surface normal the
+builder measured: the top bucket still answers 50.9 degrees against ground truth, and a twig's hue drifts with
+the camera in a way a real normal does not.  What is claimed is the direction of the error -- the axis is
+systematically *in* the plane, so anything across it beats it -- and that the residual 10.56 called
+unrecoverable is only unrecoverable as a stored vector.  Also not claimed: the coarse BVH proxies keep the flat
+look, because their byte averages 0.51 with nothing above the band at voxel sizes 0.05 and coarser, so a trunk
+seen from far away is drawn with the axis the builder left and this ruling says nothing about it.  And the band
+is read per voxel, not per surface: a leaf whose own card is flat but whose edge voxels spread their normals
+wide does enter the band, which the 0.141 fraction of fine foliage voxels above 0.85 makes explicit, and the
+ground truth table is the only reason to accept that as the better answer rather than a regression.

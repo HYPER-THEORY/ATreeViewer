@@ -54,6 +54,18 @@ VERTEX_FLOATS = 32
 VERTEX_STRIDE = VERTEX_FLOATS * 4
 #: bytes of one DrawParams record; also the storage offset granularity.
 DRAW_PARAMS_SIZE = 128
+#: What a draw's vertex colour A lane holds, into ``DrawParams.color_a_data``.
+#:
+#: Only the first is an opacity. The two payloads are what the Megaplant builder
+#: spends the lane on for a voxel record, and which one it spent it on is the
+#: asset's ``voxel_ndf`` header field: anisotropy when it is set, coverage when
+#: it is not. The shader needs the difference because an anisotropy of 1.0 is
+#: evidence about the stored normal while a coverage of 1.0 is not -- reading the
+#: wrong one as the other would rewrite every normal of an asset built without the
+#: distribution. Mirrors the ``A_DATA_*`` constants in ``shaders/common.wgsl``.
+COLOR_A_OPACITY = 0
+COLOR_A_COVERAGE = 1
+COLOR_A_ANISOTROPY = 2
 #: bytes of the FrameUniform block.
 FRAME_UNIFORM_SIZE = 224
 #: bytes of one Material record.
@@ -210,6 +222,10 @@ class GpuGeometry:
     voxel_count: int = 0
     #: Box edge length the records carry, from ``voxel._center_size``.
     voxel_size: float = 0.0
+    #: The asset's ``voxel_ndf`` header field, copied off the decoded record so a
+    #: draw can say which payload its colour A lane carries. 0 for a mesh, whose
+    #: lane is the imported vertex alpha.
+    voxel_ndf: int = 0
     #: Bytes this entry occupies in the device, the sum of the buffers it created.
     #: ``GeometryCache`` uses it for the byte budget; it stays correct after the
     #: buffers are destroyed, because it is an accounting figure, not a query.
@@ -624,13 +640,17 @@ def pack_draw_params(
     normal distribution function, and the sign of an eigenvector carries no
     surface orientation. See ``docs/FORMAT.md`` section 5.
 
-    ``color_a_data`` marks a draw whose vertex colour A lane is a value rather than
-    an opacity, also set for every voxel cluster: the builder spends that lane on
-    the NDF anisotropy or the coverage, so multiplying it into the fragment alpha
-    would clip geometry the builder never meant to hide. The two bits share a
-    source here but stay separate fields: an asset built with ``voxel_ndf`` off
-    stores coverage in the lane and a normal from the mesh, so one can change
-    without the other.
+    ``color_a_data`` says what a draw's vertex colour A lane holds: one of
+    :data:`COLOR_A_OPACITY`, :data:`COLOR_A_COVERAGE`, :data:`COLOR_A_ANISOTROPY`.
+    Only the first is an opacity, so the other two stop the lane from being
+    multiplied into the fragment alpha, which would clip geometry the builder never
+    meant to hide. The payload split matters beyond that: an anisotropy high enough
+    to mean the stored axis is a tangent of the surface rather than a normal of it,
+    which is the reading ``shaders/common.wgsl`` takes for a voxel whose asset set
+    ``voxel_ndf``. Coverage at the same value means a full cell and says nothing
+    about the normal, so the two must not be conflated. ``axis_normal`` and this
+    field share a source but stay separate: an asset built with ``voxel_ndf`` off
+    stores coverage in the lane and a normal from the mesh.
     """
     matrix = np.asarray(transform, dtype=np.float32)
     if matrix.shape != (4, 4):
@@ -652,7 +672,7 @@ def pack_draw_params(
     view[28] = np.int32(node).astype(np.uint32)
     view[29] = np.int32(cluster).astype(np.uint32)
     view[30] = int(axis_normal) & 1
-    view[31] = int(color_a_data) & 1
+    view[31] = int(color_a_data) & 0xFFFFFFFF
     return block
 
 
@@ -1032,6 +1052,7 @@ class GeometryCache:
             voxel_buffer=voxel_buffer,
             voxel_count=voxel_count,
             voxel_size=voxel_size,
+            voxel_ndf=1 if int(getattr(geo, "voxel_ndf", 0) or 0) else 0,
             byte_size=byte_size,
         )
         self._entries[key] = entry

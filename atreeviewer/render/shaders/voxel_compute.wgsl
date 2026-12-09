@@ -352,7 +352,14 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
         }
     }
     let probe = select(nref, -nref, flip == 2u);
-    let front = shade_fragment(vary, Frame, draw, mat, bc, nm, probe);
+    // The direction back to the eye, which a degenerate NDF needs in order to name
+    // one normal out of the plane its axis lies in. It cannot come from probe: the
+    // facing turn is already spent in that sign. The box centre stands in for the
+    // hit point, exactly as it does for the footprint's ray interval, so the whole
+    // footprint shares one answer the way it shares one colour.
+    let to_eye = Frame.eye.xyz - (model * vec4<f32>(center, 1.0)).xyz;
+    let eye_dir = to_eye / max(length(to_eye), 1.0e-6);
+    let front = shade_fragment(vary, Frame, draw, mat, bc, nm, probe, eye_dir);
     if (front.clipped) {
         return rec;
     }
@@ -361,7 +368,7 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     if (flip == 1u) {
         // The sign genuinely changes inside this footprint, so the other side has to
         // be shaded as well and picked per pixel.
-        let back = shade_fragment(vary, Frame, draw, mat, bc, nm, -nref);
+        let back = shade_fragment(vary, Frame, draw, mat, bc, nm, -nref, eye_dir);
         packed_back = rgba_pack(finalize(back.color, Frame.srgb_target));
     }
 

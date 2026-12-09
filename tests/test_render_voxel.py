@@ -23,6 +23,7 @@ skip with a reason in that situation.
 from __future__ import annotations
 
 import os
+import re
 import sys
 import time
 import unittest
@@ -1008,13 +1009,77 @@ class VoxelAxisNormalTest(unittest.TestCase):
         cluster looked denser on vertex_normal than on world_normal.
         """
         eye = np.eye(4, dtype=np.float32)
-        for value, want in ((0, 0), (1, 1)):
+        for value, want in ((0, 0), (1, 1), (2, 2)):
             view = pack_draw_params(eye, color_a_data=value).view(np.uint32)
             self.assertEqual(int(view[31]), want, str(view[28:32]))
         self.assertEqual(int(pack_draw_params(eye).view(np.uint32)[31]), 0)
         view = pack_draw_params(eye, axis_normal=1, color_a_data=1).view(np.uint32)
         self.assertEqual((int(view[30]), int(view[31])), (1, 1))
         self.assertEqual(pack_draw_params(eye, color_a_data=1).shape, (32,))
+
+    def test_the_a_lane_codes_are_the_same_three_numbers_in_both_languages(self):
+        """``docs/CONTRACT.md`` 10.57: the lane has a third meaning, so both sides
+        have to spell it the same way.
+
+        ``COLOR_A_*`` decides what Python packs and ``A_DATA_*`` decides what WGSL
+        reads; the two are one vocabulary written twice, and the isotropic case only
+        reaches the shader when the numbers agree. The anisotropy threshold is the
+        other half of the same handshake: it is a property of the asset, measured in
+        ``docs/FORMAT.md`` section 5.1, and the shader cannot rederive it.
+        """
+        from atreeviewer.render.geometry import (
+            COLOR_A_ANISOTROPY,
+            COLOR_A_COVERAGE,
+            COLOR_A_OPACITY,
+        )
+
+        path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), os.pardir,
+            "atreeviewer", "render", "shaders", "common.wgsl",
+        )
+        with open(path, "r") as handle:
+            source = handle.read()
+        found = dict(
+            (name, int(value))
+            for name, value in re.findall(
+                r"const (A_DATA_\w+): u32 = (\d+)u;", source
+            )
+        )
+        self.assertEqual(
+            found,
+            {
+                "A_DATA_OPACITY": COLOR_A_OPACITY,
+                "A_DATA_COVERAGE": COLOR_A_COVERAGE,
+                "A_DATA_ANISOTROPY": COLOR_A_ANISOTROPY,
+            },
+            "a code means a different number to the shader than to Python",
+        )
+        self.assertEqual(len(found), 3, "a lane meaning went missing")
+        band = re.search(r"const NDF_AXIS_IS_TANGENT: f32 = ([\d.]+);", source)
+        self.assertIsNotNone(band, "the shader lost the anisotropy band")
+        self.assertEqual(band.group(1), "0.85")
+
+    def test_a_voxel_ndf_reaches_the_record_that_shapes_its_normal(self):
+        """``docs/CONTRACT.md`` 10.57: only a builder that wrote a distribution may
+        have a tangent axis.
+
+        An asset whose voxel colour A lane is coverage carries the same high numbers
+        for a different reason, and reading them as anisotropy would invent normals
+        over the ones the builder stored. The header bit is what separates them, so it
+        has to survive the upload and sit on the record the pack reads. The pixels are
+        gated in ``test_render_channels.MaterialReadingTest``.
+        """
+        renderer = _STATE["renderer"]
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        ndf = _fake.brick_voxel_geometry(cluster=12, lod_error=0.12)
+        plain = _fake.brick_voxel_geometry(cluster=13, lod_error=0.12)
+        ndf.voxel_ndf = 1
+        plain.voxel_ndf = 0
+        keep = [ndf, plain]
+        self.assertEqual(int(renderer.geometry_cache.upload(ndf, ident).voxel_ndf), 1,
+                         "the distribution bit was dropped on the way to the GPU")
+        self.assertEqual(int(renderer.geometry_cache.upload(plain, ident).voxel_ndf), 0,
+                         "a coverage asset arrived as if it stored a distribution")
 
 
 if __name__ == "__main__":

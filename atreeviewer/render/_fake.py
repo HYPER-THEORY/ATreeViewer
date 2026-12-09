@@ -64,6 +64,7 @@ class FakeGeometry:
     voxel_brick_index: np.ndarray = field(
         default_factory=lambda: np.zeros(0, dtype=np.int64)
     )
+    voxel_ndf: int = 0
 
     @property
     def vertex_count(self):

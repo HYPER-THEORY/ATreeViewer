@@ -170,6 +170,19 @@ class AtreeResource(object):
         return int(self._header.voxel_materials_mask)
 
     @property
+    def voxel_ndf(self):
+        # type: () -> int
+        """Whether the builder wrote a normal distribution into the voxel records.
+
+        1 means a voxel's colour A lane carries that distribution's anisotropy,
+        which is the only in-record evidence that the stored axis is a tangent of
+        the surface rather than a normal of it; 0 means the lane carries cell
+        coverage and says nothing about the axis. Decoded voxel records repeat the
+        value so a renderer can tell which of the two it is looking at.
+        """
+        return int(self._header.voxel_ndf)
+
+    @property
     def num_tex_coords(self):
         # type: () -> int
         return int(self._header.num_tex_coords)
@@ -529,6 +542,7 @@ class AtreeResource(object):
             bounds=positions_bounds(positions),
             brick_counts=np.ascontiguousarray(counts, dtype=np.int32),
             voxel_brick_index=np.ascontiguousarray(brick_index, dtype=np.int64),
+            voxel_ndf=1 if self.voxel_ndf else 0,
         )
 
     def clear_geometry_cache(self):

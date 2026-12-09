@@ -1611,6 +1611,7 @@ class VoxelBrickIndexTest(unittest.TestCase):
                 "bounds",
                 "brick_counts",
                 "voxel_brick_index",
+                "voxel_ndf",
             ],
         )
         self.assertEqual(

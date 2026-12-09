@@ -266,9 +266,34 @@ product with 0.97 of its voxels above 0.9, while `color.a` above 0.85 averages
 0.129 with 0.008. That second group is about 0.45 of all voxels, and 0.129 is far
 under the 0.5 a random direction would average, so those axes lie systematically
 *in* the surface plane rather than at random. Nothing else in the record
-recovers their directions. They are the residual a voxel view of the normal
-channels keeps against a mesh view, which is a property of the asset and not of
-the reader.
+recovers their directions. What the pair of bytes does say is the plane the
+normal lives in, and a reader that prints the axis as a normal there prints a
+tangent of the surface instead.
+
+Scored against the mesh the voxels were sampled from -- the area weighted face
+normal around each voxel centre, in degrees of error -- the stored axis and the
+member of that plane facing the eye cross at about 0.8:
+
+| `color.a` band | voxels | stored axis | eye picked across the axis |
+| --- | --- | --- | --- |
+| below 0.10 | 294347 | 3.0 | 88.1 |
+| 0.10 to 0.20 | 80612 | 6.9 | 85.6 |
+| 0.20 to 0.30 | 26652 | 13.7 | 81.4 |
+| 0.30 to 0.40 | 8737 | 21.5 | 76.8 |
+| 0.60 to 0.70 | 6623 | 46.0 | 62.5 |
+| 0.70 to 0.80 | 25473 | 54.9 | 58.0 |
+| 0.80 to 0.90 | 73916 | 58.5 | 56.4 |
+| 0.90 and above | 146896 | 71.9 | 50.9 |
+
+The reader's band is therefore the band where the byte already said the axis
+stopped meaning a normal. `docs/CONTRACT.md` 10.57 takes 0.85, the value this
+section already names: it switches 0.289 of the 668012 voxels measured and drops
+their mean error from 28.4 degrees to 23.3. Which voxels those are is a property
+of the material row, and it is why the case reads as branches rather than as
+leaves: at the fine LODs 0.705 of bark voxels sit above 0.85 against 0.141 of
+foliage voxels, so a twig is almost entirely in the band and its leftover axis
+is the direction of the stick. The coarse BVH proxies are not in it -- their
+byte averages 0.51 with nothing above the band -- so they keep the stored axis.
 
 The **A lane is payload, so it is never an opacity.** The paragraph above section
 5.1 states the byte's meaning; a reader has to act on it. Feeding `color.a` into

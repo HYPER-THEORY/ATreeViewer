@@ -70,8 +70,28 @@ struct DrawParams {
     node: i32,
     cluster: i32,
     axis_normal: u32,        // 1 when the vertex normal is an axis, not a direction
-    color_a_data: u32,       // 1 when v.color.a stores data instead of opacity
+    color_a_data: u32,       // what v.color.a holds, see A_DATA_* below
 };
+
+/// What a record's vertex colour A lane holds. Only ``A_DATA_OPACITY`` is an
+/// opacity; the other two are payloads the builder spent on something else, so
+/// they must never reach the fragment alpha. ``A_DATA_ANISOTROPY`` says the lane
+/// carries the normal distribution function's anisotropy, which is the only
+/// in-record evidence that the stored axis is a tangent rather than a normal, so
+/// the normal decode below reads it. Mirrors ``COLOR_A_*`` in
+/// ``render/geometry.py`` lane for lane.
+const A_DATA_OPACITY: u32 = 0u;
+const A_DATA_COVERAGE: u32 = 1u;
+const A_DATA_ANISOTROPY: u32 = 2u;
+
+/// The anisotropy at which a voxel's stored axis stops being a normal. The
+/// builder reduces the normal distribution to its most isotropic eigen pair and
+/// stores the leftover axis, so a flat leaf hands back the face normal while a
+/// surface whose normals sweep a plane hands back the direction *inside* that
+/// plane -- the tangent of a twig, and the tangent of a leaf's curled edge.
+/// ``docs/FORMAT.md`` section 5.1 measures the band; ``docs/CONTRACT.md`` 10.57
+/// puts the crossover off the leaf meshes at about 0.8 and takes the documented 0.85.
+const NDF_AXIS_IS_TANGENT: f32 = 0.85;
 
 /// One material row, 256 bytes, sixteen vec4 lanes.
 ///
@@ -511,6 +531,12 @@ fn material_eval(bc_texel: vec4<f32>, nm_texel: vec4<f32>,
 /// The caller always samples (a 1x1 neutral placeholder texture is bound when a
 /// material has no map) and the flags decide whether the value is used.
 ///
+/// ``view_dir`` runs from the eye into the scene and ``eye_dir`` runs back out of
+/// it toward the eye. The two are one vector for a triangle rasterizer, but the
+/// compute backend shades a whole voxel footprint once and hands the facing turn
+/// over pre-resolved, in the sign of the normal it passes as ``view_dir``, so its
+/// eye direction has to arrive separately. Both are unit length.
+///
 /// The fourteen channels split in two, and the alpha and clip rules key on that
 /// split rather than on which channel happens to read a map:
 ///
@@ -569,7 +595,7 @@ fn material_id_color(index: i32) -> vec3<f32> {
 
 fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
                   mat: Material, bc_sample: vec4<f32>, nm_sample: vec4<f32>,
-                  view_dir: vec3<f32>) -> Shaded {
+                  view_dir: vec3<f32>, eye_dir: vec3<f32>) -> Shaded {
     let model = mat_model(mat);
     let megaplant = model == MODEL_LEAVES || model == MODEL_TRUNK;
     let material_channel = is_material_channel(frame.channel);
@@ -580,7 +606,8 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     // the material channels while the attribute channels, which ignore alpha, kept
     // all of them, so the same cluster thinned out as the channel changed. The mesh
     // keeps its imported vertex alpha.
-    let vertex_alpha = select(1.0, v.color.a, draw.has_color > 0u && draw.color_a_data == 0u);
+    let vertex_alpha = select(1.0, v.color.a,
+                              draw.has_color > 0u && draw.color_a_data == A_DATA_OPACITY);
     let map_alpha = select(1.0, bc_sample.a, mat_has_base_color_map(mat) > 0u);
     var alpha = vertex_alpha * mat.base_color.a;
     if (material_channel) {
@@ -624,6 +651,27 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     // from the same leaf drawn as a mesh.
     if ((two_sided > 0u || draw.axis_normal > 0u) && dot(normal, view_dir) > 0.0) {
         shading_normal = -normal;
+    }
+    if (draw.axis_normal > 0u && draw.color_a_data == A_DATA_ANISOTROPY
+        && v.color.a >= NDF_AXIS_IS_TANGENT) {
+        // The anisotropy says the normals this voxel sampled sweep a plane, so the
+        // leftover axis is the direction *inside* that plane: the tangent of a twig,
+        // not a normal of its surface. Printing that as a normal is what made a
+        // branch read as one flat colour running along its own length, because the
+        // tangent of a stick is the one vector a twig's surface never has. Measured
+        // against the mesh the voxels were sampled from, an axis in this band keeps
+        // 0.129 absolute dot with the normal it replaced, so it is in the plane of
+        // the surface rather than merely uncertain about it. The plane holds many
+        // normals and the record cannot say which one this is, so the eye names the
+        // member it is looking at: perpendicular to the axis, facing the camera,
+        // which is the normal at the middle of a cylinder's silhouette.
+        //
+        // Looking straight down the stick leaves no such vector. The axis stays, and
+        // the channel then shows the degenerate reading 10.54 declined to fix.
+        let in_plane = eye_dir - normal * dot(normal, eye_dir);
+        if (dot(in_plane, in_plane) > 1.0e-4) {
+            shading_normal = normalize(in_plane);
+        }
     }
     if (draw.axis_normal > 0u || two_sided > 0u) {
         // Where the face has no fixed side, the sign of the stored normal is not a
