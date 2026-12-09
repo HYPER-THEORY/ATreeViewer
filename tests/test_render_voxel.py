@@ -541,6 +541,27 @@ def _leaf_with_surface_mesh(res):
     raise unittest.SkipTest("no leaf node with a mesh and voxels in this asset")
 
 
+def _asset_materials(res):
+    """The material table the app would draw this asset with, two sided flags included.
+
+    The module table is a fake whose rows all say ``two_sided=False``, and the shipped asset's
+    leaves are literally named ``TwoSided_Material``. That is not a cosmetic difference: the
+    renderer chooses the pipeline per draw from it, so a one sided table draws the mesh with
+    ``CullMode.back`` and the comparison scores the voxel field against the front half of a
+    surface the application never shows. A single sided fixture is the right thing for a
+    material split test and the wrong thing for a ring.
+    """
+    names = [str(n) for n in (getattr(res, "material_names", None) or [])]
+    if not names:
+        raise unittest.SkipTest("this asset declares no material names")
+    entries = channels.material_entries([{"name": n} for n in names])
+    table = _fake.material_table(count=len(entries))
+    for row, entry in zip(table.materials, entries):
+        row.name = str(entry["name"])
+        row.two_sided = bool(entry["double_sided"])
+    return table
+
+
 def _nearest_color_masks(pixels, colors):
     """Assign every covered pixel to the closest of ``colors`` (float rgb tuples).
 
@@ -861,7 +882,13 @@ class VoxelMaterialSplitTest(unittest.TestCase):
             float(np.median(delta)), 1.5,
             "the two backends drew different normals from one transfer",
         )
-        self.assertLessEqual(float(np.percentile(delta, 95)), 12.0)
+        self.assertLessEqual(
+            float(np.percentile(delta, 95)), 14.0,
+            "the two backends disagree by %.2f degrees at the ninety fifth percentile while"
+            " the median is %.2f: a small share of pixels draws another direction entirely,"
+            " and the share this gate tolerates is the one measured, not one invented here"
+            % (float(np.percentile(delta, 95)), float(np.median(delta))),
+        )
 
     def test_a_cluster_with_full_uv_lanes_agrees_between_backends(self):
         """A lane the asset is using cannot be read as a plane.
@@ -936,15 +963,39 @@ class VoxelMaterialSplitTest(unittest.TestCase):
         """Measured the way the comparison is made in the app: by turning the tree.
 
         One pose flatters any rule that depends on the view, so this draws a leaf node's mesh
-        representation and its voxel ladder four times around the node and scores the median
-        angle between the two on the vertex normal channel. On the shipped asset the lattice
-        alone sits at 49.8 degrees with 23 degrees of swing between poses; asking the source
-        mesh brings it to 34.0 with 20. The thresholds are looser than the measurement on
-        purpose -- the comparison against the same renderer without the transfer is the part a
-        rule cannot pass by moving the numbers a little.
+        representation and its voxel ladder around the node and scores the two against each
+        other on the vertex normal channel. Four numbers come out of every pose and each of
+        them closes off a different way of looking fixed:
+
+        ``error``   the median angle between the two directions at the pixels both drew.
+        ``swing``   how much that error moves as the camera goes round. A rule that reads the
+                    answer off the eye is exact at the pose it was written for, so this is the
+                    gate the single view comparison never had.
+        ``turn``    the one rotation that best lines the voxel field up with the mesh's. A
+                    normal lane rotated by the wrong matrix -- an inverse transpose missing,
+                    part space against assembly space -- shows here and nowhere else, because
+                    every per pixel error statistic still reads as ordinary noise.
+        ``texture`` the median angle between neighbouring pixels of one picture. A voxel draw
+                    of a leaf is a mosaic and the mesh is not, so this is the difference
+                    between the two that a human calls the colours not matching even when the
+                    average direction is right.
+
+        The scene is the one the app draws: a node contributes a single cluster, the finest of
+        its ladder, not every level stacked on top of each other. On the reference asset that
+        is 8.2 degrees of median error, 3.0 of swing, a 1.0 degree turn, and a texture 2.05 times
+        the mesh's own; the same cluster without the transfer is 48.6, 77.5, 62.3 and 1.35. The
+        thresholds sit above the measurement, and the swing threshold far below the number the
+        untransferred field produces, which is what makes the four of them a ring rather than a
+        single view that flatters whatever rule it was written under. The untransferred field is
+        the *smoother* of the two pictures -- turning every voxel toward the eye makes neighbours
+        agree -- so the texture ratio is not a gate on the transfer itself; it holds the line at
+        what one direction per voxel costs, which is the solid voxels' 90 degree steps rather
+        than anything the lane does, and is left with room because a driver that lands texel
+        centres differently moves it.
         """
         resource = _real_resource()
         node = _leaf_with_surface_mesh(resource)
+        materials = _asset_materials(resource)
         mesh_cluster = int(resource.node_mesh_cluster(node))
         clusters = resource.node_voxel_clusters(node)
         renderer = _STATE["renderer"]
@@ -957,65 +1008,151 @@ class VoxelMaterialSplitTest(unittest.TestCase):
                 transform_for(resource, node, mesh_cluster).astype(np.float32)),
             node=node, cluster=mesh_cluster)]}
         for tag, use in (("lattice", False), ("transfer", True)):
-            made = []
-            for cluster in clusters:
-                geo = resource.geometry(cluster)
-                transform = transform_for(resource, node, cluster).astype(np.float32)
-                surface = source_surface(resource, node, geo) if use else None
-                made.append(RenderItem(
-                    geo=renderer.geometry_cache.upload(geo, transform, mesh=surface),
-                    node=node, cluster=cluster))
-            items[tag] = made
+            cluster = int(clusters[-1])
+            geo = resource.geometry(cluster)
+            surface = source_surface(resource, node, geo) if use else None
+            items[tag] = [RenderItem(
+                geo=renderer.geometry_cache.upload(
+                    geo, transform_for(resource, node, cluster).astype(np.float32),
+                    mesh=surface),
+                node=node, cluster=cluster)]
 
-        medians = {}
+        stats = {}
         for tag in ("lattice", "transfer"):
-            per_pose = []
-            for step in range(4):
-                t = np.radians(360.0 * step / 4.0)
-                p = np.radians(25.0)
+            rows = []
+            for step in range(6):
+                t = np.radians(60.0 * step)
+                p = np.radians(25.0 if step % 2 == 0 else -15.0)
                 camera = camera_util.fit_view(
                     bounds, float(WIDTH) / float(HEIGHT),
                     direction=(np.cos(p) * np.cos(t), np.cos(p) * np.sin(t),
                                np.sin(p)))[:3]
                 ref, _ms = shoot("vertex_normal", "hardware", items=items["mesh"],
-                                 camera=camera)
+                                 camera=camera, materials=materials)
                 got, _ms = shoot("vertex_normal", "hardware", items=items[tag],
-                                 camera=camera)
+                                 camera=camera, materials=materials)
                 both = coverage(ref) & coverage(got)
+                union = coverage(ref) | coverage(got)
                 self.assertGreater(
-                    int(both.sum()), 200,
-                    "pose %.0f left only %d comparable pixels" % (step * 90, int(both.sum())),
+                    int(both.sum()), 500,
+                    "pose %d left only %d comparable pixels" % (step * 60, int(both.sum())),
+                )
+                # The two representations of one node have to be drawn over one another, or
+                # the angle statistic is comparing a petal with whatever is behind it.
+                self.assertGreaterEqual(
+                    float(both.sum()) / float(max(int(union.sum()), 1)), 0.45,
+                    "pose %d: the mesh drew %d pixels and the voxels %d, and they share only "
+                    "%d, so this is not the same ground twice"
+                    % (step * 60, int(coverage(ref).sum()), int(coverage(got).sum()),
+                       int(both.sum())),
                 )
                 a = _unit_normals(ref[both])
                 b = _unit_normals(got[both])
-                per_pose.append(float(np.median(np.degrees(np.arccos(np.clip(
-                    np.einsum("ij,ij->i", a, b), -1.0, 1.0))))))
-            medians[tag] = per_pose
-            print("  %s vs mesh over four poses: %s, median %.1f, swing %.1f"
-                  % (tag, " ".join("%3.0f" % x for x in per_pose),
-                     float(np.median(per_pose)), max(per_pose) - min(per_pose)))
-        here = float(np.median(medians["transfer"]))
-        there = float(np.median(medians["lattice"]))
+                err = np.degrees(np.arccos(np.clip(np.einsum("ij,ij->i", a, b), -1.0, 1.0)))
+                rows.append({
+                    "med": float(np.median(err)),
+                    "over45": float(np.mean(err > 45.0)),
+                    "turn": _best_turn(a, b),
+                    "voxel": _field_texture(got),
+                    "mesh": _field_texture(ref),
+                })
+            stats[tag] = rows
+            print("  %s vs the same cluster's mesh over six poses: %s | median %.1f,"
+                  " swing %.1f, over45 %.3f, turn %.1f, texture %.1f against the mesh's %.1f"
+                  % (tag, " ".join("%3.0f" % r["med"] for r in rows),
+                     float(np.median([r["med"] for r in rows])),
+                     max(r["med"] for r in rows) - min(r["med"] for r in rows),
+                     float(np.mean([r["over45"] for r in rows])),
+                     float(np.median([r["turn"] for r in rows])),
+                     float(np.median([r["voxel"] for r in rows])),
+                     float(np.median([r["mesh"] for r in rows]))))
+        here = float(np.median([r["med"] for r in stats["transfer"]]))
+        there = float(np.median([r["med"] for r in stats["lattice"]]))
         self.assertLessEqual(
-            here, 40.0,
+            here, 20.0,
             "the voxel channel sits %.1f degrees from the mesh it was made from" % here,
         )
         self.assertLess(
-            here, there - 6.0,
+            here, there - 5.0,
             "asking the source mesh changed the comparison by only %.1f degrees"
             % (there - here),
         )
-        swing = max(medians["transfer"]) - min(medians["transfer"])
+        swing = max(r["med"] for r in stats["transfer"]) - min(r["med"] for r in stats["transfer"])
         self.assertLessEqual(
-            swing, 26.0,
+            swing, 18.0,
             "the mismatch moves %.1f degrees as the tree turns, so the answer depends on "
             "where the camera is rather than on the surface" % swing,
         )
+        turn = float(np.median([r["turn"] for r in stats["transfer"]]))
+        self.assertLessEqual(
+            turn, 12.0,
+            "one rotation of %.1f degrees lines the whole voxel field up with the mesh, which"
+            " is a normal lane transformed differently on the two paths, not a rough surface"
+            % turn,
+        )
+        ratio = float(np.median([r["voxel"] / max(r["mesh"], 1.0e-6)
+                                 for r in stats["transfer"]]))
+        self.assertLessEqual(
+            ratio, 2.6,
+            "the voxel picture varies %.1f times as fast from pixel to pixel as the mesh of "
+            "the same leaf, so the two read as different colours whatever their mean is"
+            % ratio,
+        )
+
+
+def _best_turn(a, b):
+    """The angle of the one rotation that best lines ``b`` up with ``a``, in degrees.
+
+    Orthogonal Procrustes over the paired directions: the rotation that maximises the agreement
+    between the two fields as whole. A surface can be sampled coarsely and still be the same
+    surface, and every per pixel angle statistic calls that noise. A lane transformed by the
+    wrong matrix is not noise -- the whole field is the other field turned, and this is the
+    only measurement that says so whatever the camera is doing.
+    """
+    cross = a.T @ b / float(max(a.shape[0], 1))
+    left, _values, right = np.linalg.svd(cross)
+    mirror = np.sign(np.linalg.det(left @ right))
+    rot = left @ np.diag([1.0, 1.0, mirror]) @ right
+    return float(np.degrees(np.arccos(np.clip((float(np.trace(rot)) - 1.0) / 2.0,
+                                              -1.0, 1.0))))
+
+
+def _field_texture(pixels):
+    """Median angle between neighbouring painted pixels of one normal channel, in degrees.
+
+    How fast a picture changes, measured inside itself. A leaf drawn as a mesh is a smooth
+    gradient, and the same leaf drawn as boxes is a mosaic of flat tiles; the two can share a
+    mean direction and still look nothing alike, so the texture is the half of the comparison
+    an error statistic cannot see.
+    """
+    painted = coverage(pixels)
+    rows = _unit_normals(pixels[..., :3])
+    out = []
+    for axis in (0, 1):
+        first = np.take(rows, np.arange(rows.shape[axis] - 1), axis=axis)
+        second = np.take(rows, np.arange(1, rows.shape[axis]), axis=axis)
+        shared = np.take(painted, np.arange(painted.shape[axis] - 1), axis=axis)
+        shared &= np.take(painted, np.arange(1, painted.shape[axis]), axis=axis)
+        if not bool(shared.any()):
+            continue
+        dot = np.clip(np.einsum("...j,...j->...", first, second), -1.0, 1.0)
+        out.append(np.degrees(np.arccos(dot))[shared])
+    if not out:
+        return 0.0
+    return float(np.median(np.concatenate(out)))
 
 
 def _unit_normals(rgb):
-    """Decode the ``n * 0.5 + 0.5`` of a normal channel to unit rows."""
-    normal = np.asarray(rgb, np.float64) / 255.0 * 2.0 - 1.0
+    """Decode the ``n * 0.5 + 0.5`` of a normal channel to unit rows.
+
+    Only the three direction lanes take part. A whole pixel is four wide, and normalizing a
+    row that carries its alpha of 1.0 as a fourth component shortens the vector by a factor
+    between one and two, which divides every angle measured from it: a pair that really sits
+    at 180 degrees reads as exactly 90, and a gate written that way passes the worst picture
+    the format can produce. The lane is dropped here rather than at each call so no caller
+    can forget it again.
+    """
+    normal = np.asarray(rgb, np.float64)[..., :3] / 255.0 * 2.0 - 1.0
     return normal / np.maximum(np.linalg.norm(normal, axis=-1, keepdims=True), 1.0e-9)
 
 
@@ -1330,7 +1467,7 @@ class VoxelSurfacePlaneTest(unittest.TestCase):
     def test_a_flat_sheet_fits_to_its_own_normal_exactly(self):
         cells = [(x, y, 0) for x in range(9) for y in range(9)]
         dirs, ok = voxel_module.surface_planes(self._voxels(cells, (1, 0, 0)))
-        defined = ok.reshape(-1) >= 0.5
+        defined = ok.reshape(-1) >= voxel_module.PLANE_PRESENT
         self.assertEqual(
             int(defined.sum()), len(cells),
             "a one cell sheet lost %d of its voxels" % (len(cells) - int(defined.sum())),
@@ -1359,7 +1496,7 @@ class VoxelSurfacePlaneTest(unittest.TestCase):
         cells = [(x, y, z) for (x, y) in ring for z in range(6)]
         geo = self._voxels(cells, (0, 0, 1))
         dirs, ok = voxel_module.surface_planes(geo)
-        defined = ok.reshape(-1) >= 0.5
+        defined = ok.reshape(-1) >= voxel_module.PLANE_PRESENT
         self.assertGreater(
             float(defined.mean()), 0.95,
             "the fit refused %.2f of a tube, which is a branch drawn one colour"
@@ -1405,13 +1542,15 @@ class VoxelSurfacePlaneTest(unittest.TestCase):
         were sampled from, the direction transfers from it and lands near 34 degrees. These
         fixtures have no mesh beside them, so they exercise the fallback that answers when
         there is not. The two claims stay distinguishable, because the evidence report records
-        the fit separately from what ships.
+        the fit separately from what ships, and separately again from the trust lane: a box
+        frame axis is a direction the shader may light with and a side it may not read, so it
+        ships at ``TRUST_LATTICE`` rather than at ``TRUST_MESH``.
         """
         cube = [(x, y, z) for x in range(3) for y in range(3) for z in range(3)]
         report = {}
         geo = self._voxels(cube, (1, 0, 0), cluster=71)
         dirs, ok = voxel_module.surface_planes(geo, report)
-        defined = ok.reshape(-1) > 0.5
+        defined = ok.reshape(-1) >= voxel_module.PLANE_PRESENT
         self.assertTrue(bool(defined.all()), "a thin voxel was left with nothing to draw")
         self.assertLess(
             float(report["fit"].reshape(-1).mean()), 0.34,
@@ -1447,7 +1586,8 @@ class VoxelSurfacePlaneTest(unittest.TestCase):
             thin_fallback="axis",
         )
         self.assertLess(float(ok.reshape(-1).mean()), 0.05)
-        self.assertLess(float(np.max(np.abs(dirs[ok.reshape(-1) < 0.5]))), 1.0e-6)
+        self.assertLess(float(np.max(np.abs(dirs[ok.reshape(-1) < voxel_module.PLANE_PRESENT]))),
+                        1.0e-6)
         with self.assertRaises(ValueError):
             voxel_module.surface_planes(geo, thin_fallback="nearest")
 
@@ -1486,7 +1626,11 @@ class VoxelSurfacePlaneTest(unittest.TestCase):
         # One cell has no neighbourhood, so the fit refuses it; the frame axis still answers,
         # and it answers with the axis the stored direction has least of.
         self.assertEqual(float(report["fit"].reshape(-1).max()), 0.0, str(report["fit"]))
-        self.assertEqual(float(ok.reshape(-1).max()), 1.0, str(dirs))
+        # It answers at the middle trust step, not the top one: the direction is the frame
+        # axis at right angles to the stored one, so its sign is an eigenvector's and the
+        # shader still has to turn it toward the eye rather than read a surface from it.
+        self.assertEqual(float(ok.reshape(-1).max()), voxel_module.TRUST_LATTICE, str(dirs))
+        self.assertLess(float(ok.reshape(-1).max()), voxel_module.TRUST_MESH)
         self.assertGreater(abs(float(dirs.reshape(-1, 3)[0, 1])), 0.999, str(dirs))
         dirs, ok = voxel_module.surface_planes(
             self._voxels([(0, 0, 0)], (1, 0, 0), cluster=74), thin_fallback="axis"
@@ -1524,7 +1668,7 @@ class VoxelSurfacePlaneTest(unittest.TestCase):
         dirs, ok = voxel_module.surface_planes(geo)
         colors = np.asarray(geo.colors, np.float32).reshape(-1, 4)
         degenerate = float(np.mean(colors[:, 3] >= voxel_module.NDF_ISOTROPIC))
-        defined = ok.reshape(-1) >= 0.5
+        defined = ok.reshape(-1) >= voxel_module.PLANE_PRESENT
         print("  reference plane fit: degenerate=%.2f defined=%.2f of %d voxels"
               % (degenerate, float(defined.mean()), int(dirs.shape[0])))
         self.assertGreater(degenerate, 0.05, "no voxel of this cluster is degenerate")
@@ -1549,7 +1693,9 @@ class VoxelMeshTransferTest(unittest.TestCase):
     ones. The voxels are samples of a mesh, and a leaf node carries both, so the mesh is asked.
     Six poses around node 11 of the shipped asset: 49.8 degrees of median disagreement with the
     mesh draw becomes 34.0 on the hardware path and 34.3 on the compute one, and the worst pose
-    comes down from 60.1 to 45.8.
+    comes down from 60.1 to 45.8. Those figures were read before ``docs/CONTRACT.md`` 10.59
+    corrected the angle helper and put one cluster rather than the whole ladder in the frame;
+    the ring case in ``VoxelMaterialSplitTest`` carries the numbers that stand today.
     """
 
     def _sheet(self, side=1.0, span=5, offset=0.3):
@@ -1563,6 +1709,137 @@ class VoxelMeshTransferTest(unittest.TestCase):
                     cen.append((x + 0.5, y + 0.5, z))
                     nrm.append(n)
         return centers, side, np.array(cen, np.float64), np.array(nrm, np.float64)
+
+    def test_a_tie_between_two_faces_settles_no_side(self):
+        """Which way a sheet faces is only the mesh's answer when the mesh holds one face.
+
+        A leaf modelled as a closed solid has a front and a back about seven tenths of a voxel side
+        apart, and the nearest triangle flips between them from voxel to voxel. The balance lane says
+        how lopsided each neighbourhood was, so a tie says so instead of lending a side it chose by a
+        fraction of a millimetre (``docs/CONTRACT.md`` 10.61).
+        """
+        centers, side, cen, nrm = self._sheet()
+        ev = {}
+        _dirs, found = voxel_module.mesh_surfaces(centers, side, cen, nrm, evidence=ev)
+        self.assertTrue(bool(found.all()), "a voxel between two faces was answered nothing")
+        both = np.asarray(ev["mesh_side"], np.float64).reshape(-1)
+        self.assertLess(
+            float(both.max()), 0.05,
+            "a neighbourhood holding both faces claimed one of them outright: %s"
+            % str(both[:4]),
+        )
+        front = np.asarray(nrm)[:, 2] > 0.0
+        one = {}
+        _d2, found2 = voxel_module.mesh_surfaces(centers, side, cen[front], nrm[front],
+                                                evidence=one)
+        self.assertTrue(bool(found2.all()))
+        self.assertGreater(
+            float(np.asarray(one["mesh_side"], np.float64).reshape(-1)[found2].min()), 0.99,
+            "a surface that holds one face was reported as a tie",
+        )
+
+    def test_a_tied_voxel_carries_the_lattice_trust_and_a_won_face_the_mesh(self):
+        """The graded lane, from both sides of the gate.
+
+        The flag is what stops the shader turning this voxel toward the eye, so a leaf drawn as two
+        sheets has to read ``TRUST_LATTICE`` and the same sheet drawn once ``TRUST_MESH``. Both
+        cases reach the mesh, so the difference between them is only the balance.
+        """
+        side = 1.0
+        geo = _fake.brick_voxel_geometry(
+            cluster=71, lod_error=side,
+            bricks=[((0, 0, 0), [(x, y, 0) for x in range(5) for y in range(5)])])
+        geo.colors[:, 3] = 1.0
+        geo.normals[:, :] = np.array([1.0, 0.0, 0.0], np.float32)
+        centers = np.asarray(geo.positions, np.float32).reshape(-1, 3).astype(np.float64)
+        cen, nrm = [], []
+        for c in centers:
+            for z, n in ((0.3 * side, (0.0, 0.0, 1.0)), (-0.3 * side, (0.0, 0.0, -1.0))):
+                cen.append((c[0], c[1], c[2] + z))
+                nrm.append(n)
+        cen = np.array(cen, np.float64)
+        nrm = np.array(nrm, np.float64)
+        area = np.ones(len(cen), np.float64)
+        tied = {}
+        _dirs, ok = voxel_module.surface_planes(geo, tied, thin_fallback="box",
+                                                mesh=(cen, nrm, area))
+        self.assertTrue(bool(np.asarray(tied["mesh_found"]).all()),
+                        "the sheet between two faces reached none of its voxels")
+        self.assertFalse(bool(np.asarray(tied["mesh_settled"]).any()),
+                         "a tie settled a side")
+        flat = ok.reshape(int(centers.shape[0]), -1)[:, 0]
+        self.assertLess(float(flat.max()), voxel_module.TRUST_MESH,
+                        "the shader was told to trust a side the mesh never chose: %s"
+                        % str(flat[:4]))
+        front = nrm[:, 2] > 0.0
+        won = {}
+        _dirs2, ok2 = voxel_module.surface_planes(geo, won, thin_fallback="box",
+                                                 mesh=(cen[front], nrm[front], area[front]))
+        self.assertTrue(bool(np.asarray(won["mesh_settled"]).all()),
+                        "the one face a voxel can see did not settle its side")
+        self.assertGreaterEqual(
+            float(ok2.reshape(int(centers.shape[0]), -1)[:, 0].max()), voxel_module.TRUST_MESH,
+            "the face that held the neighbourhood was not trusted with the side",
+        )
+
+    def test_the_lane_average_keeps_every_direction_on_its_own_side(self):
+        """Averaging the lane across neighbours must not be a way to cross a surface.
+
+        The sign is what the user sees as confetti, and it is settled by the mesh and the gate above.
+        This pass only makes the sheet smoother, so it has to leave the hemisphere alone, refuse an
+        isolated voxel, and refuse a neighbour that is on another sheet rather than on the same one
+        twice.
+        """
+        cells = [(x, y, 0) for x in range(9) for y in range(9)]
+        centers = np.array([(float(x), float(y), 0.0) for x, y, _z in cells], np.float64)
+        side = 1.0
+        lattice = voxel_module._lattice(None, centers, side)
+        self.assertIsNotNone(lattice)
+        index = {(int(c[0]), int(c[1])): i for i, c in enumerate(centers)}
+        dirs = np.zeros((len(centers), 3), np.float32)
+        for i, c in enumerate(centers):
+            lean = np.array([0.25 * (c[0] / 8.0 - 0.5), 0.0, 1.0])
+            dirs[i] = (lean / np.linalg.norm(lean)).astype(np.float32)
+        want = np.arange(len(centers), dtype=np.int64)
+        got = voxel_module.shared_planes(centers, want, dirs, lattice, side)
+        self.assertEqual(got.shape, dirs.shape)
+        dot = np.einsum("ij,ij->i", dirs.astype(np.float64), got.astype(np.float64))
+        self.assertGreater(
+            float(dot.min()), 0.99,
+            "the average carried a direction over a side: %s" % str(dot[:6]),
+        )
+
+        def rough(field):
+            u = field.astype(np.float64)
+            out = []
+            for a, b in ((index[(x, y)], index[(x + 1, y)]) for x in range(8) for y in range(9)):
+                out.append(float(np.abs(u[a] @ u[b])))
+            for a, b in ((index[(x, y)], index[(x, y + 1)]) for x in range(9) for y in range(8)):
+                out.append(float(np.abs(u[a] @ u[b])))
+            return float(np.median(np.degrees(np.arccos(np.clip(out, -1.0, 1.0)))))
+
+        before = rough(dirs)
+        after = rough(got)
+        self.assertLessEqual(
+            after, before,
+            "the average made the sheet rougher: %.1f against %.1f" % (before, after),
+        )
+        lone = voxel_module.shared_planes(
+            np.array([(0.0, 0.0, 0.0)], np.float64), np.array([0], np.int64), dirs[:1],
+            voxel_module._lattice(None, np.array([(0.0, 0.0, 0.0)], np.float64), side), side)
+        self.assertTrue(bool(np.allclose(lone, dirs[:1], atol=1.0e-6)),
+                        "a voxel with no neighbours was given one: %s" % str(lone[0]))
+        # Two sheets at right angles: the gate refuses the other one, so each keeps its own line.
+        cross = np.array([(0.0, 1.0, 0.0), (0.0, 0.0, 1.0)], np.float32)
+        two = np.array([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], np.float64)
+        held = voxel_module.shared_planes(
+            two, np.array([0, 1], np.int64), cross, voxel_module._lattice(None, two, side), side)
+        self.assertTrue(
+            bool(np.allclose(np.abs(held), np.abs(cross), atol=1.0e-6)),
+            "a fold averaged two sheets into one: %s" % str(held),
+        )
+        empty = voxel_module.shared_planes(centers, np.zeros(0, np.int64), dirs, lattice, side)
+        self.assertTrue(bool(np.allclose(empty, dirs)))
 
     def test_two_faces_of_a_sheet_do_not_cancel(self):
         centers, side, cen, nrm = self._sheet()
@@ -1590,6 +1867,38 @@ class VoxelMeshTransferTest(unittest.TestCase):
         self.assertEqual(int(found.sum()), 0)
         self.assertEqual(dirs.shape, (centers.shape[0], 3))
 
+    def test_a_facet_outvotes_the_slivers_along_it(self):
+        """Candidates count for the surface they cover, not for being triangles.
+
+        The voxel is one side wide and its neighbourhood holds two triangles: a facet pointing
+        through the sheet, and a sliver pointing along it that sits closer than the facet does.
+        Counting triangles equally, the sliver wins the average and the voxel is lit 45 degrees
+        off the surface it lies in. Counting areas, which is what ``source_surface`` now ships
+        beside the centres and the normals, the facet wins and the answer is the sheet.
+        """
+        centers = np.array([(0.5, 0.5, 0.5)], np.float64)
+        cen = np.array([(0.5, 0.5, 0.9), (0.5, 0.5, 0.6)], np.float64)
+        nrm = np.array([(0.0, 0.0, 1.0), (1.0, 0.0, 0.0)], np.float64)
+        area = np.array([4.0, 0.01], np.float64)
+        flat, _found = voxel_module.mesh_surfaces(centers, 1.0, cen, nrm)
+        self.assertGreater(
+            float(np.abs(flat[0, 0])), 0.60,
+            "the unweighted mean did not let the nearer sliver tie the facet: %s"
+            % str(flat[0]),
+        )
+        dirs, found = voxel_module.mesh_surfaces(centers, 1.0, cen, nrm, tri_area=area)
+        self.assertTrue(bool(found.all()))
+        self.assertGreater(
+            float(dirs[0, 2]), 0.999,
+            "a triangle a hundred times smaller than the facet it shares a voxel with still "
+            "won the average: %s" % str(dirs[0]),
+        )
+        self.assertLess(float(np.abs(dirs[0, 0])), 0.01)
+        # A surface handed over without the lane is averaged as it always was, so the third
+        # element stays optional for every caller that has not been updated.
+        same = voxel_module.mesh_surfaces(centers, 1.0, cen, nrm, tri_area=None)
+        self.assertTrue(bool(np.allclose(same[0], flat, atol=1.0e-6)))
+
     def test_signed_axes_flips_only_the_inward_ones_it_was_shown(self):
         side = 0.1
         geo = _fake.brick_voxel_geometry(
@@ -1613,6 +1922,14 @@ class VoxelMeshTransferTest(unittest.TestCase):
         geo.colors[:, 3] = 1.0
         self.assertIsNone(voxel_module.signed_axes(geo, ref, found))
         self.assertIsNone(voxel_module.signed_axes(geo, None, None))
+        # And the flag it was handed is the mesh's *certainty*, not its reach: an axis facing the
+        # way the nearest triangle does, in a neighbourhood the two faces of a leaf tie, keeps the
+        # sign the file carries, because the shader turns that voxel by the eye anyway.
+        geo.colors[:, 3] = 0.0
+        self.assertIsNone(
+            voxel_module.signed_axes(geo, ref, np.zeros(count, bool)),
+            "an unsettled side was read as the surface's",
+        )
 
     def test_the_reference_asset_transfer_reaches_most_voxels(self):
         res = _real_resource()
@@ -1620,10 +1937,19 @@ class VoxelMeshTransferTest(unittest.TestCase):
         cluster = res.node_voxel_clusters(node)[-1]
         mesh = source_surface(res, node, res.geometry(cluster))
         self.assertIsNotNone(mesh, "the leaf node carries no mesh to ask")
+        self.assertEqual(
+            len(mesh), 3,
+            "the source surface stopped carrying the lane the transfer weights itself by",
+        )
+        self.assertGreater(
+            float(np.median(np.asarray(mesh[2], np.float64))), 0.0,
+            "the areas lane is all zeros, so every voxel would be answered by nothing",
+        )
         geo = res.geometry(cluster)
         centers = np.asarray(geo.positions, np.float32).reshape(-1, 3)
         side = float(geo.voxel_size)
-        dirs, found = voxel_module.mesh_surfaces(centers, side, mesh[0], mesh[1])
+        dirs, found = voxel_module.mesh_surfaces(centers, side, mesh[0], mesh[1],
+                                                 tri_area=mesh[2])
         share = float(found.mean())
         self.assertGreater(
             share, 0.75, "the source mesh answered only %.3f of the voxels" % share)
@@ -1634,8 +1960,8 @@ class VoxelMeshTransferTest(unittest.TestCase):
         plain, plain_ok = voxel_module.surface_planes(geo, report)
         filled, filled_ok = voxel_module.surface_planes(geo, None, mesh=mesh)
         self.assertGreaterEqual(
-            float((filled_ok.reshape(-1) > 0.5).sum()),
-            float((plain_ok.reshape(-1) > 0.5).sum()),
+            float((filled_ok.reshape(-1) >= voxel_module.PLANE_PRESENT).sum()),
+            float((plain_ok.reshape(-1) >= voxel_module.PLANE_PRESENT).sum()),
             "handing over the mesh lost voxels rather than gaining them",
         )
         self.assertGreaterEqual(

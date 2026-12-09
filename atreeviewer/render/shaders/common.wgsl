@@ -590,8 +590,8 @@ fn material_id_color(index: i32) -> vec3<f32> {
 /// one view, because a single view flatters any rule that leans on the eye. Lighting
 /// every thin voxel by its stored axis measures 88 degrees of median disagreement;
 /// the frame axis alone, 49.8 with 23 degrees of swing as the tree turns; with the
-/// mesh transfer in front of it, 34.0 and 20. See docs/FORMAT.md section 5.3 and
-/// docs/CONTRACT.md 10.57.
+/// mesh transfer in front of it, 8.2 and 3.0. See docs/FORMAT.md section 5.3 and
+/// docs/CONTRACT.md 10.57, 10.60 and 10.61 for the current ring readings.
 const NDF_ISOTROPIC: f32 = 0.21;
 
 /// The direction a degenerate voxel is lit by, when the container has one to offer:
@@ -606,15 +606,37 @@ const NDF_ISOTROPIC: f32 = 0.21;
 /// mesh and the voxel representation of one node against each other through a ring of
 /// cameras, the displayed normal sat 25 degrees from the mesh's at best and swung 19
 /// degrees over a full turn, which is exactly what looking wrong after a rotation
-/// means. The lane below measures 34 degrees with 20 of swing on the same asset, and a
-/// flat leaf comes out one colour because one voxel neighbourhood is one answer.
+/// means. The lane below measures 8.2 degrees from the mesh with 3.0 of swing on the
+/// same asset, against 48.6 and 77.5 for the same scene with no mesh to ask, and a
+/// flat leaf comes out one colour because one voxel neighbourhood is one answer. The
+/// first pair is the ring the test prints; the 25 and 19 above are what an earlier
+/// helper reported, one that folded the alpha lane into every direction it compared and
+/// so divided each angle by about two (docs/CONTRACT.md 10.59).
 ///
-/// w is zero for a solid voxel, whose stored axis really is its normal, and for a
-/// cluster whose lattice could not be read; among the thin ones every lane is filled,
-/// the frame axis standing where neither the mesh nor a fitted sheet reaches. See
-/// docs/CONTRACT.md 10.58.
+/// w says two things at once, which is why it is graded rather than a flag: at the bottom the
+/// lane holds nothing (a cluster whose lattice could not be read, or one that ships a second
+/// uv set, so the slot is a texture coordinate and not ours), in the middle the direction below
+/// is a lattice fit or a box frame axis whose side means as much as an eigenvector's does, and
+/// at the top one face of the source surface holds the voxel's neighbourhood, which is the only
+/// case in which the mesh's side is the surface's side. ``shade_fragment`` reads the top step and
+/// only turns the lower ones toward the eye. A solid voxel keeps its stored axis as its direction,
+/// and w tells whether ``voxel.signed_axes`` was able to give that axis the mesh's side too. A
+/// leaf modelled as two sheets about seven tenths of a voxel apart ties the two sides of the
+/// neighbourhood, and a voxel that claimed the top step there was trusting a coin toss: held at
+/// the top step whatever the balance said, it kept whichever side the nearest triangle happened to
+/// be on and left the shader to draw it unturned, which put 0.139 of the pixels in the opposite
+/// hemisphere from the mesh's own drawing against 0.115 here and needed a 1.4 degree rotation of
+/// the whole field to line up instead of 1.0. See docs/CONTRACT.md 10.58, 10.59, 10.60 and 10.61.
+///
+/// The steps are 0.0, 0.5 and 1.0 and the tests sit between them, not on them. This lane is an
+/// interpolated varying on the hardware backend, and fixed point barycentrics do not sum to
+/// exactly one, so a constant written as 0.5 reaches a fragment as 0.5 plus or minus an ulp: a
+/// test written against 0.5 split the thin voxels between the two branches depending on where in
+/// the box a pixel fell, which showed as 14.3 per cent of the pixels taking a different branch
+/// per backend and the hardware/compute disagreement rising from 10 to 90 degrees. A comparison
+/// with margin cannot be crossed by that jitter. NDF_ISOTROPIC above is placed the same way.
 fn voxel_surface_normal(v: Varyings, fallback: vec3<f32>) -> vec3<f32> {
-    if (v.color.a < NDF_ISOTROPIC || v.voxel_plane.w < 0.5) {
+    if (v.color.a < NDF_ISOTROPIC || v.voxel_plane.w < 0.25) {
         return fallback;
     }
     let p = v.voxel_plane.xyz;
@@ -677,8 +699,12 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     // lie in speaks instead, and the pack ships it alongside the voxels. See
     // NDF_ISOTROPIC above for where the two cases divide.
     //
-    // The packed direction has no meaningful sign, an eigenvector never does, so it
-    // goes through the turn below like the axis does rather than around it.
+    // Whether the pack can vouch for this direction's *side*. The plane lane's fourth
+    // component carries the answer (TRUST_MESH and TRUST_LATTICE in render/voxel.py): a direction
+    // copied off the source mesh carries the side of whichever face of it held the neighbourhood,
+    // and one the lattice fitted or the box frame supplied carries an eigenvector's, which means
+    // nothing until something settles it. Where the two faces of a leaf tie, nothing was settled.
+    let settled = v.voxel_plane.w >= 0.75;
     if (axis) {
         let surface = voxel_surface_normal(v, normal);
         normal = surface;
@@ -689,19 +715,23 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     // which is the opposite test: reading dot < 0 here flipped every normal that
     // already faced the viewer, and world_normal made that visible.
     //
-    // A voxel cluster's normal is an axis rather than a direction, so it is always
-    // turned: the builder replaces the interpolated mesh normal with the principal
-    // axis of the voxel's normal distribution function (see docs/FORMAT.md section 5
-    // and the voxel_ndf header field), and the sign of an eigenvector is an
-    // artefact of the solver, not surface orientation. Reading that sign as if it
-    // meant something put a third of every voxel leaf in the opposite hemisphere
-    // from the same leaf drawn as a mesh.
-    if ((two_sided > 0u || axis) && dot(normal, view_dir) > 0.0) {
+    // A voxel whose side nobody settled is turned toward the eye whatever the material says,
+    // because the eye is the only thing in the frame that can pick between two antipodes of an
+    // axis (docs/FORMAT.md section 5, voxel_ndf). Reading such a sign as surface orientation put
+    // a third of every voxel leaf in the opposite hemisphere from the same leaf drawn as a mesh.
+    //
+    // A settled one is not: one face of the surface holds its neighbourhood, the mesh keeps that
+    // side across a rotation, and so the voxel keeps it too and the two can be compared. This used
+    // to turn every voxel and push the turned value back into ``normal``, which made a
+    // camera-dependent quantity out of the thing the attribute channels exist to show -- measured
+    // on the shipped asset against its own two sided leaf material, 36.9 degrees of median
+    // disagreement with 73.8 of swing as the tree turned, against the 8.2 and 3.0 the ring test
+    // prints for the same frames unturned. See docs/CONTRACT.md 10.58, 10.59 and 10.60.
+    let arbitrary = axis && !settled;
+    if ((two_sided > 0u || arbitrary) && dot(normal, view_dir) > 0.0) {
         shading_normal = -normal;
     }
-    if (axis) {
-        // The turn is part of decoding the attribute, so the attribute channels,
-        // which show the stored value untouched for a mesh, show it here too.
+    if (arbitrary) {
         normal = shading_normal;
     }
 
@@ -710,8 +740,9 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     if (frame.channel == CH_VERTEX_NORMAL) {
         // The stored attribute, before the two sided turn: an asset whose normals
         // point away from the camera has to read that way here, or the channel
-        // cannot tell a bad bake apart from a double sided material. A voxel draw
-        // is exempt: for it the turn above is the decode, not a display choice.
+        // cannot tell a bad bake apart from a double sided material. A voxel reads the
+        // same way: its direction is the source mesh's, and a channel that turned with
+        // the eye could never be compared against the mesh it was sampled from.
         out = vec4<f32>(normal * 0.5 + 0.5, alpha);
     } else if (frame.channel == CH_VERTEX_TANGENT) {
         var tangent = v.tangent;

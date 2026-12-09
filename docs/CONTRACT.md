@@ -4278,4 +4278,221 @@ accuracy loss is real and bigger, and no second asset was measured to find out w
 leaf thickness or of this tree.  The sign fix covers isotropic voxels against a mesh reference, which is a
 better answer than the 10.54 fold and not a guarantee about a surface the file does not describe.
 
+## 10.59 The measurement was wrong before the rule was, so the ring got honest and then got wider
+
+**The report.**  The user turned the tree a third time.  Nothing in the picture had changed since 10.58 was
+accepted, which meant either the rule was still wrong or the number quoted for it was, and the second turned
+out to be true first: `tests/test_render_voxel.py::_unit_normals` decoded a normal channel and normalised
+all four lanes of the pixel it was handed, alpha included.  A row of three direction components and a 1.0 is
+at least as long as the direction it encodes, so every vector came out short by a factor between one and
+two, and every angle taken from it was divided by about the same: a pair that really sits at 180 degrees
+read as exactly 90.  The gates written on top of it could not have failed on the worst picture the format
+can produce, and one of them -- the backend parity p95 -- was found to be reading 12.4 degrees the moment
+the lanes were counted properly, where it had been passing at 12.0.
+
+So the ring was rebuilt around four statistics instead of one, and then the rule was re-tested against them.
+What was ruled out, each by a measurement rather than by reasoning:
+
+- **A normal lane transformed by the wrong matrix.**  If the voxel field were the mesh field turned -- an
+  inverse transpose missing, part space against assembly space -- every per pixel statistic would still read
+  as ordinary noise.  Orthogonal Procrustes over the paired directions of the two renders answers that and
+  says 3.0 degrees median across the poses, and turning the field by that much does not help.  The two paths
+  agree about which way the surface faces.
+- **The two representations drawing different ground.**  A silhouette mismatch would make the comparison
+  meaningless and would grow as the camera moved.  Intersection over union of the painted masks is 0.60 to
+  0.76 across the ring, and the voxel box shell is where the difference lives.
+- **The camera facing turn.**  It is load bearing.  Taking it out of the attribute decode moves the median
+  from 15.1 to 17.4 degrees and the swing from 13.1 to 19.7, because 28 percent of the undecoded voxel
+  normals point away from the eye while the mesh's own displayed normals point away 1.5 percent of the time.
+  The asset's mesh is a closed skin, so this is not a display choice hiding a sign error on the mesh side:
+  the voxel sign really is the unreliable one.
+- **Asking the mesh for the solid voxels as well as the degenerate ones.**  The stored axis of a near
+  isotropic distribution is the least meaningful direction the solver can return, and on the shipped leaf
+  60.6 percent of the finest cluster is isotropic.  Measured neighbour to neighbour, transferring every voxel
+  halves the roughness of the field: 52.1 degrees between adjacent voxels becomes 22.8.  Measured on screen
+  it does nothing: 15.1 becomes 15.9 degrees of median error, and the coarse ladder moves the same way.  The
+  anisotropy split therefore stays, and this is the case where the offline oracle and the rendered
+  comparison disagree and the rendered one wins.
+- **Which hemisphere wins, and what each triangle counts for.**  Folding onto the weighted majority instead
+  of the nearest triangle changes nothing, 15.1 against 15.1.  Weighting the average by triangle area helps a
+  little and consistently, 15.1 to 14.6 on the finest ladder and 43.7 to 43.1 on the coarsest, and it is the
+  only one of the candidates that is a principled statement rather than a coin toss: the median triangle of
+  this leaf is 1.7e-6 of a unit square and the largest is seventy times that, so counting triangles equally
+  lets the slivers along a crease outvote the facet a coarse voxel sits on.
+- **Sampling the mesh at the eight corners of each box instead of at its centre.**  The one candidate that
+  measures a real gain on screen: 15.1 to 12.6 degrees, and 43.7 to 39.8 at the coarse end.  Not shipped.  It
+  costs 6.7 times the centre gather, 0.078 s becoming 0.526 s for 23 432 voxels, which is seconds per
+  cluster and tens of seconds for a tree; it abandons the one direction per voxel that makes a flat leaf one
+  colour; and the compute backend's record carries one plane per voxel, so the two voxel paths would part
+  company.  It stays on the table as the known way to buy the last few degrees.
+
+**The ruling.**  Three things change, and the fourth is a record of what will not be claimed.
+
+1. `_unit_normals` decodes the three direction lanes and says in its docstring why the fourth is dropped, so
+   a gate cannot be written on a compressed angle again.  The two helpers in `tests/test_render_channels.py`
+   already sliced to three and are untouched.
+2. `geometry.source_surface` returns `(centres, normals, areas)` for the node's mesh triangles in the voxel
+   cluster's own space, and `voxel.mesh_surfaces` takes the third lane as `tri_area` and weights the fold and
+   the average by it.  The tuple is read by index everywhere, so a caller that still hands over two lanes
+   keeps working and keeps the equal weights it always had; `surface_planes` asks for the third only when it
+   is there.
+3. The ring case `test_the_transfer_pulls_the_voxel_channel_toward_the_mesh_over_a_ring` draws what the app
+   draws -- one cluster per node, the finest of its ladder, not every level stacked in the same frame --
+   over six poses, and asserts four statistics: the median angle (at most 20, measured 14.6), the swing
+   across the poses (at least five degrees better than the same scene without the transfer, measured 7.6,
+   and at most 18, measured 13.6, where the untransferred field swings 26.1), the Procrustes turn (at most
+   12, measured 3.0), and the ratio between the voxel picture's own pixel to pixel roughness and the mesh's
+   (at most 2.2, measured 1.7).  The backend parity gate moves from 12.0 to 14.0 degrees p95, which is the
+   same disagreement read correctly.
+4. The coarse end of a ladder is not claimed to agree and is not a bug in the transfer.  At side 0.0089 the
+   comparison above reads 43.1 degrees median and its texture statistic reads 0.0 -- every box one flat
+   colour, while the mesh's own neighbouring pixels differ by 16.3 degrees.  One direction per voxel cannot
+   describe a surface whose pixels disagree by that much among themselves.  What is wrong there is which
+   level is drawn, and picking a level by projected size is a decision about the draw set that section 9.5
+   and the frozen default rule do not authorise this clause to make.
+
+**Not claimed.**  Fourteen point six degrees is not agreement either; it is a leaf that reads as the same
+leaf from every side, and it is now measured against the mesh's own 16.3 degrees of pixel to pixel
+roughness, which says the residual is decorrelated detail rather than a rule pointing the wrong way -- a
+claim the turn statistic supports and no single view number could have made.  The texture gate tolerates a
+voxel picture 2.2 times as rough as the mesh's while the measured ratio is 1.7, so it is a fence around the
+mosaic, not a promise of a gradient.  The area weight was measured on one leaf of one asset.  The `tri_area`
+lane is optional, so a surface handed over without it is averaged as 10.58 averaged it, and no test yet
+covers a caller that supplies it to a cluster whose triangles are all degenerate.  Nothing here improves a
+node whose ladder has no mesh beside it: for those the source order is still transfer, lattice sheet, frame
+axis, and 145 of the reference asset's 291 nodes default to their coarsest level.
+
+## 10.60 A trust step the shader tests on its own value is a coin toss drawn from the barycentrics
+
+**The report.**  The user looked at dev3 after 10.59 and said the normals were still wrong.  They were, and
+the reason was not in the rule: `surface_planes` had started shipping a fourth component that meant *how much
+this direction can be trusted* -- nothing, the lattice's own, the mesh's -- on the steps 0.0, 0.5 and 1.0, and
+`shade_fragment` read it with `w >= 0.5`.
+
+**What was measured.**  On the hardware backend that component is a *varying*: it is interpolated across the
+triangle, and the barycentric weights are fixed point and do not sum to exactly one.  A constant written to
+all eight corners of a box therefore reaches a fragment as 0.5 plus or minus an ulp, and the comparison
+splits the box.  Scoring the two backends against each other on the transferred cluster of node 7 gave
+14.3 per cent of the covered pixels taking a different branch on the two paths and the disagreement's p95
+going from 10 to 90 degrees -- a pixel on one side of a box face lit by one rule and a pixel on the other by
+the next, which is the confetti the report was about.  The compute backend evaluates the test per record with
+no interpolation at all, so it never splits and never shows the bug.
+
+**The ruling.**  The tests sit between the steps instead of on them: `w < 0.25` for "no lane", `w >= 0.75`
+for "trust the mesh".  A margin cannot be crossed by an ulp of barycentric drift.  `NDF_ISOTROPIC` was
+already placed this way, at 0.21 rather than on any alpha the builder writes, and for the same reason; both
+are now stated in `common.wgsl` where the steps are documented.  Nothing about the *meaning* of the lane
+changed, so no CPU side figure moved.
+
+The second thing this clause fixes is the measurement rather than the rule.  The module's fake material table
+sets `two_sided=False` on every row, and the reference asset's leaf material is literally named
+`TwoSided_Material`; the renderer picks the pipeline per draw from that flag, so a one sided fixture draws the
+mesh with `CullMode.back` and the ring then scores the voxel field against the front half of a surface the
+application never shows.  `tests/test_render_voxel.py` builds `_asset_materials` from the container's own
+material names and copies `double_sided` through, and the ring case uses it.  A one sided table is still the
+right fixture for a material split test, where the point is which of two colours a pixel took.
+
+**Not claimed.**  A margin makes a branch stable; it does not make a lane view independent, which is what
+10.58 and 10.61 are about.  And the boundary is only safe while the steps stay a third of a unit apart: a
+fourth trust level wedged between 0.5 and 1.0 would need the tests moved again, which the shader says in the
+paragraph that carries the numbers.
+
+## 10.61 A leaf is two sheets seven tenths of a voxel apart, so the nearest triangle decides nothing
+
+**The report.**  After 10.60 the user still found the normals wrong, and the standing instruction from the
+second report is the one that matters: a comparison from one view is not evidence, because every wrong rule
+looks right from somewhere.
+
+**What was measured.**  The reference asset's leaf mesh is a *closed solid*: of its 81 931 triangles, 0.434
+have a triangle pointing the opposite way within one voxel side of their own centre and 0.572 within two, and
+the median distance to that antipodal partner is 0.71 sides.  `mesh_surfaces` asked which triangle was
+nearest and took its hemisphere as the voxel's side.  Between two sheets 0.71 sides apart, with the voxel
+centres landing wherever they land, that is a coin toss, and the voxels that lost the toss had been given the
+top trust step -- the step that says *do not turn this toward the eye* -- so the field they made changed as
+the camera moved.  Scoring the pixel classes through the unused tangent channel, the class the mesh had
+settled was the roughest thing in the picture.
+
+Sign coherence, over the voxels the mesh reaches, counted between a voxel and the lattice cell beside it:
+
+| field | touching pairs in opposite hemispheres |
+| --- | --- |
+| the file's own stored axes, solid voxels | 0.029 |
+| those axes signed by the mesh wherever it reaches | 0.065 |
+| those axes signed only where the mesh settles a side | 0.055 |
+| the plane lane, sampled triangle per voxel | 0.258 |
+
+The mesh's side makes a solid voxel's field *less* coherent than the builder's, because two neighbours on one
+leaf are commonly on opposite faces of it.  That is not an argument for keeping the builder's sign: the thing
+to agree with is the mesh as drawn, and a drawn mesh is depth tested, so what shows is whichever face is
+turned toward the eye.
+
+**The ruling.**  Three changes, and each is measured against the ring rather than a single pose.
+
+1. `mesh_surfaces` accumulates the area of its candidates on either side of the sheet it chose and returns
+   the imbalance `|front - back| / mass` as the `mesh_side` evidence lane.  1.0 is a neighbourhood with one
+   face in it, 0.0 the two faces of a leaf in equal measure.
+2. `MESH_SIDE_SETTLED = 0.5` decides who gets `TRUST_MESH`: three quarters of the neighbourhood's area on one
+   face.  Under it the voxel keeps the mesh's *line* -- which triangle it is on is still the best answer to
+   that -- and borrows its *side* from the stored axis, reporting `TRUST_LATTICE`, so the shader turns it
+   exactly as a mesh draw's depth test turns the face.  `signed_axes` is handed that certainty instead of the
+   reach, and flips only the rows the surface actually settled.  On the three finest clusters of node 7 the
+   top step goes from 0.91, 0.98 and 1.00 of thin voxels at a gate of 0.0 to 0.57, 0.37 and 0.18 here.  The
+   rendered picture, six poses:
+
+   | gate | pixels opposite the mesh's own draw | turn that lines the field up |
+   | --- | --- | --- |
+   | 0.0 (nothing settled, i.e. 10.58's behaviour) | 0.139 | 1.4 |
+   | **0.5 (shipped)** | **0.115** | **1.0** |
+   | 0.7 | 0.117 | 1.1 |
+   | 0.9 | 0.122 | 1.2 |
+   | 1.01 (nothing claims the mesh at all) | 0.339 | 12.2 |
+
+   A steeper gate is not a safer gate: it leaves more pixels opposed, because a voxel whose surface did win
+   the neighbourhood is then turned by the eye when it should not be.  Settling *nothing* is the same mistake
+   mirrored, and it is the one that reads as fixed: neighbours agree with neighbours (0.144 of their pairs
+   opposed against the mesh's 0.123, the best number in this table) while the field sits 20, 36, 83, 56, 40
+   and 8 degrees from the mesh at the six poses, swings 75 degrees over a turn, and needs 12 degrees of
+   rotation to line up.  The eye is a perfectly good tie breaker for one frame and a terrible one for the
+   next.
+3. `shared_planes` averages the lane over the lattice, which is the one thing the two representations have in
+   common at this size.  Asking the mesh for a direction copies its *sampling* noise, not its surface: two
+   triangles beside each other on a curved leaf disagree by 34 degrees, while the mesh that draws them shows
+   interpolated vertex normals that change by 14.7 from pixel to its neighbour.  Each voxel takes a Gaussian
+   over the voxels within 1.5 sides whose line is within `acos(0.75)` of 41 degrees of its own, folds each
+   onto its own hemisphere, and realigns to it, so it can move a direction across a surface and never across
+   a side.  Two sweeps.  Field level, thin voxels against their neighbours:
+
+   | passes | roughness | distance from the sampled triangle |
+   | --- | --- | --- |
+   | 0 | 34.0 | 0.0 |
+   | 1 | 23.1 | 7.2 |
+   | **2 (shipped)** | **16.6** | **5.5** |
+   | 3 | 13.3 | 8.9 |
+   | 2 at a 2.5 side window | 12.3 | 8.7 |
+   | 2 at a 1.0 side window | 26.4 | 0.0 |
+
+   Two sweeps at 1.5 sides is where those two columns cross.  A wider window or a third pass buys smoothness
+   with surface, which is blur, and a window of one side has six neighbours, which is not a surface.  Solid
+   voxels are not averaged: folded at their own line, their stored axes already measure 5.6, 8.7 and 15.7
+   degrees between neighbours on the three clusters, against the lane's 34.0 before this.
+
+The ring after all three, one cluster of node 7 against its own mesh over six poses, printed by the test on
+every run: median 8.3 degrees, swing 3.2, 0.236 of pixels over 45, a 1.0 degree turn, and a pixel to pixel
+texture 30.8 against the mesh's 14.7.  The same cluster with nothing asked of the mesh: 48.6, 77.5, 0.501 and
+a 62.3 degree turn.  By pixel class, through the tangent port: the stored axis lights 0.67 of the voxels at
+4.4 degrees median from the mesh, the settled lane 0.84 of the rest at 6.3, and the unsettled lane 46.3 --
+the last being the coin toss cases, which are now turned by the eye the way the mesh's own far face is.
+
+**Not claimed.**  0.206 of the voxel picture's neighbouring pairs are opposed against the mesh's 0.123, and
+the residual is the two sheets themselves: no field that is the same from every side can put one normal on
+both faces of a leaf that is thinner than a voxel.  The gate and the window are tuned on one node's three
+finest clusters of one asset.  The averaging's visible gain is far smaller than its field level gain -- the
+ring's texture goes 31.9 to 30.8 where the field goes 34.0 to 16.6 -- because a box paints one direction
+across every pixel it covers, so most touching pixel pairs are inside a single voxel and the improvement
+shows up between boxes rather than in the median.  The shipped accuracy did move slightly the other way on
+that statistic (median 7.9 to 8.3 degrees), which is the 5.5 degrees of surface the table above is paying
+for; it is kept because the alternative is a lane that carries one triangle's opinion per voxel.  Nothing
+here makes a coarse ladder end agree with its mesh, which remains 10.59's fourth point: 43 degrees and one
+flat colour per box.
+
 

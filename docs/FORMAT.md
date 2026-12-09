@@ -313,13 +313,20 @@ voxel neighbourhood at 0.24 coverage, 52 for a box face and 90 for the stored ax
 This viewer asks the mesh first. `render/voxel.surface_planes` returns one direction per voxel from three
 sources in that order: the transferred mesh normal, the sheet fitted through the voxel's own neighbourhood
 wherever the mesh does not reach, and the frame axis the stored direction lies in for everything left, so
-that no voxel is lit by a line through its own surface. The shader reads that direction out of the uv1
-slot in `render/shaders/common.wgsl` and never derives anything from the eye, which is the property the
-rules this replaced did not have. Below the crossover the record's axis is used, and the transfer signs it
-as well: about 0.40 of the solid voxels store an axis pointing into the surface, and where the mesh is
-beside them that flips them, from 9.0 degrees of signed disagreement to 4.6. `docs/CONTRACT.md` 10.58
-measures the transfer through a ring of cameras, 10.57 the plane rule it sits on top of, and 10.56 the box
-face rule before that.
+that no voxel is lit by a line through its own surface. The shader reads that direction out of the uv1 slot
+in `render/shaders/common.wgsl`, and it reads one more thing with it: the fourth component of that slot says
+whether the *side* of the direction means anything, which is a question the format cannot answer for a leaf
+modelled as a closed solid -- the shipped asset's triangles sit 0.71 of a voxel side from an antipodal one, so
+the nearest triangle between two faces is a coin toss and 0.26 to 0.38 of the plane directions it hands back
+point the opposite way to their neighbours'. Where one face of the surface holds the neighbourhood the
+direction ships with the mesh's side and the shader leaves it alone; where the two tie the shader turns it
+toward the eye, which is what a mesh draw's depth test does with the face it shows. Below the crossover the
+record's axis is used, and the mesh signs that as well, but only on the rows its side settled: 0.27 to 0.33 of
+the solid voxels store an axis pointing into the surface, gated signing takes the median signed disagreement
+from them 3.4 degrees to 2.1 and the share more than 90 degrees off from 0.334 to 0.065 on the finest cluster,
+and the rest of those are the ties, which the eye settles. `docs/CONTRACT.md` 10.61 measures the two faces,
+10.60 the boundary the trust lane is tested on, 10.58 the transfer through a ring of cameras, 10.57 the plane
+rule it sits on top of, and 10.56 the box face rule before that.
 
 ## 6. Spaces: part versus assembly
 

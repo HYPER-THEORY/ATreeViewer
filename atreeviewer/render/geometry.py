@@ -480,8 +480,8 @@ def _expand_voxel_attributes(geo: Any, count: int, normals: Any = None
     return positions, indices, normals, tangents, colors, uv_sets
 
 
-def source_surface(res: Any, node: Any, geo: Any) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-    """Return the node's mesh triangles ``(centres, normals)`` in ``geo``'s space, or None.
+def source_surface(res: Any, node: Any, geo: Any) -> Optional[Tuple[np.ndarray, ...]]:
+    """Return the node's mesh triangles ``(centres, normals, areas)`` in ``geo``'s space, or None.
 
     A leaf node carries one mesh cluster and the voxel ladder that replaces it at a distance,
     so the mesh is the surface the voxels were sampled from. Asked of the shipped asset it
@@ -490,6 +490,11 @@ def source_surface(res: Any, node: Any, geo: Any) -> Optional[Tuple[np.ndarray, 
     can do everywhere is 52 and the stored axis is 90 off by construction. It also carries a
     sign, which nothing else about a voxel does: two fifths of the solid voxels store a normal
     pointing into the leaf, and that is the part of the mismatch that moves when the camera does.
+
+    The third lane is the triangle's own area, which the transfer needs as a weight: a coarse
+    voxel holds hundreds of triangles and the median one on this asset is 1.7e-6 of a unit
+    square while the largest is seventy times that, so counting them equally lets slivers at
+    the edge of a fold outvote the facet the voxel actually covers.
 
     Returns None when there is no mesh for the node, no transform, or a mesh with no triangles.
     The degenerate cases matter here because a cluster of a non leaf node, or a geometry built
@@ -527,7 +532,10 @@ def source_surface(res: Any, node: Any, geo: Any) -> Optional[Tuple[np.ndarray, 
         return None
     rel = np.linalg.inv(np.asarray(to_voxel, np.float64)) @ np.asarray(to_mesh, np.float64)
     rot = rel[:3, :3]
-    centres = pos[tri].mean(axis=1) @ rot.T + rel[:3, 3]
+    corner = pos[tri] @ rot.T + rel[:3, 3]
+    centres = corner.mean(axis=1)
+    span = np.cross(corner[:, 1] - corner[:, 0], corner[:, 2] - corner[:, 0])
+    area = 0.5 * np.linalg.norm(span, axis=1)
     try:
         # Normals are not points: a non uniform scale in either transform means the direction
         # has to go by the inverse transpose to stay perpendicular to the surface.
@@ -535,10 +543,12 @@ def source_surface(res: Any, node: Any, geo: Any) -> Optional[Tuple[np.ndarray, 
     except np.linalg.LinAlgError:
         return None
     normals = normals / np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
-    keep = np.isfinite(centres).all(axis=1) & np.isfinite(normals).all(axis=1)
+    keep = (np.isfinite(centres).all(axis=1) & np.isfinite(normals).all(axis=1)
+            & np.isfinite(area))
     out = None
     if bool(keep.any()):
-        out = centres[keep].astype(np.float32), normals[keep].astype(np.float32)
+        out = (centres[keep].astype(np.float32), normals[keep].astype(np.float32),
+               area[keep].astype(np.float32))
     if borrowed:
         cache.pop(mesh_cluster, None)
     return out
@@ -1137,12 +1147,15 @@ class GeometryCache:
             if mesh is not None:
                 # The stored axes of the solid voxels are the surface for real but carry an
                 # eigenvector's sign, and about two fifths of them face into the leaf. The mesh
-                # settles which way is out, once, in cluster space, and both backends then draw
-                # the same array instead of each turning the normal toward whatever the camera
-                # happens to see. The gather that answers it is the one the fit already paid
-                # for, so it comes out of the evidence rather than being run a second time.
+                # settles which way is out wherever one face of the sheet actually won the
+                # neighbourhood, once, in cluster space, and both backends then draw the same
+                # array instead of each turning the normal toward whatever the camera happens to
+                # see. Where the two faces of a leaf tie nothing was settled and the builder's own
+                # sign stands, which the plane lane reports as unsettled. The gather that
+                # answers it is the one the fit already paid for, so it comes out of the evidence
+                # rather than being run a second time.
                 signed = voxel_module.signed_axes(
-                    geo, evidence.get("mesh_ref"), evidence.get("mesh_found"))
+                    geo, evidence.get("mesh_ref"), evidence.get("mesh_settled"))
         block, indices, meta = build_vertex_block(geo, plane, signed)
         device = self._device
         vertex_buffer = None

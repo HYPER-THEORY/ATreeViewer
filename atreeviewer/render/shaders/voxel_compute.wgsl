@@ -373,12 +373,13 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     // footprint whose normal is nearly edge on to the camera needs both.
     let two_sided = select(Frame.two_sided, draw.two_sided, draw.two_sided > 0u);
     var flip = 0u;
-    // An axis normal is turned toward the eye by shade_fragment() whatever the
-    // material says, and the plane direction of a degenerate voxel is an axis for
-    // this purpose too: the pixel's answer is it or its antipode, whichever the sign
-    // of the same dot puts nearer the eye. So the footprint is classified against
-    // whichever of the two lights it.
-    if (two_sided > 0u || draw.axis_normal > 0u) {
+    // An axis whose side nobody settled is turned toward the eye by shade_fragment() whatever
+    // the material says, and the plane direction of a degenerate voxel is an axis for this
+    // purpose too: the pixel's answer is it or its antipode, whichever the sign of the same dot
+    // puts nearer the eye. So the footprint is classified against whichever of the two lights.
+    // A direction the source mesh settled is not: it keeps its side across a rotation exactly
+    // like the mesh it came from, and only a two sided material turns it.
+    if (two_sided > 0u || (draw.axis_normal > 0u && vary.voxel_plane.w < 0.75)) {
         let gx = nview.x * tan_x;
         let gy = nview.y * tan_y;
         // The two brackets are the midpoints of the ndc ranges the walk below visits,
