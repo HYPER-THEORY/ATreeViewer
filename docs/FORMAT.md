@@ -270,6 +270,17 @@ recovers their directions. They are the residual a voxel view of the normal
 channels keeps against a mesh view, which is a property of the asset and not of
 the reader.
 
+The **A lane is payload, so it is never an opacity.** The paragraph above section
+5.1 states the byte's meaning; a reader has to act on it. Feeding `color.a` into
+the fragment alpha makes the material channels clip against a number that
+describes a distribution, which discards geometry the builder never meant to
+hide: on asset A, node 11, cluster 29 at the shipped default threshold of 0.333,
+0.30 of the voxels disappeared from `world_normal` while `vertex_normal`, which
+ignores alpha, kept them all. So `DrawParams` carries a second voxel bit,
+`color_a_data`, and `shade_fragment()` multiplies the vertex colour into the
+alpha only when it is clear. A mesh keeps its imported vertex alpha: for a mesh
+that lane is opacity, and a part authored transparent has to draw transparent.
+
 ## 6. Spaces: part versus assembly
 
 This is the rule the renderer must never get wrong:

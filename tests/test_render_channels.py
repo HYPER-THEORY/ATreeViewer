@@ -2824,6 +2824,125 @@ class MaterialReadingTest(unittest.TestCase):
             "double sided rule are one rule",
         )
 
+    def test_a_double_sided_face_shows_one_normal_on_every_channel(self):
+        """Two sided means the face has no fixed side, so its stored sign is not a fact.
+
+        ``docs/CONTRACT.md`` 10.56 closes the gap 10.54 left open: a voxel axis was
+        turned toward the eye on ``vertex_normal`` while a double sided mesh kept the
+        winding the modeller happened to use. On asset A, node 11, that put 0.40 of the
+        mesh leaf against 0.00 of the same leaf drawn as voxels, and the two
+        ``vertex_normal`` pictures differed by 66 degrees. It also made one mesh
+        contradict itself: its ``world_normal`` was already the turned vector, so the
+        two channels of the same pixels showed opposite hemispheres. UnrealEngine's
+        normal debug views print the facing corrected normal for the same reason and
+        give the raw sign a view of its own. The single sided rows above still gate the
+        bad bake reading, which is what the channel is for when a face does have a side.
+        """
+        renderer = _STATE["renderer"]
+        renderer.set_two_sided(False)
+        baked = _fake.uv_plane_geometry(
+            cluster=10, half_x=float(WIDTH) / float(HEIGHT), half_y=1.0
+        )
+        baked.normals[:, 2] = -1.0
+        item = RenderItem(
+            geo=renderer.geometry_cache.upload(
+                baked, np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+            ),
+            node=10,
+            cluster=10,
+        )
+
+        def blue(channel, two_sided):
+            frame = render_plane(
+                channel, background=False, camera=_STATE["plane_camera"],
+                materials=_fake.material_table(count=1, two_sided=two_sided),
+                items=[item],
+            )
+            mask = frame[..., 3] > 0
+            self.assertGreater(int(mask.sum()), 2000, "drew nothing on %s" % channel)
+            return int(np.median(frame[..., 2][mask]))
+
+        single = (blue("vertex_normal", False), blue("world_normal", False))
+        double = (blue("vertex_normal", True), blue("world_normal", True))
+        print(
+            "double sided plane blue median: single sided vertex/world %d/%d, "
+            "two sided vertex/world %d/%d" % (single[0], single[1], double[0], double[1])
+        )
+        self.assertLess(
+            single[0], 8, "a face with a real side had its stored sign rewritten"
+        )
+        self.assertGreater(
+            double[0], 247,
+            "vertex_normal showed a sign the shading of the same draw threw away",
+        )
+        self.assertLess(
+            abs(double[0] - double[1]), 2,
+            "with no normal map bound, the attribute and the evaluated normal are the "
+            "same vector, so the two channels cannot claim opposite hemispheres",
+        )
+
+    def test_a_voxel_colour_lane_never_clips_geometry(self):
+        """A voxel's colour A lane carries the NDF payload, so it is not an opacity.
+
+        ``docs/FORMAT.md`` section 5.1 says the byte holds the anisotropy or the
+        coverage, and the builder writes it whatever the material wants. Multiplying it
+        into the fragment alpha made the material channels clip against a number that
+        describes a distribution: on asset A, node 11, cluster 29 kept 1997 pixels on
+        ``vertex_normal`` but 1390 on ``world_normal``, while the same leaf as a mesh
+        held 2128 on both. The attribute channels never clipped, so the channel switch
+        thinned the leaf instead of recolouring it. ``DrawParams`` slot 31 separates the
+        payload from the tint, and the mesh rows keep their imported vertex alpha.
+        """
+        renderer = _STATE["renderer"]
+        voxels = _fake.brick_voxel_geometry(cluster=12, lod_error=0.12)
+        voxels.colors[:, 3] = 0.05
+        item = RenderItem(
+            geo=renderer.geometry_cache.upload(
+                voxels, np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+            ),
+            node=12,
+            cluster=12,
+        )
+        materials = _fake.material_table(count=1, two_sided=True)
+        counts = {}
+        for channel in ("vertex_normal", "world_normal", "base_color"):
+            frame = render_plane(
+                channel, background=False, camera=_STATE["voxel_camera"],
+                materials=materials, items=[item],
+            )
+            counts[channel] = int(np.count_nonzero(frame[..., 3] > 0))
+        print("voxel payload alpha coverage:", counts)
+        self.assertGreater(counts["vertex_normal"], 2000, "the fixture stopped drawing")
+        for channel, pixels in counts.items():
+            self.assertGreater(
+                pixels, int(counts["vertex_normal"] * 0.95),
+                "%s discarded voxels because the anisotropy byte was read as opacity"
+                % channel,
+            )
+
+        # A mesh is the other half of the rule: its vertex alpha is an imported
+        # opacity, and a payload that made it vanish would hide a transparent part.
+        mesh = _fake.uv_plane_geometry(
+            cluster=10, half_x=float(WIDTH) / float(HEIGHT), half_y=1.0
+        )
+        mesh.colors[:, 3] = 0.05
+        mesh_item = RenderItem(
+            geo=renderer.geometry_cache.upload(
+                mesh, np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+            ),
+            node=10,
+            cluster=10,
+        )
+        clipped = render_plane(
+            "world_normal", background=False, camera=_STATE["plane_camera"],
+            materials=materials, items=[mesh_item],
+        )
+        self.assertEqual(
+            int(np.count_nonzero(clipped[..., 3] > 0)), 0,
+            "a mesh's vertex opacity stopped clipping, so a transparent part would "
+            "draw as an opaque one",
+        )
+
     def test_renderer_two_sided_default_reaches_a_silent_material(self):
         renderer = _STATE["renderer"]
         aspect = float(WIDTH) / float(HEIGHT)

@@ -51,6 +51,11 @@ struct FrameUniform {
     pad2: f32,
 };
 
+/// One draw record, exactly 32 scalar lanes / 128 bytes, packed by
+/// ``geometry.pack_draw_params``. The last lane, ``color_a_data``, used to be
+/// padding: a 33rd field makes the struct 144 bytes, which no longer fits the
+/// ``min_binding_size`` of the storage binding and every mesh pipeline fails to
+/// compile. Drop a named field before adding one.
 struct DrawParams {
     transform: mat4x4<f32>,  // object -> world, column major as uploaded by numpy .T
     color: vec4<f32>,        // material constant color fallback (display space)
@@ -65,7 +70,7 @@ struct DrawParams {
     node: i32,
     cluster: i32,
     axis_normal: u32,        // 1 when the vertex normal is an axis, not a direction
-    pad1: u32,
+    color_a_data: u32,       // 1 when v.color.a stores data instead of opacity
 };
 
 /// One material row, 256 bytes, sixteen vec4 lanes.
@@ -569,7 +574,13 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     let megaplant = model == MODEL_LEAVES || model == MODEL_TRUNK;
     let material_channel = is_material_channel(frame.channel);
 
-    let vertex_alpha = select(1.0, v.color.a, draw.has_color > 0u);
+    // A voxel record's colour is a payload, not a tint: the builder spends its A
+    // lane on the NDF anisotropy or the coverage, never on opacity (docs/FORMAT.md
+    // section 5.1). Read as opacity it alpha-clipped a third of every voxel leaf on
+    // the material channels while the attribute channels, which ignore alpha, kept
+    // all of them, so the same cluster thinned out as the channel changed. The mesh
+    // keeps its imported vertex alpha.
+    let vertex_alpha = select(1.0, v.color.a, draw.has_color > 0u && draw.color_a_data == 0u);
     let map_alpha = select(1.0, bc_sample.a, mat_has_base_color_map(mat) > 0u);
     var alpha = vertex_alpha * mat.base_color.a;
     if (material_channel) {
@@ -614,19 +625,32 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     if ((two_sided > 0u || draw.axis_normal > 0u) && dot(normal, view_dir) > 0.0) {
         shading_normal = -normal;
     }
-    if (draw.axis_normal > 0u) {
-        // The turn is part of decoding the attribute, so the attribute channels,
-        // which show the stored value untouched for a mesh, show it here too.
+    if (draw.axis_normal > 0u || two_sided > 0u) {
+        // Where the face has no fixed side, the sign of the stored normal is not a
+        // fact about the surface. For a voxel it is an artefact of the eigen solver
+        // (contract 10.54); for a double sided mesh quad it is whichever winding the
+        // modeller happened to use. Showing an artefact on a debug channel makes the
+        // two representations of one leaf disagree, and it makes the channel disagree
+        // with world_normal on the very same pixels, so the turn belongs to the
+        // decode rather than to the shading choice. UnrealEngine takes the same
+        // route: its normal debug views print the TwoSidedSign flipped normal and
+        // give the raw facing its own view (PathTracingDefinitions.h
+        // PATH_TRACER_DEBUG_VIZ_BACKFACING_NORMAL).
+        //
+        // A single sided draw is not in this branch, and that is the point: there the
+        // face does have a side and the stored sign is a fact worth showing, which is
+        // how a bad normal bake stays readable on this channel.
         normal = shading_normal;
     }
 
     var out = vec4<f32>(1.0, 1.0, 1.0, alpha);
 
     if (frame.channel == CH_VERTEX_NORMAL) {
-        // The stored attribute, before the two sided turn: an asset whose normals
-        // point away from the camera has to read that way here, or the channel
-        // cannot tell a bad bake apart from a double sided material. A voxel draw
-        // is exempt: for it the turn above is the decode, not a display choice.
+        // The world space vertex normal with no material influence: what the
+        // attribute says once the faceless sign conventions above are resolved.
+        // This is the channel to read against world_normal -- with no normal map the
+        // two are the same vector, so a difference between them means the map, not
+        // the asset.
         out = vec4<f32>(normal * 0.5 + 0.5, alpha);
     } else if (frame.channel == CH_VERTEX_TANGENT) {
         var tangent = v.tangent;

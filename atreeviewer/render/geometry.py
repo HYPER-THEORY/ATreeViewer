@@ -610,6 +610,7 @@ def pack_draw_params(
     node: int = -1,
     cluster: int = -1,
     axis_normal: int = 0,
+    color_a_data: int = 0,
 ) -> np.ndarray:
     """Pack one ``DrawParams`` record as ``(32,)`` float32.
 
@@ -622,6 +623,14 @@ def pack_draw_params(
     ``voxel_ndf`` setting the stored normal is the principal axis of the voxel's
     normal distribution function, and the sign of an eigenvector carries no
     surface orientation. See ``docs/FORMAT.md`` section 5.
+
+    ``color_a_data`` marks a draw whose vertex colour A lane is a value rather than
+    an opacity, also set for every voxel cluster: the builder spends that lane on
+    the NDF anisotropy or the coverage, so multiplying it into the fragment alpha
+    would clip geometry the builder never meant to hide. The two bits share a
+    source here but stay separate fields: an asset built with ``voxel_ndf`` off
+    stores coverage in the lane and a normal from the mesh, so one can change
+    without the other.
     """
     matrix = np.asarray(transform, dtype=np.float32)
     if matrix.shape != (4, 4):
@@ -643,6 +652,7 @@ def pack_draw_params(
     view[28] = np.int32(node).astype(np.uint32)
     view[29] = np.int32(cluster).astype(np.uint32)
     view[30] = int(axis_normal) & 1
+    view[31] = int(color_a_data) & 1
     return block
 
 

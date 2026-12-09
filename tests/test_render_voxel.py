@@ -977,7 +977,8 @@ class VoxelAxisNormalTest(unittest.TestCase):
     smooth field with no orientation. So the viewer turns a voxel normal toward the eye
     whatever the material's double sided flag says, and one ``DrawParams`` word carries
     that decision from ``pack_draw_params`` to ``shade_fragment``. This case pins the
-    word; ``test_render_channels.MaterialReadingTest`` pins the pixels.
+    word; ``test_render_channels.MaterialReadingTest`` pins the pixels. Its neighbour in
+    the same record pins the other voxel payload rule, ``docs/CONTRACT.md`` 10.56.
     """
 
     def test_axis_normal_lands_in_the_slot_the_shader_reads(self):
@@ -988,11 +989,32 @@ class VoxelAxisNormalTest(unittest.TestCase):
         # The default is the mesh answer, so a caller that forgets the argument cannot
         # turn a part's own normals around.
         self.assertEqual(int(pack_draw_params(eye).view(np.uint32)[30]), 0)
-        # Still 32 slots, and the word after the flag is still padding: the record is
-        # the shader's struct, and a silent overrun would read as a second flag.
+        # Still 32 slots: the record is the shader's struct, and a 33rd lane would
+        # outgrow the storage binding's min_binding_size and fail every pipeline.
         block = pack_draw_params(eye, axis_normal=1)
         self.assertEqual(block.shape, (32,))
+        # axis_normal alone must not set the lane next to it. They share a source at
+        # the pack site (geo.is_voxel) but mean different things, so a caller that
+        # sets one has to get exactly one.
         self.assertEqual(int(block.view(np.uint32)[31]), 0)
+
+    def test_color_a_data_lands_in_the_slot_the_shader_reads(self):
+        """``docs/CONTRACT.md`` 10.56: a voxel's colour A lane is data, not opacity.
+
+        ``shade_fragment`` multiplies the vertex colour into the fragment alpha only
+        when that lane means opacity. With the real material clip of 0.333 in the way,
+        reading the anisotropy byte as alpha discarded 0.30 of every voxel leaf from
+        the material channels while the attribute channels kept it, so the same
+        cluster looked denser on vertex_normal than on world_normal.
+        """
+        eye = np.eye(4, dtype=np.float32)
+        for value, want in ((0, 0), (1, 1)):
+            view = pack_draw_params(eye, color_a_data=value).view(np.uint32)
+            self.assertEqual(int(view[31]), want, str(view[28:32]))
+        self.assertEqual(int(pack_draw_params(eye).view(np.uint32)[31]), 0)
+        view = pack_draw_params(eye, axis_normal=1, color_a_data=1).view(np.uint32)
+        self.assertEqual((int(view[30]), int(view[31])), (1, 1))
+        self.assertEqual(pack_draw_params(eye, color_a_data=1).shape, (32,))
 
 
 if __name__ == "__main__":

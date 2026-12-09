@@ -3964,3 +3964,126 @@ tool's still has it.  The popup drains are bounded at 400 ms, so a Qt that keeps
 alive past `hide()` now costs the full bound instead of a flat 80 ms -- slower, not wrong.  And the
 re-archived baselines are this machine's device pixel ratio, exactly as 10.52 said: they compare
 against runs taken here, not against a laptop at 1.0.
+
+## 10.56 The facing turn belongs to the attribute channel, and a payload byte is never an opacity
+
+**The report.**  The mesh and voxel representations of one node disagree on `vertex_normal` completely,
+not partly, and `world_normal` disagrees too.  Asset A, node 11: cluster 28 is the leaf as a mesh of 132313
+triangles and clusters 29 to 34 are the same leaf as voxel LODs 0 to 5.  Their angles to the mesh span only
+4.2 degrees across the six levels, so a per LOD table would repeat one line six times and is left out.
+Every number below is 400 by 300 offscreen pixels through the shipped path: `MaterialTable.from_resource`,
+the textures resolved out of the `.T3D`, and the material's own alpha clip of 0.333.  The angle is always
+between the mean decoded direction over the foreground of two frames of one scene, and the before and after
+rows come from one session with only the shader changed.
+
+**What the picture actually said.**  Two separate things, and the first is not the one that was reported.
+On the *same* mesh pixels, `vertex_normal` averaged RGB (0.09, 0.20, -0.01) while `world_normal` averaged
+(0.44, 0.27, 0.39): 50.8 degrees apart.  With no normal map bound the two channels are the same vector, so
+the viewer was answering "which way does this face point" twice and getting two answers.  The cause is that
+10.54 wrote its turn into `shading_normal` only and left `vertex_normal` on the stored sign, and a two
+sided material makes that visible: 0.399 of the mesh's `vertex_normal` foreground points away from the eye
+against 0.000 to 0.004 for the voxels, which already obey the axis rule.  Mesh against voxel on
+`vertex_normal` therefore measured 71.0 degrees at the mean direction, 65.7 to 69.9 per voxel LOD on the
+hardware backend and 59.1 to 65.8 on the compute backend.  Read the other way round the voxels were never
+the problem: voxel `vertex_normal` against mesh `world_normal` is 20.7 degrees, in the mesh's own colour
+family.  That is why the report reads as "the vertex normal colours do not match at all" rather than as a
+shading difference.
+
+**The second cause was discarding geometry, and keeping the worst of it.**  `shade_fragment()` multiplied
+`v.color.a` into the fragment alpha whenever the draw had a colour at all.  A voxel cluster always has one:
+`core/resource.py:757` sets `has_colors` to `has_vertex_colors or voxel`, because the colour lane is where
+the builder puts the NDF payload, which `docs/FORMAT.md` section 5 states as "the NDF anisotropy or the
+coverage, not opacity".  So the material channels clipped against the anisotropy byte at 0.333.  Cluster 29
+held 1997 pixels on `vertex_normal`, which ignores alpha, and 1390 on `world_normal` -- 0.304 of the leaf
+gone -- while the mesh held 2128 on both.  Worse than a hole: `docs/FORMAT.md` section 5.1 measures
+`color.a` below 0.10 at 0.984 mean absolute dot with the surface and `color.a` above 0.85 at 0.129, so a
+threshold of 0.333 keeps the degenerate axes and throws away the trustworthy ones.  The clip was not a
+filter, it was an anti-filter, and it is why the reported `world_normal` gap of 24.3 to 28.4 degrees looked
+milder than the `vertex_normal` gap: the pixels that survived were the ones whose normal means something
+else.
+
+**The rule.**  Three sentences, all of them inside `shade_fragment()`.  *A normal is shown with the facing it
+is shaded with*: the eye turn now writes `normal` as well as `shading_normal` whenever it fires, which is
+when the draw is an axis draw or the surface is double sided, so `vertex_normal` and `world_normal` cannot
+claim opposite hemispheres and a mesh agrees with its voxels because both show the turned vector.  *A
+payload byte is not an opacity*: the vertex colour reaches the fragment alpha only when
+`DrawParams.color_a_data` says that lane means opacity, and the viewer clears it for every voxel cluster.
+*A face that has a side still shows the stored sign*: the branch is gated on the same two flags, so a
+single sided draw takes neither of them and `vertex_normal` keeps the stored attribute -- that is how a bad
+bake stays readable, and winding based culling (`renderer.py:665`, `cull_mode=back` unless the material is
+two sided) is what makes the pixels it discards the ones a person was not looking at anyway.  That third
+sentence is the part 10.54 was protecting and it is unchanged.  UnrealEngine splits the same way: the traced hit shader multiplies the
+normal the debug view will print by the facing sign
+(`Engine/Shaders/Private/PathTracing/PathTracingMaterialHitShader.usf:846-850`),
+`PathTracingDebug.usf:1127` prints it as `WorldNormal * 0.5 + 0.5`, and the raw facing is a *different* view
+(`PATH_TRACER_DEBUG_VIZ_BACKFACING_NORMAL` at `PathTracingDefinitions.h:136`, printed at
+`PathTracingDebug.usf:1212`).  Stated honestly the precedent is partial: UE's raster debug views have no
+normal mode at all -- `EDebugViewShaderMode` in `DebugViewModeHelpers.h:22-41` runs from `DVSM_None` to
+`DVSM_StreamingDeficit` with none -- and `DebugViewModeCommon.ush:90` hardcodes `Result.TwoSidedSign = 1`, so
+there is no double sided raster vertex normal view to compare against and the path tracer visualizer is the
+closest thing to one.
+
+**Where the door is.**  `shade_fragment()` is the only place a channel colour is produced and every shader
+file is prefixed with `common.wgsl` at load time, so one condition each covers the mesh, the hardware voxels
+and the compute voxels.  The compute backend needed no companion change the way 10.54 did: its footprint
+classification at `voxel_compute.wgsl:338` is already gated on the same `two_sided > 0u || draw.axis_normal
+> 0u` predicate and it hands `shade_fragment()` a synthetic `view_dir` per lane, so the turn and the pick
+cannot disagree about when to look.  `color_a_data` is `DrawParams` slot 31, the lane 10.54 left as padding,
+packed from the same `geo.is_voxel` at the same single site.  It is a separate field rather than a second
+reading of `axis_normal` because the two facts come from different builder settings: an asset built with
+`voxel_ndf` off would still store coverage in the colour lane, and its colour is unconditional while its
+normal would not be.  The record is now exactly full.  A 33rd lane makes the struct 144 bytes against a
+storage binding of `min_binding_size` 128, and the failure is not subtle -- every mesh pipeline refuses to
+compile with "Buffer structure size 144 ... ended up greater than the given `min_binding_size`", which is how
+this was found.
+
+**Evidence.**  `vertex_normal`, voxels against the mesh: 65.7 to 69.9 degrees falling to 15.9 to 20.1 on the
+hardware backend, 59.1 to 65.8 falling to 10.5 to 16.3 on compute.  `world_normal`: 24.3 to 28.4 falling to
+15.9 to 20.1, with its coverage back to 1890 to 1997 pixels per cluster, equal to `vertex_normal` on the same
+draw instead of 0.70 of it.  The mesh's own away facing fraction: 0.399 falling to 0.004.  The two channels
+now return identical RGB per cluster, which is the correct answer for an asset with no normal map resolved
+and the invariant that lets them check each other.  Three nodes measured with one mesh cluster and one voxel
+cluster each, so the leaf result is not node specific: node 12 at 5.7 degrees on hardware and 7.3 on compute,
+node 11 at 22.5 and 33.1, node 14 at 23.0 and 35.4, with per channel coverage equal on every row.  The
+fixture gates print `single sided vertex/world 0/0, two sided vertex/world 255/255` and `voxel payload alpha
+coverage: vertex_normal 5978, world_normal 5978, base_color 5978`.  `tests/selftest.py` answers 997 pass, 0
+fail, 0 error, 7 skip in 48.21 s of the 50 s budget, against the 994 the branch had; the three new cases cost
+8 ms, 4 ms and 0 ms.
+
+**The gate.**  Three cases, split so that the ABI test does not know what the flag is for and the pixel test
+does not care how it is carried.
+`test_render_voxel.VoxelAxisNormalTest.test_color_a_data_lands_in_the_slot_the_shader_reads` pins slot 31,
+its default of 0, and that `axis_normal` alone cannot set it; its neighbour
+`test_axis_normal_lands_in_the_slot_the_shader_reads` keeps 10.54's assertion that the record stays 32 lanes
+and adds the reason the lane after `axis_normal` is no longer free.
+`test_render_channels.MaterialReadingTest.test_a_double_sided_face_shows_one_normal_on_every_channel` draws
+a front facing quad whose stored normal points away, once with a single sided material and once with a two
+sided one, and reads the blue lane of both `vertex_normal` and `world_normal`: 0 then 255, against 255 for
+`world_normal` in both rows.  The single sided row is the control that keeps the bad bake reading, and it is
+the same control 10.54 left behind, so the two rulings gate one sentence from opposite sides.
+`test_a_voxel_colour_lane_never_clips_geometry` sets a voxel fixture's colour A to 0.05 under the shipped
+clip of 0.333 and requires the same pixel count on `vertex_normal`, `world_normal` and `base_color`, then
+requires a *mesh* with A at 0.05 to draw nothing at all, which is the vertex opacity a transparent part is
+supposed to have.  Reverting either half of the shader turns one of these red: the facing rule fails on "a
+sign the shading of the same draw threw away", the alpha rule on "discarded voxels because the anisotropy
+byte was read as opacity", and reverting only `geometry.py` adds a `TypeError` on the slot case.
+
+**Not claimed.**  The residual 16 to 23 degrees is 10.54's and not this ruling's: about 0.45 of voxels carry
+a degenerate NDF axis that lies in the surface plane, and no byte in the record recovers their normal, so a
+voxel view of a normal channel keeps that gap against a mesh view.  10.54's own per LOD range for this pair,
+24.9 to 31.2 degrees, does not reproduce here either: this tree measured 65.7 to 69.9 at the state that
+entry left behind, and its framing is not recorded in a form that can be rebuilt, so both numbers stand as
+measured and the gap is left open rather than reconciled.  Also unchanged, and measured here for the first
+time: on the compute backend 66 of 1109 overlapping pixels of cluster 29 still read away facing where the
+hardware backend reads none.  They are the near edge on footprints -- mean absolute dot 0.127 against 0.574
+for the pixels both backends agree on, and 39 of the 66 touch the silhouette -- which is the `flip == 1u`
+classification deciding a sign on a dot product that is approximately zero, not the channel rule: the axis
+turn is unconditional inside `shade_fragment()` and both of a mixed record's lanes carry it.  It cannot have
+been made worse here either, since this ruling changes what an axis draw displays only through its alpha,
+and what a *two sided mesh* displays only into a hemisphere the same draw was already lit with.  The same 66
+pixels are why the two voxel backends differ on 105 of 1109 overlapping pixels of this cluster by more than
+half a colour lane where 10.54 measured 0 of them: its fixtures face the camera dead on, so no footprint
+there ever classified as mixed.  Closing it means a per pixel facing test in the resolve stage, which is the
+compute rasterizer's own work and not this one.  And no measurement here isolated a cluster whose material is
+*only* single sided: `Tileable_Material` is the second material of a two material part, so the single sided
+half of the rule rests on the culling argument plus the fixture control rows rather than on a real trunk.
