@@ -163,6 +163,11 @@ FLAG_NORMAL_MAP = 4
 ALPHA_CLIP_UNSET = -1.0
 
 _UV_SLOT = 16  # first float of uv0, one vec4 slot per uv set
+#: First float of the ``uv1`` slot, which a voxel cluster with no second uv set lends
+#: to the lattice surface plane. ``voxel.wgsl`` reads it as a vec4, so all four floats
+#: are usable, and the compute record mirrors the same values across its uv1 and uv2
+#: pairs. See ``pack_voxel_records``.
+_PLANE_SLOT = _UV_SLOT + 4
 
 
 class GeometryUploadError(RuntimeError):
@@ -268,6 +273,25 @@ class RenderItem:
 # ---------------------------------------------------------------------------
 
 
+def _as_rows(value: Any, count: int, width: int) -> np.ndarray:
+    """Shape an attribute handed in by a caller, with the same row check as ``_zeros``.
+
+    The signed normal array comes from ``voxel.signed_axes`` rather than from the geometry, so
+    it needs the same guard: a short array would misalign every channel against the positions.
+    """
+    array = np.asarray(value, dtype=np.float32)
+    if array.shape[0] != count:
+        raise GeometryUploadError(
+            "supplied attribute has %d rows but the cluster has %d vertices"
+            % (int(array.shape[0]), count)
+        )
+    array = array.reshape(count, -1)
+    out = np.zeros((count, width), np.float32)
+    used = min(width, array.shape[1])
+    out[:, :used] = array[:, :used]
+    return out
+
+
 def _zeros(geo: Any, name: str, count: int, width: int) -> np.ndarray:
     """Read an optional per vertex attribute, zero filled when absent.
 
@@ -339,7 +363,8 @@ VOXEL_RECORD_FLOATS = 24
 VOXEL_RECORD_SIZE = VOXEL_RECORD_FLOATS * 4
 
 
-def pack_voxel_records(geo: Any) -> Tuple[np.ndarray, float]:
+def pack_voxel_records(geo: Any, plane: Any = None,
+                       normals: Any = None) -> Tuple[np.ndarray, float]:
     """Return the ``(N, 24)`` float32 per voxel records and the box side length.
 
     The compute backend reads these instead of an expanded mesh, so the content
@@ -347,6 +372,13 @@ def pack_voxel_records(geo: Any) -> Tuple[np.ndarray, float]:
     voxel ``i``: centre, size, normal, tangent, color and the four uv pairs. An
     absent attribute is zero filled exactly the same way, which is what makes a
     channel such as ``vertex_tangent`` agree between the two backends.
+
+    The lattice surface plane goes in the ``uv1`` and ``uv2`` pairs of a cluster
+    that ships at most one uv set (see ``_plane_slot_free``), laid out as
+    ``(x, y | z)`` with the defined flag in ``normal.w``, which no channel reads. The
+    hardware path puts the same four floats in the ``uv1`` slot, where the flag is the
+    slot's own padding, so the pair the backend consistency channel compares is the
+    plane in both and the uv pairs the record cannot spare are left alone.
 
     ``(zeros, 0.0)`` is returned for a mesh cluster; callers must not upload it.
     """
@@ -358,7 +390,10 @@ def pack_voxel_records(geo: Any) -> Tuple[np.ndarray, float]:
     if getattr(geo, "kind", "mesh") != "voxel" or count == 0:
         return np.zeros((0, VOXEL_RECORD_FLOATS), np.float32), 0.0
     _positions, side = voxel_module._center_size(geo)
-    normals = _zeros(geo, "normals", count, 3)
+    # ``normals`` may arrive already signed by the source mesh from ``GeometryCache.upload``.
+    # Both backends have to read the same array, or the two voxel paths disagree on which
+    # side of a leaf faces the camera.
+    normals = _as_rows(normals, count, 3) if normals is not None else _zeros(geo, "normals", count, 3)
     tangents = _zeros(geo, "tangents", count, 4)
     colors = _zeros(geo, "colors", count, 4)
     uv_sets = [np.asarray(uv, np.float32).reshape(count, -1)[:, :2]
@@ -371,10 +406,49 @@ def pack_voxel_records(geo: Any) -> Tuple[np.ndarray, float]:
     block[:, 12:16] = colors
     for index, pairs in enumerate(uv_sets):
         block[:, 16 + index * 2:18 + index * 2] = pairs
+    if _plane_slot_free(geo):
+        dirs, defined = _plane_payload(geo, plane)
+        block[:, 18:20] = dirs[:, :2]
+        block[:, 20] = dirs[:, 2]
+        # The hardware path flags the plane with the fourth component of its uv1 slot,
+        # which is padding in a vec4 lane and so reads zero whenever the plane is not
+        # there. This record packs uv sets end to end with no padding: a cluster with
+        # three of them fills float 21 with a real texture coordinate, and the compute
+        # backend lighting voxels by that is a 123 level disagreement on a four uv
+        # fixture. The flag rides normal.w instead, the one float no channel reads.
+        block[:, 7] = defined[:, 0]
     return np.ascontiguousarray(block), float(side)
 
 
-def _expand_voxel_attributes(geo: Any, count: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, List[np.ndarray]]:
+def _plane_slot_free(geo: Any) -> bool:
+    """True when the uv lanes the plane needs are unused by this cluster.
+
+    A cluster with two or more uv sets has a real ``uv1``, and the uv channel shows
+    it; overwriting it to carry a plane would make that channel lie about the asset.
+    Such a cluster keeps the stored axis, which is what the shader does when the
+    plane lane reads zero. Measured on the shipped corpus: every voxel cluster in
+    asset A ships a single uv set, so this costs nothing there.
+    """
+    return len(getattr(geo, "uv_sets", None) or []) <= 1
+
+
+def _plane_payload(geo: Any, plane: Any) -> Tuple[np.ndarray, np.ndarray]:
+    """The per voxel ``(direction, defined)`` pair, computed unless handed over.
+
+    ``GeometryCache.upload`` passes it in because both backends of one cluster need
+    the same fit and the fit is a neighbourhood gather over every degenerate voxel:
+    measured at 152 ms for a 37798 voxel cluster and 377 ms for 87587. A direct
+    caller gets the same answer for the cost of computing it.
+    """
+    from . import voxel as voxel_module
+
+    if plane is None:
+        plane = voxel_module.surface_planes(geo)
+    return plane[0].reshape(-1, 3), plane[1].reshape(-1, 1)
+
+
+def _expand_voxel_attributes(geo: Any, count: int, normals: Any = None
+                             ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, List[np.ndarray]]:
     """Repeat per voxel attributes eight times to match box expansion.
 
     ``voxel_boxes`` guarantees voxel ``i`` owns vertices ``i*8 .. i*8+7``, so a
@@ -382,7 +456,7 @@ def _expand_voxel_attributes(geo: Any, count: int) -> Tuple[np.ndarray, np.ndarr
     """
     from . import voxel as voxel_module
 
-    normals = _zeros(geo, "normals", count, 3)
+    normals = _as_rows(normals, count, 3) if normals is not None else _zeros(geo, "normals", count, 3)
     tangents = _zeros(geo, "tangents", count, 4)
     colors = _zeros(geo, "colors", count, 4)
     uv_sets = [np.asarray(uv, np.float32) for uv in (getattr(geo, "uv_sets", None) or [])]
@@ -406,7 +480,73 @@ def _expand_voxel_attributes(geo: Any, count: int) -> Tuple[np.ndarray, np.ndarr
     return positions, indices, normals, tangents, colors, uv_sets
 
 
-def build_vertex_block(geo: Any) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
+def source_surface(res: Any, node: Any, geo: Any) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Return the node's mesh triangles ``(centres, normals)`` in ``geo``'s space, or None.
+
+    A leaf node carries one mesh cluster and the voxel ladder that replaces it at a distance,
+    so the mesh is the surface the voxels were sampled from. Asked of the shipped asset it
+    answers 88 percent of the voxels and, measured against the triangles inside each voxel box,
+    a degenerate voxel's transferred direction lands at 10.8 degrees while the best the lattice
+    can do everywhere is 52 and the stored axis is 90 off by construction. It also carries a
+    sign, which nothing else about a voxel does: two fifths of the solid voxels store a normal
+    pointing into the leaf, and that is the part of the mismatch that moves when the camera does.
+
+    Returns None when there is no mesh for the node, no transform, or a mesh with no triangles.
+    The degenerate cases matter here because a cluster of a non leaf node, or a geometry built
+    without a resource, has to fall back to the lattice fit rather than lose its normals.
+    """
+    if res is None or geo is None or node is None:
+        return None
+    if str(getattr(geo, "kind", "mesh")) != "voxel":
+        return None
+    try:
+        mesh_cluster = int(res.node_mesh_cluster(int(node)))
+    except (AttributeError, TypeError, ValueError, KeyError, IndexError):
+        return None
+    if mesh_cluster < 0:
+        return None
+    cache = getattr(res, "_geometry_cache", None)
+    # Decoding a cluster hands back a float array per vertex and the resource keeps every one
+    # it has ever handed back. For a node that is drawn as voxels the mesh is exactly the thing
+    # the ladder was made to avoid loading, and asking for it here -- once per leaf in view --
+    # would keep it resident for the rest of the session. If nothing else wanted it, put it back
+    # the way it was found: the triangles below are all the transfer ever needs.
+    borrowed = isinstance(cache, dict) and mesh_cluster not in cache
+    try:
+        mgeo = res.geometry(mesh_cluster)
+        tri = np.asarray(getattr(mgeo, "indices", None), np.int64).reshape(-1, 3)
+        pos = np.asarray(getattr(mgeo, "positions", None), np.float64).reshape(-1, 3)
+        nrm = np.asarray(getattr(mgeo, "normals", None), np.float64).reshape(-1, 3)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if tri.size == 0 or pos.size == 0:
+        return None
+    to_mesh = transform_for(res, int(node), mesh_cluster)
+    to_voxel = transform_for(res, int(node), int(getattr(geo, "cluster", -1)))
+    if to_mesh is None or to_voxel is None:
+        return None
+    rel = np.linalg.inv(np.asarray(to_voxel, np.float64)) @ np.asarray(to_mesh, np.float64)
+    rot = rel[:3, :3]
+    centres = pos[tri].mean(axis=1) @ rot.T + rel[:3, 3]
+    try:
+        # Normals are not points: a non uniform scale in either transform means the direction
+        # has to go by the inverse transpose to stay perpendicular to the surface.
+        normals = nrm[tri].mean(axis=1) @ np.linalg.inv(rot).T
+    except np.linalg.LinAlgError:
+        return None
+    normals = normals / np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
+    keep = np.isfinite(centres).all(axis=1) & np.isfinite(normals).all(axis=1)
+    out = None
+    if bool(keep.any()):
+        out = centres[keep].astype(np.float32), normals[keep].astype(np.float32)
+    if borrowed:
+        cache.pop(mesh_cluster, None)
+    return out
+
+
+def build_vertex_block(
+    geo: Any, plane: Any = None, normals: Any = None
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
     """Return ``(vertex_block, indices, meta)`` for a decoded ``Geometry``.
 
     ``vertex_block`` is the interleaved ``(V, 32)`` float32 buffer described at
@@ -414,13 +554,22 @@ def build_vertex_block(geo: Any) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]
     cluster ``V`` is the cluster vertex count; for a voxel cluster it is eight
     times the occupied voxel count because the boxes were expanded on the CPU.
     ``meta`` records ``has_tangent`` / ``has_color`` and any degradation notes.
+
+    For a voxel cluster the ``uv1`` slot carries the lattice surface plane,
+    ``(x, y, z, defined)``, repeated over the eight corners of its voxel, whenever
+    the cluster ships no second uv set. ``voxel.wgsl`` reads that slot as the plane
+    and not as texture coordinates; see ``pack_voxel_records`` for the mirror of the
+    same four floats on the compute path.
     """
+    from . import voxel as voxel_module
+
     meta: Dict[str, Any] = {"notes": [], "has_tangent": False, "has_color": False}
     centers = np.asarray(getattr(geo, "positions", np.zeros((0, 3), np.float32)))
     centers = centers.reshape(-1, 3).astype(np.float32, copy=False)
     count = int(centers.shape[0])
+    is_voxel = getattr(geo, "kind", "mesh") == "voxel"
 
-    if getattr(geo, "kind", "mesh") == "voxel":
+    if is_voxel:
         (
             positions,
             indices,
@@ -428,7 +577,7 @@ def build_vertex_block(geo: Any) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]
             tangents,
             colors,
             uv_sets,
-        ) = _expand_voxel_attributes(geo, count)
+        ) = _expand_voxel_attributes(geo, count, normals)
     else:
         positions = centers
         indices = np.asarray(
@@ -452,6 +601,12 @@ def build_vertex_block(geo: Any) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]
         )
 
     block = pack_vertices(positions, normals, tangents, colors, uv_sets)
+    if is_voxel and _plane_slot_free(geo) and block.shape[0]:
+        dirs, defined = _plane_payload(geo, plane)
+        payload = np.concatenate([dirs, defined], axis=1)
+        block[:, _PLANE_SLOT:_PLANE_SLOT + 4] = np.repeat(
+            payload, voxel_module.VERTS_PER_VOXEL, axis=0
+        )
     return block, indices, meta
 
 
@@ -919,8 +1074,15 @@ class GeometryCache:
             retired += 1
         return retired
 
-    def upload(self, geo: Any, transform: np.ndarray) -> GpuGeometry:
+    def upload(self, geo: Any, transform: np.ndarray,
+               mesh: Optional[Tuple[np.ndarray, np.ndarray]] = None) -> GpuGeometry:
         """Return the ``GpuGeometry`` for ``geo`` at ``transform``.
+
+        ``mesh`` is the source surface of ``source_surface``: the node's mesh triangles in this
+        cluster's space. Only a voxel cluster reads it. It decides the direction a degenerate
+        voxel draws with and the sign every voxel's stored normal carries, so the key holds it:
+        the same geometry uploaded against a different mesh is a different buffer set, and
+        serving a cached entry made without it would put the lattice guess back on screen.
 
         The key holds ``id(geo)``, which CPython recycles once an object dies,
         so a hit is only accepted when the stored owner still resolves to this
@@ -936,7 +1098,11 @@ class GeometryCache:
         wgpu-py releases them once the exception's traceback is cleared.
         """
         matrix = np.ascontiguousarray(np.asarray(transform, np.float32).reshape(4, 4))
-        key = (id(geo), matrix.tobytes())
+        # Appended to the transform bytes rather than added to the tuple: the key's shape is
+        # part of this class's internals that the budget and eviction tests read directly.
+        stamp = b"" if mesh is None else b"|mesh:%d:%.9g" % (
+            int(np.asarray(mesh[0]).shape[0]), float(np.asarray(mesh[0]).sum(dtype=np.float64)))
+        key = (id(geo), matrix.tobytes() + stamp)
         hit = self._entries.get(key)
         if hit is not None and hit.owner is not None and hit.owner() is not geo:
             # The address was recycled, so this entry is not the geometry being
@@ -958,7 +1124,26 @@ class GeometryCache:
             self._touch(key)
             return hit
 
-        block, indices, meta = build_vertex_block(geo)
+        # Both backends of this cluster read the same neighbourhood fit, so it is
+        # gathered once here rather than once per packing call.
+        plane = None
+        signed = None
+        if str(getattr(geo, "kind", "mesh")) == "voxel" and _plane_slot_free(geo):
+            from . import voxel as voxel_module
+
+            evidence: Dict[str, Any] = {}
+            plane = voxel_module.surface_planes(geo, evidence,
+                                                thin_fallback="box", mesh=mesh)
+            if mesh is not None:
+                # The stored axes of the solid voxels are the surface for real but carry an
+                # eigenvector's sign, and about two fifths of them face into the leaf. The mesh
+                # settles which way is out, once, in cluster space, and both backends then draw
+                # the same array instead of each turning the normal toward whatever the camera
+                # happens to see. The gather that answers it is the one the fit already paid
+                # for, so it comes out of the evidence rather than being run a second time.
+                signed = voxel_module.signed_axes(
+                    geo, evidence.get("mesh_ref"), evidence.get("mesh_found"))
+        block, indices, meta = build_vertex_block(geo, plane, signed)
         device = self._device
         vertex_buffer = None
         if block.shape[0]:
@@ -983,7 +1168,7 @@ class GeometryCache:
         voxel_count = 0
         voxel_size = 0.0
         if str(getattr(geo, "kind", "mesh")) == "voxel" and block.shape[0]:
-            records, voxel_size = pack_voxel_records(geo)
+            records, voxel_size = pack_voxel_records(geo, plane, signed)
             voxel_count = int(records.shape[0])
             if voxel_count:
                 voxel_buffer = device.create_buffer(

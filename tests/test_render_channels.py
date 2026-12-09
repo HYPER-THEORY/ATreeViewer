@@ -386,6 +386,32 @@ def _unit_rows(rgb: np.ndarray) -> np.ndarray:
     return normal / np.maximum(np.linalg.norm(normal, axis=-1, keepdims=True), 1.0e-9)
 
 
+def _fold_to(rows: np.ndarray, axis: np.ndarray) -> np.ndarray:
+    """Flip every direction onto the half space that contains ``axis``.
+
+    A voxel surface has no inside, so the shader turns the direction it lights with
+    toward the eye (``docs/CONTRACT.md`` 10.57). The question a pose ring asks is which
+    line the model is painted along, not which end of that line a given camera saw, so
+    the sign has to come off before anything is averaged; without it two identical fields
+    a half turn apart would read as a disagreement of one hundred and eighty degrees.
+    """
+    sign = np.where(np.asarray(rows, np.float64) @ axis >= 0.0, 1.0, -1.0)
+    return np.asarray(rows, np.float64) * sign[:, None]
+
+
+def _field_swing(means: list) -> float:
+    """Largest angle in degrees between any two of the mean directions of a pose ring."""
+    worst = 0.0
+    for i in range(len(means)):
+        for j in range(i + 1, len(means)):
+            a, b = means[i], means[j]
+            cos = float(np.dot(a, b)) / max(
+                float(np.linalg.norm(a) * np.linalg.norm(b)), 1.0e-9
+            )
+            worst = max(worst, float(math.degrees(math.acos(max(-1.0, min(1.0, cos))))))
+    return worst
+
+
 class RenderChannelTest(unittest.TestCase):
     """Contract section 4 acceptance cases."""
 
@@ -1262,62 +1288,112 @@ class RenderChannelTest(unittest.TestCase):
                 % channel,
             )
 
-    def test_a_degenerate_voxel_normal_is_shown_by_its_own_plane(self):
-        """A flat distribution has no surface normal, so the plane it spans shows.
+    def _orbit_fields(self, scene, bounds, azimuths, elevation=45.0):
+        """Draw ``scene`` from cameras that circle it, as ``(azimuth, painted, rows, camera)``.
 
-        ``docs/FORMAT.md`` section 5: for a thin sheet the eigenvector the container
-        stores lies in the sheet, so lighting a voxel by it paints a stem along its
-        length. The rule that replaced it -- one perpendicular axis, chosen once for
-        the cluster -- painted a whole branch one color, which is the failure this
-        case is written against: the answer has to move with the fragment. What it
-        moves with is the eye, so the direction shown is the member of the plane at
-        right angles to the stored axis that faces the eye.
+        The ring is the point of these cases. A rule that reads a direction off the eye is
+        exact at the pose it was checked at and wrong by the incidence angle at every
+        other one, and a single fitted view cannot tell the two apart -- which is the
+        mistake the version of this case before 10.58 made when it demanded a swinging
+        azimuth as proof the rule worked. Elevation stays fixed and above the model so the
+        sign fold has something to fold onto, and the azimuths are not multiples of ninety
+        so no pose lands on a symmetry axis of the fixture.
+        """
+        out = []
+        for az in azimuths:
+            a, e = math.radians(az), math.radians(elevation)
+            camera = camera_util.fit_view(
+                bounds, float(WIDTH) / float(HEIGHT),
+                direction=(math.cos(e) * math.cos(a), math.cos(e) * math.sin(a),
+                           math.sin(e)),
+            )[:3]
+            pixels = self._render_scene(scene, camera, channel="vertex_normal",
+                                        background=False)
+            painted = pixels[..., 3] > 0
+            out.append((az, int(painted.sum()),
+                        _unit_rows(pixels[painted][:, :3]), camera))
+        return out
 
-        The authored axis is +Z, so that plane is XY and every pixel has to come back
-        with a blue channel at one half; and the eye directions of a perspective camera
-        fan out across the frame, so the azimuth has to swing. The case above
-        (``dense.colors[:, 3] = 0.0``) is the other half: an isotropic distribution
-        keeps its stored axis and paints one color, so the spread here is the rule and
-        not the fixture.
+    def test_a_degenerate_voxel_keeps_its_plane_when_the_view_turns(self):
+        """A thin sheet is lit by its own surface, and orbiting must not move that answer.
 
-        The compute backend answers once per footprint, at its centre, where the
-        hardware path answers per fragment. The two agree at that centre and differ
-        elsewhere by the angular size of the box, so the gate on their difference is in
-        degrees and it is set against the spread the hardware path itself shows.
+        ``docs/FORMAT.md`` section 5: for a degenerate distribution the axis the container
+        stores lies IN the sheet, so the surface is the direction the attribute says
+        nothing about. The fixture authors +X and lays nine by nine cells in XY, so the
+        sheet is XY and the answer is +-Z -- from every camera. The rule this replaced
+        picked, of the directions perpendicular to the stored axis, the one facing the
+        eye, which is a billboard: it holds whatever frame it was checked in and turns
+        with the camera afterwards. Measured on a shipped cluster, the mean direction of a
+        pose ring swung 19.1 degrees under that rule and does not move at all under a least
+        variance fit of the lattice neighbourhood, which is what the last gate here pins.
+        So the old demand that the azimuth swing across the frame is gone: that spread was
+        the symptom of the billboard, never the design.
+
+        Both halves are needed. Perpendicularity to the authored axis says the plane rule
+        ran at all, and agreement between the poses says what it ran on was the model and
+        not the camera.
         """
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
-        offsets = [(x, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)]
+        cells = [(x, y, 0) for x in range(9) for y in range(9)]
         dense = _fake.brick_voxel_geometry(
-            cluster=24, lod_error=0.12, bricks=[((0, 0, 0), offsets)]
+            cluster=24, lod_error=0.12, bricks=[((0, 0, 0), cells)]
         )
         # Degenerate on purpose: alpha is the anisotropy byte, and one is the flattest
-        # sheet the format can describe. The authored attribute stays +Z, so a blue
-        # channel away from one half means the plane rule never ran.
+        # sheet the format can describe. The attribute is the axis that lies inside that
+        # sheet, so a blue channel near one says the surface was found and a red one near
+        # one says it was not.
+        dense.normals[:, :] = np.float32([1.0, 0.0, 0.0])
         dense.colors[:, 3] = 1.0
         item = RenderItem(
             geo=_STATE["renderer"].geometry_cache.upload(dense, ident),
             node=24, cluster=24,
         )
         scene = [item]
-        camera = camera_util.fit_view(dense.bounds, WIDTH / HEIGHT)[:3]
-        pixels = self._render_scene(scene, camera, channel="vertex_normal",
-                                    background=False)
-        painted = pixels[..., 3] > 0
-        self.assertGreater(int(painted.sum()), WIDTH * HEIGHT * 0.20)
-        normal = (pixels[painted][:, :3].astype(np.float64) / 255.0 - 0.5) * 2.0
+        axis = np.float64([1.0, 0.0, 0.0])
+        sheet = np.float64([0.0, 0.0, 1.0])
+        means = []
+        last = None
+        for az, count, normal, camera in self._orbit_fields(
+                scene, dense.bounds, (0.0, 80.0, 160.0, 240.0)):
+            self.assertGreater(
+                count, 2000, "azimuth %.0f painted only %d pixels" % (az, count)
+            )
+            along = float(np.mean(np.abs(normal @ axis)))
+            out = float(np.median(np.abs(normal @ sheet)))
+            leak = float(np.mean(np.hypot(normal[:, 0], normal[:, 1])))
+            print("  degenerate sheet at azimuth %3.0f: along the stored axis %.3f, out "
+                  "of the sheet %.3f, in plane leak %.3f, %d pixels"
+                  % (az, along, out, leak, count))
+            self.assertLess(
+                along, 0.25,
+                "azimuth %.0f lit a sheet along the axis stored inside it: %.3f of the "
+                "pixels point at +X, so the plane rule never ran" % (az, along),
+            )
+            self.assertGreater(
+                out, 0.95,
+                "azimuth %.0f lit a sheet out of its own surface: the median pixel is "
+                "%.3f along +Z, which is an eye direction and not a lattice one"
+                % (az, out),
+            )
+            self.assertLess(
+                leak, 0.10,
+                "azimuth %.0f spread the displayed direction around inside the sheet: "
+                "%.3f of it is XY, which is what a billboard leaves behind" % (az, leak),
+            )
+            means.append(_fold_to(normal, sheet).mean(axis=0))
+            last = (az, camera, normal, count)
+        swing = _field_swing(means)
+        print("  degenerate sheet: pose swing %.2f degrees over %d poses"
+              % (swing, len(means)))
         self.assertLess(
-            float(np.max(np.abs(normal[:, 2]))), 0.05,
-            "a degenerate voxel was lit out of the plane perpendicular to its axis: "
-            "the stored axis is +Z and blue reaches %+.3f"
-            % float(normal[:, 2][int(np.argmax(np.abs(normal[:, 2])))]),
+            swing, 4.0,
+            "the direction the model is lit with moved %.1f degrees as the camera orbited, "
+            "so the answer came from the view and not from the voxels" % swing,
         )
-        azimuth = np.degrees(np.arctan2(normal[:, 1], normal[:, 0]))
-        spread = float(np.percentile(azimuth, 95) - np.percentile(azimuth, 5))
-        self.assertGreater(
-            spread, 15.0,
-            "the displayed direction did not move across the surface: %.1f degrees "
-            "from the fifth to the ninety fifth percentile" % spread,
-        )
+        # The compute backend reads the same fitted plane out of its record instead of
+        # deriving a direction at the pixel, and this fixture has one answer for every
+        # voxel of it, so the two fields have to agree.
+        az, camera, normal, count = last
         renderer = _STATE["renderer"]
         renderer.set_voxel_backend("compute")
         try:
@@ -1325,46 +1401,86 @@ class RenderChannelTest(unittest.TestCase):
                                        background=False)
         finally:
             renderer.set_voxel_backend("hardware")
-        other_painted = other[..., 3] > 0
-        self.assertGreater(int(other_painted.sum()), WIDTH * HEIGHT * 0.20)
-        both = painted & other_painted
-        self.assertGreater(int(both.sum()), WIDTH * HEIGHT * 0.15)
-        a = _unit_rows(pixels[both][:, :3])
-        b = _unit_rows(other[both][:, :3])
-        delta = np.degrees(np.arccos(np.clip(np.einsum("ij,ij->i", a, b), -1.0, 1.0)))
-        mean_a = a.mean(axis=0)
-        mean_b = b.mean(axis=0)
-        bias = float(np.degrees(np.arccos(np.clip(
-            float(np.dot(mean_a, mean_b))
-            / max(float(np.linalg.norm(mean_a) * np.linalg.norm(mean_b)), 1.0e-9),
-            -1.0, 1.0))))
-        print("  degenerate plane: hardware spread %.1f degrees, backend delta med "
-              "%.1f p95 %.1f, field bias %.2f"
-              % (spread, float(np.median(delta)),
-                 float(np.percentile(delta, 95)), bias))
-        # The field agrees. Averaging over the pixels a footprint owns gives the
-        # centre direction back, so a bias here would mean the two are answering
-        # different questions rather than the same question at different resolutions.
-        # The tolerance is not tight because the mean of a spread of unit vectors is
-        # not their mean direction: measured 2.7 degrees on this fixture against the
-        # 61 degrees the surface swings.
-        self.assertLessEqual(
-            bias, 6.0,
-            "the two backends light the model in different mean directions: %.2f "
-            "degrees apart" % bias,
+        other_rows = _unit_rows(other[other[..., 3] > 0][:, :3])
+        self.assertGreater(
+            int(other_rows.shape[0]), 2000,
+            "the compute backend painted %d pixels at azimuth %.0f"
+            % (int(other_rows.shape[0]), az),
         )
-        # The resolution does not, and that is the design. What has to hold is that
-        # the disagreement stays inside the swing the surface itself shows, so that
-        # switching backends is a coarser picture of the same field.
+        # Field to field rather than pixel to pixel: the two rasterizers resolve the
+        # touching boxes of a one cell sheet in different orders, and a pixel whose depth
+        # key was lost carries its neighbour, which is a resolution difference rather than
+        # a different rule.
+        bias = _field_swing([_fold_to(normal, sheet).mean(axis=0),
+                             _fold_to(other_rows, sheet).mean(axis=0)])
+        print("  degenerate sheet: backend field bias %.2f degrees at azimuth %.0f"
+              % (bias, az))
         self.assertLessEqual(
-            float(np.median(delta)), 0.5 * spread,
-            "half the pixels differ by %.1f degrees against a surface spread of %.1f"
-            % (float(np.median(delta)), spread),
+            bias, 3.0,
+            "the two backends light the sheet in different mean directions: %.2f degrees "
+            "apart, against a pose swing of %.2f" % (bias, swing),
         )
+
+    def test_a_voxel_with_no_trustworthy_neighbourhood_snaps_to_a_frame_axis(self):
+        """A blob has no plane to find, so a frame axis speaks -- from every pose.
+
+        The fit is gated on support and on flatness, and a neighbourhood that varies as much in
+        every direction has to be refused. Refusing used to mean drawing the stored axis, which
+        for a degenerate voxel lies *in* the surface: 71.5 degrees of median disagreement with
+        the mesh representation of the same node, and 39 degrees of swing as the tree turns. The
+        frame axis the stored direction has least of is a guess, but it is a guess at right
+        angles to a line the container really did record, and on the shipped asset it measures
+        49.8 degrees with 23 of swing. A 2x2x2 block of a leaf is a poor surface either way;
+        what matters is that both backends and every pose agree on the same poor surface, and
+        that a real leaf's voxels, which do have a mesh beside them, never reach this branch.
+
+        The fixture is authored along +X like the case above so the two cannot both pass by
+        accident: there the sheet was found and the answer left XY, here the fit is refused and
+        the answer lands on one of the other two axes. The pose check compares the magnitudes of
+        the components, not the vectors: the fallback is deliberately perpendicular to the stored
+        axis, so folding a pixel onto that axis would measure which way the camera happened to
+        look rather than whether the rule changed.
+        """
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        offsets = [(x, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)]
+        dense = _fake.brick_voxel_geometry(
+            cluster=25, lod_error=0.12, bricks=[((0, 0, 0), offsets)]
+        )
+        dense.normals[:, :] = np.float32([1.0, 0.0, 0.0])
+        dense.colors[:, 3] = 1.0
+        item = RenderItem(
+            geo=_STATE["renderer"].geometry_cache.upload(dense, ident),
+            node=25, cluster=25,
+        )
+        scene = [item]
+        axis = np.float64([1.0, 0.0, 0.0])
+        means = []
+        for az, count, normal, camera in self._orbit_fields(
+                scene, dense.bounds, (0.0, 80.0, 160.0, 240.0)):
+            self.assertGreater(
+                count, 2000, "azimuth %.0f painted only %d pixels" % (az, count)
+            )
+            along = float(np.median(np.abs(normal @ axis)))
+            widest = float(np.median(np.abs(normal).max(axis=1)))
+            print("  refused fit at azimuth %3.0f: along the stored axis %.3f, widest "
+                  "component %.3f, %d pixels" % (az, along, widest, count))
+            self.assertLess(
+                along, 0.05,
+                "azimuth %.0f drew the stored axis of a voxel whose fit was refused: the "
+                "median pixel is %.3f along +X, so the frame axis did not take over"
+                % (az, along),
+            )
+            self.assertGreater(
+                widest, 0.95,
+                "azimuth %.0f painted a refused voxel off every frame axis: %.3f" % (az, widest)
+            )
+            means.append(np.abs(normal).mean(axis=0))
+        swing = _field_swing(means)
+        print("  refused fit: pose swing %.2f degrees over %d poses" % (swing, len(means)))
         self.assertLessEqual(
-            float(np.percentile(delta, 95)), spread,
-            "a twentieth of the pixels differ by more than the whole spread: %.1f "
-            "against %.1f degrees" % (float(np.percentile(delta, 95)), spread),
+            swing, 2.0,
+            "a refused voxel changed by %.1f degrees as the camera orbited, so the "
+            "fallback is view dependent" % swing,
         )
 
     # -- timing, sizing, lifetime ----------------------------------------

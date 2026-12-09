@@ -303,14 +303,23 @@ holds two sets of opposite mesh normals, they cancel in the area weighted mean, 
 residual whose length as a fraction of the area folded into it -- its coherence -- is low exactly where the
 byte is high. The stored axis of a degenerate voxel measures 87 to 90 degrees from that residual, which is
 what a direction lying in the plane of a surface whose average normal points elsewhere looks like, but the
-comparison is against noise. So the second normal has to come from the drawing, not from the data.
+comparison is against noise. What is not noise is the mesh itself, and a leaf node points at it: offset 64
+of the node record gives the mesh cluster the voxels of that node were sampled from, so a reader that has
+both can ask the triangles which way the surface faces. Folded into the hemisphere of the nearest
+triangle, so the two faces of a leaf cannot cancel, that answer reaches 0.88 to 0.92 of the voxels of the
+shipped leaf and sits 10.8 degrees from the surface they lie in, against 22 for a plane fitted through the
+voxel neighbourhood at 0.24 coverage, 52 for a box face and 90 for the stored axis.
 
-This viewer takes it from the eye. At or above `NDF_ISOTROPIC` in `render/shaders/common.wgsl` a voxel is
-lit by the direction in the plane at right angles to its stored axis that faces the eye: the axis spans
-the surface, and the eye can only be faced by a direction inside it. Below the crossover the record's axis
-is used, turned toward the eye as section 5.1 requires. `docs/CONTRACT.md` 10.57 measures that rule
-against the two it replaced, the box face under the fragment and one perpendicular axis per cluster, and
-10.56 records why a rule was needed at all.
+This viewer asks the mesh first. `render/voxel.surface_planes` returns one direction per voxel from three
+sources in that order: the transferred mesh normal, the sheet fitted through the voxel's own neighbourhood
+wherever the mesh does not reach, and the frame axis the stored direction lies in for everything left, so
+that no voxel is lit by a line through its own surface. The shader reads that direction out of the uv1
+slot in `render/shaders/common.wgsl` and never derives anything from the eye, which is the property the
+rules this replaced did not have. Below the crossover the record's axis is used, and the transfer signs it
+as well: about 0.40 of the solid voxels store an axis pointing into the surface, and where the mesh is
+beside them that flips them, from 9.0 degrees of signed disagreement to 4.6. `docs/CONTRACT.md` 10.58
+measures the transfer through a ring of cameras, 10.57 the plane rule it sits on top of, and 10.56 the box
+face rule before that.
 
 ## 6. Spaces: part versus assembly
 

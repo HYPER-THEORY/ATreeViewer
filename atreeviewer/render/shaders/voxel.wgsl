@@ -64,6 +64,13 @@ fn vs_main(in: VoxelVertex) -> Varyings {
     out.tangent = vec4<f32>(tangent_xyz, in.tangent.w);
     out.color = in.color;
     out.uv0 = in.uv0.xy;
+    // A cluster that ships no second uv set carries the lattice surface plane in this
+    // slot instead of texture coordinates, so the same vector the normal lane gets is
+    // applied here and the fragment stage sees a world direction. Where the slot holds
+    // a real uv1 the w lane is the zero padding of pack_vertices, and the stored axis
+    // lights the voxel as it does below the anisotropy knee.
+    let plane_world = (Draw.transform * vec4<f32>(in.uv1.xyz, 0.0)).xyz;
+    out.voxel_plane = vec4<f32>(plane_world, in.uv1.w);
     out.uv1 = in.uv1.xy;
     out.uv2 = in.uv2.xy;
     out.uv3 = in.uv3.xy;
@@ -79,21 +86,22 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
     let eye = Frame.eye.xyz;
     let view_dir = normalize(in.world - eye);
     // Which normal a voxel of this cluster is lit by is decided by its own
-    // anisotropy byte, in shade_fragment(): the stored axis while the distribution
-    // is isotropic, and once it is degenerate the direction in the plane at right
-    // angles to that axis which faces this fragment's eye. The stored axis of a
-    // degenerate voxel is only a line through the surface, and the surface it lies
-    // in is what the channel has to show.
+    // anisotropy byte, in shade_fragment(): the stored axis while the distribution is
+    // isotropic, and once it is degenerate the normal of the sheet its voxels lie in,
+    // which the pack shipped alongside them. The stored axis of a degenerate voxel is
+    // only a line through the surface, and the surface it lies in is what the channel
+    // has to show.
     //
-    // The rule before this one took the box axis most perpendicular to the stored
-    // axis, because over the whole canopy that measured twelve degrees closer to the
-    // mesh's own average normal than the box face did. It was wrong anyway, and the
-    // number was why it survived: a branch is degenerate from end to end and shares
-    // one stored axis, so one perpendicular axis made the whole branch a single
-    // colour where the mesh path paints it as a gradient. An average angle cannot
-    // see a field that does not vary, and the channel is a picture of a field. That
-    // is also why the view direction is a per fragment quantity here and not a per
-    // vertex one: the answer has to move across the box. See docs/CONTRACT.md 10.57.
+    // The rule before this one derived that direction from the view vector per
+    // fragment, which made the answer the direction the box happened to face the eye:
+    // right enough head on to pass a single view's check, and a field that rotated
+    // whenever the camera did. The packed fit is read from the geometry alone, so it
+    // cannot move with the camera and a flat leaf is one colour instead of a gradient
+    // that follows the eye. Thirty four degrees from the mesh's own normal on the
+    // shipped asset, measured through a ring of cameras, against forty nine for the
+    // lattice on its own and twenty five for the view derived rule -- which swung
+    // nineteen degrees across the same ring, and is why a single view proves nothing.
+    // See docs/CONTRACT.md 10.58.
     let shaded = shade_fragment(in, Frame, Draw, Mat, bc, nm, view_dir);
     if (shaded.clipped) {
         discard;

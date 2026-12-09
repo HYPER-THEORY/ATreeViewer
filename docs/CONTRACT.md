@@ -4169,3 +4169,113 @@ gate would still be the same statement.  `docs/FORMAT.md` 5.3 was rewritten to s
 from the drawing and not from the data, which is the honest version of what 10.56's 31.6 degrees was
 measuring.
 
+## 10.58 The lattice is a guess about a surface the file already contains, so the surface is asked
+
+**The report.**  The user turned the tree.  10.57 had been accepted on a measurement taken from one camera,
+and the complaint it was meant to close came back as "the moment the view rotates it is wrong again".  That
+is not a detail about the rule, it is a detail about the method: a single fixed pixel comparison cannot see
+a view dependent error, and the ring of cameras is the only thing that can, so every number below is from a
+ring or from the containment oracle, and no number is from one view.  One earlier experiment had also been
+silently invalid, because `renderer.read_shader()` memoises the concatenation of `common.wgsl` into
+`_COMMON_CACHE`; a shader edited on disk and rendered through a live renderer is the old shader unless the
+cache is cleared, which is now done in the probes and is worth knowing before trusting any shader A/B.
+
+**What the ring said about 10.57.**  Node 11 of asset A, six cameras around it, `vertex_normal` compared
+pixel to pixel against the node's own mesh cluster at the same pose.  The plane rule as merged: median
+49.8 degrees, worst pose 60.1, 23.0 degrees of swing between poses, 44.9 after folding opposite directions
+together.  Folding matters because it separates the two ways to be wrong.  Forty five degrees of folded
+error is forty five degrees of *direction* error and no amount of sign fixing reaches it, which is what
+killed the first hypothesis: the disagreement was not the 10.54 turn, and it was not the sign.  Turning
+that hypothesis into a measurement, the voxel camera-facing turn was removed from `common.wgsl` and every
+rule got worse, to between 90 and 130 degrees, because the mesh on screen is already camera facing --
+back faces are culled, so what the mesh channel shows is the front of whatever the eye is looking at and a
+voxel that refuses to turn simply disagrees about which side that is.  `two_sided` defaults to false
+(`materials_gpu.py`), the voxels turn unconditionally, and that asymmetry is correct and stays.
+
+**Where the answer was.**  In the file.  A leaf node records `mesh_cluster_index` beside its voxel ladder,
+so the mesh a voxel cluster was sampled from is one lookup away (`node_mesh_cluster`, `node_voxel_clusters`)
+and the transfer is the ordinary thing a baking pipeline does, which is what Unreal calls normal
+translation.  For each voxel centre the nearest triangle centroid within `MESH_REACH` voxel sides is found,
+its candidates are folded into that triangle's hemisphere so the two faces of a leaf cannot cancel, and the
+mean is the direction.  It arrives with a sign, which no lattice can supply, and that sign is worth having
+for the solid voxels too: 0.40 of them store an axis pointing into the surface, and `signed_axes` flips
+those against the same reference, taking the solid voxels from 9.0 degrees of signed disagreement to 4.6.
+On node 11 the reach answers 0.880 of the voxels and the degenerate ones land 10.8 degrees from the surface
+they lie in, against 22 for the fit at 0.24 coverage, 52 for a box face and 90 for the stored axis.
+
+**What was refused.**  Three plausible refinements, all measured on the ring rather than argued.  Weighting
+the candidate triangles by how perpendicular their normal is to the stored axis -- the constraint the
+lattice has and the mesh does not -- is better per voxel (7.0 degrees against 10.8 on the oracle) and worse
+on screen (35.1 against 34.0), at every falloff exponent tried (0.75, 1, 2, 4 all between 35.3 and 36.4),
+because it prefers the triangles at the edge of the patch.  Widening or narrowing the neighbourhood is
+flat: 31.7 to 34.2, and 2.5 sides answers 0.897 instead of 0.880 while the thin voxels go from 10.8 to 14.9,
+which is the search starting to answer for the leaf behind instead of the leaf this voxel is on, so the
+reach stays at 1.5.  Letting the fitted plane outrank the mesh wherever both exist is 78.3, which is the
+lattice being trusted over the surface, so the transfer goes first.  None of the three is in the code.
+
+**What changed.**  `voxel.surface_planes` takes a `mesh` argument and puts it ahead of the fit; its
+`thin_fallback` default moves from `"axis"` to `"box"`, because the remaining voxels are the ones with no
+mesh beside them and drawing them by a line through their own surface is the 88.1 degree case this clause
+began with.  `geometry.source_surface` finds the node's mesh cluster and brings its centres and normals
+into the voxel cluster's space through the two node transforms, rotating normals by the inverse transpose
+and refusing -- returning `None` -- for a mesh geometry, an absent resource or node, a negative cluster
+index, an empty triangle list or a singular matrix; a mesh it had to decode for this alone is dropped from
+the resource's geometry cache again on the way out.  `GeometryCache.upload` takes the mesh as a third
+argument and folds a fingerprint of it into the cache key's transform bytes rather than adding a third
+element to the tuple, because four existing tests index `_entries` with the `(id, bytes)` pair they build
+themselves.  The CLI controller asks for the surface per item through a six entry LRU keyed by node and
+cluster and swallows any failure into `None`, so a node without a usable mesh uploads exactly as it did
+before.
+
+**The record has no padding to hide a flag in.**  The lane the plane borrows is not free in
+both layouts.  The vertex block writes each uv set into a vec4 slot and only its first two floats,
+so a cluster that ships two uv sets still leaves the third and fourth at zero, and the hardware
+path reads the fourth as its "this voxel has a plane" flag.  The compute record packs uv sets end
+to end with no padding at all, so on a cluster with three or four of them the float the compute
+path was reading as that flag is a texture coordinate: the backend lit those voxels by a uv while
+the hardware path lit them by the stored axis.  It surfaced as 15.4 LSB of mean difference against
+the 12 the CLI silhouette gate allows, and 123 levels on individual pixels of the four uv synthetic
+fixture, and it is invisible on the shipped asset, where every voxel cluster ships one uv set.  The
+flag now lives in ``normal.w``, which the pack leaves zero unless it really wrote a plane and which
+no channel reads; the direction stays in the pairs, so the uv1 comparison between backends says
+what 10.57 said it does.  `test_a_cluster_with_full_uv_lanes_agrees_between_backends` pins both
+halves: the record still carries the asset's own coordinates in the borrowed pairs, and the backends
+draw 0.45 degrees apart over 48213 pixels.  Read the flag out of the uv pair instead and the same
+case is 34.9 degrees apart, which is the number the fixture was chosen to show.
+
+**Evidence.**  Asset A node 11, six poses, hardware path: 49.8 median and 23.0 swing as it stood, 34.0 and
+20.4 with the transfer, worst pose 45.8 against 60.1, folded 31.6 against 44.9.  Compute path 49.8 to 34.3.
+The two backends agree to 0.3 degrees on the transferred channel, which is the point: one signed array
+feeds the expanded boxes and the compute records, so the transfer cannot be applied to one and missed by
+the other.  Asset D node 7, four poses: 25.7 to 16.3 median, backend delta 0.00 at the median.
+
+**The gate.**  `tests/test_render_voxel.py` gains `VoxelMeshTransferTest`, six cases on an authored two
+sided sheet plus the real asset: the two faces do not cancel, a distant triangle does not answer, an empty
+mesh answers nothing, `signed_axes` flips isotropic rows and leaves solid ones alone and never mutates the
+geometry it was given, coverage on the shipped leaf is at least 0.75, and `source_surface` refuses each of
+the conditions above.  Two ring cases join `VoxelMaterialSplitTest`:
+`test_a_mesh_transferred_cluster_still_agrees_between_backends` (median 1.5 degrees, p95 12) and
+`test_the_transfer_pulls_the_voxel_channel_toward_the_mesh_over_a_ring` (median at most 40, at least six
+degrees better than the lattice over the same poses, swing at most 26).  The relative form is deliberate:
+an absolute bound on the swing is a bound on the camera, and the claim is that the new rule is better than
+the old one through a turn, not that either is small.  `test_a_fit_with_no_sheet_falls_back_to_the_frame_axis`
+replaces the case that asserted the old refusal, and 10.57's `..._keeps_its_axis` becomes
+`..._snaps_to_a_frame_axis` with its assertion inverted, which is the rare case of a gate that had to be
+rewritten to say the opposite, and its pose check now compares the magnitudes of the normal's components
+rather than the folded vectors, because the fallback it exercises is deliberately perpendicular to the
+stored axis and folding onto that axis measures which way the camera looked.  The two CLI silhouette gates
+that caught the flag read above pass again after the move (101 cases, 2 skip), and the modules they belong
+to stand on their own: `tests/test_render_voxel.py` 47 cases, `tests/test_render_channels.py` 109 cases.
+`tools/check_ascii.py` clean over 83 files, `tools/check_py310.py` clean over 69, and `tests/selftest.py`
+answers 1015 pass, 0 fail, 0 error, 7 skip.
+
+**Not claimed.**  Thirty four degrees is not agreement; it is a leaf that reads as a leaf from every side
+instead of from one, and the folded floor of 31.6 says most of what is left is direction, not sign.  The
+transfer only exists where a voxel cluster has a mesh cluster recorded beside it, which is true of the
+leaves a person complains about and not of every cluster in every file, and the fallback below it is still
+the frame axis.  `MESH_REACH` is one asset's curve: the coverage gain from 1.5 to 2.5 sides is real and the
+accuracy loss is real and bigger, and no second asset was measured to find out whether that is a property of
+leaf thickness or of this tree.  The sign fix covers isotropic voxels against a mesh reference, which is a
+better answer than the 10.54 fold and not a guarantee about a surface the file does not describe.
+
+

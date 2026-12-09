@@ -31,8 +31,9 @@ Nothing here imports Qt.
 
 from __future__ import annotations
 
-import importlib
+import collections
 import hashlib
+import importlib
 import os
 import sys
 import threading
@@ -2994,6 +2995,38 @@ class HeadlessController(object):
             "thread": str(getattr(thread, "name", "") or ""),
         }
 
+    #: The mesh lookup costs a cluster decode, and a scene with a thousand leaves in view would
+    #: otherwise decode the same source mesh once per voxel level of it. Six entries cover one
+    #: node's ladder, which is what the renderer walks through a frame.
+    _SURFACE_CACHE = 6
+
+    def _voxel_surface(self, item: Dict[str, Any]) -> Optional[Any]:
+        """The source mesh triangles of a voxel item's node, in that cluster's space."""
+        geometry = item.get("geometry")
+        if str(getattr(geometry, "kind", "mesh")) != "voxel":
+            return None
+        resource = self.resource
+        if resource is None:
+            return None
+        from ..render import geometry as geometry_module
+
+        key = (int(item.get("node", -1)), int(item.get("cluster", -1)))
+        got = getattr(self, "_surface_cache", None)
+        if got is None:
+            got = self._surface_cache = collections.OrderedDict()
+        elif key in got:
+            got.move_to_end(key)
+            return got[key]
+        try:
+            made = geometry_module.source_surface(
+                resource, key[0], geometry)
+        except Exception:
+            made = None
+        got[key] = made
+        while len(got) > self._SURFACE_CACHE:
+            got.popitem(last=False)
+        return made
+
     def _push_to_renderer(self, renderer: Any, items: List[Dict[str, Any]], width: int, height: int) -> None:
         geometry_module = _optional("geometry")
         prepared: List[Any] = []
@@ -3008,7 +3041,8 @@ class HeadlessController(object):
             gpu = geometry
             if cache is not None and hasattr(cache, "upload"):
                 try:
-                    gpu = cache.upload(geometry, item["transform"])
+                    gpu = cache.upload(geometry, item["transform"],
+                                       mesh=self._voxel_surface(item))
                 except Exception as exc:
                     raise CommandError(
                         "geometry upload failed for cluster %d: %s: %s"

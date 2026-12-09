@@ -64,7 +64,7 @@
 
 struct Voxel {
     center: vec4<f32>,   // xyz cluster space centre, w box edge length
-    normal: vec4<f32>,   // xyz decoded per voxel normal, w unused
+    normal: vec4<f32>,   // xyz decoded per voxel normal, w flags the plane below
     tangent: vec4<f32>,  // xyzw, zero when the asset carries no tangent
     color: vec4<f32>,    // rgba exactly as stored by the decoder
     uv01: vec4<f32>,     // uv0.xy, uv1.xy
@@ -318,6 +318,16 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     vary.uv1 = v.uv01.zw;
     vary.uv2 = v.uv23.xy;
     vary.uv3 = v.uv23.zw;
+    // The lattice surface plane, in the two uv pairs the pack lends it: uv1 carries x
+    // and y, uv2 carries z, and normal.w carries the flag the hardware path keeps in the
+    // fourth component of its uv1 slot. Same direction, same flag, read the same way:
+    // where the flag is zero nothing below is consulted, so a cluster whose uv lanes are
+    // occupied -- this record packs uv sets end to end, with none of the padding the
+    // vertex layout has -- lights voxels by its stored axis rather than by a texture
+    // coordinate, which is what a 123 level disagreement between the two backends on a
+    // four uv fixture turned out to be.
+    let plane_world = (model * vec4<f32>(vec3<f32>(v.uv01.z, v.uv01.w, v.uv23.x), 0.0)).xyz;
+    vary.voxel_plane = vec4<f32>(plane_world, v.normal.w);
     // Only the material channels read a texel: shade_fragment() samples bc and nm in
     // material_eval() alone, which the group test below selects, so on a vertex channel
     // the samples cannot change the result and their latency is pure cost.
@@ -338,26 +348,22 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     let ocx = dot(from_center, axis0);
     let ocy = dot(from_center, axis1);
     let ocz = dot(from_center, axis2);
-    // A voxel whose distribution is degenerate is lit by the direction in the plane
-    // at right angles to the axis it stores that faces the eye, the same rule
-    // shade_fragment() applies (NDF_ISOTROPIC in common.wgsl and section 5.3 of
-    // docs/FORMAT.md). The hardware path asks per fragment; the question is which
-    // way the eye lies from inside that plane, and across one box that is a spread
-    // of rays. Asking it of the ray through the footprint centre keeps this backend
-    // one direction per voxel, so the two packed colours below still cover every
-    // pixel, and it agrees with the hardware path exactly at that centre.
+    // A voxel whose distribution is degenerate is lit by the normal of the sheet its
+    // own voxels lie in, which the pack shipped in the uv pairs above, and the same
+    // helper the hardware fragment stage uses picks it out (NDF_ISOTROPIC in
+    // common.wgsl and section 5.3 of docs/FORMAT.md). Where the fit found no sheet the
+    // stored axis stands, so this backend and that one make the same choice per voxel
+    // rather than per pixel or per ray.
     //
-    // eye_dir is that centre ray in world space, which is the space shade_fragment()
-    // works in: the view matrix rows applied to the normalised view space centre,
-    // since this build ships no matrix inverse.
-    let perp_mode = draw.axis_normal > 0u && v.color.a >= NDF_ISOTROPIC;
-    var eye_dir = vec3<f32>(0.0, 0.0, 1.0);
-    if (perp_mode) {
-        let centre = normalize(box_view);
-        eye_dir = vec3<f32>(dot(nview0[0], centre), dot(nview0[1], centre),
-                            dot(nview0[2], centre));
+    // The rule this replaced took the member of the plane at right angles to the stored
+    // axis that faced the centre ray of the footprint. It agreed with the hardware path
+    // at the footprint centre and nowhere else, because both paths were answering a
+    // question about the camera; the answer here is a property of the geometry, which is
+    // why it survives a rotation unchanged in either backend.
+    var lit = nref;
+    if (draw.axis_normal > 0u) {
+        lit = voxel_surface_normal(vary, nref);
     }
-    let lit = select(nref, voxel_plane_axis(nref, eye_dir), perp_mode);
     let nview = nview0 * lit;
     // dot(normal, ray) over this footprint: the ray through a pixel is
     // (ndc.x*tan_x, ndc.y*tan_y, -1), so the sign is a linear function of ndc and
@@ -375,9 +381,18 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     if (two_sided > 0u || draw.axis_normal > 0u) {
         let gx = nview.x * tan_x;
         let gy = nview.y * tan_y;
-        let base = gx * (f32(x0 + x1 + 1) * ScreenInfo.inv_size.x - 1.0)
-                 + gy * (f32(y0 + y1 + 1) * ScreenInfo.inv_size.y - 1.0)
-                 - nview.z;
+        // The two brackets are the midpoints of the ndc ranges the walk below visits,
+        // and ndc.y runs the other way from the row index: the raster loop builds its
+        // ray with ``1 - (py + 0.5) * 2 / height``, rows counting downward. Written the
+        // x way, the y term is the negation of the value the pixels actually take, so
+        // the bracket sits off by twice gy times that midpoint. It vanished on the
+        // centred fixtures, which is how it survived: on a shipped cluster it misread
+        // the side of every footprint above or below the horizon, and the two backends
+        // then painted antipodal normals on the same leaf. Measured on asset D cluster 1
+        // at its fit camera: 6.6% of covered pixels, every one of them a sign flip.
+        let mid_x = f32(x0 + x1 + 1) * ScreenInfo.inv_size.x - 1.0;
+        let mid_y = 1.0 - f32(y0 + y1 + 1) * ScreenInfo.inv_size.y;
+        let base = gx * mid_x + gy * mid_y - nview.z;
         let span = abs(gx) * f32(x1 - x0) * ScreenInfo.inv_size.x
                  + abs(gy) * f32(y1 - y0) * ScreenInfo.inv_size.y;
         if (base - span > 0.0) {
@@ -388,15 +403,11 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
             flip = 1u;
         }
     }
-    // The direction shade_fragment() is asked through. For an axis lit voxel it is
-    // the axis itself: only the sign of its dot with the ray matters, and passing it
-    // makes that dot exactly +-1, the sign the footprint was classified by. A
-    // degenerate voxel's rule reads the direction rather than its sign, so the
-    // centre ray is what has to be passed here, and negated: the plane rule returns
-    // the member of the plane that faces the eye direction it is given, and the
-    // front of a footprint is the colour of the pixels whose ray points against
-    // ``lit``, which is the antipode of the direction the rule gives at the centre.
-    let front_dir = select(lit, -eye_dir, perp_mode);
+    // The direction shade_fragment() is asked through. Only the sign of its dot with
+    // the pixel's ray matters, and passing the lighting direction itself makes that dot
+    // exactly +-1, the sign the footprint was classified by: an axis and a fitted sheet
+    // normal are both directions with no meaningful side, so both are settled by the eye.
+    let front_dir = lit;
     let probe = select(front_dir, -front_dir, flip == 2u);
     var packed_front = 0u;
     var packed_back = 0u;

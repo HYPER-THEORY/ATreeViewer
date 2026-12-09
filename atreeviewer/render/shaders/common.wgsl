@@ -169,6 +169,12 @@ struct Varyings {
     @location(5) uv1: vec2<f32>,
     @location(6) uv2: vec2<f32>,
     @location(7) uv3: vec2<f32>,
+    /// A voxel cluster's lattice surface plane: xyz is the direction its
+    /// neighbourhood varies least along, which is the normal of the sheet the voxels
+    /// lie in, and w is one where the fit found a sheet to read. A mesh writes zero,
+    /// and so does a voxel cluster that ships a second uv set, because the uv1 slot
+    /// the plane rides in belongs to the texture coordinates there.
+    @location(8) voxel_plane: vec4<f32>,
 };
 
 // ---------------------------------------------------------------------------
@@ -576,39 +582,46 @@ fn material_id_color(index: i32) -> vec3<f32> {
 /// its stored axis moves that median to 75.1, and lighting every voxel by its box
 /// face, below the crossover as well, to 62.0. What matters is that the two cases
 /// are not the same question.
-/// Above the knee two rules were tried before the one below. The box axis most
-/// perpendicular to the stored axis measured twelve degrees closer to the mesh
-/// than the box face did -- 48 against 60 -- and was used for exactly that reason
-/// until it was looked at: a whole branch is degenerate and shares one stored
-/// axis, so one perpendicular axis paints the entire branch a single colour while
-/// the same branch drawn as a mesh is a gradient from green to cyan. Average angle
-/// is not what the channel is for. The box face under the fragment does vary
-/// across the surface and was tried next, but it measures 41.8 degrees from the
-/// mesh at the finest voxel level and 45.6 at the third, where the plane rule
-/// below measures 28.4 and 35.4. See docs/FORMAT.md section 5.3 and
+/// Above the knee the direction comes from three sources, tried in the order the
+/// container can answer them: the mesh the cluster was sampled from, which knows
+/// which way it faces; the sheet fitted through the voxel's own neighbourhood; and
+/// the frame axis at right angles to the stored one. Each was measured against the
+/// mesh representation of the same node through a ring of cameras rather than from
+/// one view, because a single view flatters any rule that leans on the eye. Lighting
+/// every thin voxel by its stored axis measures 88 degrees of median disagreement;
+/// the frame axis alone, 49.8 with 23 degrees of swing as the tree turns; with the
+/// mesh transfer in front of it, 34.0 and 20. See docs/FORMAT.md section 5.3 and
 /// docs/CONTRACT.md 10.57.
 const NDF_ISOTROPIC: f32 = 0.21;
 
-/// The direction a degenerate voxel is lit by at this fragment: of the directions
-/// at right angles to the axis the voxel stores, the one that faces the eye. The
-/// stored axis lies in the surface plane there, so the plane perpendicular to it
-/// is the surface, and the eye can only be reached by a direction in it. view_dir
-/// runs from the eye into the scene, hence the negation.
+/// The direction a degenerate voxel is lit by, when the container has one to offer:
+/// packed by ``render/voxel.surface_planes`` and carried in the uv1 slot, holding the
+/// normal of the mesh the cluster was sampled from where that reaches, the normal of
+/// the sheet its own voxels lie in otherwise. Nothing in it depends on where the
+/// camera is, which is the property the rule this replaced did not have.
 ///
-/// The answer is a direction, not an axis, so it carries its own side and the turn
-/// in shade_fragment() has nothing left to decide; and it moves with the fragment
-/// rather than staying fixed over the voxel, which is what lets a degenerate
-/// branch read as the gradient the mesh path paints. It is undefined only where
-/// the eye looks straight down the stored axis, and there the surface is edge on
-/// and the axis itself is as good an answer as any.
-fn voxel_plane_axis(axis: vec3<f32>, view_dir: vec3<f32>) -> vec3<f32> {
-    let a = axis / max(length(axis), 1.0e-6);
-    let p = view_dir - a * dot(view_dir, a);
-    let q = length(p);
-    if (q < 1.0e-4) {
-        return a;
+/// That rule derived the direction from the view vector at each fragment, so its error
+/// equalled the angle between the eye and the surface: correct face on, and a field
+/// that rotated as the camera orbited. Measured on the shipped asset by rendering the
+/// mesh and the voxel representation of one node against each other through a ring of
+/// cameras, the displayed normal sat 25 degrees from the mesh's at best and swung 19
+/// degrees over a full turn, which is exactly what looking wrong after a rotation
+/// means. The lane below measures 34 degrees with 20 of swing on the same asset, and a
+/// flat leaf comes out one colour because one voxel neighbourhood is one answer.
+///
+/// w is zero for a solid voxel, whose stored axis really is its normal, and for a
+/// cluster whose lattice could not be read; among the thin ones every lane is filled,
+/// the frame axis standing where neither the mesh nor a fitted sheet reaches. See
+/// docs/CONTRACT.md 10.58.
+fn voxel_surface_normal(v: Varyings, fallback: vec3<f32>) -> vec3<f32> {
+    if (v.color.a < NDF_ISOTROPIC || v.voxel_plane.w < 0.5) {
+        return fallback;
     }
-    return -p / q;
+    let p = v.voxel_plane.xyz;
+    if (dot(p, p) < 1.0e-12) {
+        return fallback;
+    }
+    return normalize(p);
 }
 
 fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
@@ -660,17 +673,16 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     // A voxel whose distribution is close to isotropic stores an axis that really
     // is the surface normal, and the rules below are about that axis. A voxel whose
     // distribution is degenerate stores an axis that lies in the surface plane, so
-    // its own direction lights a stem along its length; there the plane the axis
-    // spans speaks instead, and the member of it that faces the eye is what the
-    // surface is made of there. See NDF_ISOTROPIC above for what was tried first
-    // and for the numbers that settled it.
+    // its own direction lights a leaf edge on; the normal of the sheet its voxels
+    // lie in speaks instead, and the pack ships it alongside the voxels. See
+    // NDF_ISOTROPIC above for where the two cases divide.
     //
-    // That direction is already turned toward this fragment's eye, so the turn
-    // below has nothing to change here; feeding it through anyway costs a dot and
-    // keeps the exemption in one place rather than in the order of two branches.
-    if (axis && v.color.a >= NDF_ISOTROPIC) {
-        normal = voxel_plane_axis(normal, view_dir);
-        shading_normal = normal;
+    // The packed direction has no meaningful sign, an eigenvector never does, so it
+    // goes through the turn below like the axis does rather than around it.
+    if (axis) {
+        let surface = voxel_surface_normal(v, normal);
+        normal = surface;
+        shading_normal = surface;
     }
     // view_dir runs from the eye into the scene, so a front facing normal has a
     // negative dot with it. Two sided means "turn the away facing ones around",
