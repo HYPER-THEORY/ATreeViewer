@@ -85,10 +85,11 @@ def hemi(arr, c, width, height):
     dirs = far - np.asarray(eye, np.float64)[None, None, :]
     dirs = dirs / np.maximum(np.linalg.norm(dirs, axis=-1, keepdims=True), 1e-12)
     n = decode(arr[..., :3])
-    # The no data placeholder is 0.5 in the float the shader wrote but 127 or 128
-    # in the byte that reaches this array, so it decodes to a tiny vector rather
-    # than to zero and its dot with the view direction takes whatever sign the
-    # camera happens to have. It makes no claim, so it leaves the measurement.
+    # A decoded vector with no length claims nothing, and its dot with the view
+    # direction then takes whatever sign the camera happens to have. The normal
+    # channels wrote the no data placeholder for a spread voxel byte until 10.57,
+    # which is when this filter was load bearing; on those channels it is empty
+    # now and a nonzero count is itself the finding.
     claim = np.linalg.norm(n, axis=-1) > 0.02
     dot = np.einsum("hwd,hwd->hw", dirs, n)
     live = mask & claim
@@ -140,9 +141,12 @@ def per_pixel(fields, reps, mesh_index, label):
             continue
         a = base[0][common]
         b = got[0][common]
-        # The no data placeholder decodes to a zero vector on either side. It is
-        # not a disagreement, it is a pixel that made no claim, so it leaves the
-        # measurement and its share is reported beside the agreement.
+        # A pixel whose direction has no length made no claim, so it is not a
+        # disagreement and its share is reported beside the agreement. For the
+        # normal channels that share has been 0.000 since 10.57 replaced the
+        # placeholder with the normal of the surface a spread byte describes; the
+        # column stays because a voxel draw that starts blanking directions again
+        # is exactly what it was built to catch.
         live = (np.linalg.norm(a, axis=1) > 0.1) & (np.linalg.norm(b, axis=1) > 0.1)
         nodata = 1.0 - float(live.mean())
         a, b = a[live], b[live]

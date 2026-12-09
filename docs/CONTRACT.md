@@ -4050,6 +4050,14 @@ disagreement among the voxels that do claim one: 0.558 to 0.814 within 20 degree
 97 degrees that is the box shell standing in front of the surface it approximates rather than a
 direction read wrongly.
 
+**The third of those three decisions is superseded by 10.57.**  The placeholder is a fair answer on a
+leaf, where it covers a rim, and a bad one on a branch, where it covers the trunk: 0.299 to 0.396 of the
+pixels of node 1981.  A byte above 0.5 does not report a missing normal, it reports an axis the surface
+turns around, and that is enough to draw the part of the surface the eye sees.  The reading, the numbers
+and the gate are 10.57; `test_degenerate_voxel_axis_paints_the_no_data_placeholder` is now
+`test_spread_voxel_axis_shows_the_surface_that_turns_around_it`, and the alpha and sign decisions above
+are untouched by it.
+
 **The gate.**  `tests/test_render_channels.py` `VoxelNormalByteTest`, three cases, one per decision.
 `test_voxel_colour_byte_is_not_opacity` sweeps the byte over 0.02, 0.25, 0.5, 0.9 and 1.0 and requires
 the painted pixel count of `world_normal` to be the same for all five, then keeps two controls: a voxel
@@ -4091,3 +4099,138 @@ but it is a reading of one branch of one sentence in FORMAT.md, and a builder th
 principle: the brick's neighbours and the exposure axes carry information a solver could use, and this
 viewer does not solve.  And the p90 of 68 to 97 degrees among the claiming pixels is not closed here
 either; it is the box shell, and 10.54 already declined the per face normal that would fix it.
+
+## 10.57 A spread byte names the axis the surface turns around, and that is drawable
+
+**The report.**  "Leaf normals render correctly now, but the branch normals are still wrong."  10.56
+ended by deciding that a voxel whose byte is above 0.5 has no answer to give, and wrote the no data
+placeholder there.  That decision was measured on a leaf.  On a branch it is not a footnote, it is the
+picture: node 1981 of asset A, one node drawn alone, the node's own box filling the frame, gives
+0.299 to 0.396 of the pixels of its nine voxel levels in that grey, against 0.252 to 0.293 on the leaf
+node 1979 -- and the grey on the branch is not a margin.  It is the trunk, and every twig, and the leaf
+grey is a rim the eye reads as an edge.  A voxel view of a branch was therefore a set of grey bars
+beside a mesh view of the same branch that had a colour everywhere, which is the report.
+
+**The byte says more than the placeholder assumed.**  `SGGX::FitIsotropic` reduces the area weighted
+tensor to its *most isotropic* eigen pair, keeps the leftover axis, and returns the mean spread of that
+pair and the spread along the kept axis; `Builder/Cluster.cpp` 2161-2164 writes the byte from the two,
+
+    a = 0.5 * X / Y        when X <= Y
+    a = 1 - 0.5 * Y / X    when X > Y
+
+with X the pair mean and Y the spread along the stored axis.  Read as shapes rather than as ratios: a
+patch of surface with one normal has its scales concentrated *along* that normal, so it is the leftover
+axis, it lands on the first branch near 0, and its axis is the surface normal.  A set of normals turning
+around an axis, which is what a cylinder and a leaf edge and a twig are, has its scales spread *through*
+the axis and none along it, so it lands on the second branch near 1 and its axis is the tube.  Above
+0.5 the byte is therefore not a confession that the direction is missing.  It is a statement that the
+cell is flat through the axis, which fixes the plane the normals live in and leaves one degree of
+freedom -- and the viewer knows that one degree, because it is where the camera is.
+
+**The rule.**  Among the directions perpendicular to the axis, the one facing the eye is the normal of
+the part of the surface the eye sees, so `spread_normal()` in `common.wgsl` mixes it with the axis in
+proportion to how flat the byte says the cell is:
+
+    ring = view - axis * dot(axis, view)   // view runs from the eye into the scene
+    n    = normalize(mix(axis, -ring / |ring|, saturate((a - 0.5) * 2.0)))
+
+Three things are deliberate.  The mix starts from the axis *already turned toward the eye*, so the
+result is invariant under the sign of the eigenvector, which is what 10.54 exists to protect.  Looking
+straight down the axis leaves no ring, and there the axis keeps the pixel instead of the formula
+dividing by zero.  And the taper at 0.5 means an ellipsoid that is a sphere, which states nothing about
+direction, is drawn with the claim it was measured against rather than with a guess.  The corrected
+direction is written into `shading_normal` as well, because it is the normal of the surface being drawn:
+a normal map on such a voxel is painted on the tube.  `axis_normal` still gates all of it and the byte
+still never touches opacity, so 10.56's first two decisions stand untouched.
+
+**Measured on the pixels this is about.**  Both representations of one node drawn alone, the mesh frame
+as the reference, over the pixels that 10.56 painted grey, for all nine voxel levels of node 1981:
+
+| reading of a byte above 0.5 | median | p90 | within 20 deg | within 45 deg |
+| --- | --- | --- | --- | --- |
+| the axis, turned, as a normal | 71.9 to 89.7 deg | 96.3 to 104.7 | 0.024 to 0.040 | 0.126 to 0.220 |
+| the tube normal of this ruling | 39.8 to 55.5 deg | 76.5 to 86.0 | 0.070 to 0.090 | 0.315 to 0.478 |
+
+and on the leaf node 1979, same pose, those two rows are 88.0 to 89.7 against 39.1 to 44.8.  None of
+the newly painted pixels faces away from the eye, in either channel, on either node: away facing share
+0.000 across all fourteen frames.  The two channels stay the same picture as each other, pixel for
+pixel on these materials that carry no normal map, which is the invariant 10.56's second decision
+bought and the reason the correction is applied to `shading_normal` before either of them reads it.
+
+| node | before, grey pixels excluded | after, every pixel | mean direction of the frame |
+| --- | --- | --- | --- |
+| 1979 leaf | median 5.4 to 16.9, within 20 deg 0.558 to 0.814, grey 0.252 to 0.293 | median 7.3 to 25.9, within 20 deg 0.426 to 0.670, grey 0.000 | 1.6 to 6.8 deg, now 1.6 to 4.1 |
+| 1981 branch | median 5.9 to 48.3, within 20 deg 0.178 to 0.751, grey 0.299 to 0.396 | median 10.3 to 51.9, within 20 deg 0.141 to 0.585, grey 0.000 | 1.0 to 8.3 deg, now 0.1 to 4.4 |
+
+The medians in the middle column are worse than the ones beside them and they are not comparable: the
+left column throws away a quarter to two fifths of the frame.  What the change did to the frame as a
+picture is the right column, the angle between the mean foreground direction of a voxel frame and of the
+mesh frame: closer on seven of the branch's nine levels and on three of the leaf's five, with the branch's
+two finest levels paying 0.7 and 0.4 degrees and the leaf's mid level 0.3 for pixels that used to carry no
+colour at all.  Captured with the same camera at three shader settings -- the axis alone, the placeholder,
+this rule -- the pixels 10.56 *did* paint move by a median of 0.0000 degrees: a byte at or under 0.5 is
+drawn exactly as before, which is why the leaves the report calls correct stayed correct.
+
+**Rejected by measurement.**  `cache/_tube.py` compares candidates per voxel against the nearest mesh
+vertex normal on the two twig clusters of node 1981, turned toward the eye on both sides because a twig
+is one to three voxels thick and the nearest vertex is often on the far side.  Over all sampled voxels:
+the axis as a normal 19.3 and 29.1 degrees at the median, the tube applied everywhere regardless of the
+byte 83.1 and 85.3, the blend above 13.6 and 17.0, the normal of the box face being entered 64.5 and
+64.8.  The box face is the interesting failure: it is the direction the drawn geometry really has at that
+pixel, and it is *worse* than doing nothing, because the box is the placeholder UE puts in for a voxel
+(`NaniteDataDecode.ush` 846-940) and not the surface.  The closed form for the mean of a spread
+ellipsoid's visible half, `to_eye + (1 - 2a) * dot(A, to_eye) * A`, reads 54.6 and 55.0: right for the
+flat group, but it discards the axes the byte does trust, which the mix above keeps.
+
+**The compute backend cannot share the formula.**  `voxel_compute.wgsl` shades once per voxel and
+broadcasts the result over its footprint; its header note claims bit identity with the hardware path on
+the grounds that the only per pixel quantity is the sign of `dot(normal, ray)`.  A direction measured
+*across* an axis is not a sign test, and the first version of this rule made that claim false in a way
+the backends' own consistency cases caught: the compute path hands `shade_fragment()` a probe along the
+normal in place of the camera, which collapses the ring to zero, so it painted the raw axis and
+`test_voxel_backend_grammar` measured 20.843 LSB against `test_hardware_and_compute_silhouettes_agree`
+19.635.  `setup_voxel` now derives a real `spread_view`, the direction from the eye to that voxel's own
+world position, and both cases pass.  That is one direction per footprint rather than one per pixel, so
+the two backends now differ by however much the eye direction changes across a box: node 1981 at
+400x400, focused, hardware against compute over the pixels both paint, mean absolute difference 8.497
+LSB with 0.085 of them above 12 before this change against 9.111 and 0.117 after, and 3.918 with 0.061
+against 4.024 with 0.078 at the pose where a brick is a few pixels wide.  The floor is pre-existing and
+belongs to which voxel wins each cell rather than to this rule; the rule rides about one LSB above it
+and shrinks with the brick.  `hardware` remains the default in `renderer.py`, so the viewport a person
+looks at gets the per pixel answer.
+
+**The gate.**  `tests/test_render_channels.py` `VoxelNormalByteTest` keeps three cases and the third is
+no longer the placeholder.  `test_spread_voxel_axis_shows_the_surface_that_turns_around_it` draws a byte
+of 0.9 against a real camera and requires, in both normal channels, that no painted pixel is a zero
+length direction -- the assertion that fails at `HEAD` on 5978 pixels with "vertex_normal still paints a
+spread axis as no data, which is the blank trunk this case exists to keep out" -- that the median
+absolute dot with the axis is under 0.45, that the pixels moved *toward* the eye facing perpendicular
+rather than away from it, and that more than 0.95 of them face the eye.  Two controls keep the taper
+honest: a byte of 0.25 and a byte of exactly 0.5 must both hold the axis above 0.9 median absolute dot,
+so the branch is entered only where the byte takes it.  A mesh whose colour alpha is 0.9 and a
+`base_color` frame of the same voxel draw keep their own answers, so the rule stays about voxel axes.
+The fixture in `_fake.brick_voxel_geometry` keeps its 0.25.
+
+**Evidence.**  `tools/_nvab.py` prints the grey column of the second table, which is 0.000 for every
+channel of every level on both nodes now, beside the mean direction column; its two placeholder comments
+say what they used to catch.  The three setting captures behind the first table and the agreement
+figures are `cache/_spreadab.py` with `cache/_spreadread.py` and `cache/_backendab.py`, scratch under
+the gitignored cache because they need the shader swapped by hand, and `cache/_tube.py` is the candidate
+sieve.  `tests/selftest.py` exits 0 with all of it in: 997 cases in 45.33 s against the 60 s ceiling,
+1004 cases in 63.29 s on the full tier.
+
+**Not claimed.**  The tube normal places a surface, it does not recover one: 39.8 to 55.5 degrees at the
+median remain, and that is the brick standing in for a twig, the same residual 10.54 declined to close by
+giving each box face its own normal.  A per pixel position inside the box would do better and needs
+geometry in both backends.  The leaf pixels that used to be grey are painted now, 0.252 to 0.293 of a
+leaf frame at a 39 to 45 degree median, so a lamina rim that showed nothing now shows a colour this
+report did not ask about and did not judge; it follows from the byte, and it follows or not on evidence
+nobody has gathered about leaf edges.  The coverage reading of the byte is worse for this ruling than it
+was for 10.56: an alpha of 0.6 meaning sixty percent coverage used to be greyed and is now drawn as a
+tube around whatever axis the solver left, so a builder that put coverage in `Color.A` would produce a
+branch of false cylinders instead of a branch of grey.  `axis_normal` still comes from `geo.is_voxel` and
+not from the `voxel_ndf` header field, so an asset built with the NDF off has its interpolated mesh
+normals turned, branched, and re-aimed at the eye by a byte that carries no meaning for it.  And the
+compute path answers one direction per footprint where the hardware path answers one per pixel, which
+the 12 LSB silhouette gate does not see at the poses it draws and a person zoomed onto a coarse brick
+does.

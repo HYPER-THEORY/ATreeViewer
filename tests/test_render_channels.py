@@ -2872,8 +2872,9 @@ class VoxelNormalByteTest(unittest.TestCase):
     The three cases are one per decision, and each keeps a control on the other
     side of its rule: the byte stops being opacity without stopping opacity from
     being opacity, the two normal channels meet without erasing the difference a
-    single sided draw is there to show, and the placeholder appears for a voxel
-    axis that is not a normal without appearing for a mesh or for a byte that is.
+    single sided draw is there to show, and an axis the byte calls tangential is
+    read as the axis of the surface it lies in without being read that way on a
+    mesh, on a byte that says it is the normal, or on a byte that says nothing.
     """
 
     IDENT = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
@@ -2889,19 +2890,24 @@ class VoxelNormalByteTest(unittest.TestCase):
         # case's unrelated object.
         self._geometries = []
 
-    def _voxel(self, byte, cluster, away_share=0):
+    def _voxel(self, byte, cluster, away_share=0, axis=(0.0, 0.0, 1.0)):
         """A voxel fixture whose colour alpha is ``byte`` on every voxel.
 
         The rgb stays white because ``geometry`` only raises ``has_color`` when a
         colour carries a non zero channel, and the byte rule is written to stay
         silent for a draw that has no colours at all. ``away_share`` of the axes
         are negated, which is the shape a solver produces: an axis, not a direction.
+        ``axis`` is the stored direction itself, because what the byte means and
+        what the viewer therefore paints both depend on how it lies against the
+        camera: an axis pointing at the eye has no perpendicular to offer, and an
+        axis across the frame does.
         """
         geo = _fake.brick_voxel_geometry(cluster=cluster, lod_error=0.12)
         geo.colors[:, 3] = np.float32(byte)
+        geo.normals[:] = np.asarray(axis, np.float32)[None, :]
         count = int(geo.normals.shape[0] * away_share)
         if count:
-            geo.normals[:count, 2] = -1.0
+            geo.normals[:count] = -np.asarray(axis, np.float32)[None, :]
         self._geometries.append(geo)
         return geo
 
@@ -3009,7 +3015,8 @@ class VoxelNormalByteTest(unittest.TestCase):
              _STATE["plane_camera"], _fake.material_table(count=1, two_sided=True)),
             ("voxel axes, half written backwards", self._voxel(0.25, 47, away_share=0.6),
              _STATE["voxel_camera"], None),
-            ("voxel axes the byte calls tangents", self._voxel(0.75, 48),
+            ("voxel axes the byte calls tangents",
+             self._voxel(0.9, 48, axis=(1.0, 0.0, 0.0)),
              _STATE["voxel_camera"], None),
         ]
         for label, geo, camera, materials in cases:
@@ -3033,57 +3040,105 @@ class VoxelNormalByteTest(unittest.TestCase):
                 % (label, int(delta[mask].max())),
             )
 
-    def test_degenerate_voxel_axis_paints_the_no_data_placeholder(self):
-        """An axis that is not a normal has no normal to show, and says so.
+    @staticmethod
+    def _directions(frame):
+        """Every foreground pixel's painted direction, back on the unit sphere."""
+        mask = frame[..., 3] > 0
+        painted = (frame[..., :3].astype(np.float64) / 255.0 - 0.5) * 2.0
+        return painted[mask], mask
 
-        ``Builder/Cluster.cpp`` writes the byte as ``0.5 * X / Y`` when the leftover
-        axis spreads at least as much as the isotropic pair it was reduced against,
-        and ``1 - 0.5 * Y / X`` when it spreads less, so a byte above 0.5 is the
-        builder stating that the stored axis is one of the directions that are *not*
-        the dominant one: it lies in the surface plane. Measured against the mesh
-        normals the voxels were built from, that group averages 0.094 absolute dot
-        product -- eighty five degrees off the surface -- and it is 0.32 of the
-        voxels of node 1979 of asset A, the whole trunk among them. Painting it as a
-        normal is what put a green column in the voxel frames where the mesh frames
-        have a blue one.
+    @staticmethod
+    def _view_of(camera):
+        """The direction the frame's camera looks, in world axes.
 
-        The record holds nothing that recovers the direction, so the honest answer is
-        the placeholder the tangent channel already uses for an asset with no
-        tangents. What this case must not let happen is the byte becoming a general
-        mute button: a mesh colour alpha is not a statement about axes, and a voxel
-        byte at or below the threshold still has a normal to show.
+        The view matrix takes world to camera and the camera looks down its own
+        negative Z, so the third row of its rotation is the eye into the scene --
+        the same direction the shader's ``view_dir`` is measured against.
+        """
+        d = -np.asarray(camera[0], np.float64)[2, :3]
+        return d / float(np.linalg.norm(d))
+
+    def test_spread_voxel_axis_shows_the_surface_that_turns_around_it(self):
+        """A tangential axis is not a normal, and still says where the normal is.
+
+        ``Builder/Cluster.cpp`` 2161-2164 writes the byte from the two spreads
+        ``SGGX::FitIsotropic`` returns, so a byte above 0.5 states that the stored
+        axis is the short axis of the ellipsoid: the normals of the cell spread in
+        the plane through it rather than along it. Measured against the mesh normals
+        the voxels were built from, that group averages 0.094 absolute dot product,
+        eighty five degrees off the surface, and it is 0.42 to 0.48 of every voxel
+        cluster of the woody node 1981 of asset A.
+
+        The first reading of that fact was the no data placeholder, and it was wrong
+        in a way a leaf node cannot show: a leaf is one tight distribution, so its
+        placeholder pixels are a minority, while a branch is a tube and its pixels
+        are most of the frame. The branch came back blank, which is the report this
+        case now gates. What a flat distribution through an axis does state is that
+        the surface turns around that axis, and the normal of the part of it the eye
+        sees is then the perpendicular facing the eye -- so the channel paints that,
+        weighted by how flat the byte says the distribution is.
         """
         camera = _STATE["voxel_camera"]
-        placeholder = self._voxel(0.75, 51)
-        real = self._voxel(0.25, 52)
+        view = self._view_of(camera)
+        axis = np.array([1.0, 0.0, 0.0])
+        spread = self._voxel(0.9, 51, axis=axis)
+        tight = self._voxel(0.25, 52, axis=axis)
+        # The perpendicular to an axis laid across the frame, on the side the eye is.
+        ring = view - axis * float(np.dot(axis, view))
+        facing = -ring / float(np.linalg.norm(ring))
         for channel in ("vertex_normal", "world_normal"):
-            frame = self._frame(channel, placeholder, camera)
-            mask = frame[..., 3] > 0
+            painted, mask = self._directions(self._frame(channel, spread, camera))
             self.assertGreater(int(mask.sum()), 2000, "%s drew nothing" % channel)
-            flat = frame[..., :3][mask].astype(np.int16)
-            self.assertLessEqual(
-                int(np.abs(flat - 128).max()), 1,
-                "%s painted a tangent axis as a direction: %s"
-                % (channel, np.unique(flat, axis=0)[:4].tolist()),
+            self.assertEqual(
+                int((np.linalg.norm(painted, axis=1) < 0.02).sum()), 0,
+                "%s still paints a spread axis as no data, which is the blank "
+                "trunk this case exists to keep out" % channel,
             )
-            shown = self._frame(channel, real, camera)
+            on_axis = float(np.median(np.abs(painted @ axis)))
+            on_ring = float(np.median(painted @ facing))
+            self.assertLess(
+                on_axis, 0.45,
+                "%s paints the tangent as the normal: median |n.axis| %.3f"
+                % (channel, on_axis),
+            )
             self.assertGreater(
-                int((shown[..., 2] > 200)[shown[..., 3] > 0].mean()), 0.9,
-                "%s greyed out a byte that says the axis is the normal" % channel,
+                on_ring, on_axis,
+                "%s moved away from the surface the axis describes rather than "
+                "towards it: median |n.axis| %.3f against n.facing %.3f"
+                % (channel, on_axis, on_ring),
             )
-        # The threshold is a statement about the axis, not about the voxel: the same
-        # draw still carries its colour in a channel that is not about normals.
-        coloured = self._frame("base_color", placeholder, camera)
+            self.assertGreater(
+                float((painted @ view < 0.0).mean()), 0.95,
+                "%s painted a spread axis facing away from the eye" % channel,
+            )
+            shown, _ = self._directions(self._frame(channel, tight, camera))
+            self.assertGreater(
+                float(np.median(np.abs(shown @ axis))), 0.9,
+                "%s stopped trusting an axis the byte calls the dominant direction"
+                % channel,
+            )
+        # At 0.5 the two spreads are equal: the ellipsoid is a sphere, the record
+        # states no direction at all, and the axis keeps the pixel it was measured
+        # against instead of trading it for a guess.
+        sphere = self._frame("vertex_normal", self._voxel(0.5, 54, axis=axis), camera)
+        painted, _ = self._directions(sphere)
         self.assertGreater(
-            int(np.abs(coloured[..., :3][coloured[..., 3] > 0].astype(np.int16)
-                       - 128).max()), 20,
-            "the placeholder leaked into a channel that has a real answer",
+            float(np.median(np.abs(painted @ axis))), 0.9,
+            "a byte of exactly 0.5 was read as a statement about the surface",
         )
+        # The rule is about a voxel axis, not about a colour alpha in general.
         mesh_byte = self._frame("vertex_normal", self._mesh(1.0, 53, byte=0.9),
                                 _STATE["plane_camera"])
         self.assertGreater(
             int((mesh_byte[..., 2] > 200)[mesh_byte[..., 3] > 0].mean()), 0.9,
             "a mesh colour alpha was read as an anisotropy byte",
+        )
+        # And a channel that has a real answer keeps showing it.
+        coloured = self._frame("base_color", spread, camera)
+        self.assertGreater(
+            int(np.abs(coloured[..., :3][coloured[..., 3] > 0].astype(np.int16)
+                       - 128).max()), 20,
+            "the axis rule leaked into a channel that is not about axes",
         )
 
 

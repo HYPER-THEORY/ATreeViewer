@@ -236,7 +236,8 @@ anisotropy or the coverage, not opacity, so the viewer's own opacity comes from
 the material editor instead. That sentence is about the product, not about the
 reader's taste: a shader that multiplies the byte into alpha is reading it as
 opacity, and it discards the solid voxels whose distribution happens to be tight.
-See `docs/CONTRACT.md` 10.56 and section 5.1 below for what the byte does state.
+See `docs/CONTRACT.md` 10.56 and 10.57, and sections 5.1 and 5.2 below, for what
+the byte does state.
 
 ### 5.1 A voxel normal is an axis, not a direction
 
@@ -280,20 +281,41 @@ of its voxels and averages 0.975 absolute dot with the surface, 0.010 of them
 under 0.5; `a > 0.5` is 0.322 and averages 0.094, 0.957 of them under 0.5. Across
 all 1230 voxel clusters of the asset, `a > 0.5` is 0.414 of all voxels. 0.094 is
 far under the 0.5 a random direction would average, so those axes lie
-systematically *in* the surface plane rather than at random. Nothing else in the
-record recovers their directions, and the byte cannot be read as a magnitude
-alone: it was never a confidence, it is a branch.
+systematically *in* the surface plane rather than at random. The byte is not a
+magnitude and was never a confidence: it is a branch, and the branch says
+something a reader can draw.
 
-A reader therefore has three options, not two. It can paint the axis as though it
-were a normal, which shows a tangent eighty five degrees off the surface it
-belongs to. It can hide those voxels, which deletes a third of the picture. Or it
-can state that the channel has no answer there, which is what
-`docs/CONTRACT.md` 10.56 rules: a voxel draw whose byte is above `0.5` shows the
-placeholder the tangent channel already uses for an asset with no tangents, in
-`vertex_normal` and `world_normal` and in nothing else. The residual a voxel view
-of those two channels keeps against a mesh view is then the disagreement among the
-voxels that do make a claim, which is a property of the asset and not of the
-reader, rather than a column of tangents.
+### 5.2 What a spread byte draws
+
+An axis that lies in the surface plane is the short axis of the ellipsoid, the one
+its normals turn around: a ring seen along its own axis. The record does not name
+a single normal for such a cell, because it holds a set of them. It does state
+enough to place the part of the surface the eye is looking at, because among the
+directions perpendicular to the axis exactly one faces the eye, and that is the
+normal of the visible side. `docs/CONTRACT.md` 10.57 draws it: turn the stored
+axis toward the eye, then mix in that perpendicular with the share of the spread
+the byte admits to,
+
+    ring = view - axis * dot(axis, view)   // view runs from the eye into the scene
+    n    = normalize(mix(axis, -ring / |ring|, saturate((a - 0.5) * 2.0)))
+
+in `shade_fragment()`'s helper `spread_normal()`. The negation is what makes the
+result face the camera: `view` points inward, so its projection on the plane
+points away from the surface being seen. The taper is the byte's other half, and
+it is what keeps the reading continuous. At `0.5` the ellipsoid is a sphere, the
+record states nothing about direction, and the axis keeps the pixel; at `1.0` the
+perpendicular takes it wholly. Looking straight down the axis leaves no ring, and
+there the axis stands alone, which is the only answer the record supports in that
+pose. The result carries no sign of the stored eigenvector, as 5.1 requires, and
+it always faces the eye.
+
+What this does *not* recover is the normal of the cell. A brick that spans a twig
+has one spread value for its whole box, and the perpendicular chosen here is the
+one facing the eye at that pixel, not the one the surface had at the vertex the
+voxel was built from. Measured against the mesh on the woody node 1981 of asset A,
+the pixels in this group sit 39.1 to 55.5 degrees from the mesh normal at the
+median, against 71.9 to 89.7 for the axis painted as a normal. It is a placed
+surface, not a recovered one.
 
 ## 6. Spaces: part versus assembly
 

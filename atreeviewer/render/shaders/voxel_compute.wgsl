@@ -213,6 +213,13 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     // so one lane builds them per workgroup and this reads them back.
     let mv = view * draw.transform;
     let center = v.center.xyz;
+    // The spread reading of the anisotropy byte measures a direction across the
+    // stored axis, so it needs the way the eye actually looks at this voxel and
+    // cannot use the probe below, which stands in for the normal. One direction
+    // per voxel is all this backend has to offer, and it is what the hardware
+    // path gives wherever the eye direction does not change across a footprint.
+    let spread_view = normalize(
+        (draw.transform * vec4<f32>(center, 1.0)).xyz - Frame.eye.xyz);
     let box_view = (mv * vec4<f32>(center, 1.0)).xyz;
     // The box is axis aligned in cluster space, so it is spanned by the columns of
     // the cluster matrix. Normalising those and scaling the extents by their
@@ -352,7 +359,7 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
         }
     }
     let probe = select(nref, -nref, flip == 2u);
-    let front = shade_fragment(vary, Frame, draw, mat, bc, nm, probe);
+    let front = shade_fragment(vary, Frame, draw, mat, bc, nm, probe, spread_view);
     if (front.clipped) {
         return rec;
     }
@@ -361,7 +368,7 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     if (flip == 1u) {
         // The sign genuinely changes inside this footprint, so the other side has to
         // be shaded as well and picked per pixel.
-        let back = shade_fragment(vary, Frame, draw, mat, bc, nm, -nref);
+        let back = shade_fragment(vary, Frame, draw, mat, bc, nm, -nref, spread_view);
         packed_back = rgba_pack(finalize(back.color, Frame.srgb_target));
     }
 

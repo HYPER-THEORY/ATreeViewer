@@ -562,9 +562,48 @@ fn material_id_color(index: i32) -> vec3<f32> {
     return hsv_to_rgb(hue, CHANNEL_HUE_SATURATION, CHANNEL_HUE_VALUE);
 }
 
+/// The normal a spread voxel distribution presents to the eye.
+///
+/// An anisotropy byte above 0.5 states that the stored axis is the short axis of
+/// the SGGX ellipsoid: the normals of the cell spread in the plane through the axis
+/// rather than along it, so the axis is the tube the surface wraps around rather
+/// than a normal. FitIsotropic reduces the area weighted tensor to its most
+/// isotropic eigen pair and keeps the leftover axis, and Cluster.cpp 2161-2164
+/// writes the byte from the two spreads, so a byte near 1 is a distribution that is
+/// flat through the axis: a cylinder seen along its length. What such a cell does
+/// state is that its surface turns around this axis, and the normal of the part of
+/// it the eye sees is then the perpendicular direction that faces the eye.
+///
+/// The taper is the other half of the same byte. At 0.5 the ellipsoid is a sphere,
+/// the record states nothing about direction, and the axis keeps the pixel it was
+/// measured against; at 1.0 the perpendicular takes it wholly. A brick that
+/// straddles a leaf and a twig lands between the two, which is the point of reading
+/// the byte as a share rather than as a switch.
+///
+/// ``spread_view`` is the direction the eye looks along, and it is a separate
+/// argument rather than ``view_dir`` because the compute backend hands
+/// ``shade_fragment()`` a probe along the normal itself: that stands in for the
+/// camera wherever only the sign of the dot matters, which is every rule that was
+/// here before this one, but a direction measured *across* the axis needs the real
+/// one or it collapses to the degenerate branch.
+fn spread_normal(axis: vec3<f32>, spread_view: vec3<f32>, aniso: f32) -> vec3<f32> {
+    // The direction runs from the eye into the scene, so the component of it
+    // through the axis points away from the surface the eye is looking at.
+    // Negating the part that lies in the plane gives the perpendicular facing the
+    // eye, which is what a surface turning around the axis shows there.
+    let ring = spread_view - axis * dot(axis, spread_view);
+    let flat = length(ring);
+    if (flat < 1.0e-5) {
+        // Straight down the tube: every perpendicular faces the eye equally, so
+        // there is nothing for the plane to add and the axis stands alone.
+        return axis;
+    }
+    return normalize(mix(axis, -ring / flat, saturate((aniso - 0.5) * 2.0)));
+}
+
 fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
                   mat: Material, bc_sample: vec4<f32>, nm_sample: vec4<f32>,
-                  view_dir: vec3<f32>) -> Shaded {
+                  view_dir: vec3<f32>, spread_view: vec3<f32>) -> Shaded {
     let model = mat_model(mat);
     let megaplant = model == MODEL_LEAVES || model == MODEL_TRUNK;
     let material_channel = is_material_channel(frame.channel);
@@ -635,9 +674,15 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     // while a > 0.5 averages 0.094 with 0.957 under 0.5. A normal channel that
     // ignores that statement paints a tangent as a normal: 0.32 of the voxels of
     // that node, including the whole trunk, which is the green column in the
-    // voxel frames against the blue one in the mesh. Those pixels get the same
-    // no data placeholder the tangent channel gives an asset with no tangents,
-    // because that is exactly what the record says they are.
+    // voxel frames against the blue one in the mesh.
+    //
+    // Painting those pixels as no data was the first reading and it was wrong in a
+    // way the leaf nodes could not show: the byte does not say "there is no normal
+    // here", it says "the normal turns around this axis", which is enough to place
+    // the part of the surface the eye sees. On the woody node 1981 of asset A the
+    // branch left 0.42 to 0.48 of every voxel cluster grey, which is most of the
+    // trunk and every twig in the frame, so the voxel view of a branch had no
+    // answer at all while the mesh view of it had one.
     let axis_is_tangent = draw.axis_normal > 0u && draw.has_color > 0u && v.color.a > 0.5;
     if (draw.axis_normal > 0u || two_sided > 0u) {
         // The attribute channels show the normal this surface presents to the
@@ -653,6 +698,13 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
         // put 25 to 31 degrees between the two vertex_normal frames while the
         // world_normal frames, which do share the turn, sat 18 degrees apart.
         normal = shading_normal;
+        if (axis_is_tangent) {
+            // The corrected direction becomes the shading normal as well, because
+            // it is the normal of the surface being drawn: a normal map on such a
+            // voxel is painted on the tube, not on the axis.
+            normal = spread_normal(shading_normal, spread_view, v.color.a);
+            shading_normal = normal;
+        }
     }
 
     var out = vec4<f32>(1.0, 1.0, 1.0, alpha);
@@ -661,7 +713,7 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
         // The normal as presented, after the turn of the block above: for a single
         // sided draw nothing was turned, so this is still the stored attribute and
         // an asset whose normals point away from the camera reads that way here.
-        out = vec4<f32>(select(normal * 0.5 + 0.5, vec3<f32>(0.5), axis_is_tangent), alpha);
+        out = vec4<f32>(normal * 0.5 + 0.5, alpha);
     } else if (frame.channel == CH_VERTEX_TANGENT) {
         var tangent = v.tangent;
         if (draw.has_tangent == 0u) {
@@ -703,7 +755,7 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
             if (length(perturbed) < 1.0e-8) {
                 world = shading_normal;
             }
-            out = vec4<f32>(select(world * 0.5 + 0.5, vec3<f32>(0.5), axis_is_tangent), alpha);
+            out = vec4<f32>(world * 0.5 + 0.5, alpha);
         } else if (frame.channel == CH_ROUGHNESS) {
             out = vec4<f32>(vec3<f32>(surf.roughness), alpha);
         } else if (frame.channel == CH_METALLIC) {
