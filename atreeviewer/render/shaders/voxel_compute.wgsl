@@ -50,13 +50,12 @@
 //     that is a sign test on dot(normal, ray): a one sided material shades once,
 //     a two sided one shades twice, and the pixel picks between the packed
 //     results. This is bit identical to per pixel shading because the sign of that
-//     dot is invariant under the rigid view transform. One exception: a voxel whose
-//     NDF is degenerate is lit by the direction in the plane at right angles to its
-//     stored axis that faces the eye, and which way the eye is from there is a
-//     question about the ray, so hardware shading answers it per fragment. This
-//     answers it once, for the ray through the footprint centre: the two agree
-//     exactly there and differ elsewhere by the angular size of the box, a fraction
-//     of a degree for the voxels a tree canopy puts on screen.
+//     dot is invariant under the rigid view transform. One exception: an axis voxel's
+//     NDF lobe is lit by the mean of the half of the distribution the eye sees, and
+//     which half that is depends on the ray, so hardware shading answers it per
+//     fragment. This answers it once, for the ray through the footprint centre: the
+//     two agree exactly there and differ elsewhere by the angular size of the box, a
+//     fraction of a degree for the voxels a tree canopy puts on screen.
 //   4 Publish with atomicMax on an inverted depth key, so the nearest voxel wins
 //     without a lock and a cell buffer cleared to zero means "nothing here". That
 //     is what lets the whole cell buffer be reset with encoder.clear_buffer
@@ -64,7 +63,7 @@
 
 struct Voxel {
     center: vec4<f32>,   // xyz cluster space centre, w box edge length
-    normal: vec4<f32>,   // xyz decoded per voxel normal, w flags the plane below
+    normal: vec4<f32>,   // xyz the stored axis, w unused
     tangent: vec4<f32>,  // xyzw, zero when the asset carries no tangent
     color: vec4<f32>,    // rgba exactly as stored by the decoder
     uv01: vec4<f32>,     // uv0.xy, uv1.xy
@@ -241,6 +240,13 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     // The camera sits at the view space origin, so its offset from the box centre
     // projected on the axes is constant for the whole footprint.
     let from_center = -box_view;
+    // Eye to voxel centre, in world space: shade_fragment()'s lobe rule mixes this
+    // direction with the world space axis, so the view space form of it -- from_center
+    // above, which is the same line reversed -- would answer for the wrong plane. The
+    // hardware fragment stage passes the pixel's own world direction here; a box is
+    // small enough that its centre stands for it, which is the one place the two
+    // backends resolve a normal differently. See ``Varyings.world`` in common.wgsl.
+    let ndf_view = normalize((draw.transform * vec4<f32>(center, 1.0)).xyz - Frame.eye.xyz);
 
     // The screen rectangle comes from the view space interval hull instead of from
     // projecting eight corners. With the box spanned by three orthonormal axes and
@@ -318,16 +324,6 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     vary.uv1 = v.uv01.zw;
     vary.uv2 = v.uv23.xy;
     vary.uv3 = v.uv23.zw;
-    // The lattice surface plane, in the two uv pairs the pack lends it: uv1 carries x
-    // and y, uv2 carries z, and normal.w carries the flag the hardware path keeps in the
-    // fourth component of its uv1 slot. Same direction, same flag, read the same way:
-    // where the flag is zero nothing below is consulted, so a cluster whose uv lanes are
-    // occupied -- this record packs uv sets end to end, with none of the padding the
-    // vertex layout has -- lights voxels by its stored axis rather than by a texture
-    // coordinate, which is what a 123 level disagreement between the two backends on a
-    // four uv fixture turned out to be.
-    let plane_world = (model * vec4<f32>(vec3<f32>(v.uv01.z, v.uv01.w, v.uv23.x), 0.0)).xyz;
-    vary.voxel_plane = vec4<f32>(plane_world, v.normal.w);
     // Only the material channels read a texel: shade_fragment() samples bc and nm in
     // material_eval() alone, which the group test below selects, so on a vertex channel
     // the samples cannot change the result and their latency is pure cost.
@@ -348,22 +344,15 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     let ocx = dot(from_center, axis0);
     let ocy = dot(from_center, axis1);
     let ocz = dot(from_center, axis2);
-    // A voxel whose distribution is degenerate is lit by the normal of the sheet its
-    // own voxels lie in, which the pack shipped in the uv pairs above, and the same
-    // helper the hardware fragment stage uses picks it out (NDF_ISOTROPIC in
-    // common.wgsl and section 5.3 of docs/FORMAT.md). Where the fit found no sheet the
-    // stored axis stands, so this backend and that one make the same choice per voxel
-    // rather than per pixel or per ray.
-    //
-    // The rule this replaced took the member of the plane at right angles to the stored
-    // axis that faced the centre ray of the footprint. It agreed with the hardware path
-    // at the footprint centre and nowhere else, because both paths were answering a
-    // question about the camera; the answer here is a property of the geometry, which is
-    // why it survives a rotation unchanged in either backend.
-    var lit = nref;
-    if (draw.axis_normal > 0u) {
-        lit = voxel_surface_normal(vary, nref, draw.color_a_data == A_DATA_ANISOTROPY);
-    }
+    // An axis voxel is lit by the mean of the half of its lobe the eye sees, which
+    // shade_fragment() takes from the stored axis and the anisotropy byte alone
+    // (ndf_visible_normal() in common.wgsl, docs/FORMAT.md 5.1).
+    // The direction shade_fragment() lights along, before the eye turn it applies to an
+    // axis. An axis is an axis here too: the lobe mean it paints is taken inside
+    // shade_fragment() from ndf_view above, the same call and the same arithmetic the
+    // hardware fragment stage makes, so a voxel of a cluster disagrees between the two
+    // backends only by the angular size of the box it covers.
+    let lit = nref;
     let nview = nview0 * lit;
     // dot(normal, ray) over this footprint: the ray through a pixel is
     // (ndc.x*tan_x, ndc.y*tan_y, -1), so the sign is a linear function of ndc and
@@ -373,13 +362,11 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     // footprint whose normal is nearly edge on to the camera needs both.
     let two_sided = select(Frame.two_sided, draw.two_sided, draw.two_sided > 0u);
     var flip = 0u;
-    // An axis whose side nobody settled is turned toward the eye by shade_fragment() whatever
-    // the material says, and the plane direction of a degenerate voxel is an axis for this
-    // purpose too: the pixel's answer is it or its antipode, whichever the sign of the same dot
-    // puts nearer the eye. So the footprint is classified against whichever of the two lights.
-    // A direction the source mesh settled is not: it keeps its side across a rotation exactly
-    // like the mesh it came from, and only a two sided material turns it.
-    if (two_sided > 0u || (draw.axis_normal > 0u && vary.voxel_plane.w < 0.75)) {
+    // An axis has no settled side, so it is turned toward the eye by shade_fragment()
+    // whatever the material says, and the pixel's answer is it or its antipode,
+    // whichever way the sign of the same dot puts it. So the footprint is classified
+    // against both.
+    if (two_sided > 0u || draw.axis_normal > 0u) {
         let gx = nview.x * tan_x;
         let gy = nview.y * tan_y;
         // The two brackets are the midpoints of the ndc ranges the walk below visits,
@@ -406,13 +393,14 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     }
     // The direction shade_fragment() is asked through. Only the sign of its dot with
     // the pixel's ray matters, and passing the lighting direction itself makes that dot
-    // exactly +-1, the sign the footprint was classified by: an axis and a fitted sheet
-    // normal are both directions with no meaningful side, so both are settled by the eye.
+    // exactly +-1, the sign the footprint was classified by: a stored axis has no
+    // meaningful side, so it is settled by the eye. The lobe mean does not depend on
+    // this argument at all, only on ndf_view, which is why one probe per side is enough.
     let front_dir = lit;
     let probe = select(front_dir, -front_dir, flip == 2u);
     var packed_front = 0u;
     var packed_back = 0u;
-    let front = shade_fragment(vary, Frame, draw, mat, bc, nm, probe);
+    let front = shade_fragment(vary, Frame, draw, mat, bc, nm, probe, ndf_view);
     if (front.clipped) {
         // Nothing about the alpha depends on the normal, so if one side clips the
         // whole footprint does.
@@ -423,7 +411,7 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     if (flip == 1u) {
         // The sign genuinely changes inside this footprint, so the other side has to
         // be shaded as well and picked per pixel.
-        let back = shade_fragment(vary, Frame, draw, mat, bc, nm, -front_dir);
+        let back = shade_fragment(vary, Frame, draw, mat, bc, nm, -front_dir, ndf_view);
         packed_back = rgba_pack(finalize(back.color, Frame.srgb_target));
     }
 

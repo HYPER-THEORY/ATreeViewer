@@ -86,10 +86,11 @@ def hemi(arr, c, width, height):
     dirs = dirs / np.maximum(np.linalg.norm(dirs, axis=-1, keepdims=True), 1e-12)
     n = decode(arr[..., :3])
     # A decoded vector with no length claims nothing, and its dot with the view
-    # direction then takes whatever sign the camera happens to have. A voxel draw
-    # used to hand one back wherever the byte said the axis was degenerate, until
-    # 10.59 put the normal of the surface that axis lies in into the lane; on those
-    # channels the filter is empty now and a nonzero count is itself the finding.
+    # direction then takes whatever sign the camera happens to have. Under the rule
+    # before docs/CONTRACT.md 10.66 a voxel draw handed one back wherever the byte said
+    # the axis was spread, so this filter was the difference between a measured field and
+    # a hole in the picture; with the lobe's visible mean painted from the record the
+    # filter is empty and a nonzero count is itself the finding.
     claim = np.linalg.norm(n, axis=-1) > 0.02
     dot = np.einsum("hwd,hwd->hw", dirs, n)
     live = mask & claim

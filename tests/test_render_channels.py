@@ -375,43 +375,6 @@ def _banding_stats(pixels: np.ndarray) -> dict:
     }
 
 
-def _unit_rows(rgb: np.ndarray) -> np.ndarray:
-    """Decode 8 bit display normals to the directions the channel encodes.
-
-    ``vertex_normal`` and ``world_normal`` store ``n * 0.5 + 0.5``, the mapping the
-    isotropic case above reads back as ``128`` for zero and ``255`` for +Z, so the
-    angle between two of these rows is what two pictures of the same model disagree by.
-    """
-    normal = np.asarray(rgb, np.float64) / 255.0 * 2.0 - 1.0
-    return normal / np.maximum(np.linalg.norm(normal, axis=-1, keepdims=True), 1.0e-9)
-
-
-def _fold_to(rows: np.ndarray, axis: np.ndarray) -> np.ndarray:
-    """Flip every direction onto the half space that contains ``axis``.
-
-    A voxel surface has no inside, so the shader turns the direction it lights with
-    toward the eye (``docs/CONTRACT.md`` 10.58). The question a pose ring asks is which
-    line the model is painted along, not which end of that line a given camera saw, so
-    the sign has to come off before anything is averaged; without it two identical fields
-    a half turn apart would read as a disagreement of one hundred and eighty degrees.
-    """
-    sign = np.where(np.asarray(rows, np.float64) @ axis >= 0.0, 1.0, -1.0)
-    return np.asarray(rows, np.float64) * sign[:, None]
-
-
-def _field_swing(means: list) -> float:
-    """Largest angle in degrees between any two of the mean directions of a pose ring."""
-    worst = 0.0
-    for i in range(len(means)):
-        for j in range(i + 1, len(means)):
-            a, b = means[i], means[j]
-            cos = float(np.dot(a, b)) / max(
-                float(np.linalg.norm(a) * np.linalg.norm(b)), 1.0e-9
-            )
-            worst = max(worst, float(math.degrees(math.acos(max(-1.0, min(1.0, cos))))))
-    return worst
-
-
 class RenderChannelTest(unittest.TestCase):
     """Contract section 4 acceptance cases."""
 
@@ -1236,11 +1199,11 @@ class RenderChannelTest(unittest.TestCase):
         dense = _fake.brick_voxel_geometry(
             cluster=22, lod_error=0.12, bricks=[((0, 0, 0), offsets)]
         )
-        # Isotropic, so the box keeps its stored axis and one color over all eight
-        # corners: what this case is checking is that the attributes survived the
-        # expansion. A degenerate distribution is lit by its plane instead, which is
-        # the next case's business.
-        dense.colors[:, 3] = 0.0
+        # A byte of 0 states a needle: the distribution has no width, so the visible
+        # mean of its half is the stored axis and the whole cluster has to come back
+        # as one colour. That is what makes the count below a test of the attributes
+        # surviving box expansion rather than of the camera.
+        dense.colors[:, 3] = np.float32(0.0)
         self.assertEqual(dense.positions.shape[0], 8)
         item = RenderItem(
             geo=_STATE["renderer"].geometry_cache.upload(dense, ident),
@@ -1261,14 +1224,47 @@ class RenderChannelTest(unittest.TestCase):
         )
         normals = self._render_scene(scene, camera,
                                      channel="vertex_normal", background=False)
-        # The fake voxel attribute is a flat +Z normal, so every drawn texel is
-        # the same color, which also proves the attributes survived expansion.
+        # The fake voxel attribute is a flat +Z normal and the byte above says the
+        # distribution is a needle, so every drawn texel is the same color, which also
+        # proves the attributes survived expansion.
         values = np.unique(normals[painted][:, :3], axis=0)
         self.assertEqual(
             int(values.shape[0]), 1, "voxel normals vary: %s" % values[:4].tolist()
         )
         self.assertTrue(all(abs(int(v) - 128) <= 1 for v in values[0][:2]))
         self.assertEqual(int(values[0][2]), 255)
+        # The same cluster with the fixture's byte of 0.25 says the lobe has width, and
+        # from contract 10.58 the channels read that: the painted direction is the mean of
+        # the visible half, which leans off the axis toward the eye. A solid block is a
+        # wide cone of eye directions, so the lean is measured as how much of the answer is
+        # still the axis rather than as a colour bound: median share 0.948 against 1.000 for
+        # a needle, and the spread of the picture is what the attribute survived into.
+        wide = _fake.brick_voxel_geometry(
+            cluster=23, lod_error=0.12, bricks=[((0, 0, 0), offsets)]
+        )
+        wide_frame = self._render_scene(
+            [RenderItem(geo=_STATE["renderer"].geometry_cache.upload(
+                wide, ident), node=23, cluster=23)],
+            camera, channel="vertex_normal", background=False)
+        wide_mask = wide_frame[..., 3] > 0
+        wide_values = np.unique(wide_frame[wide_mask][:, :3], axis=0)
+        self.assertGreater(
+            int(wide_values.shape[0]), 1,
+            "a byte of 0.25 was ignored, so the channel still paints the stored axis "
+            "wherever the distribution has width",
+        )
+        lean = (wide_frame[wide_mask][:, :3].astype(np.float64) / 255.0 - 0.5) * 2.0
+        share = lean[:, 2] / np.linalg.norm(lean, axis=1)
+        self.assertGreater(
+            float(np.median(share)), 0.9,
+            "a byte of 0.25 abandoned the axis it is stored on: median share %.3f"
+            % float(np.median(share)),
+        )
+        self.assertGreater(
+            float(share.min()), 0.0,
+            "the lean of a 0.25 byte crossed past the plane through the axis: min %.3f"
+            % float(share.min()),
+        )
         # The shared sparse cluster from setUpModule must draw too, because the
         # scene shots depend on it.
         sparse = self._render_scene([_STATE["voxel_item"]], _STATE["voxel_camera"],
@@ -1287,201 +1283,6 @@ class RenderChannelTest(unittest.TestCase):
                 "channel %s changed the covered pixel count of the voxel cluster"
                 % channel,
             )
-
-    def _orbit_fields(self, scene, bounds, azimuths, elevation=45.0):
-        """Draw ``scene`` from cameras that circle it, as ``(azimuth, painted, rows, camera)``.
-
-        The ring is the point of these cases. A rule that reads a direction off the eye is
-        exact at the pose it was checked at and wrong by the incidence angle at every
-        other one, and a single fitted view cannot tell the two apart -- which is the
-        mistake the version of this case before 10.59 made when it demanded a swinging
-        azimuth as proof the rule worked. Elevation stays fixed and above the model so the
-        sign fold has something to fold onto, and the azimuths are not multiples of ninety
-        so no pose lands on a symmetry axis of the fixture.
-        """
-        out = []
-        for az in azimuths:
-            a, e = math.radians(az), math.radians(elevation)
-            camera = camera_util.fit_view(
-                bounds, float(WIDTH) / float(HEIGHT),
-                direction=(math.cos(e) * math.cos(a), math.cos(e) * math.sin(a),
-                           math.sin(e)),
-            )[:3]
-            pixels = self._render_scene(scene, camera, channel="vertex_normal",
-                                        background=False)
-            painted = pixels[..., 3] > 0
-            out.append((az, int(painted.sum()),
-                        _unit_rows(pixels[painted][:, :3]), camera))
-        return out
-
-    def test_a_degenerate_voxel_keeps_its_plane_when_the_view_turns(self):
-        """A thin sheet is lit by its own surface, and orbiting must not move that answer.
-
-        ``docs/FORMAT.md`` section 5: for a degenerate distribution the axis the container
-        stores lies IN the sheet, so the surface is the direction the attribute says
-        nothing about. The fixture authors +X and lays nine by nine cells in XY, so the
-        sheet is XY and the answer is +-Z -- from every camera. The rule this replaced
-        picked, of the directions perpendicular to the stored axis, the one facing the
-        eye, which is a billboard: it holds whatever frame it was checked in and turns
-        with the camera afterwards. Measured on a shipped cluster, the mean direction of a
-        pose ring swung 19.1 degrees under that rule and does not move at all under a least
-        variance fit of the lattice neighbourhood, which is what the last gate here pins.
-        So the old demand that the azimuth swing across the frame is gone: that spread was
-        the symptom of the billboard, never the design.
-
-        Both halves are needed. Perpendicularity to the authored axis says the plane rule
-        ran at all, and agreement between the poses says what it ran on was the model and
-        not the camera.
-        """
-        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
-        cells = [(x, y, 0) for x in range(9) for y in range(9)]
-        dense = _fake.brick_voxel_geometry(
-            cluster=24, lod_error=0.12, bricks=[((0, 0, 0), cells)]
-        )
-        # Degenerate on purpose: alpha is the anisotropy byte, and one is the flattest
-        # sheet the format can describe. The attribute is the axis that lies inside that
-        # sheet, so a blue channel near one says the surface was found and a red one near
-        # one says it was not.
-        dense.normals[:, :] = np.float32([1.0, 0.0, 0.0])
-        dense.colors[:, 3] = 1.0
-        item = RenderItem(
-            geo=_STATE["renderer"].geometry_cache.upload(dense, ident),
-            node=24, cluster=24,
-        )
-        scene = [item]
-        axis = np.float64([1.0, 0.0, 0.0])
-        sheet = np.float64([0.0, 0.0, 1.0])
-        means = []
-        last = None
-        for az, count, normal, camera in self._orbit_fields(
-                scene, dense.bounds, (0.0, 80.0, 160.0, 240.0)):
-            self.assertGreater(
-                count, 2000, "azimuth %.0f painted only %d pixels" % (az, count)
-            )
-            along = float(np.mean(np.abs(normal @ axis)))
-            out = float(np.median(np.abs(normal @ sheet)))
-            leak = float(np.mean(np.hypot(normal[:, 0], normal[:, 1])))
-            print("  degenerate sheet at azimuth %3.0f: along the stored axis %.3f, out "
-                  "of the sheet %.3f, in plane leak %.3f, %d pixels"
-                  % (az, along, out, leak, count))
-            self.assertLess(
-                along, 0.25,
-                "azimuth %.0f lit a sheet along the axis stored inside it: %.3f of the "
-                "pixels point at +X, so the plane rule never ran" % (az, along),
-            )
-            self.assertGreater(
-                out, 0.95,
-                "azimuth %.0f lit a sheet out of its own surface: the median pixel is "
-                "%.3f along +Z, which is an eye direction and not a lattice one"
-                % (az, out),
-            )
-            self.assertLess(
-                leak, 0.10,
-                "azimuth %.0f spread the displayed direction around inside the sheet: "
-                "%.3f of it is XY, which is what a billboard leaves behind" % (az, leak),
-            )
-            means.append(_fold_to(normal, sheet).mean(axis=0))
-            last = (az, camera, normal, count)
-        swing = _field_swing(means)
-        print("  degenerate sheet: pose swing %.2f degrees over %d poses"
-              % (swing, len(means)))
-        self.assertLess(
-            swing, 4.0,
-            "the direction the model is lit with moved %.1f degrees as the camera orbited, "
-            "so the answer came from the view and not from the voxels" % swing,
-        )
-        # The compute backend reads the same fitted plane out of its record instead of
-        # deriving a direction at the pixel, and this fixture has one answer for every
-        # voxel of it, so the two fields have to agree.
-        az, camera, normal, count = last
-        renderer = _STATE["renderer"]
-        renderer.set_voxel_backend("compute")
-        try:
-            other = self._render_scene(scene, camera, channel="vertex_normal",
-                                       background=False)
-        finally:
-            renderer.set_voxel_backend("hardware")
-        other_rows = _unit_rows(other[other[..., 3] > 0][:, :3])
-        self.assertGreater(
-            int(other_rows.shape[0]), 2000,
-            "the compute backend painted %d pixels at azimuth %.0f"
-            % (int(other_rows.shape[0]), az),
-        )
-        # Field to field rather than pixel to pixel: the two rasterizers resolve the
-        # touching boxes of a one cell sheet in different orders, and a pixel whose depth
-        # key was lost carries its neighbour, which is a resolution difference rather than
-        # a different rule.
-        bias = _field_swing([_fold_to(normal, sheet).mean(axis=0),
-                             _fold_to(other_rows, sheet).mean(axis=0)])
-        print("  degenerate sheet: backend field bias %.2f degrees at azimuth %.0f"
-              % (bias, az))
-        self.assertLessEqual(
-            bias, 3.0,
-            "the two backends light the sheet in different mean directions: %.2f degrees "
-            "apart, against a pose swing of %.2f" % (bias, swing),
-        )
-
-    def test_a_voxel_with_no_trustworthy_neighbourhood_snaps_to_a_frame_axis(self):
-        """A blob has no plane to find, so a frame axis speaks -- from every pose.
-
-        The fit is gated on support and on flatness, and a neighbourhood that varies as much in
-        every direction has to be refused. Refusing used to mean drawing the stored axis, which
-        for a degenerate voxel lies *in* the surface: 71.5 degrees of median disagreement with
-        the mesh representation of the same node, and 39 degrees of swing as the tree turns. The
-        frame axis the stored direction has least of is a guess, but it is a guess at right
-        angles to a line the container really did record, and on the shipped asset it measures
-        49.8 degrees with 23 of swing. A 2x2x2 block of a leaf is a poor surface either way;
-        what matters is that both backends and every pose agree on the same poor surface, and
-        that a real leaf's voxels, which do have a mesh beside them, never reach this branch.
-
-        The fixture is authored along +X like the case above so the two cannot both pass by
-        accident: there the sheet was found and the answer left XY, here the fit is refused and
-        the answer lands on one of the other two axes. The pose check compares the magnitudes of
-        the components, not the vectors: the fallback is deliberately perpendicular to the stored
-        axis, so folding a pixel onto that axis would measure which way the camera happened to
-        look rather than whether the rule changed.
-        """
-        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
-        offsets = [(x, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)]
-        dense = _fake.brick_voxel_geometry(
-            cluster=25, lod_error=0.12, bricks=[((0, 0, 0), offsets)]
-        )
-        dense.normals[:, :] = np.float32([1.0, 0.0, 0.0])
-        dense.colors[:, 3] = 1.0
-        item = RenderItem(
-            geo=_STATE["renderer"].geometry_cache.upload(dense, ident),
-            node=25, cluster=25,
-        )
-        scene = [item]
-        axis = np.float64([1.0, 0.0, 0.0])
-        means = []
-        for az, count, normal, camera in self._orbit_fields(
-                scene, dense.bounds, (0.0, 80.0, 160.0, 240.0)):
-            self.assertGreater(
-                count, 2000, "azimuth %.0f painted only %d pixels" % (az, count)
-            )
-            along = float(np.median(np.abs(normal @ axis)))
-            widest = float(np.median(np.abs(normal).max(axis=1)))
-            print("  refused fit at azimuth %3.0f: along the stored axis %.3f, widest "
-                  "component %.3f, %d pixels" % (az, along, widest, count))
-            self.assertLess(
-                along, 0.05,
-                "azimuth %.0f drew the stored axis of a voxel whose fit was refused: the "
-                "median pixel is %.3f along +X, so the frame axis did not take over"
-                % (az, along),
-            )
-            self.assertGreater(
-                widest, 0.95,
-                "azimuth %.0f painted a refused voxel off every frame axis: %.3f" % (az, widest)
-            )
-            means.append(np.abs(normal).mean(axis=0))
-        swing = _field_swing(means)
-        print("  refused fit: pose swing %.2f degrees over %d poses" % (swing, len(means)))
-        self.assertLessEqual(
-            swing, 2.0,
-            "a refused voxel changed by %.1f degrees as the camera orbited, so the "
-            "fallback is view dependent" % swing,
-        )
 
     # -- timing, sizing, lifetime ----------------------------------------
 
@@ -3020,13 +2821,15 @@ class MaterialReadingTest(unittest.TestCase):
         )
 
         # brick_voxel_geometry authors +Z, which already faces this camera; -Z is the
-        # case the ruling is about, an axis whose sign happens to point away. The
-        # anisotropy byte goes to zero as well: a degenerate distribution is lit by
-        # the plane at right angles to this axis instead of by the axis, and then the
-        # material flag would be deciding a direction that never had a sign to turn.
+        # case the ruling is about, an axis whose sign happens to point away.
+        # The byte goes to 0 because from 10.58 the normal channels read the whole
+        # byte, not just its upper half: a byte above 0 says the lobe has width, and
+        # then the direction the surface presents is the mean of that lobe's visible
+        # half, which leans off the axis toward the eye. A byte of 0 is the needle,
+        # where that mean is the axis itself and only the turned lane may move.
         away = _fake.brick_voxel_geometry(cluster=12, lod_error=0.12)
         away.normals[:, 2] = -1.0
-        away.colors[:, 3] = 0.0
+        away.colors[:, 3] = np.float32(0.0)
         voxel_item = RenderItem(
             geo=renderer.geometry_cache.upload(away, ident), node=12, cluster=12
         )
@@ -3065,67 +2868,6 @@ class MaterialReadingTest(unittest.TestCase):
             "double sided rule are one rule",
         )
 
-    def test_voxel_anisotropy_byte_is_not_opacity(self):
-        """A voxel's ``color.a`` is the NDF anisotropy, so it must not clip.
-
-        ``docs/FORMAT.md`` section 5 says that byte carries the anisotropy or the
-        coverage "and not opacity, so the viewer's own opacity comes from the
-        material editor instead". Reading it as opacity anyway costs the material
-        channels half of every voxel surface, and it costs the good normals first:
-        asset A's shipped anisotropy bytes have median 0.329 against a default
-        ``alpha_clip`` of 0.333, and a *low* anisotropy is the isotropic case where
-        the stored axis really is the surface normal. ``world_normal`` is a material
-        channel and ``vertex_normal`` is not, which is why one of the two looked
-        broken and the other did not.
-
-        The mesh row is the control. For a part the same byte *is* opacity and the
-        clip has to keep working, so a change that simply stopped reading vertex
-        alpha everywhere fails here rather than passing by deleting the feature.
-        """
-        renderer = _STATE["renderer"]
-        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
-        aspect = float(WIDTH) / float(HEIGHT)
-        materials = _fake.material_table(alpha_clip=DEFAULT_ALPHA_CLIP, count=1)
-
-        anisotropic = _fake.brick_voxel_geometry(cluster=12, lod_error=0.12)
-        anisotropic.colors[:, 3] = 0.05
-        voxel_item = RenderItem(
-            geo=renderer.geometry_cache.upload(anisotropic, ident),
-            node=12, cluster=12,
-        )
-
-        faded = _fake.uv_plane_geometry(cluster=10, half_x=aspect, half_y=1.0)
-        faded.colors[:, 3] = 0.05
-        mesh_item = RenderItem(
-            geo=renderer.geometry_cache.upload(faded, ident), node=10, cluster=10
-        )
-
-        def drawn(item, camera):
-            frame = render_plane(
-                "world_normal", background=False, camera=camera,
-                materials=materials, items=[item],
-            )
-            mask = frame[..., 3] > 0
-            return int(np.count_nonzero(mask)), frame, mask
-
-        vox_count, vox_frame, vox_mask = drawn(voxel_item, _STATE["voxel_camera"])
-        self.assertGreater(
-            vox_count, 2000,
-            "the anisotropy byte was used as opacity, so the material channels "
-            "discarded a voxel surface that is completely covered",
-        )
-        self.assertGreater(
-            int(np.median(vox_frame[..., 2][vox_mask])), 247,
-            "the voxel survived but its normal was rewritten along the way",
-        )
-
-        mesh_count, _, _ = drawn(mesh_item, _STATE["plane_camera"])
-        self.assertEqual(
-            mesh_count, 0,
-            "vertex alpha stopped being opacity for a mesh, so the alpha clip can "
-            "no longer fade a part out",
-        )
-
     def test_renderer_two_sided_default_reaches_a_silent_material(self):
         renderer = _STATE["renderer"]
         aspect = float(WIDTH) / float(HEIGHT)
@@ -3156,6 +2898,465 @@ class MaterialReadingTest(unittest.TestCase):
         finally:
             renderer.set_two_sided(False)
             render_plane("vertex_normal", background=True, items=[])
+
+
+class VoxelNormalByteTest(unittest.TestCase):
+    """What a voxel's colour byte is allowed to decide.
+
+    ``docs/FORMAT.md`` section 5 says the alpha of a voxel colour "carries the NDF
+    anisotropy or the coverage, not opacity", and section 5.1 says the same byte
+    also states whether the stored axis is the surface normal at all. The pipeline
+    honoured neither sentence. It multiplied the byte into alpha, so the alpha clip
+    threw away the voxels whose distribution happened to be tight -- the ordinary
+    flat leaf -- and it painted the axes that are tangents as though they were
+    normals. Either way the voxel representation of a part stopped matching the mesh
+    representation of that same part in the two normal channels, which is the report
+    this class gates.
+
+    The three cases are one per decision, and each keeps a control on the other
+    side of its rule: the byte stops being opacity without stopping opacity from
+    being opacity, the two normal channels meet without erasing the difference a
+    single sided draw is there to show, and the byte is read as the shape of the
+    distribution it encodes without being read that way on a mesh or in a channel
+    that is not about normals.
+    """
+
+    IDENT = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+
+    def setUp(self):
+        self._geometries = []
+        if not _runnable(None):
+            self.skipTest(_STATE.get("skip", "no device"))
+
+    def tearDown(self):
+        # The geometry cache keys on id(geo), which CPython recycles as soon as a
+        # fixture is dropped, so an entry left here would be handed to the next
+        # case's unrelated object.
+        self._geometries = []
+
+    def _voxel(self, byte, cluster, away_share=0, axis=(0.0, 0.0, 1.0)):
+        """A voxel fixture whose colour alpha is ``byte`` on every voxel.
+
+        The rgb stays white because ``geometry`` only raises ``has_color`` when a
+        colour carries a non zero channel, and the byte rule is written to stay
+        silent for a draw that has no colours at all. ``away_share`` of the axes
+        are negated, which is the shape a solver produces: an axis, not a direction.
+        ``axis`` is the stored direction itself, because what the viewer paints from a
+        lobe depends on how that lobe lies against the camera: an axis across the frame
+        has a perpendicular to offer the eye and an axis pointing at the eye does not.
+        """
+        geo = _fake.brick_voxel_geometry(cluster=cluster, lod_error=0.12)
+        geo.colors[:, 3] = np.float32(byte)
+        geo.normals[:] = np.asarray(axis, np.float32)[None, :]
+        count = int(geo.normals.shape[0] * away_share)
+        if count:
+            geo.normals[:count] = -np.asarray(axis, np.float32)[None, :]
+        self._geometries.append(geo)
+        return geo
+
+    def _mesh(self, sign, cluster, byte=None):
+        """A plane whose stored normal is ``sign`` along Z, optionally coloured."""
+        aspect = float(WIDTH) / float(HEIGHT)
+        geo = _fake.uv_plane_geometry(cluster=cluster, half_x=aspect, half_y=1.0)
+        geo.normals[:, 2] = np.float32(sign)
+        if byte is not None:
+            geo.colors = np.ones((geo.vertex_count, 4), np.float32)
+            geo.colors[:, 3] = np.float32(byte)
+        self._geometries.append(geo)
+        return geo
+
+    def _frame(self, channel, geo, camera, materials=None, alpha_clip=None,
+               matrix=None):
+        item = RenderItem(
+            geo=_STATE["renderer"].geometry_cache.upload(
+                geo, self.IDENT if matrix is None else matrix),
+            node=int(geo.cluster),
+            cluster=int(geo.cluster),
+        )
+        return render_plane(
+            channel,
+            background=False,
+            items=[item],
+            camera=camera,
+            materials=materials if materials is not None else _material_row(),
+            alpha_clip=alpha_clip,
+        )
+
+    @staticmethod
+    def _painted(frame):
+        return int(np.count_nonzero(frame[..., 3] > 0))
+
+    def test_voxel_colour_byte_is_not_opacity(self):
+        """A tight distribution must not clip a voxel out of a material channel.
+
+        The byte measures the spread of a normal distribution function, so it runs
+        over the whole interval while the voxels it describes are exactly as solid
+        as any others. Multiplying it into alpha let a threshold that was never
+        about them decide whether they were drawn: on node 1979 of asset A the
+        finest voxel level lost 0.57 of its pixels that way in ``world_normal`` and
+        kept ``vertex_normal`` whole, because the attribute channels are exempt from
+        the clip. That asymmetry is the whole of why the two channels of one voxel
+        branch looked like two different branches.
+        """
+        camera = _STATE["voxel_camera"]
+        counts = {}
+        for byte in (0.02, 0.25, 0.5, 0.9, 1.0):
+            counts[byte] = self._painted(
+                self._frame("world_normal", self._voxel(byte, 41), camera)
+            )
+        self.assertGreater(
+            counts[1.0], 2000, "the voxel drew nothing, so nothing was compared"
+        )
+        for byte in sorted(counts):
+            self.assertEqual(
+                counts[byte], counts[1.0],
+                "a byte of %s painted %d pixels against %d for a byte of 1.0, so the "
+                "spread of the distribution is still being read as opacity"
+                % (byte, counts[byte], counts[1.0]),
+            )
+        # Removing the byte from the product is not the same as removing the
+        # product: the material's own opacity still has to clear the threshold.
+        translucent = _material_row(base_color=(0.3, 0.6, 0.9, 0.2))
+        self.assertEqual(
+            self._painted(
+                self._frame("world_normal", self._voxel(1.0, 42), camera,
+                            materials=translucent)
+            ),
+            0,
+            "a voxel with a translucent material stopped being clipped at all",
+        )
+        # And the exemption is the voxel's, not a general distrust of vertex alpha.
+        mesh_byte = self._mesh(1.0, 43, byte=0.25)
+        self.assertEqual(
+            self._painted(self._frame("world_normal", mesh_byte,
+                                      _STATE["plane_camera"])),
+            0,
+            "a mesh's vertex alpha stopped clipping, so the rule was applied to "
+            "every draw instead of to the one kind of record that is not opacity",
+        )
+
+    def test_the_two_normal_channels_agree_without_a_normal_map(self):
+        """One surface, one camera, one answer whichever channel is asked for.
+
+        ``vertex_normal`` shows the attribute and ``world_normal`` shows the frame
+        the material shades against, so the two only part company when a normal map
+        bends one of them. Without a map they are the same direction, and a viewer
+        that puts colour between them is showing an artefact of its own decode. Two
+        artefacts did that here: the clip above, which made the two channels cover
+        different pixels, and a sign rule that turned a voxel axis toward the eye but
+        left a mesh attribute alone, so 0.24 of the mesh pixels of node 11 sat in the
+        opposite hemisphere from the same branch drawn as voxels.
+
+        The single sided mesh rows are the control. That pair has to stay
+        interchangeable for a reason other than being turned: neither is turned, so
+        this case cannot be satisfied by making every draw two sided.
+        """
+        cases = [
+            ("mesh facing the eye, single sided", self._mesh(1.0, 44),
+             _STATE["plane_camera"], None),
+            ("mesh facing away, single sided", self._mesh(-1.0, 45),
+             _STATE["plane_camera"], None),
+            ("mesh facing away, two sided", self._mesh(-1.0, 46),
+             _STATE["plane_camera"], _fake.material_table(count=1, two_sided=True)),
+            ("voxel axes, half written backwards", self._voxel(0.25, 47, away_share=0.6),
+             _STATE["voxel_camera"], None),
+            ("voxel axes the byte calls tangents",
+             self._voxel(0.9, 48, axis=(1.0, 0.0, 0.0)),
+             _STATE["voxel_camera"], None),
+        ]
+        for label, geo, camera, materials in cases:
+            stored = self._frame("vertex_normal", geo, camera, materials=materials)
+            shaded = self._frame("world_normal", geo, camera, materials=materials)
+            mask = stored[..., 3] > 0
+            self.assertGreater(
+                int(mask.sum()), 2000, "%s: nothing was drawn" % label
+            )
+            self.assertEqual(
+                self._painted(shaded), int(mask.sum()),
+                "%s: the two normal channels cover different pixels, so one of them "
+                "is being clipped by something the other is not" % label,
+            )
+            delta = np.abs(
+                stored[..., :3].astype(np.int16) - shaded[..., :3].astype(np.int16)
+            )
+            self.assertLessEqual(
+                int(delta[mask].max()), 1,
+                "%s: vertex_normal and world_normal differ by %d LSB"
+                % (label, int(delta[mask].max())),
+            )
+
+    @staticmethod
+    def _directions(frame):
+        """Every foreground pixel's painted direction, back on the unit sphere."""
+        mask = frame[..., 3] > 0
+        painted = (frame[..., :3].astype(np.float64) / 255.0 - 0.5) * 2.0
+        return painted[mask], mask
+
+    @staticmethod
+    def _view_of(camera):
+        """The direction the frame's camera looks, in world axes.
+
+        The view matrix takes world to camera and the camera looks down its own
+        negative Z, so the third row of its rotation is the eye into the scene --
+        the same direction the shader's ``view_dir`` is measured against.
+        """
+        d = -np.asarray(camera[0], np.float64)[2, :3]
+        return d / float(np.linalg.norm(d))
+
+    def test_voxel_normal_paints_the_visible_mean_of_the_stored_lobe(self):
+        """The byte is the aspect of an ellipsoid and the channel shows its mean.
+
+        ``SGGX.h`` ``FitIsotropic`` (195-202) collapses the area weighted tensor to its
+        most isotropic eigen pair with scale X and keeps the leftover axis with scale Y,
+        and ``Builder/Cluster.cpp`` 2152-2164 writes the byte from that pair as
+        ``0.5 * X / Y`` or ``1 - 0.5 * Y / X``. Both branches invert to one number,
+        t = Y / X, so the record carries an ellipsoid with second moment
+        Sigma = X^2 (I + (t^2 - 1) A A^T) and nothing else. The mean of the half of that
+        ellipsoid the eye sees is proportional to Sigma . to_eye, which is the whole
+        rule, and it returns each case the byte can name without a switch: the axis for
+        a needle because the term is quadratic in an axis whose sign is solver noise, the
+        view direction for a sphere because that is the mean of a visible hemisphere, and
+        the perpendicular through the axis facing the eye for a disk.
+
+        The closed form was checked against UE's own sampler of the same distribution,
+        ``SGGX.ush`` ``SGGX_DvisSample`` (32-43), at 200k cosine samples per cell: it sits
+        0.0 to 2.5 degrees off the sampled mean for every byte at or above 0.5 and every
+        viewing angle, and 12.9 degrees at its worst, which is a sharp lobe seen across
+        its own axis. What it replaces here mixed the axis toward that perpendicular by
+        ``saturate((a - 0.5) * 2)``, a weight fitted to how a branch should look rather
+        than read off the record, and that stood 81 degrees off the sampled mean at
+        t = 1. The fit only ever governed a band the assets barely contain: on the finest
+        voxel cluster of the woody node 1981 of asset A 0.47 of the voxels are below
+        0.1 and 0.31 above 0.9, with 0.03 in between 0.2 and 0.5.
+        """
+        camera = _STATE["voxel_camera"]
+        view = self._view_of(camera)
+        to_eye = -view
+        axis = np.array([1.0, 0.0, 0.0])
+
+        def expect(byte):
+            """The CPU reference: normalize(Sigma . to_eye) for one stored lobe."""
+            t = 2.0 * (1.0 - byte) if byte > 0.5 else 0.5 / max(byte, 1.0e-4)
+            k = t * t - 1.0
+            n = to_eye + (k * float(np.dot(axis, to_eye))) * axis
+            return n / float(np.linalg.norm(n))
+
+        on_axis = []
+        for byte, cluster in ((0.0, 55), (0.25, 56), (0.5, 57), (0.75, 58),
+                              (0.9, 51), (1.0, 61)):
+            ref = expect(byte)
+            # How much of the answer is still the stored axis. That is the reading of
+            # the field a camera moves least: the frame is a volume of bricks, so every
+            # pixel has its own eye direction and the angles below carry that fan,
+            # measured here at 6.8 to 15.0 degrees of median and 20.7 at p90.
+            share = abs(float(np.dot(ref, axis)))
+            for channel in ("vertex_normal", "world_normal"):
+                painted, mask = self._directions(
+                    self._frame(channel, self._voxel(byte, cluster, axis=axis), camera))
+                self.assertGreater(
+                    int(mask.sum()), 2000,
+                    "%s byte %.2f: nothing was drawn" % (channel, byte))
+                self.assertEqual(
+                    int((np.linalg.norm(painted, axis=1) < 0.02).sum()), 0,
+                    "%s byte %.2f paints a zero length direction, which is the blank "
+                    "trunk 10.56 left behind" % (channel, byte))
+                cos = painted @ ref
+                angle = np.degrees(np.arccos(np.clip(cos, -1.0, 1.0)))
+                self.assertGreater(
+                    float(cos.mean()), 0.95,
+                    "%s byte %.2f disagrees with the visible mean of its own lobe: mean "
+                    "cosine %.3f, median %.1f deg, %.1f at p90" % (
+                        channel, byte, float(cos.mean()), float(np.median(angle)),
+                        float(np.percentile(angle, 90))))
+                self.assertGreater(
+                    float((painted @ view < 0.0).mean()), 0.95,
+                    "%s byte %.2f painted the far side of the surface" % (channel, byte))
+                axis_share = float(np.median(np.abs(painted @ axis)))
+                self.assertLess(
+                    abs(axis_share - share), 0.16,
+                    "%s byte %.2f leaves %.3f of the pixel on the stored axis where the "
+                    "lobe leaves %.3f, which is a reading the byte does not support"
+                    % (channel, byte, axis_share, share))
+                if channel == "vertex_normal":
+                    on_axis.append(axis_share)
+
+        # The endpoints are what the two readings of the byte disagree about, so they are
+        # named as well: a needle keeps its axis, a disk shows the surface through it, and
+        # between them the answer moves with the byte instead of jumping at a threshold
+        # the encoding does not contain.
+        self.assertGreater(
+            on_axis[0], 0.95,
+            "a byte of 0 does not keep the axis it stores: %.3f" % on_axis[0])
+        self.assertLess(
+            on_axis[-1], 0.08,
+            "a byte of 1 still paints the tangent as the normal: %.3f" % on_axis[-1])
+        for i in range(1, len(on_axis)):
+            self.assertLess(
+                on_axis[i], on_axis[i - 1] + 0.02,
+                "the axis share rose as the byte widened the lobe: %s"
+                % ["%.3f" % v for v in on_axis])
+
+        # An axis whose sign was thrown away reads the same either way, which is the
+        # other half of 10.54 and no longer needs the turn to be applied first.
+        turned = self._directions(self._frame(
+            "vertex_normal", self._voxel(0.25, 59, axis=axis, away_share=0.6),
+            camera))[0]
+        kept = self._directions(self._frame(
+            "vertex_normal", self._voxel(0.25, 60, axis=axis), camera))[0]
+        self.assertLess(
+            float(np.median(np.abs(turned - kept))), 0.02,
+            "the sign of a stored axis still reaches the picture")
+
+        # The rule is about a voxel axis, not about a colour alpha in general.
+        mesh_byte = self._frame("vertex_normal", self._mesh(1.0, 53, byte=0.9),
+                                _STATE["plane_camera"])
+        self.assertGreater(
+            int((mesh_byte[..., 2] > 200)[mesh_byte[..., 3] > 0].mean()), 0.9,
+            "a mesh colour alpha was read as an anisotropy byte",
+        )
+        # And a channel that has a real answer keeps showing it.
+        coloured = self._frame("base_color", self._voxel(0.9, 51, axis=axis), camera)
+        self.assertGreater(
+            int(np.abs(coloured[..., :3][coloured[..., 3] > 0].astype(np.int16)
+                       - 128).max()), 20,
+            "the axis rule leaked into a channel that is not about axes",
+        )
+
+    @staticmethod
+    def _rotation(axis, angle_deg):
+        """Rodrigues' matrix for ``axis`` through ``angle_deg``."""
+        u = np.asarray(axis, np.float64)
+        u = u / float(np.linalg.norm(u))
+        c = math.cos(math.radians(angle_deg))
+        s = math.sin(math.radians(angle_deg))
+        x, y, z = u
+        skew = np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
+        return c * np.eye(3) + s * skew + (1.0 - c) * np.outer(u, u)
+
+    @staticmethod
+    def _turned(camera, matrix):
+        """``camera`` moved along with the frame, so the shot is the scene spun.
+
+        A draw transform ``M`` sends a world point ``p`` to ``M p``, so a view of
+        ``V M^-1`` and an eye of ``M eye`` watch the turned geometry from the turned
+        seat: the pixels stay where the unrotated fixtures put them and only the world
+        directions the case reads change.
+        """
+        m = np.asarray(matrix, np.float64)
+        view = np.asarray(camera[0], np.float64) @ np.linalg.inv(m)
+        eye = np.asarray(camera[2], np.float64).reshape(-1)
+        if eye.size == 3:
+            eye = np.append(eye, 1.0)
+        return (
+            view.astype(np.float32),
+            camera[1],
+            (m @ eye)[:3].astype(np.float32),
+        )
+
+    def test_a_voxel_axis_and_a_mesh_normal_share_the_instance_basis(self):
+        """One matrix turns a stored direction whichever representation stored it.
+
+        The report 10.58 was told to live with is that a branch drawn as voxels and the
+        same branch drawn as meshes disagree in the normal channels while a leaf agrees.
+        The instruction that follows names the suspicion: a basis one, that the voxel flow
+        reads its axes in a different frame from the mesh flow.  That was checked against
+        the builder, against UE, and against the shipped asset, and the error is not there
+        -- see 10.59 for the measurements.  What survives the check is the claim this case
+        pins, which is the half of it a gate can hold: two directions stored in one cluster
+        space and drawn under one non identity matrix have to reach one world direction.
+
+        Why the two spaces are one rule rather than two.  A leaf ladder is built in a ray
+        tracing scene whose only instance is the part at the identity
+        (``ATreeBuilder.cpp`` 79-88, and the mesh scene of the same file at 46), so its
+        axes are part space and the part branch of ``transform_for`` places them
+        (``render/geometry.py`` 1129-1130).  A BVH proxy is built from instances that do
+        carry the node transform (``AssemblyTree.cpp`` 245-246 and 312, with the identity
+        ``getTransform`` returns for a plain node child at 358-362), and its normals reach
+        the accumulator through the normal matrix of that instance
+        (``Representation.cpp`` 302 and 376) while its positions go through
+        ``transformPoint`` of the same instance (212), so its axes and its positions are
+        assembly space together and the identity places them.  ``voxelsToBricks`` (607) only
+        masks coordinate bits, ``voxel.x & ~3``, so no position is mirrored or permuted on the
+        way into a brick and there is no half applied turn to look for.  UE is the same in
+        that respect: its octahedral coder stores the normal unrotated
+        (``NaniteEncodeGeometryData.cpp`` 786 with 128-166), the assembly instance reaches the
+        normal where the hit is collected and with the scale taken out (``Cluster.cpp``
+        1891-1897, ``Transform.GetMatrixWithoutScale().TransformVector``), and the draw turns
+        the decoded vector by ``LocalToWorldNoScale`` (``NaniteVertexFactory.ush`` 723 and 767,
+        792) -- a matrix on a decoded float3, never on an encoded pair.  All three of this
+        tree's backends apply the one matrix they are given, to the normal and to the position
+        the eye direction is measured from: ``mesh.wgsl`` 41-46 with 70-71, ``voxel.wgsl``
+        54-56 with 79-80, and ``voxel_compute.wgsl`` 222-223 with 310.
+        """
+        # 79.9 degrees about (1, 1, 2) carries +Z to (0.677, -0.127, 0.725): far enough
+        # off every reading of the field that a wrong one cannot pass, and a rotation, so
+        # the plain matrix of the shaders and an inverse transpose cannot be told apart.
+        # The assets do not ask for that distinction -- instance determinants run 0.68 to
+        # 1.71 with no reflection -- and inventing it here would pin a convention no record
+        # states.
+        matrix = np.eye(4, dtype=np.float32)
+        matrix[:3, :3] = self._rotation((1.0, 1.0, 2.0), 79.9).astype(np.float32)
+        rot = matrix[:3, :3].astype(np.float64)
+        stored = np.array([0.0, 0.0, 1.0])
+        turned = rot @ stored
+
+        # The pose has to be able to tell the readings apart or it proves nothing, so the
+        # wrong ones are named before the renderer is asked.
+        for label, alt in (
+            ("the axis left in cluster space", stored),
+            ("the axis turned the other way", rot.T @ stored),
+            ("the axis exchanged with another edge of the box",
+             rot @ np.array([1.0, 0.0, 0.0])),
+        ):
+            self.assertLess(
+                abs(float(turned @ alt)), 0.80,
+                "the chosen turn leaves %s within %.3f cosine of the answer, so this "
+                "case could not tell the two apart"
+                % (label, abs(float(turned @ alt))),
+            )
+
+        means = {}
+        for label, geo, base in (
+            ("voxel", self._voxel(0.0, 66), _STATE["voxel_camera"]),
+            ("mesh", self._mesh(1.0, 67), _STATE["plane_camera"]),
+        ):
+            for channel in ("vertex_normal", "world_normal"):
+                painted, mask = self._directions(
+                    self._frame(channel, geo, self._turned(base, matrix),
+                                matrix=matrix)
+                )
+                self.assertGreater(
+                    int(mask.sum()), 2000,
+                    "%s %s: turning the frame deleted the draw" % (label, channel),
+                )
+                cos = painted @ turned
+                self.assertGreater(
+                    float(cos.mean()), 0.985,
+                    "%s %s does not reach the turned direction: mean cosine %.3f, "
+                    "%.1f deg at the median"
+                    % (label, channel, float(cos.mean()),
+                       float(np.degrees(np.arccos(np.clip(
+                           float(np.median(cos)), -1.0, 1.0))))),
+                )
+                self.assertGreater(
+                    float((cos > 0.0).mean()), 0.99,
+                    "%s %s paints the far hemisphere for %.3f of its pixels"
+                    % (label, channel, 1.0 - float((cos > 0.0).mean())),
+                )
+                means[(label, channel)] = painted.mean(axis=0)
+
+        # The claim, stated between the two representations rather than against a number:
+        # one branch, one cluster space, one matrix, one painted direction.
+        for channel in ("vertex_normal", "world_normal"):
+            a = means[("voxel", channel)]
+            b = means[("mesh", channel)]
+            dot = float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)))
+            self.assertGreater(
+                dot, 0.995,
+                "%s puts a voxel axis and a mesh normal of the same space %.1f degrees "
+                "apart, which is the branch report this case exists to catch"
+                % (channel, float(np.degrees(np.arccos(np.clip(dot, -1.0, 1.0))))),
+            )
 
 
 class _RecordingQueue:

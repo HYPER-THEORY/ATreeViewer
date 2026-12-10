@@ -286,11 +286,14 @@ rather than at random. A cell whose negligible pair is exactly zero reaches the
 second reading by another road: the ratio the builder compares is `0 / 0`, which
 is not a number and so never beats the running maximum, and the axis handed back
 is whichever eigenvector the solver returned for the degenerate eigenvalue.
-Nothing else in the record recovers a direction within that plane. The viewer
-takes it from the surface the voxels were cut from, which is
-`docs/CONTRACT.md` 10.57 and 10.59, and the residual a voxel view of the normal
-channels keeps against a mesh view is what is left of the distribution inside one
-cell.
+Nothing else in the record recovers a direction within that plane, and this
+viewer does not go looking for one outside it: `ndf_visible_normal()` in
+`render/shaders/common.wgsl` answers with the mean of the half of the ellipsoid
+the eye sees, which is a function of the axis and the byte alone. What that mean
+leaves unexplained is the distribution's own spread inside one cell, and the
+residual a voxel view of the normal channels keeps against a mesh view is a
+measurement of it, not of the rule. See `docs/CONTRACT.md` 10.57 to 10.59 for the
+taper and the transfer this replaced, and 10.66 for the reading that stands.
 
 ### 5.2 The same byte means two different things in two streams
 
@@ -334,23 +337,22 @@ triangle, so the two faces of a leaf cannot cancel, that answer reaches 0.88 to 
 shipped leaf and sits 10.8 degrees from the surface they lie in, against 22 for a plane fitted through the
 voxel neighbourhood at 0.24 coverage, 52 for a box face and 90 for the stored axis.
 
-This viewer asks the mesh first. `render/voxel.surface_planes` returns one direction per voxel from three
-sources in that order: the transferred mesh normal, the sheet fitted through the voxel's own neighbourhood
-wherever the mesh does not reach, and the frame axis the stored direction lies in for everything left, so
-that no voxel is lit by a line through its own surface. The shader reads that direction out of the uv1 slot
-in `render/shaders/common.wgsl`, and it reads one more thing with it: the fourth component of that slot says
-whether the *side* of the direction means anything, which is a question the format cannot answer for a leaf
-modelled as a closed solid -- the shipped asset's triangles sit 0.71 of a voxel side from an antipodal one, so
-the nearest triangle between two faces is a coin toss and 0.26 to 0.38 of the plane directions it hands back
-point the opposite way to their neighbours'. Where one face of the surface holds the neighbourhood the
-direction ships with the mesh's side and the shader leaves it alone; where the two tie the shader turns it
-toward the eye, which is what a mesh draw's depth test does with the face it shows. Below the crossover the
-record's axis is used, and the mesh signs that as well, but only on the rows its side settled: 0.27 to 0.33 of
-the solid voxels store an axis pointing into the surface, gated signing takes the median signed disagreement
-from them 3.4 degrees to 2.1 and the share more than 90 degrees off from 0.334 to 0.065 on the finest cluster,
-and the rest of those are the ties, which the eye settles. `docs/CONTRACT.md` 10.62 measures the two faces,
-10.61 the boundary the trust lane is tested on, 10.59 the transfer through a ring of cameras, 10.58 the plane
-rule it sits on top of, and 10.57 the box face rule before that.
+That second source is reachable, and a reader may use it. This viewer no longer does. A direction read
+off the mesh and written into the voxel draw makes the voxel channel's agreement with the mesh a
+restatement of the mesh's own answer, and it stops being a voxel view of the tree on any frame that did
+not load that cluster -- a distant leaf, a mesh the asset does not ship, a session under a memory budget.
+The facts above stand as a description of what the record leaves on the table, and
+`docs/CONTRACT.md` 10.66 records the withdrawal of the transfer that used them; `render/voxel.surface_planes`
+is gone with it.
+
+What remains in the format about the side of a direction is the part no source can settle. The shipped
+asset's triangles sit 0.71 of a voxel side from an antipodal one, so "the nearest triangle" between two
+faces of a leaf is a coin toss and 0.26 to 0.38 of the plane directions a neighbourhood fit hands back
+point the opposite way to their neighbours'. A leaf modelled as a closed solid carries no more sign
+information in its voxels than the eigenvector does, which is why 5.1's rule turns the axis toward the
+eye rather than trusting the byte's. `docs/CONTRACT.md` 10.62 measured the two faces and the ties,
+10.61 the boundary an earlier trust lane was tested on, 10.59 the transfer it was tested with, 10.58 the
+plane rule that preceded it and 10.57 the box face rule before that.
 
 ## 6. Spaces: part versus assembly
 

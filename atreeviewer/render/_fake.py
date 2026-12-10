@@ -396,6 +396,13 @@ def brick_voxel_geometry(
     normals = np.zeros((positions.shape[0], 3), np.float32)
     normals[:, 2] = 1.0
     colors = np.ones((positions.shape[0], 4), np.float32)
+    # For a voxel the colour's alpha is not opacity, it is the NDF anisotropy the
+    # builder wrote, and with ``voxel_ndf`` set the normal channels read it as a
+    # statement about the stored axis: 0.5 or below means the axis is the dominant
+    # direction of the distribution, so it is a normal, and above it means the axis is
+    # the short one, the direction the surface turns around. This fixture authors real
+    # directions pointing along Z, so its byte has to agree with them.
+    colors[:, 3] = 0.25
     uv_sets = [np.zeros((positions.shape[0], 2), np.float32)]
     return FakeGeometry(
         cluster=cluster,

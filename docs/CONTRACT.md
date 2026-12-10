@@ -4136,7 +4136,8 @@ patched.
 
 **The gate.**  Three new cases and three narrowed ones.
 `test_render_channels.RenderChannelTest.test_a_degenerate_voxel_normal_is_shown_by_its_box_face` is the
-pixel half: a fixture whose `color.a` is 1.0 has to show several distinct normal colours, each within two
+pixel half (superseded by 10.58 below, and the case is no longer on the tree): a fixture whose
+`color.a` is 1.0 has to show several distinct normal colours, each within two
 LSB of one of the box's own face colours, and the compute backend shot at the same fixture has to agree on
 the share of pixels each axis owns to within 0.05.  Deleting the `faces_mode` branch fails it with "127 not
 greater than 247", i.e. the box collapses back to one flat colour; deleting the centre packing fails it
@@ -4285,7 +4286,8 @@ Node 11 at the screenshot above is what the rule was chosen for and is not a gat
 are reproducible from `cache/probe/plane.py`, which is scratch and untracked.
 
 **The gate.**  `test_render_channels.RenderChannelTest.test_a_degenerate_voxel_normal_is_shown_by_its_own_plane`
-replaces 10.57's box face case.  The fixture authors +Z and sets the byte to 1.0, so the plane it spans is
+replaces 10.57's box face case (10.66 deleted that case with the plane machinery, so the pixel half of
+this ruling is no longer gated; `tests/test_render_voxel.py` still compares the backends).  The fixture authors +Z and sets the byte to 1.0, so the plane it spans is
 XY and the case asserts three things: no pixel leaves it (the blue channel stays within 0.05 of one half,
 which a box face would break by putting whole regions at 255 and at 0), the direction swings more than
 fifteen degrees from the fifth to the ninety fifth percentile of its azimuth (which one perpendicular axis
@@ -4667,9 +4669,10 @@ not, and OPACITY for a mesh, whose lane is the imported vertex alpha.  `atreevie
 offset 108 in its own header parse, so the CLI's minimal reader says the same thing about the same file as
 the core one does.  Two readers change with the code.  `shade_fragment()` multiplies the lane into the
 fragment alpha only under OPACITY, which is 10.56's rule written exactly rather than guessed from the
-geometry kind.  `voxel_surface_normal()` tests the isotropic knee only under ANISOTROPY, so a coverage byte
-can no longer veto a plane the geometry earned; the plane lane's own trust step still decides everywhere,
-which is why nothing here moves a shipped pixel.  A 33rd record lane was not on the table for the reason
+geometry kind.  `voxel_surface_normal()` tested the isotropic knee only under ANISOTROPY, so a coverage byte
+could not veto a plane the geometry earned.  That reader and the plane lane under it are gone (10.66);
+what survives this section is the four codes and the byte reaching the draw honest about which of the two
+meanings the header claims.  A 33rd record lane was not on the table for the reason
 10.56 gives: the struct is 32 words and the storage binding's `min_binding_size` is 128 bytes.
 
 **What was dropped to get here.**  This arrived as one of four competing fixes for one report, and the fix
@@ -4696,20 +4699,19 @@ viewer, so the claim that all four set the bit does not rest on the code that no
 **The gate.**  `test_render_voxel.VoxelAxisNormalTest.test_color_a_data_lands_in_the_slot_the_shader_reads`
 packs all three codes, checks the mesh default and checks that setting `axis_normal` alone leaves the lane
 at 0.  `test_the_a_lane_codes_are_the_same_numbers_in_both_languages` reads `common.wgsl` and requires each
-`A_DATA_*` to equal its `COLOR_A_*` and the shader's `NDF_ISOTROPIC` to equal `render.voxel.NDF_ISOTROPIC`,
-because the two halves of that pair are the same decision made on the CPU and on the GPU.
+`A_DATA_*` to equal its `COLOR_A_*`; 10.66 removed the constant whose cross language twin the second half of
+that case pinned, so what is left of the pair is the code check and the byte decode.
 `test_a_voxel_ndf_reaches_the_record_that_shapes_its_normal` uploads one fixture twice, bit set and bit
-clear, and reads the value back off the records the pack uses.  10.56's pixel case,
-`test_render_channels.MaterialReadingTest.test_voxel_anisotropy_byte_is_not_opacity`, is unchanged and still
-green, which is the point: the lane means the same thing for a shipped asset as it did before this section.
+clear, and reads the value back off the records the pack uses.  10.56's pixel case is now
+`test_render_channels.VoxelNormalByteTest.test_voxel_colour_byte_is_not_opacity`, which 10.66 brought in with
+dev1's rule and which makes the same claim a byte at a time instead of at one byte.
 
 **Not claimed.**  Three things.  `axis_normal` is still set from `geo.is_voxel` rather than from the bit,
 for the four layer reason 10.54 records, so an asset that cleared `voxel_ndf` is still drawn as a field of
-axes -- and now gets the mesh transfer's plane for them, which is the right answer for normals the builder
-took from the mesh anyway, but for the wrong half of the rule.  The Python gather is not gated by the bit
-either: `voxel.surface_planes` and `voxel.signed_axes` still choose the voxels they work on with the same
-0.21 byte band, so a coverage asset pays for a neighbourhood fit it does not need and hands `signed_axes` a
-row set chosen for the wrong reason.  And no shipped asset clears the bit, so the coverage branch is pinned
+axes -- and got the mesh transfer's plane for them until 10.66 took that path out, which left this half of
+the ruling standing on its own: an asset that clears `voxel_ndf` is a field of axes with no second source
+queried for them, and the Python gather that used to choose its rows by the same 0.21 byte band
+(`voxel.surface_planes`, `voxel.signed_axes`) is gone with the band.  And no shipped asset clears the bit, so the coverage branch is pinned
 by the packing and upload cases rather than by pixels; the first builder run that turns the switch off will
 be the evidence that the two branches really do draw differently.
 
@@ -4738,12 +4740,13 @@ direction of a voxel cluster sits 0.4 to 7.2 degrees from the mesh's in `vertex_
 `world_normal`, which reads like a rule that works. Per pixel the same six frames answer 53.3, 42.6, 32.1,
 24.1, 17.1 and 11.3 degrees median in `vertex_normal`, coarsest cluster first, with a p90 of 136 degrees at
 the coarse end. A frame can average to the right vector and still disagree with the mesh over half of what
-it shows. `world_normal` runs 44.9 down to 11.1 over the same six, closer to the mesh at every step, which is
+it shows.  10.66 re-measured both columns on the tree that keeps the record's own lobe, where the same six
+levels answer 33.3 down to 12.5 degrees with a p90 of 73.7 at the coarse end. `world_normal` runs 44.9 down to 11.1 over the same six, closer to the mesh at every step, which is
 10.54's turn toward the eye doing what it claims rather than what a mean would suggest. The sequence falling
 with the lod error is the finding; no single value in it is.
 
-**Evidence.**  The no-claim column reads 0.000 for all six voxel representations in both channels, which is
-10.59 measured rather than asserted: the branch this instrument came in with found the placeholder covering
+**Evidence.**  The no-claim column reads 0.000 for all six voxel representations in both channels, which 10.66
+re-measured under the record's own rule: the branch this instrument came in with found the placeholder covering
 0.299 to 0.396 of every one of the nine voxel levels of the woody node 1981 in both normal channels, and the
 merged tree paints a direction on those pixels instead. `_nvdata.py` on node 11's six voxel clusters, 66128
 voxels, puts 0.505 of them below 0.25, 0.531 below 0.50 and 0.371 above 0.85. The low bucket averages 0.934
@@ -4792,14 +4795,16 @@ drawn as a tube with an arbitrary axis, and no reading of the two bytes recovers
 
 **The rule.**  `docs/FORMAT.md` 5.1's degenerate paragraph is replaced by the builder's branch written out:
 the scale as a root mean square, the two readings as two bullets at 0.5, the algebra that produces them, and
-the `0 / 0` case, with both builder sites cited by line. Its closing sentence goes too, because it had become
-stale rather than wrong: nothing in the record does recover a direction in that plane, but the viewer stopped
-having to guess one when 10.57 and 10.59 put the surface into the frame, so the residual against a mesh view
-is what is left of the spread inside a cell and not the 90 degrees a bare axis would give. Section 5.3 is
+the `0 / 0` case, with both builder sites cited by line. Its closing sentence goes too, and 10.66 rewrote
+it: nothing in the record recovers a direction in that plane, and the frame no longer has the source surface
+put into it, so what a normal channel paints for a spread byte is the mean of the half of the ellipsoid the
+eye sees -- a statement about the distribution rather than about the surface. Section 5.3 is
 untouched: its deciles already used "isotropic" the way the source does, which is why the two paragraphs
 contradicted each other and only one of them was wrong. No product code changes with this section.
 
-**What was dropped to get here.**  The branch's rule stays out. `voxel_ndf_normal()` completed a disc by
+**What was dropped to get here.**  The branch's rule stayed out of the tree this section described,
+and 10.66 took it back in as `ndf_visible_normal()`, with the mesh plane it lost to going out for being read
+off the answer key. `voxel_ndf_normal()` completed a disc by
 projecting the eye direction into the plane the axis spans and taking the member that faces the viewer, with
 the switch at `aniso <= 0.5` returning the axis and a `1.0e-2` guard on the vanished projection, and 10.63
 records why an eye-chosen direction loses to a mesh-chosen plane: 25 degrees from the mesh at best and 19 of
@@ -4813,10 +4818,155 @@ is not in the tree; and the re-cut `tools/pixel_baseline/03_selection_single_vie
 that moves is evidence about that branch's shader while 10.59 and 10.63 both land with the shipped path
 unmoved.
 
-**Not claimed.**  `NDF_ISOTROPIC` stays at 0.21. The builder's 0.5 is a switch between two formulas, not a
+**Not claimed.**  `NDF_ISOTROPIC` stayed at 0.21 here; 10.66 deleted it with the plane rule. The builder's 0.5 is a switch between two formulas, not a
 knee in the data, and this section does not re-derive the constant from the algebra: 5.3 measures the
 crossover of agreement between 0.106 and 0.212, 10.64 finds 0.505 of one node's voxels below 0.25, and both
 ends are far from the constant whichever way the middle goes. What a value in the middle means is still
 10.56's not-claimed, and the answer is still that the geometry decides it rather than the byte.
 
+## 10.66 The answer key was being copied, so the voxel normal comes out of the record again
 
+**The report.**  The user checked the merged tree and rejected the rule it shipped with: dev3 did not make
+a voxel normal agree with the surface, it replaced the voxel normal with the mesh normal the voxels were
+sampled from.  That is measuring the picture against the answer -- `docs/FORMAT.md` 5.3 had already recorded
+that a leaf node points at the mesh cluster its voxels were cut from, so a viewer that reads a direction off
+that cluster and paints it in the voxel channel is quoting the source it is graded on.  The merge was redone
+with dev1's fix as the primary rule and only the valuable parts of dev2, dev3 and dev4 kept, which is what
+this section states.  Nothing about the report changed: the defect was that a voxel leaf and its own mesh did
+not look alike, and the fix has to be a rule about the record.
+
+**What came out.**  The transfer, entire.  `render/voxel.py` loses `surface_planes`, `mesh_surfaces`,
+`shared_planes`, `signed_axes` and the lattice fit under them; `render/geometry.py` loses `source_surface`,
+the `uv1`/`uv2` plane packing and the trust stamp; `cli/controller.py` loses `_voxel_surface` and its
+per-upload cache, so a voxel upload asks nothing of the node's mesh cluster again.  In the shaders the
+`voxel_plane` varying, `TRUST_MESH`, `TRUST_LATTICE`, `NDF_ISOTROPIC` and `voxel_surface_normal()` are gone,
+and with the last of them the constant 0.21 that 10.57 placed and 10.65 declined to re-derive.  `voxel.py` is
+dev1's tip file, so `VOXEL_NORMAL_MODE` and `voxel_face_ids` leave with it.  Two `test_render_channels.py`
+cases go because they are gates on the transfer rather than on anything the surviving rule claims:
+`test_a_degenerate_voxel_keeps_its_plane_when_the_view_turns` and
+`test_a_voxel_with_no_trustworthy_neighbourhood_snaps_to_a_frame_axis`, with the three helpers only they used
+(`_unit_rows`, `_fold_to`, `_field_swing`).  They failed on the new tree in the way they were written to: the
+first demanded that a spread field stay inside one plane from every camera and read 0.207 of it off that
+plane, the second demanded that a refused neighbourhood snap to a frame axis and read 0.843 away from every
+one of them.
+
+**What went in.**  `ndf_visible_normal(axis, ndf_view, aniso)` in `shaders/common.wgsl`, dev1's rule.  The
+byte is the aspect of the ellipsoid the builder fitted, not a threshold to branch on: 5.1's two branches
+invert to one ratio `t = Y / X`, so the cell carries `Sigma = X^2 (I + (t^2 - 1) A A^T)` and a normal channel
+can show the mean of the half of that distribution the eye sees, which is proportional to `Sigma . to_eye`.
+Written out that is `to_eye + ((t^2 - 1) dot(axis, to_eye)) axis`, normalised, with the axis returned when the
+sum has no length.  Three things follow that no branch of a threshold rule gives.  It is quadratic in the
+axis, so the sign an eigenvector carries is irrelevant without an eye turn being applied first, which is what
+10.54 asked for and what the byte cannot supply.  It answers each case the byte names without a switch: a
+needle keeps its axis, a sphere shows the view direction, a tube shows the perpendicular through its axis that
+faces the eye, and between them the answer moves with the byte instead of jumping at a knee.  And it needs an
+eighth parameter to `shade_fragment()`, `ndf_view`, because the compute path hands the shading a probe along
+the normal itself, which is enough wherever only the sign of a dot matters and useless for a direction
+measured across the axis.  Both backends pass it in world space: the hardware path already has the eye to
+fragment ray there, and the compute path runs in view space, so it transforms the footprint centre by
+`draw.transform` before asking.  That was not free.  The first version of the compute call reused the view
+space centre direction, which is the right line for a dot product and the wrong one for a sum with a world
+space axis, and the two backends then disagreed by 44.6 degrees median over the shipped cluster instead of the
+0.3 they now agree by.
+
+**What stays from the three branches this re-cut demoted.**  dev2's plumbing, which is what makes the byte
+readable at all: header `voxel_ndf` at offset 108, `Geometry.voxel_ndf`, `GpuGeometry.voxel_ndf`, and
+`DrawParams` slot 31 carrying `COLOR_A_OPACITY`, `COLOR_A_COVERAGE` and `COLOR_A_ANISOTROPY` against the
+`A_DATA_*` mirror in the shader, with the alpha lane multiplied only under OPACITY.  The anisotropy byte
+reaches `v.color.a` through it, and a rule about the shape of a lobe has nothing to read without it.  dev3's
+measurement discipline stays too, which is the half of 10.60 that was never the transfer: `_unit_normals`
+decodes three lanes rather than four, and `test_render_voxel.py` keeps the space, expansion, material split
+and backend cases around it.  dev4's 10.65 algebra stays as the reading of the byte, because it is the
+builder's own branch and it is what `t` is inverted from.  And 10.56 stands entire: a voxel's `color.a` is
+still not opacity.
+
+**Evidence.**  Asset A's node 11, its six voxel clusters against its own mesh at 800x600 with
+`tools/_nvab.py`, coarsest level first, measured per pixel over the pixels both representations paint:
+
+| lod error | median | p90 | under 20 deg | no claim |
+|-----------|--------|-----|--------------|----------|
+| 0.0136 | 33.3 | 73.7 | 0.260 | 0.000 |
+| 0.0084 | 30.5 | 74.4 | 0.338 | 0.000 |
+| 0.0058 | 24.5 | 73.7 | 0.432 | 0.000 |
+| 0.0039 | 20.3 | 73.2 | 0.496 | 0.000 |
+| 0.0027 | 17.2 | 72.3 | 0.536 | 0.000 |
+| 0.0018 | 12.5 | 70.6 | 0.584 | 0.000 |
+
+10.64 measured the same instrument on the tree that carried the transfer and got 53.3, 42.6, 32.1, 24.1, 17.1
+and 11.3, with a p90 of 136 at the coarse end.  So the record's own rule is better at the coarse end by twenty
+degrees, about one degree worse at the fine end, and it halves the tail.  The coarse end is the half the
+report was about.  Facing away from the eye reads 0.000 for all six clusters in both normal channels against
+the mesh's own 0.010, which is the population 10.56 and 10.57 chased as pixels more than ninety degrees apart
+and which no version of this rule has put back.  The two channels now agree exactly at every level, which
+inverts 10.64's other finding: it had `world_normal` closer to the mesh than `vertex_normal` at every step,
+because one lane carried the transferred plane and the other the record, and with the transfer gone there is
+one answer for the two of them to show.  The mean direction of a voxel frame sits 0.5 to 2.9 degrees from the
+mesh's, which is the statistic 10.64 exists to warn about: those six frames disagree with the mesh over a
+third of their coarse pixels while averaging to nearly the same vector.
+
+The cost of the rule is the thing the transfer was bought to avoid, and it is stated rather than argued away:
+a direction chosen against the eye moves with the eye.  A scratch ring of nine azimuths at 45 degrees of
+elevation over the same node (`cache/ring.py`, scratch and untracked as 10.58's probe was), each pose framed
+by `camera_util.fit_view`, answers 35.8 degrees of unsigned
+per-pixel median on the coarsest cluster with 3.9 degrees of spread between poses, and 15.8 with 5.1 on the
+finest; the painted field's mean stays within 4.85 degrees of the mesh field's mean at every pose.  The
+perpendicular-to-axis rule the deleted gate replaced swung 19.1 degrees on a shipped cluster, and 10.65
+records 19 of swing for dev1's own earlier band.  So the answer is bounded by the distribution's own spread
+rather than by the incidence angle, and it is not zero.
+
+Dual backend, the same shipped cluster 10.62 measured: 0.42 of its voxels carry a byte at or above the
+encoding's own switch, and the two paths agree to a median of 0.3 degrees over 5350 shared pixels with a p95
+of 1.1, against the 8.0 and 25.0 the gate allows.  The compute path answers the lobe once per footprint along
+the ray through its centre and the hardware path once per fragment, and the difference between those two
+arithmetic choices is a degree.
+
+`tests/selftest.py` answers 1002 pass, 0 fail, 0 error, 7 skip twice on this tree, in 44.50 s of the 50 s
+guard with the load witness ending at 4.05x and in 41.98 s with it ending at 1.55x inside its band, against the
+1021 the merged tree reported at 10.65: twenty plane, trust and ring cases out of `test_render_voxel.py` and
+three transfer gates out of `test_render_channels.py` leave, and dev1's four byte cases arrive.
+`tools/check_ascii.py` is clean over 85 files and `tools/check_py310.py` over 71.
+`tools/visual_acceptance.py --allow-offscreen` draws 60 shots with 0 failed, 0 blocked and 0 checks failed in
+46.6 s and then 46.4 s of its 55 s ceiling.  The first of those runs found four of its five archived baselines
+at `mean_abs` 0.000 and the fifth, `03_selection_single_viewport`, moved by 3.296 with 4.929 per cent of its
+pixels over the span tolerance, all of them inside x 403-1363 and y 25-868: the model, not the chrome, and the
+same rectangle the merge that brought the transfer recorded when that leaf's shading last moved.  It was
+re-archived with `--update-baseline` limited to that one shot, and the run above then compared all five at
+0.000 with 0 drifted and 0 errors.
+
+**The gate.**  `test_render_channels.VoxelNormalByteTest` is dev1's class and lands whole, four cases each
+with its control on the other side of the rule.  `test_voxel_colour_byte_is_not_opacity` sweeps bytes from
+0.02 to 1.0 and requires the same painted pixel count at every one of them, with a translucent material row
+still clipped to zero and a mesh at byte 0.25 still clipped, so the exemption is the voxel's rather than a
+general distrust of vertex alpha.  `test_the_two_normal_channels_agree_without_a_normal_map` holds the two
+channels within one LSB over five fixtures including a voxel half written backwards, and keeps a single sided
+mesh facing away as the case that must stay invisible.
+`test_voxel_normal_paints_the_visible_mean_of_the_stored_lobe` is the rule itself: a CPU reference computes
+`normalize(Sigma . to_eye)` for the fixture's own byte, and six bytes from 0.0 to 1.0 have to agree with it to
+a mean cosine above 0.95 in both channels, with no zero length direction painted, no pixel on the far side,
+and the share of the answer still on the stored axis falling as the byte widens the lobe -- 0.95 or better at
+a byte of 0, 0.08 or worse at 1.0, and monotone between.  Negating 0.6 of the axes has to leave the picture
+alone to within 0.02 of the median, which is 10.54's sign claim measured rather than asserted.  A mesh at byte
+0.9 must still show its normal and a `base_color` shot of the same voxel must still show colour, so the rule
+stays where it is.  `test_render_channels.RenderChannelTest.test_voxel_cluster_renders_and_matches_mesh`
+gained the other half of the byte: a needle fixture returns one colour over the cluster and the same fixture
+at its own 0.25 must return several, with the lean measured as the share of the answer still on the axis
+(median above 0.9, never crossing the plane through it).  `test_render_voxel.VoxelAxisNormalTest` keeps dev2's
+three cases, and `test_the_a_lane_codes_are_the_same_numbers_in_both_languages` now pins the decode arithmetic
+instead of the deleted constant: the shader's branch test is 0.5 and both halves of `t = Y / X` are present in
+the source as `0.5 / max(aniso` and `2.0 * (1.0 - aniso)`.  The real cluster case in `VoxelMaterialSplitTest`
+states its premise by the byte rather than by the knee, since there is no knee left to state it with.
+
+**Not claimed.**  The rule is camera dependent and no number above makes that sound like a virtue; the ring
+says how far it goes on one leaf of one asset, which is a few degrees of per-pixel median and none of the
+picture's mean direction, and it is not a swept bound.  The closed form is a mean, not a sample: against UE's
+own `SGGX_DvisSample` dev1 measured it 0.0 to 2.5 degrees off for every byte at or above 0.5 and every viewing
+angle, and 12.9 at its worst, which is a sharp lobe seen across its own axis; that comparison is written into
+the shader comment and is not gated here.  The `0 / 0` case of 10.65 is still not recovered: a perfectly flat
+voxel is stored as a tube with an arbitrary axis, and this rule turns that axis into the disc of directions
+facing the eye, which is a defensible answer about the distribution and not a fact about the surface.  What the
+transfer bought that this gives back is a voxel picture as smooth as the mesh it was read from -- 11.3 degrees
+rather than 12.5 at the finest level of this node, and 8.2 on the ring 10.60 widened -- so the ring numbers of
+10.60 to 10.62 are no longer the numbers a reader should quote for this tree, and 10.63's and 10.65's
+statements that an eye-chosen direction loses to a mesh-chosen plane are withdrawn with them.  The woody node
+1981, where dev1's band found a placeholder on 0.299 to 0.396 of every voxel level, has not been re-measured
+under this shader, and the other three shipped assets were not touched by any of it.
