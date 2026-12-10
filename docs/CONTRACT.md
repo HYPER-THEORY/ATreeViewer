@@ -4039,7 +4039,8 @@ per-face normal, and the boxes do not have one -- eight vertices share a single 
 The rest is that `vertex_normal` shows a voxel axis turned toward the eye while a mesh shows its stored
 normal untouched, so a back-facing part is 180 degrees away by construction.  Also not claimed there:
 `attribute_alpha` was set from `geo.is_voxel` rather than from anything the header says about the color
-stream, for the four layer reason 10.54 already records about `voxel_ndf`.  10.63 read the header.
+stream, for the four layer reason 10.54 already records about `voxel_ndf`.  10.63 read the header.  The byte's own reading -- which end of it is a
+normal and which is a plane -- is `docs/FORMAT.md` 5.1's, measured here by 10.64.
 
 ## 10.57 A degenerate axis is shown by the face of the box that stands for it
 
@@ -4711,4 +4712,49 @@ row set chosen for the wrong reason.  And no shipped asset clears the bit, so th
 by the packing and upload cases rather than by pixels; the first builder run that turns the switch off will
 be the evidence that the two branches really do draw differently.
 
+## 10.64 A normal claim is measured pixel by pixel, so a mean direction stops settling it
 
+**The report.**  10.56 to 10.63 arrived as four competing fixes of one complaint, and each brought its own
+instrument to prove its answer. One printed the mean direction of a rendered frame, one the share of pixels
+sitting on an axis lane, one a bucketed agreement against the mesh the voxels were cut from. Four numbers
+described one picture and nothing in the tree said which of them a reader should quote. The measuring is what
+survived the comparison; the rules it was brought to prove are settled by the geometry sections above.
+
+**The rule.**  `tools/_nvab.py` and `tools/_nvdata.py` land as scratch, not as gates. `_nvab.py [asset]
+[node]` draws every representation of one node into the same 800x600 frame, decodes a normal byte with the
+shader's own inverse `(v / 255 - 0.5) * 2`, and prints for `vertex_normal` and `world_normal` the mean
+direction of the foreground, the p5/50/95 of its three channels, the share facing away from the eye, the
+axis-aligned share over the six lanes, and then the comparison that decides: for every pixel both a voxel
+cluster and the mesh painted, one angle each, reported as a median, a p90, the share under 20 degrees and
+under 45, the share that agrees up to sign, and the share that made no claim at all. `_nvdata.py` is the CPU
+half and takes no device: for every voxel of a node's voxel clusters it finds the nearest vertex of that
+node's mesh cluster and reports the dot product raw, unsigned, and after the turn toward the eye, split by
+the byte.
+
+**What that buys.**  A mean direction is not a picture. On the merged tree, asset A's node 11 -- voxel
+representations at index 0 to 5 with lod error 0.0136 down to 0.0018, the mesh at index 6 -- the mean
+direction of a voxel cluster sits 0.4 to 7.2 degrees from the mesh's in `vertex_normal` and 0.4 to 3.7 in
+`world_normal`, which reads like a rule that works. Per pixel the same six frames answer 53.3, 42.6, 32.1,
+24.1, 17.1 and 11.3 degrees median in `vertex_normal`, coarsest cluster first, with a p90 of 136 degrees at
+the coarse end. A frame can average to the right vector and still disagree with the mesh over half of what
+it shows. `world_normal` runs 44.9 down to 11.1 over the same six, closer to the mesh at every step, which is
+10.54's turn toward the eye doing what it claims rather than what a mean would suggest. The sequence falling
+with the lod error is the finding; no single value in it is.
+
+**Evidence.**  The no-claim column reads 0.000 for all six voxel representations in both channels, which is
+10.59 measured rather than asserted: the branch this instrument came in with found the placeholder covering
+0.299 to 0.396 of every one of the nine voxel levels of the woody node 1981 in both normal channels, and the
+merged tree paints a direction on those pixels instead. `_nvdata.py` on node 11's six voxel clusters, 66128
+voxels, puts 0.505 of them below 0.25, 0.531 below 0.50 and 0.371 above 0.85. The low bucket averages 0.934
+to 0.963 absolute dot with the nearest mesh normal, 0.54 to 0.57 of it above +0.9 and 0.31 to 0.35 below
+-0.9; the high bucket averages 0.132 to 0.269 with 0.83 to 0.93 under 0.5 absolute. A small byte is an axis
+that is the normal, up to the sign 5.1 says carries nothing; a byte near 1 is an axis that is systematically
+in the surface. That is 10.65's arithmetic sorted on an asset rather than worked on paper.
+
+**Not claimed.**  Nothing gates on these two files: the selftest does not run them, no case fails if a
+number moves, and both want an asset path by hand. The facing-away share and the six lanes describe what a
+frame paints under 10.54 and 10.52 and say nothing about which direction rule is right. The per-pixel
+sequence above is one node of one asset at one camera; the branch that built the instrument pointed it at a
+second node and got the same shape with different numbers, and a reader who wants another shape should point
+it somewhere else. Neither tool asserts the equality it prints: the two halves agree here because the asset
+is the same one, not because the code checks them against each other.
