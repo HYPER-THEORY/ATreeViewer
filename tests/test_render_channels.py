@@ -2965,9 +2965,11 @@ class VoxelNormalByteTest(unittest.TestCase):
         self._geometries.append(geo)
         return geo
 
-    def _frame(self, channel, geo, camera, materials=None, alpha_clip=None):
+    def _frame(self, channel, geo, camera, materials=None, alpha_clip=None,
+               matrix=None):
         item = RenderItem(
-            geo=_STATE["renderer"].geometry_cache.upload(geo, self.IDENT),
+            geo=_STATE["renderer"].geometry_cache.upload(
+                geo, self.IDENT if matrix is None else matrix),
             node=int(geo.cluster),
             cluster=int(geo.cluster),
         )
@@ -3219,6 +3221,142 @@ class VoxelNormalByteTest(unittest.TestCase):
                        - 128).max()), 20,
             "the axis rule leaked into a channel that is not about axes",
         )
+
+    @staticmethod
+    def _rotation(axis, angle_deg):
+        """Rodrigues' matrix for ``axis`` through ``angle_deg``."""
+        u = np.asarray(axis, np.float64)
+        u = u / float(np.linalg.norm(u))
+        c = math.cos(math.radians(angle_deg))
+        s = math.sin(math.radians(angle_deg))
+        x, y, z = u
+        skew = np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
+        return c * np.eye(3) + s * skew + (1.0 - c) * np.outer(u, u)
+
+    @staticmethod
+    def _turned(camera, matrix):
+        """``camera`` moved along with the frame, so the shot is the scene spun.
+
+        A draw transform ``M`` sends a world point ``p`` to ``M p``, so a view of
+        ``V M^-1`` and an eye of ``M eye`` watch the turned geometry from the turned
+        seat: the pixels stay where the unrotated fixtures put them and only the world
+        directions the case reads change.
+        """
+        m = np.asarray(matrix, np.float64)
+        view = np.asarray(camera[0], np.float64) @ np.linalg.inv(m)
+        eye = np.asarray(camera[2], np.float64).reshape(-1)
+        if eye.size == 3:
+            eye = np.append(eye, 1.0)
+        return (
+            view.astype(np.float32),
+            camera[1],
+            (m @ eye)[:3].astype(np.float32),
+        )
+
+    def test_a_voxel_axis_and_a_mesh_normal_share_the_instance_basis(self):
+        """One matrix turns a stored direction whichever representation stored it.
+
+        The report 10.58 was told to live with is that a branch drawn as voxels and the
+        same branch drawn as meshes disagree in the normal channels while a leaf agrees.
+        The instruction that follows names the suspicion: a basis one, that the voxel flow
+        reads its axes in a different frame from the mesh flow.  That was checked against
+        the builder, against UE, and against the shipped asset, and the error is not there
+        -- see 10.59 for the measurements.  What survives the check is the claim this case
+        pins, which is the half of it a gate can hold: two directions stored in one cluster
+        space and drawn under one non identity matrix have to reach one world direction.
+
+        Why the two spaces are one rule rather than two.  A leaf ladder is built in a ray
+        tracing scene whose only instance is the part at the identity
+        (``ATreeBuilder.cpp`` 79-88, and the mesh scene of the same file at 46), so its
+        axes are part space and the part branch of ``transform_for`` places them
+        (``render/geometry.py`` 1129-1130).  A BVH proxy is built from instances that do
+        carry the node transform (``AssemblyTree.cpp`` 245-246 and 312, with the identity
+        ``getTransform`` returns for a plain node child at 358-362), and its normals reach
+        the accumulator through the normal matrix of that instance
+        (``Representation.cpp`` 302 and 376) while its positions go through
+        ``transformPoint`` of the same instance (212), so its axes and its positions are
+        assembly space together and the identity places them.  ``voxelsToBricks`` (607) only
+        masks coordinate bits, ``voxel.x & ~3``, so no position is mirrored or permuted on the
+        way into a brick and there is no half applied turn to look for.  UE is the same in
+        that respect: its octahedral coder stores the normal unrotated
+        (``NaniteEncodeGeometryData.cpp`` 786 with 128-166), the assembly instance reaches the
+        normal where the hit is collected and with the scale taken out (``Cluster.cpp``
+        1891-1897, ``Transform.GetMatrixWithoutScale().TransformVector``), and the draw turns
+        the decoded vector by ``LocalToWorldNoScale`` (``NaniteVertexFactory.ush`` 723 and 767,
+        792) -- a matrix on a decoded float3, never on an encoded pair.  All three of this
+        tree's backends apply the one matrix they are given, to the normal and to the position
+        the eye direction is measured from: ``mesh.wgsl`` 41-46 with 70-71, ``voxel.wgsl``
+        54-56 with 79-80, and ``voxel_compute.wgsl`` 222-223 with 310.
+        """
+        # 79.9 degrees about (1, 1, 2) carries +Z to (0.677, -0.127, 0.725): far enough
+        # off every reading of the field that a wrong one cannot pass, and a rotation, so
+        # the plain matrix of the shaders and an inverse transpose cannot be told apart.
+        # The assets do not ask for that distinction -- instance determinants run 0.68 to
+        # 1.71 with no reflection -- and inventing it here would pin a convention no record
+        # states.
+        matrix = np.eye(4, dtype=np.float32)
+        matrix[:3, :3] = self._rotation((1.0, 1.0, 2.0), 79.9).astype(np.float32)
+        rot = matrix[:3, :3].astype(np.float64)
+        stored = np.array([0.0, 0.0, 1.0])
+        turned = rot @ stored
+
+        # The pose has to be able to tell the readings apart or it proves nothing, so the
+        # wrong ones are named before the renderer is asked.
+        for label, alt in (
+            ("the axis left in cluster space", stored),
+            ("the axis turned the other way", rot.T @ stored),
+            ("the axis exchanged with another edge of the box",
+             rot @ np.array([1.0, 0.0, 0.0])),
+        ):
+            self.assertLess(
+                abs(float(turned @ alt)), 0.80,
+                "the chosen turn leaves %s within %.3f cosine of the answer, so this "
+                "case could not tell the two apart"
+                % (label, abs(float(turned @ alt))),
+            )
+
+        means = {}
+        for label, geo, base in (
+            ("voxel", self._voxel(0.0, 66), _STATE["voxel_camera"]),
+            ("mesh", self._mesh(1.0, 67), _STATE["plane_camera"]),
+        ):
+            for channel in ("vertex_normal", "world_normal"):
+                painted, mask = self._directions(
+                    self._frame(channel, geo, self._turned(base, matrix),
+                                matrix=matrix)
+                )
+                self.assertGreater(
+                    int(mask.sum()), 2000,
+                    "%s %s: turning the frame deleted the draw" % (label, channel),
+                )
+                cos = painted @ turned
+                self.assertGreater(
+                    float(cos.mean()), 0.985,
+                    "%s %s does not reach the turned direction: mean cosine %.3f, "
+                    "%.1f deg at the median"
+                    % (label, channel, float(cos.mean()),
+                       float(np.degrees(np.arccos(np.clip(
+                           float(np.median(cos)), -1.0, 1.0))))),
+                )
+                self.assertGreater(
+                    float((cos > 0.0).mean()), 0.99,
+                    "%s %s paints the far hemisphere for %.3f of its pixels"
+                    % (label, channel, 1.0 - float((cos > 0.0).mean())),
+                )
+                means[(label, channel)] = painted.mean(axis=0)
+
+        # The claim, stated between the two representations rather than against a number:
+        # one branch, one cluster space, one matrix, one painted direction.
+        for channel in ("vertex_normal", "world_normal"):
+            a = means[("voxel", channel)]
+            b = means[("mesh", channel)]
+            dot = float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)))
+            self.assertGreater(
+                dot, 0.995,
+                "%s puts a voxel axis and a mesh normal of the same space %.1f degrees "
+                "apart, which is the branch report this case exists to catch"
+                % (channel, float(np.degrees(np.arccos(np.clip(dot, -1.0, 1.0))))),
+            )
 
 
 class _RecordingQueue:

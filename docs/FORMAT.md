@@ -354,6 +354,23 @@ A mesh cluster is shared by every instance of its part, so several leaf nodes
 reference one cluster. `instance_of_cluster` and `part_of_mesh_cluster` report
 the lowest numbered owning leaf, purely so the answer is stable across loads.
 
+The rule was audited for the normals as well as the positions, because a normal
+left in another basis is the failure a reader cannot see. It holds: the builder
+moves a voxel's position by the instance transform (`Builder/Representation.cpp`
+212) and its normal by that same instance's normal matrix (302 and 376) before
+either is fitted (567-569), so both leave one representation in one space; and
+`voxelsToBricks` (607) only masks coordinate bits (`voxel.x & ~3`), so nothing is
+mirrored or permuted on the way. That last point is where UE needs a companion
+step and this format does not: UE folds a voxel position into an octant and turns
+the decoded normal accordingly, and it rotates the decoded normal by the instance
+matrix at draw time (`NaniteEncodeGeometryData.cpp` 128-166 for the octahedral
+pair, `NaniteVertexFactory.ush` 723 and 767 for `LocalToWorldNoScale`). Here every
+normal is already a plain float3 in the space its positions are in, so
+`transform_for` is the whole of it for both attribute channels.
+`VoxelNormalByteTest.test_a_voxel_axis_and_a_mesh_normal_share_the_instance_basis`
+draws a voxel axis and a mesh normal under one 79.9 degree matrix and requires one
+painted direction.
+
 ## 7. Versions and rejection rules
 
 `container_version` describes the header and the array table, `format_version`

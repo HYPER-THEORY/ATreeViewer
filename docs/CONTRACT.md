@@ -4369,3 +4369,96 @@ normal of this voxel" is reading a statistic; the alternative was the stored axi
 of claim with less of the record behind it.  The compute path still answers one direction per footprint,
 `axis_normal` still comes from `geo.is_voxel` rather than the `voxel_ndf` header field, and the byte's
 other reading, coverage, is untouched: a builder that put coverage in `Color.A` still gets lobes.
+
+## 10.59 The voxel flow was audited for a wrong coordinate system, and the wrong thing is not a basis
+
+**The instruction.**  "The mesh tree normals are known to be right and the voxel ones wrong, so the
+problem should be in the voxel flow.  Check whether the coordinate system is the wrong one, referring to
+the UE implementation at F:\UnrealEngine."  It is the right question to ask of a leaf-that-matches and
+a-branch-that-doesn't split, because a basis error is the one defect that makes exactly that split: a
+leaf ladder and a proxy are placed by different matrices, so a wrong rule for one of the two would show
+on one of them only.
+
+**What the candidates were.**  Four, each with a different signature.  A signed permutation of the axes,
+which is what a missing companion step for an octant fold looks like.  The transpose or inverse of the
+instance matrix, which is what an inverse-transpose normal matrix looks like from the other side.  The
+identity applied where the instance matrix belongs, leaving part-space axes drawn as assembly.  The
+instance matrix applied where the identity belongs, turning assembly axes twice.  All four were measured
+against the shipped asset rather than argued about, and none of them is what the file holds.
+
+**The builder, read rather than assumed.**  A leaf ladder is voxelized from a ray tracing scene whose
+only instance is the part at the identity (`ATreeBuilder.cpp` 79-88, and the mesh scene of the same file
+at 46), so its axes are part space.  A BVH proxy is built from instances that do carry a transform
+(`AssemblyTree.cpp` 245-246 for the ray traced meshes, 312 for the voxelized sources, and 358-362 where
+`getTransform` answers the identity for a plain node child), and inside `buildVoxel` the two attributes
+travel together: the position through `transformPoint(transform, ...)` (`Representation.cpp` 212) and the
+normal through `transpose(inverse(float3x3(transform)))` of that very instance (302, applied at 376), the
+sum of those turned normals becoming the stored axis at 567-569 and the byte at 571-573.  One space, both
+attributes.  `voxelsToBricks` (607) then masks coordinate bits and nothing else -- `int4(voxel.x & ~3,
+voxel.y & ~3, voxel.z & ~3, ...)` -- so no voxel position is mirrored, permuted or folded into an octant,
+which is the step in a voxel encoder that normally has to be paid for by turning the normal the same way.
+Here there is nothing to pay for, and nothing is turned twice.
+
+**UE, and the one place the two trees genuinely differ.**  UE's octahedral coder stores the normal
+unrotated (`NaniteEncodeGeometryData.cpp` 786, with the pair at 128-166), the assembly instance is
+applied to the hit normal where the sample is collected and with the scale taken out (`Cluster.cpp`
+1891-1897, `Transform.GetMatrixWithoutScale().TransformVector`), and the draw turns the decoded vector by
+`LocalToWorldNoScale` (`NaniteVertexFactory.ush` 723 and 767, 792).  In every one of those the matrix goes
+on a decoded `float3`, never on an encoded pair, and there is no `FoldOctant`, `RotateOctahedron` or
+`PackVoxelNormal` in the tree.  The difference is the normal matrix: UE drops the scale and keeps the
+rotation, this builder uses `transpose(inverse(...))`.  The two agree on direction whenever an instance is
+a rotation times a uniform scale, which is what the assets contain -- determinants run 0.68 to 1.71, all
+positive -- and disagree only for a non-uniform scale, which is not a thing this format carries a normal
+through.  Two more UE facts came out of the same reading and both support 10.58 rather than this ruling.
+`NaniteVertexFactory.ush` 930-934 reconstructs the ellipsoid from the byte as `Alpha.xy = 2a` at or below
+0.5 and `Alpha.z = 2 - 2a` above it, which is the same `t` the shipped `ndf_visible_normal` inverts to and,
+through `SGGX_D`'s quadratic form (`SGGX.ush` 58-63), the same `Sigma = I + (t^2 - 1) A A^T`.  And the one
+analytic stand-in UE carries for the visible normal, `NaniteVertexFactory.ush` 924-928, is
+`Center * sign * (1 - 2a)` -- the formula 10.57 tried and 10.58 discarded at 81.4 degrees off the sampled
+mean -- behind `NANITE_USE_ANALYTIC_SGGX`, which `NaniteDefinitions.h` 14 sets to 0.  UE samples the lobe;
+this tree paints the mean of the same sample set in closed form.  A citation from the round before this one
+is corrected here: there is no `SGGX_Visibility` in UE, and the visible-normal machinery is
+`SGGX_DvisSample` (`SGGX.ush` 70-77) with `GetTangentBasis(WorldNormal)` written to the GBuffer.
+
+**The asset.**  Three independent measurements, in `cache/_basis.py` and `cache/_prefit.py`.  Against the
+mesh vertex normals of one part, the stored voxel axes of that part's whole ladder prefer the identity over
+every one of the 48 signed permutations, at mean cosine 0.55 to 0.65 against about 0.23, and the free
+Procrustes rotation between the two sets is 0.38 to 4.55 degrees.  An independent SGGX refit of the part's
+own triangles reproduces the stored axis at median cosine 0.995 on the finest level and 0.983 on a middle
+one, with byte error 0.03 to 0.12 at the median, which says the axis, the byte and the basis all came from
+the same surface.  Proxies cannot be paired with a ladder by scale -- every candidate space scores at chance
+against a scale-matched part level -- so the refit goes the other way, from the subtree triangles up, and the
+turned reading leads in 6 of 6 sampled proxy nodes: mean 0.50 to 0.56 against 0.46 to 0.52, and 0.15 to 0.21
+of voxels above 0.9 cosine against 0.07 to 0.12.  Weak in absolute terms, because a brick's lobe is one
+aggregate over thousands of triangles, and decisive in direction, because only one of the two readings ever
+wins.
+
+**One dead knob did turn up.**  `render/voxel.py` carried `VOXEL_NORMAL_MODE` with a `"face"` value and a
+`voxel_face_ids()` helper to serve it, and nothing anywhere read either: the comment promised that the box
+face normal "reads better but hides decode errors" while the raster path ignored the switch entirely.  10.57
+measured that face reading at 64.5 and 64.8 degrees against the mesh, worse than painting nothing, so the
+knob was an invitation to make the picture agree with the box rather than the record.  Both are deleted.
+`VOXEL_BOX_MODE` stays, because `voxel_boxes` and `make_box_mesh` actually read it and raise on the values
+that are not implemented.
+
+**The gate.**  `VoxelNormalByteTest.test_a_voxel_axis_and_a_mesh_normal_share_the_instance_basis` draws a
+byte-0 voxel cluster and a plane whose stored normal is +Z under one matrix -- 79.9 degrees about (1, 1, 2),
+which carries +Z to (0.677, -0.127, 0.725) -- with the camera turned along with the frame so the pixels stay
+put, and requires both, in both normal channels, to reach the turned direction: mean cosine above 0.985, 0.99
+of the pixels on the near hemisphere, and the two representations within 0.995 of each other.  The three wrong
+readings are named before the renderer is asked, at 0.725 for the axis left in cluster space, 0.354 for the
+axis turned the other way and 0.000 for the axis exchanged with another edge of the box, so the pose is
+guaranteed able to tell them apart.  Its teeth were checked by mutation: dropping `Draw.transform` from
+`voxel.wgsl` 56 fails the case at mean cosine 0.723 and 43.7 degrees at the median.  The matrix is a rotation
+on purpose.  With no non-uniform scale in any instance, plain matrix and inverse transpose are the same
+direction after normalization, and a gate that pinned one of them would be pinning a convention no record
+states.  The Python half of the rule was already held by `tests/test_render_voxel.py` 735-870, which covers
+`transform_for` for both spaces.
+
+**Not claimed.**  Nothing in the voxel flow's coordinates was found wrong, so nothing about the branch
+picture changed.  The branch is still the flat band 10.58 says it is, and the reason is still that a brick
+holds one aggregate lobe: the azimuth a mesh twig shows is not in the record, and this ruling found no basis
+that would put it there.  The proxy refit is a relative measurement, not an absolute one -- a brick whose
+stored lobe is one axis for thousands of triangles cannot be checked to 0.99 cosine against a triangle soup,
+and the 6 of 6 direction agreement is the strongest statement the data supports.  And the removal of the
+`"face"` knob closes an affordance, not a defect: no pixel moved.

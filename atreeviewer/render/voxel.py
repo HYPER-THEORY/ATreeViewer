@@ -39,12 +39,6 @@ import numpy as np
 #: unfinished path can never silently render wrong pixels.
 VOXEL_BOX_MODE = "expand"
 
-#: ``"attribute"`` shows the decoded per voxel normal (correct for the
-#: ``vertex_normal`` channel). ``"face"`` replaces it with the box face normal,
-#: which reads better but hides decode errors. Tests and the default use
-#: ``"attribute"``.
-VOXEL_NORMAL_MODE = "attribute"
-
 #: Corner offsets of a unit cube, in vertex order 0..7.
 _CORNER_SIGNS = np.array(
     [
@@ -142,15 +136,6 @@ def voxel_boxes(geo: Any) -> Tuple[np.ndarray, np.ndarray]:
     base = np.arange(n, dtype=np.uint32) * np.uint32(VERTS_PER_VOXEL)
     out_indices = (base[:, None, None] + _BOX_TRIANGLES[None, :, :]).reshape(-1)
     return out_positions, np.ascontiguousarray(out_indices, dtype=np.uint32)
-
-
-def voxel_face_ids() -> np.ndarray:
-    """Return a ``(36,)`` uint8 array mapping each box index to its face 0..5.
-
-    Used by ``geometry`` when ``VOXEL_NORMAL_MODE == "face"``.
-    """
-    face_of_tri = np.repeat(np.arange(6, dtype=np.uint8), 6)
-    return np.broadcast_to(face_of_tri, (INDICES_PER_VOXEL,)).copy()
 
 
 def voxel_aabb(geo: Any) -> Tuple[np.ndarray, np.ndarray]:
