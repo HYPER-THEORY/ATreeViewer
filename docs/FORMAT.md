@@ -236,7 +236,7 @@ anisotropy or the coverage, not opacity, so the viewer's own opacity comes from
 the material editor instead. That sentence is about the product, not about the
 reader's taste: a shader that multiplies the byte into alpha is reading it as
 opacity, and it discards the solid voxels whose distribution happens to be tight.
-See `docs/CONTRACT.md` 10.56 and 10.57, and sections 5.1 and 5.2 below, for what
+See `docs/CONTRACT.md` 10.56 to 10.58, and sections 5.1 and 5.2 below, for what
 the byte does state.
 
 ### 5.1 A voxel normal is an axis, not a direction
@@ -287,35 +287,51 @@ something a reader can draw.
 
 ### 5.2 What a spread byte draws
 
-An axis that lies in the surface plane is the short axis of the ellipsoid, the one
-its normals turn around: a ring seen along its own axis. The record does not name
-a single normal for such a cell, because it holds a set of them. It does state
-enough to place the part of the surface the eye is looking at, because among the
-directions perpendicular to the axis exactly one faces the eye, and that is the
-normal of the visible side. `docs/CONTRACT.md` 10.57 draws it: turn the stored
-axis toward the eye, then mix in that perpendicular with the share of the spread
-the byte admits to,
+The byte is the aspect ratio of the ellipsoid and both builder branches invert
+to the same number, because `SGGX::FitIsotropic` returns the mean of the most
+isotropic pair as `X` and the spread along the kept axis as `Y`:
 
-    ring = view - axis * dot(axis, view)   // view runs from the eye into the scene
-    n    = normalize(mix(axis, -ring / |ring|, saturate((a - 0.5) * 2.0)))
+    t = Y / X = (a <= 0.5 ? 0.5 / a : 2 * (1 - a))
 
-in `shade_fragment()`'s helper `spread_normal()`. The negation is what makes the
-result face the camera: `view` points inward, so its projection on the plane
-points away from the surface being seen. The taper is the byte's other half, and
-it is what keeps the reading continuous. At `0.5` the ellipsoid is a sphere, the
-record states nothing about direction, and the axis keeps the pixel; at `1.0` the
-perpendicular takes it wholly. Looking straight down the axis leaves no ring, and
-there the axis stands alone, which is the only answer the record supports in that
-pose. The result carries no sign of the stored eigenvector, as 5.1 requires, and
-it always faces the eye.
+so a cell holds a second moment `Sigma = X^2 (I + (t*t - 1) A A^T)`, up to the
+area scale the byte drops. `t > 1` clusters the normals on the stored axis,
+`t = 1` is a sphere, and `t < 1` spreads them through it.
+
+That is the whole record, and it is enough to answer what the reader is really
+asking, which is which way the visible part of that set points. The mean of the
+half of an ellipsoid facing the eye is proportional to `Sigma . to_eye`, so
+
+    n = normalize(to_eye + (t*t - 1) * dot(axis, to_eye) * axis)
+
+in `shade_fragment()`'s helper `ndf_visible_normal()`, with `to_eye` the
+direction from the voxel to the camera. A mean is the most a set of directions
+compresses to without inventing one, and this closed form is exact in each case
+the byte names on its own: the axis for a needle, whose visible half averages
+onto it; the eye direction for a sphere, which is the mean of a visible
+hemisphere; the perpendicular through the axis facing the eye for a disk. It is
+quadratic in the axis, so it carries no sign of the eigenvector, as 5.1 requires.
+
+The formula is derived and checked, not fitted. Compared with UE's own sampler of
+the same distribution, `SGGX.ush` `SGGX_DvisSample` (32-43), which stretches a
+cosine sample into the ellipsoid and weights it by visibility, at 200k samples
+per cell it sits 0.0 to 2.5 degrees off the sampled mean for every byte at or
+above 0.5 and every viewing angle, and 12.9 degrees at its worst, a sharp lobe
+seen across its own axis. `docs/CONTRACT.md` 10.57 mixed the axis toward the
+eye facing perpendicular by `saturate((a - 0.5) * 2)`; that weight is in neither
+the builder nor the distribution, it stood 81 degrees off the sampled mean at
+`t = 1`, and 10.58 replaced it.
 
 What this does *not* recover is the normal of the cell. A brick that spans a twig
-has one spread value for its whole box, and the perpendicular chosen here is the
-one facing the eye at that pixel, not the one the surface had at the vertex the
-voxel was built from. Measured against the mesh on the woody node 1981 of asset A,
-the pixels in this group sit 39.1 to 55.5 degrees from the mesh normal at the
-median, against 71.9 to 89.7 for the axis painted as a normal. It is a placed
-surface, not a recovered one.
+has one stored ellipsoid for its whole box, so the circumference of the twig is
+absent from the record rather than present and unrendered: measured on the woody
+node 1981 of asset A, the mesh frame turns 163 degrees around a twig while the
+voxel frame turns 55, and the only per pixel quantity the voxel draw has is the
+eye direction, which changes by 0.3 degrees across a brick of the finest level
+and 2.1 degrees across a whole twig. The drawn field is therefore the mean
+direction the data supports and not the arc a mesh shows. Against the mesh
+normals the same voxels were built from the channel averages 14.6 degrees at the
+median with 0.564 of its pixels within 20 degrees, where the axis painted as a
+normal averages 71.9 to 89.7.
 
 ## 6. Spaces: part versus assembly
 

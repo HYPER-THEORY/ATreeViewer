@@ -143,8 +143,8 @@ def per_pixel(fields, reps, mesh_index, label):
         b = got[0][common]
         # A pixel whose direction has no length made no claim, so it is not a
         # disagreement and its share is reported beside the agreement. For the
-        # normal channels that share has been 0.000 since 10.57 replaced the
-        # placeholder with the normal of the surface a spread byte describes; the
+        # normal channels that share has been 0.000 since 10.57 stopped blanking a
+        # spread byte and 10.58 read that byte as the aspect ratio it encodes; the
         # column stays because a voxel draw that starts blanking directions again
         # is exactly what it was built to catch.
         live = (np.linalg.norm(a, axis=1) > 0.1) & (np.linalg.norm(b, axis=1) > 0.1)

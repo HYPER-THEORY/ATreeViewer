@@ -4102,6 +4102,13 @@ either; it is the box shell, and 10.54 already declined the per face normal that
 
 ## 10.57 A spread byte names the axis the surface turns around, and that is drawable
 
+**What stands and what does not.**  A byte above 0.5 is a spread *through* the axis rather than a
+missing direction, the no data placeholder is gone from it, and a backend that wants a direction
+across the axis has to ask where the camera is.  All of that stands.  The taper does not:
+`saturate((a - 0.5) * 2.0)` was fitted to how a branch should look, and 10.58 reads the same byte as
+the aspect ratio it already was, which puts every value of `a` on one closed form and drops the mix.
+The gate named at the end of this ruling is 10.57's and is superseded with it.
+
 **The report.**  "Leaf normals render correctly now, but the branch normals are still wrong."  10.56
 ended by deciding that a voxel whose byte is above 0.5 has no answer to give, and wrote the no data
 placeholder there.  That decision was measured on a leaf.  On a branch it is not a footnote, it is the
@@ -4234,3 +4241,131 @@ normals turned, branched, and re-aimed at the eye by a byte that carries no mean
 compute path answers one direction per footprint where the hardware path answers one per pixel, which
 the 12 LSB silhouette gate does not see at the poses it draws and a person zoomed onto a coarse brick
 does.
+
+## 10.58 A byte is an aspect ratio, so the normal channel paints the mean of the lobe it stores
+
+**The instruction.**  "Keep going, but the visualization has to stay faithful to the source data: no
+processing that deviates from the data may be added, or the visualization is meaningless."  It came in
+with the question of why a mesh branch turns in colour around a twig while a voxel branch comes back a
+flat band, and the two belong together.  The band is not a bug that hides an arc.  And the taper that
+10.57 put in the band's place was itself a deviation, fitted to the mesh picture rather than read off
+the record.  So this ruling removes the fit and adds nothing.
+
+**Why the arc cannot be drawn.**  Measured with both representations of one node drawn alone.  A brick
+carries one normal and one byte for its whole box: `voxel_boxes` expands each record into eight corners
+with `np.repeat` (`atreeviewer/render/voxel.py` 117-119), so nothing inside a box can vary.  The only
+quantity that does vary per pixel is the eye direction, and over the finest level of node 1981 it moves
+0.3 degrees across one brick and 2.1 degrees across a whole twig.  The mesh frame of the same twig turns
+163 degrees of azimuth around it and the voxel frame turns 55.  The azimuth is not in the record, and a
+viewer that showed it would be drawing a direction the builder never measured.
+
+**What the byte does hold.**  `SGGX.h` `FitIsotropic` (Engine/Source/Developer/NaniteUtilities/Public,
+195-202) picks the most isotropic eigen pair, sets `Alpha[0] = X` to the mean of those two scales and
+`Alpha[1] = Y` to the scale along the leftover axis, with every scale `sqrt|lambda|`; `Builder/Cluster.cpp`
+2152-2164 writes the byte from that pair,
+
+    a = 0.5 * X / Y        when X <= Y
+    a = 1 - 0.5 * Y / X    when X > Y
+
+and both branches invert to one number, `t = Y / X = (a <= 0.5 ? 0.5 / a : 2 * (1 - a))`.  So a cell
+holds an ellipsoid whose second moment, up to the area scale the byte drops, is
+`Sigma = I + (t * t - 1) A A^T`, and no azimuth, no centre, and no second axis.
+
+**The rule.**  The question a normal channel answers is which way the visible part of that set of
+normals points, and the answer a distribution gives to that question is the mean of its visible half,
+which is proportional to `Sigma . to_eye`.  `ndf_visible_normal()` in `common.wgsl` is that one line,
+
+    t = (a <= 0.5 ? 0.5 / max(a, 1e-4) : 2 * (1 - a))
+    n = normalize(to_eye + (t * t - 1) * dot(axis, to_eye) * axis)
+
+with `to_eye` the direction from the voxel to the camera.  Three things come with it instead of being
+added to it.  It is quadratic in the axis, so the sign the eigensolver threw away cannot reach the
+picture, which is what 10.54 protects.  It needs no branch at 0.5, because `t = 1` there makes the
+coefficient vanish and the answer is the eye direction, which is the mean of a visible hemisphere and
+all a sphere states.  It needs no case for looking down the axis, because in that pose the axis is the
+answer.  And it is exact in the three shapes the byte can name: a needle averages onto its axis, a
+sphere onto the eye, a disk onto the perpendicular through the axis that faces the eye.
+
+**Checked against the distribution rather than against the mesh.**  `SGGX.ush` `SGGX_DvisSample`
+(Engine/Shaders/Private, 32-43) samples this same lobe: scale the view by the semi-axes into a sphere,
+cosine sample it, scale back, weight by visibility.  `cache/_vismean.py` ran 200k samples per cell of a
+grid of bytes and viewing angles against the closed form.  The two agree to 0.0-2.5 degrees for every
+byte at or above 0.5 at every angle, and the worst cell of the grid is 12.9 degrees: a sharp lobe seen
+across its own axis, where the visible cap is thin.  The taper this replaces sits 81.4 degrees off the
+sampled mean at `a = 0.5`, which is the one place where the sampled mean is exactly the eye direction
+and the taper deliberately painted the stored axis, and 10 to 14 degrees at `a = 0.9`.
+
+**The band the fit was governing.**  The byte of the finest voxel cluster of the woody node 1981 of
+asset A, 4034 voxels, `cache/_tube.py`: 0.468 below 0.1, 0.087 in 0.1-0.2, 0.022 in 0.2-0.3, 0.006 in
+0.3-0.4, 0.005 in 0.4-0.7, 0.099 in 0.7-0.9, 0.313 above 0.9.  The field is bimodal.  The taper's
+continuum of partial leans, which is the part of it that was fitted rather than read, governed about
+three percent of the pixels it was written for.
+
+**What fidelity costs against the mesh.**  The same probe, per voxel against the nearest mesh vertex
+normal, turned toward the eye on both sides because a twig is one to three voxels thick:
+
+| reading of the byte | median | within 20 deg |
+| --- | --- | --- |
+| 10.57: the axis at or below 0.5, the taper above | 13.6 deg | 0.571 |
+| 10.58: this rule everywhere | 14.6 deg | 0.564 |
+| this rule above 0.5, the axis painted below it | 12.5 deg | 0.589 |
+
+The shipped rule was a degree better on this measure and this one is not chosen to beat it.  The third
+row says where the degree is: not in the formula, but in whether an axis at `t > 1` is still allowed to
+be the normal it measured.  One line, no switch, and a degree against it is the trade this instruction
+asks for.
+
+**Rejected as invented.**  A distance transform of the brick field, a cylinder fit through a brick's
+neighbours, and the face normal of the box would each put the missing circumference back on screen.  The
+box face is also the measurably wrong one: 10.57 recorded 64.5 and 64.8 degrees against the mesh for it,
+worse than painting nothing, because the box is UE's placeholder for a voxel (`NaniteDataDecode.ush`
+846-940) and not the surface.  The fifth rejection is a formula rather than a feature.  10.57's
+`Rejected by measurement` section tried `to_eye + (1 - 2a) * dot(A, to_eye) * A`, got 54.6 and 55.0
+degrees, and discarded it.  That is the right shape with the wrong inversion: it lands on the
+perpendicular at `a = 1` as this one does, but at `a = 0` it leaves a mild lean where the byte states a
+needle, and needles are half the field above.  With `t` read off the encoding the same single line is
+the 14.6 row.
+
+**Both backends, named for what the argument is.**  The helper's view argument was `spread_view`; it is
+`ndf_view`, because it is the eye direction of a distribution rather than a property of a spread, and
+`voxel_compute.wgsl` still derives it per footprint from the voxel's own world position against
+`Frame.eye` (its 222) rather than from the probe it passes in place of a normal.  `setup_voxel`'s note
+says why the probe cannot serve.  The hardware path passes its per pixel `view_dir`, so the two differ
+by however much the eye direction moves across a box, which is the pre-existing floor 10.57 measured at
+about one LSB and the 12 LSB silhouette gate keeps.
+
+**The gate.**  `VoxelNormalByteTest.test_voxel_normal_paints_the_visible_mean_of_the_stored_lobe` draws
+a byte of 0, 0.25, 0.5, 0.75, 0.9 and 1.0 with the stored axis laid across the frame, and in both normal
+channels requires mean cosine above 0.95 to a CPU reference of the same closed form, the median share of
+the stored axis within 0.16 of what the reference leaves, no zero length pixel, 0.95 of the pixels facing
+the eye, and the share falling with the byte.  Then the two endpoints by name -- a needle above 0.95 of
+its axis, a disk below 0.08 -- and the sign pair, which must be identical.  Measured: mean cosine 0.966
+to 1.000, painted shares 1.000, 0.976, 0.780, 0.294, 0.051, 0.004 against reference 1.000, 0.959, 0.647,
+0.207, 0.034, 0.000, and the two fixtures differing only in half their axis signs agreeing to 0.0000.
+The tolerances are the fan, not slack: over a volume of bricks each pixel has its own eye direction,
+which puts the reference 6.8 to 15.0 degrees away at the median and 20.7 at p90 on this fixture, so the
+gate compares a picture against a derivation instead of against fixed angles.  Under it the painted answer
+at `a = 0.5` is the eye direction rather than the axis, which is the deliberate change of behaviour and
+the reason two sibling cases were re-authored: `test_voxel_normal_ignores_the_double_sided_flag` now
+states its claim on a byte of 0, where an axis is still exactly the axis, and
+`test_voxel_cluster_renders_and_matches_mesh` pins its attribute survival check to a byte of 0 -- one
+colour, 255 in the axis channel -- and adds the same fixture at the builder's default 0.25, which must
+no longer be one colour and must still keep 0.9 of its median on the axis.  `tools/_nvab.py` keeps its
+grey column at 0.000 for every channel of every level on both nodes, which is 10.56's decision and
+untouched.
+
+**Evidence.**  `cache/_vismean.py` is the sampler agreement, `cache/_tube.py` the histogram and the
+three row table, `cache/_arc.py` the spans, `cache/_ladder.py` the gate's numbers; all are scratch under
+the gitignored cache because they need the shader swapped by hand.  999 unit tests pass in 46.35 s with
+7 skips.  `tests/selftest.py` exits 0 on both tiers: 997 cases in 45.74 s on the default tier, 1004 in
+64.23 s on the full tier, and the tier ledger records both with no case lost between them.  One default
+run on the way here failed `test_fifty_cache_hits_stay_below_one_build` at 1.12 ms against a 1.00 ms
+budget, on a machine forking over its process limit; the two clean runs beside it are the recorded ones.
+
+**Not claimed.**  The branch is still flat.  Removing a deviation does not add the circumference back:
+55 degrees of painted azimuth against the mesh's 163 stands, and it stands because the builder did not
+store the other 108.  The channel now paints the mean of a set, so a person reading the colour as "the
+normal of this voxel" is reading a statistic; the alternative was the stored axis, which is the same kind
+of claim with less of the record behind it.  The compute path still answers one direction per footprint,
+`axis_normal` still comes from `geo.is_voxel` rather than the `voxel_ndf` header field, and the byte's
+other reading, coverage, is untouched: a builder that put coverage in `Color.A` still gets lobes.

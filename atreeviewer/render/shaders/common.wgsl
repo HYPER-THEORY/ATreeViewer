@@ -562,48 +562,61 @@ fn material_id_color(index: i32) -> vec3<f32> {
     return hsv_to_rgb(hue, CHANNEL_HUE_SATURATION, CHANNEL_HUE_VALUE);
 }
 
-/// The normal a spread voxel distribution presents to the eye.
+/// The normal a voxel's stored distribution presents to the eye.
 ///
-/// An anisotropy byte above 0.5 states that the stored axis is the short axis of
-/// the SGGX ellipsoid: the normals of the cell spread in the plane through the axis
-/// rather than along it, so the axis is the tube the surface wraps around rather
-/// than a normal. FitIsotropic reduces the area weighted tensor to its most
-/// isotropic eigen pair and keeps the leftover axis, and Cluster.cpp 2161-2164
-/// writes the byte from the two spreads, so a byte near 1 is a distribution that is
-/// flat through the axis: a cylinder seen along its length. What such a cell does
-/// state is that its surface turns around this axis, and the normal of the part of
-/// it the eye sees is then the perpendicular direction that faces the eye.
+/// The builder keeps two statements per voxel: the principal axis of the SGGX
+/// tensor, and in the colour's alpha how flat the distribution is around it.
+/// SGGX.h FitIsotropic (195-202) finds the most isotropic eigen pair, collapses it
+/// to one scale X, and keeps the leftover axis with scale Y as the stored normal;
+/// Cluster.cpp 2152-2164 writes a = 0.5 * X / Y when X <= Y and a = 1 - 0.5 * Y / X
+/// when X > Y. Both branches invert to the same ratio t = Y / X, so the byte is a
+/// scale ratio and nothing more: t > 1 clusters the normals on the axis, t = 1 is a
+/// sphere, t < 1 spreads them in the plane through it.
 ///
-/// The taper is the other half of the same byte. At 0.5 the ellipsoid is a sphere,
-/// the record states nothing about direction, and the axis keeps the pixel it was
-/// measured against; at 1.0 the perpendicular takes it wholly. A brick that
-/// straddles a leaf and a twig lands between the two, which is the point of reading
-/// the byte as a share rather than as a switch.
+/// What a normal channel can show for such a record is the mean of the half the eye
+/// sees. That mean is proportional to Sigma . to_eye, whose only direction-free form
+/// is the expression below, with Sigma = X^2 (I + (t^2 - 1) A A^T). It is exact in
+/// the three cases the byte can name: a needle (the axis, and so the sign of an
+/// eigenvector stays irrelevant because the term is quadratic in A), a sphere (the
+/// direction the eye looks along, since the mean of a visible hemisphere is the view
+/// direction), and a disk (the perpendicular through the axis that faces the eye).
+/// Against UE's own visible normal sampler, SGGX.ush SGGX_DvisSample (32-43), it
+/// stays within 2.5 degrees for every byte at or above 0.5 and every viewing angle,
+/// and 12.9 degrees at its worst, which is a sharp lobe seen across its own axis.
 ///
-/// ``spread_view`` is the direction the eye looks along, and it is a separate
-/// argument rather than ``view_dir`` because the compute backend hands
-/// ``shade_fragment()`` a probe along the normal itself: that stands in for the
-/// camera wherever only the sign of the dot matters, which is every rule that was
-/// here before this one, but a direction measured *across* the axis needs the real
-/// one or it collapses to the degenerate branch.
-fn spread_normal(axis: vec3<f32>, spread_view: vec3<f32>, aniso: f32) -> vec3<f32> {
-    // The direction runs from the eye into the scene, so the component of it
-    // through the axis points away from the surface the eye is looking at.
-    // Negating the part that lies in the plane gives the perpendicular facing the
-    // eye, which is what a surface turning around the axis shows there.
-    let ring = spread_view - axis * dot(axis, spread_view);
-    let flat = length(ring);
-    if (flat < 1.0e-5) {
-        // Straight down the tube: every perpendicular faces the eye equally, so
-        // there is nothing for the plane to add and the axis stands alone.
+/// This replaces a taper fitted to the branch picture rather than to the record:
+/// mixing the axis toward that perpendicular by saturate((a - 0.5) * 2), which stood
+/// 81 degrees off the sampled mean at a = 0.5 and 10 to 14 degrees off it at a = 0.9.
+/// The byte distribution of a real cluster is bimodal (0.47 of node 1981's finest
+/// voxel cluster is below 0.1 and 0.31 above 0.9, with 0.03 between 0.2 and 0.5), so
+/// the taper only ever governed pixels the asset barely contains, and there it
+/// invented a continuum the record does not state.
+///
+/// ``ndf_view`` runs from the eye into the scene, and it is a separate argument
+/// rather than ``view_dir`` because the compute backend hands ``shade_fragment()`` a
+/// probe along the normal itself: that stands in for the camera wherever only the
+/// sign of a dot matters, but a direction measured *across* the axis needs the real
+/// one or the whole rule collapses onto its degenerate branch.
+fn ndf_visible_normal(axis: vec3<f32>, ndf_view: vec3<f32>, aniso: f32) -> vec3<f32> {
+    let to_eye = -ndf_view;
+    // t = Y / X from the two branch encodings, and with it the ellipsoid extent
+    // along the stored axis. The clamp only stands in for the perfectly sharp lobe
+    // a byte of 0 names, where the answer is the axis itself.
+    let t = select(0.5 / max(aniso, 1.0e-4), 2.0 * (1.0 - aniso), aniso > 0.5);
+    let n = to_eye + ((t * t - 1.0) * dot(axis, to_eye)) * axis;
+    let len = length(n);
+    if (len < 1.0e-6) {
+        // A perfectly flat lobe seen straight down its axis: every direction in the
+        // plane is visible and none of them is the mean, so the axis is the stable
+        // answer rather than a division by nothing.
         return axis;
     }
-    return normalize(mix(axis, -ring / flat, saturate((aniso - 0.5) * 2.0)));
+    return n / len;
 }
 
 fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
                   mat: Material, bc_sample: vec4<f32>, nm_sample: vec4<f32>,
-                  view_dir: vec3<f32>, spread_view: vec3<f32>) -> Shaded {
+                  view_dir: vec3<f32>, ndf_view: vec3<f32>) -> Shaded {
     let model = mat_model(mat);
     let megaplant = model == MODEL_LEAVES || model == MODEL_TRUNK;
     let material_channel = is_material_channel(frame.channel);
@@ -661,12 +674,12 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     if ((two_sided > 0u || draw.axis_normal > 0u) && dot(normal, view_dir) > 0.0) {
         shading_normal = -normal;
     }
-    // The same byte says whether the axis is a normal at all. The builder wrote
+    // The same byte says what kind of statement the axis is. The builder wrote
     // a = 0.5 * X / Y when the leftover axis spreads at least as much as the
     // isotropic pair it was reduced against and a = 1 - 0.5 * Y / X when it
-    // spreads less (Cluster.cpp 2161-2164 over SGGX.h FitIsotropic), so a <= 0.5
+    // spreads less (Cluster.cpp 2152-2164 over SGGX.h FitIsotropic), so a small byte
     // marks the dominant direction of the distribution, which is the surface
-    // normal, and a > 0.5 marks one of the directions that are not: an axis lying
+    // normal, and a large one marks one of the directions that are not: an axis lying
     // in the surface plane, which sits near ninety degrees from the normal the
     // mesh carries for the same patch whatever the sign. Measured on node 1979 of
     // asset A against the mesh normals the voxels were built from, a <= 0.5
@@ -678,12 +691,18 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     //
     // Painting those pixels as no data was the first reading and it was wrong in a
     // way the leaf nodes could not show: the byte does not say "there is no normal
-    // here", it says "the normal turns around this axis", which is enough to place
-    // the part of the surface the eye sees. On the woody node 1981 of asset A the
-    // branch left 0.42 to 0.48 of every voxel cluster grey, which is most of the
-    // trunk and every twig in the frame, so the voxel view of a branch had no
+    // here", it says how wide the set of normals around this axis is, which is enough
+    // to say which way the visible part of that set points. On the woody node 1981 of
+    // asset A the branch left 0.42 to 0.48 of every voxel cluster grey, which is most
+    // of the trunk and every twig in the frame, so the voxel view of a branch had no
     // answer at all while the mesh view of it had one.
-    let axis_is_tangent = draw.axis_normal > 0u && draw.has_color > 0u && v.color.a > 0.5;
+    //
+    // Those two readings are one rule now. The byte is the aspect of the ellipsoid
+    // and the channel shows the mean of the half of it the eye sees, which returns
+    // the axis where the byte is small and the perpendicular where it is one, so
+    // what is tested here is only whether the draw carries the byte at all: a voxel
+    // cluster without colour has no statement to read and keeps its attribute.
+    let axis_is_lobe = draw.axis_normal > 0u && draw.has_color > 0u;
     if (draw.axis_normal > 0u || two_sided > 0u) {
         // The attribute channels show the normal this surface presents to the
         // camera rather than the bytes it was baked with, in exactly the two
@@ -698,11 +717,11 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
         // put 25 to 31 degrees between the two vertex_normal frames while the
         // world_normal frames, which do share the turn, sat 18 degrees apart.
         normal = shading_normal;
-        if (axis_is_tangent) {
-            // The corrected direction becomes the shading normal as well, because
-            // it is the normal of the surface being drawn: a normal map on such a
-            // voxel is painted on the tube, not on the axis.
-            normal = spread_normal(shading_normal, spread_view, v.color.a);
+        if (axis_is_lobe) {
+            // The distribution's answer becomes the shading normal as well, because
+            // it is the normal of the surface being drawn: a normal map on a spread
+            // voxel is painted on the mean of its lobe, not on the stored axis.
+            normal = ndf_visible_normal(shading_normal, ndf_view, v.color.a);
             shading_normal = normal;
         }
     }
