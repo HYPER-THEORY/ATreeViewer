@@ -76,9 +76,9 @@ struct DrawParams {
 /// What a record's vertex colour A lane holds. Only ``A_DATA_OPACITY`` is an
 /// opacity; the other two are payloads the builder spent on something else, so
 /// they must never reach the fragment alpha. ``A_DATA_ANISOTROPY`` says the lane
-/// carries the normal distribution function's anisotropy, which is the only
-/// in-record evidence a low value gives about the stored normal, so the decode
-/// below reads it only for such a draw. Mirrors ``COLOR_A_*`` in
+/// carries the normal distribution function's anisotropy, which is the reading
+/// under which a low value says something about the stored normal, so the decode
+/// below tests the byte only for such a draw. Mirrors ``COLOR_A_*`` in
 /// ``render/geometry.py`` lane for lane.
 const A_DATA_OPACITY: u32 = 0u;
 const A_DATA_COVERAGE: u32 = 1u;

@@ -241,9 +241,9 @@ the material editor instead.
 each voxel's interpolated mesh normal with the principal axis of that voxel's
 normal distribution function: the area weighted second moment tensor of the
 normals inside the cell, reduced to its most isotropic eigen pair, and the
-leftover axis is what gets stored. See `Builder/Representation.cpp`
-(`voxelsToVertices`) and `Builder/SGGX.cpp` (`fitIsotropic`). An axis has no
-agreed sign, and that changes what a reader may conclude from the bytes.
+leftover axis is what gets stored. See `Builder/Representation.cpp` 563-573
+(`voxelsToVertices`) and `Builder/SGGX.cpp` 141-173 (`fitIsotropic`). An axis has
+no agreed sign, and that changes what a reader may conclude from the bytes.
 
 The **sign carries nothing**. An eigenvector is defined only up to sign, so the
 stored direction faces the surface or away from it according to the solver rather
@@ -259,16 +259,38 @@ turns a voxel normal toward the eye whatever the material's double sided flag
 says, in `shade_fragment()`, and carries that decision in the `axis_normal` slot
 of `DrawParams`.
 
-The **axis can be degenerate**. Where the distribution is close to isotropic the
-stored axis is not the surface normal at all, and the anisotropy byte predicts
-it: bucketed the same way, `color.a` below 0.10 averages 0.984 absolute dot
-product with 0.97 of its voxels above 0.9, while `color.a` above 0.85 averages
-0.129 with 0.008. That second group is about 0.45 of all voxels, and 0.129 is far
-under the 0.5 a random direction would average, so those axes lie systematically
-*in* the surface plane rather than at random. Nothing else in the record
-recovers their directions. They are the residual a voxel view of the normal
-channels keeps against a mesh view, which is a property of the asset and not of
-the reader.
+The **byte says whether the axis is the normal or the plane it lies in**. A
+scale is the root mean square of the cell's normals along its direction, so a
+large scale means they vary along it and a negligible one means they do not.
+`fitIsotropic` averages the most nearly equal of the three scales into `alpha.x`,
+keeps the leftover as `alpha.y` and its eigenvector as the axis, and the builder
+writes `1 - 0.5 * alpha.y / alpha.x` where `alpha.x` exceeds `alpha.y` and
+`0.5 * alpha.x / alpha.y` where it does not.
+
+* A byte below 0.5 is the leftover scale standing over a negligible pair. The
+  cell holds a patch of one normal, the axis is that normal, and only the sign is
+  missing -- which is what the paragraph above says a sign is worth.
+* A byte above 0.5 is a wide pair and a leftover of nothing. The normals lie in
+  the plane across the axis, so the axis is the axis of a tube -- a twig, a leaf
+  edge -- and it is a direction to shade *within* rather than to shade with.
+* Three equal scales answer exactly 0.5 and take the first reading. For a cell
+  that really is a ball of normals that reading is a coin toss, and 5.3's deciles
+  say the middle of the scale is empty, so nothing is staked on it.
+
+The anisotropy byte therefore predicts which end a record sits on. Bucketed the
+same way, `color.a` below 0.10 averages 0.984 absolute dot product with 0.97 of
+its voxels above 0.9, while `color.a` above 0.85 averages 0.129 with 0.008. That
+second group is about 0.45 of all voxels, and 0.129 is far under the 0.5 a random
+direction would average, so those axes lie systematically *in* the surface plane
+rather than at random. A cell whose negligible pair is exactly zero reaches the
+second reading by another road: the ratio the builder compares is `0 / 0`, which
+is not a number and so never beats the running maximum, and the axis handed back
+is whichever eigenvector the solver returned for the degenerate eigenvalue.
+Nothing else in the record recovers a direction within that plane. The viewer
+takes it from the surface the voxels were cut from, which is
+`docs/CONTRACT.md` 10.57 and 10.59, and the residual a voxel view of the normal
+channels keeps against a mesh view is what is left of the distribution inside one
+cell.
 
 ### 5.2 The same byte means two different things in two streams
 

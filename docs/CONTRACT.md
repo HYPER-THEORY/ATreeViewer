@@ -4039,8 +4039,9 @@ per-face normal, and the boxes do not have one -- eight vertices share a single 
 The rest is that `vertex_normal` shows a voxel axis turned toward the eye while a mesh shows its stored
 normal untouched, so a back-facing part is 180 degrees away by construction.  Also not claimed there:
 `attribute_alpha` was set from `geo.is_voxel` rather than from anything the header says about the color
-stream, for the four layer reason 10.54 already records about `voxel_ndf`.  10.63 read the header.  The byte's own reading -- which end of it is a
-normal and which is a plane -- is `docs/FORMAT.md` 5.1's, measured here by 10.64.
+stream, for the four layer reason 10.54 already records about `voxel_ndf`.  10.63 read the header, and the byte's own
+reading -- which end of it is a normal and which is a plane -- is `docs/FORMAT.md` 5.1's, measured by 10.64
+and corrected there by 10.65.
 
 ## 10.57 A degenerate axis is shown by the face of the box that stands for it
 
@@ -4758,3 +4759,64 @@ sequence above is one node of one asset at one camera; the branch that built the
 second node and got the same shape with different numbers, and a reader who wants another shape should point
 it somewhere else. Neither tool asserts the equality it prints: the two halves agree here because the asset
 is the same one, not because the code checks them against each other.
+
+## 10.65 The builder's branch, not its threshold, says what the byte means
+
+**The report.**  10.64's histogram is two clumps and an empty middle, and three sections of this round had
+been reading that as a threshold. `docs/FORMAT.md` 5.1 carried a sentence that put the case backwards --
+"Where the distribution is close to isotropic the stored axis is not the surface normal at all" -- and one
+branch of this fix round arrived to replace it with the builder's own expression. It was right that the
+sentence was wrong, and right about what a small byte means in the shader it wrote, and wrong about the
+algebra that gets there.
+
+**What the source says.**  `fitIsotropic` (`/f/ARP/Source/AssemblyTree/Builder/SGGX.cpp` 141-173) takes the
+three eigen scales of the cell's second moment, finds the pair whose smaller over larger is biggest -- the
+most nearly equal two -- averages that pair into `alpha.x`, and keeps the leftover scale as `alpha.y` with
+its eigenvector as the stored axis. The byte is written next door, `Builder/Representation.cpp` 563-573:
+`1 - 0.5 * alpha.y / alpha.x` where `alpha.x` exceeds `alpha.y`, `0.5 * alpha.x / alpha.y` where it does
+not. So the two ends are two different degeneracies. Near 1 the leftover scale is nothing against a wide
+pair: the normals turn around the stored axis, which is the axis of a tube -- a twig, a leaf edge -- and lies
+in the surface. Near 0 one wide scale stands over a negligible pair: the cell holds a patch of one normal,
+the stored axis is the surface normal, and the distribution is isotropic in the sense the function's name
+uses, around that axis. Three equal scales answer exactly 0.5, the only way to reach the middle, and real
+geometry is a tube or a sheet rather than a ball. Worked through both branches: scales (0.90, 0.05, 0.03)
+give alpha (0.040, 0.900) and byte 6; (0.707, 0.707, 0) give (0.707, 0.000) and byte 255; three equal scales
+give 0.500 and byte 128; (0.60, 0.40, 0.35) give (0.375, 0.600) and byte 80. The clumps 10.64 measures are
+those cases sorted over 66128 voxels.
+
+**The case the algebra does not cover.**  Where the negligible pair is *exactly* zero, the ratio the builder
+compares is `0 / 0`, which is not a number, and a comparison against a NaN loses. The running maximum is
+never beaten, the index stays where it started, and the record keeps whatever axis the solver happened to
+return for the degenerate subspace at the byte 1.0 end of the scale. A perfectly flat voxel is therefore
+drawn as a tube with an arbitrary axis, and no reading of the two bytes recovers a surface from it.
+
+**The rule.**  `docs/FORMAT.md` 5.1's degenerate paragraph is replaced by the builder's branch written out:
+the scale as a root mean square, the two readings as two bullets at 0.5, the algebra that produces them, and
+the `0 / 0` case, with both builder sites cited by line. Its closing sentence goes too, because it had become
+stale rather than wrong: nothing in the record does recover a direction in that plane, but the viewer stopped
+having to guess one when 10.57 and 10.59 put the surface into the frame, so the residual against a mesh view
+is what is left of the spread inside a cell and not the 90 degrees a bare axis would give. Section 5.3 is
+untouched: its deciles already used "isotropic" the way the source does, which is why the two paragraphs
+contradicted each other and only one of them was wrong. No product code changes with this section.
+
+**What was dropped to get here.**  The branch's rule stays out. `voxel_ndf_normal()` completed a disc by
+projecting the eye direction into the plane the axis spans and taking the member that faces the viewer, with
+the switch at `aniso <= 0.5` returning the axis and a `1.0e-2` guard on the vanished projection, and 10.63
+records why an eye-chosen direction loses to a mesh-chosen plane: 25 degrees from the mesh at best and 19 of
+swing over a turn, where 10.60's ring prints 8.3 and 3.2 for the same cluster. The split it chose its cases
+by is right, which is more than the same branch's contract text managed: that paragraph put the hair in
+`alpha.y` at the byte 1.0 end and concluded that a byte near 1 stores the mean normal, and a hair in
+`alpha.y` at that end is the tube. The format paragraph and the shader agree with the algebra and with
+10.64's buckets, so they are what lands. Also dropped: the branch's `DrawParams.voxel_ndf` slot, which 10.63
+replaced with the three-value `color_a_data`; its `tests/test_render_channels.py` additions for a rule that
+is not in the tree; and the re-cut `tools/pixel_baseline/03_selection_single_viewport.png`, since a baseline
+that moves is evidence about that branch's shader while 10.59 and 10.63 both land with the shipped path
+unmoved.
+
+**Not claimed.**  `NDF_ISOTROPIC` stays at 0.21. The builder's 0.5 is a switch between two formulas, not a
+knee in the data, and this section does not re-derive the constant from the algebra: 5.3 measures the
+crossover of agreement between 0.106 and 0.212, 10.64 finds 0.505 of one node's voxels below 0.25, and both
+ends are far from the constant whichever way the middle goes. What a value in the middle means is still
+10.56's not-claimed, and the answer is still that the geometry decides it rather than the byte.
+
+
