@@ -270,6 +270,64 @@ recovers their directions. They are the residual a voxel view of the normal
 channels keeps against a mesh view, which is a property of the asset and not of
 the reader.
 
+### 5.2 The same byte means two different things in two streams
+
+A mesh color is RGBA8 and its alpha is opacity, so `alpha_clip` fades a part out. A voxel color reuses
+that byte for the NDF anisotropy, and the two uses are not merely unrelated, they are inverted: the
+low end of the scale is the *trustworthy* case. Measured on asset A against the mesh normals the voxels
+were built from, restricted to the voxels within 2.5 voxel widths of a mesh vertex -- the shell a camera
+sees -- the records below 0.10 average 0.9865 absolute dot with the surface and those above 0.85 average
+0.0764, while the median over that shell is 0.116 against a `DEFAULT_ALPHA_CLIP` of 0.333.
+
+So a reader that treats the byte as opacity discards most of the visible surface in every material
+channel, and discards the voxels whose normal is right first. `world_normal` and `base_color` are
+material channels and `vertex_normal` is not, which is why the two normal channels can disagree with
+each other over one asset. The viewer therefore marks a voxel draw with `attribute_alpha` in
+`DrawParams` and keeps vertex alpha at 1.0 for it; the material editor's opacity still applies, because
+that is the channel the rule points at. See `docs/CONTRACT.md` 10.56.
+
+### 5.3 The anisotropy byte picks which normal a voxel carries
+
+The same byte that section 5.2 refuses as opacity answers a second question: whether the record's axis
+is a normal at all. Bucketed by decile against the mesh normals the voxels were built from -- each voxel
+scored against the area weighted mean of the mesh normals around it, which is what the builder had in
+hand when it made the axis -- the stored axis averages 2 to 13 degrees from that target in the deciles
+below `color.a` 0.21 and 80 to 89 in those above, and the transition happens between 0.106 and 0.212 with
+no bucket in between. On asset A's node 11 that puts the crossover near 0.21, well below the 0.30 a coarse
+bucketing had suggested. So an isotropic distribution leaves a usable normal in the record and a
+degenerate one leaves an axis lying in the surface plane, and the byte says which case a record is.
+
+What a reader does with the degenerate half is its own choice, because nothing in the format records a
+second normal there. Scoring it against that same target is not even a well posed question: a thin sheet
+holds two sets of opposite mesh normals, they cancel in the area weighted mean, and what survives is a
+residual whose length as a fraction of the area folded into it -- its coherence -- is low exactly where the
+byte is high. The stored axis of a degenerate voxel measures 87 to 90 degrees from that residual, which is
+what a direction lying in the plane of a surface whose average normal points elsewhere looks like, but the
+comparison is against noise. What is not noise is the mesh itself, and a leaf node points at it: offset 64
+of the node record gives the mesh cluster the voxels of that node were sampled from, so a reader that has
+both can ask the triangles which way the surface faces. Folded into the hemisphere of the nearest
+triangle, so the two faces of a leaf cannot cancel, that answer reaches 0.88 to 0.92 of the voxels of the
+shipped leaf and sits 10.8 degrees from the surface they lie in, against 22 for a plane fitted through the
+voxel neighbourhood at 0.24 coverage, 52 for a box face and 90 for the stored axis.
+
+This viewer asks the mesh first. `render/voxel.surface_planes` returns one direction per voxel from three
+sources in that order: the transferred mesh normal, the sheet fitted through the voxel's own neighbourhood
+wherever the mesh does not reach, and the frame axis the stored direction lies in for everything left, so
+that no voxel is lit by a line through its own surface. The shader reads that direction out of the uv1 slot
+in `render/shaders/common.wgsl`, and it reads one more thing with it: the fourth component of that slot says
+whether the *side* of the direction means anything, which is a question the format cannot answer for a leaf
+modelled as a closed solid -- the shipped asset's triangles sit 0.71 of a voxel side from an antipodal one, so
+the nearest triangle between two faces is a coin toss and 0.26 to 0.38 of the plane directions it hands back
+point the opposite way to their neighbours'. Where one face of the surface holds the neighbourhood the
+direction ships with the mesh's side and the shader leaves it alone; where the two tie the shader turns it
+toward the eye, which is what a mesh draw's depth test does with the face it shows. Below the crossover the
+record's axis is used, and the mesh signs that as well, but only on the rows its side settled: 0.27 to 0.33 of
+the solid voxels store an axis pointing into the surface, gated signing takes the median signed disagreement
+from them 3.4 degrees to 2.1 and the share more than 90 degrees off from 0.334 to 0.065 on the finest cluster,
+and the rest of those are the ties, which the eye settles. `docs/CONTRACT.md` 10.62 measures the two faces,
+10.61 the boundary the trust lane is tested on, 10.59 the transfer through a ring of cameras, 10.58 the plane
+rule it sits on top of, and 10.57 the box face rule before that.
+
 ## 6. Spaces: part versus assembly
 
 This is the rule the renderer must never get wrong:

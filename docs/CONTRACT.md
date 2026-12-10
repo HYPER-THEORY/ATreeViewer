@@ -3802,8 +3802,10 @@ foreground pixel of all twelve voxel images, mean absolute RGB difference 0.0 an
 0 fail, 0 error, 7 skip in 41.87 s against the 992 the branch had before the two cases below.
 
 **The gate.**  Two cases, one per half of the rule.  `test_render_voxel.VoxelAxisNormalTest` pins
-the word: `pack_draw_params(..., axis_normal=1)` sets slot 30, leaves 31 as padding, and defaults to
-0 so a caller that forgets the argument cannot turn a part's own normals around.
+the word: `pack_draw_params(..., axis_normal=1)` sets slot 30 and defaults to
+0 so a caller that forgets the argument cannot turn a part's own normals around.  Slot 31 was padding
+here and is `attribute_alpha` since 10.56, so this case also checks that the two flags stay separate
+words.
 `test_render_channels.MaterialReadingTest.test_voxel_normal_ignores_the_double_sided_flag` pins the
 pixels: a fixture whose stored normal points away from the eye reads as -Z on a mesh with a single
 sided material, which is the control that keeps `vertex_normal` able to show a bad bake, and as +Z on
@@ -3814,8 +3816,12 @@ with "the voxel kept an axis sign it cannot know the meaning of" while the slot 
 which is the split a gate should have: the ABI test does not know what the flag is for, and the pixel
 test does not care how it is carried.
 
-**Not claimed.**  The residual 25 degrees is not closed and is not a viewer defect.  About 0.45 of
-voxels carry a degenerate NDF axis that lies systematically *in* the surface plane -- their
+**Not claimed.**  The residual is not closed and most of it is not a viewer defect.  The mean angle
+numbers above are an aggregate over a whole image and they flatter the result: measured per pixel,
+where both representations cover the same sample, `vertex_normal` still differed from the mesh by a
+median of 87.9 degrees after this ruling, and the 25 degree figure that was written here first was an
+artefact of averaging colours before taking the angle.  The per pixel measurement is what found 10.56.
+About 0.45 of voxels carry a degenerate NDF axis that lies systematically *in* the surface plane -- their
 anisotropy byte averages 0.129 absolute dot against the surface, far under the 0.5 a random direction
 would average -- and no byte in the record recovers their normal, so a voxel view of the normal
 channels keeps that gap against a mesh view for as long as `voxel_ndf` is on.  Also not claimed:
@@ -3964,3 +3970,672 @@ tool's still has it.  The popup drains are bounded at 400 ms, so a Qt that keeps
 alive past `hide()` now costs the full bound instead of a flat 80 ms -- slower, not wrong.  And the
 re-archived baselines are this machine's device pixel ratio, exactly as 10.52 said: they compare
 against runs taken here, not against a laptop at 1.0.
+## 10.56 A voxel's color.a is the anisotropy byte, so it cannot be the opacity too
+
+**The report.**  After 10.54 was merged, the answer to "the normals still disagree" was measured per
+pixel rather than as a mean colour, and that change of method is what found this.  Node 11 of asset A
+at 900x700, its mesh cluster 28 against its coarsest voxel level, comparing only the samples both
+representations cover: `vertex_normal` differed by a median of 87.9 degrees, and `world_normal` by a
+median of 89.5 with 2.3 percent of its pixels inside 20.  The number that localised it was not an
+angle.  The mesh covered 10302 pixels in both channels; the voxel covered 9552 in `vertex_normal` and
+5765 in `world_normal`.  One representation, one surface, two different coverages, and the smaller one
+was the channel that is a *material* channel.
+
+**What was ruled out.**  The axis sign, because 10.54 fixed it and the checkout being measured already
+contained the fix.  A bad octahedral decode, because the mesh's own stored normals are unit length and
+average +0.991 absolute dot against smooth geometric normals computed from its triangles, with none
+pointing the wrong way.  A transform disagreement between the two representations, because a rotation
+survives folding the sign out and the folded median was 32.8 degrees with 46.7 percent inside 20 --
+nearly half the surface already agreed, so no global frame was wrong.  A degenerate NDF axis explained
+the tail and could not explain a coverage difference: nothing about which axis a voxel stores decides
+how many pixels it paints.
+
+**Where it actually was.**  `shade_fragment()` took its vertex opacity from `v.color.a` whenever the
+draw had colours, which is right for a mesh and wrong for a voxel.  `docs/FORMAT.md` section 5 had
+already said so: "The alpha channel of a voxel color carries the NDF anisotropy or the coverage, not
+opacity, so the viewer's own opacity comes from the material editor instead."  The discard that reads
+that alpha sits behind `is_material_channel()`, and `CH_WORLD_NORMAL` is 9 while `CH_BASE_COLOR` is 8,
+so the material channels clip and the attribute channels do not.  That is the entire coverage gap, and
+it was throwing away the good data: asset A's 1572873 voxel attribute records have anisotropy percentiles
+0.094, 0.329 and 0.796 at the quartiles against a `DEFAULT_ALPHA_CLIP` of 0.333, so 50.3 percent of the
+bytes fall under the threshold, and restricted to the voxels that lie within 2.5 voxel widths of a mesh
+vertex -- the shell a camera actually sees -- the median is 0.116, so most of what is visible was being
+discarded.  The bias is the worse half.  A *low* anisotropy is the isotropic case, where the stored axis
+really is the surface normal (mean absolute dot 0.9865 for the records below 0.10), while a high one is
+the degenerate case whose axis lies in the surface plane (0.0764 above 0.85).  Clipping on that byte
+removes the trustworthy normals first and keeps the useless ones.
+
+**The rule.**  A voxel draw says so through `DrawParams.attribute_alpha`, and `shade_fragment()` leaves
+vertex alpha at 1.0 for it.  A mesh keeps reading `color.a` as opacity, because that is what the material
+editor's opacity and `alpha_clip` are for and the control row in the gate is what keeps it that way.  The
+flag rides in slot 31, which was padding; `axis_normal` stays in slot 30 and the two are separate words
+because they describe different bytes and a future asset could carry one without the other.
+
+**Evidence.**  Same asset, same node, same camera, only `attribute_alpha` changed.  `world_normal` voxel
+coverage 5765 to 9552 pixels, which is exactly the `vertex_normal` coverage, so the channel difference is
+gone.  Median angle 89.5 to 37.2 degrees, inside 20 degrees 2.3 to 46.4 percent.  The folded statistic for
+`world_normal` becomes identical to `vertex_normal`'s to the tenth of a degree -- median 32.8, p90 89.6,
+46.7 percent inside 20 -- which is the property worth having: the two normal channels now disagree with
+the mesh by the same amount, so what is left is one fact about the asset instead of two separate viewer
+defects.  `tests/selftest.py` answers 996 pass, 0 fail, 0 error, 7 skip in 41.95 s against the 994 the
+branch had, inside the 50 s budget.
+
+**The gate.**  Two cases, one per half, split the way 10.54 splits its own.
+`test_render_voxel.VoxelAxisNormalTest.test_attribute_alpha_lands_in_the_slot_the_shader_reads` pins the
+ABI: slot 31 tracks the argument, defaults to 0, stays separate from slot 30, and the record stays 32
+words.  `test_render_channels.MaterialReadingTest.test_voxel_anisotropy_byte_is_not_opacity` pins the
+pixels and carries the control: a voxel fixture whose color.a is 0.05 still paints `world_normal`, while a
+mesh fixture whose color.a is 0.05 paints nothing.  Setting the pack site back to `attribute_alpha=0`
+fails the pixel case with "the anisotropy byte was used as opacity" and leaves the slot case green;
+deleting the `attribute_alpha` test from the shader's `select` altogether fails the mesh control instead.
+
+**Not claimed.**  The folded 32.8 degree median is not closed and most of it is not a viewer defect.  It
+is the two facts 10.54 recorded, now measured honestly instead of averaged away.  About 0.40 of the
+visible shell carries a degenerate axis that lies in the surface plane, so a stem's box is shaded with the
+stem's direction and reads close to 90 degrees from the mesh's radial normals; closing that needs a
+per-face normal, and the boxes do not have one -- eight vertices share a single normal, and
+`voxel_compute.wgsl:46-50` states as design that a footprint is shaded from one normal and one colour.
+The rest is that `vertex_normal` shows a voxel axis turned toward the eye while a mesh shows its stored
+normal untouched, so a back-facing part is 180 degrees away by construction.  Also not claimed:
+`attribute_alpha` is set from `geo.is_voxel` rather than from anything the header says about the color
+stream, for the four layer reason 10.54 already records about `voxel_ndf`.
+
+## 10.57 A degenerate axis is shown by the face of the box that stands for it
+
+**The report.**  10.56 closed the coverage half of the complaint and named the rest as the asset's, in
+its own "Not claimed": about 0.40 of the visible shell carries an axis that lies in the surface plane,
+"and closing that needs a per-face normal, and the boxes do not have one".  That sentence was wrong about
+the boxes.  They have six faces, drawn as twelve triangles whose normals are already pinned per corner --
+`build_box_vertices` writes (0,0,1) into the +z quad -- and `voxel.wgsl` ignored them by forwarding the
+record's axis to all eight corners.  What a box lacks is not a face normal, it is a way for a fragment to
+find out which face it is on.  The design change was therefore taken up rather than deferred again.
+
+**What decides the case, per voxel.**  Two facts from 10.54 and from `docs/FORMAT.md` section 5:
+`color.a` *is* the stored NDF anisotropy, and it predicts how far the stored axis is from the surface.
+Calibrated on the shipped asset against the mesh normals the voxels were built from -- cluster 1 of node
+11, 10693 voxels, each matched to the mesh vertices within 1.6 times the voxel size, 0.99 of them matched
+-- the axis scores a median of 6.4 degrees (p90 19.9) where `color.a` is below 0.30 and 80.0 degrees (p90
+85.4) where it is at or above, while the box face scores 31.6 degrees (p90 62.9) in every bucket.  So the
+byte decides which normal is worth showing, and it is present in the record rather than invented by the
+viewer.  The crossover sits at `NDF_ISOTROPIC` in `common.wgsl`, in the middle of the measured transition.
+That is the entire mechanism: **below 0.30 the record's axis, at or above it the face under the
+fragment** -- and the face is the better normal precisely in the half of the data where the stored one is
+useless, which is what turns the bimodal histogram of 10.54 into one population.  `docs/FORMAT.md`
+section 5.3 records the same rule for a reader of the format.
+
+**How a fragment names its face.**  Two rejected routes first, because both look free.  Deriving the sign
+triple of the provoking corner from `@builtin(vertex_index)` is exact at the vertex stage -- a readout of
+`vindex % 8` over a whole canopy returned only {0, 4}, the two corners whose three incident faces are the
+visible ones -- but a `vec3` varying carrying it reaches the fragment stage interpolated, and an
+interpolated corner sign is meaningless: 10017 distinct colours on a still frame and about half the pixels
+with no component at |1|.  Screen space derivatives of `v.world` mix the two halves of a pixel quad, which
+for a leaf a few pixels wide yields a different plane per quad.  What is left is exact and cheap: the
+voxel's own centre.  `geometry.build_vertex_block` copies it into `uv1.xyz` of all eight corners (the
+compute record's `uv1.xy` and `uv2.x`, because uv slots there are vec2 pairs), so the interpolated value is
+constant across the box rather than a value that has to survive interpolation, and the fragment projects
+`world - center` on the three columns of `Draw.transform` to
+recover the cluster space coordinates of the point it is shading.  A box face is where one of those
+coordinates is at half the edge length and the other two are within it, so **the face is the axis of
+largest magnitude and its sign is that coordinate's sign**.  `pack_voxel_records` mirrors the packing into
+`uv1.xyz` of the compute records.  Nothing is added to the layout and nothing dead is left: the earlier
+`box_corner` varying is gone from `Varyings`, from both fragment entry points and from the compute
+records, and the centre rides in slots a voxel cluster cannot otherwise use because its decoded `uv_sets`
+is empty, which is also what keeps the uv display channels unaffected.
+
+**The same rule on both sides, and what that costs.**  `slab_hit` already returns the axis a ray entered
+through, and entering a slab along an axis means that axis' coordinate is at its limit there -- so the
+rasterizer's argmax and the compute's slab entry agree by construction rather than by mirroring, which is
+why one `NDF_ISOTROPIC` governs both.  `Rec.faces` additionally carries the colours of the three faces a
+footprint's box can be entered through -- the CPU expansion lights exactly -x, -y and +z, and 10.54 showed
+the axis sign carries nothing, so all six are as correct -- and `cs_raster` picks among them per cell by
+the entry axis instead of per footprint in `setup_voxel`.  A full six face expansion was built and
+measured first (24 corners, twelve quads, one flat normal each) and is not what is committed: on the dense
+canopy it widened the dual backend difference and bought no accuracy the centre rule does not already have.
+The three channels that draw a normal are unchanged in meaning: `normal_flip` still turns a mesh normal,
+and `double_sided` still folds one toward the eye, while neither touches a voxel axis (10.54) or a box face
+(whose outward sign is exact and whose flip is already keyed into `Mat.normal_flip.x`).  So the rule moves
+voxels from "a mesh normal" to "a box normal", and the two flag tests were updated rather than relaxed: an
+isotropic (color.a = 0) voxel still ignores both flags, and the degenerate one still shows the face.
+
+**Evidence.**  Node 11 of asset A at 900x700, its mesh cluster 28 against every voxel level, comparing only
+samples both representations cover, raw and folded the way `seam_metrics.angle_stats` reports them:
+
+| level | raw median | inside 20 deg | folded median | folded inside 20 |
+|-------|-----------|---------------|---------------|------------------|
+| 0 (13.6 mm) | 44.0 | 59.1% | 25.6 | 78.6% |
+| 1 | 42.2 | 58.0% | 23.6 | 77.3% |
+| 2 | 35.9 | 62.3% | 20.0 | 76.7% |
+| 3 | 26.1 | 71.8% | 15.1 | 78.8% |
+| 4 | 21.0 | 79.7% | 13.0 | 85.4% |
+| 5 (1.8 mm) | 18.9 | 83.1% | 12.9 | 89.6% |
+
+(The two millimetre labels were written the wrong way round and at the wrong size: the `voxel_size` of
+node 11's six voxel clusters runs 0.0136, 0.0084, 0.0058, 0.0039, 0.0027, 0.0018, so level 0 is the
+coarsest and 13.6 mm, not the finest and 600 mm.  10.58 corrected them; the angles are as measured.)
+
+Against the same build measured at 10.56, the coarsest level goes from 20.7 to 18.9 degrees raw and the
+fraction of pixels more than 90 degrees apart -- the population the degenerate axis produced -- goes from
+0.173 to exactly 0.000 at every level.  Folded medians for `vertex_normal` and `world_normal` stay
+identical, which is the property 10.56 established and this rule had to not break.
+
+Dual backend, the same node and camera: 59 pixels of 10395 differ at LOD0 (0.57%) rising to 612 of 9549
+(6.41%) at LOD5, `world_normal` tracks `vertex_normal` through it (57 at LOD0, 577 at LOD5), foreground
+coverage agrees to within five pixels at every level, and the shares of the three face classes agree to
+0.004 at LOD0 and to 0.007 on the part space cluster the gate measures.  Where the differing pixels are
+says what is left: at LOD0 every one of the 59 lies within one pixel of the colour the other backend
+painted, so the two disagree only about a boundary, and at LOD5 only 149 of the 612 do -- the other 463 are
+cells where a different box won the pixel outright.  That is the failure the compute backend shows against
+*itself*: two renders of this very still frame differ by 2 pixels at LOD0 and 105 at LOD5 (1 to 134
+observed), because coplanar boxes tie on a bit exact `atomicMax` key and the tie resolves by arrival order.
+Quantising that key and breaking ties by record index was built and measured worse (57 differing pixels
+became 143), because the hardware path keeps more than 24 bits, so it is reported as noise here and not
+patched.
+
+**The gate.**  Three new cases and three narrowed ones.
+`test_render_channels.RenderChannelTest.test_a_degenerate_voxel_normal_is_shown_by_its_box_face` is the
+pixel half: a fixture whose `color.a` is 1.0 has to show several distinct normal colours, each within two
+LSB of one of the box's own face colours, and the compute backend shot at the same fixture has to agree on
+the share of pixels each axis owns to within 0.05.  Deleting the `faces_mode` branch fails it with "127 not
+greater than 247", i.e. the box collapses back to one flat colour; deleting the centre packing fails it
+with "127 not equal to 255", i.e. the hardware backend loses the rule while the compute one keeps it.
+`test_render_voxel.VoxelComputeLogicTest.test_the_voxel_center_reaches_both_backends_in_their_own_slots`
+is the same rule without a device, pinning floats 20..22 of an expanded corner and 18..20 of a record, and
+that the centre spills into neither the uv1 lane's own w nor any lane a uv channel could read.
+`test_render_voxel.VoxelMaterialSplitTest.test_real_asset_box_faces_agree_between_backends` is the
+aggregate version on the shipped canopy: coverage XOR, differing fraction, face class shares, plus two
+premises that say the fixture is measuring anything -- the cluster really is mostly degenerate (0.53 of its
+voxels) and the box really shows more than one face (share spread above 0.02).  Three cases had baked "one
+normal per box" into an assertion and now state which half of the crossover they test instead:
+`test_render_channels.RenderChannelTest.test_voxel_cluster_renders_and_matches_mesh` and
+`test_render_voxel.VoxelMaterialSplitTest.test_real_asset_backends_agree_on_all_six_channels` set `color.a`
+to 0, which is the isotropic half of the byte range they already claimed, and
+`test_render_channels.MaterialReadingTest.test_voxel_normal_ignores_the_double_sided_flag` does the same
+because a degenerate voxel would otherwise vary its colour by face and read like a flag response.
+`tests/selftest.py` answers 999
+pass, 0 fail, 0 error, 7 skip in 43.33 s against the 994 at 10.56, inside the 50 s budget.
+
+**Not claimed.**  The 31.6 degree median of a box face against a smooth mesh normal is the geometry of
+drawing a leaf as a box and is not closed here; only the axis half was a shading choice.  The dual backend
+gap is now stated as statistics (6.41% of pixels at LOD5, coverage exact to five) rather than the zero it
+was while one axis per voxel made the two paths agree by being equally wrong, and the parity claim is
+therefore weaker in form: whole faces agreeing, not individual pixels.  Most of the residual is attributed
+above to which box a cell hands to a fragment, and the half of it that is not -- the 463 interior pixels at
+LOD5 -- is not proven to be that rather than a face named differently, only shown to be the same kind of
+cell level disagreement the compute backend produces against itself on one frame.  The crossover is a constant chosen from one asset's measured transition, and a reader
+comparing two assets cannot separate a shifted transition from a different voxel size.  `uv1` carrying the
+centre is a viewer convention riding on a format field, so a third party reader of the same buffer would
+read uv coordinates and get nothing; the format itself is unchanged.
+
+## 10.58 A degenerate axis is lit by the plane it spans, and the box face rule is undone
+
+**The report.**  The user checked dev3 and said the normal colours were still wrong.  10.57 was merged and
+the two representations still did not look alike.  Every number that ruled it in was an average over a
+canopy, and the complaint is about one leaf, so the measurement that decided this one was a screenshot of
+node 11 at a zoom where a voxel is about thirty pixels across, its mesh cluster beside it.  At that size a
+box face is visible for what it is: the leaf comes in as a checkerboard of six flat colours, cyan against
+green against violet, while the same leaf drawn as a mesh is one smooth gradient.  The average angle had
+been 41.8 degrees, which sounds like a rule that half works and is in fact a rule that quantises a field
+into six bins.
+
+**What was measured, and against what.**  Two targets, because they answer different questions.  The first
+is the picture: the mesh cluster rendered at the same camera and the same pixels, compared only where both
+representations cover.  That is the target the complaint is made against and the one a colour can be wrong
+about.  The second is the geometry: for each voxel, the area weighted mean of the mesh normals whose
+triangle centroids fall within two voxel sides -- the sum the builder actually made the axis from, where
+10.54 and 10.57 had been comparing one voxel to its single nearest mesh vertex, which is the wrong target
+because a voxel stands for a patch and not for a point.  Node 11's finest cluster, 37798 voxels, 0.896 of
+them with a triangle within reach and 0.475 at or above the crossover:
+
+| set | n | unsigned median | unsigned inside 20 deg | stored sign against the target |
+|-----|-------|-----------------|------------------------|--------------------------------|
+| isotropic, coherence above 0.95 | 12232 | 1.6 | 99.8% | 34.3% antipodal |
+| isotropic, coherence 0.8 to 0.95 | 2013 | 4.2 | 93.8% | 40.0% antipodal |
+| isotropic, coherence below 0.8 | 5416 | 13.1 | 67.8% | 25.4% antipodal |
+| degenerate | 14190 | 87.0 | 4.7% | -- |
+
+Coherence is the length of that mean as a fraction of the area folded into it, and over the isotropic set
+its median is 0.977 with 0.622 of the voxels above 0.95.  Where it is high the axis agrees with the patch to
+1.6 degrees unsigned -- which says the axis *is* the surface normal, exactly as 10.54 claimed -- while 34.3
+percent of those same voxels carry its antipode and only 0.656 put the axis and the mesh normal on the same
+side of the surface, which reproduces the 0.58 along / 0.36 against of section 5.1 on a target that section
+5.1 never had.  Where the byte is high the coherence is low: a thin sheet folds two sets of opposite normals
+into one sum and they cancel, so the 87.0 degrees a degenerate axis measures there is a comparison against a
+residual, not against a surface.  No rule can be scored against it, which is the reason 10.57's "the face
+scores 31.6 degrees" was never a defence of the face.
+
+**The three candidates, on the picture.**  Node 11, `CENTER (-4.633, 4.503, -2.135)`, halo 0.05, the mesh
+image as the target, signed after the 10.54 fold; `rep 5` is the finest voxel level and `rep 3` the fifth
+coarsest of six:
+
+| rule | level | median | inside 20 deg | over 160 deg | unsigned median | distinct directions |
+|------|-------|--------|---------------|--------------|-----------------|---------------------|
+| box face at 0.21 | 5 | 41.8 | 0.399 | 0.148 | 13.5 | 695 |
+| plane facing the eye | 5 | 28.4 | 0.451 | 0.150 | 10.5 | 729 |
+| box face at 0.21 | 3 | 45.6 | 0.342 | 0.112 | 25.3 | 532 |
+| plane facing the eye | 3 | 35.4 | 0.385 | 0.115 | 20.0 | 594 |
+
+The last column is the one that predicted the screenshot: the face rule reaches its 41.8 degrees by drawing
+six directions where the mesh draws seven hundred, and the plane rule is closer on the average *and* keeps
+the field continuous.  The population over 160 degrees does not move, 0.148 to 0.150: those are the sheets
+seen edge on, where the plane the axis spans is nearly the plane of the screen and any direction in it is
+wrong, and neither rule claims to fix that.
+
+**The crossover, swept.**  `NDF_ISOTROPIC` moves from 10.57's 0.30 to 0.21, because the decile calibration
+above puts the transition between 0.106 and 0.212 with nothing in between, not at 0.30.  The value is not
+what the sweep found to matter -- face at 0.21, 0.30 and 0.40 score 41.8, 41.2 and 41.2 -- and what does
+matter is which rule sits on which side of it: the stored axis everywhere scores 75.1 degrees, the box face
+everywhere 62.0, and the fold that 10.54 added is worth 48.9 raw against 41.8 folded on the same face rule.
+So the crossover is kept because it is where the byte changes meaning, it is set at the measured number, and
+it is not the lever anyone should be pulling.
+
+**The rule.**  Above the crossover a voxel is lit by the member of the plane at right angles to its stored
+axis that faces the eye: `voxel_plane_axis()` in `common.wgsl`, the view direction minus its own projection
+on the axis, negated and normalised.  The axis lies in the surface there, so the plane perpendicular to it
+is the surface, and the only thing the eye can be faced by is a direction inside it.  Two properties make
+it the answer rather than a better score: it is a *direction*, so it carries its own side and the 10.54 turn
+has nothing left to decide -- the branch feeds through that turn anyway, one dot, so the exemption lives in
+one place instead of in the order of two branches; and it moves with the fragment, so a degenerate branch
+draws a gradient instead of one colour.  That second property is what killed both earlier rules.  One
+perpendicular axis per cluster -- the rule 10.57 named and rejected, and the one that had measured twelve
+degrees *better* than the face against the patch average -- paints an entire branch one colour because an
+entire branch shares one stored axis, and the box face paints it in six because a box has six faces.  An
+average angle cannot see a field that does not vary, and this channel is a picture of a field.  The rule is
+undefined only where the eye looks straight down the stored axis, and there the surface is edge on and the
+axis itself is returned, which is as good an answer as any and cannot be reached by accident, the guard
+being a squared length under `1.0e-4` on a unit vector.
+
+**What 10.57 bought is given back.**  The face needed a per fragment payload and the plane needs nothing, so
+the whole route is deleted rather than left behind: `Varyings.box_offset` and its `@location(8)`, the
+assignment from `in.uv1.xyz` in `voxel.wgsl` and the matching zero in `mesh.wgsl`, `voxel.box_offsets()`,
+`geometry.VOXEL_OFFSET_UV_SLOT`, the three component write in `pack_vertices` (it is back to two, because
+the only thing that ever reached a fragment through a uv slot was a uv), the offset injection in
+`_expand_voxel_attributes`, and -- against 10.57 itself -- the copy of the voxel centre into floats 20..22
+of an expanded corner and its mirror into 18..20 of a compute record.  `uv1` means uv coordinates again,
+which is what makes the six channel consistency gate read `mad=0.00 LSB` on it without the mirroring 10.57
+needed to claim the same thing.  Nothing in the layout grew, and nothing dead was left: the only fields
+10.57 added are gone, not deprecated.  `VOXEL_NORMAL_MODE` still names a `"face"` mode that no code reads,
+as it did before 10.57.
+
+**Both backends, one rule.**  The compute path had grown `Rec.faces`, three packed face colours per
+footprint and an entry axis out of `slab_hit` for the face rule; all three are gone and `slab_hit` returns
+its distance alone.  What replaces them is one direction per footprint, taken from the ray through the
+centre of the box: `setup_voxel` rotates that view space centre into world space with the rows of the view
+matrix -- this wgpu build ships no `inverse`, and the rotation is orthonormal, so the transpose is a
+transpose of a `mat3` built from three columns -- and hands the same pair to `shade_fragment()` that the
+hardware path hands per fragment.  The two therefore agree exactly at the footprint centre and differ
+elsewhere by the angular size of the box, which is a fraction of a degree for the voxels a canopy puts on
+screen and tens of degrees for the eight boxes a unit test blows up to fill a frame.  The front and back
+packed colours needed care: a rule that reads the *direction* of the eye cannot be probed by the old trick
+of passing the axis itself as a stand in for its sign, and because the plane rule returns the member of the
+plane facing whichever direction it is given, the front proxy has to be the negated centre ray for the
+degenerate case and the axis for the other.  Getting that backwards is silent and swaps the two colours;
+the sign convention is stated where the proxy is built.
+
+**Evidence.**  Asset D cluster 1, fitted to the frame, 0.73 of its voxels above the crossover, the two
+backends against each other over 5350 shared pixels: `vertex_normal` median 0.0 degrees, p95 1.7, worst
+90.1; `world_normal` median 0.0, p95 1.6.  The worst pixel is a seam between two touching boxes, which is
+the arrival order tie 10.57 measured against the compute backend's own reruns, and the p95 is the number
+the gate reads.  On the blown up unit fixture the same comparison runs against the surface's own swing
+rather than against a constant: the hardware path fans 61.4 degrees across the frame, the two backends
+differ by 12.7 median and 30.2 at p95, and the mean direction of the whole field is 2.66 degrees apart.
+Node 11 at the screenshot above is what the rule was chosen for and is not a gate; the numbers in the table
+are reproducible from `cache/probe/plane.py`, which is scratch and untracked.
+
+**The gate.**  `test_render_channels.RenderChannelTest.test_a_degenerate_voxel_normal_is_shown_by_its_own_plane`
+replaces 10.57's box face case.  The fixture authors +Z and sets the byte to 1.0, so the plane it spans is
+XY and the case asserts three things: no pixel leaves it (the blue channel stays within 0.05 of one half,
+which a box face would break by putting whole regions at 255 and at 0), the direction swings more than
+fifteen degrees from the fifth to the ninety fifth percentile of its azimuth (which one perpendicular axis
+per cluster would break by drawing one colour), and the compute backend's field is within 6 degrees of the
+hardware one in the mean while its per pixel difference stays inside the swing.  Relative gates, because the
+difference between the backends *is* a fraction of the swing and an absolute bound on it would be a bound on
+the camera.  `test_render_voxel.VoxelMaterialSplitTest.test_real_asset_degenerate_normals_agree_between_backends`
+replaces the face class share gate with the angle gate above and moves its own premise from 0.30 to the
+constant the shader uses.  `test_the_voxel_center_reaches_both_backends_in_their_own_slots` is deleted with
+the payload it pinned.  Two comments that had learned to say "box face" about the degenerate case -- the
+isotropic half of `test_voxel_cluster_renders_and_matches_mesh` and the byte zeroing in
+`test_voxel_normal_ignores_the_double_sided_flag` -- now say plane, and both still set the byte to 0 for the
+same reason 10.57 gave: a degenerate voxel varies its colour with the fragment, and a case that reads one
+channel's median would otherwise attribute the variation to the flag it is testing.
+`tests/selftest.py` answers 998 pass, 0 fail, 0 error, 7 skip in 43.54 s against the 999 at 10.57 -- one
+case fewer, the one whose subject was the payload the rule no longer needs -- inside the 50 s budget.
+
+**Not claimed.**  The plane rule does not recover the surface normal, because for a degenerate voxel the
+format does not contain it; it recovers a direction that is *on* the surface, which is what makes the
+channel read as the mesh does, and 0.150 of the pixels still sit over 160 degrees away from the mesh image
+where a sheet is seen edge on.  The crossover is still one asset's measured transition, and the sweep says
+its value barely matters while the rule above it does, which is a weaker claim than 10.57's "the byte
+decides" only in the choice of number.  The compute backend is now provably a centre sample of the hardware
+path rather than a bit exact copy of it for this one case, and the tolerance that states is relative to a
+spread measured on the same frame; a fixture with a different camera would show different numbers, and the
+gate would still be the same statement.  `docs/FORMAT.md` 5.3 was rewritten to say the second normal comes
+from the drawing and not from the data, which is the honest version of what 10.57's 31.6 degrees was
+measuring.
+
+## 10.59 The lattice is a guess about a surface the file already contains, so the surface is asked
+
+**The report.**  The user turned the tree.  10.58 had been accepted on a measurement taken from one camera,
+and the complaint it was meant to close came back as "the moment the view rotates it is wrong again".  That
+is not a detail about the rule, it is a detail about the method: a single fixed pixel comparison cannot see
+a view dependent error, and the ring of cameras is the only thing that can, so every number below is from a
+ring or from the containment oracle, and no number is from one view.  One earlier experiment had also been
+silently invalid, because `renderer.read_shader()` memoises the concatenation of `common.wgsl` into
+`_COMMON_CACHE`; a shader edited on disk and rendered through a live renderer is the old shader unless the
+cache is cleared, which is now done in the probes and is worth knowing before trusting any shader A/B.
+
+**What the ring said about 10.58.**  Node 11 of asset A, six cameras around it, `vertex_normal` compared
+pixel to pixel against the node's own mesh cluster at the same pose.  The plane rule as merged: median
+49.8 degrees, worst pose 60.1, 23.0 degrees of swing between poses, 44.9 after folding opposite directions
+together.  Folding matters because it separates the two ways to be wrong.  Forty five degrees of folded
+error is forty five degrees of *direction* error and no amount of sign fixing reaches it, which is what
+killed the first hypothesis: the disagreement was not the 10.54 turn, and it was not the sign.  Turning
+that hypothesis into a measurement, the voxel camera-facing turn was removed from `common.wgsl` and every
+rule got worse, to between 90 and 130 degrees, because the mesh on screen is already camera facing --
+back faces are culled, so what the mesh channel shows is the front of whatever the eye is looking at and a
+voxel that refuses to turn simply disagrees about which side that is.  `two_sided` defaults to false
+(`materials_gpu.py`), the voxels turn unconditionally, and that asymmetry is correct and stays.
+
+**Where the answer was.**  In the file.  A leaf node records `mesh_cluster_index` beside its voxel ladder,
+so the mesh a voxel cluster was sampled from is one lookup away (`node_mesh_cluster`, `node_voxel_clusters`)
+and the transfer is the ordinary thing a baking pipeline does, which is what Unreal calls normal
+translation.  For each voxel centre the nearest triangle centroid within `MESH_REACH` voxel sides is found,
+its candidates are folded into that triangle's hemisphere so the two faces of a leaf cannot cancel, and the
+mean is the direction.  It arrives with a sign, which no lattice can supply, and that sign is worth having
+for the solid voxels too: 0.40 of them store an axis pointing into the surface, and `signed_axes` flips
+those against the same reference, taking the solid voxels from 9.0 degrees of signed disagreement to 4.6.
+On node 11 the reach answers 0.880 of the voxels and the degenerate ones land 10.8 degrees from the surface
+they lie in, against 22 for the fit at 0.24 coverage, 52 for a box face and 90 for the stored axis.
+
+**What was refused.**  Three plausible refinements, all measured on the ring rather than argued.  Weighting
+the candidate triangles by how perpendicular their normal is to the stored axis -- the constraint the
+lattice has and the mesh does not -- is better per voxel (7.0 degrees against 10.8 on the oracle) and worse
+on screen (35.1 against 34.0), at every falloff exponent tried (0.75, 1, 2, 4 all between 35.3 and 36.4),
+because it prefers the triangles at the edge of the patch.  Widening or narrowing the neighbourhood is
+flat: 31.7 to 34.2, and 2.5 sides answers 0.897 instead of 0.880 while the thin voxels go from 10.8 to 14.9,
+which is the search starting to answer for the leaf behind instead of the leaf this voxel is on, so the
+reach stays at 1.5.  Letting the fitted plane outrank the mesh wherever both exist is 78.3, which is the
+lattice being trusted over the surface, so the transfer goes first.  None of the three is in the code.
+
+**What changed.**  `voxel.surface_planes` takes a `mesh` argument and puts it ahead of the fit; its
+`thin_fallback` default moves from `"axis"` to `"box"`, because the remaining voxels are the ones with no
+mesh beside them and drawing them by a line through their own surface is the 88.1 degree case this clause
+began with.  `geometry.source_surface` finds the node's mesh cluster and brings its centres and normals
+into the voxel cluster's space through the two node transforms, rotating normals by the inverse transpose
+and refusing -- returning `None` -- for a mesh geometry, an absent resource or node, a negative cluster
+index, an empty triangle list or a singular matrix; a mesh it had to decode for this alone is dropped from
+the resource's geometry cache again on the way out.  `GeometryCache.upload` takes the mesh as a third
+argument and folds a fingerprint of it into the cache key's transform bytes rather than adding a third
+element to the tuple, because four existing tests index `_entries` with the `(id, bytes)` pair they build
+themselves.  The CLI controller asks for the surface per item through a six entry LRU keyed by node and
+cluster and swallows any failure into `None`, so a node without a usable mesh uploads exactly as it did
+before.
+
+**The record has no padding to hide a flag in.**  The lane the plane borrows is not free in
+both layouts.  The vertex block writes each uv set into a vec4 slot and only its first two floats,
+so a cluster that ships two uv sets still leaves the third and fourth at zero, and the hardware
+path reads the fourth as its "this voxel has a plane" flag.  The compute record packs uv sets end
+to end with no padding at all, so on a cluster with three or four of them the float the compute
+path was reading as that flag is a texture coordinate: the backend lit those voxels by a uv while
+the hardware path lit them by the stored axis.  It surfaced as 15.4 LSB of mean difference against
+the 12 the CLI silhouette gate allows, and 123 levels on individual pixels of the four uv synthetic
+fixture, and it is invisible on the shipped asset, where every voxel cluster ships one uv set.  The
+flag now lives in ``normal.w``, which the pack leaves zero unless it really wrote a plane and which
+no channel reads; the direction stays in the pairs, so the uv1 comparison between backends says
+what 10.58 said it does.  `test_a_cluster_with_full_uv_lanes_agrees_between_backends` pins both
+halves: the record still carries the asset's own coordinates in the borrowed pairs, and the backends
+draw 0.45 degrees apart over 48213 pixels.  Read the flag out of the uv pair instead and the same
+case is 34.9 degrees apart, which is the number the fixture was chosen to show.
+
+**Evidence.**  Asset A node 11, six poses, hardware path: 49.8 median and 23.0 swing as it stood, 34.0 and
+20.4 with the transfer, worst pose 45.8 against 60.1, folded 31.6 against 44.9.  Compute path 49.8 to 34.3.
+The two backends agree to 0.3 degrees on the transferred channel, which is the point: one signed array
+feeds the expanded boxes and the compute records, so the transfer cannot be applied to one and missed by
+the other.  Asset D node 7, four poses: 25.7 to 16.3 median, backend delta 0.00 at the median.
+
+**The gate.**  `tests/test_render_voxel.py` gains `VoxelMeshTransferTest`, six cases on an authored two
+sided sheet plus the real asset: the two faces do not cancel, a distant triangle does not answer, an empty
+mesh answers nothing, `signed_axes` flips isotropic rows and leaves solid ones alone and never mutates the
+geometry it was given, coverage on the shipped leaf is at least 0.75, and `source_surface` refuses each of
+the conditions above.  Two ring cases join `VoxelMaterialSplitTest`:
+`test_a_mesh_transferred_cluster_still_agrees_between_backends` (median 1.5 degrees, p95 12) and
+`test_the_transfer_pulls_the_voxel_channel_toward_the_mesh_over_a_ring` (median at most 40, at least six
+degrees better than the lattice over the same poses, swing at most 26).  The relative form is deliberate:
+an absolute bound on the swing is a bound on the camera, and the claim is that the new rule is better than
+the old one through a turn, not that either is small.  `test_a_fit_with_no_sheet_falls_back_to_the_frame_axis`
+replaces the case that asserted the old refusal, and 10.58's `..._keeps_its_axis` becomes
+`..._snaps_to_a_frame_axis` with its assertion inverted, which is the rare case of a gate that had to be
+rewritten to say the opposite, and its pose check now compares the magnitudes of the normal's components
+rather than the folded vectors, because the fallback it exercises is deliberately perpendicular to the
+stored axis and folding onto that axis measures which way the camera looked.  The two CLI silhouette gates
+that caught the flag read above pass again after the move (101 cases, 2 skip), and the modules they belong
+to stand on their own: `tests/test_render_voxel.py` 47 cases, `tests/test_render_channels.py` 109 cases.
+`tools/check_ascii.py` clean over 83 files, `tools/check_py310.py` clean over 69, and `tests/selftest.py`
+answers 1015 pass, 0 fail, 0 error, 7 skip.
+
+**Not claimed.**  Thirty four degrees is not agreement; it is a leaf that reads as a leaf from every side
+instead of from one, and the folded floor of 31.6 says most of what is left is direction, not sign.  The
+transfer only exists where a voxel cluster has a mesh cluster recorded beside it, which is true of the
+leaves a person complains about and not of every cluster in every file, and the fallback below it is still
+the frame axis.  `MESH_REACH` is one asset's curve: the coverage gain from 1.5 to 2.5 sides is real and the
+accuracy loss is real and bigger, and no second asset was measured to find out whether that is a property of
+leaf thickness or of this tree.  The sign fix covers isotropic voxels against a mesh reference, which is a
+better answer than the 10.54 fold and not a guarantee about a surface the file does not describe.
+
+## 10.60 The measurement was wrong before the rule was, so the ring got honest and then got wider
+
+**The report.**  The user turned the tree a third time.  Nothing in the picture had changed since 10.59 was
+accepted, which meant either the rule was still wrong or the number quoted for it was, and the second turned
+out to be true first: `tests/test_render_voxel.py::_unit_normals` decoded a normal channel and normalised
+all four lanes of the pixel it was handed, alpha included.  A row of three direction components and a 1.0 is
+at least as long as the direction it encodes, so every vector came out short by a factor between one and
+two, and every angle taken from it was divided by about the same: a pair that really sits at 180 degrees
+read as exactly 90.  The gates written on top of it could not have failed on the worst picture the format
+can produce, and one of them -- the backend parity p95 -- was found to be reading 12.4 degrees the moment
+the lanes were counted properly, where it had been passing at 12.0.
+
+So the ring was rebuilt around four statistics instead of one, and then the rule was re-tested against them.
+What was ruled out, each by a measurement rather than by reasoning:
+
+- **A normal lane transformed by the wrong matrix.**  If the voxel field were the mesh field turned -- an
+  inverse transpose missing, part space against assembly space -- every per pixel statistic would still read
+  as ordinary noise.  Orthogonal Procrustes over the paired directions of the two renders answers that and
+  says 3.0 degrees median across the poses, and turning the field by that much does not help.  The two paths
+  agree about which way the surface faces.
+- **The two representations drawing different ground.**  A silhouette mismatch would make the comparison
+  meaningless and would grow as the camera moved.  Intersection over union of the painted masks is 0.60 to
+  0.76 across the ring, and the voxel box shell is where the difference lives.
+- **The camera facing turn.**  It is load bearing.  Taking it out of the attribute decode moves the median
+  from 15.1 to 17.4 degrees and the swing from 13.1 to 19.7, because 28 percent of the undecoded voxel
+  normals point away from the eye while the mesh's own displayed normals point away 1.5 percent of the time.
+  The asset's mesh is a closed skin, so this is not a display choice hiding a sign error on the mesh side:
+  the voxel sign really is the unreliable one.
+- **Asking the mesh for the solid voxels as well as the degenerate ones.**  The stored axis of a near
+  isotropic distribution is the least meaningful direction the solver can return, and on the shipped leaf
+  60.6 percent of the finest cluster is isotropic.  Measured neighbour to neighbour, transferring every voxel
+  halves the roughness of the field: 52.1 degrees between adjacent voxels becomes 22.8.  Measured on screen
+  it does nothing: 15.1 becomes 15.9 degrees of median error, and the coarse ladder moves the same way.  The
+  anisotropy split therefore stays, and this is the case where the offline oracle and the rendered
+  comparison disagree and the rendered one wins.
+- **Which hemisphere wins, and what each triangle counts for.**  Folding onto the weighted majority instead
+  of the nearest triangle changes nothing, 15.1 against 15.1.  Weighting the average by triangle area helps a
+  little and consistently, 15.1 to 14.6 on the finest ladder and 43.7 to 43.1 on the coarsest, and it is the
+  only one of the candidates that is a principled statement rather than a coin toss: the median triangle of
+  this leaf is 1.7e-6 of a unit square and the largest is seventy times that, so counting triangles equally
+  lets the slivers along a crease outvote the facet a coarse voxel sits on.
+- **Sampling the mesh at the eight corners of each box instead of at its centre.**  The one candidate that
+  measures a real gain on screen: 15.1 to 12.6 degrees, and 43.7 to 39.8 at the coarse end.  Not shipped.  It
+  costs 6.7 times the centre gather, 0.078 s becoming 0.526 s for 23 432 voxels, which is seconds per
+  cluster and tens of seconds for a tree; it abandons the one direction per voxel that makes a flat leaf one
+  colour; and the compute backend's record carries one plane per voxel, so the two voxel paths would part
+  company.  It stays on the table as the known way to buy the last few degrees.
+
+**The ruling.**  Three things change, and the fourth is a record of what will not be claimed.
+
+1. `_unit_normals` decodes the three direction lanes and says in its docstring why the fourth is dropped, so
+   a gate cannot be written on a compressed angle again.  The two helpers in `tests/test_render_channels.py`
+   already sliced to three and are untouched.
+2. `geometry.source_surface` returns `(centres, normals, areas)` for the node's mesh triangles in the voxel
+   cluster's own space, and `voxel.mesh_surfaces` takes the third lane as `tri_area` and weights the fold and
+   the average by it.  The tuple is read by index everywhere, so a caller that still hands over two lanes
+   keeps working and keeps the equal weights it always had; `surface_planes` asks for the third only when it
+   is there.
+3. The ring case `test_the_transfer_pulls_the_voxel_channel_toward_the_mesh_over_a_ring` draws what the app
+   draws -- one cluster per node, the finest of its ladder, not every level stacked in the same frame --
+   over six poses, and asserts four statistics: the median angle (at most 20, measured 14.6), the swing
+   across the poses (at least five degrees better than the same scene without the transfer, measured 7.6,
+   and at most 18, measured 13.6, where the untransferred field swings 26.1), the Procrustes turn (at most
+   12, measured 3.0), and the ratio between the voxel picture's own pixel to pixel roughness and the mesh's
+   (at most 2.2, measured 1.7).  The backend parity gate moves from 12.0 to 14.0 degrees p95, which is the
+   same disagreement read correctly.
+4. The coarse end of a ladder is not claimed to agree and is not a bug in the transfer.  At side 0.0089 the
+   comparison above reads 43.1 degrees median and its texture statistic reads 0.0 -- every box one flat
+   colour, while the mesh's own neighbouring pixels differ by 16.3 degrees.  One direction per voxel cannot
+   describe a surface whose pixels disagree by that much among themselves.  What is wrong there is which
+   level is drawn, and picking a level by projected size is a decision about the draw set that section 9.5
+   and the frozen default rule do not authorise this clause to make.
+
+**Not claimed.**  Fourteen point six degrees is not agreement either; it is a leaf that reads as the same
+leaf from every side, and it is now measured against the mesh's own 16.3 degrees of pixel to pixel
+roughness, which says the residual is decorrelated detail rather than a rule pointing the wrong way -- a
+claim the turn statistic supports and no single view number could have made.  The texture gate tolerates a
+voxel picture 2.2 times as rough as the mesh's while the measured ratio is 1.7, so it is a fence around the
+mosaic, not a promise of a gradient.  The area weight was measured on one leaf of one asset.  The `tri_area`
+lane is optional, so a surface handed over without it is averaged as 10.59 averaged it, and no test yet
+covers a caller that supplies it to a cluster whose triangles are all degenerate.  Nothing here improves a
+node whose ladder has no mesh beside it: for those the source order is still transfer, lattice sheet, frame
+axis, and 145 of the reference asset's 291 nodes default to their coarsest level.
+
+## 10.61 A trust step the shader tests on its own value is a coin toss drawn from the barycentrics
+
+**The report.**  The user looked at dev3 after 10.60 and said the normals were still wrong.  They were, and
+the reason was not in the rule: `surface_planes` had started shipping a fourth component that meant *how much
+this direction can be trusted* -- nothing, the lattice's own, the mesh's -- on the steps 0.0, 0.5 and 1.0, and
+`shade_fragment` read it with `w >= 0.5`.
+
+**What was measured.**  On the hardware backend that component is a *varying*: it is interpolated across the
+triangle, and the barycentric weights are fixed point and do not sum to exactly one.  A constant written to
+all eight corners of a box therefore reaches a fragment as 0.5 plus or minus an ulp, and the comparison
+splits the box.  Scoring the two backends against each other on the transferred cluster of node 7 gave
+14.3 per cent of the covered pixels taking a different branch on the two paths and the disagreement's p95
+going from 10 to 90 degrees -- a pixel on one side of a box face lit by one rule and a pixel on the other by
+the next, which is the confetti the report was about.  The compute backend evaluates the test per record with
+no interpolation at all, so it never splits and never shows the bug.
+
+**The ruling.**  The tests sit between the steps instead of on them: `w < 0.25` for "no lane", `w >= 0.75`
+for "trust the mesh".  A margin cannot be crossed by an ulp of barycentric drift.  `NDF_ISOTROPIC` was
+already placed this way, at 0.21 rather than on any alpha the builder writes, and for the same reason; both
+are now stated in `common.wgsl` where the steps are documented.  Nothing about the *meaning* of the lane
+changed, so no CPU side figure moved.
+
+The second thing this clause fixes is the measurement rather than the rule.  The module's fake material table
+sets `two_sided=False` on every row, and the reference asset's leaf material is literally named
+`TwoSided_Material`; the renderer picks the pipeline per draw from that flag, so a one sided fixture draws the
+mesh with `CullMode.back` and the ring then scores the voxel field against the front half of a surface the
+application never shows.  `tests/test_render_voxel.py` builds `_asset_materials` from the container's own
+material names and copies `double_sided` through, and the ring case uses it.  A one sided table is still the
+right fixture for a material split test, where the point is which of two colours a pixel took.
+
+**Not claimed.**  A margin makes a branch stable; it does not make a lane view independent, which is what
+10.59 and 10.62 are about.  And the boundary is only safe while the steps stay a third of a unit apart: a
+fourth trust level wedged between 0.5 and 1.0 would need the tests moved again, which the shader says in the
+paragraph that carries the numbers.
+
+## 10.62 A leaf is two sheets seven tenths of a voxel apart, so the nearest triangle decides nothing
+
+**The report.**  After 10.61 the user still found the normals wrong, and the standing instruction from the
+second report is the one that matters: a comparison from one view is not evidence, because every wrong rule
+looks right from somewhere.
+
+**What was measured.**  The reference asset's leaf mesh is a *closed solid*: of its 81 931 triangles, 0.434
+have a triangle pointing the opposite way within one voxel side of their own centre and 0.572 within two, and
+the median distance to that antipodal partner is 0.71 sides.  `mesh_surfaces` asked which triangle was
+nearest and took its hemisphere as the voxel's side.  Between two sheets 0.71 sides apart, with the voxel
+centres landing wherever they land, that is a coin toss, and the voxels that lost the toss had been given the
+top trust step -- the step that says *do not turn this toward the eye* -- so the field they made changed as
+the camera moved.  Scoring the pixel classes through the unused tangent channel, the class the mesh had
+settled was the roughest thing in the picture.
+
+Sign coherence, over the voxels the mesh reaches, counted between a voxel and the lattice cell beside it:
+
+| field | touching pairs in opposite hemispheres |
+| --- | --- |
+| the file's own stored axes, solid voxels | 0.029 |
+| those axes signed by the mesh wherever it reaches | 0.065 |
+| those axes signed only where the mesh settles a side | 0.055 |
+| the plane lane, sampled triangle per voxel | 0.258 |
+
+The mesh's side makes a solid voxel's field *less* coherent than the builder's, because two neighbours on one
+leaf are commonly on opposite faces of it.  That is not an argument for keeping the builder's sign: the thing
+to agree with is the mesh as drawn, and a drawn mesh is depth tested, so what shows is whichever face is
+turned toward the eye.
+
+**The ruling.**  Three changes, and each is measured against the ring rather than a single pose.
+
+1. `mesh_surfaces` accumulates the area of its candidates on either side of the sheet it chose and returns
+   the imbalance `|front - back| / mass` as the `mesh_side` evidence lane.  1.0 is a neighbourhood with one
+   face in it, 0.0 the two faces of a leaf in equal measure.
+2. `MESH_SIDE_SETTLED = 0.5` decides who gets `TRUST_MESH`: three quarters of the neighbourhood's area on one
+   face.  Under it the voxel keeps the mesh's *line* -- which triangle it is on is still the best answer to
+   that -- and borrows its *side* from the stored axis, reporting `TRUST_LATTICE`, so the shader turns it
+   exactly as a mesh draw's depth test turns the face.  `signed_axes` is handed that certainty instead of the
+   reach, and flips only the rows the surface actually settled.  On the three finest clusters of node 7 the
+   top step goes from 0.91, 0.98 and 1.00 of thin voxels at a gate of 0.0 to 0.57, 0.37 and 0.18 here.  The
+   rendered picture, six poses:
+
+   | gate | pixels opposite the mesh's own draw | turn that lines the field up |
+   | --- | --- | --- |
+   | 0.0 (nothing settled, i.e. 10.59's behaviour) | 0.139 | 1.4 |
+   | **0.5 (shipped)** | **0.115** | **1.0** |
+   | 0.7 | 0.117 | 1.1 |
+   | 0.9 | 0.122 | 1.2 |
+   | 1.01 (nothing claims the mesh at all) | 0.339 | 12.2 |
+
+   A steeper gate is not a safer gate: it leaves more pixels opposed, because a voxel whose surface did win
+   the neighbourhood is then turned by the eye when it should not be.  Settling *nothing* is the same mistake
+   mirrored, and it is the one that reads as fixed: neighbours agree with neighbours (0.144 of their pairs
+   opposed against the mesh's 0.123, the best number in this table) while the field sits 20, 36, 83, 56, 40
+   and 8 degrees from the mesh at the six poses, swings 75 degrees over a turn, and needs 12 degrees of
+   rotation to line up.  The eye is a perfectly good tie breaker for one frame and a terrible one for the
+   next.
+3. `shared_planes` averages the lane over the lattice, which is the one thing the two representations have in
+   common at this size.  Asking the mesh for a direction copies its *sampling* noise, not its surface: two
+   triangles beside each other on a curved leaf disagree by 34 degrees, while the mesh that draws them shows
+   interpolated vertex normals that change by 14.7 from pixel to its neighbour.  Each voxel takes a Gaussian
+   over the voxels within 1.5 sides whose line is within `acos(0.75)` of 41 degrees of its own, folds each
+   onto its own hemisphere, and realigns to it, so it can move a direction across a surface and never across
+   a side.  Two sweeps.  Field level, thin voxels against their neighbours:
+
+   | passes | roughness | distance from the sampled triangle |
+   | --- | --- | --- |
+   | 0 | 34.0 | 0.0 |
+   | 1 | 23.1 | 7.2 |
+   | **2 (shipped)** | **16.6** | **5.5** |
+   | 3 | 13.3 | 8.9 |
+   | 2 at a 2.5 side window | 12.3 | 8.7 |
+   | 2 at a 1.0 side window | 26.4 | 0.0 |
+
+   Two sweeps at 1.5 sides is where those two columns cross.  A wider window or a third pass buys smoothness
+   with surface, which is blur, and a window of one side has six neighbours, which is not a surface.  Solid
+   voxels are not averaged: folded at their own line, their stored axes already measure 5.6, 8.7 and 15.7
+   degrees between neighbours on the three clusters, against the lane's 34.0 before this.
+
+The ring after all three, one cluster of node 7 against its own mesh over six poses, printed by the test on
+every run: median 8.3 degrees, swing 3.2, 0.236 of pixels over 45, a 1.0 degree turn, and a pixel to pixel
+texture 30.8 against the mesh's 14.7.  The same cluster with nothing asked of the mesh: 48.6, 77.5, 0.501 and
+a 62.3 degree turn.  By pixel class, through the tangent port: the stored axis lights 0.67 of the voxels at
+4.4 degrees median from the mesh, the settled lane 0.84 of the rest at 6.3, and the unsettled lane 46.3 --
+the last being the coin toss cases, which are now turned by the eye the way the mesh's own far face is.
+
+**Not claimed.**  0.206 of the voxel picture's neighbouring pairs are opposed against the mesh's 0.123, and
+the residual is the two sheets themselves: no field that is the same from every side can put one normal on
+both faces of a leaf that is thinner than a voxel.  The gate and the window are tuned on one node's three
+finest clusters of one asset.  The averaging's visible gain is far smaller than its field level gain -- the
+ring's texture goes 31.9 to 30.8 where the field goes 34.0 to 16.6 -- because a box paints one direction
+across every pixel it covers, so most touching pixel pairs are inside a single voxel and the improvement
+shows up between boxes rather than in the median.  The shipped accuracy did move slightly the other way on
+that statistic (median 7.9 to 8.3 degrees), which is the 5.5 degrees of surface the table above is paying
+for; it is kept because the alternative is a lane that carries one triangle's opinion per voxel.  Nothing
+here makes a coarse ladder end agree with its mesh, which remains 10.60's fourth point: 43 degrees and one
+flat colour per box.
+
+

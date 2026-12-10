@@ -1059,6 +1059,7 @@ class ViewerRenderer:
                         node=int(getattr(item, "node", -1)),
                         cluster=int(getattr(item, "cluster", geo.cluster)),
                         axis_normal=1 if geo.is_voxel else 0,
+                        attribute_alpha=1 if geo.is_voxel else 0,
                     )
                 )
                 pending.append(

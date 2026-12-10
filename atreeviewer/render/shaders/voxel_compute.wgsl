@@ -50,7 +50,13 @@
 //     that is a sign test on dot(normal, ray): a one sided material shades once,
 //     a two sided one shades twice, and the pixel picks between the packed
 //     results. This is bit identical to per pixel shading because the sign of that
-//     dot is invariant under the rigid view transform.
+//     dot is invariant under the rigid view transform. One exception: a voxel whose
+//     NDF is degenerate is lit by the direction in the plane at right angles to its
+//     stored axis that faces the eye, and which way the eye is from there is a
+//     question about the ray, so hardware shading answers it per fragment. This
+//     answers it once, for the ray through the footprint centre: the two agree
+//     exactly there and differ elsewhere by the angular size of the box, a fraction
+//     of a degree for the voxels a tree canopy puts on screen.
 //   4 Publish with atomicMax on an inverted depth key, so the nearest voxel wins
 //     without a lock and a cell buffer cleared to zero means "nothing here". That
 //     is what lets the whole cell buffer be reset with encoder.clear_buffer
@@ -58,7 +64,7 @@
 
 struct Voxel {
     center: vec4<f32>,   // xyz cluster space centre, w box edge length
-    normal: vec4<f32>,   // xyz decoded per voxel normal, w unused
+    normal: vec4<f32>,   // xyz decoded per voxel normal, w flags the plane below
     tangent: vec4<f32>,  // xyzw, zero when the asset carries no tangent
     color: vec4<f32>,    // rgba exactly as stored by the decoder
     uv01: vec4<f32>,     // uv0.xy, uv1.xy
@@ -119,16 +125,16 @@ fn slab_reciprocal(d: f32) -> f32 {
 /// One axis of the slab test. ``o`` is the ray origin measured from the box centre
 /// along the axis, ``inv`` the reciprocal of the ray direction along it, ``ext``
 /// the half extent, so the slab is [-ext, ext] and the two crossings are
-/// (-ext - o) * inv and (ext - o) * inv. Widens [t0, t1] in place and returns true
-/// when the intervals stopped overlapping.
+/// (-ext - o) * inv and (ext - o) * inv. Widens [t0, t1] in place, writes this
+/// axis's own crossing and returns true when the intervals stopped overlapping.
 fn slab_axis(o: f32, inv: f32, ext: f32, t0: ptr<function, f32>,
              t1: ptr<function, f32>) -> bool {
     let ei = ext * inv;
     let oi = o * inv;
-    let enter = -(ei + oi);
-    let leave = ei - oi;
-    *t0 = max(*t0, min(enter, leave));
-    *t1 = min(*t1, max(enter, leave));
+    let lo = -(ei + oi);
+    let hi = ei - oi;
+    *t0 = max(*t0, min(lo, hi));
+    *t1 = min(*t1, max(lo, hi));
     return *t0 > *t1;
 }
 
@@ -187,9 +193,13 @@ var<workgroup> Painted: array<u32, VOXELS_PER_GROUP>;
 /// Project, reject and shade one voxel. None of it depends on the pixel: the CPU
 /// box expansion repeats every attribute over the eight corners, so one voxel has
 /// one normal, one tangent, one colour and one map lookup for its whole footprint.
-/// The only quantity that varies across a box is which side a two sided material
-/// lights, and that is a sign test, so the shading runs twice here at most and the
-/// pixel loop below only picks between two packed colours.
+/// What varies across a box is which of those a pixel shows. For an axis lit voxel
+/// it is only the side a two sided material lights, a sign test, so the shading runs
+/// twice here at most and the pixel loop picks between two packed colours. For a
+/// voxel whose distribution is degenerate the lighting direction itself moves with
+/// the ray, so it is taken once, for the centre of the footprint, and the same two
+/// packed colours serve: the direction and its antipode are the only two answers a
+/// pixel can get.
 fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     let view = Frame.view;
     let proj = Frame.proj;
@@ -308,6 +318,16 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     vary.uv1 = v.uv01.zw;
     vary.uv2 = v.uv23.xy;
     vary.uv3 = v.uv23.zw;
+    // The lattice surface plane, in the two uv pairs the pack lends it: uv1 carries x
+    // and y, uv2 carries z, and normal.w carries the flag the hardware path keeps in the
+    // fourth component of its uv1 slot. Same direction, same flag, read the same way:
+    // where the flag is zero nothing below is consulted, so a cluster whose uv lanes are
+    // occupied -- this record packs uv sets end to end, with none of the padding the
+    // vertex layout has -- lights voxels by its stored axis rather than by a texture
+    // coordinate, which is what a 123 level disagreement between the two backends on a
+    // four uv fixture turned out to be.
+    let plane_world = (model * vec4<f32>(vec3<f32>(v.uv01.z, v.uv01.w, v.uv23.x), 0.0)).xyz;
+    vary.voxel_plane = vec4<f32>(plane_world, v.normal.w);
     // Only the material channels read a texel: shade_fragment() samples bc and nm in
     // material_eval() alone, which the group test below selects, so on a vertex channel
     // the samples cannot change the result and their latency is pure cost.
@@ -324,7 +344,27 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     if (dot(normal_world, normal_world) < 1.0e-12) {
         nref = vec3<f32>(0.0, 0.0, 1.0);
     }
-    let nview = mat3x3<f32>(view[0].xyz, view[1].xyz, view[2].xyz) * nref;
+    let nview0 = mat3x3<f32>(view[0].xyz, view[1].xyz, view[2].xyz);
+    let ocx = dot(from_center, axis0);
+    let ocy = dot(from_center, axis1);
+    let ocz = dot(from_center, axis2);
+    // A voxel whose distribution is degenerate is lit by the normal of the sheet its
+    // own voxels lie in, which the pack shipped in the uv pairs above, and the same
+    // helper the hardware fragment stage uses picks it out (NDF_ISOTROPIC in
+    // common.wgsl and section 5.3 of docs/FORMAT.md). Where the fit found no sheet the
+    // stored axis stands, so this backend and that one make the same choice per voxel
+    // rather than per pixel or per ray.
+    //
+    // The rule this replaced took the member of the plane at right angles to the stored
+    // axis that faced the centre ray of the footprint. It agreed with the hardware path
+    // at the footprint centre and nowhere else, because both paths were answering a
+    // question about the camera; the answer here is a property of the geometry, which is
+    // why it survives a rotation unchanged in either backend.
+    var lit = nref;
+    if (draw.axis_normal > 0u) {
+        lit = voxel_surface_normal(vary, nref);
+    }
+    let nview = nview0 * lit;
     // dot(normal, ray) over this footprint: the ray through a pixel is
     // (ndc.x*tan_x, ndc.y*tan_y, -1), so the sign is a linear function of ndc and
     // its range over the rectangle is base +- span. A footprint that keeps one side
@@ -333,14 +373,27 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     // footprint whose normal is nearly edge on to the camera needs both.
     let two_sided = select(Frame.two_sided, draw.two_sided, draw.two_sided > 0u);
     var flip = 0u;
-    // An axis normal is turned toward the eye by shade_fragment() whatever the
-    // material says, so the footprint has to be classified for it too.
-    if (two_sided > 0u || draw.axis_normal > 0u) {
+    // An axis whose side nobody settled is turned toward the eye by shade_fragment() whatever
+    // the material says, and the plane direction of a degenerate voxel is an axis for this
+    // purpose too: the pixel's answer is it or its antipode, whichever the sign of the same dot
+    // puts nearer the eye. So the footprint is classified against whichever of the two lights.
+    // A direction the source mesh settled is not: it keeps its side across a rotation exactly
+    // like the mesh it came from, and only a two sided material turns it.
+    if (two_sided > 0u || (draw.axis_normal > 0u && vary.voxel_plane.w < 0.75)) {
         let gx = nview.x * tan_x;
         let gy = nview.y * tan_y;
-        let base = gx * (f32(x0 + x1 + 1) * ScreenInfo.inv_size.x - 1.0)
-                 + gy * (f32(y0 + y1 + 1) * ScreenInfo.inv_size.y - 1.0)
-                 - nview.z;
+        // The two brackets are the midpoints of the ndc ranges the walk below visits,
+        // and ndc.y runs the other way from the row index: the raster loop builds its
+        // ray with ``1 - (py + 0.5) * 2 / height``, rows counting downward. Written the
+        // x way, the y term is the negation of the value the pixels actually take, so
+        // the bracket sits off by twice gy times that midpoint. It vanished on the
+        // centred fixtures, which is how it survived: on a shipped cluster it misread
+        // the side of every footprint above or below the horizon, and the two backends
+        // then painted antipodal normals on the same leaf. Measured on asset D cluster 1
+        // at its fit camera: 6.6% of covered pixels, every one of them a sign flip.
+        let mid_x = f32(x0 + x1 + 1) * ScreenInfo.inv_size.x - 1.0;
+        let mid_y = 1.0 - f32(y0 + y1 + 1) * ScreenInfo.inv_size.y;
+        let base = gx * mid_x + gy * mid_y - nview.z;
         let span = abs(gx) * f32(x1 - x0) * ScreenInfo.inv_size.x
                  + abs(gy) * f32(y1 - y0) * ScreenInfo.inv_size.y;
         if (base - span > 0.0) {
@@ -351,25 +404,31 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
             flip = 1u;
         }
     }
-    let probe = select(nref, -nref, flip == 2u);
+    // The direction shade_fragment() is asked through. Only the sign of its dot with
+    // the pixel's ray matters, and passing the lighting direction itself makes that dot
+    // exactly +-1, the sign the footprint was classified by: an axis and a fitted sheet
+    // normal are both directions with no meaningful side, so both are settled by the eye.
+    let front_dir = lit;
+    let probe = select(front_dir, -front_dir, flip == 2u);
+    var packed_front = 0u;
+    var packed_back = 0u;
     let front = shade_fragment(vary, Frame, draw, mat, bc, nm, probe);
     if (front.clipped) {
+        // Nothing about the alpha depends on the normal, so if one side clips the
+        // whole footprint does.
         return rec;
     }
-    let packed_front = rgba_pack(finalize(front.color, Frame.srgb_target));
-    var packed_back = packed_front;
+    packed_front = rgba_pack(finalize(front.color, Frame.srgb_target));
+    packed_back = packed_front;
     if (flip == 1u) {
         // The sign genuinely changes inside this footprint, so the other side has to
         // be shaded as well and picked per pixel.
-        let back = shade_fragment(vary, Frame, draw, mat, bc, nm, -nref);
+        let back = shade_fragment(vary, Frame, draw, mat, bc, nm, -front_dir);
         packed_back = rgba_pack(finalize(back.color, Frame.srgb_target));
     }
 
     rec.rect = vec4<f32>(f32(x0), f32(y0), f32(x1), f32(y1));
-    rec.origin = vec4<f32>(
-        dot(from_center, axis0),
-        dot(from_center, axis1),
-        dot(from_center, axis2), 0.0);
+    rec.origin = vec4<f32>(ocx, ocy, ocz, 0.0);
     rec.ax0 = vec4<f32>(axis0, tan_x);
     rec.ax1 = vec4<f32>(axis1, tan_y);
     rec.ax2 = vec4<f32>(axis2, 0.0);
@@ -476,15 +535,15 @@ fn cs_raster(@builtin(global_invocation_id) gid: vec3<u32>,
                 // in units of the view space depth, which keeps the entry test free of a
                 // normalize().
                 let dir = vec3<f32>(ndc.x * r.ax0.w, ndc.y * r.ax1.w, -1.0);
-                let t = slab_hit(origin, dir, axis0, axis1, axis2, ext);
-                if (t < 0.0) {
+                let hit = slab_hit(origin, dir, axis0, axis1, axis2, ext);
+                if (hit < 0.0) {
                     continue;
                 }
                 // The depth is the same clip.z / clip.w the vertex stages divide, so
                 // what lands in the cell is directly comparable with the hardware path
                 // in the shared depth buffer.
-                let cz = dot(proj_z, dir) * t + proj_zw;
-                let cw = dot(proj_w, dir) * t + proj_ww;
+                let cz = dot(proj_z, dir) * hit + proj_zw;
+                let cw = dot(proj_w, dir) * hit + proj_ww;
                 if (cw <= 1.0e-6) {
                     continue;
                 }
