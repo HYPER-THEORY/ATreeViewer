@@ -23,6 +23,7 @@ skip with a reason in that situation.
 from __future__ import annotations
 
 import os
+import re
 import sys
 import time
 import unittest
@@ -1415,28 +1416,104 @@ class VoxelAxisNormalTest(unittest.TestCase):
         # The default is the mesh answer, so a caller that forgets the argument cannot
         # turn a part's own normals around.
         self.assertEqual(int(pack_draw_params(eye).view(np.uint32)[30]), 0)
+        # Still 32 slots: the record is the shader's struct, and a 33rd lane would
+        # outgrow the storage binding's min_binding_size and fail every pipeline.
+        block = pack_draw_params(eye, axis_normal=1)
+        self.assertEqual(block.shape, (32,))
+        # The axis bit alone must not describe the colour lane. Both are set from
+        # ``geo.is_voxel`` at the pack site but say different things, so a caller
+        # that sets one has to get exactly one.
+        self.assertEqual(int(block.view(np.uint32)[31]), 0)
 
-    def test_attribute_alpha_lands_in_the_slot_the_shader_reads(self):
-        """``docs/FORMAT.md`` section 5: a voxel reuses ``color.a`` for the NDF
-        anisotropy, so the material channels' ``alpha_clip`` must not treat that
-        byte as opacity. One ``DrawParams`` word says which of the two it is, and
-        the mesh default has to stay 0 or a part's own vertex alpha stops working.
+    def test_color_a_data_lands_in_the_slot_the_shader_reads(self):
+        """``docs/FORMAT.md`` section 5: a voxel reuses ``color.a`` for attribute data.
+
+        ``shade_fragment`` multiplies the vertex colour into the fragment alpha only
+        when that lane means opacity. With the real material clip of 0.333 in the way,
+        reading the anisotropy byte as alpha discarded 0.30 of every voxel leaf from
+        the material channels while the attribute channels kept it, so the same cluster
+        looked denser on vertex_normal than on world_normal. The two payload codes say
+        which of the two a draw carries, and only the anisotropy one lets the normal
+        decode read the byte at all.
         """
         eye = np.eye(4, dtype=np.float32)
-        for value, want in ((0, 0), (1, 1)):
-            view = pack_draw_params(eye, attribute_alpha=value).view(np.uint32)
+        for value, want in ((0, 0), (1, 1), (2, 2)):
+            view = pack_draw_params(eye, color_a_data=value).view(np.uint32)
             self.assertEqual(int(view[31]), want, str(view[28:32]))
+        # The default is the mesh answer again, so a part's own vertex alpha still clips.
         self.assertEqual(int(pack_draw_params(eye).view(np.uint32)[31]), 0)
-        # The two voxel flags are separate words: one is about the normal's sign,
-        # the other about the alpha byte, and a future asset could carry one
-        # without the other.
-        both = pack_draw_params(eye, axis_normal=1, attribute_alpha=1).view(np.uint32)
-        self.assertEqual((int(both[30]), int(both[31])), (1, 1), str(both[28:32]))
-        one = pack_draw_params(eye, attribute_alpha=1).view(np.uint32)
-        self.assertEqual((int(one[30]), int(one[31])), (0, 1), str(one[28:32]))
+        # The two voxel words are separate: one is about the normal's sign, the other
+        # about what the colour lane holds, and an asset could carry one without the
+        # other.
+        both = pack_draw_params(eye, axis_normal=1, color_a_data=2).view(np.uint32)
+        self.assertEqual((int(both[30]), int(both[31])), (1, 2), str(both[28:32]))
+        one = pack_draw_params(eye, color_a_data=2).view(np.uint32)
+        self.assertEqual((int(one[30]), int(one[31])), (0, 2), str(one[28:32]))
         # Still 32 slots: the record is the shader's struct, and an extra word
         # would be read as the next draw's transform.
-        self.assertEqual(pack_draw_params(eye, axis_normal=1).shape, (32,))
+        self.assertEqual(pack_draw_params(eye, color_a_data=2).shape, (32,))
+
+    def test_the_a_lane_codes_are_the_same_numbers_in_both_languages(self):
+        """``COLOR_A_*`` decides what Python packs and ``A_DATA_*`` what WGSL reads.
+
+        The two are one vocabulary written twice, and the anisotropy reading only
+        reaches the shader where they agree. The knee is the other half of that
+        handshake: ``render.voxel.NDF_ISOTROPIC`` picks the voxels a plane is fitted
+        for and the shader constant of the same name picks the ones that ignore it, so
+        a drift between the pair draws one thing on the CPU and another on the GPU.
+        """
+        from atreeviewer.render.geometry import (
+            COLOR_A_ANISOTROPY,
+            COLOR_A_COVERAGE,
+            COLOR_A_OPACITY,
+        )
+
+        path = os.path.join(
+            os.path.dirname(os.path.abspath(voxel_module.__file__)),
+            "shaders", "common.wgsl",
+        )
+        with open(path, "r") as handle:
+            source = handle.read()
+        found = dict(
+            (name, int(value))
+            for name, value in re.findall(r"const (A_DATA_\w+): u32 = (\d+)u;", source)
+        )
+        self.assertEqual(
+            found,
+            {
+                "A_DATA_OPACITY": COLOR_A_OPACITY,
+                "A_DATA_COVERAGE": COLOR_A_COVERAGE,
+                "A_DATA_ANISOTROPY": COLOR_A_ANISOTROPY,
+            },
+            "a code means a different number to the shader than to Python",
+        )
+        knee = re.search(r"const NDF_ISOTROPIC: f32 = ([\d.eE+-]+);", source)
+        self.assertIsNotNone(knee, "the shader lost the isotropic knee")
+        self.assertEqual(float(knee.group(1)), float(voxel_module.NDF_ISOTROPIC),
+                         "the two backends divide the voxels at different anisotropies")
+
+    @gpu
+    def test_a_voxel_ndf_reaches_the_record_that_shapes_its_normal(self):
+        """Only a builder that wrote a distribution may have an anisotropy byte.
+
+        An asset whose voxel colour lane carries coverage holds the same numbers for a
+        different reason, and reading them as anisotropy would veto a plane the
+        geometry earned. The header bit separates them, so it has to survive the upload
+        and sit on the record the pack reads. The pixels are gated by
+        ``test_render_channels.MaterialReadingTest``.
+        """
+        renderer = _STATE["renderer"]
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        ndf = _fake.brick_voxel_geometry(cluster=12, lod_error=0.12)
+        plain = _fake.brick_voxel_geometry(cluster=13, lod_error=0.12, voxel_ndf=0)
+        # Both stay referenced: an entry only counts as its geometry while the object
+        # behind ``id(geo)`` is still alive.
+        keep = [ndf, plain]
+        self.assertEqual(int(renderer.geometry_cache.upload(ndf, ident).voxel_ndf), 1,
+                         "the distribution bit was dropped on the way to the GPU")
+        self.assertEqual(int(renderer.geometry_cache.upload(plain, ident).voxel_ndf), 0,
+                         "a coverage asset arrived as if it stored a distribution")
+        del keep
 
 
 class VoxelSurfacePlaneTest(unittest.TestCase):

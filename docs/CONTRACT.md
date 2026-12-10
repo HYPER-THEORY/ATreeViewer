@@ -3804,7 +3804,7 @@ foreground pixel of all twelve voxel images, mean absolute RGB difference 0.0 an
 **The gate.**  Two cases, one per half of the rule.  `test_render_voxel.VoxelAxisNormalTest` pins
 the word: `pack_draw_params(..., axis_normal=1)` sets slot 30 and defaults to
 0 so a caller that forgets the argument cannot turn a part's own normals around.  Slot 31 was padding
-here and is `attribute_alpha` since 10.56, so this case also checks that the two flags stay separate
+here and is `color_a_data` since 10.63, so this case also checks that the two flags stay separate
 words.
 `test_render_channels.MaterialReadingTest.test_voxel_normal_ignores_the_double_sided_flag` pins the
 pixels: a fixture whose stored normal points away from the eye reads as -Z on a mesh with a single
@@ -4005,13 +4005,14 @@ really is the surface normal (mean absolute dot 0.9865 for the records below 0.1
 the degenerate case whose axis lies in the surface plane (0.0764 above 0.85).  Clipping on that byte
 removes the trustworthy normals first and keeps the useless ones.
 
-**The rule.**  A voxel draw says so through `DrawParams.attribute_alpha`, and `shade_fragment()` leaves
-vertex alpha at 1.0 for it.  A mesh keeps reading `color.a` as opacity, because that is what the material
+**The rule.**  A voxel draw says so through `DrawParams.color_a_data` -- a flag called
+`attribute_alpha` when this section was written, one of three codes since 10.63 -- and
+`shade_fragment()` leaves vertex alpha at 1.0 for it.  A mesh keeps reading `color.a` as opacity, because that is what the material
 editor's opacity and `alpha_clip` are for and the control row in the gate is what keeps it that way.  The
 flag rides in slot 31, which was padding; `axis_normal` stays in slot 30 and the two are separate words
 because they describe different bytes and a future asset could carry one without the other.
 
-**Evidence.**  Same asset, same node, same camera, only `attribute_alpha` changed.  `world_normal` voxel
+**Evidence.**  Same asset, same node, same camera, only that lane's value changed.  `world_normal` voxel
 coverage 5765 to 9552 pixels, which is exactly the `vertex_normal` coverage, so the channel difference is
 gone.  Median angle 89.5 to 37.2 degrees, inside 20 degrees 2.3 to 46.4 percent.  The folded statistic for
 `world_normal` becomes identical to `vertex_normal`'s to the tenth of a degree -- median 32.8, p90 89.6,
@@ -4021,13 +4022,13 @@ defects.  `tests/selftest.py` answers 996 pass, 0 fail, 0 error, 7 skip in 41.95
 branch had, inside the 50 s budget.
 
 **The gate.**  Two cases, one per half, split the way 10.54 splits its own.
-`test_render_voxel.VoxelAxisNormalTest.test_attribute_alpha_lands_in_the_slot_the_shader_reads` pins the
+`test_render_voxel.VoxelAxisNormalTest.test_color_a_data_lands_in_the_slot_the_shader_reads` pins the
 ABI: slot 31 tracks the argument, defaults to 0, stays separate from slot 30, and the record stays 32
 words.  `test_render_channels.MaterialReadingTest.test_voxel_anisotropy_byte_is_not_opacity` pins the
 pixels and carries the control: a voxel fixture whose color.a is 0.05 still paints `world_normal`, while a
-mesh fixture whose color.a is 0.05 paints nothing.  Setting the pack site back to `attribute_alpha=0`
-fails the pixel case with "the anisotropy byte was used as opacity" and leaves the slot case green;
-deleting the `attribute_alpha` test from the shader's `select` altogether fails the mesh control instead.
+mesh fixture whose color.a is 0.05 paints nothing.  Setting the pack site back to a lane that means
+opacity fails the pixel case with "the anisotropy byte was used as opacity" and leaves the slot case
+green; deleting the lane test from the shader's `select` altogether fails the mesh control instead.
 
 **Not claimed.**  The folded 32.8 degree median is not closed and most of it is not a viewer defect.  It
 is the two facts 10.54 recorded, now measured honestly instead of averaged away.  About 0.40 of the
@@ -4036,9 +4037,9 @@ stem's direction and reads close to 90 degrees from the mesh's radial normals; c
 per-face normal, and the boxes do not have one -- eight vertices share a single normal, and
 `voxel_compute.wgsl:46-50` states as design that a footprint is shaded from one normal and one colour.
 The rest is that `vertex_normal` shows a voxel axis turned toward the eye while a mesh shows its stored
-normal untouched, so a back-facing part is 180 degrees away by construction.  Also not claimed:
-`attribute_alpha` is set from `geo.is_voxel` rather than from anything the header says about the color
-stream, for the four layer reason 10.54 already records about `voxel_ndf`.
+normal untouched, so a back-facing part is 180 degrees away by construction.  Also not claimed there:
+`attribute_alpha` was set from `geo.is_voxel` rather than from anything the header says about the color
+stream, for the four layer reason 10.54 already records about `voxel_ndf`.  10.63 read the header.
 
 ## 10.57 A degenerate axis is shown by the face of the box that stands for it
 
@@ -4637,5 +4638,77 @@ that statistic (median 7.9 to 8.3 degrees), which is the 5.5 degrees of surface 
 for; it is kept because the alternative is a lane that carries one triangle's opinion per voxel.  Nothing
 here makes a coarse ladder end agree with its mesh, which remains 10.60's fourth point: 43 degrees and one
 flat colour per box.
+
+## 10.63 The header says what a voxel's colour A lane means, so one byte stops being read two ways
+
+**The report.**  10.56 stopped a voxel's `color.a` acting like opacity and named its own loose end in the
+"Not claimed": the flag "is set from `geo.is_voxel` rather than from anything the header says about the color
+stream".  The asset does say, at offset 108 of its header, and no reader in the viewer had ever asked.
+
+**What the format says.**  `voxel_ndf` is a builder switch.  `core/container.py` has always parsed it
+(`("voxel_ndf", "<u4")`, offset 108) and put it on the header object, and nothing downstream consumed it.
+Set, the builder overwrites each voxel's interpolated mesh normal with the leftover eigenvector of
+`SGGX::fitIsotropic` and spends the colour A byte on that distribution's anisotropy, which is
+`docs/FORMAT.md` 5.1 and 5.3.  Clear, the voxel keeps the mesh's own interpolated normal and the byte holds
+the fraction of the cell the bricks cover.  The two meanings run opposite ways: a low anisotropy is the
+isotropic case, where the stored axis already is the surface normal and a fitted plane has nothing to add,
+while a low coverage is an almost empty cell of a surface whose normal is already right.  Read from the four
+shipped files just now, the field is 1 in A, B, C and D, which is what section 5.1 claims of every shipped
+asset and what makes this a correctness change rather than a change of look.
+
+**The rule.**  Slot 31 of `DrawParams` carries a three value code instead of a flag: `COLOR_A_OPACITY`,
+`COLOR_A_COVERAGE` and `COLOR_A_ANISOTROPY` in `render/geometry.py`, mirrored by `A_DATA_OPACITY`,
+`A_DATA_COVERAGE` and `A_DATA_ANISOTROPY` in `shaders/common.wgsl`.  The bit travels the four layers the
+report named: `header.voxel_ndf` into `Geometry.voxel_ndf` at decode, that into `GpuGeometry.voxel_ndf` at
+upload, and the draw takes ANISOTROPY for a voxel whose asset set it, COVERAGE for a voxel whose asset did
+not, and OPACITY for a mesh, whose lane is the imported vertex alpha.  `atreeviewer/cli/_fallback.py` reads
+offset 108 in its own header parse, so the CLI's minimal reader says the same thing about the same file as
+the core one does.  Two readers change with the code.  `shade_fragment()` multiplies the lane into the
+fragment alpha only under OPACITY, which is 10.56's rule written exactly rather than guessed from the
+geometry kind.  `voxel_surface_normal()` tests the isotropic knee only under ANISOTROPY, so a coverage byte
+can no longer veto a plane the geometry earned; the plane lane's own trust step still decides everywhere,
+which is why nothing here moves a shipped pixel.  A 33rd record lane was not on the table for the reason
+10.56 gives: the struct is 32 words and the storage binding's `min_binding_size` is 128 bytes.
+
+**What was dropped to get here.**  This arrived as one of four competing fixes for one report, and the fix
+did not survive the comparison.  The branch read the byte as a tangent band: at `color.a >= 0.85` the axis
+lies in the surface rather than across it, so the normal is the member of that plane that faces the eye,
+`normalize(eye - axis * dot(axis, eye))`, and the block needed an eighth parameter to `shade_fragment()`
+because the compute path's probe already carries the facing turn.  Its own measurements of the asset were
+right -- a 19 voxel bark run whose displayed directions moved 26.2 degrees from the run's axis to 79.2, and
+668012 voxels of ground truth error falling from 28.4 to 23.3 degrees -- and the band's existence is
+`docs/FORMAT.md` 5.1's, not an invention.  What it could not beat was the transfer 10.57 to 10.62 put in its
+place: a direction chosen from the eye is 25 degrees from the mesh at best and swings 19 degrees over a
+turn, where the ring test now prints 8.3 and 3.2 for the same cluster.  So the band, the threshold constant
+and the extra parameter stay out; the plumbing that made the band honest about a coverage asset lands.
+
+**Evidence.**  Nothing moved on the shipped path, which is the point of reading the bit.  The acceptance run
+draws 60 shots with 0 failed, 0 blocked and 0 checks failed, compares its five archived baselines with 0
+drifted, and takes 51.7 s of its 55 s ceiling.  `tests/selftest.py` answers 1021 pass, 0 fail, 0 error, 0
+skip, recorded at 48.46 s against the 50 s guard of 10.8 with the load witness at 1.70x and 1.82x and repeats
+at 50.5 to 53.6 s on the same loaded machine: the cases 10.57 to 10.62 added left the delivered tier about a
+second short of its ceiling, and the three cases here are one pack check, one source read and one upload.
+The four shipped headers were read with `struct.unpack_from("<I", header, 108)` rather than through the
+viewer, so the claim that all four set the bit does not rest on the code that now reads it.
+
+**The gate.**  `test_render_voxel.VoxelAxisNormalTest.test_color_a_data_lands_in_the_slot_the_shader_reads`
+packs all three codes, checks the mesh default and checks that setting `axis_normal` alone leaves the lane
+at 0.  `test_the_a_lane_codes_are_the_same_numbers_in_both_languages` reads `common.wgsl` and requires each
+`A_DATA_*` to equal its `COLOR_A_*` and the shader's `NDF_ISOTROPIC` to equal `render.voxel.NDF_ISOTROPIC`,
+because the two halves of that pair are the same decision made on the CPU and on the GPU.
+`test_a_voxel_ndf_reaches_the_record_that_shapes_its_normal` uploads one fixture twice, bit set and bit
+clear, and reads the value back off the records the pack uses.  10.56's pixel case,
+`test_render_channels.MaterialReadingTest.test_voxel_anisotropy_byte_is_not_opacity`, is unchanged and still
+green, which is the point: the lane means the same thing for a shipped asset as it did before this section.
+
+**Not claimed.**  Three things.  `axis_normal` is still set from `geo.is_voxel` rather than from the bit,
+for the four layer reason 10.54 records, so an asset that cleared `voxel_ndf` is still drawn as a field of
+axes -- and now gets the mesh transfer's plane for them, which is the right answer for normals the builder
+took from the mesh anyway, but for the wrong half of the rule.  The Python gather is not gated by the bit
+either: `voxel.surface_planes` and `voxel.signed_axes` still choose the voxels they work on with the same
+0.21 byte band, so a coverage asset pays for a neighbourhood fit it does not need and hands `signed_axes` a
+row set chosen for the wrong reason.  And no shipped asset clears the bit, so the coverage branch is pinned
+by the packing and upload cases rather than by pixels; the first builder run that turns the switch off will
+be the evidence that the two branches really do draw differently.
 
 

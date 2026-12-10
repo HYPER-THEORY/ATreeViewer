@@ -102,6 +102,15 @@ class Geometry:
     maps every voxel, in the same order as ``positions``, back to the row of
     ``brick_counts`` that owns it. Together they let a renderer group voxels by
     brick without re-decoding the packed occupancy masks.
+
+    ``voxel_ndf`` repeats the asset header field of the same name, and says what
+    a voxel's colour A lane holds: the normal distribution's anisotropy when it
+    is 1, the cell coverage when it is 0. The lane is a payload either way, so
+    this is not about opacity; it decides what a *low* value means, which under
+    the anisotropy reading is an isotropic distribution whose stored axis really
+    is the surface normal, and under the coverage reading is simply a partly
+    empty cell. Mesh records leave it at 0 because their A lane is the imported
+    vertex alpha.
     """
 
     cluster: int
@@ -127,6 +136,7 @@ class Geometry:
     voxel_brick_index: np.ndarray = field(
         default_factory=lambda: np.zeros(0, dtype=np.int64)
     )
+    voxel_ndf: int = 0
 
     @property
     def vertex_count(self):

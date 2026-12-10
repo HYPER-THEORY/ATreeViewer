@@ -282,9 +282,11 @@ sees -- the records below 0.10 average 0.9865 absolute dot with the surface and 
 So a reader that treats the byte as opacity discards most of the visible surface in every material
 channel, and discards the voxels whose normal is right first. `world_normal` and `base_color` are
 material channels and `vertex_normal` is not, which is why the two normal channels can disagree with
-each other over one asset. The viewer therefore marks a voxel draw with `attribute_alpha` in
-`DrawParams` and keeps vertex alpha at 1.0 for it; the material editor's opacity still applies, because
-that is the channel the rule points at. See `docs/CONTRACT.md` 10.56.
+each other over one asset. The viewer therefore says in `DrawParams.color_a_data` which of the two a
+draw's lane is -- `A_DATA_COVERAGE` when the header's `voxel_ndf` is 0, `A_DATA_ANISOTROPY` when it is
+1, `A_DATA_OPACITY` for a mesh -- and keeps vertex alpha at 1.0 for a voxel; the material editor's
+opacity still applies, because that is the channel the rule points at. See `docs/CONTRACT.md` 10.56
+and 10.63.
 
 ### 5.3 The anisotropy byte picks which normal a voxel carries
 

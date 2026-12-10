@@ -46,6 +46,9 @@ from . import channels as channels_module
 from . import debug_overlay as debug_overlay_module
 from .device import srgb_target_is_linearizing
 from .geometry import (
+    COLOR_A_ANISOTROPY,
+    COLOR_A_COVERAGE,
+    COLOR_A_OPACITY,
     DRAW_PARAMS_SIZE,
     FRAME_UNIFORM_SIZE,
     GeometryCache,
@@ -1059,7 +1062,11 @@ class ViewerRenderer:
                         node=int(getattr(item, "node", -1)),
                         cluster=int(getattr(item, "cluster", geo.cluster)),
                         axis_normal=1 if geo.is_voxel else 0,
-                        attribute_alpha=1 if geo.is_voxel else 0,
+                        color_a_data=(
+                            COLOR_A_ANISOTROPY if (geo.is_voxel and geo.voxel_ndf)
+                            else COLOR_A_COVERAGE if geo.is_voxel
+                            else COLOR_A_OPACITY
+                        ),
                     )
                 )
                 pending.append(

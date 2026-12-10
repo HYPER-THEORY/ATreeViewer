@@ -316,6 +316,7 @@ class FallbackGeometry(object):
         self.uv_sets = list(kwargs.get("uv_sets", []))
         self.element_material = kwargs.get("element_material", np.zeros(0, dtype=np.uint32))
         self.voxel_size = float(kwargs.get("voxel_size", 0.0))
+        self.voxel_ndf = int(bool(kwargs.get("voxel_ndf", 0)))
         self.bounds = kwargs.get("bounds", np.zeros((2, 3), dtype=np.float32))
 
     def vertex_count(self) -> int:
@@ -373,6 +374,12 @@ class FallbackResource(object):
         self.voxel_materials_mask = int(voxel_mask)
         self.builder_version = _decode_cstring(header[32:96])
         self.num_rays = struct.unpack_from("<I", header, 96)[0]
+        # The builder's distribution switch. The core reader has always parsed it and
+        # the voxel normal rules are the first thing to ask what it says: a cluster
+        # whose asset left it clear stores coverage in the colour A lane, not the
+        # anisotropy, and a reader that assumed the distribution would veto a plane
+        # the geometry earned on the strength of a byte that means something else.
+        self.voxel_ndf = int(struct.unpack_from("<I", header, 108)[0]) != 0
         self.normal_bits = struct.unpack_from("<I", header, 124)[0]
         self.uv_bits = struct.unpack_from("<I", header, 128)[0]
         self.num_tex_coords = int(struct.unpack_from("<I", header, 132)[0])
@@ -700,6 +707,7 @@ class FallbackResource(object):
                 space=self.cluster_space(cluster),
                 lod_error=lod,
                 voxel_size=lod,
+                voxel_ndf=1 if self.voxel_ndf else 0,
                 bounds=np.zeros((2, 3), dtype=np.float32),
             )
         mask = (bitreverse32(bricks["voxel_mask"][:, 0]) << np.uint64(32)) | bitreverse32(
@@ -762,6 +770,7 @@ class FallbackResource(object):
             # from what render/geometry.py validates.
             element_material=per_brick.astype(np.uint32),
             voxel_size=lod,
+            voxel_ndf=1 if self.voxel_ndf else 0,
             bounds=bounds,
             block_max=block_max,
             **attrs,

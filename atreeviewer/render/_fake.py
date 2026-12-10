@@ -64,6 +64,7 @@ class FakeGeometry:
     voxel_brick_index: np.ndarray = field(
         default_factory=lambda: np.zeros(0, dtype=np.int64)
     )
+    voxel_ndf: int = 0
 
     @property
     def vertex_count(self):
@@ -346,6 +347,7 @@ def brick_voxel_geometry(
     lod_error: float = 0.1,
     bricks: Optional[List[Any]] = None,
     space: str = "part",
+    voxel_ndf: int = 1,
 ) -> FakeGeometry:
     """A voxel cluster built from explicit bricks.
 
@@ -364,6 +366,11 @@ def brick_voxel_geometry(
     ``space`` selects the transform rule: ``"assembly"`` stands in for a BVH voxel proxy
     that is already in world coordinates, ``"part"`` for geometry the node transform
     places.
+
+    ``voxel_ndf`` is the asset header field, and it defaults to 1 because every shipped
+    asset sets it: the colour A lane of these records then means the NDF anisotropy,
+    which is what a draw has to say for the voxel normal rules to read it. Pass 0 for a
+    builder that stored coverage there instead.
     """
     bricks = bricks if bricks is not None else DEFAULT_BRICKS
     error = float(lod_error)
@@ -406,6 +413,7 @@ def brick_voxel_geometry(
         bounds=_bounds_of(positions),
         brick_counts=np.asarray(brick_counts, np.int32),
         voxel_brick_index=np.asarray(voxel_brick_index, np.int64),
+        voxel_ndf=int(voxel_ndf),
     )
 
 

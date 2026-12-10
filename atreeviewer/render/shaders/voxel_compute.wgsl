@@ -362,7 +362,7 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     // why it survives a rotation unchanged in either backend.
     var lit = nref;
     if (draw.axis_normal > 0u) {
-        lit = voxel_surface_normal(vary, nref);
+        lit = voxel_surface_normal(vary, nref, draw.color_a_data == A_DATA_ANISOTROPY);
     }
     let nview = nview0 * lit;
     // dot(normal, ray) over this footprint: the ray through a pixel is

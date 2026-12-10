@@ -51,6 +51,11 @@ struct FrameUniform {
     pad2: f32,
 };
 
+/// One draw record, exactly 32 scalar lanes / 128 bytes, packed by
+/// ``geometry.pack_draw_params``. The last lane, ``color_a_data``, used to be
+/// padding: a 33rd field makes the struct 144 bytes, which no longer fits the
+/// ``min_binding_size`` of the storage binding and every mesh pipeline fails to
+/// compile. Drop a named field before adding one.
 struct DrawParams {
     transform: mat4x4<f32>,  // object -> world, column major as uploaded by numpy .T
     color: vec4<f32>,        // material constant color fallback (display space)
@@ -65,8 +70,19 @@ struct DrawParams {
     node: i32,
     cluster: i32,
     axis_normal: u32,        // 1 when the vertex normal is an axis, not a direction
-    attribute_alpha: u32,    // 1 when color.a holds attribute data, not opacity
+    color_a_data: u32,       // what v.color.a holds, see A_DATA_* below
 };
+
+/// What a record's vertex colour A lane holds. Only ``A_DATA_OPACITY`` is an
+/// opacity; the other two are payloads the builder spent on something else, so
+/// they must never reach the fragment alpha. ``A_DATA_ANISOTROPY`` says the lane
+/// carries the normal distribution function's anisotropy, which is the only
+/// in-record evidence a low value gives about the stored normal, so the decode
+/// below reads it only for such a draw. Mirrors ``COLOR_A_*`` in
+/// ``render/geometry.py`` lane for lane.
+const A_DATA_OPACITY: u32 = 0u;
+const A_DATA_COVERAGE: u32 = 1u;
+const A_DATA_ANISOTROPY: u32 = 2u;
 
 /// One material row, 256 bytes, sixteen vec4 lanes.
 ///
@@ -635,8 +651,12 @@ const NDF_ISOTROPIC: f32 = 0.21;
 /// the box a pixel fell, which showed as 14.3 per cent of the pixels taking a different branch
 /// per backend and the hardware/compute disagreement rising from 10 to 90 degrees. A comparison
 /// with margin cannot be crossed by that jitter. NDF_ISOTROPIC above is placed the same way.
-fn voxel_surface_normal(v: Varyings, fallback: vec3<f32>) -> vec3<f32> {
-    if (v.color.a < NDF_ISOTROPIC || v.voxel_plane.w < 0.25) {
+///
+/// The byte test is made only for a draw whose A lane carries the anisotropy. An asset built
+/// with ``voxel_ndf`` off spends the same byte on coverage, where a low value means an empty
+/// part of the cell and says nothing at all about the stored normal.
+fn voxel_surface_normal(v: Varyings, fallback: vec3<f32>, anisotropy: bool) -> vec3<f32> {
+    if ((anisotropy && v.color.a < NDF_ISOTROPIC) || v.voxel_plane.w < 0.25) {
         return fallback;
     }
     let p = v.voxel_plane.xyz;
@@ -653,14 +673,15 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     let megaplant = model == MODEL_LEAVES || model == MODEL_TRUNK;
     let material_channel = is_material_channel(frame.channel);
 
-    // A mesh's color.a is opacity. A voxel's is the NDF anisotropy byte, whose
-    // median over the shipped assets is 0.329 against a default alpha_clip of
-    // 0.333, so reading it here discarded half of every voxel surface in the
-    // material channels -- and discarded the trustworthy normals first, a low
+    // A mesh's color.a is opacity. A voxel's is whatever the builder spent the byte
+    // on, the NDF anisotropy where the asset set voxel_ndf and coverage where it did
+    // not; either way its median over the shipped assets is 0.329 against a default
+    // alpha_clip of 0.333, so reading it here discarded half of every voxel surface
+    // in the material channels -- and discarded the trustworthy normals first, a low
     // anisotropy being the case where the stored axis is the surface normal.
     // See docs/FORMAT.md section 5.2.
     let vertex_alpha = select(
-        1.0, v.color.a, draw.has_color > 0u && draw.attribute_alpha == 0u
+        1.0, v.color.a, draw.has_color > 0u && draw.color_a_data == A_DATA_OPACITY
     );
     let map_alpha = select(1.0, bc_sample.a, mat_has_base_color_map(mat) > 0u);
     var alpha = vertex_alpha * mat.base_color.a;
@@ -706,7 +727,7 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     // nothing until something settles it. Where the two faces of a leaf tie, nothing was settled.
     let settled = v.voxel_plane.w >= 0.75;
     if (axis) {
-        let surface = voxel_surface_normal(v, normal);
+        let surface = voxel_surface_normal(v, normal, draw.color_a_data == A_DATA_ANISOTROPY);
         normal = surface;
         shading_normal = surface;
     }
