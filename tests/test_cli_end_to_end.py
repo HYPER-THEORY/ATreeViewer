@@ -1009,10 +1009,30 @@ class SyntheticSessionTest(CliSessionCase):
         self.assertGreater(len(multi), 1, "node 2 must carry several levels")
         moved = self.ok("pick 0", "explicit index pick")
         self.assertEqual(moved["cluster"], multi[0]["cluster"])
+        self.assertEqual(moved["node"], 2, "a lone argument is the reference, not a node")
         self.assertTrue(moved["changed"], "coarser than the default is a real change")
         kept = self.ok("pick", "bare pick keeps the stored choice")
         self.assertEqual(kept["cluster"], multi[0]["cluster"])
         self.assertFalse(kept["changed"])
+        # Section 6 spells the verb ``pick <representation-label-or-index>``, so a lone argument
+        # is the reference and the node is the selection -- reading it as a node would make the
+        # line above act on node 0 while answering for node 2.  The two argument form is the
+        # extension that names the node first: it adds that row to the selection, the cursor
+        # follows it, and the level each node holds stays that node's own.
+        other = self.ok("pick 4 0", "node first pick")
+        self.assertEqual(other["node"], 4, other)
+        fourth = self.ok("representations 4", "representations")["items"]
+        self.assertEqual(other["cluster"], fourth[0]["cluster"], other)
+        self.assertEqual(other["selected"], [2, 4], "the pick dropped the row it started from")
+        cursor = self.ok("pick", "a bare pick follows the node the last line named")
+        self.assertEqual(cursor["node"], 4, cursor)
+        self.assertFalse(cursor["changed"], "node 4 lost the level the node first line chose")
+        second = self.ok("pick 2 1", "the node first form reaches the other row")
+        self.assertEqual(second["node"], 2, second)
+        self.assertEqual(second["cluster"], multi[1]["cluster"], second)
+        self.assertEqual(second["selected"], [2, 4], second)
+        still = self.ok("pick 4 0", "node 4 holds its own choice")
+        self.assertFalse(still["changed"], "a pick on node 2 moved node 4's stored level")
 
 
 class NodeDrawSetTest(CliSessionCase):
@@ -1811,6 +1831,58 @@ class PixelEvidenceTest(unittest.TestCase):
         self.assertEqual(self.controller.backends()["renderer"], "wgpu")
         self.assertEqual(self.controller.resource_backend, "core")
 
+    def test_the_uploaded_bytes_are_the_geometry_own_total(self):
+        """The device total is read off dev2's ``byte_size``, not rebuilt from a stride.
+
+        ``vertex_bytes`` used to be the whole account, and it was ``vertex_count * 128``: a
+        number the CLI invented.  A voxel cluster also creates the record buffer the compute
+        backend reads -- ``voxel_count * VOXEL_RECORD_SIZE`` -- so the published total left the
+        device's own tally short by every voxel in the frame.  This draws one voxel representation
+        on a session of its own, so the geometry cache it reads back holds exactly that frame.
+        """
+        from atreeviewer.cli.controller import HeadlessController
+        from atreeviewer.render import geometry as geometry_module
+
+        controller = HeadlessController()
+        try:
+            controller.load(synthetic())
+            controller.set_selection([2])
+            controller.draw_nodes([2])
+            voxel = [row for row in controller.representations(2) if row["kind"] == "voxel"]
+            self.assertTrue(voxel, "the fixture offers no voxel representation to upload")
+            controller.choose(2, voxel[0]["index"])
+            controller.set_voxel_backend("compute")
+            controller.drive_camera("fit", [])
+            frame = controller.render(64, 64, png("uploaded_bytes.png"))
+            self.assertEqual(frame["backend"], "wgpu", "the frame was not drawn on the device")
+            metrics = controller.describe()["metrics"]
+            entries = list(controller.renderer.geometry_cache._entries.values())
+            self.assertEqual(len(entries), 1, "the frame uploaded %d geometries, expected one" % len(entries))
+            entry = entries[0]
+            self.assertEqual(entry.kind, "voxel", "the picked representation did not reach the device")
+            self.assertGreater(entry.voxel_count, 0, "a voxel geometry with no voxels proves nothing")
+            stride = int(geometry_module.VERTEX_STRIDE)
+            record = int(geometry_module.VOXEL_RECORD_SIZE)
+            self.assertEqual(metrics["device_bytes_uploaded"], int(entry.byte_size),
+                             "the CLI total is not what the device holds for this geometry")
+            self.assertEqual(metrics["voxel_record_bytes_uploaded"], int(entry.voxel_count) * record,
+                             "the record buffer is not voxel_count times the record size")
+            self.assertGreater(metrics["voxel_record_bytes_uploaded"], 0,
+                               "a voxel upload reported no record buffer")
+            self.assertEqual(
+                metrics["device_bytes_uploaded"],
+                metrics["vertex_bytes_uploaded"] + metrics["index_bytes_uploaded"]
+                + metrics["voxel_record_bytes_uploaded"],
+                "the three published parts do not add up to the published whole",
+            )
+            self.assertGreater(
+                metrics["device_bytes_uploaded"],
+                int(entry.vertex_count) * stride + int(entry.index_count) * 4,
+                "the vertex and index account alone still claims to be the whole upload",
+            )
+        finally:
+            controller.dispose()
+
 
 # -----------------------------------------------------------------------------
 # the shipped asset, read by the real container code
@@ -2174,6 +2246,71 @@ class ControllerBehaviourTest(unittest.TestCase):
         kinds = [event for event, _payload in self.events]
         for wanted in ("loaded", "selection", "pick", "channel", "camera", "tabs", "layout", "rendered"):
             self.assertIn(wanted, kinds, "the GUI needs a %s notification" % wanted)
+
+    def test_a_cluster_question_is_not_answered_with_the_asset_wide_list(self):
+        """Contract 9.2 makes ``vertex_color`` a promise about one cluster, not the container.
+
+        When the channel authority refuses the cluster argument, the CLI has to narrow its own
+        answer to what every representation can feed and say the filter was dropped.  Reading
+        the header flags instead answers "this asset can feed it" where the caller asked "this
+        cluster can", which is the difference between a picker that greys a row and one that
+        paints a black frame.
+        """
+        from atreeviewer.render import channels as channels_module
+
+        self.controller.load(self.path)
+        original = channels_module.available_channels
+
+        def refuses_the_cluster_argument(source):
+            return list(original(source))
+
+        channels_module.available_channels = refuses_the_cluster_argument
+        try:
+            asset_wide = self.controller.available_channels()
+            for name in ("uv3", "vertex_tangent", "vertex_color"):
+                self.assertIn(name, asset_wide, "the fixture stopped offering %s" % name)
+            cluster = int(self.controller.chosen_cluster(2))
+            self.assertGreaterEqual(cluster, 0, "no representation to ask about")
+            one_cluster = self.controller.available_channels(cluster=cluster)
+            self.assertTrue(one_cluster, "a narrowed answer is still an answer")
+            self.assertTrue(set(one_cluster).issubset(set(asset_wide)), one_cluster)
+            for name in ("uv3", "vertex_tangent", "vertex_color"):
+                self.assertNotIn(
+                    name, one_cluster,
+                    "the cluster question was answered with the header flag for %s" % name,
+                )
+            for name in ("vertex_normal", "base_color"):
+                self.assertIn(name, one_cluster, "every representation feeds %s" % name)
+            self.assertIn(
+                "needs atreeviewer.render.channels", self.controller.last_error,
+                "the dropped filter was not recorded: %s" % self.controller.last_error,
+            )
+            self.assertEqual(self.controller.available_channels(), asset_wide,
+                             "the asset wide question lost its own answer")
+        finally:
+            channels_module.available_channels = original
+
+    def test_the_representations_verb_builds_its_list_once(self):
+        """One reply, one walk.  The verb used to answer ``len(self.representations(node))``
+        beside the list it had already built, so a deep node paid the whole walk twice and the
+        reply time on the wire included a pass nobody sees.
+        """
+        self.controller.load(self.path)
+        seen = []
+        original = self.controller.representations
+
+        def counted(node):
+            seen.append(int(node))
+            return original(node)
+
+        self.controller.representations = counted
+        try:
+            reply = self.controller.execute(protocol.Command("representations", [2], "representations 2"))
+        finally:
+            del self.controller.representations
+        self.assertEqual(seen, [2], "the verb built the list %d times for one reply" % len(seen))
+        self.assertEqual(reply["count"], len(reply["items"]), "the count is not the list it reports")
+        self.assertEqual(reply["node"], 2, reply)
 
     def test_a_broken_listener_does_not_break_a_command(self):
         def bad(event, payload):
@@ -2923,6 +3060,174 @@ class MalformedContainerTest(CliSessionCase):
             handle.write(b"")
         err = self._load_error(target.replace("\\", "/"))
         self.assertTrue(err.strip(), "an empty file needs a reason")
+
+
+class CameraParityTest(unittest.TestCase):
+    """The bundled camera is dev1's camera, because the controller drives it the same way.
+
+    ``atreeviewer/cli/_fallback.py`` restates :class:`atreeviewer.core.camera.OrbitCamera` for
+    the same reason it restates ``ARRAY_NAMES``: an oracle that shares the code cannot disagree
+    with it, and the disagreement is the point. That only works while the two agree, and while
+    the fallback answers to the *names* the controller calls. Until this restatement the class
+    had a two argument ``fit``, an ``orbit`` instead of ``rotate`` and ``eye`` as a method, so a
+    session forced onto the fallback failed its ``load`` outright -- a placeholder the controller
+    cannot drive is worse than no placeholder.
+    """
+
+    def test_the_constants_are_dev1_s_numbers(self):
+        import numpy as np
+
+        from atreeviewer.cli import _fallback
+        from atreeviewer.core import camera as core_camera
+
+        names = (
+            "YAW_SPEED", "PITCH_SPEED", "PITCH_LIMIT", "PAN_PIXELS_PER_FRUSTUM_HEIGHT",
+            "PAN_REFERENCE_FOV_DEG", "ZOOM_IN_FACTOR", "ZOOM_OUT_FACTOR", "MIN_DISTANCE",
+            "MAX_DISTANCE", "FIT_MARGIN", "DEFAULT_YAW", "DEFAULT_PITCH", "DEFAULT_DISTANCE",
+        )
+        for name in names:
+            self.assertEqual(
+                getattr(_fallback.OrbitCamera, name, "MISSING"),
+                getattr(core_camera, name, "MISSING"),
+                "the oracle restated %s with a different number" % name,
+            )
+        self.assertEqual([float(v) for v in _fallback.OrbitCamera.DEFAULT_UP],
+                         [float(v) for v in core_camera.DEFAULT_UP], "the default up drifted")
+        left, right = _fallback.OrbitCamera(), core_camera.OrbitCamera()
+        self.assertEqual(left.distance, right.distance)
+        self.assertEqual((left.yaw, left.pitch), (right.yaw, right.pitch))
+        self.assertTrue(np.array_equal(left.target, right.target), "a fresh camera starts elsewhere")
+        self.assertTrue(np.array_equal(left.up, right.up), "a fresh camera looks a different way")
+
+    def test_the_same_drag_lands_on_the_same_camera(self):
+        """Every framing and every mouse move, compared bit for bit.
+
+        The steps are the ones :class:`HeadlessController` really issues: ``fit`` with the
+        ``(2, 3)`` bounds block ``bounds()`` produces, the pair and flat forms the same helper
+        accepts, a drag that runs into the pitch limit, a pan scaled by distance, a wheel in and
+        a wheel out.
+        """
+        import numpy as np
+
+        from atreeviewer.cli import _fallback
+        from atreeviewer.core import camera as core_camera
+
+        blocks = (
+            np.array([[-1.0, -2.0, -0.5], [1.0, 3.0, 2.5]], dtype=np.float32),
+            np.array([[0.0, 0.0, 0.0], [4.0, 4.0, 4.0]], dtype=np.float32),
+            (np.array([2.0, 1.0, -3.0], dtype=np.float32), np.array([2.5, 1.5, -2.0], dtype=np.float32)),
+            np.array([-5.0, -5.0, -5.0, 5.0, 5.0, 5.0], dtype=np.float32),
+            np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float32),
+        )
+        steps = (
+            ("fit block", lambda cam: cam.fit(blocks[0])),
+            ("orbit", lambda cam: cam.rotate(12.0, -6.0)),
+            ("pan", lambda cam: cam.pan(200.0, -40.0)),
+            ("zoom in", lambda cam: cam.zoom(120.0)),
+            ("zoom out", lambda cam: cam.zoom(-120.0)),
+            ("drag past the pole", lambda cam: cam.rotate(0.0, 4000.0)),
+            ("fit pair", lambda cam: cam.fit(blocks[2])),
+            ("fit flat", lambda cam: cam.fit(blocks[3])),
+            ("fit a point", lambda cam: cam.fit(blocks[4])),
+            ("new up", lambda cam: cam.set_up((0.0, 0.0, 1.0))),
+            ("pan after the up switch", lambda cam: cam.pan(-30.0, 90.0)),
+            ("orbit after the up switch", lambda cam: cam.rotate(-45.0, 15.0)),
+            ("fit the degenerate box", lambda cam: cam.fit(blocks[4])),
+        )
+        left, right = _fallback.OrbitCamera(), core_camera.OrbitCamera()
+        for label, apply in steps:
+            apply(left)
+            apply(right)
+            for member in ("target", "up", "eye", "view_matrix", "right"):
+                mine = getattr(left, member)
+                theirs = getattr(right, member)
+                mine = mine() if callable(mine) else mine
+                theirs = theirs() if callable(theirs) else theirs
+                mine = np.asarray(mine, dtype=np.float64)
+                theirs = np.asarray(theirs, dtype=np.float64)
+                self.assertEqual(mine.shape, theirs.shape, "%s changed the shape of %s" % (label, member))
+                if not np.array_equal(mine, theirs):
+                    worst = float(np.max(np.abs(mine - theirs)))
+                    self.fail("%s left %s off by %.9g: oracle %s against dev1 %s"
+                              % (label, member, worst, mine.ravel()[:4], theirs.ravel()[:4]))
+            for scalar in ("distance", "yaw", "pitch"):
+                self.assertEqual(getattr(left, scalar), getattr(right, scalar),
+                                 "%s moved the oracle's %s" % (label, scalar))
+
+    def test_the_controller_s_camera_door_is_the_same_door(self):
+        """The members :class:`HeadlessController` reaches for exist on both cameras.
+
+        Contract 9.1.2 gives ``OrbitCamera`` a view matrix and no projection, so the absence of
+        a projection member is part of the parity, not an omission.
+        """
+        import inspect
+
+        from atreeviewer.cli import _fallback
+        from atreeviewer.core import camera as core_camera
+
+        pair = (_fallback.OrbitCamera(), core_camera.OrbitCamera())
+        for member in ("fit", "rotate", "pan", "zoom", "view_matrix", "eye", "up", "set_up", "right", "forward", "eye_dir"):
+            self.assertTrue(hasattr(pair[0], member), "the fallback camera lost %s" % member)
+            self.assertTrue(hasattr(pair[1], member), "dev1's camera lost %s" % member)
+        for dotted, module in (("fallback", _fallback), ("core", core_camera)):
+            params = list(inspect.signature(module.OrbitCamera.fit).parameters)
+            self.assertEqual(params, ["self", "bounds"], "%s's fit wants %s" % (dotted, params))
+            self.assertFalse(hasattr(module.OrbitCamera, "projection_matrix"),
+                             "%s's camera grew a projection, which 9.1.2 gives to the render layer" % dotted)
+            self.assertFalse(callable(getattr(module.OrbitCamera, "eye", None)),
+                             "%s's eye is a method again, and the controller reads it as a point" % dotted)
+
+    def test_a_session_on_the_fallback_loads_and_moves(self):
+        """The consequence, measured through the command door rather than at the class.
+
+        ``atreeviewer.core.camera`` is hidden so the session really lands on the bundled camera,
+        which is the only state in which ``_fallback.OrbitCamera`` runs at all.
+        """
+        from atreeviewer.cli import controller as controller_module
+
+        hidden = "atreeviewer.core.camera"
+        original = controller_module._import_module
+        controller = None
+
+        def pretend_absent(dotted):
+            return None if dotted == hidden else original(dotted)
+
+        controller_module._import_module = pretend_absent
+        try:
+            controller = controller_module.HeadlessController(fallback_reader=True)
+            self.ok_load(controller)
+            self.assertEqual(controller.camera_backend, "atreeviewer.cli._fallback",
+                             "the session did not take the bundled camera")
+            state = self.ok_line(controller, "camera fit")["camera"]
+            self.assertIsNotNone(state["up"], "the bundled camera answers no up direction")
+            self.assertIsNotNone(state["eye"], "the bundled camera cannot say where it stands")
+            for line in ("camera orbit 12 -6", "camera pan 2 1", "camera zoom 0.4",
+                         "camera focus -1 -1 -1 1 1 1"):
+                moved = self.ok_line(controller, line)["camera"]
+                self.assertIsNotNone(moved["eye"], "%s lost the eye" % line)
+            self.assertEqual(
+                len(controller.camera_state()["target"]), 3, "the framing did not place the camera"
+            )
+        finally:
+            controller_module._import_module = original
+            if controller is not None:
+                controller.dispose()
+
+    @staticmethod
+    def ok_load(controller) -> dict:
+        replies = controller.run_line("load %s" % synthetic())
+        ok, _name, data, _ms, err = replies[0]
+        if not ok:
+            raise AssertionError("a session on the bundled reader and camera failed to load: %s" % err)
+        return data
+
+    @staticmethod
+    def ok_line(controller, line: str) -> dict:
+        replies = controller.run_line(line)
+        ok, _name, data, _ms, err = replies[0]
+        if not ok:
+            raise AssertionError("'%s' refused the bundled session: %s" % (line, err))
+        return data
 
 
 class FallbackParityTest(unittest.TestCase):

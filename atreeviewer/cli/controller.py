@@ -251,6 +251,12 @@ class HeadlessController(object):
     #: refusal for a decode that is still running and names the GPU cause when the device
     #: cannot be created. ``tests/test_static_rules.py`` pins both lists, so a frame verb
     #: cannot quietly move back into the refusing set.
+    #:
+    #: ``camera`` is absent for the same reason ``render`` is, and ruling 10.39 says so by
+    #: name: the sky of 10.38 is a world ray, so before an asset arrives dragging the
+    #: window is the only way to see it at all. :meth:`drive_camera` therefore takes the
+    #: frame guard, and only the two verbs that place the camera from geometry refuse --
+    #: ``fit`` has nothing to frame, and ``focus`` answers with the box it was handed.
     REQUIRES_ASSET = (
         "info",
         "describe",
@@ -264,7 +270,6 @@ class HeadlessController(object):
         "vertex_color",
         "voxel_backend",
         "debug",
-        "camera",
         "material",
     )
 
@@ -464,7 +469,8 @@ class HeadlessController(object):
         try:
             resource = loader.load(path)
         except Exception as exc:
-            self._errors += 1
+            # Reported by raising: :meth:`execute` owns the error counter, so bumping it here
+            # as well made one failed load cost two errors.
             raise CommandError("%s: %s" % (type(exc).__name__, self._one_line(exc)))
         elapsed = (time.perf_counter() - started) * 1000.0
         return self._adopt(resource, path, elapsed)
@@ -515,22 +521,63 @@ class HeadlessController(object):
             record["error"] = "%s: %s" % (type(exc).__name__, self._one_line(exc))
             record["state"] = "failed"
             return
+        if resource is None:
+            # A loader that hands back nothing is a failure it never named, so the reason is
+            # written here instead of leaving wait with "async load failed: " and no cause.
+            record["error"] = "the %s loader returned no resource" % record.get("backend", "resource")
+            record["state"] = "failed"
+            return
         record["resource"] = resource
         record["state"] = "ready"
 
     def _poll_async(self) -> None:
-        """Adopt a finished background load so info and the next command see it."""
+        """Adopt a finished background load so info and the next command see it.
+
+        Adoption is the whole point of the exercise. The decode runs on its own thread, and
+        while the installed resource stayed ``None`` every data verb answered ``no asset
+        loaded`` for a session that already held a parsed asset -- the documented workflow in
+        section 6 ("readiness is reported by info and wait") was unreachable without calling
+        ``wait``, because ``wait`` was the only door that installed the resource. The reply
+        ``_adopt`` builds is kept on the record so a later ``wait`` still answers with the
+        load numbers rather than with an empty idle reply.
+
+        ``_adopt`` runs outside ``_async_lock``: it builds the material table and refits the
+        camera, and both come back through ``require_resource``, which polls here. The
+        ``adopting`` state is what keeps that re-entry, or a second thread, out of a second
+        adoption of the same resource.
+        """
+        harvest: Optional[Tuple[Dict[str, Any], Any, str, float]] = None
         with self._async_lock:
             record = self._async
-            if record is None or record["state"] != "running":
-                return
-            if record["thread"].is_alive():
-                return
-            record["elapsed_ms"] = round((time.perf_counter() - record["started"]) * 1000.0, 3)
-            if record["state"] == "ready" or record["resource"] is not None:
-                record["state"] = "ready"
-                return
-            record["state"] = "failed"
+            if record is not None and record["state"] == "running":
+                if record["thread"].is_alive():
+                    return
+                record["elapsed_ms"] = round((time.perf_counter() - record["started"]) * 1000.0, 3)
+                if record.get("resource") is not None:
+                    record["state"] = "ready"
+                else:
+                    record["state"] = "failed"
+                    if not record.get("error"):
+                        record["error"] = "the load thread stopped without a result"
+            if record is not None and record["state"] == "ready":
+                harvest = (record, record["resource"], record["path"], float(record.get("elapsed_ms", 0.0)))
+                record["resource"] = None
+                record["state"] = "adopting"
+        if harvest is None:
+            return
+        record, resource, path, elapsed = harvest
+        try:
+            data = self._adopt(resource, path, elapsed)
+        except Exception as exc:
+            with self._async_lock:
+                record["state"] = "failed"
+                record["error"] = self._one_line(exc)
+            return
+        with self._async_lock:
+            record["reply"] = data
+            record["state"] = "adopted"
+            if self._async is record:
+                self._async = None
 
     def wait(self, timeout_s: Optional[float] = None) -> Dict[str, Any]:
         limit = DEFAULT_WAIT_S if timeout_s is None else float(timeout_s)
@@ -546,17 +593,21 @@ class HeadlessController(object):
             time.sleep(0.002)
         self._poll_async()
         waited = round((time.perf_counter() - started) * 1000.0, 3)
-        state = record.get("state", "running")
+        with self._async_lock:
+            state = str(record.get("state", "running"))
+            error = str(record.get("error", ""))
+            reply = record.get("reply")
         if state == "running":
             raise CommandError("the async load of %s is still running after %.3f s" % (record["path"].replace("\\", "/"), limit))
         if state == "failed":
-            self._errors += 1
             with self._async_lock:
-                self._async = None
-            raise CommandError("async load failed: %s" % record["error"])
-        data = self._adopt(record["resource"], record["path"], float(record.get("elapsed_ms", 0.0)))
-        with self._async_lock:
-            self._async = None
+                if self._async is record:
+                    self._async = None
+            raise CommandError("async load failed: %s" % (error or "the load thread stopped without a result"))
+        data = dict(reply or {})
+        # A load adopted by an earlier command still answers with its own numbers here, which
+        # is why the reply is rebuilt from the stored record instead of re-adopting.
+        data.setdefault("path", str(record["path"]).replace("\\", "/"))
         data["pending"] = False
         data["waited_ms"] = waited
         data["state"] = "ready"
@@ -1462,10 +1513,18 @@ class HeadlessController(object):
                     names = module.available_channels(source, int(cluster))
             except TypeError as exc:
                 self.last_error = "available_channels: %s" % self._one_line(exc)
-                try:
-                    names = module.available_channels(source)
-                except Exception as retry:
-                    self.last_error = "available_channels: %s" % self._one_line(retry)
+                if cluster is None:
+                    try:
+                        names = module.available_channels(source)
+                    except Exception as retry:
+                        self.last_error = "available_channels: %s" % self._one_line(retry)
+                        names = []
+                else:
+                    # The second argument is dev2's per cluster door (section 9.2: a voxel cluster
+                    # always exposes ``vertex_color``, a mesh one only under the header flag). A
+                    # module that refuses it cannot say what *this* cluster feeds, so the question
+                    # falls to the narrowed answer below rather than being answered with the asset
+                    # wide list the one argument form reports.
                     names = []
             except Exception as exc:
                 self.last_error = "available_channels: %s" % self._one_line(exc)
@@ -1474,7 +1533,16 @@ class HeadlessController(object):
             if names:
                 return names
         if cluster is not None:
+            # The per cluster answer belongs to dev2 (section 9.2: a voxel cluster always
+            # exposes ``vertex_color``, a mesh one only when the header flag is set). The
+            # header flags this fallback reads describe the container, not one cluster, so a
+            # cluster filtered question built from them would answer "the asset can feed it"
+            # where the caller asked "this cluster can feed it". Only what every representation
+            # can answer is claimed, and the dropped filter is recorded rather than hidden.
             self.last_error = "available_channels: the cluster %d filter needs atreeviewer.render.channels" % int(cluster)
+            names = list(protocol.UNCONDITIONAL_CHANNELS)
+            names.extend(self._material_channels())
+            return [name for name in protocol.CHANNELS if name in names]
         flags = self.summary()
         names = list(protocol.UNCONDITIONAL_CHANNELS)
         if flags.get("has_tangents"):
@@ -3000,6 +3068,15 @@ class HeadlessController(object):
         cache = getattr(renderer, "geometry_cache", None)
         vertex_bytes = 0
         index_bytes = 0
+        device_bytes = 0
+        record_bytes = 0
+        # The vertex pitch and the index width belong to dev2's layout, so they are read from
+        # ``atreeviewer.render.geometry`` rather than restated here: a widened vertex would
+        # otherwise turn the uploaded byte count into a number that quietly stops matching the
+        # device. The literals are the pre-layout answer, kept for a session with no render
+        # layer at all -- which cannot upload anything, so they only reach the reply shape.
+        vertex_stride = int(getattr(geometry_module, "VERTEX_STRIDE", 0) or 128)
+        index_stride = int(getattr(geometry_module, "INDEX_ELEMENT_BYTES", 0) or 4)
         vertices = 0
         indices = 0
         notes: List[str] = []
@@ -3014,10 +3091,19 @@ class HeadlessController(object):
                         "geometry upload failed for cluster %d: %s: %s"
                         % (int(item["cluster"]), type(exc).__name__, self._one_line(exc))
                     )
-                vertex_bytes += int(getattr(gpu, "vertex_count", 0)) * 128
-                index_bytes += int(getattr(gpu, "index_count", 0)) * 4
+                vertex_bytes += int(getattr(gpu, "vertex_count", 0)) * vertex_stride
+                index_bytes += int(getattr(gpu, "index_count", 0)) * index_stride
                 vertices += int(getattr(gpu, "vertex_count", 0))
                 indices += int(getattr(gpu, "index_count", 0))
+                # ``byte_size`` is dev2's own tally of the buffers this entry created, which
+                # includes the compute backend's voxel record buffer -- the same payload the
+                # box expansion repeats over eight corners. Vertex times stride cannot see it,
+                # so the difference is reported as its own number rather than dropped: a voxel
+                # cluster measured 154176 bytes this way against the 166848 the device held.
+                entry_bytes = int(getattr(gpu, "byte_size", 0) or 0)
+                device_bytes += entry_bytes
+                record_bytes += max(0, entry_bytes - int(getattr(gpu, "vertex_count", 0)) * vertex_stride
+                                    - int(getattr(gpu, "index_count", 0)) * index_stride)
                 notes.extend(str(note) for note in _as_list(getattr(gpu, "notes", [])))
             if geometry_module is not None and hasattr(geometry_module, "RenderItem"):
                 prepared.append(geometry_module.RenderItem(geo=gpu, node=int(item["node"]), cluster=int(item["cluster"])))
@@ -3026,6 +3112,8 @@ class HeadlessController(object):
         self._uploaded = {
             "vertex_bytes": vertex_bytes,
             "index_bytes": index_bytes,
+            "voxel_record_bytes": record_bytes,
+            "device_bytes": device_bytes,
             "items": len(prepared),
             "vertices": vertices,
             "indices": indices,
@@ -3471,6 +3559,8 @@ class HeadlessController(object):
             "gpu_backend": self._device_report.get("backend"),
             "vertex_bytes_uploaded": self._uploaded.get("vertex_bytes"),
             "index_bytes_uploaded": self._uploaded.get("index_bytes"),
+            "voxel_record_bytes_uploaded": self._uploaded.get("voxel_record_bytes"),
+            "device_bytes_uploaded": self._uploaded.get("device_bytes"),
             "geometry_uploads": geometry_stats.get("uploads"),
             "geometry_cache_hits": geometry_stats.get("hits"),
             "geometry_cache_stale": geometry_stats.get("stale"),
@@ -3579,14 +3669,25 @@ class HeadlessController(object):
     # -- dispatch --------------------------------------------------------------------------
 
     def execute(self, command: protocol.Command) -> Dict[str, Any]:
+        """Run one parsed command. This is the single place a failed command is counted.
+
+        Every refusal -- the asset gate, a grammar complaint, a converted internal error --
+        raises ``CommandError`` from here, so ``stats.errors`` is exactly one per rejected
+        command. It used to be one or two: ``load`` and ``wait`` bumped the counter and then
+        raised, ``run_line`` bumped it again for the same reply, and a command refused by the
+        asset gate was counted only by ``run_line``. A session that failed to read a file
+        reported two errors while a bad node index reported one, so the number could not be
+        read as "commands this session refused".
+        """
         name = command.name
         self._counters[name] = self._counters.get(name, 0) + 1
-        if name in self.REQUIRES_ASSET:
-            self.require_resource()
         started = time.perf_counter()
         try:
+            if name in self.REQUIRES_ASSET:
+                self.require_resource()
             result = self._dispatch(name, command)
         except CommandError:
+            self._errors += 1
             raise
         except Exception as exc:
             self._errors += 1
@@ -3635,7 +3736,8 @@ class HeadlessController(object):
         if name == "representations":
             command.require(1)
             node = command.int_at(0, "node")
-            return {"node": node, "items": self.representations(node), "count": len(self.representations(node))}
+            items = self.representations(node)
+            return {"node": node, "items": items, "count": len(items)}
         if name == "select":
             return self.select_nodes([command.int_at(i, "node") for i in range(len(args))])
         if name == "unselect":
@@ -3643,6 +3745,10 @@ class HeadlessController(object):
             return self.unselect([command.int_at(i, "node") for i in range(len(args))])
         if name == "pick":
             self.require_resource()
+            # Section 6 spells the verb ``pick <representation-label-or-index>``, so a lone
+            # argument is the representation and the node comes from the selection; the second,
+            # node first reading is the extension ``representations <node>`` needs. Both replies
+            # name the node they acted on, so the narrower reading is never invisible.
             selected = self.selected_nodes()
             if len(args) >= 2:
                 node = command.int_at(0, "node")
@@ -3807,6 +3913,15 @@ class HeadlessController(object):
             return self.set_tab_visible(command.int_at(1, "tab index"), sub == "show")
         raise CommandError("unknown tab subcommand '%s'" % sub)
 
+    def note_error(self) -> None:
+        """Count one failed command that reached the session without going through execute.
+
+        That is only :func:`atreeviewer.cli.repl.preload`, which calls :meth:`load` straight
+        so ``--load`` costs no extra parse. The counter has one owner, so the door that
+        bypasses it asks for the tally instead of writing ``_errors`` from another module.
+        """
+        self._errors += 1
+
     def run_line(self, line: str) -> List[Tuple[bool, str, Dict[str, Any], float, str]]:
         """Execute every command of one input line, returning raw reply tuples."""
         replies: List[Tuple[bool, str, Dict[str, Any], float, str]] = []
@@ -3825,7 +3940,8 @@ class HeadlessController(object):
                 data = self.execute(command)
                 replies.append((True, command.name, data, timer.ms(), ""))
             except CommandError as exc:
-                self._errors += 1
+                # :meth:`execute` counted the refusal; counting it here too charged a failed
+                # command twice. Only a line that never became a command is counted here.
                 replies.append((False, command.name, {}, timer.ms(), str(exc)))
             if command.name == "quit":
                 break
