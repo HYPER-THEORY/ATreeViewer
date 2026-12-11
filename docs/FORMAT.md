@@ -139,7 +139,9 @@ parent's index.
 
 Mesh clusters tile `mesh_positions`: the clusters of one part are disjoint
 ranges and their union is the whole array, so the sum of `num_verts` over mesh
-clusters equals `counts[mesh_positions] / 3`.
+clusters equals `counts[mesh_positions]`. One element is one vertex, a 12 byte
+`f32x3`, so no division by three belongs here; `position_offset` is a vertex
+index, not a byte offset.
 
 ### PackedMaterialRange (12 bytes)
 

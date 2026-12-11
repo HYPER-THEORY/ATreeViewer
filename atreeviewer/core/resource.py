@@ -72,6 +72,30 @@ def representation_dict(rep):
     }
 
 
+def _check_decode_infos(clusters, decode_infos):
+    # type: (np.ndarray, np.ndarray) -> None
+    """Refuse a cluster table whose decode info index has no row to point at.
+
+    The index is a per cluster foreign key into a separate array, so nothing in the
+    header arithmetic can notice that it runs off the end: the array table adds up,
+    the payload decompresses, and the first sign of trouble is an index error from
+    deep inside a geometry decode. Checked once here, in the same vectorized form
+    the rest of the index tables use, because the rows are the payload the UV scale
+    and bias are read from.
+    """
+    rows = int(decode_infos.shape[0])
+    if clusters.shape[0] == 0:
+        return
+    index = clusters["decode_info_index"].astype(np.int64)
+    past = np.flatnonzero(index >= rows)
+    if past.size:
+        first = int(past[0])
+        raise AtreeFormatError(
+            "cluster %d references decode info %d, past the decode info count %d"
+            % (first, int(index[first]), rows)
+        )
+
+
 class AtreeResource(object):
     """A decoded .atree container plus the derived hierarchy indexes."""
 
@@ -99,6 +123,7 @@ class AtreeResource(object):
         self.bricks = views["bricks"]
         self.voxel_attributes = views["voxel_attributes"]
         self.material_name_blob = views["material_names"]
+        _check_decode_infos(self.clusters, self.decode_infos)
 
         self.hierarchy = HierarchyIndex(
             self.nodes, self.clusters, self.instances, self.voxel_cluster_indices
@@ -114,7 +139,9 @@ class AtreeResource(object):
 
         Raises :class:`atreeviewer.core.errors.AtreeFormatError` for a bad
         magic, an unsupported container or format version, a header whose array
-        table contradicts ``payload_size``, or a short payload.
+        table contradicts ``payload_size`` or declares a bit width the record
+        layout cannot hold, a cluster whose decode info row is missing, or a
+        short payload.
         """
         header, payload = read_container(path)
         views = array_views(payload, header)
@@ -256,7 +283,7 @@ class AtreeResource(object):
 
     def node_children(self, node):
         # type: (int) -> List[int]
-        node = int(node)
+        node = self._check_node(node)
         children = []  # type: List[int]
         for field in ("child0", "child1"):
             value = int(self.nodes[field][node])
@@ -266,36 +293,37 @@ class AtreeResource(object):
 
     def node_instance(self, node):
         # type: (int) -> Optional[int]
-        value = int(self.nodes["instance_index"][int(node)])
-        return None if value == int(K_INVALID_INDEX) else value
+        value = int(self.nodes["instance_index"][self._check_node(node)])
+        return None if is_invalid(value) else value
 
     def node_mesh_cluster(self, node):
         # type: (int) -> Optional[int]
-        value = int(self.nodes["mesh_cluster_index"][int(node)])
-        return None if value == int(K_INVALID_INDEX) else value
+        value = int(self.nodes["mesh_cluster_index"][self._check_node(node)])
+        return None if is_invalid(value) else value
 
     def node_voxel_clusters(self, node):
         # type: (int) -> List[int]
-        return self.hierarchy.node_voxel_clusters(node)
+        return self.hierarchy.node_voxel_clusters(self._check_node(node))
 
     def node_transform(self, node):
         # type: (int) -> np.ndarray
         """Part to assembly matrix of a leaf's instance, identity for internal nodes."""
-        node = int(node)
-        instance = self.node_instance(node)
+        instance = self.node_instance(self._check_node(node))
         if instance is None:
             return identity_matrix()
         return instance_matrix(self.instances["transform"][instance])
 
     def representations(self, node):
         # type: (int) -> List[RepresentationId]
-        return self.hierarchy.representations(node)
+        return self.hierarchy.representations(self._check_node(node))
 
     def _check_node(self, node):
         # type: (int) -> int
         index = int(node)
         if index < 0 or index >= self.node_count():
-            raise AtreeFormatError("node index %d out of range" % index)
+            raise AtreeFormatError(
+                "node index %d out of range 0..%d" % (index, self.node_count() - 1)
+            )
         return index
 
     def default_representation(self, node):
@@ -319,32 +347,60 @@ class AtreeResource(object):
                 return rep
         return reps[-1]
 
+    def _check_cluster(self, cluster):
+        # type: (int) -> int
+        """Cluster index as an int, refused when the table has no such row.
+
+        Every cluster taking accessor goes through this. A structured array happily
+        accepts a negative index and reads the far end of the table, which hands a
+        caller another cluster's record instead of an error, so both directions are
+        refused here rather than at each call site.
+        """
+        index = int(cluster)
+        if index < 0 or index >= self.cluster_count():
+            raise AtreeFormatError(
+                "cluster index %d out of range 0..%d" % (index, self.cluster_count() - 1)
+            )
+        return index
+
     def cluster_space(self, cluster):
         # type: (int) -> str
         """``"part"`` or ``"assembly"``; see ``docs/FORMAT.md`` for the rule."""
-        return self.hierarchy.space_name(cluster)
+        return self.hierarchy.space_name(self._check_cluster(cluster))
 
     def instance_of_cluster(self, cluster):
         # type: (int) -> Optional[int]
-        owner = int(self.hierarchy.mesh_owner_instance[int(cluster)])
+        owner = int(self.hierarchy.mesh_owner_instance[self._check_cluster(cluster)])
         return None if owner < 0 else owner
 
     def part_of_mesh_cluster(self, cluster):
         # type: (int) -> Optional[int]
-        part = int(self.hierarchy.mesh_owner_part[int(cluster)])
+        part = int(self.hierarchy.mesh_owner_part[self._check_cluster(cluster)])
         return None if part < 0 else part
 
     def is_voxel_cluster(self, cluster):
         # type: (int) -> bool
-        return bool(self.hierarchy.cluster_is_voxel[int(cluster)])
+        return bool(self.hierarchy.cluster_is_voxel[self._check_cluster(cluster)])
 
     def cluster(self, index):
         # type: (int) -> np.void
-        return self.clusters[int(index)]
+        return self.clusters[self._check_cluster(index)]
 
     def decode_info(self, cluster):
         # type: (int) -> np.void
-        return self.decode_infos[int(self.clusters["decode_info_index"][int(cluster)])]
+        index = self._check_cluster(cluster)
+        row = int(self.clusters["decode_info_index"][index])
+        rows = int(self.decode_infos.shape[0])
+        if not 0 <= row < rows:
+            # ``load`` refuses a cluster table whose index runs past this array, so
+            # reaching here means a caller changed the table after loading. The
+            # absent marker arrives as a very large index, which is why the message
+            # prints the row it was asked for.
+            raise AtreeFormatError(
+                "cluster %d asks for decode info %d, the container has %d of them"
+                % (index, row, rows)
+            )
+        return self.decode_infos[row]
 
     def material_ids_of_cluster(self, cluster):
         # type: (int) -> np.ndarray
@@ -354,7 +410,7 @@ class AtreeResource(object):
         against the material count while it is expanded, so a caller may index the
         table with any value this returns.
         """
-        cluster = int(cluster)
+        cluster = self._check_cluster(cluster)
         rec = self.clusters[cluster]
         ranges = self._material_ranges_of(cluster)
         element_count = (
@@ -366,9 +422,17 @@ class AtreeResource(object):
 
     def _material_ranges_of(self, cluster):
         # type: (int) -> np.ndarray
-        rec = self.clusters[int(cluster)]
+        rec = self.clusters[self._check_cluster(cluster)]
         first = int(rec["first_material_range"])
         count = int(rec["num_material_ranges"])
+        if first + count > self.material_ranges.shape[0]:
+            # numpy would clip the slice and hand back a short list, which the
+            # tiling check below then reports as a cluster that does not cover its
+            # elements; the range table is the thing that is actually wrong.
+            raise AtreeFormatError(
+                "cluster %d material ranges [%d, %d) exceed the %d stored ranges"
+                % (cluster, first, first + count, self.material_ranges.shape[0])
+            )
         return self.material_ranges[first : first + count]
 
     # ------------------------------------------------------------------
@@ -377,12 +441,10 @@ class AtreeResource(object):
     def geometry(self, cluster):
         # type: (int) -> Geometry
         """Decode one cluster, caching the result so repeats return one object."""
-        cluster = int(cluster)
+        cluster = self._check_cluster(cluster)
         cached = self._geometry_cache.get(cluster)
         if cached is not None:
             return cached
-        if cluster < 0 or cluster >= self.cluster_count():
-            raise AtreeFormatError("cluster index %d out of range" % cluster)
         geo = self._decode_voxel_cluster(cluster) if self.is_voxel_cluster(cluster) else self._decode_mesh_cluster(cluster)
         self._geometry_cache[cluster] = geo
         return geo
@@ -417,6 +479,13 @@ class AtreeResource(object):
         num_tris = int(rec["num_tris"])
         pos_off = int(rec["position_offset"])
         idx_off = int(rec["index_offset"])
+        stride = int(rec["attribute_stride"])
+        want = self._header.mesh_attribute_stride
+        if stride != want:
+            raise AtreeFormatError(
+                "cluster %d declares a mesh attribute stride of %d, the header "
+                "flags make it %d" % (cluster, stride, want)
+            )
         if pos_off + num_verts > self.mesh_positions.shape[0]:
             raise AtreeFormatError(
                 "cluster %d positions [%d, %d) exceed the mesh position array"
@@ -437,7 +506,7 @@ class AtreeResource(object):
         normals, tangents, colors, uv_sets = D.decode_attributes(
             self._attribute_records(
                 self.mesh_attributes,
-                int(rec["attribute_stride"]),
+                stride,
                 num_verts,
                 int(rec["attribute_offset"]),
                 self.has_vertex_colors,
@@ -490,9 +559,24 @@ class AtreeResource(object):
                 % (cluster, int(counts.sum()), num_voxels)
             )
         stride = int(rec["voxel_attribute_stride"])
+        want = self._header.voxel_attribute_stride
+        if stride != want:
+            # The record layout comes from the header flags, so a cluster that
+            # claims a different stride describes a record this file cannot hold:
+            # reading it at the claimed width lands every field on the wrong bytes.
+            raise AtreeFormatError(
+                "cluster %d declares a voxel attribute stride of %d, the header "
+                "flags make it %d" % (cluster, stride, want)
+            )
         if stride <= 0:
             raise AtreeFormatError("cluster %d has a zero voxel attribute stride" % cluster)
-        base = int(rec["voxel_attribute_offset"]) // stride
+        attr_off = int(rec["voxel_attribute_offset"])
+        if attr_off % stride:
+            raise AtreeFormatError(
+                "cluster %d voxel attributes start at byte %d, mid record of a "
+                "%d byte stride" % (cluster, attr_off, stride)
+            )
+        base = attr_off // stride
         first = int(bricks["vertex_offset"][0]) if num_bricks else 0
         if first != base:
             raise AtreeFormatError(
@@ -500,8 +584,22 @@ class AtreeResource(object):
                 % (cluster, first, base)
             )
         local = bricks["vertex_offset"].astype(np.int64) - base
-        if num_bricks and not bool(np.all(np.diff(local) > 0)):
-            raise AtreeFormatError("cluster %d brick vertex offsets are not increasing" % cluster)
+        # Each brick's first vertex follows every voxel of the brick before it,
+        # because that is the order the attribute stream is written in. An exactly
+        # increasing gap is not enough: a jump of three extra voxels shifts every
+        # later attribute record away from its position while still decoding. A
+        # gap of zero is legitimate for a brick whose mask holds nothing, which is
+        # why the step is compared to the count instead to one.
+        if num_bricks > 1:
+            gaps = np.diff(local)
+            wrong = np.flatnonzero(gaps != counts[:-1].astype(np.int64))
+            if wrong.size:
+                at = int(wrong[0])
+                raise AtreeFormatError(
+                    "cluster %d brick %d starts %d voxels after brick %d, which "
+                    "holds %d"
+                    % (cluster, at + 1, int(gaps[at]), at, int(counts[at]))
+                )
 
         lod_error = float(rec["lod_error"])
         positions = np.empty((offsets.shape[0], 3), dtype=np.float32)
@@ -732,8 +830,7 @@ class AtreeResource(object):
             cluster = int(rep)
             node = -1
             label = None
-        if cluster < 0 or cluster >= self.cluster_count():
-            raise AtreeFormatError("cluster index %d out of range" % cluster)
+        cluster = self._check_cluster(cluster)
         rec = self.clusters[cluster]
         voxel = bool(self.hierarchy.cluster_is_voxel[cluster])
         ranges = self._material_ranges_of(cluster)

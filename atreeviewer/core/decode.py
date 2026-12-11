@@ -275,7 +275,11 @@ def decode_attributes(
     )
     tangents = None
     if has_tangents and "tangent" in records.dtype.names:
-        tangents = decode_tangents(records["tangent"], normal_bits)
+        # A tangent is always two bytes of a fixed three byte record, so its
+        # quantization is 8 bits whatever the header declares for the surface
+        # normal. Passing ``normal_bits`` here would rescale a field the builder
+        # never wrote at that width.
+        tangents = decode_tangents(records["tangent"])
     colors = None
     if has_colors and "color" in records.dtype.names:
         colors = rgba8_to_float32(records["color"])

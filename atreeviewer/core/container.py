@@ -24,6 +24,12 @@ HEADER_SIZE = 240
 CONTAINER_VERSION = 2
 SUPPORTED_FORMAT_VERSIONS = (3,)
 FLAG_COMPRESSED = 1
+FLAG_KNOWN_BITS = FLAG_COMPRESSED
+#: Bits the fixed attribute record can carry, per FORMAT 5: the octahedral pair is
+#: two single bytes, a UV pair is two u16. A header claiming more describes values
+#: the file has nowhere to store.
+OCTAHEDRAL_FIELD_BITS = 8
+UV_FIELD_BITS = 16
 K_INVALID_INDEX = 0xFFFFFFFF
 MAX_ARRAYS = 12
 MAX_MATERIAL_NAME_BLOB = 1 << 24
@@ -286,6 +292,26 @@ class ContainerHeader(object):
         if self.num_tex_coords > 4:
             raise AtreeFormatError(
                 "num_tex_coords %d out of range 0..4" % self.num_tex_coords
+            )
+        # Both limits come from the record layout, not from a preference: FORMAT 5
+        # packs an octahedral pair as two single bytes and a UV pair as two u16, so
+        # a header that claims more bits than the field holds describes values the
+        # file cannot contain. Checked here rather than left to the first decode
+        # because a stride that is merely wide enough still reads (contract 9.1).
+        if not 1 <= self.normal_bits <= OCTAHEDRAL_FIELD_BITS:
+            raise AtreeFormatError(
+                "normal_bits %d does not fit the two byte octahedral field (1..%d)"
+                % (self.normal_bits, OCTAHEDRAL_FIELD_BITS)
+            )
+        if self.uv_bits != UV_FIELD_BITS:
+            raise AtreeFormatError(
+                "only %d bit UV quantization is supported, got %d"
+                % (UV_FIELD_BITS, self.uv_bits)
+            )
+        if self.flags & ~FLAG_KNOWN_BITS:
+            raise AtreeFormatError(
+                "unknown container flag bits 0x%x set, only 0x%x is defined"
+                % (self.flags & ~FLAG_KNOWN_BITS, FLAG_COMPRESSED)
             )
         if self.num_materials > self.counts[0]:
             raise AtreeFormatError(
@@ -668,6 +694,9 @@ __all__ = [
     "DECODE_INFO_DTYPE",
     "DOCUMENTED_OFFSETS",
     "FLAG_COMPRESSED",
+    "FLAG_KNOWN_BITS",
+    "OCTAHEDRAL_FIELD_BITS",
+    "UV_FIELD_BITS",
     "HEADER_DTYPE",
     "HEADER_FIELD_OFFSETS",
     "HEADER_SIZE",
