@@ -20,9 +20,10 @@ The data path, in one paragraph
     ``HierarchyProjection`` when the session exposes it and from a per node sweep when it
     does not.  Row order is pre-order, so a parent always precedes its children, which is
     what makes the subtree walks below single pass loops.  Nothing in this module imports
-    numpy (section 7 forbids it in ``atreeviewer/ui`` and the bundle is converted at the
-    boundary instead), and nothing here owns the draw set: the controller does, through the
-    doors in :mod:`atreeviewer.ui.facade`, because a row's toggle glyph has to agree with
+    numpy (no module under ``atreeviewer/ui`` does at module scope, so the bundle is
+    converted at the boundary instead) and nothing here owns the draw set: the
+    controller does, through the doors in :mod:`atreeviewer.ui.facade`, because a
+    row's toggle glyph has to agree with
     the frame from one answer and not from a copy the view keeps of the last one it saw.
 
 What the rows carry (ruling 10.42)
@@ -479,24 +480,39 @@ class HierarchyOutlineModel(QAbstractItemModel):
         the row keeps claiming the old answer until the next full reload.  Rewriting the
         two list entries and emitting :attr:`dataChanged` is the whole update: no reset,
         because a reset would drop the user's expansion and scroll position for one badge.
+
+        Nothing is written until the answer is known to be usable.  The kind used to land in the
+        bundle before the cluster was parsed, so a reply that carried a kind but no parsable
+        cluster returned ``False`` -- "the session did not take this" -- while leaving the row
+        claiming the new kind with the old cluster, which is a badge that describes no
+        representation the controller has.  A missing cluster now means "keep the one on the row",
+        and the return value only reports what was actually applied.
         """
         if not 0 <= row < self.rows:
             return False
         kinds = self._bundle.get("rep_kind")
         clusters = self._bundle.get("rep_cluster")
-        if isinstance(kinds, list) and row < len(kinds):
-            kinds[row] = str(kind) if kind else kinds[row]
-        if isinstance(clusters, list) and row < len(clusters):
+        kinds = kinds if isinstance(kinds, list) and row < len(kinds) else None
+        clusters = clusters if isinstance(clusters, list) and row < len(clusters) else None
+        if kinds is None and clusters is None:
+            return False
+        value: Optional[int] = None
+        if clusters is not None:
             try:
-                clusters[row] = int(cluster)
+                value = int(cluster)
             except (TypeError, ValueError):
-                return False
-            self._compose_text(self._bundle)
-            index = self.index_for_row(row)
-            if index.isValid():
-                self.dataChanged.emit(index, index)
-            return True
-        return False
+                value = None
+        if kind is None and value is None:
+            return False
+        if kinds is not None and kind:
+            kinds[row] = str(kind)
+        if clusters is not None and value is not None:
+            clusters[row] = value
+        self._compose_text(self._bundle)
+        index = self.index_for_row(row)
+        if index.isValid():
+            self.dataChanged.emit(index, index)
+        return True
 
     # ------------------------------------------------------------------ filter
     def set_filter(self, text: str, mode: Optional[str] = None) -> List[int]:
@@ -1042,7 +1058,14 @@ class HierarchyOutlineDelegate(QStyledItemDelegate):
         # Fold triangle: down when open, right when closed, nothing on a leaf.  The glyph is
         # drawn by icons.py so the combo arrow and this marker cannot drift apart, and the two
         # orientations are the same triangle turned a quarter: same span, same weight.
-        if model.children_of(row) or model.all_children_of(row):
+        #
+        # The predicate is the *filter aware* child list, which is also what :meth:`zone_at`
+        # hit tests and what :meth:`HierarchyOutline.toggle_row` acts on.  It used to be
+        # ``children_of or all_children_of``, so a search that hid a branch's children painted a
+        # triangle over a row that had nothing left to open, the click was consumed by the
+        # gesture, and neither the fold nor the selection moved (contract 10.42's "a control has
+        # to do what it looks like it does").
+        if model.children_of(row):
             box = zones["branch"].adjusted(2, 3, -2, -3)
             if box.width() >= 5 and box.height() >= 3:
                 # The row's secondary ink, and never the accent: a selected row is *filled* with
@@ -1420,6 +1443,12 @@ class HierarchyOutline(QTreeView):
         return accepted
 
     def set_selected_nodes(self, nodes: Sequence[int], emit: bool = True) -> List[int]:
+        """Select by node id.  The answer is the *rows* it could reach, not the nodes it was given.
+
+        Callers that route through the window (``MainWindow.set_selected_nodes``, the acceptance
+        run) read the returned list as rows, so the name says nodes and the return says rows; a
+        caller that wants node ids back reads :meth:`selected_nodes` after the call.
+        """
         rows = self._model.rows_of_nodes([int(n) for n in nodes])
         for row in rows:
             for ancestor in self._model.ancestors(row):
@@ -1432,7 +1461,19 @@ class HierarchyOutline(QTreeView):
 
     # ----------------------------------------------------------------- search
     def set_filter(self, text: str, mode: Optional[str] = None) -> Dict[str, Any]:
+        """Apply the search text and keep the rows the new filter still shows.
+
+        The model answer is a reset -- child lists change shape, and :class:`QAbstractItemModel`
+        has no honest way to announce that as a layout change -- but a reset takes the selection,
+        the cursor and the scroll position with it.  Typing one character used to empty a band the
+        user had just picked, on rows that were still on screen, and the session inherited the
+        empty set.  :meth:`refresh` already captures and restores around its own reset; this is
+        the same contract, aimed at the rows the filter kept.
+        """
         before = set(self._open_nodes)
+        kept_nodes = self.selected_nodes()
+        cursor = self.current_row()
+        cursor_node = self._model.node_at(cursor) if cursor >= 0 else -1
         matches = self._model.set_filter(text, mode)
         self._open_nodes = before
         if text.strip():
@@ -1444,6 +1485,17 @@ class HierarchyOutline(QTreeView):
                     self._open_nodes.add(self._model.node_at(ancestor))
         self._apply_expansion()
         self._match_cursor = -1
+        rows = self._model.rows_of_nodes(kept_nodes)
+        if rows or kept_nodes:
+            kept_after = [self._model.node_at(r) for r in rows]
+            self.set_selected_rows(rows, emit=bool(rows) and kept_after != kept_nodes)
+        if rows:
+            stay = self._model.row_of_node(cursor_node)
+            if stay < 0:
+                stay = rows[0]
+            index = self._model.index_for_row(stay)
+            if index.isValid():
+                self.scrollTo(index, QTreeView.PositionAtCenter)
         stats = self._model.stats()
         stats["matches"] = len(matches)
         return stats
@@ -1455,17 +1507,32 @@ class HierarchyOutline(QTreeView):
         limits the camera move to an explicit action, so the search field scrolls to the
         hit it found (:meth:`_on_search` passes False) and only the button, Enter and the
         Locate action take the viewport with them.
+
+        The cold cursor (``-1``, set by every filter change) is *before* the first match, so the
+        first step in either direction lands on an end of the list.  Advancing it arithmetically
+        in both directions put the backward step at ``len - 2`` instead: the newest hit was never
+        reachable without walking all the way round.
         """
         matches = self._model.matches()
         if not matches:
             return -1
-        self._match_cursor = (self._match_cursor + (-1 if backward else 1)) % len(matches)
+        if self._match_cursor < 0:
+            self._match_cursor = len(matches) - 1 if backward else 0
+        else:
+            self._match_cursor = (self._match_cursor + (-1 if backward else 1)) % len(matches)
         row = matches[self._match_cursor]
         self.focus_row(row, fly=fly, reason="locate")
         return row
 
     def focus_row(self, row: int, fly: bool = False, reason: str = "") -> bool:
-        """Scroll to a row, make it current, and optionally ask for the camera."""
+        """Scroll to a row, make it current, and optionally ask for the camera.
+
+        The cursor moves without touching the band: ``setCurrentIndex`` runs the selection
+        commands that come with it, so locating a row used to collapse a 200 row mip pick to the
+        one row under the cursor and push that shrunken set to the session, the material editor
+        and ``describe`` -- the same trap :meth:`focused_row` documents.  ``NoUpdate`` is Qt's own
+        answer for "move the cursor only".
+        """
         if not 0 <= row < self._model.rows:
             return False
         for ancestor in self._model.ancestors(row):
@@ -1475,7 +1542,12 @@ class HierarchyOutline(QTreeView):
         if not index.isValid():
             return False
         self.scrollTo(index, QTreeView.PositionAtCenter)
-        self.setCurrentIndex(index)
+        held = self._syncing
+        self._syncing = True
+        try:
+            self.selectionModel().setCurrentIndex(index, QItemSelectionModel.NoUpdate)
+        finally:
+            self._syncing = held
         if fly:
             self.request_focus([row], reason=reason)
         return True
@@ -1583,7 +1655,11 @@ class HierarchyOutline(QTreeView):
         picked = self.select_subtree(row, used if used >= 0 else None)
         if not band:
             return picked
-        picked["draw"] = self._draw_action("draw", band[:self._max_select], False)
+        # The whole band goes on the frame, not the capped prefix ``select_subtree`` kept for the
+        # selection.  Section 5 is explicit that the ceiling gates the selection only, and a
+        # sliced draw set put half of a mip band on screen while the status line counted the whole
+        # one -- a band you cannot read is worse than the ceiling that hid it.
+        picked["draw"] = self._draw_action("draw", band, False)
         return picked
 
     # ---------------------------------------------------------------- draw set
@@ -1777,7 +1853,9 @@ class HierarchyOutline(QTreeView):
         if not rect.isValid():
             return ""
         zones = row_zones(rect, self._model.depth_at(row))
-        if zones["branch"].contains(point) and self._model.all_children_of(row):
+        # Same predicate the delegate paints the glyph with and ``toggle_row`` acts on: a zone
+        # that answers here but cannot fold swallows the click and moves nothing.
+        if zones["branch"].contains(point) and self._model.children_of(row):
             return "branch"
         if zones["eye"].contains(point):
             return "eye"
@@ -1803,12 +1881,24 @@ class HierarchyOutline(QTreeView):
 
         The Qt double click sequence is press, release, double click, release, so the second
         gesture has to hold the rubber band the same way the first one does.
+
+        A glyph is not re-answered here.  The press that opened this gesture already toggled it,
+        and :meth:`QAbstractItemView.mouseDoubleClickEvent` emulates a fresh press whenever the
+        gesture does not match its own ``pressedIndex`` -- which a glyph gesture never does,
+        because the view took that press back before the base class saw it.  Falling through
+        there undid the click: one double click on the toggle drew the node, then drew it again,
+        and the frame ended where it started (measured as two ``toggle_draw`` calls per gesture).
+        Holding and accepting keeps the rubber band out, which is the only thing the base class
+        was still contributing.
         """
-        row = self._model.row_of_index(self.indexAt(self._event_point(event)))
+        point = self._event_point(event)
+        row = self._model.row_of_index(self.indexAt(point))
         if row >= 0 and event.button() == Qt.LeftButton:
-            if self._press_zones(row, event):
+            if self.zone_at(row, point):
                 self._gesture_hold = True
-            elif self._model.all_children_of(row):
+                event.accept()
+                return
+            if self._model.children_of(row):
                 # The row body's own double click is folded here rather than by Qt, so this
                 # gesture never reaches the base press either and holds the same way.
                 self._gesture_hold = True
@@ -1857,7 +1947,7 @@ class HierarchyOutline(QTreeView):
             self.search_requested.emit()
             return
         if key == Qt.Key_Right and modifiers & Qt.AltModifier and row >= 0:
-            if not self.is_row_open(row) and self._model.all_children_of(row):
+            if not self.is_row_open(row) and self._model.children_of(row):
                 self.toggle_row(row)
             return
         if key == Qt.Key_Left and modifiers & Qt.AltModifier and row >= 0:
@@ -2263,6 +2353,23 @@ class HierarchyOutlineTab(QWidget):
 
     def locate_selection(self) -> Dict[str, Any]:
         return self._publish(self.view.fly_selection(reason="locate"))
+
+    def draw_subtree(self, row: Optional[int] = None,
+                     mip: Optional[int] = None) -> Dict[str, Any]:
+        """The band command by its ruling 10.46 name, on the panel the ruling names.
+
+        The row menu calls :meth:`HierarchyOutline.draw_subtree` directly, so this proxy looked
+        optional until something outside the view asked for it by the documented name and got an
+        empty dict back: :meth:`MainWindow._outline_command` reads its method off the *tab*, and a
+        panel that answers ``{}`` for a command is indistinguishable from a command that did
+        nothing.  With no row it acts on the focused one, which is what a menu-less caller means.
+        """
+        target = self.view.focused_row() if row is None else int(row)
+        if target < 0:
+            self.status_message.emit("draw subtree: no row is under the cursor")
+            return {"mip": -1, "rows": 0, "total": 0, "nodes": [],
+                    "refusal": "draw subtree: no row is under the cursor"}
+        return self._publish(self.view.draw_subtree(target, mip))
 
     def open_every_branch(self) -> Dict[str, Any]:
         self._count(self.view.expand_all())

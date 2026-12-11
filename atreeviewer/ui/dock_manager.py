@@ -57,8 +57,15 @@ def default_area(tab_id: str) -> Qt.DockWidgetArea:
     kind = str(tab_id or "").split(":", 1)[0]
     return DEFAULT_AREAS.get(kind, Qt.LeftDockWidgetArea)
 
-_ORG = "ATreeViewer"
+#: The settings root the layout is persisted under, spelled to match the identity the launcher
+#: declares -- ``atreeviewer.app`` sets ``PerLeafLab`` / ``ATreeViewer`` on the QApplication, and
+#: naming the same pair here is what puts the saved arrangement in the store the program actually
+#: owns.  It used to read ``ATreeViewer`` / ``ATreeViewer``, a near identical second key that
+#: nothing else opened, so the layout looked lost on the machine that wrote it.  A test that wants
+#: its own scope passes ``settings=`` and never reaches this pair.
+_ORG = "PerLeafLab"
 _APP = "ATreeViewer"
+
 _KEY_STATE = "dock/state"
 _KEY_MODE = "dock/layout_mode"
 _KEY_VISIBLE = "dock/visible"
@@ -70,7 +77,10 @@ _KEY_VERSION = "dock/version"
 #: would put the user back on the arrangement they reported as wrong, and the new default could
 #: never be seen.  The stored version is replaced on the next persist, so only the one launch
 #: after a bump is rebuilt from defaults, which is what View > Reset layout does by hand.
-LAYOUT_VERSION = 3
+#: Version 4 is the reader side of the same rule: ``dock/visible`` stopped meaning "which panel is
+#: painted" and started meaning "which panel the user asked for", and a store written against the
+#: first reading would hide every background tab of a tabbed group on the next launch.
+LAYOUT_VERSION = 4
 
 #: Least room the panel column keeps regardless of viewport ratio (``_frame_shares``).  The
 #: outliner's row zones need 178px unfolded at depth 0 and 274px at depth 8, and its toolbar
@@ -393,12 +403,26 @@ class DockManager(QObject):
         return False
 
     def raise_tab(self, tab_id: str) -> bool:
+        """Bring one panel to the front of its group, showing it first if it was hidden.
+
+        Raising is a visibility route exactly like :meth:`set_tab_visible`, so it has to keep the
+        hidden list honest.  It used to leave the id behind: the panel came on screen while still
+        counted as hidden, which ticked it unchecked in View and dropped it out of the next
+        arrangement rebuild -- the tab a person had just clicked, gone on the next mode change.
+        """
         panel = self._panels.get(tab_id)
         if panel is None:
             return False
+        was_hidden = tab_id in self._hidden
+        if was_hidden:
+            self._hidden.remove(tab_id)
         panel.setVisible(True)
         panel.raise_()
         self.tab_raised.emit(tab_id)
+        if was_hidden:
+            # Only a real change of state is an arrangement change; a raise inside an already
+            # visible group moves a tab and writes nothing the store does not already hold.
+            self.persist()
         return True
 
     def reorder(self, source: int, target: int) -> bool:
@@ -603,6 +627,60 @@ class DockManager(QObject):
         except Exception:  # pragma: no cover - shiboken always ships with PySide6
             return True
 
+    @staticmethod
+    def _stored_ids(value: Any) -> List[str]:
+        """A persisted id list, whether Qt answered with a list or with one bare string.
+
+        ``QSettings`` collapses a single element list to a scalar on the round trip, so a reader
+        that assumed a list worked while two panels were open and stopped working the moment a
+        person closed one -- the shape nobody's test session passes through.
+        """
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [value] if value else []
+        try:
+            return [str(item) for item in value]
+        except TypeError:
+            return [str(value)]
+
+    def _restore_order(self, order: Sequence[str]) -> bool:
+        """Put the live panels back in the saved sequence; True when that changed anything.
+
+        An id the saved arrangement does not mention -- a panel opened since the last write --
+        keeps the tail, and one it mentions that no longer exists is dropped.  Nothing is
+        reordered against a store that named no panel a person can still see.
+        """
+        known = [tab_id for tab_id in order if tab_id in self._panels]
+        if not known:
+            return False
+        fresh = [tab_id for tab_id in self._order if tab_id not in known]
+        wanted = known + fresh
+        if wanted == self._order:
+            return False
+        self._order = wanted
+        return True
+
+    def _restore_visibility(self, visible: Sequence[str]) -> int:
+        """Hide the panels the saved session kept hidden; returns how many.
+
+        Routed through :meth:`set_tab_visible` rather than ``panel.hide()`` because the hidden
+        list is what the View menu reads for its ticks and what an arrangement rebuild filters
+        on: a panel hidden by hand would come back on the next mode change while still reading
+        unchecked.  Persisting is paused for the loop so one restore costs one write.
+        """
+        wanted = set(visible)
+        hidden = [tab_id for tab_id in self._order if tab_id not in wanted]
+        if not hidden:
+            return 0
+        self.set_persist_enabled(False)
+        try:
+            for tab_id in hidden:
+                self.set_tab_visible(tab_id, False)
+        finally:
+            self.set_persist_enabled(True)
+        return len(hidden)
+
     def persist(self) -> None:
         if not self._persist_enabled or not self._window_alive():
             return
@@ -611,10 +689,13 @@ class DockManager(QObject):
         self._settings.setValue(_KEY_VERSION, str(LAYOUT_VERSION))
         self._settings.setValue(_KEY_MODE, self._mode)
         self._settings.setValue(_KEY_ORDER, self._order)
+        # The panel list the user asked to see, which is the order less what was hidden, not the
+        # set that is painted this instant: a tabified dock reads ``isVisible() == False`` while it
+        # sits as the background tab of its group, so the old question recorded "which tab is up"
+        # and a reader of that list would close every panel the person merely switched away from.
+        # :meth:`snapshot` is where the on-screen answer belongs.
         self._settings.setValue(
-            _KEY_VISIBLE,
-            [t for t in self._order
-             if self._panels.get(t) is not None and self._panels[t].isVisible()])
+            _KEY_VISIBLE, [t for t in self._order if t not in self._hidden])
         self._settings.sync()
 
     def restore(self) -> bool:
@@ -624,6 +705,14 @@ class DockManager(QObject):
         applied: it is a picture of geometry the product no longer opens with, and keeping it
         would hide the default the user is about to judge.  The mode is read first, because a
         mode the user chose (grid, split) is an instruction, not a geometry.
+
+        Three things are persisted and all three are read back.  ``restoreState`` carries the
+        geometry -- which dock is floating, how wide each half is -- and the tab *order* and the
+        hidden set ride beside it because Qt's state does not know this manager's bookkeeping:
+        the order is what :meth:`panels` arranges by, and :attr:`_hidden` is what the View menu
+        ticks and every rebuild filters on.  A restore that applied only the geometry reopened
+        the window with the panels in creation order and every closed panel shown again, so the
+        arrangement the person left was the arrangement they did not get.
         """
         mode = self._settings.value(_KEY_MODE, self._mode)
         if isinstance(mode, str) and mode in LAYOUT_MODES:
@@ -637,6 +726,8 @@ class DockManager(QObject):
             # about itself, which is the class of bug ruling 10.42 was written against.
             self.apply_layout_mode(self._mode, persist=False)
             return False
+        order = self._stored_ids(self._settings.value(_KEY_ORDER, []))
+        visible = self._stored_ids(self._settings.value(_KEY_VISIBLE, list(self._order)))
         raw = self._settings.value(_KEY_STATE)
         restored = False
         if isinstance(raw, QByteArray):
@@ -646,6 +737,16 @@ class DockManager(QObject):
                 restored = bool(self._window.restoreState(QByteArray(raw)))
             except Exception:  # pragma: no cover - corrupt settings
                 restored = False
+        # After ``restoreState``, in both directions: the geometry it puts back can raise a dock
+        # this session is supposed to open without, and an arrangement rebuilt from the saved
+        # order is what makes that order mean something again rather than being a list on disk.
+        if self._restore_order(order):
+            self.apply_layout_mode(self._mode, persist=False)
+            self.order_changed.emit()
+        if self._restore_visibility(visible):
+            restored = True
+        if restored:
+            self.persist()
         return restored
 
     def clear_persisted(self) -> None:

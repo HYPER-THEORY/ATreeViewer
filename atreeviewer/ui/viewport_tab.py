@@ -54,7 +54,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from PySide6.QtCore import QEvent, QObject, QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QImage, QWheelEvent
 from PySide6.QtWidgets import (
-    QLabel, QSizePolicy, QVBoxLayout, QWidget,
+    QLabel, QMenu, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from . import icons, status_text, theme
@@ -105,6 +105,11 @@ class ViewportTab(QWidget):
     #: Emitted when the controller's switch surface changed, which is how a menu
     #: learns that a capability only appeared after the first real frame.
     capabilities_changed = Signal(dict)
+    #: The canvas context menu asked for an image the window has to name a path for.
+    #: Section 5's right click is a *menu*, and the one entry that needs a file dialog
+    #: belongs to the window that already owns ``File > Save image``; going through a
+    #: signal keeps one dialog and one writer instead of a second copy here.
+    capture_requested = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None, controller: Any = None,
                  camera: Any = None, renderer: Any = None) -> None:
@@ -222,6 +227,14 @@ class ViewportTab(QWidget):
         self._last_activity = time.monotonic()
         self._drag_button: Optional[Qt.MouseButton] = None
         self._drag_last: Optional[QPointF] = None
+        # Alt + left drag is section 5's pan fallback, so a left drag has two meanings and the
+        # modifier has to be remembered for the moves that follow the press.
+        self._drag_pan = False
+        # Wall clock the tab spent hidden while a first frame was still owed.  The budget in
+        # :meth:`_debt_open` is time the *user waited for a picture*, and a tab nobody could see
+        # was never allowed to spend it, so the hidden span is parked here instead of counted.
+        self._debt_hidden = 0.0
+        self._debt_hidden_at = None
         self._disposed = False
         self._resize_timer_running = False
 
@@ -436,6 +449,13 @@ class ViewportTab(QWidget):
         self._switch_error = _send_command(
             self._facade, ("set_voxel_backend",), name)
         if not self._switch_error:
+            # The backend decides how the voxels are rasterised, so the picture on screen is
+            # stale the moment the controller accepts the switch.  Every other door on this tab
+            # asks for the redraw it just caused (``select_color_mode``, ``toggle_layer``,
+            # ``set_channel``); this one only re-synced the widgets, so a hardware->compute change
+            # left the old frame up and the pump already idled -- the panel said compute, the
+            # canvas showed hardware until the next unrelated change.
+            self.mark_dirty()
             self.controls.set_backends(
                 [item for item in self.controls.values().get("backends") or []
                  if item != "-"], name)
@@ -660,11 +680,15 @@ class ViewportTab(QWidget):
             self._debt_gate = ""
             self._debt_started = time.monotonic()
             self._debt_attempts = 0
+            self._debt_hidden = 0.0
+            self._debt_hidden_at = None if self.isVisible() else time.monotonic()
             self.mark_dirty()
             return self.base_frame_state()
         self._frame_debt = 1
         self._debt_attempts = 0
         self._debt_started = time.monotonic()
+        self._debt_hidden = 0.0
+        self._debt_hidden_at = None if self.isVisible() else time.monotonic()
         self._debt_reason = str(reason or "target attached")
         self._debt_settled = ""
         self._debt_note = ""
@@ -721,6 +745,13 @@ class ViewportTab(QWidget):
         :data:`FIRST_FRAME_BUDGET_MS` of wall clock.  A tab nobody can feed must stop
         owing a frame instead of pumping forever, and the reason it stopped is recorded
         where a test and the acceptance report can read it.
+
+        The clock is *visible* time.  :meth:`_on_tick` stops asking for a tab that is off screen
+        (CONTRACT.md 10.8), so an obligation opened just before the user switched tabs spent its
+        250 ms in a stack nobody looked at and settled as ``refused`` the moment it came back --
+        the one moment the frame was actually owed.  :meth:`hideEvent` parks the span here and
+        :meth:`showEvent` hands it back, so hiding the tab pauses the budget rather than burning
+        it.
         """
         if not self._frame_debt:
             return False
@@ -728,7 +759,10 @@ class ViewportTab(QWidget):
             self._settle_debt("refused", "%d frame requests went unanswered: %s" % (
                 self._debt_attempts, self._debt_refusal()))
             return False
-        elapsed = (time.monotonic() - self._debt_started) * 1000.0
+        hidden = self._debt_hidden
+        if self._debt_hidden_at is not None:
+            hidden += (time.monotonic() - self._debt_hidden_at) * 1000.0
+        elapsed = (time.monotonic() - self._debt_started) * 1000.0 - hidden
         if elapsed >= FIRST_FRAME_BUDGET_MS:
             self._settle_debt("refused", "the first frame was not produced within "
                                           "%.0f ms: %s" % (elapsed, self._debt_refusal()))
@@ -1016,7 +1050,7 @@ class ViewportTab(QWidget):
         One frame is downloaded once: the answer is memoized against the frame counter, so a
         second reader inside the same tick (the blit and a capture, say) reuses the array
         instead of asking the source for a second texture download of the same frame.  A new
-        frame number is the only thing that invalidates it, and :meth:`_reset_canvas_route`
+        frame number is the only thing that invalidates it, and :meth:`_reset_present_route`
         drops it because the route that produced the held array is gone.  ``reuse=False`` is
         for a caller that has just drawn a frame this tab does not count (an export): reusing
         the held array there could hand back the frame before that one.
@@ -1377,7 +1411,15 @@ class ViewportTab(QWidget):
         return self._frame_count > before
 
     def _present_frame(self) -> float:
-        """Draw handler registered on the canvas: one frame, timing recorded."""
+        """Draw handler registered on the canvas: one frame, timing recorded.
+
+        The disposal guard is not decoration.  ``dispose`` drops the handler, but a callback the
+        canvas already scheduled still lands here, and asking a released device to draw into a
+        released texture is the abort CONTRACT.md section 9.2 says cannot be caught from Python --
+        an uncaught C++ abort takes the whole process, not just the tab.
+        """
+        if self._disposed:
+            return 0.0
         width, height = self.physical_size()
         ms, error = self._draw_once(int(width), int(height))
         return self._apply_frame(ms, error)
@@ -1884,14 +1926,22 @@ class ViewportTab(QWidget):
             return "", status_text.image_refused("no output path given")
         if self._disposed:
             return "", status_text.image_refused("this viewport is closed")
+        refused = ""
         for holder in self._target_holders():
-            written = self._capture_through_writer(holder, target)
-            if written is not None:
-                return written
+            written, refusal = self._capture_through_writer(holder, target)
+            if written:
+                return written, ""
+            if refusal and not refused:
+                # A writer door that exists and fails is worth reporting, but not before the
+                # routes below it have been tried: their absence is what the second and third
+                # bullets of this docstring are for.  The first refusal wins because it names the
+                # door this session actually publishes.
+                refused = refusal
         array, note = self._capture_array()
         if array is None:
-            self._captured = {"path": "", "error": note}
-            return "", status_text.image_refused(note)
+            reason = refused or note
+            self._captured = {"path": "", "error": reason}
+            return "", status_text.image_refused(reason)
         image = _image_from_pixels(array)
         if image is None or image.isNull():
             reason = "pixel readback is not an 8 bit RGB(A) image"
@@ -1919,8 +1969,12 @@ class ViewportTab(QWidget):
         """What the last :meth:`capture_png` call produced (``{}`` before one)."""
         return dict(self._captured)
 
-    def _capture_through_writer(self, holder: Any, target: str) -> Optional[Tuple[str, str]]:
-        """Use a frame source that exports by itself, or ``None`` if it cannot.
+    def _capture_through_writer(self, holder: Any,
+                                target: str) -> Tuple[Optional[str], str]:
+        """``(path, "")`` when a frame source exported itself, ``(None, reason)`` when it tried.
+
+        ``(None, "")`` means the holder has no writer door at all, which is the signal for
+        :meth:`capture_png` to fall through to the readback routes rather than report a failure.
 
         Two shapes exist: a writer that takes the path and a door that hands back the
         encoded bytes.  Bytes are only accepted when they carry the PNG signature, so a
@@ -1945,11 +1999,12 @@ class ViewportTab(QWidget):
         if callable(encoder):
             try:
                 payload = encoder()
-            except Exception:
-                return None
+            except Exception as exc:
+                return None, status_text.image_refused(
+                    "capture_bytes: {0}: {1}".format(type(exc).__name__, exc))
             raw = bytes(payload) if payload is not None else b""
             if not raw.startswith(b"\x89PNG"):
-                return None
+                return None, "capture_bytes answered with something that is not a PNG"
             try:
                 with open(target, "wb") as handle:
                     handle.write(raw)
@@ -1959,7 +2014,7 @@ class ViewportTab(QWidget):
             self._captured = {"path": os.path.abspath(target), "bytes": len(raw),
                               "door": "capture_bytes", "error": ""}
             return target, ""
-        return None
+        return None, ""
 
     def _capture_array(self) -> Tuple[Any, str]:
         """``(pixels, refusal)``: a fresh offscreen frame, else the presented one.
@@ -2027,7 +2082,12 @@ class ViewportTab(QWidget):
                 self._switch_error = "controller kept channel '%s'" % str(accepted)
                 name = str(accepted)
                 if name not in self._channels:
-                    return False
+                    # Section 10.2 makes the controller the source of the accepted names, so a
+                    # channel it settled on is available whether or not this list was told about
+                    # it.  Refusing here reported "refused by controller" for a switch that had
+                    # already happened, and skipped the sync, so the overlay, the menu and the
+                    # frame each kept a different channel.
+                    self._channels.append(name)
         changed = name != self._channel
         self._channel = name
         self._sync_switches()
@@ -2273,6 +2333,60 @@ class ViewportTab(QWidget):
     def zoom(self, delta: float) -> None:
         self._drive("zoom", (delta,))
 
+    # ------------------------------------------------------------ context menu
+    def build_context_menu(self) -> QMenu:
+        """The canvas menu, built without being shown (CONTRACT.md section 5).
+
+        Section 5 asks for "right click opens a context menu", and until now the viewport had no
+        menu to open: the switch surface existed only in the corner card and the shell's Render
+        menu, so a person working in the picture had to leave it to change what the picture shows.
+
+        Same shape as the outliner's row menu, for the same reason: every entry calls a door this
+        tab already has, so the card, the Render menu and this menu cannot grow three behaviours
+        for one switch, and a builder that does not pop a modal loop is a builder a test or the
+        acceptance run can read.  Labels are display, ``setData`` carries the id.
+        """
+        menu = QMenu(self)
+        menu.setObjectName("viewportMenu")
+        menu.addAction(theme.title_case("fit the asset"), self.fit_to_bounds)
+        if self._flight is not None:
+            menu.addAction(theme.title_case("stop the flight"),
+                           lambda: self.cancel_flight("context menu"))
+        menu.addSeparator()
+        channel_menu = menu.addMenu(theme.title_case("channel"))
+        for name in self._channels:
+            action = channel_menu.addAction(theme.option_label(name))
+            action.setData(name)
+            action.setCheckable(True)
+            action.setChecked(str(name) == str(self._channel))
+            action.triggered.connect(
+                lambda _checked=False, target=name: self.set_channel(target))
+        backends = [str(item) for item in (self.controls.values().get("backends") or ())
+                    if str(item) != "-"]
+        if backends:
+            backend_menu = menu.addMenu(theme.title_case("voxel backend"))
+            current = self.controls.backend()
+            for name in backends:
+                action = backend_menu.addAction(theme.option_label(name))
+                action.setData(name)
+                action.setCheckable(True)
+                action.setChecked(name == current)
+                action.triggered.connect(
+                    lambda _checked=False, target=name: self.select_backend(target))
+        menu.addSeparator()
+        # The export needs a path, and the path belongs to the window's File menu: emitting the
+        # ask instead of opening a second dialog keeps one dialog, one writer and one report.
+        menu.addAction(theme.title_case("save the image..."),
+                       lambda: self.capture_requested.emit())
+        return menu
+
+    def context_menu(self, at: Any) -> QMenu:
+        """Build and show the canvas menu at a global point."""
+        menu = self.build_context_menu()
+        if not menu.isEmpty():
+            menu.exec(at)
+        return menu
+
     # ----------------------------------------------------------------- layout
     def _layout_corner(self) -> None:
         # The channel dropdown lives inside :class:`OverlayControls`, so the
@@ -2322,6 +2436,10 @@ class ViewportTab(QWidget):
         change or a selection made in another tab landed while nothing was drawing.
         """
         super().showEvent(event)
+        if self._debt_hidden_at is not None:
+            # End the parked hidden span: the budget starts running again from this moment.
+            self._debt_hidden += (time.monotonic() - self._debt_hidden_at) * 1000.0
+            self._debt_hidden_at = None
         if self._frame_debt and self._debt_gate.startswith("the tab is not"):
             # The reason the ask was gated is gone now that there is a surface.
             self._debt_gate = ""
@@ -2331,6 +2449,19 @@ class ViewportTab(QWidget):
             self.request_base_frame("tab shown")
             return
         self.mark_dirty()
+
+    def hideEvent(self, event):  # noqa: N802 - Qt naming
+        """Start billing the first-frame budget in invisible time, i.e. not at all.
+
+        The pump gate is deliberately one-directional: becoming visible picks the asking back up,
+        and nothing ever said the clock should stop while it could not.  A tab hidden with an open
+        obligation therefore aged :data:`FIRST_FRAME_BUDGET_MS` on the wall clock without being
+        allowed a single attempt, so switching back reported "the first frame was not produced
+        within 250 ms" for time the user spent looking at another tab.
+        """
+        super().hideEvent(event)
+        if self._frame_debt and self._debt_hidden_at is None:
+            self._debt_hidden_at = time.monotonic()
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         """Translate canvas/host mouse input into orbit camera motion."""
@@ -2343,12 +2474,16 @@ class ViewportTab(QWidget):
             return self._filter_press(event) or False
         if kind == QEvent.MouseMove:
             return self._filter_move(event) or False
+        if kind == QEvent.ContextMenu:
+            # Section 5's "right click opens a context menu".  Qt sends this for the key/menu
+            # request as well as for the button, and it has to be answered here rather than by
+            # ``contextMenuEvent``: the canvas is a child widget, and the event that arrives on
+            # it never reaches this tab's own handler.
+            self.context_menu(event.globalPos())
+            return True
         if kind in (QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick):
             if kind == QEvent.MouseButtonRelease:
-                self._drag_button = None
-                self._drag_last = None
-                if self._camera is not None:
-                    self.unsetCursor()
+                self._end_drag()
             return False
         if kind in (QEvent.Resize, QEvent.Show):
             self._layout_corner()
@@ -2358,37 +2493,81 @@ class ViewportTab(QWidget):
     def _filter_wheel(self, event: QWheelEvent) -> bool:
         steps = event.angleDelta().y() / WHEEL_UNIT
         if steps == 0:
+            # A trackpad, and a high resolution wheel, report only a pixel delta.  Reading just
+            # ``angleDelta`` left those devices with no dolly at all: the gesture moved nothing
+            # while the pointer was over the one widget it is supposed to move.
+            pixels = event.pixelDelta()
+            steps = float(pixels.y() or pixels.x()) / WHEEL_UNIT
+        if steps == 0:
             return False
         self.zoom(steps * WHEEL_UNIT)
         return True
+
+    def _end_drag(self) -> None:
+        """Forget an in progress camera drag and put the pointer back."""
+        self._drag_button = None
+        self._drag_last = None
+        self._drag_pan = False
+        if self._camera is not None:
+            self.unsetCursor()
+
+    @staticmethod
+    def _global_point(event):
+        """The global position of a mouse or context menu event, whichever API it carries."""
+        getter = getattr(event, "globalPosition", None)
+        if callable(getter):
+            try:
+                return getter().toPoint()
+            except (AttributeError, TypeError):
+                pass
+        return event.globalPos()
 
     def _filter_press(self, event) -> bool:
         button = event.button()
         if button == Qt.LeftButton:
             self._drag_button = Qt.LeftButton
             self._drag_last = QPointF(event.position())
-            self.setCursor(Qt.OpenHandCursor)
+            # Section 5: "``Alt`` + left drag is a pan fallback".  Middle drag stays the primary
+            # gesture; this is the one for a device or a window manager that never hands the
+            # application a middle button, and it was simply missing.
+            self._drag_pan = bool(event.modifiers() & Qt.AltModifier)
+            self.setCursor(Qt.ClosedHandCursor if self._drag_pan else Qt.OpenHandCursor)
             self.mark_dirty()
             return True
         if button == Qt.MiddleButton:
             self._drag_button = Qt.MiddleButton
             self._drag_last = QPointF(event.position())
+            self._drag_pan = False
             self.setCursor(Qt.ClosedHandCursor)
             self.mark_dirty()
             # Swallow it: wgpu's own canvas must not start Qt's autoscroll.
+            return True
+        if button == Qt.RightButton:
+            # The right button is the menu, not a camera gesture: forwarding it would let the
+            # canvas open a drag that its release (spent on the menu) can never close.
+            self.context_menu(self._global_point(event))
             return True
         return False
 
     def _filter_move(self, event) -> bool:
         if self._drag_button is None or self._drag_last is None:
             return False
+        if not (event.buttons() & self._drag_button):
+            # The button that opened this drag is no longer held: its release went somewhere else
+            # -- a context menu, a second window, an alt+tab.  Without this check the stale state
+            # made every later move orbit the camera with no button down at all, and the hand
+            # cursor stayed on the viewport until the tab was rebuilt.
+            self._end_drag()
+            return False
         position = QPointF(event.position())
         delta = position - self._drag_last
         self._drag_last = position
-        if self._drag_button == Qt.LeftButton:
-            self.orbit(delta.x(), delta.y())
-        elif self._drag_button == Qt.MiddleButton:
+        if self._drag_button == Qt.MiddleButton:
             self.pan(delta.x(), delta.y())
+        elif self._drag_pan:
+            self.pan(delta.x(), delta.y())
+        else:
+            self.orbit(delta.x(), delta.y())
         return True
 
     # ---------------------------------------------------------------- teardown
@@ -2643,12 +2822,20 @@ def _image_from_pixels(array: Any) -> Optional[QImage]:
         row_in = width * 3
         if len(raw) < row_in * height:
             return None
-        buffer = bytearray(rows)
-        opaque = b"\xff" * width
+        # An RGB row has to be *de-interleaved* into the RGBA stride, not copied into it.  Three
+        # contiguous bytes per pixel against four in the destination means the naive
+        # ``buffer[start:start+row_in] = row`` lands pixel 1 one byte early, pixel 2 two bytes
+        # early, and the alpha stamp then overwrites bytes that belonged to those pixels -- so an
+        # ``(H, W, 3)`` readback exported a sheared, half-black image and the 4 channel route,
+        # which needs no expansion, looked fine.  One strided write per channel keeps the copy in
+        # C and puts every byte where the format says it goes; the buffer starts fully opaque, so
+        # the alpha lane needs no pass at all.
+        buffer = bytearray(b"\xff" * rows)
         for row in range(height):
+            line = raw[row * row_in:(row + 1) * row_in]
             start = row * stride
-            buffer[start:start + row_in] = raw[row * row_in:(row + 1) * row_in]
-            buffer[start + 3:start + stride:4] = opaque
+            for channel in range(3):
+                buffer[start + channel:start + stride:4] = line[channel::3]
         data = bytes(buffer)
     image = QImage(data, width, height, stride, QImage.Format_RGBA8888)
     if image.isNull():

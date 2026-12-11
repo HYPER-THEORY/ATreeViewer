@@ -604,6 +604,55 @@ class TestDockManager(unittest.TestCase):
         self.assertEqual(self.docks.tab_ids(), ["C", "A"])
         self.assertIsNone(self.docks.panel("B"))
 
+    def test_the_saved_order_and_hidden_set_are_read_back(self):
+        """The two keys beside the geometry are the other half of the arrangement.
+
+        ``restoreState`` puts back the shape of each dock; it does not know that this manager keeps
+        a tab order of its own or which panels the person unchecked, so a restore that read the
+        geometry alone reopened the window with the panels in creation order and every hidden panel
+        shown again -- the arrangement written on close was not the one read on open.  The hidden
+        set is also what :attr:`DockManager._hidden` feeds the View menu ticks and every rebuild,
+        so a panel that came back merely unraised would tick as shown while being hidden by hand a
+        moment later.
+        """
+        self._add()
+        self.docks.reorder(0, 2)
+        self.docks.set_tab_visible("C", False)
+        _pump()
+        self.assertEqual(self.docks.tab_ids(), ["B", "C", "A"])
+        self.docks.persist()
+        # What a fresh session looks like before it has read anything: creation order, nothing
+        # the user asked to keep out.
+        self.docks._order = ["A", "B", "C"]
+        self.docks._hidden = []
+        self.assertTrue(self.docks.restore())
+        self.assertEqual(self.docks.tab_ids(), ["B", "C", "A"],
+                         "the stored tab order was ignored")
+        self.assertFalse(self.docks.panel("C").isVisible(),
+                         "a panel the last session hid came back on screen")
+        self.assertIn("C", self.docks._hidden,
+                      "the hidden set was not restored, so the View menu ticks it as shown")
+
+    def test_raising_a_hidden_panel_takes_it_out_of_the_hidden_set(self):
+        """The third route that changes visibility has to keep the same bookkeeping as the other two.
+
+        :meth:`DockManager.raise_tab` showed the panel and stopped there, so the id stayed listed as
+        hidden: View ticked it unchecked, and the next arrangement rebuild -- a mode change, which
+        filters on that list -- dropped the panel the person had just clicked on screen.
+        """
+        self._add()
+        self.docks.set_tab_visible("C", False)
+        _pump()
+        self.assertTrue(self.docks.raise_tab("C"))
+        self.assertTrue(self.docks.panel("C").isVisible())
+        self.assertNotIn("C", self.docks._hidden,
+                         "the raised panel was still counted as hidden")
+        self.docks.set_layout_mode("split_v")
+        _pump()
+        self.assertTrue(self.docks.panel("C").isVisible(),
+                        "the raised tab vanished on the next arrangement rebuild")
+        self.assertIn("C", self.docks.snapshot()["visible"], self.docks.snapshot())
+
     def test_persist_and_restore_round_trip(self):
         self._add()
         self.docks.set_layout_mode("grid")
@@ -628,7 +677,7 @@ class TestDockManager(unittest.TestCase):
         keys = self.settings.allKeys()
         self.assertIn("dock/version", keys, keys)
         self.assertEqual(self.settings.value("dock/version"), str(LAYOUT_VERSION))
-        self.assertEqual(LAYOUT_VERSION, 3,
+        self.assertEqual(LAYOUT_VERSION, 4,
                          "bump only with a ruling that moves a shipped default, then re-archive")
         self.docks.clear_persisted()
         self.assertNotIn("dock/version", self.settings.allKeys())
@@ -3396,9 +3445,10 @@ class TestHierarchyOutline(unittest.TestCase):
                          [theme_module.option_label(r["label"]) for r in reps])
         self.assertEqual([a.data() for a in checkable],
                          [int(r["cluster"]) for r in reps])
-        self.assertEqual([a for a in checkable if a.isChecked()], [checkable[-1]],
+        shown = int(self.controller.default_representation(0)["cluster"])
+        self.assertEqual([a.data() for a in checkable if a.isChecked()], [shown],
                          "the tick must sit on the cluster the session shows")
-        self.assertEqual(checkable[-1].data(), self.model.representation_ref(row))
+        self.assertEqual(shown, self.model.representation_ref(row))
         self.assertIn("Controller Default", [a.text() for a in menu.actions()])
         # It is reachable from the row: the context menu carries exactly one submenu.
         subs = [a for a in self.view.build_context_menu(row).actions() if a.menu()]
@@ -3425,7 +3475,10 @@ class TestHierarchyOutline(unittest.TestCase):
         reps = self.controller.representations(0)
         changed = []
         self.tab.draw_changed.connect(changed.append)
-        target = int(reps[0]["cluster"])
+        shown = self.controller.chosen_cluster(0)
+        others = [int(rep["cluster"]) for rep in reps if int(rep["cluster"]) != shown]
+        self.assertTrue(others, "the node has only the representation it already shows: %s" % reps)
+        target = others[-1]
         self.assertNotEqual(target, self.controller.chosen_cluster(0))
         result = self.view.choose_representation(row, target)
         _pump()
@@ -4106,8 +4159,15 @@ class TestCameraFlight(unittest.TestCase):
         self.assertFalse(plain._advance_flight(), state)
         center = [(0.0 + 2.0) * 0.5] * 3
         self.assertEqual(plain.camera.target, center, state)
-        self.assertAlmostEqual(plain.camera.distance, 2.0 * 1.6, places=6,
+        # The framing rule is owned by ``atreeviewer.core.camera``, so the fallback is
+        # pinned against the owner's answer instead of against a second copy of the
+        # number written here (section 10.2: one rule, read by the other party).
+        from atreeviewer.core import camera as core_camera
+        owner = core_camera.OrbitCamera()
+        owner.fit(self.GOAL)
+        self.assertAlmostEqual(plain.camera.distance, float(owner.distance), places=6,
                                msg="the fallback camera did not frame the box: %s" % (state,))
+        self.assertGreater(plain.camera.distance, 1.0, state)
 
     def test_a_node_without_a_box_is_refused_and_the_camera_stays(self):
         """A half read box must not be flown to -- that is the origin, not the node (10.36)."""

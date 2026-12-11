@@ -194,6 +194,21 @@ def read_double_sided(material: Dict[str, Any]) -> Optional[bool]:
     return None
 
 
+def _alpha_clip_value(value: Any) -> float:
+    """A threshold as a number, or :data:`DEFAULT_ALPHA_CLIP` when the asset left it blank.
+
+    ``None`` is a legal answer for a material the file never specified -- that is how an authored
+    catalog says "unset" -- and reloading the catalog used to raise ``float(None)`` out of
+    :meth:`MaterialEditorTab.refresh`, which took the whole panel down over one empty field.
+    Nothing is clamped here: the authored snapshot has to keep what the file said, and only the
+    user's own write (:meth:`MaterialEditorTab.set_alpha_clip`) is bounded.
+    """
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(DEFAULT_ALPHA_CLIP)
+
+
 def model_catalog(controller: Any) -> List[Dict[str, Any]]:
     """The shading models and their parameter specs, asked of the controller.
 
@@ -849,8 +864,8 @@ class MaterialEditorTab(QWidget):
             merged = default_material(int(data.get("index", index)),
                                       data.get("name"))
             merged.update(data)
-            merged["alpha_clip"] = float(merged.get("alpha_clip",
-                                                    DEFAULT_ALPHA_CLIP))
+            merged["alpha_clip"] = _alpha_clip_value(merged.get("alpha_clip",
+                                                                DEFAULT_ALPHA_CLIP))
             merged["params"] = dict(merged.get("params") or {})
             self._materials.append(merged)
         # The reset marks answer "what did the asset say", and this is the only moment the
@@ -957,8 +972,8 @@ class MaterialEditorTab(QWidget):
         self._show_path(self.normal_edit, material.get("normal_map"))
         self._show_thumbs(material)
         self.clip_spin.blockSignals(True)
-        self.clip_spin.setValue(float(material.get("alpha_clip",
-                                                   DEFAULT_ALPHA_CLIP)))
+        self.clip_spin.setValue(_alpha_clip_value(material.get("alpha_clip",
+                                                              DEFAULT_ALPHA_CLIP)))
         self.clip_spin.blockSignals(False)
         self._show_source(material)
         self._show_model(material)
@@ -1073,7 +1088,7 @@ class MaterialEditorTab(QWidget):
             if position is None:
                 # A model the catalog does not describe still has to be readable: the
                 # row says what it is instead of the combo quietly showing Standard.
-                self.model_combo.addItem(_model_label(model))
+                self.model_combo.addItem(theme.option_label(model), str(model))
                 self.model_combo.setCurrentIndex(self.model_combo.count() - 1)
             else:
                 self.model_combo.setCurrentIndex(position)
@@ -1115,7 +1130,7 @@ class MaterialEditorTab(QWidget):
                 self.model_combo.clear()
                 for row in self._catalog or [{"name": model, "label": model,
                                               "params": []}]:
-                    self.model_combo.addItem(_model_label(str(row["name"])),
+                    self.model_combo.addItem(_model_text(row),
                                              str(row["name"]))
             finally:
                 self.model_combo.blockSignals(False)
@@ -1327,7 +1342,7 @@ class MaterialEditorTab(QWidget):
     def _on_reset_clip(self) -> None:
         if self._current is None:
             return
-        wanted = float(self._authored_for(self._current).get(
+        wanted = _alpha_clip_value(self._authored_for(self._current).get(
             "alpha_clip", DEFAULT_ALPHA_CLIP))
         self.set_alpha_clip(int(self._current), wanted)
 
@@ -1446,8 +1461,8 @@ class MaterialEditorTab(QWidget):
             wanted = str(authored.get(key) or "")
             if str(material.get(key) or "") != wanted:
                 self.apply_map(target, kind, wanted)
-        self.set_alpha_clip(target, float(authored.get("alpha_clip",
-                                                      DEFAULT_ALPHA_CLIP)))
+        self.set_alpha_clip(target, _alpha_clip_value(authored.get("alpha_clip",
+                                                                   DEFAULT_ALPHA_CLIP)))
         params = self._reset_params(target)
         fresh = self.material(target) or material
         fresh["params"] = params
@@ -1608,17 +1623,31 @@ class MaterialEditorTab(QWidget):
         return read_double_sided(material)
 
     def set_alpha_clip(self, index: int, value: float) -> Dict[str, Any]:
+        """Write one row's alpha threshold, and keep the local copy only if the controller took it.
+
+        The order is the one :meth:`set_double_sided` uses and for the same reason: this panel's
+        mirror, its change log and its reset mark all answer from ``_materials``, so a copy written
+        before the asset refused would leave a row that reads, saves and reports a threshold the
+        session is not drawing.  The refusal is reported rather than swallowed, and the repaint
+        puts the field back to what the controller still says.
+        """
         material = self.material(index)
         if material is None:
             raise KeyError("no material {0}".format(index))
         clamped = max(0.0, min(1.0, float(value)))
+        setter = getattr(self._facade, "set_alpha_clip", None)
+        if callable(setter):
+            try:
+                setter(int(index), clamped)
+            except Exception as exc:
+                self.last_map_error = "{0}: {1}".format(type(exc).__name__, exc)
+                self.error.emit(self.last_map_error)
+                self._show_current()
+                return dict(material)
         material["alpha_clip"] = clamped
         position = self._position_of(index)
         if position is not None:
             self._materials[position]["alpha_clip"] = clamped
-        setter = getattr(self._facade, "set_alpha_clip", None)
-        if callable(setter):
-            setter(int(index), clamped)
         self.change_log.append((int(index), "alpha_clip", clamped))
         if self._current == int(index):
             self._show_current()
@@ -1627,7 +1656,7 @@ class MaterialEditorTab(QWidget):
 
     def alpha_clip(self, index: int) -> float:
         material = self.material(index)
-        return float(material["alpha_clip"]) if material else DEFAULT_ALPHA_CLIP
+        return _alpha_clip_value((material or {}).get("alpha_clip"))
 
     def set_model(self, index: int, model: str) -> Dict[str, Any]:
         """Switch one row's shading model and re-key the parameter rows.
@@ -1813,8 +1842,17 @@ class MaterialEditorTab(QWidget):
             self.error.emit(str(exc))
 
 
-def _model_label(model: str) -> str:
-    return str(model).replace("_", " ").strip().title()
+def _model_text(row: Dict[str, Any]) -> str:
+    """The display name of one catalog row, which is the engine's own when it has one.
+
+    Ruling 10.46: the label is for the person and the id is for the wiring, and the shading model
+    table is the only place that knows how a model wants to be spelled.  Where the row says nothing,
+    :func:`atreeviewer.ui.theme.option_label` is the single title case rule the rest of the panel
+    uses; this module used to carry a fourth spelling of its own.
+    """
+    label = str(row.get("label") or "").strip()
+    name = str(row.get("name") or "").strip()
+    return label or theme.option_label(name or label)
 
 
 def _mark_button(tip: str, name: str, parent: QWidget, icon: QIcon,
