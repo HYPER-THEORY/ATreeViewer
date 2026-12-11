@@ -364,7 +364,8 @@ class HierarchyIndex(object):
             offsets = offsets[keep]
             counts = counts[keep]
             group = group[keep]
-            if (offsets < 0).any() or (offsets + counts > indices.size).any():
+            # The offsets are unsigned, so only the upper edge can be crossed.
+            if (offsets + counts > indices.size).any():
                 bad = int(np.flatnonzero(offsets + counts > indices.size)[0])
                 raise AtreeFormatError(
                     "node %d voxel range [%d, %d) is outside the voxel cluster "
@@ -410,7 +411,9 @@ class HierarchyIndex(object):
         """
         cluster = int(cluster)
         if cluster < 0 or cluster >= self.cluster_count:
-            raise AtreeFormatError("cluster index %d is out of range" % cluster)
+            raise AtreeFormatError(
+                "cluster index %d out of range 0..%d" % (cluster, self.cluster_count - 1)
+            )
         value = int(self.cluster_space[cluster])
         if value == 0:
             return SPACE_PART
@@ -423,13 +426,29 @@ class HierarchyIndex(object):
 
     def node_voxel_clusters(self, node):
         # type: (int) -> List[int]
-        node = int(node)
-        offset = int(self.nodes["voxel_index_offset"][node])
-        count = int(self.nodes["voxel_index_count"][node])
+        """The node's voxel cluster ids, in stored order.
+
+        The span rule is the one :meth:`_fill_voxel_space` applies to the whole
+        table at construction, repeated here for a caller that asks for one node:
+        a span that runs off the end is refused instead of shortened, so the level
+        list a viewer sees is the list the asset claims to have.
+        """
+        index = int(node)
+        if index < 0 or index >= self.node_count:
+            raise AtreeFormatError(
+                "node index %d out of range 0..%d" % (index, self.node_count - 1)
+            )
+        offset = int(self.nodes["voxel_index_offset"][index])
+        count = int(self.nodes["voxel_index_count"][index])
         if count <= 0:
             return []
-        end = min(offset + count, int(self.voxel_cluster_indices.size))
-        return [int(c) for c in self.voxel_cluster_indices[offset:end]]
+        size = int(self.voxel_cluster_indices.size)
+        if offset + count > size:
+            raise AtreeFormatError(
+                "node %d voxel range [%d, %d) is outside the voxel cluster index "
+                "array (%d entries)" % (index, offset, offset + count, size)
+            )
+        return [int(c) for c in self.voxel_cluster_indices[offset : offset + count]]
 
     def representations(self, node):
         # type: (int) -> List[RepresentationId]
@@ -942,8 +961,22 @@ class HierarchyProjection(object):
             raise AtreeFormatError(
                 "subtree rollup expects %d rows, got %d" % (self.row_count, int(values.shape[0]))
             )
-        dtype = values.dtype if values.dtype.kind in "ifc" else np.float64
-        prefix = np.zeros(self.row_count + 1, dtype=np.promote_types(dtype, np.int64))
+        kind = values.dtype.kind
+        if kind not in "biufc":
+            raise AtreeFormatError(
+                "subtree rollup needs a numeric column, got %s" % values.dtype
+            )
+        # A count stays a count: widening a bool or an unsigned column to float64
+        # would make the rollup of a row count print as "3.0", and an unsigned total
+        # above 2**53 would silently round. Signed and unsigned each get the widest
+        # integer of their own sign, floats and complex keep their own kind.
+        if kind == "u":
+            dtype = np.dtype(np.uint64)
+        elif kind in "bi":
+            dtype = np.dtype(np.int64)
+        else:
+            dtype = np.promote_types(values.dtype, np.float64)
+        prefix = np.zeros(self.row_count + 1, dtype=dtype)
         np.cumsum(values, out=prefix[1:])
         rows = np.arange(self.row_count, dtype=np.int64)
         out = prefix[rows + self.subtree_size.astype(np.int64)] - prefix[rows]

@@ -29,7 +29,10 @@ YAW_SPEED = 0.01
 PITCH_SPEED = 0.01
 PITCH_LIMIT = 1.45
 PAN_PIXELS_PER_FRUSTUM_HEIGHT = 1000.0
-PAN_REFERENCE_FOV_DEG = 45.0
+#: Vertical field of view the pan rate assumes, matching the renderer's default
+#: ``fov_y_deg``. A different rate would make the model slide under the cursor at a
+#: speed that does not belong to the image the user is looking at.
+PAN_REFERENCE_FOV_DEG = 50.0
 ZOOM_IN_FACTOR = 0.9
 ZOOM_OUT_FACTOR = 1.1
 MIN_DISTANCE = 1e-5
@@ -127,7 +130,11 @@ class OrbitCamera(object):
     # ------------------------------------------------------------------
     def rotate(self, dx, dy):
         # type: (float, float) -> None
-        """Screen space drag: right increases yaw, up increases pitch."""
+        """Screen space drag in widget deltas, where y grows downwards.
+
+        Right increases yaw and dragging down increases pitch, which is the sign
+        pair a mouse drag arrives with.
+        """
         self.yaw += float(dx) * YAW_SPEED
         self.pitch = float(
             min(max(self.pitch + float(dy) * PITCH_SPEED, -PITCH_LIMIT), PITCH_LIMIT)
@@ -135,7 +142,14 @@ class OrbitCamera(object):
 
     def pan(self, dx, dy):
         # type: (float, float) -> None
-        """Drag the scene with the cursor, scaled by distance and the viewport."""
+        """Drag the scene with the cursor, scaled by the orbit distance.
+
+        One pixel moves the target by ``PAN_PIXELS_PER_FRUSTUM_HEIGHT`` of the
+        frustum height at the pivot, using the renderer's reference field of view.
+        The window size is deliberately not an input: a pixel means the same
+        fraction of the view here whatever the widget is, so a drag keeps its feel
+        across a resize.
+        """
         eye = self.eye
         forward = self.target - eye
         forward = _unit(forward, self._fwd * -1.0)
@@ -151,8 +165,15 @@ class OrbitCamera(object):
 
     def zoom(self, delta):
         # type: (float) -> None
-        """Wheel zoom; a positive delta moves the eye closer."""
-        factor = ZOOM_IN_FACTOR if float(delta) > 0 else ZOOM_OUT_FACTOR
+        """Wheel zoom; a positive delta moves the eye closer, zero leaves it put.
+
+        A neutral event must not dolly: ``delta`` reaches here as a wheel step count
+        or a raw pixel delta, and both carry zero for an axis that did not move.
+        """
+        step = float(delta)
+        if step == 0.0:
+            return
+        factor = ZOOM_IN_FACTOR if step > 0 else ZOOM_OUT_FACTOR
         self.distance = float(min(max(self.distance * factor, MIN_DISTANCE), MAX_DISTANCE))
 
     # ------------------------------------------------------------------

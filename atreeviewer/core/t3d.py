@@ -9,6 +9,12 @@ to show a real Megaplant asset the way it ships::
     VectorParameterValues(4)=(ParameterInfo=(Name="Translucency Controls"),ParameterValue=(R=1.000000,G=2.000000,B=1.020000,A=0.000000),ExpressionGUID=...)
     TextureParameterValues(0)=(ParameterInfo=(Name="Base Color"),ParameterValue="/Script/Engine.Texture2D'/Game/.../T_Yoshino_Cherry_01_Foliage_CA.T_...'",ExpressionGUID=...)
     BasePropertyOverrides=(...,TwoSided=True,...,OpacityMaskClipValue=0.333300,...)
+    BasePropertyOverrides=(bOverride_BlendMode=True,bOverride_TwoSided=True,...)
+
+An override flag names the property without stating its value, and a value that
+equals the engine default is not written at all, so the second form means two
+sided is overridden *to* its default; see ``parse_t3d`` for how the two shapes are
+told apart.
 
 Every one of those lines is self contained, so the scan runs a line at a time:
 a whole-text ``.*?`` sweep between two fields would let one value bleed into the
@@ -311,6 +317,17 @@ def parse_t3d(text: str, source_path: str = "") -> T3DMaterial:
         sided = _TWO_SIDED_RE.search(body)
         if sided:
             out.two_sided = sided.group(1).lower() == "true"
+        else:
+            # ``bOverride_TwoSided`` announces that the instance replaces the
+            # parent's answer, not what the replacement is. UE leaves out a
+            # serialised field that equals its default and TwoSided defaults to
+            # False, so an override flag without a value says the parent's two
+            # sided answer is off, which is the shipped Bark material's shape. A
+            # flag of False means nothing was overridden, so the answer stays
+            # unknown and the model and name rules keep theirs.
+            flag = _B_OVERRIDE_TWO_SIDED_RE.search(body)
+            if flag and flag.group(1).lower() == "true":
+                out.two_sided = False
         clip = _CLIP_RE.search(body)
         if clip:
             out.alpha_clip = float(clip.group(1))

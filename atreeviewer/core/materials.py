@@ -425,8 +425,12 @@ class MaterialParams(object):
         self._model = _clean_model(model)
         self._params = default_params(self._model)
         if params:
+            # No ``keep_model`` here: the model arrives in this same call, so a name
+            # from another family is a contradiction rather than a loader that has not
+            # switched yet. Accepting it would leave a slider the renderer never reads
+            # riding along in ``params`` into every preset and comparison.
             for name, value in params.items():
-                self.set_param(name, value, keep_model=True)
+                self.set_param(name, value)
 
     @property
     def base_color_map_path(self):
@@ -638,6 +642,7 @@ class MaterialParams(object):
             "normal_map_path": self._normal_map_path,
             "alpha_clip": self._alpha_clip,
             "double_sided": self._double_sided,
+            "double_sided_source": self._sided_source,
             "model": self._model,
             "params": dict(self._params),
         }
@@ -656,7 +661,7 @@ class MaterialParams(object):
                 for name in PARAM_SPEC
                 if name in data
             }
-        return MaterialParams(
+        out = MaterialParams(
             base_color_map_path=data.get("base_color_map_path"),
             normal_map_path=data.get("normal_map_path"),
             alpha_clip=data.get("alpha_clip", DEFAULT_ALPHA_CLIP),
@@ -664,6 +669,14 @@ class MaterialParams(object):
             model=data.get("model", MODEL_STANDARD),
             params=dict(params) if isinstance(params, dict) else None,
         )
+        # ``copy`` has always carried the provenance; the dict form dropped it, so a
+        # sidedness the name rule inferred came back frozen as if the user had set it
+        # and no longer followed a later model switch. An older file without the key
+        # keeps the constructor's answer.
+        source = data.get("double_sided_source")
+        if source in ("model", "name") and out._double_sided is not None:
+            out._sided_source = source
+        return out
 
     def __eq__(self, other):
         # type: (object) -> bool
@@ -945,6 +958,11 @@ class MaterialTable(object):
             "materials": self.to_dict()["materials"],
         }
         text = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True)
+        # Backstop, not the mechanism: ``ensure_ascii`` escapes everything above
+        # 127, and ``_clean_path`` already refuses a non printable character, so
+        # nothing should reach here. The check stays because the mechanism is one
+        # removed argument, and a preset that failed to write as ASCII would raise
+        # UnicodeEncodeError from the file layer instead of naming the characters.
         _reject_non_ascii(text)
         target.write_text(text + "\n", encoding="ascii")
         return target
@@ -963,12 +981,7 @@ class MaterialTable(object):
             raise AtreeFormatError("material preset %s is not valid JSON: %s" % (source, exc))
         if not isinstance(data, dict):
             raise AtreeFormatError("material preset %s is not an object" % source)
-        version = data.get(PRESET_FORMAT_KEY)
-        if version is not None and int(version) != PRESET_FORMAT_VERSION:
-            raise AtreeFormatError(
-                "material preset %s uses format %r, expected %d"
-                % (source, version, PRESET_FORMAT_VERSION)
-            )
+        _check_preset_version(source, data.get(PRESET_FORMAT_KEY))
         if "materials" not in data:
             # An absent list is a broken preset, not an empty table: loading it
             # quietly would clear every material the user has.
@@ -986,8 +999,33 @@ class MaterialTable(object):
         return "MaterialTable(%d materials)" % len(self._names)
 
 
+def _check_preset_version(source, version):
+    # type: (object, object) -> None
+    """Refuse a preset that announces a format this reader cannot produce.
+
+    The number comes out of JSON, so it can be a string, a list, a float or a
+    bool. It is inspected rather than converted: ``int("2")`` and ``int(2.7)`` both
+    answer 2, which would let a file written by a different generator load as if it
+    were this one, and a conversion failure must not escape as a bare ValueError
+    from what is supposed to be a format check.
+    """
+    if version is None:
+        return
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise AtreeFormatError(
+            "material preset %s has a format version that is not an integer: %r"
+            % (source, version)
+        )
+    if version != PRESET_FORMAT_VERSION:
+        raise AtreeFormatError(
+            "material preset %s uses format %r, expected %d"
+            % (source, version, PRESET_FORMAT_VERSION)
+        )
+
+
 def _reject_non_ascii(text):
     # type: (str) -> None
+    """Refuse a literal non ASCII byte in a preset; ``save_preset`` says why this is a backstop."""
     bad = [ch for ch in text if ord(ch) > 127]
     if bad:
         raise AtreeFormatError(

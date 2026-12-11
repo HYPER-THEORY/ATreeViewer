@@ -231,7 +231,7 @@ class MaterialParams:
 class MaterialTable:
     def __init__(self, names: list[str])
     def get(self, index: int) -> MaterialParams
-    def set_map(self, index: int, kind: str, path: str | None) -> None  # "bc"|"normal"
+    def set_map(self, index: int, kind: str, path: str | None) -> None  # "base_color"|"normal"
     def set_alpha_clip(self, index: int, value: float) -> None
     def set_double_sided(self, index: int, value: bool) -> None
     def to_dict(self) -> dict
@@ -239,10 +239,27 @@ class MaterialTable:
     def load(self, path: str) -> None
 ```
 
+Map kinds are the strings in `materials.MAP_KINDS`; any other spelling is an
+`AtreeFormatError`. `"bc"` is a CLI slot label only, resolved to
+`MAP_BASE_COLOR` before it reaches the table.
+
 Map conventions: base color map RGB is color and A is opacity; normal map RG is
 the normal XY in `-1..1`, Z is reconstructed as `sqrt(saturate(1 - x*x - y*y))`,
 BA is ignored. A missing map degrades to a constant white base color and to
 vertex normals, it is never an error.
+
+`load` refuses a header or index table the payload cannot satisfy, each with an
+`AtreeFormatError` that names the row and the limit: `normal_bits` outside
+`1..8`, because the octahedral pair is two single bytes; `uv_bits` other than 16,
+because a UV pair is two u16; a `flags` bit outside `FLAG_KNOWN_BITS`, because an
+unknown flag is a format this reader has no rules for; a `decode_info_index` past
+the decode info row count; a per-cluster `attribute_stride` that disagrees with
+the header stride it is supposed to inherit; a voxel attribute block that does not
+start on a stride boundary; and a brick whose `voxel_offset` does not equal the
+previous brick's offset plus its own voxel count, which is the tiling the
+attribute stream depends on. Out of range node, cluster and material range indices
+are stated the same way rather than reaching numpy's negative wrap or a bare
+`IndexError`.
 
 ## 4. render public API (dev2)
 
