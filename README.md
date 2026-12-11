@@ -258,8 +258,9 @@ empty.png` returns `ok: true` with `"asset": null`, `"items": 0`, `"format": "12
 viewport tab calls, `render_to_target`, answers the same frame and is not a REPL verb, so the
 REPL still answers `unknown command 'render_to_target'` exactly as it did before; the pair is
 `FRAME_VERBS` in the controller, and `EmptySessionFrameTest` proves both doors return the same
-signature. The thirteen data verbs (`camera`, `channel`, `debug`, `describe`, `info`, `material`,
-`nodes`, `pick`, `representations`, `select`, `unselect`, `vertex_color`, `voxel_backend`, which
+signature. The fourteen data verbs (`channel`, `debug`, `describe`, `info`, `material`, `node`,
+`nodes`, `pick`, `representations`, `select`, `unselect`, `vertex_color`, `voxel_backend`,
+`voxel_granularity`, which
 is exactly `HeadlessController.REQUIRES_ASSET`) keep the refusal word for word, `no asset loaded,
 run 'load <path>' first`, and a frame asked while the *first* decode is still running refuses with
 `a load is still running, run 'wait' first`. No wgpu device exists until a frame is asked for: an

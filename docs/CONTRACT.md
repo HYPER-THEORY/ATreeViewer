@@ -520,7 +520,9 @@ node drawn | draw <node...> [subtree] | undraw <node...> [subtree] | toggle <nod
 representations <node>
 select <node...>            # empty list clears
 unselect <node...>
-pick <representation-label-or-index>
+pick [representation-label-or-index]      # or: pick <node> <representation-label-or-index>
+                           # a lone argument picks on the selected node; a leading
+                           # node picks on that node; no argument restores its default
 channel <name>
 vertex_color <raw|semantic>
 voxel_backend <hardware|compute>

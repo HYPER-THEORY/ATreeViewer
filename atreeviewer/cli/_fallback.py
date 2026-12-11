@@ -872,7 +872,7 @@ class OrbitCamera(object):
     PITCH_SPEED = 0.01
     PITCH_LIMIT = 1.45
     PAN_PIXELS_PER_FRUSTUM_HEIGHT = 1000.0
-    PAN_REFERENCE_FOV_DEG = 45.0
+    PAN_REFERENCE_FOV_DEG = 50.0
     ZOOM_IN_FACTOR = 0.9
     ZOOM_OUT_FACTOR = 1.1
     MIN_DISTANCE = 1e-5
@@ -956,7 +956,12 @@ class OrbitCamera(object):
         self.revision += 1
 
     def pan(self, dx: float, dy: float) -> None:
-        """Drag the scene with the cursor, scaled by distance and the viewport."""
+        """Drag the scene with the cursor, scaled by the orbit distance.
+
+        The window size is not an input, as in ``core.camera``: one pixel is a fixed
+        fraction of the frustum height at the pivot, so a drag keeps its feel across
+        a resize.
+        """
         eye = self.eye
         forward = self._unit(self.target - eye, self._fwd * -1.0)
         right = self._unit(np.cross(forward, self.up), self._right)
@@ -971,8 +976,11 @@ class OrbitCamera(object):
         self.revision += 1
 
     def zoom(self, delta: float) -> None:
-        """Wheel zoom; a positive delta moves the eye closer."""
-        factor = self.ZOOM_IN_FACTOR if float(delta) > 0 else self.ZOOM_OUT_FACTOR
+        """Wheel zoom; a positive delta moves the eye closer, zero leaves it put."""
+        step = float(delta)
+        if step == 0.0:
+            return
+        factor = self.ZOOM_IN_FACTOR if step > 0 else self.ZOOM_OUT_FACTOR
         self.distance = float(min(max(self.distance * factor, self.MIN_DISTANCE), self.MAX_DISTANCE))
         self.revision += 1
 
