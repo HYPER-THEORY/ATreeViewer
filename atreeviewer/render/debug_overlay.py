@@ -573,7 +573,13 @@ def build_scene(
                     % int(draw.cluster)
                 )
                 continue
-            grid_lines(lines, box, pitch, palette["voxel_grid_hint"], draw.model)
+            # The lattice lives in the cluster's own space: ``voxel_size`` is a local
+            # pitch and the box the frustum test uses is the world hull of the rotated
+            # corners, which is a wider box on a rotated instance. grid_lines takes its
+            # points through the transform itself, so it wants the local bounds; handing it
+            # the world hull too multiplied the instance matrix and left the grid where the
+            # cluster had been before it was placed.
+            grid_lines(lines, draw.bounds, pitch, palette["voxel_grid_hint"], draw.model)
         if missing_box:
             notes.append(
                 "voxel_grid_hint: %d draws have no usable box" % missing_box

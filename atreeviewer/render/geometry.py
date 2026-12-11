@@ -53,7 +53,14 @@ VERTEX_FLOATS = 32
 #: bytes per interleaved vertex.
 VERTEX_STRIDE = VERTEX_FLOATS * 4
 #: bytes of one DrawParams record; also the storage offset granularity.
+#:
+#: The record is its own struct with its own lane count. It happens to be the same
+#: size as an interleaved vertex, but borrowing :data:`VERTEX_FLOATS` for it would
+#: make the two ABI halves move together by accident the first time one of them
+#: grows, so the lane count is derived from the byte size that both sides share.
 DRAW_PARAMS_SIZE = 128
+#: float32 slots per ``DrawParams`` record.
+DRAW_PARAMS_LANES = DRAW_PARAMS_SIZE // 4
 #: What a draw's vertex colour A lane holds, into ``DrawParams.color_a_data``.
 #:
 #: Only the first is an opacity. The two payloads are what the Megaplant builder
@@ -69,6 +76,8 @@ COLOR_A_COVERAGE = 1
 COLOR_A_ANISOTROPY = 2
 #: bytes of the FrameUniform block.
 FRAME_UNIFORM_SIZE = 224
+#: float32 slots per ``FrameUniform`` record.
+FRAME_UNIFORM_LANES = FRAME_UNIFORM_SIZE // 4
 #: bytes of one Material record.
 #:
 #: 256 bytes, sixteen ``vec4`` slots, because a Megaplant material carries about
@@ -309,6 +318,92 @@ def _zeros(geo: Any, name: str, count: int, width: int) -> np.ndarray:
     return out
 
 
+def _declared(geo: Any, name: str, count: int) -> bool:
+    """True when ``geo`` actually carries attribute ``name``.
+
+    Presence is a header fact, not a content fact: an all black vertex color set,
+    or a tangent set whose handed frames are degenerate, is still a set the asset
+    shipped, and ``core.model.Geometry.to_info`` reports exactly this answer
+    (``has_colors: self.colors is not None``). Deriving it from ``np.any(...)``
+    instead makes the packed ``has_color`` flag say "no colors" for a semantic
+    encoding that multiplies rgb down towards zero, and every gate that reads the
+    flag then turns off -- the anisotropy lobe of contract 10.66 among them.
+
+    An empty array counts as absent because ``_zeros`` zero fills it, so there is
+    nothing for a channel to read either way.
+    """
+    value = getattr(geo, name, None)
+    if value is None or count <= 0:
+        return False
+    size = getattr(value, "size", None)
+    if size is None:
+        try:
+            size = len(value)
+        except TypeError:
+            size = 1
+    return int(size) > 0
+
+
+def _uv_rows(array: np.ndarray, count: int, index: int, kind: str) -> None:
+    """Reject a uv set that does not line up with the cluster's vertices.
+
+    Every other attribute mismatch in this module raises ``GeometryUploadError``;
+    a ``reshape`` here would raise a bare ``ValueError`` instead, and a caller that
+    catches the upload error to degrade one cluster would die on it.
+    """
+    if int(array.size) == 0 or count == 0:
+        return
+    if array.ndim <= 1:
+        # A flat set is one row per vertex only when the floats divide evenly; the
+        # row width is whatever the pair slice needs, decided by ``_uv_pairs``.
+        if int(array.size) % int(count):
+            raise GeometryUploadError(
+                "uv set %d holds %d floats, which is not a whole number of rows"
+                " for %d %s" % (index, int(array.size), count, kind)
+            )
+        return
+    if int(array.shape[0]) != count:
+        raise GeometryUploadError(
+            "uv set %d has %d rows but the cluster has %d %s"
+            % (index, int(array.shape[0]), count, kind)
+        )
+
+
+def _uv_pairs(uv: Any, count: int, index: int, kind: str) -> np.ndarray:
+    """One uv set sliced to the two floats a vertex slot has room for.
+
+    A set with a single column is padded rather than narrowed, because
+    ``pack_vertices`` writes exactly two floats per slot and a ``(N, 1)`` slice
+    would raise a shape error out of what is only a sparse asset.
+    """
+    array = np.asarray(uv, dtype=np.float32)
+    _uv_rows(array, count, index, kind)
+    pairs = np.zeros((count, 2), np.float32)
+    if int(array.size) == 0 or count == 0:
+        return pairs
+    wide = array.reshape(count, -1)
+    pairs[:, :min(2, wide.shape[1])] = wide[:, :2]
+    return pairs
+
+
+def _uv_sets(geo: Any, count: int, kind: str) -> List[np.ndarray]:
+    """Every uv set of ``geo`` (up to the four a vertex block has slots for).
+
+    An empty set becomes a zero filled pair column rather than a lengthless array:
+    ``np.repeat`` and the ``reshape(count, -1)`` after it have no row width to read
+    out of nothing, and an asset that stores no uv data at all is an ordinary asset
+    rather than a broken one.
+    """
+    sets: List[np.ndarray] = []
+    for index, uv in enumerate((getattr(geo, "uv_sets", None) or [])[:4]):
+        array = np.asarray(uv, dtype=np.float32)
+        _uv_rows(array, count, index, kind)
+        if int(array.size) == 0:
+            array = np.zeros((count, 2), np.float32)
+        sets.append(array)
+    return sets
+
+
 def pack_vertices(
     positions: np.ndarray,
     normals: np.ndarray,
@@ -333,7 +428,7 @@ def pack_vertices(
     for index, uv in enumerate(uv_sets[:4]):
         if uv is None:
             continue
-        pairs = np.asarray(uv, dtype=np.float32).reshape(count, -1)[:, :2]
+        pairs = _uv_pairs(uv, count, index, "vertices")
         start = _UV_SLOT + index * 4
         block[:, start:start + 2] = pairs
     return np.ascontiguousarray(block)
@@ -378,8 +473,8 @@ def pack_voxel_records(geo: Any) -> Tuple[np.ndarray, float]:
     normals = _zeros(geo, "normals", count, 3)
     tangents = _zeros(geo, "tangents", count, 4)
     colors = _zeros(geo, "colors", count, 4)
-    uv_sets = [np.asarray(uv, np.float32).reshape(count, -1)[:, :2]
-               for uv in (getattr(geo, "uv_sets", None) or [])[:4]]
+    uv_sets = [_uv_pairs(uv, count, index, "voxels")
+               for index, uv in enumerate((getattr(geo, "uv_sets", None) or [])[:4])]
     block = np.zeros((count, VOXEL_RECORD_FLOATS), np.float32)
     block[:, 0:3] = centers
     block[:, 3] = np.float32(side)
@@ -403,13 +498,7 @@ def _expand_voxel_attributes(geo: Any, count: int
     normals = _zeros(geo, "normals", count, 3)
     tangents = _zeros(geo, "tangents", count, 4)
     colors = _zeros(geo, "colors", count, 4)
-    uv_sets = [np.asarray(uv, np.float32) for uv in (getattr(geo, "uv_sets", None) or [])]
-    for index, uv in enumerate(uv_sets):
-        if uv.shape[0] != count:
-            raise GeometryUploadError(
-                "uv set %d has %d rows but the cluster has %d voxels"
-                % (index, int(uv.shape[0]), count)
-            )
+    uv_sets = _uv_sets(geo, count, "voxels")
     positions, indices = voxel_module.voxel_boxes(geo)
     voxels = int(positions.shape[0] // voxel_module.VERTS_PER_VOXEL)
     if voxels != count:
@@ -455,12 +544,15 @@ def build_vertex_block(geo: Any) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]
         normals = _zeros(geo, "normals", count, 3)
         tangents = _zeros(geo, "tangents", count, 4)
         colors = _zeros(geo, "colors", count, 4)
-        uv_sets = [np.asarray(uv, np.float32) for uv in (getattr(geo, "uv_sets", None) or [])]
+        uv_sets = _uv_sets(geo, count, "vertices")
 
-    if tangents.shape[0] and np.any(tangents[:, :3] != 0.0):
-        meta["has_tangent"] = True
-    if colors.shape[0] and np.any(colors[:, :3] != 0.0):
-        meta["has_color"] = True
+    # Read from the attribute the header declared, never from what the values happen
+    # to be: the semantic vertex color encoding scales rgb by (0.6, 0.6, 0.15), so a
+    # content test reads a real color set as "no colors" and switches off every gate
+    # that reads the flag -- ``vertex_color`` availability and the 10.66 anisotropy
+    # lobe among them.
+    meta["has_tangent"] = _declared(geo, "tangents", count)
+    meta["has_color"] = _declared(geo, "colors", count)
 
     indices = indices.astype(np.uint32, copy=False)
     if indices.size and int(indices.max()) >= positions.shape[0]:
@@ -630,11 +722,18 @@ def pack_draw_params(
     axis_normal: int = 0,
     color_a_data: int = 0,
 ) -> np.ndarray:
-    """Pack one ``DrawParams`` record as ``(32,)`` float32.
+    """Pack one ``DrawParams`` record as ``(DRAW_PARAMS_LANES,)`` float32.
 
     ``transform`` uses the usual column vector convention, world = M @ p. WGSL
     reads a mat4x4 column first, so the transpose is uploaded and the shader can
     write ``Draw.transform * vec4(p, 1.0)``.
+
+    ``color`` occupies lanes 16..19 and no shader reads them today: every colour a
+    draw can show comes from its ``Material`` record, and the size of this struct is
+    a frozen part of the ABI, so the lanes stay allocated as the per draw tint a
+    future material-less path would use. Renaming or dropping them would move the
+    two halves of the ABI together, which is why they are named here rather than
+    silently padded.
 
     ``axis_normal`` marks a draw whose vertex attribute is an axis rather than a
     direction, which the viewer sets for every voxel cluster: under the builder's
@@ -662,7 +761,7 @@ def pack_draw_params(
         raise GeometryUploadError(
             "draw transform must be (4,4), got %s" % (matrix.shape,)
         )
-    block = np.zeros(VERTEX_FLOATS, np.float32)
+    block = np.zeros(DRAW_PARAMS_LANES, np.float32)
     block[0:16] = matrix.T.reshape(-1)
     block[16:20] = np.asarray(color, np.float32)
     view = block.view(np.uint32)
@@ -695,12 +794,19 @@ def pack_frame_uniform(
     light_color: Tuple[float, float, float] = (0.82, 0.82, 0.78),
     ambient: Tuple[float, float, float] = (0.28, 0.28, 0.30),
 ) -> np.ndarray:
-    """Pack the ``(56,)`` float32 frame uniform described by ``FrameUniform``."""
+    """Pack the ``(56,)`` float32 frame uniform described by ``FrameUniform``.
+
+    Slots 36..47 carry the light direction, light colour and ambient term. No shader
+    reads them -- shading is unlit by contract -- but they are part of the 56 slot
+    layout the ``FrameUniform`` struct allocates, so a caller that sets them gets a
+    stable record rather than a shifted field, and a lit preview path could appear
+    without moving anything.
+    """
     view_m = np.asarray(view, np.float32)
     proj_m = np.asarray(proj, np.float32)
     if view_m.shape != (4, 4) or proj_m.shape != (4, 4):
         raise GeometryUploadError("view and proj must both be (4,4)")
-    block = np.zeros(FRAME_UNIFORM_SIZE // 4, np.float32)
+    block = np.zeros(FRAME_UNIFORM_LANES, np.float32)
     block[0:16] = view_m.T.reshape(-1)
     block[16:32] = proj_m.T.reshape(-1)
     eye_v = np.zeros(4, np.float32)

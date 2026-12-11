@@ -34,4 +34,7 @@ __all__ = [
 
 #: Renderer ABI versions. Bumped when ``DrawParams``/``FrameUniform`` change so
 #: a stale compiled pipeline cache (if one is ever added) can be invalidated.
+#: The compute voxel backend's own blocks -- ``Screen`` and ``Counters``, which only
+#: ``render/voxel_compute.py`` and the two shaders it loads agree on -- are private to
+#: that pair and are not versioned here.
 ABI_VERSION = 1

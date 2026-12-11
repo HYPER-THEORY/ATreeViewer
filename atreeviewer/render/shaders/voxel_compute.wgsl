@@ -2,11 +2,12 @@
 // pixel, as required by contract 9.2.
 //
 // Prefixed by common.wgsl at load time (see renderer.read_shader), so
-// FrameUniform, DrawParams, Material, Varyings, shade_fragment and finalize are
-// already declared. Nothing in this file is a second shading implementation: the
+// FrameUniform, DrawParams, Material, Varyings and shade_fragment are already
+// declared. Nothing in this file is a second shading implementation: the
 // channel dispatch is literally the function the mesh and hardware passes call, which
 // is why "both backends show the same channels" holds by construction rather than
-// by test.
+// by test. finalize() is deliberately not called here: the cell stores display space
+// bytes and the resolve converts them, so the quantizing happens once.
 //
 // Binding ABI (must match atreeviewer/render/voxel_compute.py):
 //   @group(0) @binding(0)  uniform   FrameUniform
@@ -17,8 +18,9 @@
 //   @group(2) @binding(3)  storage   Material       FRAGMENT | COMPUTE
 //   @group(3) @binding(0)  storage   Voxel[]        96 bytes per voxel
 //   @group(4) @binding(0)  storage   atomic u32[]   inverted depth, one per pixel
-//   @group(4) @binding(1)  storage   u32[]          packed RGBA8, one per pixel
-//   @group(4) @binding(2)  storage   Counters       voxels/cells/draws written
+//   @group(4) @binding(1)  storage   u32[]          packed RGBA8 in display space,
+//                                                  one per pixel, publish pass only
+//   @group(4) @binding(2)  storage   Counters       voxels/cells written
 //   @group(5) @binding(0)  uniform   Screen         viewport size
 //
 // The read only resolve side of the same buffers lives in voxel_resolve.wgsl, and
@@ -30,11 +32,11 @@
 //     project the eight corners with proj*view*transform, keeping the screen
 //     bounding box and the nearest clip depth. Bail when the box is behind the
 //     camera or off screen: this is the cheap reject that keeps an off screen
-//     cluster at a handful of instructions per voxel. The record goes to workgroup
-//     memory, so the setup is wide (64 lanes busy) and the pixel walk below is
-//     wide too; running both in the same lane would make one of them serial.
-//   2 The group then walks the rectangles one voxel at a time, eight pixels by
-//     eight rows per iteration, and shoots the exact camera ray through each
+//     cluster at a handful of instructions per voxel. Every lane of the group builds
+//     its own record, so the setup is wide (64 lanes busy) and the pixel walk below is
+//     wide too, with nothing staged through workgroup memory between them.
+//   2 The group then walks the rectangles one voxel at a time, four pixels by
+//     two rows per iteration, and shoots the exact camera ray through each
 //     pixel. In view space the eye is the origin and the primary axis is -z, so
 //     the ray is (ndc.x*tan_x, ndc.y*tan_y, -1) with no rotation multiply and no
 //     inverse anywhere, which this wgpu build would have to have anyway. The slab
@@ -60,6 +62,16 @@
 //     without a lock and a cell buffer cleared to zero means "nothing here". That
 //     is what lets the whole cell buffer be reset with encoder.clear_buffer
 //     instead of an upload, and why it only has to be reallocated on resize.
+//   5 Then, over the same buckets in a second dispatch, write the colour of the voxel
+//     whose key ended up in the cell. One pixel is two locations, and a colour stored
+//     after this thread won the cell is not ordered against the colour stored by the
+//     thread that later beats it, so one dispatch cannot promise that the shading of a
+//     pixel belongs to the geometry the depth of that pixel came from. cs_raster and
+//     cs_publish are the two halves of that split and share raster_walk. The split leaves
+//     one unordered case: two voxels whose keys are bit identical both match the cell in
+//     the publish walk, so the colour that survives is whichever store landed last. Those
+//     two voxels sit at the same quantized depth, which is the whole ambiguity the depth
+//     test could not answer anyway.
 
 struct Voxel {
     center: vec4<f32>,   // xyz cluster space centre, w box edge length
@@ -73,14 +85,24 @@ struct Voxel {
 struct Counters {
     voxels: atomic<u32>,   // voxels that painted at least one cell
     cells: atomic<u32>,    // cells whose depth competition this dispatch won
-    draws: atomic<u32>,    // raster dispatches that produced coverage
+    // The block stays 16 bytes: the readback copies one aligned vector and the resolve
+    // reads the same four words. It used to carry a third counter named ``draws`` that
+    // was incremented in the same branch as ``voxels``, so it reported the same number
+    // under a name that promised the number of raster dispatches. A bucket is a dispatch
+    // and a voxel is not, and nothing downstream needed the distinction.
     pad: u32,
+    pad2: u32,
 };
 
 struct Screen {
     size: vec2<f32>,      // viewport in pixels
     inv_size: vec2<f32>,  // 1/size, precomputed on the cpu
-    pad: vec2<f32>,
+    // 1 when the color attachment encodes sRGB itself. The cell stores the bytes the
+    // viewer is meant to show, so only the resolve needs the answer: it hands the
+    // fragment stage the linear value the hardware will encode back. The raster reads
+    // the same flag out of Frame.srgb_target and leaves the lane alone.
+    srgb_target: f32,
+    pad: f32,
 };
 
 // Eight vertices per expanded box, mirrored by render/voxel.py VERTS_PER_VOXEL.
@@ -154,9 +176,9 @@ fn slab_hit(origin: vec3<f32>, dir: vec3<f32>, ax0: vec3<f32>, ax1: vec3<f32>,
     if (slab_axis(origin.z, slab_reciprocal(dot(dir, ax2)), ext.z, &t0, &t1)) {
         return -1.0;
     }
-    if (t1 < 0.0) {
-        return -1.0;
-    }
+    // No separate behind the camera test is needed: t0 starts at zero and only ever
+    // grows, so an interval that ended entirely behind the ray would have had t0 past t1
+    // already, which is the condition the three calls above return on.
     return t0;
 }
 
@@ -214,7 +236,15 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     let draw = Params[job];
     let mat = Mats[job];
     let v = Voxels[index];
-    let half = max(v.center.w, 1.0e-6) * 0.5;
+    // A voxel with no edge paints nothing, here as in the hardware path: the CPU
+    // expansion gives its eight corners the same position, so the mesh triangles it
+    // becomes have no area. The floor this used to take (``max(center.w, 1e-6)``) inflated
+    // the box instead, which made the compute backend show geometry the mesh path
+    // refuses to, on data that core decoding already reported as an error.
+    if (v.center.w <= 0.0) {
+        return rec;
+    }
+    let half = v.center.w * 0.5;
 
     // Everything is done in view space: the eye is the origin and the primary axis
     // is -z, so a ray through a pixel needs no rotation multiply at all. The cluster
@@ -317,8 +347,17 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     // footprint needs no vary beyond those.
     let normal_world = (model * vec4<f32>(v.normal.xyz, 0.0)).xyz;
     vary.normal = normal_world;
+    // The same rule ``voxel.wgsl``'s vertex stage applies: normalize a tangent that has
+    // length, pass a zero one through untouched because normalize() of zero is undefined.
+    // Skipping it here leaves a tangent scaled by the instance matrix on the varying, so
+    // the ``tangent`` channel and every tangent frame built from it disagree between the
+    // two backends as soon as that matrix is not a pure rotation.
     let tangent_world = (model * vec4<f32>(v.tangent.xyz, 0.0)).xyz;
-    vary.tangent = vec4<f32>(tangent_world, v.tangent.w);
+    var tangent_xyz = vec3<f32>(0.0, 0.0, 0.0);
+    if (dot(tangent_world, tangent_world) > 1.0e-12) {
+        tangent_xyz = normalize(tangent_world);
+    }
+    vary.tangent = vec4<f32>(tangent_xyz, v.tangent.w);
     vary.color = v.color;
     vary.uv0 = v.uv01.xy;
     vary.uv1 = v.uv01.zw;
@@ -360,7 +399,12 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     // for every ray needs one shading pass and no per pixel test at all, which is
     // the case for the overwhelming majority of sub pixel tree leaves; only a
     // footprint whose normal is nearly edge on to the camera needs both.
-    let two_sided = select(Frame.two_sided, draw.two_sided, draw.two_sided > 0u);
+    // ``shade_fragment()`` reads the same answer out of the same record, and for the same
+    // reason: the row is what the material resolved, including the global fallback for a
+    // table that declared nothing. Falling back to ``Frame.two_sided`` here would let the
+    // viewer override an asset in one backend's footprint classification while the other
+    // backend's fragment stage refused to.
+    let two_sided = draw.two_sided;
     var flip = 0u;
     // An axis has no settled side, so it is turned toward the eye by shade_fragment()
     // whatever the material says, and the pixel's answer is it or its antipode,
@@ -406,13 +450,18 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
         // whole footprint does.
         return rec;
     }
-    packed_front = rgba_pack(finalize(front.color, Frame.srgb_target));
+    // The cell keeps the display space bytes, not the value finalize() would write to
+    // the attachment. The resolve is a fragment stage whose target may encode sRGB by
+    // itself, so a color that went through finalize() here would be quantized once on
+    // the way into the cell and once again on the way out, and the step into the cell
+    // would be the linear one: eight bits of linear space is where dark leaves band.
+    packed_front = rgba_pack(front.color);
     packed_back = packed_front;
     if (flip == 1u) {
         // The sign genuinely changes inside this footprint, so the other side has to
         // be shaded as well and picked per pixel.
         let back = shade_fragment(vary, Frame, draw, mat, bc, nm, -front_dir, ndf_view);
-        packed_back = rgba_pack(finalize(back.color, Frame.srgb_target));
+        packed_back = rgba_pack(back.color);
     }
 
     rec.rect = vec4<f32>(f32(x0), f32(y0), f32(x1), f32(y1));
@@ -439,10 +488,24 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
 // at the same dispatch, because a tree leaf covers a handful of pixels and the extra lanes
 // idle through the whole walk. Eight lanes over four columns and two rows is the measured
 // optimum, and workgroup size on its own changes nothing between 32 and 256 lanes.
-@compute @workgroup_size(64)
-fn cs_raster(@builtin(global_invocation_id) gid: vec3<u32>,
-             @builtin(local_invocation_id) lid: vec3<u32>) {
-    let lane = lid.x;
+// The walk runs twice per frame over the same records, and the split is not about
+// work: it is about the fact that a pixel is two locations. The claim pass writes the
+// depth key, the publish pass writes the color of the voxel whose key ended up in the
+// cell. One pass cannot do both, because the order in which two threads reach a pixel
+// is settled by their atomicMax and nothing else: a color stored by the thread that won
+// the cell can still land after the color stored by the thread that later beat it, and
+// the pixel then shows the shading of a voxel the depth test rejected. The silhouette
+// is right and what it hides is wrong, which on a canopy reads as a branch wearing a
+// leaf's color. A dispatch boundary orders the two passes absolutely, so the publish
+// pass reads cells that no claim thread can still touch, and needs no atomic of its
+// own to know who won.
+//
+// ``mode`` picks the half: 0u claims cells and counts what it won, 1u paints them.
+// The claim pass cannot skip the shading either, because an alpha clipped material has
+// to reject the whole footprint before the depth test, and the clip answer comes out of
+// shade_fragment(). What it does skip is the second shade of an edge on footprint and
+// the per pixel side test, both of which only decide a color.
+fn raster_walk(mode: u32, gid_x: u32, lane: u32) -> u32 {
     // The merged record array is padded to a whole workgroup, so its length is the
     // exact dispatch bound and the pad entries resolve to the invisible sentinel job.
     let voxels = arrayLength(&Voxels);
@@ -453,18 +516,12 @@ fn cs_raster(@builtin(global_invocation_id) gid: vec3<u32>,
     // Intra subgroup position: four columns of pixels, two rows of them. A tree leaf
     // covers a handful of pixels, so the shape of the group step decides how many of
     // the sixty four lanes have something to do on every iteration.
-    let lead = lane % ROW_LANES;
-    let sub = lane / ROW_LANES;
     let cx = lane % TILE_COLS;
     let cy = (lane / TILE_COLS) % TILE_ROWS;
     // ``gid.x`` is the global lane index, so the record number is the quotient:
     // subtracting the lane instead would step the array sixty four records per
     // workgroup while the dispatch only advances it by eight.
-    let voxel = gid.x / ROW_LANES;
-    if (lead == 0u) {
-        Painted[sub] = 0u;
-    }
-    workgroupBarrier();
+    let voxel = gid_x / ROW_LANES;
     // Every lane of the group builds its own record. The seven lanes that used to wait
     // for a leader were stepping through its instructions masked off anyway, so building
     // the record redundantly costs no warp time, and it drops the nine kilobytes of
@@ -475,9 +532,6 @@ fn cs_raster(@builtin(global_invocation_id) gid: vec3<u32>,
         r = setup_voxel(voxel, tan_x, tan_y);
     }
     var covered = 0u;
-    // Deliberately not an early return: a barrier inside divergent control flow is
-    // undefined behaviour, and the trailing barrier needs every lane of the group to
-    // reach it.
     if (r.flags.z == 0u) {
         // clip.z and clip.w as linear functions of the view space hit point, so the
         // depth of the point comes from two dots instead of a matrix multiply.
@@ -512,7 +566,15 @@ fn cs_raster(@builtin(global_invocation_id) gid: vec3<u32>,
                 // the walk reaches it: this is the depth reject of the pre-test moved
                 // ahead of the intersection instead of behind it.
                 let current = atomicLoad(&Cells[idx]);
-                if (current >= r.near.x) {
+                // The hull reject is ``>=`` for the claim pass and strict for the publish
+                // pass. A cell that already holds this footprint's nearest key cannot be won
+                // again by it, which is what the claim pass is asking. Holding that key is
+                // exactly what the publish pass is looking for, so the tie has to fall through
+                // there. A box whose front face is parallel to the image plane sits on a
+                // single view depth, so every pixel of its footprint answers with the hull's
+                // own key up to rounding, and a reject that swallowed the tie would leave
+                // those cells holding a depth with no colour.
+                if (current > r.near.x || (mode == 0u && current == r.near.x)) {
                     continue;
                 }
                 let ndc = vec2<f32>(
@@ -540,25 +602,43 @@ fn cs_raster(@builtin(global_invocation_id) gid: vec3<u32>,
                     continue;
                 }
                 let key = 0xFFFFFFFFu - bitcast<u32>(depth);
-                if (current != 0u && current >= key) {
-                    continue;
-                }
-                // dot(normal, hit - eye) keeps its sign when both vectors move to view
-                // space and the unnormalised ray replaces hit - eye, so the side costs
-                // one dot.
-                var painted = r.flags.x;
-                if (r.flags.w == 1u && dot(r.nview.xyz, dir) < 0.0) {
-                    painted = r.flags.y;
-                }
-                let old = atomicMax(&Cells[idx], key);
-                if (old < key) {
+                if (mode == 0u) {
+                    if (current != 0u && current >= key) {
+                        continue;
+                    }
+                    if (atomicMax(&Cells[idx], key) < key) {
+                        covered = covered + 1u;
+                    }
+                } else if (current == key) {
+                    // dot(normal, hit - eye) keeps its sign when both vectors move to view
+                    // space and the unnormalised ray replaces hit - eye, so the side costs
+                    // one dot.
+                    var painted = r.flags.x;
+                    if (r.flags.w == 1u && dot(r.nview.xyz, dir) < 0.0) {
+                        painted = r.flags.y;
+                    }
                     Colors[idx] = painted;
-                    covered = covered + 1u;
                 }
             }
         }
     }
+    return covered;
+}
 
+@compute @workgroup_size(64)
+fn cs_raster(@builtin(global_invocation_id) gid: vec3<u32>,
+             @builtin(local_invocation_id) lid: vec3<u32>) {
+    let lane = lid.x;
+    let lead = lane % ROW_LANES;
+    let sub = lane / ROW_LANES;
+    if (lead == 0u) {
+        Painted[sub] = 0u;
+    }
+    workgroupBarrier();
+    // Deliberately not an early return: a barrier inside divergent control flow is
+    // undefined behaviour, and the trailing barrier needs every lane of the group to
+    // reach it.
+    let covered = raster_walk(0u, gid.x, lane);
     if (covered != 0u) {
         Painted[sub] = 1u;
         atomicAdd(&Stats.cells, covered);
@@ -566,6 +646,14 @@ fn cs_raster(@builtin(global_invocation_id) gid: vec3<u32>,
     workgroupBarrier();
     if (lead == 0u && Painted[sub] != 0u) {
         atomicAdd(&Stats.voxels, 1u);
-        atomicAdd(&Stats.draws, 1u);
     }
+}
+
+/// The publishing half of the pass, over the same buckets with the same bind groups
+/// and the same workgroup counts: whatever a claim dispatch left in a cell, this one
+/// colors. No counters, because the claim pass already decided which job painted.
+@compute @workgroup_size(64)
+fn cs_publish(@builtin(global_invocation_id) gid: vec3<u32>,
+              @builtin(local_invocation_id) lid: vec3<u32>) {
+    _ = raster_walk(1u, gid.x, lid.x);
 }

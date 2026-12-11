@@ -36,21 +36,14 @@ struct VoxelVertex {
     @location(7) uv3: vec4<f32>,
 };
 
-/// Box edge length in cluster-local units, already multiplied into the CPU
-/// expanded positions by voxel.py. Kept as a named accessor because this is the
-/// value an automatic LOD selector compares against a screen space error: when
-/// voxel screen size stops matching the camera budget, the selection happens in
-/// render/renderer.py where DrawParams are packed, not here.
-fn voxel_edge() -> f32 {
-    return Draw.lod_error;
-}
-
 @vertex
 fn vs_main(in: VoxelVertex) -> Varyings {
     var out: Varyings;
     // A cluster whose lod_error is 0 was expanded into zero area boxes and will
     // not be visible. That is a data error, reported by core decoding, and is
-    // deliberately not patched here: silently inflating voxels would hide it.
+    // deliberately not patched here: silently inflating voxels would hide it. The
+    // compute raster rejects the same voxel instead of flooring its extent, so an
+    // invisible box stays invisible in both backends.
     let world = Draw.transform * vec4<f32>(in.position.xyz, 1.0);
     out.world = world.xyz;
     out.normal = (Draw.transform * vec4<f32>(in.normal.xyz, 0.0)).xyz;
