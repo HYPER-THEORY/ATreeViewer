@@ -103,6 +103,22 @@ class Geometry:
     ``brick_counts`` that owns it. Together they let a renderer group voxels by
     brick without re-decoding the packed occupancy masks.
 
+    ``brick_origin`` and ``brick_extent`` are the other two per brick arrays, and
+    they are what a brick *occupies* rather than what it holds.  ``brick_origin``
+    is the brick's 19 bit signed grid origin in voxel index units, the same
+    ``origin`` :func:`atreeviewer.core.decode.brick_fields` answers and the same one
+    ``positions`` is built from; ``brick_extent`` is ``block_max``, one row of 1..4
+    per axis, so the brick's real range is
+    ``origin .. origin + brick_extent``.  Both are empty for a mesh cluster and both
+    are indexed by the rows of ``brick_counts``, so ``voxel_brick_index`` reaches them
+    per voxel too.  The two arrays exist because a renderer that draws bricks needs
+    the brick's own box, and that box is not recoverable from voxel centers: rounding
+    a center down to a lattice re-derives the grid from float32 arithmetic, while the
+    file already stores the range.  On the shipped assets the stored origin is the
+    brick's lowest occupied cell and ``block_max`` is one past its highest (10.67
+    measured both on every brick of two assets), so the range is the file's answer and
+    not something the renderer fits.
+
     ``voxel_ndf`` repeats the asset header field of the same name, and says what
     a voxel's colour A lane holds: the normal distribution's anisotropy when it
     is 1, the cell coverage when it is 0. The lane is a payload either way, so
@@ -135,6 +151,12 @@ class Geometry:
     )
     voxel_brick_index: np.ndarray = field(
         default_factory=lambda: np.zeros(0, dtype=np.int64)
+    )
+    brick_origin: np.ndarray = field(
+        default_factory=lambda: np.zeros((0, 3), dtype=np.int32)
+    )
+    brick_extent: np.ndarray = field(
+        default_factory=lambda: np.zeros((0, 3), dtype=np.int32)
     )
     voxel_ndf: int = 0
 

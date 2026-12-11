@@ -206,7 +206,9 @@ refuses the table for a frame: the reply says `the renderer refused the material
 it was assigned stays silent, because that table itself is fine.
 `vertex_color` picks `raw` or `semantic`
 (`rgb*(0.6, 0.6, 0.15)` with blue carrying the stored alpha), `voxel_backend`
-picks `hardware` or `compute` and `debug` toggles the six overlay layers named in
+picks `hardware` or `compute`, `voxel_granularity` picks what one drawn box stands
+for (`voxel` for one occupied cell, `voxel_brick` for the range one `PackedBrick`
+stores) and `debug` toggles the six overlay layers named in
 contract section 9.2. Every one of them answers `applied: false` when the active
 renderer cannot honour the request instead of pretending it did, and each reply
 carries the evidence for that answer: `pending` says the request is stored until
@@ -373,7 +375,7 @@ number against the API that answers it.
 | 4.4 | frame cost is visible to the user and rendering stops when the view is static; no minimum frame rate is set | `stats` `render` `camera` | `SyntheticSessionTest.test_documented_acceptance_chain`, `ControllerBehaviourTest.test_frame_surface_reports_measured_numbers`, `ControllerBehaviourTest.test_camera_state_is_composed_from_public_attributes` | delivered | `05_default_channel_hud` `08_idle_stopped` | proven |
 | 4.5 | the full debug overlay set exists and every layer changes the drawn frame | `debug` `render` `select` | `NewVerbTest.test_debug_layer_grammar`, `PixelEvidenceTest.test_debug_layers_change_pixels` | delivered | no frame (reason below) | no frame |
 | 5.1 | material map sampling reaches the drawn channels, so a bound base colour or normal map changes pixels | `material` `channel` `render` | `NewVerbTest.test_material_maps_round_trip`, `PixelEvidenceTest.test_material_maps_sample_into_the_colour_channels` | delivered | `09_material_editor` `09_materials_window` | proven |
-| 5.2 | the visualization channel is switchable, availability follows the asset, and both voxel backends show the same set | `channel` `voxel_backend` `render` | `SyntheticSessionTest.test_channel_availability_follows_the_asset`, `PixelEvidenceTest.test_channels_are_mutually_exclusive`, `PixelEvidenceTest.test_hardware_and_compute_silhouettes_agree` | delivered | `06_channel_*` | proven |
+| 5.2 | the visualization channel is switchable, availability follows the asset, and both voxel backends show the same set | `channel` `voxel_backend` `voxel_granularity` `render` | `SyntheticSessionTest.test_channel_availability_follows_the_asset`, `PixelEvidenceTest.test_channels_are_mutually_exclusive`, `PixelEvidenceTest.test_hardware_and_compute_silhouettes_agree`, `NewVerbTest.test_voxel_granularity_switch` | delivered | `06_channel_*` | proven |
 | 5.3 | the vertex colour channel can be read raw or as a semantic id | `vertex_color` `channel` `render` | `NewVerbTest.test_vertex_color_modes`, `PixelEvidenceTest.test_vertex_color_modes_are_visible_on_screen` | delivered | `06_channel_vertex_color` | proven |
 | 5.4 | alpha clip and double sided are user state, 0.333 by default, and 0.0 is a value rather than a sentinel | `material` `render` `select` | `NewVerbTest.test_material_double_sided_switch`, `PixelEvidenceTest.test_alpha_clip_discards_fragments` | delivered | `09_material_editor` | proven |
 | 6 | one JSON object per line over stdin and stdout, a documented grammar, and an error reply instead of a traceback | `ping` `help` `quit` `load` `render` | `EnvelopeTest.test_ping_and_preload`, `test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope`, `NewVerbTest.test_grammar_lists_the_new_verbs`, `GrammarErrorTest.test_each_error_path`, `test_cli_empty_session.EmptySessionPostureTest.test_a_machine_without_an_adapter_refuses_the_frame_in_one_line`, `ControllerBehaviourTest.test_command_surface_is_complete` | delivered | no frame (reason below) | no frame |

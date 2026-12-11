@@ -68,6 +68,8 @@ DEFAULT_ARGS: list = []
 #: The six debug overlays contract 9.2 promises, and the two voxel backends.
 DEBUG_LAYERS = protocol.DEBUG_LAYERS
 VOXEL_BACKENDS = protocol.VOXEL_BACKENDS
+#: What one drawn box stands for, contract 10.67: the cell picture and the brick picture.
+VOXEL_GRANULARITIES = protocol.VOXEL_GRANULARITIES
 
 #: The verbs contract 9.1 adds on top of the phase 1 grammar.
 PHASE2_VERBS = ("describe", "load_async", "wait", "vertex_color", "voxel_backend", "debug", "material")
@@ -111,6 +113,8 @@ CONTROLLER_FACADE_NAMES = (
     "channel",
     "voxel_backend",
     "voxel_backends",
+    "voxel_granularity",
+    "voxel_granularities",
     "debug_layers",
     "debug_state",
     "debug_layers_state",
@@ -293,11 +297,12 @@ REQUIREMENT_MAP: tuple = (
     {
         "req": "5.2",
         "statement": "the visualization channel is switchable, availability follows the asset, and both voxel backends show the same set",
-        "commands": ("channel", "voxel_backend", "render"),
+        "commands": ("channel", "voxel_backend", "voxel_granularity", "render"),
         "tests": (
             "SyntheticSessionTest.test_channel_availability_follows_the_asset",
             "PixelEvidenceTest.test_channels_are_mutually_exclusive",
             "PixelEvidenceTest.test_hardware_and_compute_silhouettes_agree",
+            "NewVerbTest.test_voxel_granularity_switch",
         ),
         "basis": "docs/CONTRACT.md 10.9 carries 5.1 to 5.4 across both voxel backends",
     },
@@ -717,6 +722,7 @@ class CliSessionCase(unittest.TestCase):
         "channel vertex_normal",
         "vertex_color raw",
         "voxel_backend hardware",
+        "voxel_granularity voxel",
         "debug none",
         "material 0 clear_map bc",
         "material 0 clear_map normal",
@@ -814,6 +820,8 @@ class GrammarErrorTest(CliSessionCase):
             ("vertex_color", "argument"),
             ("voxel_backend warp", "voxel backend"),
             ("voxel_backend", "argument"),
+            ("voxel_granularity bricks", "voxel granularity"),
+            ("voxel_granularity", "argument"),
             ("debug nonsense on", "layer"),
             ("debug bvh_box sideways", "on or off"),
             ("debug", "argument"),
@@ -972,6 +980,11 @@ class SyntheticSessionTest(CliSessionCase):
         self.assertEqual(set(data["vertex_color_modes"]), set(protocol.COLOR_MODES))
         self.assertEqual(len(data["catalog"]), len(protocol.CHANNELS), "every channel is catalogued")
         missing_backends = [name for name in VOXEL_BACKENDS if name not in data["voxel_backends"]]
+        self.assertEqual(
+            sorted(str(name) for name in data["voxel_granularities"]),
+            sorted(VOXEL_GRANULARITIES),
+            "the switch surface must offer both box granularities (contract 10.67)",
+        )
         missing_layers = [name for name in DEBUG_LAYERS if name not in data["debug_layers"]]
         for name in data["available"]:
             self.assertEqual(self.ok("channel %s" % name, name)["channel"], name)
@@ -1160,14 +1173,85 @@ class NewVerbTest(CliSessionCase):
         usage = dict((name, text) for name, text, _doc in protocol.COMMANDS)
         self.assertIn("raw|semantic", usage["vertex_color"])
         self.assertIn("hardware|compute", usage["voxel_backend"])
+        # Ruling 10.67 added the granularity verb to the same switch family.
+        self.assertIn("voxel|voxel_brick", usage["voxel_granularity"])
         self.assertIn("layer|all|none", usage["debug"])
         self.assertIn("clear_map", usage["material"])
         self.assertIn("timeout", usage["wait"])
-        for name in ("debug", "voxel_backend", "vertex_color", "material", "wait", "load_async", "describe"):
+        for name in ("debug", "voxel_backend", "voxel_granularity", "vertex_color",
+                     "material", "wait", "load_async", "describe"):
             text = protocol.help_text(name)
             self.assertIn(name, text, "help must document %s" % name)
             self.assertTrue(text.isascii())
         self.assertEqual(len(DEBUG_LAYERS), 6, "contract 9.2 fixes the overlay at six layers")
+
+    def test_voxel_granularity_switch(self):
+        """Voxel vs Voxel Brick: the frame is built at the chosen unit (ruling 10.67).
+
+        The hard evidence is the uploaded vertex count, which is eight per drawn box:
+        a brick picture cannot hold more boxes than the file holds bricks, so the count
+        has to fall while the frame still has geometry in it.  A granularity the bound
+        renderer cannot report is refused rather than drawn halfway, so ``applied`` is
+        asserted only behind the member probe.
+        """
+        self.fresh()
+        self.ok("select 0 1", "the granularity claim needs voxel backed nodes in the frame")
+        self.ok("node draw 0 1", "and a granularity only shows on a drawn one")
+        cells = harness.assert_ok(self.send("voxel_granularity voxel"), "voxel")
+        self.assertEqual(cells["voxel_granularity"], "voxel")
+        self.assertEqual(cells["default"], "voxel")
+        self.assertEqual(sorted(cells["offered"]), sorted(VOXEL_GRANULARITIES))
+        harness.assert_failed(
+            self.send("voxel_granularity bricks"), "voxel or voxel_brick", "bogus granularity")
+        harness.assert_failed(self.send("voxel_granularity"), "argument", "granularity read")
+        listed = harness.assert_ok(self.send("channel"), "bare channel lists granularities")
+        self.assertEqual(
+            sorted(str(name) for name in listed["voxel_granularities"]),
+            sorted(VOXEL_GRANULARITIES),
+            "the switch surface reply does not list both granularities",
+        )
+        probe = require_renderer_support(
+            cells,
+            ("set_voxel_granularity",),
+            "no frame can be attributed to a granularity switch",
+        )
+        self.assertTrue(
+            cells["applied"],
+            "the bound %s has the setter but the reply says it was not applied" % probe["bound"],
+        )
+        cell_frame = harness.assert_ok(
+            self.send("render 64 64 %s" % png("vg_voxel.png")), "render at voxel size")
+        self.assertEqual(cell_frame["voxel_granularity"], "voxel", "the frame reports another unit")
+        bricks = harness.assert_ok(self.send("voxel_granularity voxel_brick"), "voxel_brick")
+        self.assertTrue(bricks["applied"], "voxel_brick was not applied to %s" % bricks["renderer"])
+        self.assertFalse(bricks["pending"], "a renderer instance exists, so nothing may still be queued")
+        brick_frame = harness.assert_ok(
+            self.send("render 64 64 %s" % png("vg_brick.png")), "render at brick size")
+        self.assertEqual(
+            brick_frame["voxel_granularity"], "voxel_brick", "the frame does not report the requested unit")
+        harness.assert_geometry_drawn(brick_frame["pixels"], 0.002, "brick frame")
+        harness.assert_background_gradient(brick_frame["pixels"])
+        self.assertEqual(
+            int(brick_frame["vertices"]) % 8, 0, "a box is eight vertices at either granularity")
+        self.assertEqual(
+            int(brick_frame["indices"]) % 36, 0, "a box is twelve triangles at either granularity")
+        self.assertLess(
+            int(brick_frame["vertices"]), int(cell_frame["vertices"]),
+            "brick boxes did not shrink the upload: %s vertices against %s at cell size"
+            % (brick_frame["vertices"], cell_frame["vertices"]),
+        )
+        reported = harness.assert_ok(self.send("stats"), "stats names the granularity")
+        self.assertEqual(reported["metrics"]["voxel_granularity"], "voxel_brick", reported["metrics"])
+        self.assertTrue(
+            harness.assert_ok(self.send("voxel_granularity voxel"), "restore")["applied"],
+            "restoring the cell granularity was refused",
+        )
+        restored = harness.assert_ok(self.send("render 64 64 %s" % png("vg_restore.png")), "render again")
+        self.assertEqual(restored["voxel_granularity"], "voxel", "the restore did not reach the frame")
+        self.assertEqual(
+            int(restored["vertices"]), int(cell_frame["vertices"]),
+            "the second cell picture is not the first one: the cache did not hold both units",
+        )
 
     def test_async_load_and_wait(self):
         started = harness.assert_ok(self.send("load_async %s" % synthetic()), "load_async")

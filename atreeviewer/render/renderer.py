@@ -449,6 +449,10 @@ class ViewerRenderer:
         #: "hardware" (default, the CPU expanded triangle boxes drawn by the hardware
         #: rasterizer) or "compute" (the screen cell rasterizer in render/voxel_compute.py).
         self._voxel_backend = "hardware"
+        #: What one drawn voxel box stands for: "voxel" (an occupied cell, the picture
+        #: every baseline holds) or "voxel_brick" (one stored PackedBrick, at its own
+        #: origin..origin+block_max range). See set_voxel_granularity.
+        self._voxel_granularity = channels_module.DEFAULT_VOXEL_GRANULARITY
         self._raster: Any = None
         self._last_jobs: List[Any] = []
         self._debug_layers = {name: False for name in channels_module.DEBUG_LAYER_NAMES}
@@ -1594,6 +1598,38 @@ class ViewerRenderer:
     def voxel_backend(self) -> str:
         return self._voxel_backend
 
+    # -- voxel granularity ---------------------------------------------------
+
+    def set_voxel_granularity(self, unit: str) -> None:
+        """Select "voxel" or "voxel_brick" for what one drawn box stands for.
+
+        The renderer holds the name so its own report and the CLI's frame reply can say
+        what was drawn; the buffers come from ``geometry_cache.upload``, which takes the
+        same string and keys its LRU by it, so a switch is an upload of the other shape
+        rather than an edit of this one. Both names are always accepted: each is
+        arithmetic over data the decoder already unpacks -- no device feature, no
+        pipeline, no texture.
+
+        Callable before the first frame like every other setter. No overlay state is
+        invalidated, because nothing the overlay draws depends on the unit: 10.67 rules
+        that ``voxel_grid_hint`` keeps the file's own cell pitch whatever a box stands
+        for, and the status block does not name the granularity.
+        """
+        name = str(unit or "").strip().lower()
+        accepted = list(channels_module.VOXEL_GRANULARITY_NAMES)
+        if name not in accepted:
+            raise ValueError(
+                "unknown voxel granularity %r, expected one of: %s"
+                % (unit, ", ".join(accepted))
+            )
+        if name == self._voxel_granularity:
+            return
+        self._voxel_granularity = name
+        return None
+
+    def voxel_granularity(self) -> str:
+        return self._voxel_granularity
+
     def _ensure_raster(self):
         """Build the compute raster for the current size, or return the cached one."""
         raster = self._raster
@@ -2089,6 +2125,7 @@ class ViewerRenderer:
                 "alpha_clip": self._alpha_clip,
                 "size": [self._width, self._height],
                 "voxel_backend": self._voxel_backend,
+                "voxel_granularity": self._voxel_granularity,
                 "debug_layers": self.debug_layers(),
                 "attached": bool(self._attached is not None),
                 "runtime_notes": list(self._runtime_notes),

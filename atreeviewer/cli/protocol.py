@@ -32,6 +32,7 @@ COMMANDS: Tuple[Tuple[str, str, str], ...] = (
     ("channel", "[name]", "read or set the visualization channel"),
     ("vertex_color", "<raw|semantic>", "how the vertex color channel is interpreted"),
     ("voxel_backend", "<hardware|compute>", "how voxel clusters are drawn"),
+    ("voxel_granularity", "<voxel|voxel_brick>", "what a drawn voxel box stands for: one cell or one stored brick"),
     ("debug", "<layer|all|none> [on|off]", "toggle a debug overlay layer"),
     ("camera", "fit|focus <x0> <y0> <z0> <x1> <y1> <z1>|orbit <dx> <dy>|pan <dx> <dy>|zoom <delta>", "drive the orbit camera; focus frames one box, which is what the outliner's camera flight steps through"),
     ("render", "<width> <height> [png_path]", "draw one frame offscreen and measure the pixels; answers with nothing loaded, and the frame is the background gradient"),
@@ -54,6 +55,11 @@ KINDS = ("mesh", "voxel")
 # Contract section 9.2: three independent toggles that the renderer must honour.
 COLOR_MODES = ("raw", "semantic")
 VOXEL_BACKENDS = ("hardware", "compute")
+#: What one drawn voxel box stands for (contract 10.67): ``voxel`` is an occupied cell,
+#: ``voxel_brick`` is one stored ``PackedBrick`` drawn at its own ``origin .. block_max``
+#: range.  Mirrors ``atreeviewer.render.channels.VOXEL_GRANULARITY_NAMES``, which is where
+#: the renderer reads it from.
+VOXEL_GRANULARITIES = ("voxel", "voxel_brick")
 DEBUG_LAYERS = ("bvh_box", "lod_sphere", "cluster_bounds", "mip_label", "selection_hull", "voxel_grid_hint")
 
 #: The visualization channels, in the order the picker lists them: the vertex

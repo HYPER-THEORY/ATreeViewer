@@ -1611,6 +1611,10 @@ class VoxelBrickIndexTest(unittest.TestCase):
                 "bounds",
                 "brick_counts",
                 "voxel_brick_index",
+                # Contract 10.67: the brick's own range, so the renderer can draw one box
+                # per stored brick instead of re-deriving a lattice from float centers.
+                "brick_origin",
+                "brick_extent",
                 "voxel_ndf",
             ],
         )

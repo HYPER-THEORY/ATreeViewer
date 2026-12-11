@@ -392,15 +392,16 @@ class StatusOverlay(QWidget):
 
 
 class OverlayControls(QWidget):
-    """Voxel backend, channel dropdown and the debug-layers menu.
+    """Voxel backend, channel, voxel granularity and the debug-layers menu.
 
     The panel holds no policy: it only lists what the controller reported and
     forwards the user's choice.  Every setter is idempotent and blocks its own
     signal while refreshing, so a programmatic refresh never looks like a user
     change and never re-enters the controller.
 
-    Three rows share the corner: ``hardware``/``compute``, the channel dropdown
-    and the debug-layers button.  The raw/semantic vertex-color sub-mode and
+    Four rows share the corner: ``hardware``/``compute``, the channel dropdown,
+    the voxel granularity dropdown (``Voxel``/``Voxel Brick``, contract 10.67) and the
+    debug-layers button.  The raw/semantic vertex-color sub-mode and
     the ``stop when still`` checkbox are gone: the viewer always draws the
     alpha lane of ``vertex_color`` separately from its RGB (see
     :meth:`ViewportTab._force_semantic_color_mode`), and the idle halt is an
@@ -422,11 +423,14 @@ class OverlayControls(QWidget):
 
         # Order matches the visual stack: the backend switch (which the user
         # reads as ``hardware``/``compute``), then the channel picker, then the
-        # debug-layers popup.  ``channel_combo`` used to live on the viewport
-        # tab as a detached widget next to the card; putting it here is what
-        # lets the three rows share a style, a width and a height.
+        # granularity switch, then the debug-layers popup.  ``channel_combo`` used to
+        # live on the viewport tab as a detached widget next to the card; putting it
+        # here is what lets the rows share a style, a width and a height.
         self.backend_combo = _make_combo("backend", self)
         self.channel_combo = _make_combo("visualization channel", self)
+        #: Voxel vs voxel brick.  Above the layer button because it changes what the
+        #: voxel rows *are*, and the layers still describe the file's own lattice.
+        self.granularity_combo = _make_combo("voxel granularity", self)
         self._on_layer = None
         self.layers_button = _HudMenuButton(self)
         # Item 2 of the label ruling: what a person reads is capitalized.  The layer *ids*
@@ -439,11 +443,11 @@ class OverlayControls(QWidget):
         self.layers_menu = QMenu(self.layers_button)
         self.layers_button.setMenu(self.layers_menu)
 
-        # One height so the three rows line up, and it has to be the *same* call on all
-        # three: with only a minimum, the two combos answered 24 px from the sheet and the
+        # One height so the rows line up, and it has to be the *same* call on all of
+        # them: with only a minimum, the two combos answered 24 px from the sheet and the
         # self-painted button answered 22 px, which is the uneven corner this pins out.
         for widget in (self.backend_combo, self.channel_combo,
-                       self.layers_button):
+                       self.granularity_combo, self.layers_button):
             widget.setFixedHeight(CONTROL_HEIGHT)
             row.addWidget(widget)
 
@@ -483,6 +487,10 @@ class OverlayControls(QWidget):
     def set_backends(self, names: Sequence[str], current: str = "") -> None:
         self._fill(self.backend_combo, names, current,
                    "voxel backend (controller has none)")
+
+    def set_granularities(self, names: Sequence[str], current: str = "") -> None:
+        self._fill(self.granularity_combo, names, current,
+                   "voxel granularity (controller has none)")
 
     def set_channels(self, names: Sequence[str], current: str = "") -> None:
         """Populate the channel dropdown from the tab's ``available_channels``."""
@@ -560,6 +568,9 @@ class OverlayControls(QWidget):
     def backend(self) -> str:
         return _item_value(self.backend_combo)
 
+    def granularity(self) -> str:
+        return _item_value(self.granularity_combo)
+
     def channel(self) -> str:
         return _item_value(self.channel_combo)
 
@@ -580,6 +591,8 @@ class OverlayControls(QWidget):
             "backends": _item_values(self.backend_combo),
             "channel": self.channel(),
             "channels": _item_values(self.channel_combo),
+            "granularity": self.granularity(),
+            "granularities": _item_values(self.granularity_combo),
             "layers": self.layer_state(),
             "layer_names": self.layer_names(),
         }

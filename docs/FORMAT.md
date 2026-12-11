@@ -472,6 +472,37 @@ They are the inverse of each other, so
 holds for every voxel cluster, and an occupancy mask that decodes to all 64 bits
 set is the only way a brick reaches `brick_counts == 64`.
 
+Two more columns come out of the same pass, and they describe the range a brick
+occupies rather than the 4x4x4 block it is packed into. `brick_origin` (`int32`,
+`(N, 3)`) is the 19 bit signed origin of `position_and_max`, in grid cells, and
+`brick_extent` (`int32`, `(N, 3)`) is `block_max`, so the range is
+
+    brick_origin <= offset < brick_origin + brick_extent
+
+per axis. `block_max` is stored as two bits plus one, so each component is
+`1..4`; a decoded zero is refused by `render/voxel._brick_rows` rather than
+widened to a guess, and a cluster that carries voxels but no brick rows is refused
+the same way instead of being drawn with an invented `4x4x4`.
+
+For the grid offset of a voxel owned by brick `b`, recoverable without a float
+tolerance as `np.rint(position / lod_error - 0.5) - brick_origin[b]`, the shipped
+assets obey the tighter identity
+
+    brick_extent[b] == max(offset) + 1   (per axis)
+
+on every brick: the builder writes the range the mask implies, so a brick starts at
+its lowest occupied cell and stops one past its highest. Ruling 10.67 counted this
+on 334,694 bricks of two assets and found no exception, but it is a measurement and
+not a reader guarantee -- a file whose `block_max` overshoots its mask still decodes,
+and the renderer draws the stored range as stored.
+
+Emptiness *inside* a range is normal. The mean brick box of asset D holds 28 cells
+for 5.7 occupied ones and no brick of either asset is fully packed, so the brick
+picture paints solid where the voxel picture paints a sparse few. Two bricks'
+ranges can also interlock, because origins need not sit on a lattice the extents
+respect (8% of D's origins are multiples of 4); the boxes then overlap in cells
+neither brick occupies.
+
 ### 8.4 Double sided materials
 
 A material name is the only double sided hint the file carries, so

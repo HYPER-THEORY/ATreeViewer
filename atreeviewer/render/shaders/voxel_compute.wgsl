@@ -68,6 +68,13 @@ struct Voxel {
     color: vec4<f32>,    // rgba exactly as stored by the decoder
     uv01: vec4<f32>,     // uv0.xy, uv1.xy
     uv23: vec4<f32>,     // uv2.xy, uv3.xy
+    // xyz half extent of this box along each cluster axis, w unused. The scalar in
+    // center.w cannot carry a brick: block_max is stored per axis, so a brick holding a
+    // 2x2x1 slab of cells reaches two voxels in x, two in y and one in z. For a voxel
+    // unit the three components are center.w halved, which is the number the slab test
+    // used before this lane arrived, so cell granularity paints what it always painted.
+    // Mirrored by render/geometry.py VOXEL_RECORD_FLOATS.
+    extent: vec4<f32>,
 };
 
 struct Counters {
@@ -214,7 +221,10 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     let draw = Params[job];
     let mat = Mats[job];
     let v = Voxels[index];
-    let half = max(v.center.w, 1.0e-6) * 0.5;
+    // The record's own per axis half extents, not the scalar edge: a brick reaches
+    // block_max voxels along each axis and those three numbers differ. At cell
+    // granularity they are center.w halved, so this is the same product it was.
+    let half = max(v.extent.xyz, vec3<f32>(1.0e-6));
 
     // Everything is done in view space: the eye is the origin and the primary axis
     // is -z, so a ray through a pixel needs no rotation multiply at all. The cluster
@@ -236,7 +246,7 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     let axis0 = ax0 / len0;
     let axis1 = ax1 / len1;
     let axis2 = ax2 / len2;
-    let ext = vec3<f32>(half * len0, half * len1, half * len2);
+    let ext = vec3<f32>(half.x * len0, half.y * len1, half.z * len2);
     // The camera sits at the view space origin, so its offset from the box centre
     // projected on the axes is constant for the whole footprint.
     let from_center = -box_view;

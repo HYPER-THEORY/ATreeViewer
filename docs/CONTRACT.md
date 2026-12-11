@@ -257,6 +257,7 @@ available_channels(res: AtreeResource) -> list[str]   # hides the vertex outputs
 map_presence(res: AtreeResource, cluster: int | None = None) -> (bool, bool, bool)
                                    # (base color map, normal map, is the answer known)
 voxel_backends() -> list[str]      # ["hardware", "compute"]
+voxel_granularities() -> list[str] # ["voxel", "voxel_brick"]  (ruling 10.67)
 debug_layers() -> list[str]        # ["bvh_box", "lod_sphere", "cluster_bounds",
                                    #  "mip_label", "selection_hull"]
 
@@ -266,7 +267,10 @@ device.py
 geometry.py
   class GeometryCache:
       def __init__(self, device)
-      def upload(self, geo: Geometry, transform: np.ndarray) -> GpuGeometry
+      def upload(self, geo: Geometry, transform: np.ndarray,
+                 unit: str = "voxel") -> GpuGeometry
+      def key_for(geo: Geometry, transform: np.ndarray,
+                  unit: str = "voxel") -> tuple   # static; the one key shape upload uses
       def clear(self) -> None
 
 renderer.py
@@ -278,6 +282,8 @@ renderer.py
       def set_vertex_color_mode(self, mode: str) -> None   # "raw" | "semantic"
       def set_voxel_backend(self, backend: str) -> None    # "hardware" | "compute"
       def voxel_backend(self) -> str
+      def set_voxel_granularity(self, unit: str) -> None   # "voxel" | "voxel_brick"
+      def voxel_granularity(self) -> str
       def set_debug_layers(self, layers: dict) -> None     # {layer_name: bool}
       def set_materials(self, table: MaterialTable) -> None
       def render(self) -> float          # milliseconds of the last frame
@@ -332,10 +338,27 @@ backends draw boxes, so calling one of them `boxes` said nothing.
   depth buffer, no HZB occlusion, no stencil tricks. Both backends must produce
   the same set of visible channels.
 
+The other axis of the voxel path is `set_voxel_granularity`, and it is a question about
+the asset rather than about the rasterizer (ruling 10.67): what does one drawn box stand
+for?
+- `voxel`, the default: one occupied cell. Its box is the cubic cell of side
+  `Geometry.voxel_size` centred on the decoded position.
+- `voxel_brick`: one stored `PackedBrick` at the range the file gives it,
+  `brick_origin .. brick_origin + brick_extent` per axis. The box is therefore not cubic, and it is the range
+  the mask implies rather than a box fitted by the viewer: 10.67 measured `block_max` equal to the highest
+  occupied offset plus one on every brick of two assets, so the box starts at the brick's lowest cell and stops
+  one past its highest. Cells inside that range which the brick does not occupy are still covered, because the
+  box is not shrunk. Its colour, normal and uv are the mean of the cells inside it, because one draw element can
+  carry only one of each.
+
+Both backends draw both units, and a box is a box either way: eight vertices, twelve
+triangles, one `element_material` row per box, so nothing downstream divides twice.
+
 The viewport also draws an optional debug overlay through `set_debug_layers`,
 layered line and point geometry for the BVH box, the LOD sphere, per cluster
 bounds, mip level labels and the currently selected nodes; it must not depend on
-the voxel backend in use.
+the voxel backend in use, nor on the voxel granularity -- `voxel_grid_hint` draws
+the file's own cell lattice at `Geometry.voxel_size` in either unit (10.67).
 
 Mesh path uses indexed triangles with `uint32` indices. Everything the renderer
 needs is uniform/storage-buffer driven; no dependency on Qt, and `offscreen.py`
@@ -478,6 +501,7 @@ pick <representation-label-or-index>
 channel <name>
 vertex_color <raw|semantic>
 voxel_backend <hardware|compute>
+voxel_granularity <voxel|voxel_brick>
 debug <layer|all|none> <on|off>
 camera fit|focus <x0> <y0> <z0> <x1> <y1> <z1>|orbit <dx> <dy>|pan <dx> <dy>|zoom <delta>
 render <width> <height> [png_path]
@@ -4970,3 +4994,148 @@ rather than 12.5 at the finest level of this node, and 8.2 on the ring 10.60 wid
 statements that an eye-chosen direction loses to a mesh-chosen plane are withdrawn with them.  The woody node
 1981, where dev1's band found a placeholder on 0.299 to 0.396 of every voxel level, has not been re-measured
 under this shader, and the other three shipped assets were not touched by any of it.
+
+## 10.67 What one drawn voxel box stands for is the asset's answer, so the corner card got a fourth row
+
+**The report.**  The user asked for a dropdown above the Debug Layer row of the viewport's top-right card,
+holding `Voxel` and `Voxel Brick`, to visualize voxels or visualize voxel bricks.  Asked which representation
+the switch should act on, they rejected the premise of the question: the claim that the selected row is a mesh
+cluster is not accurate, because the picture is not one representation -- a node can carry each of them at the
+same time.  So the switch is not a property of a selected row and it disables nothing.  It acts on every voxel
+cluster in the frame and leaves every mesh representation alone.  Four further answers fixed the rest: a brick
+box is the range the file stores rather than a box fitted to its cells, a brick's colour and normal are the
+aggregate of the voxels inside it, both rasterizers have to draw bricks, and the whole chain is wired -- verb,
+controller, renderer, facade, menu, HUD row -- the way `voxel_backend` is.
+
+**What went in.**  `core.model.Geometry` carries two more columns, `brick_origin` and `brick_extent`, both
+`int32` shaped `(N, 3)`, and `core.resource._decode_voxel_cluster` fills them from the `origin` and `block_max`
+that `decode.brick_fields` already computed on the way to `positions`.  Nothing below that line re-derives a
+lattice from float centers, which is the whole reason the pair exists.  `render/channels.py` owns the names --
+`VOXEL_GRANULARITY_NAMES = ("voxel", "voxel_brick")`, `DEFAULT_VOXEL_GRANULARITY`, `is_voxel_granularity`,
+`voxel_granularities()` -- beside the backend tuple, because which rasterizer covers a box and what a box
+stands for are two questions and both belong to the switch surface.  `render/voxel.py` is the unit boundary:
+`UNIT_VOXEL`, `UNIT_BRICK`, `VOXEL_UNITS`, `normalize_unit`,
+`unit_count`, `voxel_units`, `voxel_boxes`, `voxel_aabb` and `make_box_mesh` all carry a unit, `_brick_rows`
+answers the stored range, `brick_runs` gives the cells each brick holds, and `reduce_to_bricks` folds a per
+voxel column onto one row per brick.
+
+**What a brick box is.**  `origin .. origin + block_max` per axis, drawn at that range and not shrunk, because
+the user asked for the bricks to fit together with no gap.  It is therefore usually not cubic: a brick holding
+a 2x2x1 slab of cells draws that slab's box.  Its material is the brick's own `element_material` row, which
+means no second divisor appears anywhere downstream -- `element_ranges` was already reading one row per box, so
+at brick granularity the column is read directly instead of expanded by `brick_counts` first.  Its colour,
+normal and attribute lanes are the mean of the occupied cells inside it, with the axis lane folded onto one
+hemisphere before the mean is taken, because a bare mean of eigenvectors that disagree about sign cancels to a
+zero-length direction and paints a black box.  The compute path takes the same box through `extent` in the
+`Voxel` struct rather than a constant side, `setup_voxel` clamps it with
+`let half = max(v.extent.xyz, vec3<f32>(1.0e-6));`, and `pack_voxel_records` writes the half extents into
+record lane 24:27 beside the pitch in lane 3.  A box is a box either way: eight vertices, twelve triangles,
+thirty-six indices, one record, one material run.  Only the count changes.  `voxel_aabb` answers the same two
+corners for both units on every cluster of D, worst delta 2.4e-07, which is what the stored tightness buys: the
+union of the brick boxes is the union of the cells they wrap, so the switch moves no silhouette and
+`GpuGeometry.bounds` stays the cluster's own stored box in either unit.  A drawn box already reaches half a cell
+past that stored box at cell granularity, and this change neither fixes nor worsens it.
+
+**The wiring.**  `ViewerRenderer.set_voxel_granularity` and `voxel_granularity`, the controller's
+`_apply_render_option` group with `_renderer_has` guarding the reply's `applied`, `voxel_granularity
+<voxel|voxel_brick>` in `cli/protocol.py`, `voxel_granularities()` and `voxel_granularity()` on the facade, the
+`Voxel Granularity` submenu after `Voxel Backend` in the Render menu, and the fourth `HudComboBox` row of the
+corner card between the channel and the debug layers.  The unit reaches `GeometryCache` from the controller
+rather than from the renderer's own field, so the cache holds what the session asked for, and the key is
+`(id(geo), matrix.tobytes(), unit)` -- switching back is a measured hit, not a rebuild.  `voxel_grid_hint` does
+not follow the unit: it draws the file's own cell lattice at `voxel_size` in either picture, which is the
+answer to the question of whether the debug grid should move, and the answer was no.
+
+**Two things this found broken rather than missing.**  `render/voxel.py`'s module docstring said the brick
+picture shows "the empty cells a brick leads with".  On the shipped assets no brick leads with an empty cell:
+of 334,694 bricks across two assets, zero have their lowest occupied cell above the stored origin.  The
+sentence now says what was measured, which is that the emptiness a brick adds is interior.  And
+`render/_fake.DEFAULT_BRICKS` described a cell at grid offset `(1, 2, 4)`, which is outside the 4-wide lattice a
+`PackedBrick` stores, and the fixture was clamping it to 4 -- so the test fixture was asserting that a brick
+extent reaches a cell that its own stored range cannot hold.  The authored offset is now inside the grid and
+the clamp is a refusal, because a clamped extent is an extent that does not reach the cell it was computed from.
+
+**Evidence.**  `cache/brick_probe.py`, scratch and untracked as 10.66's ring was, measured every voxel cluster
+of two shipped assets.
+
+| asset | clusters | cells | bricks | cells per brick | non-cubic | tight | wider | broken |
+|-------|----------|-------|--------|-----------------|-----------|-------|-------|--------|
+| D | 164 | 198,670 | 34,897 | 5.69 | 23,512 | 34,897 | 0 | 0 |
+| A | 1,230 | 1,574,331 | 299,797 | 5.25 | 201,155 | 299,797 | 0 | 0 |
+
+`tight` counts the bricks whose stored `block_max` equals `max(offset) + 1` on every axis, so the range the file
+gives is the tight bounding range of the cells the brick holds, and the per-axis slack is `[0, 0, 0]` on both
+assets.  Inside that range the emptiness is the point: the mean brick box of D holds 28.15 cells for 5.69
+occupied ones, no brick of either asset is fully packed, and the box volume over occupied cells is 4.95 and
+4.86.  Brick ranges interlock rather than tile, because origins sit on a 4-lattice only 8.04 per cent of the
+time (7.28 on A) -- D's cluster 1 has 52 pairs of bricks whose stored ranges overlap, by 52 cells between them.  The
+hemisphere fold is not decoration either: 17 of D's 34,897 bricks and 379 of A's 299,797 have a bare vector
+mean of their axes shorter than 0.05, and after the fold none do.
+
+On the drawn frame, D's cluster 1 at 480x300 with the fitted camera: 579 cells become 122 bricks, the
+silhouette grows from 5,083 covered pixels to 7,670 -- the brick picture encloses the cell picture, which is
+what a box that is not shrunk does -- and 33.73 per cent of the union of the two silhouettes is pixels one
+picture has and the other has not, with a median absolute difference of 0.00 LSB over the pixels both paint.
+Hardware and compute agree at brick granularity to 0.00 per cent of the union and 0.00 LSB over 2,990 shared
+pixels, so the `extent` lane did not put a second answer into the world: the compute path runs its per axis slab
+test against the record's own extent and the hardware path rasterizes the same eight corners.
+
+`tests/selftest.py` answers 1018 pass, 0 fail, 0 error, 7 skip (0 blocked) in 69.46 s of its 150 s budget, with
+the load witness at 1.57x opening the run and 1.36x closing it, both inside the 1.60 quiet band, against the
+1002 10.66 reported: fourteen cases arrive in `test_render_voxel.VoxelGranularityTest`, one in
+`test_cli_end_to_end.NewVerbTest`, one in `test_ui_docks.TestHudControlAlignment`, and the menu and grammar
+tables gain a group each.  One run of that same tree came back 1017 pass 1 fail, and the failure was
+`test_core_format.HierarchyProjectionAssetTest.test_fifty_cache_hits_stay_below_one_build` measuring 2.19 ms of
+cache hits against 1.38 ms of one build -- a wall clock gate on a module this change does not reach, which
+passes in isolation in 0.078 s and passed on either side of that run.  `tools/check_ascii.py` is clean over 85
+files and `tools/check_py310.py` over 71.
+
+**The baselines, and two that were not moved here.**  `cache/baseline_diff.py`, scratch like the probe, ran the
+comparison.  `tools/visual_acceptance.py --allow-offscreen` draws 60
+shots with 0 failed, 0 blocked and 0 steps missing in 56.7 s and 57.3 s of 180 s.  Three of the five archived
+baselines were re-recorded, because the corner card is inside their frames: `01_empty_viewport`,
+`02_viewport_after_load` and `03_selection_single_viewport`, which now compare at 0.0056, 0.000 and 0.000.  Two
+were left alone and still fail, at 0.3355 and 0.6971, and a detached worktree at 346fa5d -- this change absent
+entirely -- reproduces both.  Its `02_hierarchy_outliner` grab is pixel-identical to this tree's, zero pixels
+beyond 8 LSB anywhere in the frame, and its difference from the archive sits in the two text columns of six
+rows, x 123-245 and x 772-816, at an alignment that any one-pixel shift makes worse (2.335 to 4.903), so it is
+glyph rasterization in a panel this change does not reach.  Its `09_material_editor` grab does not reproduce its
+own size: 669x1239 in one HEAD run and 798x1239 in the next against an archive 767x1239 wide.  That is worth
+the controller's attention independently of this ruling, because 10.66 records all five archives at 0.000 from
+the commit that now reports 1.485 for `03_selection_single_viewport` against its own archive.  The archived set
+describes something narrower than the tree that carries it.  Nothing here re-records those two, because a
+baseline written from a frame nobody can reproduce is a gate that passes by luck.
+
+**The gate.**  `test_render_voxel.VoxelGranularityTest` is the class.
+`test_brick_boxes_are_the_range_the_file_stored` requires the box centers and half extents to come out of the
+stored origin and `block_max` rather than a fitted range.  `test_the_fixture_declares_the_range_the_offsets_imply`
+grades the fixture against itself, per brick, with `np.rint` recovering the integer offsets so no float
+tolerance is argued about.  `test_a_cluster_without_brick_rows_refuses_the_brick_unit` requires the refusal to
+name the cluster and say `no brick rows` instead of inventing a `4x4x4`.
+`test_an_axis_mean_folds_onto_one_hemisphere` folds five cells over two bricks, one of them a `+Y` and a `-Y`
+that cancel as vectors and answer `[0, 1, 0]` folded, the other a `+X, -X, +Z` that answers the unit of
+`[2, 0, 1]`; a control with the canceling pair on `X` has to keep a length above 0.9, and every folded row has
+to be a unit vector.  `test_the_brick_record_carries_its_own_half_extent` and
+`test_the_shader_struct_mirrors_the_record_lane` hold the ABI: lane 24:27 is the box, and the WGSL struct says
+`extent`.  `test_the_brick_picture_keeps_one_material_range_per_brick` requires every run to be exactly one box
+long, `test_the_brick_picture_holds_fewer_boxes_than_the_cell_picture` and
+`test_the_cell_picture_is_untouched_by_the_switch` hold the two directions of the switch, and
+`test_the_cache_holds_both_units_of_one_cluster` measures the key.
+`test_the_brick_picture_paints_on_both_backends` is the pixel case.  `NewVerbTest.test_voxel_granularity_switch`
+refuses `bricks` by name, refuses a bare verb, requires `offered` and `default` in the reply, and reads the
+uploaded vertex count as the evidence that the frame was built at the chosen unit.
+`TestHudControlAlignment.test_the_granularity_row_sits_above_the_layer_button` pins the row's place, its two
+display labels, and that it shares the layers button's column, width and height; the four control rows are now
+checked to start on one label column.
+
+**Not claimed.**  The brick picture is not a partition of space.  Ranges interlock, so two bricks can paint the
+same cell and the user's chosen "no shrink" rule accepts that; nothing here resolves the overlap, and a viewer
+that wants disjoint boxes has to shrink them, which was declined.  Aggregation is a mean, so a brick that holds
+two leaves pointing opposite ways paints one direction for both -- the fold makes that direction defined, not
+correct.  The switch does not change which clusters are drawn, does not change any LOD choice, and does not make
+a brick picture cheaper: D's cluster 1 uploads 4.8x fewer boxes and covers 1.5x more pixels, and the frame
+timings in the probe are cold-build numbers, not a claim about cost.  `voxel_grid_hint` still shows the cell
+lattice under a brick picture, which is deliberate.  The brick columns are read from the same `brick_fields`
+call as `positions`, so a file that stores a `block_max` overshooting its mask will draw a box that overshoots
+its cells, and the tightness above is a measurement of two assets rather than a guarantee the reader enforces.
+`02_hierarchy_outliner` and `09_material_editor` still fail their archives, and this ruling does not own why.

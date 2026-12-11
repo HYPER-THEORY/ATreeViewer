@@ -263,6 +263,7 @@ class HeadlessController(object):
         "channel",
         "vertex_color",
         "voxel_backend",
+        "voxel_granularity",
         "debug",
         "camera",
         "material",
@@ -292,6 +293,12 @@ class HeadlessController(object):
         self._channel: str = self._default_channel()
         self._vertex_color_mode: str = "raw"
         self._voxel_backend: str = "hardware"
+        #: What one drawn voxel box stands for (contract 10.67): ``voxel`` is an
+        #: occupied cell, ``voxel_brick`` is one stored ``PackedBrick`` at its own
+        #: ``origin .. origin + block_max`` range.  Unlike the backend this is applied
+        #: where the buffers are built, not where they are drawn, so it travels into
+        #: ``cache.upload`` below.
+        self._voxel_granularity: str = "voxel"
         self._debug_layers: Dict[str, bool] = {}
         self.tabs: List[Dict[str, Any]] = []
         self.layout: str = "tabs"
@@ -1582,6 +1589,12 @@ class HeadlessController(object):
         reported = self._reported_voxel_backend(self.renderer) if self.renderer is not None else None
         return str(reported or self._voxel_backend)
 
+    def voxel_granularity(self) -> str:
+        """The drawn voxel granularity, preferring what the renderer reports."""
+        reported = (self._reported_voxel_granularity(self.renderer)
+                    if self.renderer is not None else None)
+        return str(reported or self._voxel_granularity)
+
     def debug_layers(self) -> List[str]:
         """Overlay layer names dev2 offers; the on/off map is ``debug_state``."""
         return self.debug_layers_offered()
@@ -1694,6 +1707,9 @@ class HeadlessController(object):
     def voxel_backends(self) -> list:
         return self._offered_names("voxel_backends", protocol.VOXEL_BACKENDS)
 
+    def voxel_granularities(self) -> list:
+        return self._offered_names("voxel_granularities", protocol.VOXEL_GRANULARITIES)
+
     def debug_layers_offered(self) -> list:
         return self._offered_names("debug_layers", protocol.DEBUG_LAYERS)
 
@@ -1719,6 +1735,42 @@ class HeadlessController(object):
             "renderer": self._bound_renderer_name(),
             "offered": offered,
             "default": "hardware",
+        }
+
+    def set_voxel_granularity(self, unit: str) -> Dict[str, Any]:
+        """Choose whether a voxel box stands for a cell or for a brick.
+
+        The reply has ``set_voxel_backend``'s shape on purpose: the same
+        ``applied``/``pending`` pair, because a choice made before the first frame
+        lives in session state until ``_push_to_renderer`` reaches the renderer with
+        it.  Neither name can be unavailable -- both are arithmetic over data the
+        decoder already unpacks, so neither needs a device feature -- which is why
+        there is no ``_voxel_granularity_reason`` next to the backend's.  A renderer
+        that cannot report the granularity still draws ``voxel``, the untouched
+        default, so only a brick request needs a runtime that can be told about it.
+        """
+        if unit not in protocol.VOXEL_GRANULARITIES:
+            raise CommandError(
+                "voxel granularity must be voxel or voxel_brick, got '%s'" % unit)
+        offered = self.voxel_granularities()
+        if unit not in offered:
+            raise CommandError(
+                "voxel granularity '%s' is not available: the renderer does not offer it"
+                % unit)
+        if not self._renderer_has("set_voxel_granularity") and unit != "voxel":
+            raise CommandError(
+                "voxel granularity '%s' is not available: %s has no set_voxel_granularity "
+                "(owner dev2, contract 9.2)" % (unit, self._bound_renderer_name()))
+        self._voxel_granularity = unit
+        state = self._apply_render_option("set_voxel_granularity", unit)
+        self.notify("voxel_granularity", {"granularity": unit})
+        return {
+            "voxel_granularity": unit,
+            "applied": state["applied"],
+            "pending": state["pending"],
+            "renderer": self._bound_renderer_name(),
+            "offered": offered,
+            "default": "voxel",
         }
 
     def _voxel_backend_reason(self, backend: str, module: Any) -> str:
@@ -2713,6 +2765,7 @@ class HeadlessController(object):
             "channel": self._channel,
             "vertex_color_mode": self._vertex_color_mode,
             "voxel_backend": self._reported_voxel_backend(renderer),
+            "voxel_granularity": self._reported_voxel_granularity(renderer),
             "debug_layers": self._reported_debug_layers(renderer),
             "vertices": self._uploaded.get("vertices"),
             "indices": self._uploaded.get("indices"),
@@ -2730,6 +2783,16 @@ class HeadlessController(object):
         self._last_frame = payload
         self.notify("rendered", {key: value for key, value in payload.items() if key != "pixels"})
         return payload
+
+    def _reported_voxel_granularity(self, renderer: Any) -> Optional[str]:
+        """Contract section 9.5: null when the runtime cannot report it."""
+        getter = getattr(renderer, "voxel_granularity", None)
+        if not callable(getter):
+            return None
+        try:
+            return str(getter())
+        except Exception:
+            return None
 
     def _reported_voxel_backend(self, renderer: Any) -> Optional[str]:
         """Contract section 9.5: null when the runtime cannot report it."""
@@ -3008,7 +3071,8 @@ class HeadlessController(object):
             gpu = geometry
             if cache is not None and hasattr(cache, "upload"):
                 try:
-                    gpu = cache.upload(geometry, item["transform"])
+                    gpu = cache.upload(geometry, item["transform"],
+                                       self._voxel_granularity)
                 except Exception as exc:
                     raise CommandError(
                         "geometry upload failed for cluster %d: %s: %s"
@@ -3048,6 +3112,19 @@ class HeadlessController(object):
             except Exception as exc:
                 raise CommandError(
                     "the renderer refused voxel backend '%s': %s" % (self._voxel_backend, self._one_line(exc))
+                )
+        # The buffers above were already built for this granularity; the renderer only
+        # needs the name so its own report and any overlay text can agree with them.
+        # A renderer without the setter is refused in ``set_voxel_granularity``, so a
+        # frame can never carry a granularity the draw path does not know about.
+        granularity = getattr(renderer, "set_voxel_granularity", None)
+        if callable(granularity):
+            try:
+                granularity(self._voxel_granularity)
+            except Exception as exc:
+                raise CommandError(
+                    "the renderer refused voxel granularity '%s': %s"
+                    % (self._voxel_granularity, self._one_line(exc))
                 )
         # Materials first, draw list last: _rebuild_draws skips an item whose
         # material bind group is missing, so handing it the item list before the
@@ -3437,6 +3514,7 @@ class HeadlessController(object):
             "channel": self._channel,
             "vertex_color_mode": self._vertex_color_mode,
             "requested_voxel_backend": self._voxel_backend,
+            "requested_voxel_granularity": self._voxel_granularity,
             "debug_layers": {name: bool(self._debug_layers.get(name, False)) for name in protocol.DEBUG_LAYERS},
             "layout": self.layout,
             "tabs": len(self.tabs),
@@ -3482,6 +3560,7 @@ class HeadlessController(object):
             "material_decodes": material_stats.get("decodes"),
             "material_texture_bytes": material_stats.get("texture_bytes"),
             "voxel_backend": reported_backend,
+            "voxel_granularity": self.voxel_granularity() if renderer is not None else None,
             "debug_layers": self._reported_debug_layers(renderer) if renderer is not None else None,
             "last_render_ms": self._stats.get("last_render_ms"),
             "last_load_ms": self._stats.get("last_load_ms"),
@@ -3665,6 +3744,7 @@ class HeadlessController(object):
                     "exclusive": True,
                     "vertex_color_modes": list(protocol.COLOR_MODES),
                     "voxel_backends": self.voxel_backends(),
+                    "voxel_granularities": self.voxel_granularities(),
                     "debug_layers": self.debug_layers_offered(),
                 }
             return self.set_channel(args[0])
@@ -3676,6 +3756,10 @@ class HeadlessController(object):
             self.require_resource()
             command.require(1)
             return self.set_voxel_backend(args[0])
+        if name == "voxel_granularity":
+            self.require_resource()
+            command.require(1)
+            return self.set_voxel_granularity(args[0])
         if name == "debug":
             self.require_resource()
             command.require(1)

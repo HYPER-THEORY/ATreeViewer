@@ -1184,5 +1184,313 @@ class VoxelAxisNormalTest(unittest.TestCase):
         del keep
 
 
+class VoxelGranularityTest(unittest.TestCase):
+    """Contract 10.67: what one drawn box of a voxel cluster stands for.
+
+    ``voxel`` is an occupied cell, ``voxel_brick`` is one stored ``PackedBrick`` at its
+    own ``origin .. origin + block_max`` range. The class is the CPU half of that claim
+    -- the stored range, the aggregation of the cells inside it, and the record the
+    compute backend reads -- and the pixel half sits in
+    ``test_the_brick_picture_paints_on_both_backends``.
+    """
+
+    def setUp(self):
+        self.geo = _fake.brick_voxel_geometry(cluster=2, lod_error=0.12)
+        self.pitch = np.float32(self.geo.voxel_size)
+        self.origin = np.asarray(self.geo.brick_origin, np.float32).reshape(-1, 3)
+        self.extent = np.asarray(self.geo.brick_extent, np.float32).reshape(-1, 3)
+
+    def test_the_cell_picture_is_untouched_by_the_switch(self):
+        """Asking for cells, explicitly or by default, is the expansion that already drew."""
+        base_positions, base_indices = voxel_boxes(self.geo)
+        for alias in (voxel_module.UNIT_VOXEL, "voxel", "VOXEL", " voxel ", None, ""):
+            positions, indices = voxel_boxes(self.geo, alias)
+            np.testing.assert_array_equal(
+                positions, base_positions, "%s moved a cell corner" % alias)
+            np.testing.assert_array_equal(
+                indices, base_indices, "%s reordered the cell index run" % alias)
+        centers, halves = voxel_module.voxel_units(self.geo, "voxel")
+        np.testing.assert_array_equal(
+            halves, np.full_like(centers, float(self.pitch) * 0.5),
+            "a cell's half extent is no longer half the pitch",
+        )
+        self.assertEqual(
+            int(np.unique(halves).size), 1, "a cell box is cubic at cell granularity")
+
+    def test_an_unknown_unit_is_refused_by_name(self):
+        for bad in ("voxel_cluster", "brick", "cells", 4, "mesh"):
+            with self.assertRaises(ValueError):
+                voxel_module.normalize_unit(bad)
+        self.assertEqual(
+            sorted(voxel_module.VOXEL_UNITS), ["voxel", "voxel_brick"],
+            "the unit universe grew without a ruling",
+        )
+
+    def test_brick_boxes_are_the_range_the_file_stored(self):
+        """The box is the brick's own ``origin .. origin + block_max``, not a tight fit."""
+        centers, halves = voxel_module.voxel_units(self.geo, "voxel_brick")
+        self.assertEqual(centers.shape, (self.geo.brick_count, 3))
+        np.testing.assert_allclose(
+            centers, (self.origin + 0.5 * self.extent) * self.pitch, atol=1e-6)
+        np.testing.assert_allclose(
+            halves, 0.5 * self.extent * self.pitch, atol=1e-6)
+        positions, indices = voxel_boxes(self.geo, "voxel_brick")
+        self.assertEqual(
+            positions.shape[0], self.geo.brick_count * voxel_module.VERTS_PER_VOXEL)
+        self.assertEqual(indices.size, self.geo.brick_count * INDICES_PER_VOXEL)
+        corners = positions.reshape(-1, voxel_module.VERTS_PER_VOXEL, 3)
+        np.testing.assert_allclose(
+            corners.min(axis=1), self.origin * self.pitch, atol=1e-5,
+            err_msg="a brick box does not start at the stored origin",
+        )
+        np.testing.assert_allclose(
+            corners.max(axis=1), (self.origin + self.extent) * self.pitch, atol=1e-5,
+            err_msg="a brick box does not end at the stored block_max",
+        )
+        # The ranges abut the cells they hold rather than shrinking around them.
+        index = np.asarray(self.geo.voxel_brick_index, np.int64)
+        positions_by_voxel = np.asarray(self.geo.positions, np.float32).reshape(-1, 3)
+        low = self.origin[index] * self.pitch
+        high = (self.origin[index] + self.extent[index]) * self.pitch
+        self.assertTrue(bool(np.all(positions_by_voxel >= low - 1e-5)),
+                        "a cell sits outside its own brick")
+        self.assertTrue(bool(np.all(positions_by_voxel <= high + 1e-5)),
+                        "a cell sits outside its own brick")
+
+    def test_the_fixture_declares_the_range_the_offsets_imply(self):
+        """``_fake`` derives both columns the way ``core.decode`` reads them."""
+        counts = np.asarray(self.geo.brick_counts, np.int64)
+        index = np.asarray(self.geo.voxel_brick_index, np.int64)
+        self.assertEqual(self.origin.shape, self.extent.shape)
+        self.assertEqual(int(counts.sum()), int(index.size))
+        cells = np.asarray(self.geo.positions, np.float32).reshape(-1, 3) / self.pitch
+        for brick in range(int(counts.size)):
+            # ``rint`` restores the integer grid offsets the float centers were built
+            # from, which is the only way to compare them with a stored origin without a
+            # float tolerance argument.
+            corners = np.rint(cells[index == brick] - 0.5) - self.origin[brick]
+            self.assertTrue(bool(np.all(corners >= 0)),
+                            "brick %d starts above one of its own cells" % brick)
+            # ``block_max`` is the exclusive upper bound of the occupied cells per axis,
+            # the one rule the builder's ``block_bounds`` and this fixture both follow.
+            np.testing.assert_array_equal(
+                self.extent[brick], corners.max(axis=0) + 1.0,
+                err_msg="brick %d is not the tight range its own cells imply" % brick)
+            self.assertTrue(bool(np.all(self.extent[brick] <= 4.0)),
+                            "brick %d is wider than the grid a PackedBrick holds" % brick)
+
+    def test_the_brick_picture_holds_fewer_boxes_than_the_cell_picture(self):
+        cells = voxel_module.unit_count(self.geo, "voxel")
+        bricks = voxel_module.unit_count(self.geo, "voxel_brick")
+        self.assertEqual(cells, int(np.asarray(self.geo.positions).reshape(-1, 3).shape[0]))
+        self.assertEqual(bricks, self.geo.brick_count)
+        self.assertLess(bricks, cells, "the fixture no longer separates the two units")
+
+    def test_a_cluster_without_brick_rows_refuses_the_brick_unit(self):
+        """No invented 4x4x4 and no silent fallback to cells: the shape is reported."""
+        import copy
+
+        blind = copy.deepcopy(self.geo)
+        blind.brick_origin = np.zeros((0, 3), np.int32)
+        blind.brick_extent = np.zeros((0, 3), np.int32)
+        with self.assertRaises(ValueError) as caught:
+            voxel_module.voxel_units(blind, "voxel_brick")
+        message = str(caught.exception)
+        self.assertIn("cluster 2", message)
+        self.assertIn("no brick rows", message)
+        mismatched = copy.deepcopy(self.geo)
+        mismatched.brick_extent = np.zeros((1, 3), np.int32)
+        with self.assertRaises(ValueError):
+            voxel_module.voxel_units(mismatched, "voxel_brick")
+        zeroed = copy.deepcopy(self.geo)
+        zeroed.brick_extent[0] = 0
+        with self.assertRaises(ValueError):
+            voxel_module.voxel_units(zeroed, "voxel_brick")
+
+    def test_brick_attributes_are_the_mean_of_the_cells_inside(self):
+        counts = np.asarray(self.geo.brick_counts, np.int64)
+        colors = np.asarray(self.geo.colors, np.float32).reshape(int(counts.sum()), -1)
+        got = voxel_module.reduce_to_bricks(self.geo, self.geo.colors)
+        self.assertEqual(got.shape[0], int(counts.size))
+        starts = np.concatenate(([0], np.cumsum(counts)[:-1])).astype(np.int64)
+        for brick in range(int(counts.size)):
+            rows = slice(int(starts[brick]), int(starts[brick] + counts[brick]))
+            np.testing.assert_allclose(
+                got[brick], colors[rows].mean(axis=0), atol=1e-6,
+                err_msg="brick %d is not the mean of its cells" % brick,
+            )
+
+    def test_an_axis_mean_folds_onto_one_hemisphere(self):
+        """10.54: a voxel normal is an axis, so +A and -A are the same direction.
+
+        Averaged as vectors they cancel, and a cancelled normal would light the brick
+        from a direction the asset never stored. The fold is what keeps the mean on the
+        hemisphere of the brick's first cell, and a brick that still has no length keeps
+        that first cell rather than a zero.
+        """
+        values = np.array(
+            [[0.0, 1.0, 0.0], [0.0, -1.0, 0.0],
+             [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], np.float32)
+        got = voxel_module.reduce_to_bricks(self.geo, values, direction=True)
+        np.testing.assert_allclose(got[0], [0.0, 1.0, 0.0], atol=1e-6)
+        np.testing.assert_allclose(
+            got[1], np.array([2.0, 0.0, 1.0]) / np.linalg.norm([2.0, 0.0, 1.0]),
+            atol=1e-6)
+        for row in got:
+            self.assertAlmostEqual(float(np.linalg.norm(row)), 1.0, places=5,
+                                   msg="a folded axis stopped being a direction")
+        opposite = np.array([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0],
+                             [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
+                            np.float32)
+        folded = voxel_module.reduce_to_bricks(self.geo, opposite, direction=True)
+        self.assertGreater(float(np.linalg.norm(folded[0])), 0.9,
+                           "a +X/-X brick cancelled instead of folding")
+
+    def test_an_empty_brick_is_reported_rather_than_averaged(self):
+        """A zero count would divide by nothing and put a box on cells that do not exist."""
+        import copy
+
+        broken = copy.deepcopy(self.geo)
+        broken.brick_counts = np.array([0, 5], np.int32)
+        with self.assertRaises(ValueError):
+            voxel_module.reduce_to_bricks(broken, self.geo.colors)
+        short = copy.deepcopy(self.geo)
+        short.brick_counts = np.array([2, 2], np.int32)
+        with self.assertRaises(ValueError):
+            voxel_module.reduce_to_bricks(short, self.geo.colors)
+
+    def test_the_brick_record_carries_its_own_half_extent(self):
+        """The compute record mirrors the box, because a scalar edge cannot hold a brick."""
+        records, side = pack_voxel_records(self.geo, "voxel_brick")
+        self.assertEqual(records.shape, (self.geo.brick_count, VOXEL_RECORD_FLOATS))
+        self.assertEqual(VOXEL_RECORD_SIZE, VOXEL_RECORD_FLOATS * 4)
+        self.assertEqual(VOXEL_RECORD_FLOATS % 4, 0, "a record must stay vec4 aligned")
+        np.testing.assert_allclose(
+            records[:, 24:27], 0.5 * self.extent * np.float32(side), atol=1e-6,
+            err_msg="the extent lane is not the brick's half range",
+        )
+        np.testing.assert_allclose(
+            records[:, 0:3], (self.origin + 0.5 * self.extent) * np.float32(side),
+            atol=1e-6, err_msg="the record centre left the brick",
+        )
+        cell_records, cell_side = pack_voxel_records(self.geo, "voxel")
+        np.testing.assert_allclose(
+            cell_records[:, 24:27], np.float32(cell_side) * 0.5,
+            err_msg="a cell record's extent lane is no longer half its own edge",
+        )
+
+    def test_the_shader_struct_mirrors_the_record_lane(self):
+        """Two languages, one layout: the WGSL side names the extent it reads."""
+        path = os.path.join(
+            _ROOT, "atreeviewer", "render", "shaders", "voxel_compute.wgsl")
+        with open(path, "r", encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertIn("extent: vec4<f32>", source, "struct Voxel lost its extent lane")
+        self.assertIn("let half = max(v.extent.xyz, vec3<f32>(1.0e-6));", source,
+                      "the slab test no longer reads the record's own extents")
+        self.assertIn(
+            "// Mirrored by render/geometry.py VOXEL_RECORD_FLOATS.", source,
+            "the mirror comment that ties the two layouts together is gone",
+        )
+
+    def test_the_brick_picture_keeps_one_material_range_per_brick(self):
+        """``element_material`` is already per brick, so no second divisor appears.
+
+        At cell granularity the per brick column has to be expanded before the runs can
+        be cut; at brick granularity one box *is* one brick, so the column is read
+        directly and every run is exactly one box long.
+        """
+        positions, indices = voxel_boxes(self.geo, "voxel_brick")
+        self.assertEqual(indices.size, self.geo.brick_count * INDICES_PER_VOXEL)
+        self.assertEqual(positions.shape[0], self.geo.brick_count * 8)
+        ranges = element_ranges(self.geo, indices.size)
+        self.assertEqual(len(ranges), self.geo.brick_count, str(ranges))
+        self.assertEqual(
+            [(int(r.first_element), int(r.count), int(r.material_index))
+             for r in ranges],
+            [(box * INDICES_PER_VOXEL, INDICES_PER_VOXEL, box)
+             for box in range(self.geo.brick_count)],
+            "the brick runs were not cut in storage order",
+        )
+        self.assertEqual(sum(int(r.count) for r in ranges), indices.size)
+
+    @gpu
+    def test_the_cache_holds_both_units_of_one_cluster(self):
+        """Switching granularity is an upload of the other shape, and back is a hit."""
+        from atreeviewer.render.geometry import GeometryCache
+
+        adapter, device, queue = device_util.get_device()
+        cache = GeometryCache(device)
+        geo = _fake.brick_voxel_geometry(cluster=31, lod_error=0.12)
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        try:
+            cells = cache.upload(geo, ident, "voxel")
+            bricks = cache.upload(geo, ident, "voxel_brick")
+            self.assertIsNot(cells, bricks, "both units share one entry")
+            self.assertEqual(
+                cells.vertex_count,
+                int(np.asarray(geo.positions).reshape(-1, 3).shape[0])
+                * voxel_module.VERTS_PER_VOXEL)
+            self.assertEqual(
+                bricks.vertex_count,
+                geo.brick_count * voxel_module.VERTS_PER_VOXEL)
+            self.assertEqual(bricks.unit, "voxel_brick", "the entry forgot its unit")
+            self.assertEqual(cells.unit, "voxel")
+            stats = cache.stats()
+            self.assertEqual(stats["entries"], 2, stats)
+            again = cache.upload(geo, ident, "voxel")
+            self.assertIs(again, cells, "coming back was not a hit")
+            self.assertEqual(cache.stats()["uploads"], 2, "a hit allocated buffers")
+            # The pitch the overlay draws stays the file's cell pitch either way.
+            self.assertAlmostEqual(float(bricks.voxel_size), float(cells.voxel_size),
+                                   places=6, msg="the grid hint pitch changed with the unit")
+        finally:
+            cache.clear()
+        del adapter, queue
+
+    @gpu
+    def test_the_brick_picture_paints_on_both_backends(self):
+        """Both rasterizers draw bricks, and they draw the same bricks."""
+        renderer = _STATE["renderer"]
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        geo = _STATE["voxels"]
+        bricks = renderer.geometry_cache.upload(geo, ident, "voxel_brick")
+        item = RenderItem(geo=bricks, node=2, cluster=2)
+        low, high = voxel_module.voxel_aabb(geo, "voxel_brick")
+        camera = camera_util.fit_view(
+            np.array([low, high], np.float32), float(WIDTH) / float(HEIGHT))[:3]
+        renderer.set_voxel_granularity("voxel_brick")
+        self.assertEqual(renderer.voxel_granularity(), "voxel_brick",
+                         "the renderer forgot the unit it was told")
+        with self.assertRaises(ValueError):
+            renderer.set_voxel_granularity("voxel_cluster")
+        frames = {}
+        for backend in ("hardware", "compute"):
+            pixels, _ms = shoot(NEUTRAL_CHANNEL, backend, items=[item], camera=camera)
+            frames[backend] = pixels
+            mask = coverage(pixels)
+            self.assertGreater(
+                int(mask.sum()), 400, "%s painted nothing at brick size" % backend)
+        renderer.set_voxel_granularity("voxel")
+        hardware, compute = frames["hardware"], frames["compute"]
+        a, b = coverage(hardware), coverage(compute)
+        union = int(np.count_nonzero(a | b))
+        ratio = int(np.count_nonzero(a ^ b)) / float(max(1, union))
+        mad, samples = centre_half_mad(hardware, compute, a & b)
+        self.assertLessEqual(
+            ratio, MAX_COVERAGE_RATIO,
+            "the two backends disagree on the brick silhouette by %.1f%%" % (ratio * 100.0))
+        self.assertLessEqual(mad, MAX_CENTRE_MAD_LSB,
+                             "the two backends disagree on brick colour by %s LSB" % mad)
+        print("  brick frame: coverage=%.2f%% mad=%.2f LSB over %d px"
+              % (ratio * 100.0, mad, samples))
+        cell_pixels, _ms = shoot(NEUTRAL_CHANNEL, "hardware",
+                                 items=[_STATE["voxel_item"]], camera=camera)
+        self.assertLess(
+            int(np.count_nonzero(coverage(cell_pixels))), int(a.sum()),
+            "the brick picture did not enclose the cell picture it stands for",
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

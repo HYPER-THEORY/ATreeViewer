@@ -1414,11 +1414,11 @@ class RenderChannelTest(unittest.TestCase):
         victim = _fake.cube_geometry(cluster=41, half=0.5)
         entry = cache.upload(victim, ident)
         self.assertEqual(entry.cluster, 41)
-        key = (id(victim), ident.tobytes())
+        key = cache.key_for(victim, ident)
         self.assertIn(key, cache._entries, "the upload did not register a key")
 
         heir = _fake.cube_geometry(cluster=42, half=0.25)
-        heir_key = (id(heir), ident.tobytes())
+        heir_key = cache.key_for(heir, ident)
         # Running another render module first in the same process really does put a
         # dead geometry under this address, so clear it before reading the counters.
         _retire_key(cache, heir_key)
@@ -1470,7 +1470,7 @@ class RenderChannelTest(unittest.TestCase):
         buffers = (entry.vertex_buffer, entry.index_buffer, entry.voxel_buffer)
         self.assertIsNotNone(entry.vertex_buffer)
         heir = _fake.cube_geometry(cluster=44, half=0.25)
-        heir_key = (id(heir), ident.tobytes())
+        heir_key = cache.key_for(heir, ident)
         _retire_key(cache, heir_key)
         cache._entries[heir_key] = entry
         before = cache.stats()
@@ -2178,9 +2178,9 @@ class GeometryCacheBudgetTest(unittest.TestCase):
         self.assertEqual(stats["max_bytes"], unit * 3)
         # The three most recent transforms are the ones that survived.
         for step in (4, 5, 6):
-            self.assertIn((id(geo), self._shift(step).tobytes()), cache._entries)
+            self.assertIn(cache.key_for(geo, self._shift(step)), cache._entries)
         for step in (0, 1, 2, 3):
-            self.assertNotIn((id(geo), self._shift(step).tobytes()), cache._entries)
+            self.assertNotIn(cache.key_for(geo, self._shift(step)), cache._entries)
         # Re-uploading a retired transform is a fresh upload, not a dead hit.
         reborn = cache.upload(geo, self._shift(0))
         self.assertIsNot(reborn, entries[0])
@@ -2201,7 +2201,7 @@ class GeometryCacheBudgetTest(unittest.TestCase):
             [key[1] for key in cache._entries],
             [self._shift(step).tobytes() for step in (0, 1, 2)],
         )
-        oldest = cache._entries[(id(geo), self._shift(0).tobytes())]
+        oldest = cache._entries[cache.key_for(geo, self._shift(0))]
         hit = cache.upload(geo, self._shift(0))
         self.assertIs(hit, oldest, "a hit allocated a new entry")
         self.assertEqual(len(device.buffers), 6, "a hit allocated buffers")
@@ -2214,8 +2214,8 @@ class GeometryCacheBudgetTest(unittest.TestCase):
             "the hit did not become the most recent entry",
         )
         cache.upload(geo, self._shift(3))
-        self.assertIn((id(geo), self._shift(0).tobytes()), cache._entries)
-        self.assertNotIn((id(geo), self._shift(1).tobytes()), cache._entries)
+        self.assertIn(cache.key_for(geo, self._shift(0)), cache._entries)
+        self.assertNotIn(cache.key_for(geo, self._shift(1)), cache._entries)
 
     def test_an_explicit_release_still_destroys(self):
         """Only the caller's release/clear may destroy, and both account for it."""
@@ -2288,7 +2288,7 @@ class GeometryCacheBudgetTest(unittest.TestCase):
         buffer = kept.vertex_buffer
         for step in range(1, 6):
             cache.upload(geo, self._shift(step))
-        self.assertNotIn((id(geo), ident.tobytes()), cache._entries)
+        self.assertNotIn(cache.key_for(geo, ident), cache._entries)
         self.assertEqual(cache.stats()["evicted"], 3)
         self.assertIs(kept.vertex_buffer, buffer, "eviction replaced the buffer")
         self.assertIsNotNone(kept.vertex_buffer, "eviction dropped the vertex buffer")
