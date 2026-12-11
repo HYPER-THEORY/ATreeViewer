@@ -12,11 +12,13 @@ empty viewport PNG.
 This suite is the regression gate for that refusal.  Three layers, cheapest first:
 
 * :class:`EmptySessionPostureTest` -- no GPU at all.  Every data verb keeps the exact
-  refusal line, a frame requested while a decode is still in flight keeps the
+  refusal line, the camera verbs of ruling 10.39 answer it, a finished async load is
+  adopted by the next command instead of waiting for ``wait``, and one refused command
+  costs one error.  A frame requested while a decode is still in flight keeps the
   ``still running`` refusal, a bad size keeps its grammar error, a machine that cannot
   enumerate an adapter is refused in one line by both frame doors with nothing written,
-  and constructing a controller plus refusing fourteen commands creates no renderer and
-  no device.
+  and constructing a controller plus refusing its commands creates no renderer and no
+  device.
 * :class:`EmptySessionFrameTest` -- one asset-free ``HeadlessController`` in this
   process, so the wgpu device is initialised once.  The frame record, the PNG pixel
   column, the UI's ``render_to_target`` door and the repeatability of the frame.
@@ -50,7 +52,9 @@ the cost driver, the device is, which is why the child draws requirement 1's rea
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import sys
@@ -66,6 +70,7 @@ for entry in (ROOT, HERE, os.path.join(ROOT, "tests", "fixtures")):
 import harness  # noqa: E402
 from atreeviewer.cli import controller as controller_module  # noqa: E402
 from atreeviewer.cli import protocol  # noqa: E402
+from atreeviewer.cli import repl  # noqa: E402
 from atreeviewer.render import device as render_device  # noqa: E402
 
 #: Requirement 1's startup size, restated here so the frame this suite proves is the
@@ -108,9 +113,24 @@ DATA_LINES = (
     "voxel_backend hardware",
     "voxel_granularity voxel",
     "debug all on",
-    "camera fit",
     "material list",
 )
+
+#: The camera verbs an empty session answers, because the camera belongs to the session and
+#: not to the asset (ruling 10.39): with 10.38 the background is a world ray, so dragging is
+#: the only way to see the sky before a file is loaded.  These go through the command door --
+#: ``drive_camera`` itself was fixed for that ruling long before the gate was.
+CAMERA_LINES = (
+    "camera orbit 12 -6",
+    "camera pan 2 1",
+    "camera zoom 0.4",
+    "camera focus -1 -1 -1 1 1 1",
+)
+
+#: ``camera fit`` is the one camera verb that still refuses, and 10.39 says why: it places the
+#: camera from geometry, and there is no geometry yet.  It keeps its own reason rather than the
+#: data verb line, because the thing missing is a box to frame, not a session to draw in.
+FIT_REFUSAL = "camera fit needs an asset to frame, run 'load <path>' first"
 
 #: The verbs that answered an empty session before this round and still do.  The three
 #: tab lines came over from ``EnvelopeTest`` in phase 8: a dock layout claim needs the
@@ -193,6 +213,20 @@ def row_median(array, row) -> list:
 _SHARED: dict = {}
 
 
+class _SilentLoader(object):
+    """A reader that hands back nothing at all, which is the shape that used to arrive nameless."""
+
+    def load(self, path):
+        return None
+
+
+class _BoomLoader(object):
+    """A reader that fails across two lines, which the reply has to flatten into one."""
+
+    def load(self, path):
+        raise RuntimeError("the container is truncated\nat byte 4096")
+
+
 def shared_session() -> dict:
     """One asset-free controller and its frames, built once per process.
 
@@ -268,6 +302,39 @@ class EmptySessionPostureTest(unittest.TestCase):
         ok, _name, _data, _ms, err = run_line(self.controller, "render 1280")
         self.assertFalse(ok, "an incomplete frame command must not draw")
         self.assertIn("render", err.lower(), err)
+
+    def test_the_camera_moves_an_empty_session_as_ruling_10_39_orders(self):
+        """A drag, a pan, a wheel and a flight answer with nothing loaded.
+
+        The method was given the frame guard by 10.39, but the gate in front of it still asked
+        for an asset, so every one of these lines answered ``no asset loaded`` on the wire while
+        the Qt route -- which calls the method through the facade and never passes ``execute`` --
+        worked.  Two doors answering one request two ways is what 9.6 forbids, so this is sent
+        as a command.  None of it may reach for a device: constraint 2 keeps the device at the
+        first frame, and moving a camera is not a frame.
+        """
+        before = self.controller.camera_state()
+        for line in CAMERA_LINES:
+            ok, _name, data, _ms, err = run_line(self.controller, line)
+            self.assertTrue(ok, "%s refused an empty session: %s" % (line, err))
+            self.assertEqual(data.get("camera", {}).get("backend"), "atreeviewer.core.camera",
+                             "%s did not answer with the session camera: %s" % (line, data))
+        after = self.controller.camera_state()
+        self.assertNotAlmostEqual(before["yaw"], after["yaw"], places=5, msg="camera orbit moved nothing")
+        self.assertNotAlmostEqual(before["pitch"], after["pitch"], places=5, msg="camera orbit moved nothing")
+        self.assertGreater(after["revision"], before["revision"], "the camera revision did not advance")
+        self.assertIsNotNone(after["target"], "camera focus did not place the camera")
+        self.assertGreater(self.controller.camera_revision, 0, "the session counted no camera move")
+        ok, _name, _data, _ms, err = run_line(self.controller, "camera fit")
+        self.assertFalse(ok, "camera fit framed an asset that is not there")
+        self.assertEqual(err, FIT_REFUSAL, "the framing refusal changed: %s" % err)
+        self.assertNotEqual(err, NO_ASSET, "fit must name what it is missing, not the data verb line")
+        self.assertIsNone(self.controller.renderer, "a camera move built a renderer")
+        self.assertEqual(
+            len(render_device._CACHE),
+            self.devices_at_start,
+            "moving the empty session camera created a wgpu device",
+        )
 
     def test_a_machine_without_an_adapter_refuses_the_frame_in_one_line(self):
         """Constraint 2 with contract 10.17: the device appears at the frame request.
@@ -354,6 +421,117 @@ class EmptySessionPostureTest(unittest.TestCase):
             thread = record["thread"] if isinstance(record, dict) else None
             if isinstance(thread, threading.Thread):
                 thread.join(20.0)
+
+    def test_a_finished_async_load_is_adopted_without_a_wait(self):
+        """Section 6: ``load_async`` returns at once and readiness is reported by ``info``.
+
+        The decode ran, the record said ready, and the session still held no resource: only
+        ``wait`` installed one, so every data verb refused a session that already had its asset
+        parsed, and a caller who followed the grammar line -- ``load_async``, then ``info`` --
+        was told to run ``load <path>`` for a file that was already read.  The thread is joined
+        first so the claim is about adoption, not about timing.
+        """
+        controller = controller_module.HeadlessController()
+        devices_before = len(render_device._CACHE)
+        ok, _name, data, _ms, err = run_line(controller, "load_async %s" % synthetic())
+        self.assertTrue(ok, err)
+        self.assertTrue(data.get("pending"), "load_async answered as though it had loaded: %s" % data)
+        record = controller._async
+        self.assertIsInstance(record, dict, "load_async left no record to adopt from")
+        record["thread"].join(30.0)
+        self.assertFalse(record["thread"].is_alive(), "the background decode never finished")
+        ok, _name, info, _ms, err = run_line(controller, "info")
+        self.assertTrue(ok, "info refused a session whose decode had already finished: %s" % err)
+        self.assertNotEqual(err, NO_ASSET, "the finished load was never installed: %s" % err)
+        self.assertEqual(info["nodes"], 5, "the adopted asset is not the one that was requested: %s" % info)
+        self.assertIsNotNone(controller.resource, "the reply was built without a resource")
+        self.assertIsNone(controller._async, "the adopted record lingered as though it were still in flight")
+        ok, _name, idle, _ms, err = run_line(controller, "wait")
+        self.assertTrue(ok, "wait refused after the load was adopted: %s" % err)
+        self.assertFalse(idle["pending"], "wait still thinks a load is running")
+        self.assertTrue(idle["ready"], "wait cannot see the asset the session is holding")
+        ok, _name, described, _ms, err = run_line(controller, "describe 0")
+        self.assertTrue(ok, "a data verb still refused the adopted session: %s" % err)
+        self.assertEqual(described["node"], 0, described)
+        self.assertIsNone(controller.renderer, "adoption built a renderer, which constraint 2 forbids")
+        self.assertEqual(
+            len(render_device._CACHE),
+            devices_before,
+            "adopting a finished decode created a wgpu device",
+        )
+
+    def test_a_failed_async_load_names_its_reason(self):
+        """A decode that produced nothing says what it produced, and stops being pending.
+
+        A loader that returned ``None`` was recorded as a failure with no text at all, so
+        ``wait`` answered the fixed prefix and nothing after it, and the record stayed on the
+        session as the only trace of why.  Both shapes are named here: the silent loader and
+        the one that raised across two lines.
+        """
+        for label, loader, wanted in (
+            ("silent", lambda: (_SilentLoader(), "silent"), "no resource"),
+            ("loud", lambda: (_BoomLoader(), "loud"), "truncated"),
+        ):
+            controller = controller_module.HeadlessController()
+            controller._resource_loader = loader
+            ok, _name, _data, _ms, err = run_line(controller, "load_async %s" % synthetic())
+            self.assertTrue(ok, "%s: %s" % (label, err))
+            record = controller._async
+            self.assertIsInstance(record, dict, "%s left no record" % label)
+            record["thread"].join(20.0)
+            self.assertFalse(record["thread"].is_alive(), "%s: the decode never stopped" % label)
+            ok, _name, _data, _ms, err = run_line(controller, "wait")
+            self.assertFalse(ok, "%s: a load with no resource reported success" % label)
+            self.assertNotEqual(
+                err.strip(), "async load failed:",
+                "%s: the failure had no reason, only the prefix" % label,
+            )
+            self.assertIn(wanted, err, "%s: the reason does not name the cause: %s" % (label, err))
+            self.assertNotIn("\n", err.strip(), "%s: the refusal is not one line: %r" % (label, err))
+            self.assertIsNone(controller.resource, "%s: a failed load installed a resource" % label)
+            self.assertIsNone(controller._async, "%s: the session still holds the failed record" % label)
+            ok, _name, stats, _ms, err = run_line(controller, "stats")
+            self.assertTrue(ok, err)
+            self.assertIsNone(stats["pending_load"], "%s: stats still reports the dead load" % label)
+            self.assertEqual(stats["errors"], 1, "%s: one failed command cost %d errors"
+                             % (label, stats["errors"]))
+
+    def test_one_refusal_costs_exactly_one_error(self):
+        """``stats.errors`` counts refused commands, so one command cannot be two errors.
+
+        ``load`` and ``wait`` bumped the counter and then raised, and ``run_line`` bumped it
+        again for the same reply, so a session that failed to read a file reported two errors
+        for it while a bad node index reported one.  The number is what the acceptance run
+        quotes, so it has to mean one thing.
+        """
+        controller = controller_module.HeadlessController()
+        before = self._error_count(controller)
+        for line in ("load C:/no/such/file.atree", "info", "camera fit", "pick 0"):
+            ok, _name, _data, _ms, err = run_line(controller, line)
+            self.assertFalse(ok, "%s was answered ok: %s" % (line, err))
+            after = self._error_count(controller)
+            self.assertEqual(
+                after - before,
+                1,
+                "%s charged %d errors for one refusal (%s)" % (line, after - before, err),
+            )
+            before = after
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(repl.preload(controller, "C:/no/such/file.atree"), "the --load door claimed success")
+        after = self._error_count(controller)
+        self.assertEqual(
+            after - before,
+            1,
+            "the --load door, which calls load straight, charged the failure twice",
+        )
+
+    @staticmethod
+    def _error_count(controller) -> int:
+        """The published refusal tally, read through the command door rather than a field."""
+        ok, _name, data, _ms, err = run_line(controller, "stats")
+        if not ok:
+            raise harness.HarnessError("stats refused an empty session: %s" % err)
+        return int(data["errors"])
 
     def test_the_data_verbs_keep_the_exact_refusal(self):
         for line in DATA_LINES:
@@ -517,6 +695,8 @@ class EmptySessionWireTest(unittest.TestCase):
         cls.lines = (
             ["ping"]
             + list(STATE_LINES)
+            + list(CAMERA_LINES)
+            + ["camera fit"]
             + list(DATA_LINES)
             + [
                 "render %d %d %s" % (STARTUP_WIDTH, STARTUP_HEIGHT, cls.png_a),
@@ -615,6 +795,14 @@ class EmptySessionWireTest(unittest.TestCase):
             reply = self.reply_for(line)
             self.assertFalse(reply["ok"], "%s answered ok over the wire" % line)
             self.assertEqual(reply["err"], NO_ASSET, "%s changed the refusal over the wire" % line)
+        # Ruling 10.39 on the wire: the moves answer, the framing verb alone refuses, and it
+        # refuses for the reason the ruling states rather than with the data verb line.
+        for line in CAMERA_LINES:
+            reply = self.reply_for(line)
+            self.assertTrue(reply["ok"], "%s refused an empty session over the wire: %s" % (line, reply["err"]))
+        fit = self.reply_for("camera fit")
+        self.assertFalse(fit["ok"], "camera fit framed an asset that was never loaded")
+        self.assertEqual(fit["err"], FIT_REFUSAL, "the framing refusal changed over the wire: %s" % fit["err"])
         frames = self.frames()
         self.assertEqual(len(frames), 3, "the REPL answered a different number of frames than it was sent")
         for index in (0, 1):
@@ -655,5 +843,10 @@ class EmptySessionWireTest(unittest.TestCase):
         )
         stats = self.last_reply_for("stats")["data"]
         self.assertEqual(int(stats["renders"]), 3, "the session miscounted the frames it drew")
-        self.assertEqual(int(stats["errors"]), len(DATA_LINES), "the refusals were not counted as errors")
+        refused = len(DATA_LINES) + 1  # the data verbs, plus camera fit with its own reason
+        self.assertEqual(
+            int(stats["errors"]),
+            refused,
+            "stats.errors is not one per refused line: %d refused, %d counted" % (refused, int(stats["errors"])),
+        )
         self.assertEqual(int(stats["loads"]), 1, "the wire session miscounted loads")

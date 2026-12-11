@@ -125,8 +125,11 @@ _TREES: dict = {}
 #: controller, because the whole point of the ruling is that the two sets may not be
 #: traded against each other.
 FROZEN_FRAME_VERBS = ("render", "render_to_target")
+#: Which verbs refuse a session with no asset.  ``camera`` is absent on purpose: ruling
+#: 10.39 gives the camera to the empty session, because the sky of 10.38 is a world ray and
+#: dragging is the only way to see it before an asset arrives.  Only ``fit`` refuses inside
+#: the verb, and it says so with its own reason.
 FROZEN_DATA_REFUSALS = (
-    "camera",
     "channel",
     "debug",
     "describe",
@@ -1134,6 +1137,86 @@ class EmptySessionFrameRuleTest(unittest.TestCase):
                 verb in protocol.COMMAND_NAMES or verb in members,
                 "%s is neither a grammar verb nor a controller method, so nothing answers it" % verb,
             )
+
+    def test_the_camera_door_takes_the_frame_guard_as_ruling_10_39_orders(self):
+        """10.39, checked on the CLI wire rather than only on the Qt route.
+
+        The ruling was written because a drag on an empty viewport moved nothing, and the
+        method it fixed -- ``drive_camera`` -- opens with ``require_frame_session``.  That fix
+        only reached the GUI: the facade calls the method directly, while every command that
+        arrives through section 6 still passed ``execute``, and ``execute`` asked for a
+        resource before dispatch.  So ``camera orbit`` on an empty session answered "no asset
+        loaded" in the very same session that had just drawn the gradient, and ``camera
+        focus`` -- which 10.39 says keeps working -- was refused with it.
+        """
+        gate = tuple(_class_attribute(self.CONTROLLER, self.CLASS, "REQUIRES_ASSET"))
+        self.assertNotIn(
+            "camera",
+            gate,
+            "camera is back inside the asset gate, which refuses the 10.39 camera before "
+            "drive_camera ever sees the request",
+        )
+        mover = _class_method(self.CONTROLLER, self.CLASS, "drive_camera")
+        first = _first_executable_statement(mover)
+        self.assertIsNotNone(
+            _call_named(first, "require_frame_session"),
+            "drive_camera no longer opens with require_frame_session(), so the empty "
+            "viewport stops answering the mouse again",
+        )
+        self.assertIsNone(
+            _first_call_named(mover, "require_resource"),
+            "drive_camera asks for a resource again; only the geometry placement verbs may "
+            "refuse, and they say so themselves",
+        )
+        fit = _class_method(self.CONTROLLER, self.CLASS, "_fit_camera")
+        self.assertTrue(
+            _calls_any(fit, "fit"),
+            "the framing verb no longer hands the bounds block to the camera",
+        )
+
+    def test_one_door_counts_a_failed_command(self):
+        """``stats.errors`` is one per refused command, not one or two.
+
+        ``load``, ``wait``, ``run_line`` and ``repl.preload`` all used to bump the counter on
+        the way out as well, so a session that failed to read a file reported two errors for
+        one refusal while a bad node index reported one.  The number is published, so it has
+        to be countable: only ``execute`` charges a command, and the single door that bypasses
+        ``execute`` -- ``--load`` in the REPL -- asks for the tally by name.  ``run_line`` keeps
+        one charge of its own, for a line that never became a command at all.
+        """
+        owners = set()
+        for node in _class_nodes(self.CONTROLLER, self.CLASS):
+            for child in node.body:
+                if not isinstance(child, ast.FunctionDef):
+                    continue
+                for statement in ast.walk(child):
+                    if not isinstance(statement, ast.AugAssign):
+                        continue
+                    target = statement.target
+                    if isinstance(target, ast.Attribute) and target.attr == "_errors":
+                        owners.add(child.name)
+        self.assertEqual(
+            sorted(owners),
+            ["execute", "note_error", "run_line"],
+            "a new door now charges the error counter; stats.errors stopped being one "
+            "per refused command",
+        )
+        method = _class_method(self.CONTROLLER, self.CLASS, "run_line")
+        charges = [node.lineno for node in ast.walk(method)
+                   if isinstance(node, ast.AugAssign) and getattr(node.target, "attr", "") == "_errors"]
+        loops = [node.lineno for node in ast.walk(method)
+                 if isinstance(node, ast.For) and getattr(node.iter, "id", "") == "commands"]
+        self.assertTrue(loops, "run_line no longer loops over the parsed commands")
+        self.assertTrue(
+            all(charge < min(loops) for charge in charges),
+            "run_line charges a command it handed to execute, so a refusal counts twice",
+        )
+        repl = _source(os.path.join(CLI_DIR, "repl.py"))
+        self.assertNotIn(
+            "controller._errors",
+            repl,
+            "the REPL writes the controller's private counter again; ask it to note the error",
+        )
 
     def test_the_frame_verbs_guard_on_the_frame_session_not_a_resource(self):
         for verb in FROZEN_FRAME_VERBS:

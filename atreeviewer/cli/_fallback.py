@@ -18,6 +18,7 @@ UVs). Only the standard library and numpy are used; no Qt, no wgpu.
 
 from __future__ import annotations
 
+import math
 import os
 import struct
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -852,93 +853,170 @@ def octahedron_decode_arrays(x: np.ndarray, y: np.ndarray, bits: int) -> np.ndar
 
 
 class OrbitCamera(object):
-    """Minimal orbit camera matching the semantics contract section 3 asks for."""
+    """Stand in for :class:`atreeviewer.core.camera.OrbitCamera` (contract 9.1.2).
 
-    def __init__(self, distance: float = 4.0, yaw: float = 0.6, pitch: float = 0.35) -> None:
+    Spelled out again, exactly the way ``ARRAY_NAMES`` above is: the point of this module is
+    an implementation that can disagree, and ``CameraParityTest`` in
+    ``tests/test_cli_end_to_end.py`` makes sure it does not. The numbers are dev1's, not
+    estimates -- :meth:`fit` takes the one ``(2, 3)`` bounds block ``AtreeResource.bounds``
+    produces (the controller and ``camera_util.fit_view`` both hand it that shape), the drag
+    method is ``rotate``, ``eye`` is a property, ``up`` is an attribute, and there is no
+    projection here at all, because depth range and clip convention belong to the render
+    layer. A placeholder the controller cannot drive is worse than no placeholder, and until
+    this restatement ``load`` itself failed on a machine that had to use it: ``fit`` wanted two
+    arguments, ``rotate`` was named ``orbit``, and ``eye`` was a method.
+    """
+
+    #: Mirrors ``atreeviewer.core.camera``; pinned value for value by CameraParityTest.
+    YAW_SPEED = 0.01
+    PITCH_SPEED = 0.01
+    PITCH_LIMIT = 1.45
+    PAN_PIXELS_PER_FRUSTUM_HEIGHT = 1000.0
+    PAN_REFERENCE_FOV_DEG = 45.0
+    ZOOM_IN_FACTOR = 0.9
+    ZOOM_OUT_FACTOR = 1.1
+    MIN_DISTANCE = 1e-5
+    MAX_DISTANCE = 1e7
+    FIT_MARGIN = 1.7
+    DEFAULT_UP = (0.0, 1.0, 0.0)
+    DEFAULT_YAW = 0.75
+    DEFAULT_PITCH = 0.45
+    DEFAULT_DISTANCE = 10.0
+
+    def __init__(self, up: Optional[Sequence[float]] = None) -> None:
+        self.up = np.asarray(self.DEFAULT_UP if up is None else up, dtype=np.float64).reshape(3)
+        reference = (
+            np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            if abs(float(self.up[0])) < 0.9
+            else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        )
+        self._right = self._unit(np.cross(reference, self.up), reference)
+        self._fwd = self._unit(np.cross(self._right, self.up), self._right)
         self.target = np.zeros(3, dtype=np.float64)
-        self.distance = float(distance)
-        self.yaw = float(yaw)
-        self.pitch = float(pitch)
-        self.fov_y = float(np.radians(45.0))
-        self.near = 0.01
-        self.far = 5000.0
-        self.aspect = 1.0
+        self.distance = float(self.DEFAULT_DISTANCE)
+        self.yaw = float(self.DEFAULT_YAW)
+        self.pitch = float(self.DEFAULT_PITCH)
+        #: Kept for ``state()`` only: the controller counts its own camera revisions, because
+        #: a framing and a drag both belong to the session rather than to this object.
         self.revision = 0
 
-    def orbit(self, dx: float, dy: float) -> None:
-        self.yaw += float(dx) * 0.006
-        self.pitch = float(np.clip(self.pitch + float(dy) * 0.006, -1.5, 1.5))
+    @staticmethod
+    def _unit(vector: np.ndarray, fallback: np.ndarray) -> np.ndarray:
+        length = float(np.linalg.norm(vector))
+        if length < 1e-9:
+            return np.asarray(fallback, dtype=np.float64)
+        return (vector / length).astype(np.float64)
+
+    def set_up(self, up: Sequence[float]) -> None:
+        """Switch the world up direction and rebuild the orbit basis."""
+        self.up = self._unit(np.asarray(up, dtype=np.float64).reshape(3), np.array([0.0, 1.0, 0.0]))
+        reference = (
+            np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            if abs(float(self.up[0])) < 0.9
+            else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        )
+        self._right = self._unit(np.cross(reference, self.up), reference)
+        self._fwd = self._unit(np.cross(self._right, self.up), self._right)
+        self.revision += 1
+
+    def eye_dir(self) -> np.ndarray:
+        """Unit vector from the target to the eye, in world coordinates."""
+        cos_pitch = math.cos(self.pitch)
+        sin_pitch = math.sin(self.pitch)
+        return (
+            (cos_pitch * math.cos(self.yaw)) * self._right
+            + (cos_pitch * math.sin(self.yaw)) * self._fwd
+            + sin_pitch * self.up
+        )
+
+    @property
+    def eye(self) -> np.ndarray:
+        return self.target + self.eye_dir() * self.distance
+
+    def right(self) -> np.ndarray:
+        return self._right.copy()
+
+    def forward(self) -> np.ndarray:
+        """Unit vector pointing from the eye to the target."""
+        return -self.eye_dir()
+
+    def fit(self, bounds: object) -> "OrbitCamera":
+        """Center on a bounds block and pull back far enough to hold it."""
+        bmin, bmax = _as_bounds_pair(bounds)
+        self.target = ((bmin + bmax) * 0.5).astype(np.float64)
+        diagonal = float(np.linalg.norm(bmax - bmin))
+        self.distance = float(max(diagonal * self.FIT_MARGIN, 1e-3))
+        self.revision += 1
+        return self
+
+    def rotate(self, dx: float, dy: float) -> None:
+        """Screen space drag: right increases yaw, up increases pitch."""
+        self.yaw += float(dx) * self.YAW_SPEED
+        self.pitch = float(min(max(self.pitch + float(dy) * self.PITCH_SPEED, -self.PITCH_LIMIT), self.PITCH_LIMIT))
         self.revision += 1
 
     def pan(self, dx: float, dy: float) -> None:
-        scale = self.distance * 0.0016
-        right, up = self.basis()
-        self.target = self.target - right * float(dx) * scale + up * float(dy) * scale
+        """Drag the scene with the cursor, scaled by distance and the viewport."""
+        eye = self.eye
+        forward = self._unit(self.target - eye, self._fwd * -1.0)
+        right = self._unit(np.cross(forward, self.up), self._right)
+        up = np.cross(right, forward)
+        scale = (
+            self.distance
+            * 2.0
+            * math.tan(math.radians(self.PAN_REFERENCE_FOV_DEG) * 0.5)
+            / self.PAN_PIXELS_PER_FRUSTUM_HEIGHT
+        )
+        self.target = self.target - right * (float(dx) * scale) + up * (float(dy) * scale)
         self.revision += 1
 
     def zoom(self, delta: float) -> None:
-        self.distance = float(max(0.01, self.distance * (0.9 ** float(delta))))
+        """Wheel zoom; a positive delta moves the eye closer."""
+        factor = self.ZOOM_IN_FACTOR if float(delta) > 0 else self.ZOOM_OUT_FACTOR
+        self.distance = float(min(max(self.distance * factor, self.MIN_DISTANCE), self.MAX_DISTANCE))
         self.revision += 1
-
-    def fit(self, bounds_min: Sequence[float], bounds_max: Sequence[float]) -> None:
-        lo = np.asarray(bounds_min, dtype=np.float64)
-        hi = np.asarray(bounds_max, dtype=np.float64)
-        self.target = (lo + hi) * 0.5
-        extent = float(np.max(hi - lo)) if np.any(hi > lo) else 1.0
-        self.distance = max(0.05, extent * 1.4)
-        self.revision += 1
-
-    def basis(self) -> Tuple[np.ndarray, np.ndarray]:
-        eye = self.eye()
-        forward = self.target - eye
-        forward = forward / max(1e-9, float(np.linalg.norm(forward)))
-        world_up = np.array([0.0, 1.0, 0.0], dtype=np.float64)
-        if abs(float(np.dot(forward, world_up))) > 0.999:
-            world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-        right = np.cross(forward, world_up)
-        right = right / max(1e-9, float(np.linalg.norm(right)))
-        up = np.cross(right, forward)
-        return right, up
-
-    def eye(self) -> np.ndarray:
-        cp = np.cos(self.pitch)
-        direction = np.array(
-            [cp * np.cos(self.yaw), np.sin(self.pitch), cp * np.sin(self.yaw)], dtype=np.float64
-        )
-        return self.target + direction * self.distance
 
     def view_matrix(self) -> np.ndarray:
-        eye = self.eye()
-        forward = self.target - eye
-        forward = forward / max(1e-9, float(np.linalg.norm(forward)))
-        right, up = self.basis()
-        out = np.eye(4, dtype=np.float32)
-        out[0, :3] = right
+        """(4, 4) float32 view matrix, gluLookAt layout, acts on column vectors."""
+        eye = self.eye
+        forward = self._unit(self.target - eye, self._fwd * -1.0)
+        side = self._unit(np.cross(forward, self.up), self._right)
+        up = np.cross(side, forward)
+        out = np.eye(4, dtype=np.float64)
+        out[0, :3] = side
         out[1, :3] = up
         out[2, :3] = -forward
-        out[0, 3] = -float(np.dot(right, eye))
-        out[1, 3] = -float(np.dot(up, eye))
-        out[2, 3] = float(np.dot(forward, eye))
-        return out
+        out[0, 3] = -float(side @ eye)
+        out[1, 3] = -float(up @ eye)
+        out[2, 3] = float(forward @ eye)
+        return out.astype(np.float32)
 
-    def projection_matrix(self) -> np.ndarray:
-        aspect = max(0.01, self.aspect)
-        f = 1.0 / np.tan(self.fov_y * 0.5)
-        out = np.zeros((4, 4), dtype=np.float32)
-        out[0, 0] = np.float32(f / aspect)
-        out[1, 1] = np.float32(f)
-        out[2, 2] = np.float32((self.far + self.near) / (self.near - self.far))
-        out[2, 3] = np.float32(2.0 * self.far * self.near / (self.near - self.far))
-        out[3, 2] = np.float32(-1.0)
-        return out
-
-    def state(self) -> Dict[str, float]:
-        eye = self.eye()
+    def state(self) -> Dict[str, object]:
         return {
             "target": [float(v) for v in self.target],
             "distance": float(self.distance),
             "yaw": float(self.yaw),
             "pitch": float(self.pitch),
-            "eye": [float(v) for v in eye],
+            "up": [float(v) for v in self.up],
+            "eye": [float(v) for v in self.eye],
             "revision": int(self.revision),
         }
+
+
+def _as_bounds_pair(bounds: object) -> Tuple[np.ndarray, np.ndarray]:
+    """Read a ``(2, 3)`` block, a flat six, or a ``(min, max)`` pair as two vectors."""
+    if isinstance(bounds, (tuple, list)) and len(bounds) == 2:
+        try:
+            first = np.asarray(bounds[0], dtype=np.float32)
+            second = np.asarray(bounds[1], dtype=np.float32)
+        except (TypeError, ValueError):
+            first = second = None
+        if first is not None and second is not None and first.size == 3 and second.size == 3:
+            return first.reshape(3).copy(), second.reshape(3).copy()
+    arr = np.asarray(bounds, dtype=np.float32)
+    if arr.shape == (2, 3):
+        return arr[0].copy(), arr[1].copy()
+    if arr.size == 6:
+        flat = arr.reshape(6)
+        return flat[:3].copy(), flat[3:].copy()
+    raise ValueError("bounds must be (2, 3) or a (min, max) pair, got %r" % (arr.shape,))

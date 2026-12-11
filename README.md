@@ -134,7 +134,7 @@ always carries a non empty `err`, diagnostics go to stderr and never into stdout
 | `representations` | `<node>` | representations of one node, coarse voxel to mesh |
 | `select` | `<node...>` | replace the selection, no argument clears it |
 | `unselect` | `<node...>` | remove nodes from the selection |
-| `pick` | `[node] [index-or-label]` | choose the representation drawn for a node, no argument restores the default one |
+| `pick` | `[index-or-label] \| <node> <index-or-label>` | choose the representation drawn: a lone argument is the representation of the selected node, a leading node picks on that node, no argument restores that node's default |
 | `channel` | `[name]` | read or set the visualization channel |
 | `vertex_color` | `<raw\|semantic>` | how the vertex color channel is interpreted |
 | `voxel_backend` | `<hardware\|compute>` | how voxel clusters are drawn |

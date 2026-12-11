@@ -206,10 +206,10 @@ class StubRenderer(object):
         coords = np.stack([x[inside], y[inside]], axis=1).astype(np.int32)
         if coords.shape[0] == 0:
             return None
-        colors = self._colors(geo, keep[inside], positions.shape[0])
+        colors = self._colors(geo, keep[inside])
         return colors, coords
 
-    def _colors(self, geo: Any, indices: np.ndarray, total: int) -> np.ndarray:
+    def _colors(self, geo: Any, indices: np.ndarray) -> np.ndarray:
         channel = self.channel
         normals = np.asarray(_value(geo, "normals", np.zeros((0, 3), dtype=np.float32)), dtype=np.float32)
         count = int(indices.shape[0])

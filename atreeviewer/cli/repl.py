@@ -84,7 +84,7 @@ def preload(controller: HeadlessController, path: str) -> bool:
         data = controller.load(path)
         return emit((True, "load", data, timer.ms(), ""))
     except CommandError as exc:
-        controller._errors += 1
+        controller.note_error()
         return emit((False, "load", {}, timer.ms(), str(exc)))
 
 
@@ -100,7 +100,6 @@ def run_line(controller: HeadlessController, line: str, stop_on_error: bool) -> 
             all_ok = False
             if stop_on_error:
                 return all_ok, quit_requested
-        all_ok = all_ok and reply[0]
         if quit_requested:
             break
     return all_ok, quit_requested
