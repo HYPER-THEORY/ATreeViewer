@@ -400,13 +400,21 @@ def palette_for(accent: Optional[str] = None) -> Dict[str, str]:
 
     :func:`build_qss` and :func:`build_palette` both need this derivation, and a second
     copy of the accent rule would let the sheet and the palette disagree.
+
+    ``hover`` is authored, not derived: :data:`PALETTE` ships a light mint tint, and mixing it
+    out of the accent and ``bg`` produced a saturated green instead -- so passing the *default*
+    accent explicitly got a different sheet than passing none, which is two answers to "what
+    color is a hovered button".  The tint is only recomputed when the caller really does retheme
+    to another accent, and then it is pulled toward that accent so a red theme does not hover
+    mint.
     """
     p = dict(PALETTE)
     if accent:
         p["accent"] = accent
         p["accent_dim"] = _darken(accent)
         p["selection"] = accent
-        p["hover"] = _mix(accent, p["bg"], 0.86)
+        if _parse_hex(accent) != _parse_hex(PALETTE["accent"]):
+            p["hover"] = _mix(accent, p["hover"], 0.25)
     return p
 
 
@@ -562,8 +570,8 @@ def _assert_square(qss: str) -> None:
     Raises instead of shipping a sheet that quietly contradicts the brief.
     """
     import re
-    for match in re.finditer(r"border-radius\s*:\s*([^;}]+)", qss):
-        value = match.group(1).strip().lower()
+    for match in re.finditer(r"(?<![-a-z])border(-[a-z-]+)?-radius\s*:\s*([^;}]+)", qss):
+        value = match.group(2).strip().lower()
         if value not in ("0", "0px"):
             raise ValueError("theme must not round corners, found: {0}".format(
                 match.group(0)))
@@ -582,7 +590,10 @@ LOWER_WORDS = frozenset((
 #: Short forms that are written in capitals, so ``bvh_box`` becomes ``BVH Box`` and
 #: ``copy node id`` becomes ``Copy Node ID``.  A trailing digit is part of the short
 #: form (``uv0`` -> ``UV0``), which is how the format names its channels.
-UPPER_WORDS = frozenset(("bvh", "id", "uv", "lod", "rgb", "3d", "2d"))
+#: ``rgba`` and ``hud`` join the table because both are written as initialisms everywhere else in
+#: this application -- the pixel format in the report, the corner card in the rulings -- and
+#: ``Rgba``/``Hud`` is the one spelling a person reads as a typo.
+UPPER_WORDS = frozenset(("bvh", "id", "uv", "lod", "rgb", "rgba", "hud", "3d", "2d"))
 
 #: Words handed back untouched.  ``atree`` is the file extension the app is named for and
 #: is written lower case everywhere it is spelled out, including in ``File > Load atree``.
@@ -617,6 +628,32 @@ def _is_short_form(core: str) -> bool:
     return False
 
 
+def _capitalize_word(core: str, first: bool) -> str:
+    """One word of a label, with the tables applied."""
+    if not core:
+        return core
+    key = core.lower()
+    if key in AS_IS_WORDS:
+        return key
+    if _is_short_form(core):
+        return core.upper()
+    if first or key not in LOWER_WORDS:
+        return core[0].upper() + core[1:]
+    return key
+
+
+def _capitalize_token(core: str, first: bool) -> str:
+    """A token between punctuation, which may itself hold two ids joined by a slash.
+
+    Ruling 10.46 counts a slash separated pair as two names, so ``option_label`` has to
+    capitalize both halves of ``raw/semantic`` rather than only the letters that open the run.
+    """
+    if "/" not in core:
+        return _capitalize_word(core, first)
+    return "/".join(_capitalize_word(chunk, first and position == 0)
+                    for position, chunk in enumerate(core.split("/")))
+
+
 def title_case(text: str) -> str:
     """The display form of a label: real words capitalized, small words left alone.
 
@@ -625,6 +662,10 @@ def title_case(text: str) -> str:
     never renamed by it, because every caller passes the text it shows a person and keeps its
     own value for the wiring.  The function is idempotent, so a label that is already written
     this way comes back unchanged.
+
+    "the first word" is the first word, whatever it starts with.  A digit used to leave the
+    sentence un-started, so ``2 of 3 rows`` came back as ``2 Of 3 Rows``: the small word after
+    a leading number was capitalized because nothing had claimed the opening slot yet.
     """
     out = []
     started = False
@@ -633,17 +674,9 @@ def title_case(text: str) -> str:
         if not core:
             out.append(word)
             continue
-        key = core.lower()
-        if key in AS_IS_WORDS:
-            body = key
-        elif _is_short_form(core):
-            body = core.upper()
-        elif not started or key not in LOWER_WORDS:
-            body = core[0].upper() + core[1:]
-        else:
-            body = key
+        body = _capitalize_token(core, not started)
         out.append(head + body + tail)
-        started = started or bool(core[0].isalpha())
+        started = started or bool(core[0].isalnum())
     return " ".join(out)
 
 
@@ -663,17 +696,32 @@ def option_label(name) -> str:
 # ---------------------------------------------------------------------------
 
 def _parse_hex(value: str):
-    v = value.lstrip("#")
+    """``(r, g, b)`` from ``#rgb``, ``#rrggbb`` or ``#rrggbbaa``.
+
+    A length that is not one of those three is refused rather than read sideways: ``#12345``
+    used to answer ``(18, 52, 5)`` by taking the first six characters of a five digit string, so
+    one mistyped byte in a palette landed as a color nobody wrote and nobody could find.
+    """
+    v = str(value or "").strip().lstrip("#")
     if len(v) == 3:
         v = "".join(ch * 2 for ch in v)
+    elif len(v) == 8:
+        # The alpha half is dropped on purpose -- no role in this palette is translucent -- but it
+        # is still validated, so a stray pair does not silently shift the channels.
+        v = v[:6]
+    if len(v) != 6 or any(ch not in "0123456789abcdefABCDEF" for ch in v):
+        raise ValueError("not a hex color: {0!r}".format(value))
     return int(v[0:2], 16), int(v[2:4], 16), int(v[4:6], 16)
 
 
 def _to_hex(rgb) -> str:
+    """Round, do not truncate.  ``_darken(ACCENT)`` at 0.78 is #00b37d, the authored
+    ``accent_dim``; truncating each channel answered #00b27c, so the derived palette and the
+    literal palette were one unit apart on every pressed control."""
     return "#{0:02x}{1:02x}{2:02x}".format(
-        max(0, min(255, int(rgb[0]))),
-        max(0, min(255, int(rgb[1]))),
-        max(0, min(255, int(rgb[2]))),
+        max(0, min(255, int(round(rgb[0])))),
+        max(0, min(255, int(round(rgb[1])))),
+        max(0, min(255, int(round(rgb[2])))),
     )
 
 

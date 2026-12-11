@@ -347,7 +347,10 @@ window.
 ```python
 class MainWindow(QMainWindow):
     MainWindow(controller: HeadlessController)
-    def open_path(self, path: str) -> None
+    def open_path(self, path: str, wait_ms: int = 0) -> dict
+        # hands the path to the controller's worker and returns its load summary;
+        # {} when the load was refused, {"pending": True, ...} when it has not
+        # reported yet -- wait_ms=0 asks for no hand driven wait at all
     def add_tab(self, kind: str, title: str) -> QWidget   # "hierarchy" | "viewport" | "material"
     def tab_titles(self) -> list[str]
     def set_layout_mode(self, mode: str) -> None          # "tabs" | "split_h" | "split_v" | "grid"
@@ -449,7 +452,10 @@ Rendering control rules:
 - The overlay shows `last_frame_ms`, which is CPU wall clock around submit, and
   the active channel name.
 - The overlay exposes the voxel backend switch and the debug layer toggles from
-  section 4, plus the `raw` / `semantic` vertex color sub-mode.
+  section 4.  The `raw` / `semantic` vertex color sub-mode is a Render menu entry
+  rather than HUD content: the corner panel pins `vertex_color` to `semantic` so a
+  frame is never shown in a lane nobody asked for, and the menu reads the accepted
+  names from the controller (`color_modes`), not from the viewport's control block.
 
 Qt must be importable with `QT_QPA_PLATFORM=offscreen`, and all widgets must be
 constructible without a loaded asset.
@@ -2908,7 +2914,10 @@ records where it went: a person asked for the frame wider still, so `_frame_shar
 rather than its measure.  The floor, the two clamps and the three passes are untouched.
 
 **The stored arrangement has a version now.**  `LAYOUT_VERSION = 2`, 3 since the split 10.55
-records.  A state written before this ruling puts the panels back at the equal split and on the tab
+records, 4 since `dock/visible` stopped meaning "which panel is painted" and started meaning
+"which panel the user asked for" -- a state written by the old reader had the tabified background
+panels listed as hidden, so it had to be rebuilt once from defaults rather than restored as it
+was.  A state written before this ruling puts the panels back at the equal split and on the tab
 that were both reported as wrong, and no change to a shipped default can be seen from inside a
 restored session, so `restore()` drops
 `_KEY_STATE` when the stamped version differs and keeps the mode.  Keeping the mode means building

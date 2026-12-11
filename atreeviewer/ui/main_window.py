@@ -333,11 +333,36 @@ class MainWindow(QMainWindow):
         # This is the first line a person reads, and it used to be written inline here while
         # the viewport tab was busy describing the same state as a render failure.
         status.showMessage(status_text.NO_ASSET_HINT)
+        # A transient line is shown with a timeout, and when that timeout runs out Qt clears the
+        # field instead of restoring what was there: eight seconds after a refused load, a saved
+        # image or a channel switch, the bar went empty on a window that still had an asset, a
+        # node count and a layout to report.  The empty message is the only notice Qt gives that a
+        # timed line expired, so it is what puts the session line back.
+        status.messageChanged.connect(self._on_status_message_expired)
+
+    def _on_status_message_expired(self, text: str) -> None:
+        """Restore the session line when a timed status message runs out.
+
+        Only the empty answer counts: :meth:`_update_status` writes a message with no timeout, so
+        the line it installs arrives here as text and stops at once -- there is no loop to break.
+        """
+        if str(text or ""):
+            return
+        if self._disposed:
+            return
+        self._update_status()
 
     def _sync_view_actions(self, *_ignored: Any) -> None:
         """Rebuild the View menu's per-tab show/hide checkable actions."""
         for action in self._view_actions.values():
+            # ``removeAction`` only takes the item out of the menu; the action was created with the
+            # menu as its parent, so it stays alive as its child until the window dies.  Every tab
+            # add, close and hide rebuilt this menu, so each of them left another invisible twin
+            # behind -- and a twin still carries the lambda below, which reaches back into a panel
+            # that no longer exists.
             self.view_menu.removeAction(action)
+            action.setParent(None)
+            action.deleteLater()
         self._view_actions = {}
         # Rebuild order: drop the separator anchor then re-add actions after it.
         actions = self.view_menu.actions()
@@ -348,7 +373,10 @@ class MainWindow(QMainWindow):
                 continue
             action = QAction(panel.title_text(), self.view_menu)
             action.setCheckable(True)
-            action.setChecked(panel.isVisible())
+            # Asked of the window, not of the panel: a tab that shares a group with another one is
+            # not painted this instant, and the old reading ticked it as though the person had
+            # closed it.  The menu item answers "is this panel part of the layout".
+            action.setChecked(panel.isVisibleTo(self))
             action.triggered.connect(
                 lambda checked, tid=tab_id: self._toggle_tab(tid, checked))
             self._view_actions[tab_id] = action
@@ -364,7 +392,7 @@ class MainWindow(QMainWindow):
         if action is not None:
             panel = self.docks.panel(tab_id)
             if panel is not None:
-                action.setChecked(panel.isVisible())
+                action.setChecked(panel.isVisibleTo(self))
 
     # ------------------------------------------------------------- outliner
     def focus_outline(self) -> bool:
@@ -521,12 +549,10 @@ class MainWindow(QMainWindow):
         if key == "channel":
             if not tab.set_channel(name):
                 self.report_status("channel '%s' refused by controller" % name)
-                self.refresh_render_menu()
-                return
-            self.report_status("channel: %s" % name, 4000)
-            self._push_selection()
-            return
-        if key == "backend":
+            else:
+                self.report_status("channel: %s" % name, 4000)
+                self._push_selection()
+        elif key == "backend":
             error = tab.select_backend(name)
             self.report_status(error or ("voxel backend: %s" % name))
         elif key == "color":
@@ -537,6 +563,10 @@ class MainWindow(QMainWindow):
             error = tab.toggle_layer(name, wanted)
             self.report_status(error or ("debug layer %s: %s"
                                          % (name, "on" if wanted else "off")))
+        # One door for every branch.  The menu refreshes itself when it is opened, so the route
+        # that skipped it stayed invisible until a person clicked the menu -- and
+        # :meth:`render_menu_state` is read by a test and by a bug report without anyone opening
+        # it, where a tick still naming the previous channel is a wrong answer on the record.
         self.refresh_render_menu()
 
     def _on_idle_stop(self, checked: bool) -> None:
@@ -664,6 +694,10 @@ class MainWindow(QMainWindow):
         # Capability lists can appear with the first real frame (the controller
         # builds its renderer lazily), so the menu follows the tab's signal.
         tab.capabilities_changed.connect(self._on_capabilities_changed)
+        # The viewport's right click menu asks; the window is the only thing that can name a file,
+        # because the dialog and the suggested name belong to the session rather than to a frame.
+        # Without this the menu's "Save the image..." item was a door with nothing behind it.
+        tab.capture_requested.connect(self._on_save_image)
         if self._injected_renderer is not None:
             tab.set_renderer(self._injected_renderer)
         self._viewport = tab
@@ -1025,17 +1059,24 @@ class MainWindow(QMainWindow):
     def wait_for_load(self, timeout_ms: int = LOAD_AWAIT_MS) -> Dict[str, Any]:
         """Drive the readiness poll by hand until the load reports or time runs out.
 
-        For callers that never enter ``QApplication.exec()``; only *where the polling
-        is driven* differs from the timer, the worker thread is still the
-        controller's.  Returns :meth:`load_state`.
+        For callers that never enter ``QApplication.exec()``; only *where the polling is driven*
+        differs from the timer, the worker thread is still the controller's.
+
+        A ceiling of zero or less means "no ceiling of mine", not "give up now".  The caller who
+        arrives here has usually computed a *remaining* budget, and a remainder that hit zero used
+        to fall out of the loop on the first pass and write ``load did not finish within 0 ms``
+        into the load report -- a failure this window invented about an asset that was still
+        decoding, in front of the real answer the worker was about to give.  :meth:`_poll_load`
+        carries the timeout that matters (:data:`LOAD_TIMEOUT_S`) and the controller's own refusal,
+        so waiting on it cannot hang.  Returns :meth:`load_state`.
         """
         limit = max(0, int(timeout_ms))
-        deadline = time.perf_counter() + limit / 1000.0
+        deadline = None if limit <= 0 else time.perf_counter() + limit / 1000.0
         while self._load_state.get("phase") == "running":
             self._poll_load()
             if self._load_state.get("phase") != "running":
                 break
-            if time.perf_counter() >= deadline:
+            if deadline is not None and time.perf_counter() >= deadline:
                 self._fail_load("load did not finish within {0} ms".format(limit))
                 break
             time.sleep(0.002)
@@ -1568,32 +1609,55 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
     def snapshot(self) -> Dict[str, Any]:
-        """Everything the CLI and the self tests need about the window."""
-        return {
-            "title": self.windowTitle(),
-            "size": [self.width(), self.height()],
+        """Everything the CLI and the self tests need about the window.
+
+        A snapshot asked for after :meth:`dispose` is a report about a window whose Qt side is
+        gone -- the release order CONTRACT.md section 9.2 requires delivers the widgets, and every
+        read of a title, a size or a dock then raises ``RuntimeError`` out of the one function a
+        post-mortem is written from.  So the state the shell keeps in Python is answered first and
+        the live widget reads are added only while the window exists, with ``disposed`` saying which
+        of the two a caller is looking at: an empty ``tabs`` from a dead window and an empty
+        ``tabs`` from a window with nothing open are different facts, and a report must be able to
+        tell them apart.
+        """
+        out: Dict[str, Any] = {
+            "disposed": bool(self._disposed),
             "path": self._loaded_path or "",
-            "tabs": self.docks.snapshot(),
+            "selected_nodes": list(self.selected_nodes),
+            # CONTRACT.md section 5: the loading state is part of what the window is,
+            # so a snapshot has to carry it (mode, phase, worker, timings, refusals).
+            "load": self.load_state(),
             "layout": self.docks.layout_mode(),
-            "selected_nodes": self.selected_nodes,
-            "render_items": (self._viewport.render_items()
-                             if self._viewport else []),
-            "viewport": self._viewport.snapshot() if self._viewport else {},
-            "outline": self._outline.scene_stats() if self._outline else {},
-            "render_menu": self.render_menu_state(),
+            "close_errors": self.docks.close_errors(),
             "status": self.status_messages(),
             "error": self._last_error,
             # A release that raised is reported, not hidden: section 9.2 makes the
             # release order a correctness property, so "it threw and we moved on" has to
             # be visible to the CLI, the tests and the capture tool.
             "dispose_errors": self.dispose_errors(),
-            "close_errors": self.docks.close_errors(),
-            # CONTRACT.md section 5: the loading state is part of what the window is,
-            # so a snapshot has to carry it (mode, phase, worker, timings, refusals).
-            "load": self.load_state(),
             # A CONTRACT 10.1 violation the UI survived but must not hide.
             "boundary": boundary_shape_note(facade=controller_target(self._controller)),
+            "title": "",
+            "size": [0, 0],
+            "tabs": {},
+            "render_items": [],
+            "viewport": {},
+            "outline": {},
+            "render_menu": {},
         }
+        if out["disposed"]:
+            return out
+        out.update({
+            "title": self.windowTitle(),
+            "size": [self.width(), self.height()],
+            "tabs": self.docks.snapshot(),
+            "render_items": (self._viewport.render_items()
+                             if self._viewport else []),
+            "viewport": self._viewport.snapshot() if self._viewport else {},
+            "outline": self._outline.scene_stats() if self._outline else {},
+            "render_menu": self.render_menu_state(),
+        })
+        return out
 
 
 # ---------------------------------------------------------------------------

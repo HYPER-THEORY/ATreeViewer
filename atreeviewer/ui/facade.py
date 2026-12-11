@@ -647,7 +647,9 @@ def default_representation(facade: Any, node: int) -> Optional[Dict[str, Any]]:
     geometry.  When the boundary hands back a tuple or a bare dataclass the reply
     is reported through :func:`boundary_shape_note` and the controller's own
     dict-shaped row marked ``default`` or ``selected`` is used instead: the same
-    decision, read from the table the controller already produced.
+    decision, read from the table the controller already produced.  When no row
+    carries either mark the first one stands in, and that substitution is reported
+    as well -- a badge chosen by list order has to say so rather than look decided.
     """
     found = facade_value(facade, ("default_representation",), int(node))
     if isinstance(found, dict):
@@ -663,6 +665,9 @@ def default_representation(facade: Any, node: int) -> Optional[Dict[str, Any]]:
     for row in dict_rows:
         if row.get("default") or row.get("selected"):
             return dict(row)
+    boundary_shape_note(
+        "CONTRACT 9.5: no default for %d, so representation %s stands in"
+        % (int(node), dict_rows[0].get("label", dict_rows[0].get("cluster", "?"))))
     return dict(dict_rows[0])
 
 
@@ -799,9 +804,12 @@ HIERARCHY_BUNDLE_KEYS = (
 def _plain_list(value: Any) -> List[Any]:
     """A numpy array, list, tuple or scalar as a plain python list.
 
-    No module under ``atreeviewer/ui`` imports numpy, and this bundle is the one place
-    the row arrays have to cross into the view, so the conversion goes through the
-    array's own ``tolist``: one C level call per column, never a per element read.
+    No module under ``atreeviewer/ui`` imports numpy at module scope -- the one
+    exception is a function local read inside
+    :meth:`~atreeviewer.ui.facade.FallbackOrbitCamera.view_matrix`, which answers
+    ``None`` when the import fails -- and this bundle is the place the row arrays
+    have to cross into the view, so the conversion goes through the array's own
+    ``tolist``: one C level call per column, never a per element read.
     """
     if value is None:
         return []
@@ -1010,6 +1018,29 @@ def _bundle_from_projection(projection: Any, resource: Any) -> Optional[Dict[str
     return bundle
 
 
+def _swept_default(target: Any, node: int,
+                   reps: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The representation the controller says this node shows, read through its door.
+
+    Section 9.5 gives ``AtreeResource.default_representation`` the only copy of the
+    viewer heuristic and forbids a second one, so the sweep asks the boundary rather
+    than ordering the node's own rows by kind.  A row the controller marks ``default``
+    counts as that answer; anything else leaves the row unknown, which the outline
+    paints without a badge instead of with a badge it invented.
+    """
+    found = facade_value(target, ("default_representation",), int(node))
+    if isinstance(found, dict):
+        return found
+    if found is not None:
+        boundary_shape_note(
+            "CONTRACT 10.1: default_representation(%d) returned %s, not a dict"
+            % (int(node), type(found).__name__))
+    for rep in reps:
+        if rep.get("default") or rep.get("selected"):
+            return rep
+    return None
+
+
 def _bundle_from_rows(facade: Any) -> Dict[str, Any]:
     """Degraded bundle: one ``node_info`` per node, for a facade with no bulk door.
 
@@ -1110,10 +1141,8 @@ def _bundle_from_rows(facade: Any) -> Dict[str, Any]:
             if _as_int(rep.get("cluster"), -1) == chosen and chosen >= 0:
                 default = rep
                 break
-        if default is None and reps:
-            voxels = [rep for rep in reps if str(rep.get("kind", "")) == "voxel"]
-            meshes = [rep for rep in reps if str(rep.get("kind", "")) == "mesh"]
-            default = (voxels[-1] if voxels else None) or (meshes[0] if meshes else reps[0])
+        if default is None:
+            default = _swept_default(target, node, reps)
         kinds.append(None if default is None else str(default.get("kind") or None))
         clusters.append(_as_int(None if default is None else default.get("cluster"), -1))
         tri_counts.append(_as_int(default.get("triangles"), 0) if default else 0)
@@ -1314,8 +1343,8 @@ def render_triples(facade: Any) -> Tuple[List[Tuple[int, int, str]], str]:
     for visibility is applied here because there is no visibility state left to filter.
 
     The note is empty on the preferred path.  It is filled when the session has no
-    ``render_items`` door and the list had to be rebuilt per selected node, so the
-    degraded route is visible in the status bar rather than merely slower.
+    ``render_items`` door and the list had to be rebuilt node by node from the draw set,
+    so the degraded route is visible in the status bar rather than merely slower.
     """
     target = controller_target(facade) if facade is not None else None
     if target is None:
@@ -1342,13 +1371,24 @@ def render_triples(facade: Any) -> Tuple[List[Tuple[int, int, str]], str]:
                 out.append((node, cluster, kind))
         return out, ""
     note = "the draw list came from the per node path because this session has no render_items door"
-    selected: List[int] = []
-    try:
-        selected = [int(v) for v in _plain_list(facade_call(target, ("selected_nodes",)) or [])]
-    except Exception:
-        selected = []
+    nodes, _refusal = _session_door(target, ("drawn_nodes", "draw_state"))
+    if isinstance(nodes, dict):
+        nodes = nodes.get("drawn") or []
+    if nodes is None:
+        # Ruling 10.42 keeps the selection and the draw set apart, so a session with a
+        # draw door that answers empty gets an empty list: nothing is on the frame.  Only
+        # a session with no door at all falls back to the selected nodes, and then the
+        # note says the list stands in for a draw set the session never published.
+        try:
+            nodes = [int(v) for v in _plain_list(facade_call(target, ("selected_nodes",)) or [])]
+        except Exception:
+            nodes = []
+        if nodes:
+            note += ", and from the selection because this session publishes no draw-set door"
+    else:
+        nodes = [int(v) for v in _plain_list(nodes)]
     out = []
-    for node in selected:
+    for node in nodes:
         rep = default_representation(target, node)
         if not isinstance(rep, dict):
             continue
@@ -1458,6 +1498,13 @@ def focus_camera(facade: Any, bounds: Any) -> Tuple[bool, str]:
 # fallback camera
 # ---------------------------------------------------------------------------
 
+#: How much room a fitted camera leaves around the asset's bounding diagonal.  The same figure
+#: ``atreeviewer.core.camera.FIT_MARGIN`` carries, repeated here because CONTRACT.md section 8 keeps
+#: ``atreeviewer/ui`` from importing ``atreeviewer/core``: the two must agree, or a "fit view" frames
+#: one asset at two distances depending on whether the integration layer injected a core camera.
+FIT_MARGIN = 1.7
+
+
 class FallbackOrbitCamera:
     """Orbit camera used when no core ``OrbitCamera`` has been injected.
 
@@ -1489,12 +1536,22 @@ class FallbackOrbitCamera:
         self.dirty = True
 
     def pan(self, dx: float, dy: float) -> None:
-        # Screen relative pan: right and up vectors derived from the current
-        # spherical basis so dragging always follows the cursor.
+        """Drag the scene with the cursor, scaled by the current distance.
+
+        The two screen axes are derived from the state :meth:`eye` publishes rather than
+        remembered beside it: ``right`` is ``forward x world_up`` and ``up`` is ``right x
+        forward``, which is how ``atreeviewer.core.camera.OrbitCamera.pan`` builds the same pair,
+        so the same drag moves a fallback camera and a core camera the same way.  The literals this
+        method used to hold were ``(-ca, 0, sa)`` for right -- the negative of the screen axis --
+        and an up vector with its horizontal half flipped to match, which left the two neither
+        aligned to the screen nor perpendicular to each other: a horizontal drag pushed the asset
+        against the cursor, and a diagonal drag travelled a slanted line.
+        """
         sa, ca = math.sin(self.azimuth), math.cos(self.azimuth)
         se, ce = math.sin(self.elevation), math.cos(self.elevation)
-        right = (-ca, 0.0, sa)
-        up = (sa * se, ce, -ca * se)
+        forward = (-ce * sa, -se, -ce * ca)
+        right = _norm(_cross(forward, (0.0, 1.0, 0.0)))
+        up = _norm(_cross(right, forward))
         k = self._pan_speed * self.distance
         self.target = [
             self.target[0] + (-dx * right[0] + dy * up[0]) * k,
@@ -1509,14 +1566,23 @@ class FallbackOrbitCamera:
         self.dirty = True
 
     def fit(self, bounds: Sequence[Sequence[float]]) -> None:
-        """Frame a ``((minx,miny,minz),(maxx,maxy,maxz))`` pair."""
+        """Frame a ``((minx,miny,minz),(maxx,maxy,maxz))`` pair.
+
+        The pull back distance is measured on the box's diagonal, times :data:`FIT_MARGIN`, which is
+        what ``atreeviewer.core.camera.OrbitCamera.fit`` does: the longest side alone under-frames
+        an asset whose extent is spread across axes -- a tree that is tall and wide meets the frame
+        at its corners, not at its tallest branch -- and a fallback camera that framed tighter than
+        the injected one would make "fit view" answer two different pictures depending on whether a
+        core camera happened to be handed in.
+        """
         if not bounds or len(bounds) < 2:
             return
         lo, hi = list(bounds[0]), list(bounds[1])
         center = [(lo[i] + hi[i]) * 0.5 for i in range(3)]
-        extent = max(abs(hi[i] - lo[i]) for i in range(3)) or 1.0
+        size = [abs(hi[i] - lo[i]) for i in range(3)]
+        diagonal = math.sqrt(size[0] * size[0] + size[1] * size[1] + size[2] * size[2])
         self.target = center
-        self.distance = extent * 1.6
+        self.distance = max(diagonal * FIT_MARGIN, 1.0e-3)
         self.dirty = True
 
     # ---- derived state ----------------------------------------------------
@@ -1847,8 +1913,13 @@ class FakeController:
         # transform.  The UI must forward this so dev2 can pick a transform.
         space = "part" if leaf else "assembly"
         out: List[Dict[str, Any]] = []
-        # Coarse to fine, exactly the ordering rule in CONTRACT.md section 3.
-        for step in range(levels, 0, -1):
+        # Coarse to fine, exactly the ordering rule in CONTRACT.md section 3: the rank
+        # is dev1's ``voxel_label`` rank, so LOD 0 is the coarsest proxy and the error
+        # falls with the rank.  Read the other way round, every consumer that trusts
+        # section 3 -- including ``default_representation`` below -- takes the list end
+        # for the finest level and draws the coarsest one.
+        for rank in range(levels):
+            step = rank + 1
             err = round(0.25 * (0.5 ** (depth + step)), 6)
             cluster = self._new_cluster("voxel")
             out.append({
@@ -1859,7 +1930,7 @@ class FakeController:
                 "is_voxel": True,
                 "space": space,
                 "lod_error": err,
-                "label": "node {0} voxel LOD {1} ({2:.4f})".format(node, step, err),
+                "label": "node {0} voxel LOD {1} ({2:.4f})".format(node, rank, err),
             })
         if leaf:
             cluster = self._new_cluster("mesh")
@@ -2019,23 +2090,23 @@ class FakeController:
     def default_representation(self, node: int) -> Optional[Dict[str, Any]]:
         """Which representation the viewer shows first, per CONTRACT.md section 9.5.
 
-        Section 10.2 forbids the UI from keeping a second copy of this rule, so the
-        stand-in for dev1's ``AtreeResource`` has to answer it the way the real
-        resource does: the finest voxel level when the node has voxels, the mesh
-        otherwise.  ``representations`` is ordered coarse to fine (section 3), so the
-        finest voxel is the last voxel entry.
+        Section 10.2 forbids the UI from keeping a second copy of this rule, so this
+        stand-in for dev1's ``AtreeResource`` has to answer it the way the owner does,
+        and the owner's three branches are the ones that differ: a branch node takes
+        its *coarsest* voxel proxy, a leaf that owns a mesh takes the mesh, and only a
+        meshless leaf takes the finest voxel.  With ``representations`` ordered coarse
+        to fine (section 3) that is ``rows[0]``, the first mesh, and ``rows[-1]`` in
+        that order.
         """
         rows = self.representations(int(node))
         if not rows:
             return None
-        voxels = [index for index, row in enumerate(rows)
-                  if str(row.get("kind", "")) == "voxel"]
-        if voxels:
-            return dict(rows[voxels[-1]])
+        if not bool(self.nodes.get(int(node), {}).get("is_leaf", True)):
+            return dict(rows[0])
         for row in rows:
             if str(row.get("kind", "")) == "mesh":
                 return dict(row)
-        return dict(rows[0])
+        return dict(rows[-1])
 
     def bounds(self) -> Optional[Tuple[Sequence[float], Sequence[float]]]:
         if not self.nodes:

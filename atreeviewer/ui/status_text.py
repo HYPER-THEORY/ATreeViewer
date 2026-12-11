@@ -10,7 +10,7 @@ thing the mandated empty startup window said was that the program had failed.
 
 So the strings and the one classifier that separates "nothing to draw yet" from "a frame
 really failed" live here, and the window, the viewport tab and the tests all spell them the
-same way.  ``sanitize`` only keeps a line printable; it deliberately does not decide what a
+same way.  :func:`one_line` only keeps a line printable; it deliberately does not decide what a
 message *means*, which is the whole point of :func:`is_not_loaded`.
 
 No Qt: these helpers have to stay usable from a headless test, and none of them needs a
@@ -70,15 +70,16 @@ NO_IMAGE = "no rendered frame to save yet"
 #: append the path and the size rather than saying only "saved".
 IMAGE_SAVED = "saved render image"
 
-#: Wordings a frame source uses when the session has no asset yet.  Matched case
-#: insensitively against the refusal the controller itself raised, so an empty window reads
-#: as empty instead of as crashed; a renderer that fails on a loaded asset never says this.
+#: Our own wording for an empty session, plus the controller's documented refusals.  The list is
+#: of phrases the *frame sources raise on purpose*, not of words that sound like an empty session:
+#: ``no resource`` used to be here, and it also opens the one line that reports a broken install
+#: (``no resource reader: atreeviewer.core.resource.AtreeResource is missing``), which turned a
+#: missing module into a window telling the user to load a file.  A defect has to stay a defect.
 _NOT_LOADED_MARKERS = (
     "no asset loaded",
     "nothing loaded",
     "no asset has been loaded",
     "no scene loaded",
-    "no resource",
     "run 'load",
     # A decode the controller has not finished yet is the same state as far as a frame is
     # concerned: there is nothing to draw, and saying so beats reporting a failed render for
@@ -115,8 +116,19 @@ _CARRIERS = (NothingLoaded, FrameRefused)
 
 
 def one_line(text: Any) -> str:
-    """Collapse whitespace so a refusal from a driver stays a single status bar line."""
-    return " ".join(str(text or "").split())
+    """One printable ASCII line out of whatever a frame source or a driver reported.
+
+    Three jobs, in this order: control characters are blanked, non ASCII characters take their
+    escape form, and runs of whitespace collapse -- so a message that arrives with newlines, a
+    box drawing frame around a shader source location, or an accented file name still fits the bar
+    and still satisfies CONTRACT.md section 7.  Blanking the non ASCII instead of escaping it
+    would silently drop the one part of a load refusal a person needs, which is the path.  The
+    render layer applies the same rule to its own refusal text; ``ui`` may not import ``render``,
+    so the spelling is repeated here rather than trusted across a boundary the contract closes.
+    """
+    body = "".join(" " if (ord(char) < 32 or ord(char) == 127 or 0x80 <= ord(char) < 0xa0)
+                   else char for char in str(text or ""))
+    return " ".join(body.encode("ascii", "backslashreplace").decode("ascii").split())
 
 
 def detail_text(detail: Any) -> str:
@@ -244,7 +256,7 @@ def session_line(name: Optional[str] = "", nodes: Any = 0, tabs: Any = 0,
     duplication: ``no asset loaded | ... | use File > Load atree`` reads as one statement,
     the same line twice reads as a bug.
     """
-    parts = [name or NO_ASSET,
+    parts = [one_line(name) or NO_ASSET,
              "nodes {0}".format(int(nodes or 0)),
              "tabs {0}".format(int(tabs or 0)),
              "layout {0}".format(layout or "tabs")]

@@ -248,13 +248,38 @@ class StatusOverlay(QWidget):
         except RuntimeError:  # the C++ side went away between the queue and the call
             pass
 
+    def _host_room(self, host) -> int:
+        """Pixels the host offers a card that stays inside it, ``0`` when nothing limits it.
+
+        A card wider than the viewport is not a wide card, it is a clipped one: Qt cuts a child at
+        the parent's edge, so text past that edge was never going to be painted.  Reporting the box
+        at the width the text wanted would also place it outside the corner it claims to hug.
+        """
+        room = int(host.width()) - 2 * MARGIN
+        return room if room > 0 else 0
+
+    def _wanted_width(self) -> int:
+        """Width the card asks the host for: its content, capped by the room the host has."""
+        width = max(self.sizeHint().width(), self._content_width(), self.minimumWidth())
+        host = getattr(self, "_host", None)
+        room = 0 if host is None else self._host_room(host)
+        return min(width, room) if room else width
+
     def _needs_width(self) -> bool:
         """True when the box is narrower than the text it has to print.
 
         Only growing here keeps the card still while the numbers tick: a HUD that
         resized itself every frame would repaint the corner it sits in all frame long.
+        A card already as wide as its host can hold is not waiting for width either -- the
+        clipped tail is the host's limit and not a refit that has not happened yet, so
+        counting it as pending would re-run the layout on every frame of a narrow viewport.
         """
-        return self._content_width() > int(self.width())
+        host = getattr(self, "_host", None)
+        room = 0 if host is None else self._host_room(host)
+        wanted = self._content_width()
+        if room:
+            wanted = min(wanted, room)
+        return wanted > int(self.width())
 
     def _content_width(self) -> int:
         """Pixels the widest line in the box needs, plus the box's own margins.
@@ -274,19 +299,26 @@ class StatusOverlay(QWidget):
         return max(wanted + inset, layout_width)
 
     def reposition(self) -> None:
-        """Pin the overlay to the host's top right corner."""
+        """Pin the overlay to the host's top right corner.
+
+        The box is placed before the layout is activated, not after.  Activating and ``adjustSize``
+        inside a box that is about to change distribute the rows for a height the card does not
+        keep, and the first pass on a host that is already visible then measures the readout label
+        against that stale geometry -- :meth:`readout_geometry`, the band the pixel baseline is
+        allowed to leave out, reported a row taller than the line it masks until some later resize
+        happened to call this again.  Setting the final geometry first makes the one activation that
+        matters distribute the rows inside the box they are actually painted in.
+        """
         host = getattr(self, "_host", None)
         if host is None:
             return
+        width = self._wanted_width()
+        height = max(self.sizeHint().height(), self.minimumSizeHint().height(), 1)
+        x = max(MARGIN, host.width() - width - MARGIN)
+        self.setGeometry(x, MARGIN, width, height)
         layout = self.layout()
         if layout is not None:
             layout.activate()
-        self.adjustSize()
-        width = max(self.sizeHint().width(), self._content_width(),
-                    self.minimumWidth())
-        height = max(self.sizeHint().height(), 1)
-        x = max(MARGIN, host.width() - width - MARGIN)
-        self.setGeometry(x, MARGIN, width, height)
         self.raise_()
 
     def set_pinned(self, pinned: bool) -> None:
@@ -501,6 +533,13 @@ class OverlayControls(QWidget):
         accident -- ``values()`` and ``backend()`` still answer what the controller answered.
         """
         self._refreshing = True
+        # The block is restored from what the widget said before this call, in the ``finally``
+        # that owns it.  Clearing it at the bottom of the ``try`` meant one raise inside
+        # ``addItem`` -- a delegate, a style, an out of range model -- left the combo permanently
+        # deaf: it kept painting a selection and kept answering the old value, and every later
+        # ``activated`` from a real click was dropped by Qt instead of by the app.  The user got a
+        # dropdown that looked alive and could not be used.
+        blocked = combo.signalsBlocked()
         try:
             combo.blockSignals(True)
             combo.clear()
@@ -518,8 +557,8 @@ class OverlayControls(QWidget):
                     index = combo.findText(str(current))
                 combo.setCurrentIndex(index if index >= 0 else 0)
                 combo.setToolTip(combo.currentText())
-            combo.blockSignals(False)
         finally:
+            combo.blockSignals(blocked)
             self._refreshing = False
 
     def set_layers(self, names: Sequence[str], state: Optional[Dict[str, bool]] = None) -> None:
