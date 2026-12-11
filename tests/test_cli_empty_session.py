@@ -106,6 +106,7 @@ DATA_LINES = (
     "channel base_color",
     "vertex_color raw",
     "voxel_backend hardware",
+    "voxel_granularity voxel",
     "debug all on",
     "camera fit",
     "material list",

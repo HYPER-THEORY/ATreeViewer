@@ -215,14 +215,22 @@ class GpuGeometry:
     #: the object dies, so an entry is only valid while this still resolves to
     #: the same object. See ``GeometryCache.upload``.
     owner: Optional[Any] = None
-    #: Storage buffer of the ``(N, 24)`` float32 voxel records used by the compute
-    #: backend, ``None`` for a mesh cluster. It is the same per voxel data the box
+    #: Storage buffer of the ``(U, 28)`` float32 voxel records used by the compute
+    #: backend, ``None`` for a mesh cluster. It is the same per unit data the box
     #: expansion repeats over eight corners, which is why both backends shade a
     #: covered pixel identically.
     voxel_buffer: Optional[Any] = None
+    #: How many boxes the cluster became: occupied cells at ``voxel`` granularity,
+    #: stored bricks at ``voxel_brick``. The compute path indexes one record per box, so
+    #: the name says which buffer it counts rather than what a box stands for.
     voxel_count: int = 0
-    #: Box edge length the records carry, from ``voxel._center_size``.
+    #: Cell edge length the records carry, from ``voxel._center_size``. A brick box is
+    #: wider than this by its own ``brick_extent``, and the records say so in their
+    #: ``extent`` lane; the number stays the pitch of one cell because the debug overlay
+    #: draws its lattice hint at it.
     voxel_size: float = 0.0
+    #: What one drawn box stands for: ``"voxel"`` or ``"voxel_brick"``.
+    unit: str = "voxel"
     #: The asset's ``voxel_ndf`` header field, copied off the decoded record so a
     #: draw can say which payload its colour A lane carries. 0 for a mesh, whose
     #: lane is the imported vertex alpha.
@@ -349,38 +357,49 @@ def vertex_attributes():
         {"shader_location": slot, "format": "float32x4", "offset": slot * 16}
         for slot in range(8)
     ]
-#: float32 slots per voxel record: six vec4 lanes, mirrored by the ``Voxel``
+#: float32 slots per voxel record: seven vec4 lanes, mirrored by the ``Voxel``
 #: struct in ``shaders/voxel_compute.wgsl``.
-VOXEL_RECORD_FLOATS = 24
-#: bytes per voxel record, also the storage alignment step (6 x 16).
+#:
+#: The seventh lane is the box's own half extent per axis. It exists because a brick is
+#: not a cube: ``block_max`` is stored per axis, so a brick whose cells fill 2x2x1
+#: reaches 2, 2 and 1 voxels and the scalar edge in ``center.w`` cannot say that. The
+#: scalar stays written for the record's own readability, and for a voxel unit the three
+#: components of ``extent`` are equal to it halved, which is what keeps the compute
+#: pixels of ``voxel`` mode exactly what they were before the lane arrived.
+VOXEL_RECORD_FLOATS = 28
+#: bytes per voxel record, also the storage alignment step (7 x 16).
 VOXEL_RECORD_SIZE = VOXEL_RECORD_FLOATS * 4
 
 
-def pack_voxel_records(geo: Any) -> Tuple[np.ndarray, float]:
-    """Return the ``(N, 24)`` float32 per voxel records and the box side length.
+def pack_voxel_records(geo: Any, unit: str = "voxel"
+                       ) -> Tuple[np.ndarray, float]:
+    """Return the ``(U, 28)`` float32 per unit records and the cell pitch.
 
     The compute backend reads these instead of an expanded mesh, so the content
     must equal what ``_expand_voxel_attributes`` writes into the eight corners of
-    voxel ``i``: centre, size, normal, tangent, color and the four uv pairs. An
-    absent attribute is zero filled exactly the same way, which is what makes a
-    channel such as ``vertex_tangent`` agree between the two backends.
+    unit ``i``: centre, cell edge, normal, tangent, color, the four uv pairs and the
+    half extent per axis. An absent attribute is zero filled exactly the same way,
+    which is what makes a channel such as ``vertex_tangent`` agree between the two
+    backends.
+
+    ``unit`` is ``"voxel"`` or ``"voxel_brick"``; a brick record carries the mean the
+    hardware path repeats over the brick's corners, so the two backends agree at brick
+    granularity for the same reason they agree at cell granularity.
 
     ``(zeros, 0.0)`` is returned for a mesh cluster; callers must not upload it.
     """
     from . import voxel as voxel_module
 
-    centers = np.asarray(getattr(geo, "positions", np.zeros((0, 3), np.float32)))
-    centers = centers.reshape(-1, 3).astype(np.float32, copy=False)
-    count = int(centers.shape[0])
+    voxels = np.asarray(getattr(geo, "positions", np.zeros((0, 3), np.float32)))
+    voxels = voxels.reshape(-1, 3).astype(np.float32, copy=False)
+    count = int(voxels.shape[0])
     if getattr(geo, "kind", "mesh") != "voxel" or count == 0:
         return np.zeros((0, VOXEL_RECORD_FLOATS), np.float32), 0.0
+    centers, extents = voxel_module.voxel_units(geo, unit)
+    rows = int(centers.shape[0])
     _positions, side = voxel_module._center_size(geo)
-    normals = _zeros(geo, "normals", count, 3)
-    tangents = _zeros(geo, "tangents", count, 4)
-    colors = _zeros(geo, "colors", count, 4)
-    uv_sets = [np.asarray(uv, np.float32).reshape(count, -1)[:, :2]
-               for uv in (getattr(geo, "uv_sets", None) or [])[:4]]
-    block = np.zeros((count, VOXEL_RECORD_FLOATS), np.float32)
+    normals, tangents, colors, uv_sets = _unit_attributes(geo, count, rows, unit)
+    block = np.zeros((rows, VOXEL_RECORD_FLOATS), np.float32)
     block[:, 0:3] = centers
     block[:, 3] = np.float32(side)
     block[:, 4:7] = normals
@@ -388,50 +407,87 @@ def pack_voxel_records(geo: Any) -> Tuple[np.ndarray, float]:
     block[:, 12:16] = colors
     for index, pairs in enumerate(uv_sets):
         block[:, 16 + index * 2:18 + index * 2] = pairs
+    block[:, 24:27] = extents
     return np.ascontiguousarray(block), float(side)
 
 
-def _expand_voxel_attributes(geo: Any, count: int
-                             ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, List[np.ndarray]]:
-    """Repeat per voxel attributes eight times to match box expansion.
+def _unit_attributes(geo: Any, voxels: int, units: int, unit: str
+                     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[np.ndarray]]:
+    """Per unit normals, tangents, colors and uv pairs, in ``(units, width)`` rows.
 
-    ``voxel_boxes`` guarantees voxel ``i`` owns vertices ``i*8 .. i*8+7``, so a
-    plain ``np.repeat`` is the exact right mapping and no gather is needed.
+    At cell granularity a unit *is* a voxel, so the stored columns are the answer. At
+    brick granularity each column is reduced to one row per brick first, which is the
+    only reading a box that covers several cells can paint: one draw element carries one
+    normal, one colour and one uv pair.
+    """
+    normals = _zeros(geo, "normals", voxels, 3)
+    tangents = _zeros(geo, "tangents", voxels, 4)
+    colors = _zeros(geo, "colors", voxels, 4)
+    uv_sets = []
+    for index, uv in enumerate((getattr(geo, "uv_sets", None) or [])[:4]):
+        array = np.asarray(uv, np.float32)
+        if array.shape[0] != voxels:
+            raise GeometryUploadError(
+                "uv set %d has %d rows but the cluster has %d voxels"
+                % (index, int(array.shape[0]), voxels)
+            )
+        uv_sets.append(array.reshape(voxels, -1)[:, :2])
+    if str(unit or "voxel") != "voxel_brick":
+        return normals, tangents, colors, uv_sets
+    from . import voxel as voxel_module
+
+    reduce = voxel_module.reduce_to_bricks
+    return (
+        reduce(geo, normals, direction=True),
+        reduce(geo, tangents, direction=True),
+        reduce(geo, colors),
+        [reduce(geo, uv) for uv in uv_sets],
+    )
+
+
+def _expand_voxel_attributes(geo: Any, count: int, unit: str = "voxel"
+                             ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, List[np.ndarray]]:
+    """Repeat per unit attributes eight times to match box expansion.
+
+    ``voxel_boxes`` guarantees unit ``i`` owns vertices ``i*8 .. i*8+7``, so a
+    plain ``np.repeat`` is the exact right mapping and no gather is needed. ``count``
+    is the occupied voxel row count, which is what the decoded columns are indexed by;
+    the brick unit reduces them to one row per brick before that repeat.
     """
     from . import voxel as voxel_module
 
-    normals = _zeros(geo, "normals", count, 3)
-    tangents = _zeros(geo, "tangents", count, 4)
-    colors = _zeros(geo, "colors", count, 4)
-    uv_sets = [np.asarray(uv, np.float32) for uv in (getattr(geo, "uv_sets", None) or [])]
-    for index, uv in enumerate(uv_sets):
-        if uv.shape[0] != count:
-            raise GeometryUploadError(
-                "uv set %d has %d rows but the cluster has %d voxels"
-                % (index, int(uv.shape[0]), count)
-            )
-    positions, indices = voxel_module.voxel_boxes(geo)
-    voxels = int(positions.shape[0] // voxel_module.VERTS_PER_VOXEL)
-    if voxels != count:
+    positions, indices = voxel_module.voxel_boxes(geo, unit)
+    units = int(positions.shape[0] // voxel_module.VERTS_PER_VOXEL)
+    if units != voxel_module.unit_count(geo, unit):
         raise GeometryUploadError(
-            "voxel expansion produced %d voxels for %d centers" % (voxels, count)
+            "voxel expansion produced %d %s boxes for %d centers"
+            % (units, unit, count)
+        )
+    normals, tangents, colors, uv_sets = _unit_attributes(geo, count, units, unit)
+    if str(unit or "voxel") == "voxel" and units != count:
+        raise GeometryUploadError(
+            "voxel expansion produced %d voxels for %d centers" % (units, count)
         )
     normals = np.repeat(normals, voxel_module.VERTS_PER_VOXEL, axis=0)
     tangents = np.repeat(tangents, voxel_module.VERTS_PER_VOXEL, axis=0)
     colors = np.repeat(colors, voxel_module.VERTS_PER_VOXEL, axis=0)
-    uv_sets = [np.repeat(uv.reshape(count, -1), voxel_module.VERTS_PER_VOXEL, axis=0)
+    uv_sets = [np.repeat(uv.reshape(units, -1), voxel_module.VERTS_PER_VOXEL, axis=0)
                for uv in uv_sets]
     return positions, indices, normals, tangents, colors, uv_sets
 
 
-def build_vertex_block(geo: Any) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
+def build_vertex_block(geo: Any, unit: str = "voxel"
+                       ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
     """Return ``(vertex_block, indices, meta)`` for a decoded ``Geometry``.
 
     ``vertex_block`` is the interleaved ``(V, 32)`` float32 buffer described at
     the top of this module and ``indices`` is ``(I,)`` uint32 into it. For a mesh
     cluster ``V`` is the cluster vertex count; for a voxel cluster it is eight
-    times the occupied voxel count because the boxes were expanded on the CPU.
-    ``meta`` records ``has_tangent`` / ``has_color`` and any degradation notes.
+    times the unit count, because the boxes were expanded on the CPU. ``unit``
+    picks what a box stands for -- an occupied cell, or one stored brick -- so a
+    cluster of five cells in two bricks is ``80`` vertices at ``voxel`` and ``16`` at
+    ``voxel_brick``. ``meta`` records ``has_tangent`` / ``has_color`` and any
+    degradation notes.
     """
     meta: Dict[str, Any] = {"notes": [], "has_tangent": False, "has_color": False}
     centers = np.asarray(getattr(geo, "positions", np.zeros((0, 3), np.float32)))
@@ -446,7 +502,7 @@ def build_vertex_block(geo: Any) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]
             tangents,
             colors,
             uv_sets,
-        ) = _expand_voxel_attributes(geo, count)
+        ) = _expand_voxel_attributes(geo, count, unit)
     else:
         positions = centers
         indices = np.asarray(
@@ -847,7 +903,7 @@ class GeometryCache:
 
     def __init__(self, device: Any, max_bytes: Optional[int] = None) -> None:
         self._device = device
-        self._entries: Dict[Tuple[int, bytes], GpuGeometry] = {}
+        self._entries: Dict[Tuple[int, bytes, str], GpuGeometry] = {}
         self._stats = {
             "uploads": 0,
             "hits": 0,
@@ -902,7 +958,7 @@ class GeometryCache:
         out["max_bytes"] = -1 if self._max_bytes is None else self._max_bytes
         return out
 
-    def _touch(self, key: Tuple[int, bytes]) -> None:
+    def _touch(self, key: Tuple[int, bytes, str]) -> None:
         """Move an existing key to the most recent end of the insertion order."""
         entry = self._entries.pop(key)
         self._entries[key] = entry
@@ -923,7 +979,7 @@ class GeometryCache:
         """
         if self._max_bytes is None:
             return 0
-        newest = None  # type: Optional[Tuple[int, bytes]]
+        newest = None  # type: Optional[Tuple[int, bytes, str]]
         if protect_newest and self._entries:
             newest = next(reversed(self._entries))
         retired = 0
@@ -945,13 +1001,32 @@ class GeometryCache:
             retired += 1
         return retired
 
-    def upload(self, geo: Any, transform: np.ndarray) -> GpuGeometry:
-        """Return the ``GpuGeometry`` for ``geo`` at ``transform``.
+    @staticmethod
+    def key_for(geo: Any, transform: np.ndarray, unit: str = "voxel") -> tuple:
+        """The one key shape an entry of this cache lives under.
+
+        Stated as a method so a caller that has to name a key -- a test that injects a
+        recycled address, a future debug report -- cannot drift away from ``upload`` by
+        rebuilding the tuple itself.
+        """
+        matrix = np.ascontiguousarray(np.asarray(transform, np.float32).reshape(4, 4))
+        return (id(geo), matrix.tobytes(), str(unit or "voxel"))
+
+    def upload(self, geo: Any, transform: np.ndarray, unit: str = "voxel"
+               ) -> GpuGeometry:
+        """Return the ``GpuGeometry`` for ``geo`` at ``transform``, drawn as ``unit``.
 
         The key holds ``id(geo)``, which CPython recycles once an object dies,
         so a hit is only accepted when the stored owner still resolves to this
         exact object. Without that check a short lived geometry would inherit
         the buffers of an unrelated cluster that happened to use the same id.
+
+        The key holds the drawn unit as well, and that is what lets the HUD's
+        granularity row work with no invalidate call anywhere: the two units of one
+        cluster are two different buffer sets -- different vertex counts, different
+        records -- served from one geometry object, so one entry per
+        (geometry, transform, unit) is the honest shape of the cache. Switching back is
+        then a hit rather than a second expansion, which is what the LRU is for.
 
         A new entry is placed at the most recent end of the LRU order and may
         retire older entries to stay inside the byte budget; a hit only refreshes
@@ -962,7 +1037,7 @@ class GeometryCache:
         wgpu-py releases them once the exception's traceback is cleared.
         """
         matrix = np.ascontiguousarray(np.asarray(transform, np.float32).reshape(4, 4))
-        key = (id(geo), matrix.tobytes())
+        key = (id(geo), matrix.tobytes(), str(unit or "voxel"))
         hit = self._entries.get(key)
         if hit is not None and hit.owner is not None and hit.owner() is not geo:
             # The address was recycled, so this entry is not the geometry being
@@ -984,7 +1059,7 @@ class GeometryCache:
             self._touch(key)
             return hit
 
-        block, indices, meta = build_vertex_block(geo)
+        block, indices, meta = build_vertex_block(geo, key[2])
         device = self._device
         vertex_buffer = None
         if block.shape[0]:
@@ -1009,7 +1084,7 @@ class GeometryCache:
         voxel_count = 0
         voxel_size = 0.0
         if str(getattr(geo, "kind", "mesh")) == "voxel" and block.shape[0]:
-            records, voxel_size = pack_voxel_records(geo)
+            records, voxel_size = pack_voxel_records(geo, key[2])
             voxel_count = int(records.shape[0])
             if voxel_count:
                 voxel_buffer = device.create_buffer(
@@ -1057,6 +1132,7 @@ class GeometryCache:
             voxel_buffer=voxel_buffer,
             voxel_count=voxel_count,
             voxel_size=voxel_size,
+            unit=key[2],
             voxel_ndf=1 if int(getattr(geo, "voxel_ndf", 0) or 0) else 0,
             byte_size=byte_size,
         )

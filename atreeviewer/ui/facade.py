@@ -2856,6 +2856,17 @@ class ControllerBridge(object):
     def set_voxel_backend(self, name: str) -> Optional[Dict[str, Any]]:
         return self._call(("set_voxel_backend",), str(name))
 
+    def voxel_granularities(self) -> List[str]:
+        found = self._call_safe(("voxel_granularities",))
+        return [str(name) for name in found] if found else []
+
+    def voxel_granularity(self) -> str:
+        return str(self._call_safe(("voxel_granularity",))
+                   or self.stats().get("voxel_granularity") or "")
+
+    def set_voxel_granularity(self, name: str) -> Optional[Dict[str, Any]]:
+        return self._call(("set_voxel_granularity",), str(name))
+
     def debug_layers(self) -> List[str]:
         found = self._call_safe(("debug_layers",))
         return [str(name) for name in found] if found else []

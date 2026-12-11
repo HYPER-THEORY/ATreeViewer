@@ -302,6 +302,7 @@ class MainWindow(QMainWindow):
         self.render_menu.addAction(self.action_fit_view)
         self.channel_menu = self.render_menu.addMenu(_label("channel"))
         self.backend_menu = self.render_menu.addMenu(_label("voxel backend"))
+        self.granularity_menu = self.render_menu.addMenu(_label("voxel granularity"))
         self.color_menu = self.render_menu.addMenu(_label("vertex color"))
         self.layers_menu = self.render_menu.addMenu(_label("debug layers"))
         self.action_continuous = QAction(_label("stop rendering when still"), self)
@@ -431,6 +432,7 @@ class MainWindow(QMainWindow):
         unavailable: Dict[str, str] = {}
         for key, menu in (("channel", self.channel_menu),
                           ("backend", self.backend_menu),
+                          ("granularity", self.granularity_menu),
                           ("color", self.color_menu),
                           ("layers", self.layers_menu)):
             menu.clear()
@@ -485,6 +487,9 @@ class MainWindow(QMainWindow):
             return tab.available_channels(), tab.channel(), {}
         if key == "backend":
             return _menu_items(values.get("backends")), values.get("backend"), {}
+        if key == "granularity":
+            return (_menu_items(values.get("granularities")),
+                    values.get("granularity"), {})
         if key == "color":
             facade = self._controller
             modes = facade_value(facade, ("color_modes", "vertex_color_modes")) or []
@@ -495,7 +500,9 @@ class MainWindow(QMainWindow):
     def render_menu_state(self) -> Dict[str, Any]:
         """Checkable state of the Render menu, for tests and bug reports.
 
-        All four groups are always present.  ``unavailable`` names the groups that
+        All five groups are always present.  ``granularity`` is the voxel cell vs
+        brick switch (contract 10.67), read from the same corner state the HUD
+        dropdown writes.  ``unavailable`` names the groups that
         could not be filled and why (``"controller"`` when the live session exposes
         no such accessor, ``"viewport"`` when there is no tab to ask), which is a
         different fact from "the group is empty" and the only way a test can check
@@ -506,7 +513,7 @@ class MainWindow(QMainWindow):
             out[key] = {str(action.data() if action.data() is not None
                                 else action.text()): bool(action.isChecked())
                         for action in actions}
-        for key in ("channel", "backend", "color", "layers"):
+        for key in ("channel", "backend", "granularity", "color", "layers"):
             out.setdefault(key, {})
         out["idle_stop"] = bool(self.action_continuous.isChecked())
         out["unavailable"] = dict(self._render_unavailable)
@@ -529,6 +536,9 @@ class MainWindow(QMainWindow):
         if key == "backend":
             error = tab.select_backend(name)
             self.report_status(error or ("voxel backend: %s" % name))
+        elif key == "granularity":
+            error = tab.select_granularity(name)
+            self.report_status(error or ("voxel granularity: %s" % name))
         elif key == "color":
             error = tab.select_color_mode(name)
             self.report_status(error or ("vertex color: %s" % name))

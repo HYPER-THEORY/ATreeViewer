@@ -243,14 +243,17 @@ class ViewportTab(QWidget):
         self.overlay = StatusOverlay(host=self.host)
         self.overlay.set_channel(self._channel)
         self.overlay.set_idle(True)
-        # CONTRACT.md section 5 puts the voxel backend switch, the channel picker
-        # and the debug-layer toggles in this corner panel.  The old raw/semantic
+        # CONTRACT.md section 5 puts the voxel backend switch, the channel picker,
+        # the voxel granularity switch (10.67) and the debug-layer toggles in this
+        # corner panel.  The old raw/semantic
         # sub-mode dropdown and the ``stop when still`` checkbox are gone: the
         # viewer always draws ``vertex_color`` with its alpha lane split from
         # RGB (:meth:`_force_semantic_color_mode`), and the pump's idle halt is
         # an internal policy the user does not toggle.
         self.controls = self.overlay.enable_controls()
         self.controls.backend_combo.currentIndexChanged.connect(self._on_backend_choice)
+        self.controls.granularity_combo.currentIndexChanged.connect(
+            self._on_granularity_choice)
         self.controls.channel_combo.currentIndexChanged.connect(self._on_combo_channel)
         self.controls.on_layer(self._on_layer_toggle)
         self._idle_stop = True
@@ -385,11 +388,15 @@ class ViewportTab(QWidget):
         facade = self._facade
         if facade is None:
             self.controls.set_backends([], "")
+            self.controls.set_granularities([], "")
             self.controls.set_layers([], {})
             return
         self.controls.set_backends(
             facade_value(facade, ("voxel_backends",)) or [],
             facade_value(facade, ("voxel_backend",)) or "")
+        self.controls.set_granularities(
+            facade_value(facade, ("voxel_granularities",)) or [],
+            facade_value(facade, ("voxel_granularity",)) or "")
         layers = facade_value(facade, ("debug_layers_offered", "debug_layers")) or []
         state = facade_value(facade, ("debug_state", "debug_layers_state",
                                      "debug_layers")) or {}
@@ -432,6 +439,26 @@ class ViewportTab(QWidget):
             self.controls.set_backends(
                 [item for item in self.controls.values().get("backends") or []
                  if item != "-"], name)
+            self._sync_switches()
+        return self._switch_error
+
+    def _on_granularity_choice(self, index: int) -> None:
+        self.select_granularity(self.controls.granularity())
+
+    def select_granularity(self, name: str) -> str:
+        """Ask the controller what a voxel box stands for; '' or the rejection.
+
+        Unlike :meth:`select_backend`, an accepted change has to be *redrawn*: the
+        granularity is baked into the buffers the geometry cache builds (contract
+        10.67), so the tab marks itself dirty and the pump uploads the other shape.
+        """
+        name = str(name or "")
+        if not name or self._facade is None:
+            return self._switch_error
+        self._switch_error = _send_command(
+            self._facade, ("set_voxel_granularity",), name)
+        if not self._switch_error:
+            self.mark_dirty()
             self._sync_switches()
         return self._switch_error
 

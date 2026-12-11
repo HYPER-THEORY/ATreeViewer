@@ -543,6 +543,8 @@ class AtreeResource(object):
             bounds=positions_bounds(positions),
             brick_counts=np.ascontiguousarray(counts, dtype=np.int32),
             voxel_brick_index=np.ascontiguousarray(brick_index, dtype=np.int64),
+            brick_origin=np.ascontiguousarray(origin, dtype=np.int32),
+            brick_extent=np.ascontiguousarray(block_max, dtype=np.int32),
             voxel_ndf=1 if self.voxel_ndf else 0,
         )
 

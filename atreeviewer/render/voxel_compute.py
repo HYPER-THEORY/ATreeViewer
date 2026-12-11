@@ -522,6 +522,12 @@ class VoxelComputeRaster:
         item list changes, and a cache that outlives them would hand a destroyed
         group back to the next frame. ``None`` means this range cannot be rasterized,
         which the renderer reports instead of silently drawing something else.
+
+        A range is counted in boxes, and this needs no second divisor for the brick
+        granularity: ``voxel_boxes`` emits 36 indices per box at either unit and
+        ``pack_voxel_records`` writes one record per box at either unit, so the record
+        slot of element ``i`` is ``i`` in both pictures. What differs between them is
+        where a box sits and how far it reaches, and both are facts inside the record.
         """
         cached = getattr(draw, "voxel_job", None)
         if cached is not None:

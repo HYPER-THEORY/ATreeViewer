@@ -110,6 +110,7 @@ UNIVERSE_NAMES = (
     "LAYOUTS",
     "TABS",
     "VOXEL_BACKENDS",
+    "VOXEL_GRANULARITIES",
     "ALL_CHANNELS",
     "DEBUG_LAYER_NAMES",
     "TAB_KINDS",
@@ -139,6 +140,7 @@ FROZEN_DATA_REFUSALS = (
     "unselect",
     "vertex_color",
     "voxel_backend",
+    "voxel_granularity",
 )
 
 #: The refusal a data verb answers with, verbatim.

@@ -874,9 +874,12 @@ class TestMainWindow(unittest.TestCase):
         self.assertIn("About", [a.text() for a in help_menu.actions()])
 
         render_menu = self._menu("Render")
+        # Voxel Backend then Voxel Granularity: the backend says which rasterizer draws the
+        # boxes, the granularity says what one box stands for, and ruling 10.67 put the new
+        # group beside its sibling instead of at the end of the menu.
         self.assertEqual([a.text() for a in render_menu.actions()],
-                         ["Fit View", "Channel", "Voxel Backend", "Vertex Color",
-                          "Debug Layers", "Stop Rendering When Still", ""])
+                         ["Fit View", "Channel", "Voxel Backend", "Voxel Granularity",
+                          "Vertex Color", "Debug Layers", "Stop Rendering When Still", ""])
         self.assertTrue(render_menu.actions()[0].isEnabled())
 
         layout_menu.actions()[2].trigger()
@@ -5189,17 +5192,17 @@ class TestHudReadoutMask(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# the corner's three control rows share one left column
+# the corner's four control rows share one left column
 # ---------------------------------------------------------------------------
 
 class TestHudControlAlignment(unittest.TestCase):
     """Every row of the corner HUD starts its label on the same pixel column.
 
-    The card carries three controls -- the voxel backend combo, the channel
-    combo, and the debug-layers popup button.  The corner only reads as a
-    stack when their labels line up; the shipped bug was the tool button
-    parking its label ~27 px further right than the two combos above it,
-    because the native style reserves an icon slot on the left of every
+    The card carries four controls -- the voxel backend combo, the channel
+    combo, the voxel granularity combo, and the debug-layers popup button.  The
+    corner only reads as a stack when their labels line up; the shipped bug was
+    the tool button parking its label ~27 px further right than the two combos
+    above it, because the native style reserves an icon slot on the left of every
     ``QToolButton`` and QSS does not reach it.  The card is painted once and
     the first ink column of each row is measured from the pixels, not from a
     rectangle, so a future stylesheet edit that reintroduces the slot is
@@ -5209,6 +5212,13 @@ class TestHudControlAlignment(unittest.TestCase):
     def setUp(self):
         self.app = _app()
 
+    @staticmethod
+    def _rect_of(widget, host) -> dict:
+        """Host-relative rectangle of one row, the shape the stacking checks read."""
+        origin = widget.mapTo(host, QPoint(0, 0))
+        return {"x": int(origin.x()), "y": int(origin.y()),
+                "width": int(widget.width()), "height": int(widget.height())}
+
     def _hud(self):
         host = QWidget()
         host.resize(420, 320)
@@ -5217,6 +5227,7 @@ class TestHudControlAlignment(unittest.TestCase):
         controls = overlay.enable_controls()
         controls.set_backends(["auto", "opengl", "wgpu"], "auto")
         controls.set_channels(["base_color", "subsurface_color"], "subsurface_color")
+        controls.set_granularities(["voxel", "voxel_brick"], "voxel_brick")
         controls.set_layers(["lod", "cluster"], {"lod": True})
         host.show()
         _pump(6)
@@ -5243,7 +5254,7 @@ class TestHudControlAlignment(unittest.TestCase):
                     return dx
         return -1
 
-    def test_the_three_control_rows_share_one_label_column(self):
+    def test_the_four_control_rows_share_one_label_column(self):
         host, overlay, controls = self._hud()
         try:
             image = QImage(host.width(), host.height(), QImage.Format_RGB888)
@@ -5254,6 +5265,8 @@ class TestHudControlAlignment(unittest.TestCase):
                     image, host, controls.backend_combo, accent),
                 "channel_combo": self._first_ink_column(
                     image, host, controls.channel_combo, accent),
+                "granularity_combo": self._first_ink_column(
+                    image, host, controls.granularity_combo, accent),
                 "layers_button": self._first_ink_column(
                     image, host, controls.layers_button, accent),
             }
@@ -5262,7 +5275,34 @@ class TestHudControlAlignment(unittest.TestCase):
                                         "%s paints no label at all: %r" % (name, columns))
             self.assertEqual(
                 len(set(columns.values())), 1,
-                "the three control rows start on different columns: %r" % (columns,))
+                "the four control rows start on different columns: %r" % (columns,))
+        finally:
+            _destroy(overlay)
+            _destroy(host)
+
+    def test_the_granularity_row_sits_above_the_layer_button(self):
+        """Ruling 10.67 put the unit switch above the debug layers, not below them.
+
+        The order is the product decision: the granularity says what a voxel row *is*,
+        and the layers still describe the file's own cell lattice either way, so the
+        switch has to read as the one above the thing it does not move.
+        """
+        host, overlay, controls = self._hud()
+        try:
+            self.assertEqual([str(controls.granularity_combo.itemText(row))
+                              for row in range(controls.granularity_combo.count())],
+                             ["Voxel", "Voxel Brick"],
+                             "the combo stopped using the display labels")
+            self.assertEqual(controls.granularity(), "voxel_brick",
+                             "the combo reports a different row than it shows")
+            unit = self._rect_of(controls.granularity_combo, host)
+            layers = self._rect_of(controls.layers_button, host)
+            backend = self._rect_of(controls.backend_combo, host)
+            self.assertLess(unit["y"], layers["y"], (unit, layers))
+            self.assertGreater(unit["y"], backend["y"], (unit, backend))
+            self.assertEqual(unit["x"], layers["x"], (unit, layers))
+            self.assertEqual(unit["width"], layers["width"], (unit, layers))
+            self.assertEqual(unit["height"], layers["height"], (unit, layers))
         finally:
             _destroy(overlay)
             _destroy(host)

@@ -632,6 +632,19 @@ DEBUG_LAYER_NAMES = (
 #: ``render/voxel_compute.py`` and is only listed once that module imports.
 VOXEL_BACKEND_NAMES = ("hardware", "compute")
 
+#: What one drawn box stands for, in a voxel cluster.  ``voxel`` inflates every
+#: occupied cell, which is the picture the format's finest record can make.
+#: ``voxel_brick`` inflates one ``PackedBrick`` per box, at the brick's own stored
+#: range ``origin .. origin + block_max``, so the user sees the unit the builder
+#: actually culls and LODs with.  The two names are ids of this switch and never of
+#: :data:`VOXEL_BACKEND_NAMES`: which rasterizer covers a box and what a box means
+#: are two questions, and ``tests/test_render_voxel.py`` pins the backend tuple to
+#: exactly ``("hardware", "compute")``.
+VOXEL_GRANULARITY_NAMES = ("voxel", "voxel_brick")
+
+#: The granularity a viewport starts on, which is the picture every baseline holds.
+DEFAULT_VOXEL_GRANULARITY = "voxel"
+
 #: The accent colour contract 9.2 gives the selected node labels, as 0..1 floats
 #: so the shader and the overlay can share one value. ``#00E5A0``.
 ACCENT_RGB = (0.0, 229.0 / 255.0, 160.0 / 255.0)
@@ -642,6 +655,22 @@ LABEL_RGB = (1.0, 1.0, 1.0)
 def is_debug_layer(name) -> bool:
     """True when ``name`` is one of the six overlay layer names."""
     return str(name) in DEBUG_LAYER_NAMES
+
+
+def is_voxel_granularity(name) -> bool:
+    """True when ``name`` is one of the two drawn box granularities."""
+    return str(name) in VOXEL_GRANULARITY_NAMES
+
+
+def voxel_granularities() -> list:
+    """Return the box granularities a voxel cluster can be drawn at.
+
+    Both are always offered: ``voxel_brick`` needs nothing the decoder does not
+    already unpack -- ``brick_fields`` answers ``origin`` and ``block_max`` for every
+    brick -- so a device that lacks the compute backend still has a brick picture,
+    drawn by the hardware path.
+    """
+    return list(VOXEL_GRANULARITY_NAMES)
 
 
 def voxel_backends() -> list:

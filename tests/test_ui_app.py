@@ -846,11 +846,15 @@ _STUB_PATH = "{0}._StubController".format(__name__)
 _MENU_SOURCES = {
     "channel": (("available_channels",), ("channel",)),
     "backend": (("voxel_backends",), ("voxel_backend",)),
+    # Ruling 10.67: what one drawn voxel box stands for.  Same submenu shape as the
+    # backend -- the controller offers the names, the menu shows exactly those.
+    "granularity": (("voxel_granularities",), ("voxel_granularity",)),
     "color": (("color_modes", "vertex_color_modes"),
               ("color_mode", "vertex_color_mode")),
     "layers": (("debug_layers_offered", "debug_layers"), ()),
 }
 _MENU_ATTRS = {"channel": "channel_menu", "backend": "backend_menu",
+               "granularity": "granularity_menu",
                "color": "color_menu", "layers": "layers_menu"}
 
 

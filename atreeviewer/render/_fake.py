@@ -64,6 +64,12 @@ class FakeGeometry:
     voxel_brick_index: np.ndarray = field(
         default_factory=lambda: np.zeros(0, dtype=np.int64)
     )
+    brick_origin: np.ndarray = field(
+        default_factory=lambda: np.zeros((0, 3), dtype=np.int32)
+    )
+    brick_extent: np.ndarray = field(
+        default_factory=lambda: np.zeros((0, 3), dtype=np.int32)
+    )
     voxel_ndf: int = 0
 
     @property
@@ -371,15 +377,39 @@ def brick_voxel_geometry(
     asset sets it: the colour A lane of these records then means the NDF anisotropy,
     which is what a draw has to say for the voxel normal rules to read it. Pass 0 for a
     builder that stored coverage there instead.
+
+    ``brick_origin`` and ``brick_extent`` describe the same list, so a fixture can be
+    drawn at either granularity. They are derived here rather than authored, because the
+    two facts a brick has -- where it starts and how far it reaches -- are what the
+    occupancy offsets already say. Offsets are therefore restricted to the 4x4x4 grid a
+    ``PackedBrick`` stores; a fixture must not describe a cell the file cannot occupy.
     """
     bricks = bricks if bricks is not None else DEFAULT_BRICKS
     error = float(lod_error)
     centers = []
     per_brick_material = []
     brick_counts = []
+    brick_origins = []
+    brick_extents = []
     voxel_brick_index = []
     for material_index, (origin, offsets) in enumerate(bricks):
         brick_counts.append(len(offsets))
+        # ``brick_origin`` is the stored grid origin and ``brick_extent`` is
+        # ``block_max``, the exclusive per axis upper bound of the occupied cells, which
+        # is exactly what the builder's ``block_bounds`` writes for a mask. An offset
+        # outside the 4 wide grid the format allows is refused rather than clamped:
+        # clamping writes an extent that does not reach the cell it was computed from.
+        brick_origins.append([int(v) for v in origin])
+        extent = [1, 1, 1]
+        for (x, y, z) in offsets:
+            for axis, value in enumerate((x, y, z)):
+                if not 0 <= int(value) < 4:
+                    raise ValueError(
+                        "brick at %s occupies offset %d on axis %d, outside the 4 wide "
+                        "grid a PackedBrick stores" % (origin, int(value), axis)
+                    )
+                extent[axis] = max(extent[axis], int(value) + 1)
+        brick_extents.append(extent)
         # One id per brick row, exactly as core decodes it: the column length is the
         # brick count, never the voxel count.
         per_brick_material.append(material_index)
@@ -420,15 +450,18 @@ def brick_voxel_geometry(
         bounds=_bounds_of(positions),
         brick_counts=np.asarray(brick_counts, np.int32),
         voxel_brick_index=np.asarray(voxel_brick_index, np.int64),
+        brick_origin=np.asarray(brick_origins, np.int32).reshape(-1, 3),
+        brick_extent=np.asarray(brick_extents, np.int32).reshape(-1, 3),
         voxel_ndf=int(voxel_ndf),
     )
 
 
-#: One brick with a single occupied corner voxel and one with a 2x2 slab, which
-#: is enough to check box centers, ordering and the per brick material id.
+#: Two bricks and five voxels: one brick reaches the far corner of its grid along x, the
+#: other holds a diagonal within its own 4x4x4. Enough to check box centers, ordering, the
+#: per brick material id and the range a brick box has to cover.
 DEFAULT_BRICKS = [
     ((0, 0, 0), [(0, 0, 0), (3, 0, 0)]),
-    ((0, 0, 4), [(1, 2, 3), (1, 2, 4), (0, 0, 0)]),
+    ((0, 0, 4), [(1, 2, 3), (1, 2, 2), (0, 0, 0)]),
 ]
 
 
