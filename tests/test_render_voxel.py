@@ -1420,8 +1420,10 @@ class VoxelGranularityTest(unittest.TestCase):
         with open(path, "r", encoding="utf-8") as handle:
             source = handle.read()
         self.assertIn("extent: vec4<f32>", source, "struct Voxel lost its extent lane")
-        self.assertIn("let half = max(v.extent.xyz, vec3<f32>(1.0e-6));", source,
+        self.assertIn("let half = v.extent.xyz;", source,
                       "the slab test no longer reads the record's own extents")
+        self.assertIn("if (all(half <= vec3<f32>(0.0))) {", source,
+                      "a box with no extent is being inflated instead of painted nothing")
         self.assertIn(
             "// Mirrored by render/geometry.py VOXEL_RECORD_FLOATS.", source,
             "the mirror comment that ties the two layouts together is gone",
