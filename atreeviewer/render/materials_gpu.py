@@ -289,8 +289,7 @@ class MaterialLibrary:
         self._sync_skips = 0
         #: Global two sided fallback, see ``set_two_sided_default`` and contract 9.5.
         self._two_sided_default = False
-        #: The whole packed table, kept so a fallback flip can rewrite one record.
-        self._packed_all: Optional[np.ndarray] = None
+
         self._disposed = False
 
         self._placeholder_bc = self._solid((255, 255, 255, 255), "bc-placeholder")
@@ -362,7 +361,8 @@ class MaterialLibrary:
             size=max(MATERIAL_SIZE, _MAX_MATERIALS_PER_TABLE * MATERIAL_SIZE),
             usage=int(wgpu.BufferUsage.STORAGE) | int(wgpu.BufferUsage.COPY_DST),
         )
-        # One 32 byte record for the "no material table loaded" case. Kept in its
+        # One ``MATERIAL_SIZE`` record -- 256 bytes, sixteen ``vec4`` slots, the same
+        # layout as a table row -- for the "no material table loaded" case. Kept in its
         # own buffer so sync() rewriting the table buffer can never leave a draw
         # pointing at a half updated record.
         self._fallback_buffer = device.create_buffer(
@@ -735,8 +735,20 @@ class MaterialLibrary:
             self._sync_skips += 1
             return list(self._entries)
         entries: List[MaterialEntry] = []
-        packed = np.zeros((max(1, len(materials)) * MATERIAL_SIZE // 4,), np.float32)
+        # Sized by the rows that get written, not by the table that came in. ``_collect``
+        # caps the rows it resolves at ``_MAX_MATERIALS_PER_TABLE``, so a longer table
+        # would otherwise hand ``write_buffer`` more bytes than the destination holds --
+        # a validation error on an asset with more materials than the shipped one.
+        packed = np.zeros((max(1, len(rows)) * MATERIAL_SIZE // 4,), np.float32)
         for row in rows:
+            # The table names the slot its record lives in, so an index the collected
+            # rows do not cover would write outside ``packed`` as a broadcast error from
+            # numpy rather than as the reason the table is wrong.
+            if not 0 <= int(row.index) < len(rows):
+                raise MaterialUploadError(
+                    "material %r is indexed %d, outside the %d rows collected"
+                    % (row.name, int(row.index), len(rows))
+                )
             packed_record = pack_material(
                 row.color,
                 row.alpha_clip,
@@ -794,7 +806,6 @@ class MaterialLibrary:
                 pass
         self._groups = {entry.index: entry for entry in entries}
         self._entries = entries
-        self._packed_all = packed
         self._sync_key = key
         self._sync_generation += 1
         return list(entries)

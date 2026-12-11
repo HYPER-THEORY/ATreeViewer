@@ -197,7 +197,12 @@ def voxel_units(geo: Any, unit: str = UNIT_VOXEL):
 
 
 def box_template() -> Tuple[np.ndarray, np.ndarray]:
-    """Return the shared unit cube (positions, indices) used by the expansion."""
+    """Return the shared unit cube (positions, indices) used by the expansion.
+
+    ``voxel_boxes`` reads the module privates directly, so this is the read only
+    door for the template that docs/CONTRACT.md keeps by name: an outside caller
+    can compare against the cube without importing ``_CORNER_SIGNS``.
+    """
     return _CORNER_SIGNS.copy(), _BOX_TRIANGLES.reshape(-1).copy()
 
 
@@ -275,9 +280,14 @@ def voxel_boxes(geo: Any, unit: str = UNIT_VOXEL) -> Tuple[np.ndarray, np.ndarra
 def voxel_aabb(geo: Any, unit: str = UNIT_VOXEL) -> Tuple[np.ndarray, np.ndarray]:
     """Return ``(min, max)`` float32 corners of the expanded boxes.
 
-    Handy for camera fitting and for the future per cluster LOD/culling hook. A brick
-    box reaches further than the cells inside it, so the two units answer different
-    boxes for the same cluster and the caller picks the one it drew.
+    A brick box reaches further than the cells inside it, so the two units answer
+    different boxes for the same cluster and the caller picks the one it drew.
+
+    Culling does not use this: ``renderer.voxel_cull_bounds`` inflates
+    ``Geometry.bounds`` by the half voxel in local space, which keeps the cluster
+    transform out of the question. This is the whole cluster's hull in the space
+    ``Geometry.positions`` is already in, for a caller that needs the expanded box
+    rather than the center point cloud.
     """
     centers, extents = voxel_units(geo, unit)
     if centers.shape[0] == 0:
@@ -376,12 +386,14 @@ def reduce_to_bricks(geo: Any, values: Any, direction: bool = False) -> np.ndarr
 
 def make_box_mesh(geo: Any, mode: str = None, unit: str = UNIT_VOXEL
                   ) -> Tuple[np.ndarray, np.ndarray]:
-    """Explicit mode entry point, kept so the switch is testable.
+    """Explicit mode entry point, named by docs/CONTRACT.md alongside the switch.
 
     ``mode`` defaults to ``VOXEL_BOX_MODE``. Only ``"expand"`` produces output
     today; every other value raises ``NotImplementedError`` with the list of
     supported values, because silently falling back would make a half written
-    GPU path look like a working one.
+    GPU path look like a working one. Nothing in the package calls it: the
+    renderer goes through ``voxel_boxes``, so this is the door a caller that
+    picks the mode itself uses.
     """
     mode = mode or VOXEL_BOX_MODE
     if mode != "expand":

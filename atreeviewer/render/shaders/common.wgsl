@@ -16,10 +16,14 @@
 //   @group(2) @binding(2)  texture_2d<f32>         normal map    (RGBA8)
 //   @group(2) @binding(3)  storage  Material        256 bytes
 //
-// voxel_compute.wgsl reuses groups 0 and 2 unchanged and owns group 3 for the
-// voxel records, the cluster records, the screen cells and the indirect
-// arguments. debug.wgsl reads group 0 plus its vertex buffers, and its label
-// entry point adds a sampler and a font atlas on group 1.
+// voxel_compute.wgsl reuses groups 0 and 2 unchanged. Its merged dispatch replaces the
+// single DrawParams of group 1 with four arrays -- the DrawParams rows, the Material rows,
+// the job each voxel belongs to and the per job visibility flag -- and then owns group 3
+// for that bucket's voxel records, group 4 for the depth cells, colour cells and counters,
+// and group 5 for the viewport uniform. The indirect arguments live in
+// voxel_resolve.wgsl, which binds screen, cells, colours, counters and arguments as
+// group 0 bindings 0..4 of its own single group layout. debug.wgsl reads group 0 plus its
+// vertex buffers, and its label entry point adds a sampler and a font atlas on group 1.
 //
 // Color space: every color produced below is authored in DISPLAY space, that is
 // the byte value you want in the final image divided by 255. finalize() turns
@@ -44,7 +48,7 @@ struct FrameUniform {
     channel: u32,            // see CH_* below, mirrors channels.CHANNEL_CODE
     srgb_target: u32,        // 1 when the color attachment format ends in -srgb
     mip: u32,                // texture mip level used by map sampling
-    two_sided: u32,          // 1 flips normals toward the viewer
+    two_sided: u32,          // frame default; shading reads DrawParams.two_sided instead
     alpha_clip: f32,         // fallback threshold when the material has none
     color_mode: u32,         // 0 raw vertex color, 1 semantic (a = NDF anisotropy)
     pad1: f32,
@@ -61,7 +65,7 @@ struct DrawParams {
     color: vec4<f32>,        // material constant color fallback (display space)
     lod_error: f32,          // cluster lod error, voxel box size
     space: u32,              // 0 = part, 1 = assembly (informational only)
-    two_sided: u32,          // per draw override of FrameUniform.two_sided
+    two_sided: u32,          // 1 flips normals toward the viewer, resolved on the cpu
     material_index: i32,     // -1 when no material is bound
     has_tangent: u32,        // 0 -> vertex_tangent channel is undefined
     has_color: u32,          // 0 -> vertex_color channel is undefined
@@ -135,9 +139,11 @@ fn mat_has_normal_map(mat: Material) -> u32 {
     return (mat_flags(mat) & FLAG_NORMAL_MAP) / FLAG_NORMAL_MAP;
 }
 
-fn mat_is_two_sided(mat: Material) -> bool {
-    return (mat_flags(mat) & FLAG_TWO_SIDED) != 0u;
-}
+// ``FLAG_TWO_SIDED`` is packed for the material record and read back by the cpu side of
+// the tests, but no shader branch consults it: the answer a draw shades with is
+// ``DrawParams.two_sided``, which ``MaterialEntry.two_sided`` already resolved from the
+// table, the older spelling, the name rule and the global fallback in that order. Reading
+// the material bit here as well would give two sources of truth for one decision.
 
 fn mat_alpha_clip(mat: Material) -> f32 {
     return mat.standard.x;
@@ -261,7 +267,16 @@ fn tangent_frame(in_normal: vec3<f32>, in_tangent: vec4<f32>) -> mat3x3<f32> {
     if (dot(t, t) < 1.0e-8) {
         t = cross(n, ortho_axis(n));
     }
-    t = normalize(t - n * dot(n, t));
+    let across = t - n * dot(n, t);
+    if (dot(across, across) < 1.0e-12) {
+        // A tangent parallel to the normal has no component across it, so the
+        // Gram-Schmidt step collapses. Normalizing that would hand back a NaN column and
+        // every channel that reads the frame would go with it; rebuilding from an axis
+        // keeps the frame finite and merely drops the asset's rotation hint.
+        t = normalize(cross(n, ortho_axis(n)));
+    } else {
+        t = normalize(across);
+    }
     let handed = select(-1.0, 1.0, in_tangent.w >= 0.0);
     let b = cross(n, t) * handed;
     return mat3x3<f32>(t, b, n);
@@ -679,7 +694,15 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     } else {
         normal = normalize(normal);
     }
-    let two_sided = select(frame.two_sided, draw.two_sided, draw.two_sided > 0u);
+    // The draw answers this on its own. ``MaterialLibrary.sync`` already folded the
+    // global fallback into every row that declared nothing, and a row that declared
+    // single sided kept that answer (contract 9.5), so falling back to ``frame.two_sided``
+    // here would let ``set_two_sided`` override an asset at the one place the CPU decided
+    // it could not -- and it would do it only for the shading normal, because the pipeline
+    // is still selected from ``draw.two_sided``. Culling and flipping then disagree, and a
+    // bad normal bake stops looking different from a two sided material, which is the whole
+    // point of 10.54's ``vertex_normal``.
+    let two_sided = draw.two_sided;
     let axis = draw.axis_normal > 0u;
     var shading_normal = normal;
     // The byte says whether the stored axis is the distribution's one direction or
@@ -763,9 +786,12 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
             // collapses to the shading normal, which is the honest answer.
             let frame3 = tangent_frame(shading_normal, v.tangent);
             let perturbed = frame3 * surf.tangent_normal;
-            var world = normalize(perturbed);
-            if (length(perturbed) < 1.0e-8) {
-                world = shading_normal;
+            // Test before the normalize, not after: normalizing a zero length vector is
+            // the NaN this branch exists to keep out of the channel, and by the time the
+            // length of a normalized vector is measured it is already 1.0.
+            var world = shading_normal;
+            if (length(perturbed) >= 1.0e-8) {
+                world = normalize(perturbed);
             }
             out = vec4<f32>(world * 0.5 + 0.5, alpha);
         } else if (frame.channel == CH_ROUGHNESS) {

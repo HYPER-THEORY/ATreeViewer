@@ -53,6 +53,7 @@ from .geometry import (
     FRAME_UNIFORM_SIZE,
     GeometryCache,
     RenderItem,
+    VERTEX_STRIDE,
     pack_draw_params,
     pack_frame_uniform,
     vertex_attributes,
@@ -204,12 +205,18 @@ class _Draw:
     #: Cluster local bounds and the model matrix, used for the frustum test.
     bounds: Any = None
     model: Any = None
-    #: Box edge length of a voxel cluster, 0.0 for a mesh cluster. Only the debug
-    #: overlay reads it, to place the voxel lattice of ``voxel_grid_hint``.
+    #: Box edge length of a voxel cluster, 0.0 for a mesh cluster. The debug overlay
+    #: uses it to place the voxel lattice of ``voxel_grid_hint``, and the compute cull
+    #: to widen a centre span into the box span the cluster actually covers.
     voxel_size: float = 0.0
     #: The compute raster job, filled on demand by ``VoxelComputeRaster.job_for``.
     #: It lives and dies with this record because it wraps this record's bind groups.
     voxel_job: Any = None
+    #: Set for a voxel record the compute raster could not take, per frame, by
+    #: ``_voxel_jobs``. ``_encode_draws`` sends those back to the triangle pipeline:
+    #: the resolve replaces the voxel draws it *does* own, and a record dropped from
+    #: the job list without this flag is drawn by neither path.
+    voxel_fallback: bool = False
     #: The ``DrawParams`` row of this record inside ``_params_buffer``, and the packed
     #: ``Material`` row of its material. The merged compute dispatch reads both out of
     #: per texture set arrays instead of binding one record per dispatch.
@@ -250,6 +257,29 @@ def _buffer_unusable(buffer: Any) -> bool:
     return bool(getattr(buffer, "destroyed", False))
 
 
+def _box_is_absent(bounds: Any) -> bool:
+    """True when a bounds entry carries no extent information at all.
+
+    An all zero ``((2, 3) == 0)`` box is what ``core.model.positions_bounds`` writes
+    for an empty point cloud and what :func:`atreeviewer.render.geometry` falls back
+    to for bounds it could not read, so it means "no box" rather than "a cluster
+    flattened onto the origin". Reading it as a real box hands the cull a point at
+    world zero, which is off screen for almost every pose, and the cluster disappears
+    -- the opposite of the rule that a missing box may cost frames but never pixels.
+
+    A ragged or non numeric entry is reported as *present* because this predicate
+    cannot judge it: the caller's own conversion fails on it and takes the path that
+    does.
+    """
+    if bounds is None:
+        return True
+    try:
+        flat = np.asarray(bounds, np.float32).reshape(-1)
+    except (TypeError, ValueError):
+        return False
+    return bool(flat.size) and not bool(np.any(flat))
+
+
 def world_aabb(bounds: Any, transform: Any) -> Optional[np.ndarray]:
     """Return the ``(2, 3)`` world space box of one cluster, or ``None``.
 
@@ -269,7 +299,7 @@ def world_aabb(bounds: Any, transform: Any) -> Optional[np.ndarray]:
         local = np.asarray(bounds, np.float32).reshape(2, 3)
     except (TypeError, ValueError):
         return None
-    if not np.all(np.isfinite(local)) or np.any(local[1] < local[0]):
+    if not np.all(np.isfinite(local)) or np.any(local[1] < local[0]) or _box_is_absent(local):
         return None
     matrix = np.eye(4, dtype=np.float32) if transform is None else np.asarray(
         transform, np.float32
@@ -293,10 +323,13 @@ def world_aabbs(bounds: Sequence[Any], models: Sequence[Any]):
     The same box comes out of transforming the centre and pushing the half extents
     through the absolute rotation block, both done as one batched product for the frame.
 
-    A row whose bounds are absent, ragged, non numeric or inverted, or whose matrix
-    holds a non finite value, is reported unusable and is filled with zeros; the caller
-    keeps such a cluster, which is the same answer ``None`` gives in the single box
-    path. A malformed *matrix* still raises, exactly as it does there.
+    A row whose bounds are absent, empty, an all zero box, ragged, non numeric or
+    inverted, or whose matrix holds a non finite value, is reported unusable and is
+    filled with zeros; the caller keeps such a cluster, which is the same answer
+    ``None`` gives in the single box path. Filling with zeros is why the mask cannot be
+    read back out of the boxes: the padding value and an absent asset look identical
+    once they are in the array, so :func:`_box_is_absent` judges the entry the caller
+    handed in. A malformed *matrix* still raises, exactly as it does there.
     """
     count = len(bounds)
     boxes = np.zeros((count, 2, 3), np.float32)
@@ -334,11 +367,34 @@ def world_aabbs(bounds: Sequence[Any], models: Sequence[Any]):
     boxes[:, 0] = moved - reach
     boxes[:, 1] = moved + reach
     usable = (
-        np.isfinite(local).all(axis=(1, 2))
+        ~np.fromiter((_box_is_absent(item) for item in bounds), bool, count)
+        & np.isfinite(local).all(axis=(1, 2))
         & (local[:, 1] >= local[:, 0]).all(axis=1)
         & np.isfinite(matrices).all(axis=(1, 2))
     )
     return boxes, usable
+
+
+def voxel_cull_bounds(bounds: Any, voxel_size: float, lod_error: float = 0.0) -> Any:
+    """``bounds`` grown by half a voxel edge, so it spans the boxes not the centers.
+
+    ``core.decode.voxel_centers`` gives the position of each occupied cell, and
+    ``positions_bounds`` of those centers is what lands in ``draw.bounds``; the cluster
+    then draws a box of ``voxel_size`` around every one of them. Culling on the center
+    span therefore clips a margin of half a voxel on all six sides, and a cluster whose
+    boxes cover screen pixels while every center sits outside the frustum disappears
+    for the frame. The inflate is done in local space so ``world_aabbs`` pushes the
+    margin through the instance rotation the same way it pushes the box.
+    """
+    size = float(voxel_size or 0.0) or float(lod_error or 0.0)
+    if bounds is None or size <= 0.0 or _box_is_absent(bounds):
+        return bounds
+    try:
+        local = np.asarray(bounds, np.float32).reshape(2, 3)
+    except (TypeError, ValueError):
+        return bounds
+    half = np.float32(size * 0.5)
+    return np.stack([local[0] - half, local[1] + half]).astype(np.float32)
 
 
 def frustum_planes_for(camera: Dict[str, Any]) -> Optional[np.ndarray]:
@@ -417,6 +473,9 @@ class ViewerRenderer:
 
         self._items: List[RenderItem] = []
         self._draws: List[_Draw] = []
+        #: Voxel ranges the compute raster refused this frame, so a caller can see the
+        #: hardware fallback happening instead of wondering where the cluster went.
+        self._voxel_fallback_ranges = 0
         self._fallback_group: Any = None
         #: Content revision of the material table. Only a table that really
         #: resolved to different rows moves it, see ``set_materials``.
@@ -576,6 +635,12 @@ class ViewerRenderer:
         #: and ``params_group_creates`` the bind group cache.
         self._readback_submits = 0
         self._readback_hits = 0
+        #: Readbacks that had to redraw because the last frame went elsewhere.
+        self._readback_repaints = 0
+        #: Whether the last frame landed in the target ``read_pixels`` can download.
+        #: A canvas holds a frame the readable target never saw, and a readback that
+        #: returns the frame before it is a stale answer rather than a slow one.
+        self._frame_target = "internal"
         self._readback_buffer_creates = 0
         self._draw_rebuilds = 0
         self._draw_rebuild_skips = 0
@@ -621,7 +686,7 @@ class ViewerRenderer:
         """
         return [
             {
-                "array_stride": 128,
+                "array_stride": VERTEX_STRIDE,
                 "step_mode": "vertex",
                 "attributes": vertex_attributes(),
             }
@@ -1208,6 +1273,7 @@ class ViewerRenderer:
             # The compute job wraps the same groups, so it goes with the record.
             # Leaving it behind is how a later frame would bind a stale group.
             draw.voxel_job = None
+            draw.voxel_fallback = False
         if self._raster is not None:
             self._raster.invalidate_jobs()
         self._draws = []
@@ -1659,6 +1725,13 @@ class ViewerRenderer:
         when the camera is degenerate; ``planes`` is ``None`` in that case and
         nothing is dropped. A job is one material range of one cluster, mirroring
         the hardware path record for record.
+
+        A range the raster will not take is marked ``voxel_fallback`` rather than
+        dropped. ``job_for`` answers ``None`` for a destroyed record buffer, an empty
+        range, a range that runs past its buffer and a draw with no packed rows, and
+        its own docstring promises a reported fallback: leaving the record out of the
+        job list is not a fallback, because the resolve replaces every voxel draw once
+        any job survives, so the cluster would render in neither path.
         """
         raster = self._raster
         if raster is None:
@@ -1670,14 +1743,21 @@ class ViewerRenderer:
             if not draw.voxel:
                 continue
             job = raster.job_for(draw)
+            draw.voxel_fallback = job is None
             if job is None:
                 continue
             jobs.append(job)
             picked.append(draw)
         # One batched box pass for the frame rather than a corner expansion per
         # cluster: the cull has to cost far less than the dispatch it protects.
-        boxes, usable = world_aabbs([draw.bounds for draw in picked],
-                                    [draw.model for draw in picked])
+        boxes, usable = world_aabbs(
+            [voxel_cull_bounds(draw.bounds, draw.voxel_size) for draw in picked],
+            [draw.model for draw in picked])
+        # The margin must not buy an absent box a small one: ``world_aabbs`` cannot see
+        # the difference any more once the row is padded, so re-apply the judgement to
+        # the entry the draw actually carries.
+        usable = usable & ~np.fromiter(
+            (_box_is_absent(draw.bounds) for draw in picked), bool, len(picked))
         return raster.select(jobs, boxes, planes, usable)
 
     def _encode_voxel_compute(self, encoder, width, height):
@@ -1687,6 +1767,10 @@ class ViewerRenderer:
         voxel pass at all: no voxel cluster, or no raster could be built. The
         caller must not draw the resolve in that case, and must fall back to the
         hardware pipeline, because the cell buffers then hold an older frame.
+
+        An empty job list is a different answer from ``None`` and stays one: the
+        resolve does run, publishes nothing, and every record the raster refused keeps
+        its hardware draw through ``voxel_fallback``.
         """
         if not any(bool(d.voxel) for d in self._draws):
             return None
@@ -1699,6 +1783,12 @@ class ViewerRenderer:
         if (raster.width, raster.height) != (int(width), int(height)):
             raster.resize(int(width), int(height))
         jobs = self._voxel_jobs()
+        refused = sum(1 for draw in self._draws if draw.voxel and draw.voxel_fallback)
+        if refused:
+            # Fixed text: ``_note`` deduplicates, and the per frame count belongs to
+            # the stats line, not to a note list that would fill up on a resize.
+            self._note("voxel ranges the compute raster refused drew hardware")
+            self._voxel_fallback_ranges = refused
         # Clearing and finalizing happen even with zero visible jobs. Skipping the
         # reset would leave last frame's cells in the buffer, and a fully culled
         # frame would then resolve a stale image; the zero instance indirect draw
@@ -1756,8 +1846,9 @@ class ViewerRenderer:
         bound_index = None
         released = 0
         for draw in self._draws:
-            if resolve and draw.voxel:
-                # Replaced by the cell resolve.
+            if resolve and draw.voxel and not draw.voxel_fallback:
+                # Replaced by the cell resolve. A record the raster refused is not
+                # replaced by anything, so it keeps its hardware draw.
                 continue
             vertex_buffer = draw.vertex_buffer
             index_buffer = draw.index_buffer
@@ -1822,10 +1913,19 @@ class ViewerRenderer:
         # place the frame uniform is guaranteed to reach the GPU, which is what lets
         # the setters run before a camera or a target exists.
         self._flush_frame()
+        # Recorded before anything can fail: ``read_pixels`` reads this to decide whether
+        # the target it can download is the one that holds the frame the caller is asking
+        # about. Identity against the internal view is enough, because ``_active_target``
+        # hands that very object back whenever nothing is attached.
+        self._frame_target = (
+            "internal" if view is self._color_view else "external")
         started = time.perf_counter()
         encoder = self._device.create_command_encoder(label="atree-frame")
         compute = self._voxel_backend == "compute"
         jobs: Optional[List[Any]] = None
+        # Per frame bookkeeping: a frame that records no compute pass refused nothing,
+        # so the count of the previous compute frame must not outlive it in ``stats``.
+        self._voxel_fallback_ranges = 0
         if compute:
             # The compute passes are recorded before the render pass so the cell
             # buffers are complete when the resolve reads them, and the finalize
@@ -1981,7 +2081,10 @@ class ViewerRenderer:
         padded and the padding is sliced off after mapping. Only the internal
         target is readable: a canvas backbuffer is presented by rendercanvas and
         reading it every frame would stall the swapchain. Call ``render()`` (or
-        ``offscreen.render_to_array``) first.
+        ``offscreen.render_to_array``) first. A frame that went to an attached view is
+        not in the readable target either, so a readback after one redraws the scene into
+        it rather than returning the frame that preceded the attachment;
+        ``stats()["gates"]["readback_repaints"]`` counts those redraws.
 
         Contract 10.32 makes one readback serve a frame. The viewer downloads the
         same target twice per presented frame -- the controller computes its pixel
@@ -2003,6 +2106,14 @@ class ViewerRenderer:
         if self._color_texture is None:
             raise RuntimeError("renderer has no color target, call render() first")
         width, height = self._width, self._height
+        if self._frame_target != "internal":
+            # The frame the caller means is the one that went to the canvas, and the
+            # readable target never saw it: it holds whatever offscreen frame came before.
+            # So draw it where it can be read. The paint path of an attached canvas never
+            # arrives here -- ``render_to_canvas`` does not read back -- which leaves this
+            # repaint costing a frame only for a caller that asked for the pixels.
+            self._readback_repaints += 1
+            self._render(self._color_view, width, height)
         key = (
             int(self._target_generation),
             int(width),
@@ -2119,6 +2230,7 @@ class ViewerRenderer:
                 "last_background_ms": round(self._last_background_ms, 4),
                 "channel": self._channel,
                 "channel_code": self._channel_code,
+                "voxel_fallbacks": int(self._voxel_fallback_ranges),
                 "vertex_color_mode": self.vertex_color_mode(),
                 "sample_format": self._sample_format,
                 "srgb_target": bool(self._srgb_target),
@@ -2140,6 +2252,7 @@ class ViewerRenderer:
                 "gates": {
                     "readbacks": int(self._readback_submits),
                     "readback_hits": int(self._readback_hits),
+                    "readback_repaints": int(self._readback_repaints),
                     "readback_buffers": int(self._readback_buffer_creates),
                     "draw_rebuilds": int(self._draw_rebuilds),
                     "draw_rebuild_skips": int(self._draw_rebuild_skips),

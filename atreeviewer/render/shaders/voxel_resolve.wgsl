@@ -17,8 +17,8 @@
 //     @binding(3) storage   Counters    read only
 //     @binding(4) storage   u32[]       indirect arguments, read write
 //
-// Indirect argument layout, four u32 for the draw then three for the next frame's
-// dispatch sizing; the resolve only consumes the first four:
+// Indirect argument layout, the four u32 one draw_indirect reads, and the only four
+// the argument buffer holds (voxel_compute.py ARG_BYTES):
 //   [0] vertex_count   always 3, one fullscreen triangle
 //   [1] instance_count 0 when nothing was rasterized, else 1
 //   [2] first_vertex   0
@@ -29,14 +29,18 @@
 struct Screen {
     size: vec2<f32>,
     inv_size: vec2<f32>,
-    pad: vec2<f32>,
+    // Mirrors the raster module: 1 when the attachment encodes sRGB itself.
+    srgb_target: f32,
+    pad: f32,
 };
 
 struct Counters {
     voxels: u32,
     cells: u32,
-    draws: u32,
+    // The tail of the 16 byte block. There used to be a counter here that the raster
+    // incremented in the same branch as ``voxels``; see voxel_compute.wgsl.
     pad: u32,
+    pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> ScreenInfo: Screen;
@@ -63,11 +67,31 @@ fn unpack_rgba(packed: u32) -> vec4<f32> {
     );
 }
 
+/// The sRGB decode, written out here instead of prefixed in from common.wgsl: this
+/// module is the half of the backend that binds no atomics and no shading, and that
+/// separation is what keeps the indirect argument buffer out of a render pipeline,
+/// which wgpu-native rejects. A transfer function is a cheap thing to duplicate; the
+/// shading code and the atomic bindings are not.
+fn srgb_to_linear_scalar(v: f32) -> f32 {
+    if (v <= 0.04045) {
+        return v / 12.92;
+    }
+    return pow((v + 0.055) / 1.055, 2.4);
+}
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_to_linear_scalar(c.x),
+        srgb_to_linear_scalar(c.y),
+        srgb_to_linear_scalar(c.z)
+    );
+}
+
 /// One workgroup, one thread: publishes the draw arguments for the resolve from
 /// what the raster dispatch actually painted.
 @compute @workgroup_size(1)
 fn cs_finalize() {
-    let painted = Stats.draws > 0u;
+    let painted = Stats.voxels > 0u;
     Args[0] = 3u;
     Args[1] = select(0u, 1u, painted);
     Args[2] = 0u;
@@ -103,6 +127,16 @@ fn fs_resolve(input: ResolveIn) -> ResolveOut {
     // restores the exact [0, 1] value the rasterizer computed. Writing it here
     // keeps the depth buffer meaningful for whatever is drawn after this pass.
     out.depth = bitcast<f32>(0xFFFFFFFFu - packed);
-    out.color = unpack_rgba(ColorCells[idx]);
+    // The cell holds the bytes the viewer is meant to show, quantized once by the
+    // raster. An sRGB target encodes whatever it is handed, so it is handed the decoded
+    // value and the bytes that land in the frame are the bytes of the cell. Writing the
+    // cell value in directly would encode it a second time, and the quantizing that
+    // first pass did was in linear space, where eight bits show.
+    let shown = unpack_rgba(ColorCells[idx]);
+    var color = shown;
+    if (ScreenInfo.srgb_target >= 0.5) {
+        color = vec4<f32>(srgb_to_linear(shown.rgb), shown.a);
+    }
+    out.color = color;
     return out;
 }

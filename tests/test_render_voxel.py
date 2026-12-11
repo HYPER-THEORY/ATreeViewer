@@ -383,6 +383,40 @@ class VoxelComputePixelTest(unittest.TestCase):
             print("  image %s %s bytes %s" % (path, size, shape))
 
     @gpu
+    def test_a_face_parallel_to_the_image_plane_publishes_its_colour(self):
+        """The head on pose is where the hull bound is tightest, so it is gated.
+
+        ``raster_walk`` skips a pixel whose cell already holds a key nearer than the best this
+        footprint can reach. A box with a front face parallel to the image plane sits on one
+        view depth, so its pixels answer with the bound itself up to rounding -- close enough
+        that an inclusive test in the publish pass discards the voxel that owns the cell and
+        leaves the cell holding a depth with no colour. This fixture lands on the far side of
+        that rounding, so what is asserted here is that the two dispatches paint the pose the
+        hardware path paints, not that the tie was reproduced.
+        """
+        camera = camera_util.fit_view(
+            _STATE["voxels"].bounds, float(WIDTH) / float(HEIGHT),
+            direction=(0.0, 0.0, 1.0))[:3]
+        hardware, _ms = shoot(NEUTRAL_CHANNEL, "hardware", camera=camera)
+        compute, _ms = shoot(NEUTRAL_CHANNEL, "compute", camera=camera)
+        a = coverage(hardware)
+        b = coverage(compute)
+        self.assertGreater(int(a.sum()), 400, "hardware painted nothing head on")
+        lost = int(np.count_nonzero(a & ~b))
+        self.assertLessEqual(
+            lost, int(MAX_COVERAGE_RATIO * max(1, int(a.sum()))),
+            "compute lost %d of %d head on pixels: cells the claim pass won and the colour "
+            "publish left empty" % (lost, int(a.sum())),
+        )
+        mad, samples = centre_half_mad(hardware, compute, a & b)
+        self.assertLessEqual(
+            mad, MAX_CENTRE_MAD_LSB, "head on MAD %s LSB over %d pixels" % (mad, samples))
+        print(
+            "  head on face: hardware=%d compute=%d lost=%d mad=%.2f LSB"
+            % (int(a.sum()), int(b.sum()), lost, mad)
+        )
+
+    @gpu
     def test_cell_buffer_is_only_reallocated_on_resize(self):
         """Nine frames at one size, then a new size: exactly two allocations."""
         renderer = _STATE["renderer"]
@@ -435,13 +469,13 @@ class VoxelComputePixelTest(unittest.TestCase):
         self.assertEqual(visible["clusters"], 0, "a culled cluster still rasterized")
         self.assertEqual(int(coverage(pixels).sum()), 0, "the frame is not empty")
         counters = raster.read_counters()
-        self.assertEqual(counters["draws"], 0, "counters moved: %s" % counters)
+        self.assertEqual(counters["voxels"], 0, "counters moved: %s" % counters)
         self.assertEqual(counters["args"][1], 0, "the indirect draw was enabled")
         renderer.set_camera(*_STATE["camera"])
         pixels = offscreen.render_to_array(renderer)
         self.assertGreater(int(coverage(pixels).sum()), 400, "the cluster never came back")
         counters = raster.read_counters()
-        self.assertGreater(counters["draws"], 0, str(counters))
+        self.assertGreater(counters["voxels"], 0, str(counters))
         self.assertEqual(counters["args"][:1], [3], "vertex count is not the triangle")
         renderer.set_voxel_backend("hardware")
 

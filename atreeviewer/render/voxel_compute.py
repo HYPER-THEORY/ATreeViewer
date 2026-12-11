@@ -13,10 +13,15 @@ renderer already begins so voxels share the mesh depth buffer:
    a cell stores ``0xFFFFFFFF - bitcast(depth)``: nearer means larger, so an
    atomicMax wins and a freshly zeroed buffer loses to everything. That is what
    lets the per frame reset be a clear instead of an upload.
-2. one compute dispatch per visible (cluster, material range), each reusing the
-   ``DrawParams`` bind group and the material bind group the hardware path already
-   built for the same range. That reuse is the consistency guarantee: identical
-   transform, identical material, identical channel dispatch source.
+2. one compute dispatch per visible texture set claiming the depth cells, then a second
+   over the same buckets publishing the colour of whichever voxel ended up owning them.
+   Both reuse the ``DrawParams`` bind group and the material bind group the hardware
+   path already built for the same range. That reuse is the consistency guarantee:
+   identical transform, identical material, identical channel dispatch source. The two
+   halves are separate dispatches because one pixel is two locations: a colour stored
+   after this thread won the cell is not ordered against the colour stored by the thread
+   that later beats it, so a single pass can paint a pixel with the shading of a voxel
+   its own depth test rejected. See ``raster_walk`` in ``shaders/voxel_compute.wgsl``.
 3. a one thread compute pass that publishes the indirect draw arguments from the
    coverage counters, so an empty voxel pass draws zero instances without the CPU
    ever reading the GPU back.
@@ -51,7 +56,31 @@ WORKGROUP_SIZE = 64
 #: lanes, so the dispatch granularity is voxels per group, not threads. Mirrors
 #: ``VOXELS_PER_GROUP`` in ``shaders/voxel_compute.wgsl``.
 VOXELS_PER_GROUP = 8
-#: Bytes of the coverage counter block: voxels, cells, draws, pad.
+
+#: Fallback for a device that reports no workgroup limit. WebGPU's default for
+#: ``maxComputeWorkgroupsPerDimension`` is 65535, and a dispatch above it is a
+#: validation error rather than a degraded frame, so the number has to come from
+#: somewhere even when the binding hides the limit table.
+DEFAULT_MAX_WORKGROUPS = 65535
+
+
+def max_workgroups_per_dimension(device: Any) -> int:
+    """The device's one dimensional workgroup ceiling for a compute dispatch.
+
+    ``render.device`` is imported here rather than at module scope: it pulls in ``wgpu``,
+    and this module stays importable without a loader, which is what lets
+    ``channels.voxel_backends()`` answer on a machine that has none.
+    """
+    from .device import limit
+
+    value = int(limit(device, "max_compute_workgroups_per_dimension",
+                      DEFAULT_MAX_WORKGROUPS))
+    return value if value > 0 else DEFAULT_MAX_WORKGROUPS
+
+
+#: Bytes of the coverage counter block: voxels, cells and the two words that pad it
+#: out to an aligned vector. It used to be three counters, the third of which the
+#: raster incremented in the same branch as the first.
 COUNTER_BYTES = 16
 #: Bytes of the indirect argument block consumed by ``draw_indirect``.
 ARG_BYTES = 16
@@ -182,7 +211,7 @@ class VoxelJob:
 
 
 class VoxelComputeRaster:
-    """Owns the cell buffers, the three pipelines and the indirect arguments."""
+    """Owns the cell buffers, the four pipelines and the indirect arguments."""
 
     def __init__(
         self,
@@ -202,14 +231,27 @@ class VoxelComputeRaster:
         self._draw_layout = draw_layout
         self._material_layout = material_layout
         self._color_format = str(color_format)
+        #: The cell stores display space bytes, so the resolve pass has to know whether
+        #: the attachment will encode them again. Derived from the same helper the frame
+        #: uniform uses, and the resolve pipeline captures the format at creation time,
+        #: which is why a format switch rebuilds this backend instead of reusing it.
+        # Local import for the same reason as ``max_workgroups_per_dimension``: the
+        # module must stay importable without wgpu.
+        from .device import srgb_target_is_linearizing
+
+        self._srgb_target = 1 if srgb_target_is_linearizing(self._color_format) else 0
         self._depth_format = str(depth_format)
         self._width = max(1, int(width))
         self._height = max(1, int(height))
         self._allocations = 0
+        #: Voxels one dispatch can address. A bucket larger than this needs another
+        #: dispatch, because ``dispatch_workgroups`` beyond the device ceiling is a
+        #: validation error that takes the frame with it.
+        self._bucket_voxels = (
+            max_workgroups_per_dimension(device) * VOXELS_PER_GROUP)
         self._skips: List[str] = []
         self._last: Dict[str, int] = {}
         self._disposed = False
-        self._job_cache: Dict[int, VoxelJob] = {}
         #: The merged dispatch state: one bucket per texture set, plus the job list the
         #: buffers were built for. Held so the buffer identities the buckets copy from
         #: stay alive and their ids stay meaningful as a signature.
@@ -321,13 +363,17 @@ class VoxelComputeRaster:
         # same block would not need a second buffer.
         stride = ((pixels * 4) + 255) // 256 * 256
         usage = wgpu_usage("STORAGE", "COPY_DST", "COPY_SRC")
-        for name in ("cells", "colors", "counters", "args", "screen"):
-            old = self._buffers.get(name)
-            if old is not None:
-                try:
-                    old.destroy()
-                except Exception:
-                    pass
+        # Retire the old block by dropping the references, never by destroying it.
+        # ``resize`` runs while the previous frame is still queued -- the renderer calls
+        # it from inside ``_render`` on every extent change -- and a command buffer that
+        # was already submitted names these buffers and the groups built over them.
+        # Naming a destroyed buffer to the device is not a recoverable error: wgpu aborts
+        # inside ``wgpuQueueSubmit`` with a Rust panic and no Python exception (the
+        # measured ruling behind ``renderer._buffer_unusable``, contract 10.3, and the
+        # eviction rule asserted in ``tests/test_render_channels.py``). wgpu-py releases
+        # the block once nothing references it, which is the same answer
+        # ``GeometryCache`` eviction gives.
+        self._buffers.clear()
         # Two separate buffers rather than two views of one block: the depth cells
         # are an array<atomic<u32>> in the raster module and the colour cells are a
         # plain array<u32>, and wgpu rejects atomic and non atomic views of the same
@@ -357,7 +403,7 @@ class VoxelComputeRaster:
             screen, 0,
             np.array(
                 [self._width, self._height, 1.0 / self._width, 1.0 / self._height,
-                 0.0, 0.0, 0.0, 0.0], np.float32,
+                 float(self._srgb_target), 0.0, 0.0, 0.0], np.float32,
             ).tobytes(),
         )
         self._buffers = {
@@ -425,33 +471,41 @@ class VoxelComputeRaster:
         from atreeviewer.render.renderer import read_shader, read_source_file
 
         raster_source = read_shader("voxel_compute")
+        # No ASCII check here: ``read_source_file`` decodes the bytes as ASCII and raises
+        # ``ShaderSourceError`` when they are not, which is the one place contract 7.1 is
+        # enforced for the shader subtree. A second check in this module raised a plain
+        # ``ValueError`` for a condition the loader had already rejected, so a caller
+        # written against the documented error type would not have caught it.
         resolve_source = read_source_file("voxel_resolve")
-        try:
-            resolve_source.encode("ascii")
-        except UnicodeEncodeError as exc:
-            raise ValueError(
-                "voxel_resolve.wgsl is not pure ASCII at character %d" % int(exc.start)
-            ) from None
         self._raster_module = self._device.create_shader_module(
             label="atree-voxel-compute", code=raster_source,
         )
         self._resolve_module = self._device.create_shader_module(
             label="atree-voxel-resolve", code=resolve_source,
         )
+        # One layout serves both halves of the raster: the publishing pass reads exactly
+        # the state the claiming pass read, so a bucket needs one set of bind groups and
+        # the two pipelines are layout compatible by construction.
+        raster_layout = self._device.create_pipeline_layout(
+            label="atree-voxel-raster-layout",
+            bind_group_layouts=[
+                self._frame_layout,
+                self._layouts["jobs"],
+                self._material_layout,
+                self._layouts["records"],
+                self._layouts["cells"],
+                self._layouts["screen"],
+            ],
+        )
         self._raster_pipeline = self._device.create_compute_pipeline(
             label="atree-voxel-raster",
-            layout=self._device.create_pipeline_layout(
-                label="atree-voxel-raster-layout",
-                bind_group_layouts=[
-                    self._frame_layout,
-                    self._layouts["jobs"],
-                    self._material_layout,
-                    self._layouts["records"],
-                    self._layouts["cells"],
-                    self._layouts["screen"],
-                ],
-            ),
+            layout=raster_layout,
             compute={"module": self._raster_module, "entry_point": "cs_raster"},
+        )
+        self._publish_pipeline = self._device.create_compute_pipeline(
+            label="atree-voxel-publish",
+            layout=raster_layout,
+            compute={"module": self._raster_module, "entry_point": "cs_publish"},
         )
         self._finalize_pipeline = self._device.create_compute_pipeline(
             label="atree-voxel-finalize",
@@ -544,6 +598,17 @@ class VoxelComputeRaster:
         voxels = index_count // INDICES_PER_VOXEL
         if voxels <= 0:
             return None
+        if voxels > self._bucket_voxels:
+            # One range can be split across buckets by record offset, but not this way:
+            # a job is one contiguous slice bound as one storage range, and dispatching
+            # past ``maxComputeWorkgroupsPerDimension`` is a validation error that loses
+            # the frame. Refusing sends the range to the hardware pipeline, which has no
+            # such ceiling.
+            self._note(
+                "cluster %s has %d voxels, above the %d one dispatch can address"
+                % (getattr(draw, "cluster", -1), voxels, self._bucket_voxels)
+            )
+            return None
         from atreeviewer.render.geometry import VOXEL_RECORD_SIZE
 
         offset = (first_index // INDICES_PER_VOXEL) * VOXEL_RECORD_SIZE
@@ -577,9 +642,8 @@ class VoxelComputeRaster:
             node=int(getattr(draw, "node", -1)),
             cluster=int(getattr(draw, "cluster", -1)),
         )
-        # Kept in a list as well so dispose() can release groups the draws already
-        # dropped, and counted for stats().
-        self._job_cache[id(draw)] = job
+        # Only the draw holds the job. An id keyed mirror here would outlive the record
+        # it describes, and a recycled address is exactly what the cache must not trust.
         setattr(draw, "voxel_job", job)
         return job
 
@@ -600,7 +664,6 @@ class VoxelComputeRaster:
         self._buckets = []
         self._planned = []
         self._planned_key = None
-        self._job_cache.clear()
 
     def select(self, jobs: List[VoxelJob], boxes: Sequence[Any],
                planes: Optional[np.ndarray],
@@ -675,13 +738,24 @@ class VoxelComputeRaster:
                 except Exception:
                     pass
         self._buckets = []
-        order: Dict[int, Dict[str, Any]] = {}
+        # One open bucket per texture set. A set that reaches the dispatch ceiling gets
+        # a second bucket, so a big frame costs another dispatch instead of an invalid
+        # ``dispatch_workgroups`` call; ``open`` always names the bucket the next job of
+        # that set goes to, which is what makes the split reusable rather than one new
+        # bucket per job.
+        open_bucket: Dict[int, Dict[str, Any]] = {}
         for job in jobs:
             key = id(job.material_group)
-            bucket = order.get(key)
+            bucket = open_bucket.get(key)
+            # Round up to the workgroup step: the padded tail is what the dispatch
+            # actually spends, so a bucket is full when the padding crosses the ceiling.
+            if bucket is not None and (
+                bucket["voxels"] + job.voxels + VOXELS_PER_GROUP - 1
+            ) > self._bucket_voxels:
+                bucket = None
             if bucket is None:
                 bucket = {"group": job.material_group, "jobs": [], "voxels": 0}
-                order[key] = bucket
+                open_bucket[key] = bucket
                 self._buckets.append(bucket)
             bucket["jobs"].append(job)
             bucket["voxels"] += job.voxels
@@ -775,7 +849,7 @@ class VoxelComputeRaster:
         )
 
     def encode_raster(self, encoder: Any, jobs: List[VoxelJob], frame_group: Any) -> None:
-        """One dispatch per texture set. The record arrays only change with the plan.
+        """Two dispatches per texture set. The record arrays only change with the plan.
 
         ``wgpu`` charges about four microseconds for a ``dispatch_workgroups`` record
         while a bind group change costs nothing at all, so the per cluster dispatches
@@ -784,6 +858,13 @@ class VoxelComputeRaster:
         Culling stays per frame because it only rewrites the visibility array, and the
         write is skipped when the flags did not change, because a ``write_buffer`` on a
         static buffer is worth more than the dispatch it feeds.
+
+        The publishing dispatch walks the same footprints a second time, and its setup runs
+        again with them, so a voxel is shaded for the frame twice. That is the price of a
+        pixel being two locations instead of one, and what it buys is the guarantee that no
+        pixel shows the shading of a voxel that lost its own depth test. Each half pays part
+        of it back: the claim pass neither runs the per pixel side test nor stores a colour,
+        and the publish pass issues no atomic at all.
         """
         if not jobs or self._disposed:
             return
@@ -815,6 +896,17 @@ class VoxelComputeRaster:
                 self._queue.write_buffer(
                     bucket["visible_buffer"], 0, wanted,
                 )
+            pass_encoder.set_bind_group(1, bucket["groups"][0])
+            pass_encoder.set_bind_group(2, bucket["group"])
+            pass_encoder.set_bind_group(3, bucket["groups"][1])
+            pass_encoder.dispatch_workgroups(bucket["workgroups"])
+        # Every claim of the frame precedes every publish. Two buckets can reach the same
+        # pixel, and a publish interleaved between the two claims would be reading a cell
+        # the second claim was still free to take, which is the ordering the one pass
+        # design could not get. Dispatch boundaries order the writes, so the color the
+        # resolve reads now belongs by construction to the voxel whose depth it holds.
+        pass_encoder.set_pipeline(self._publish_pipeline)
+        for bucket in self._buckets:
             pass_encoder.set_bind_group(1, bucket["groups"][0])
             pass_encoder.set_bind_group(2, bucket["group"])
             pass_encoder.set_bind_group(3, bucket["groups"][1])
@@ -854,7 +946,6 @@ class VoxelComputeRaster:
             out = {
                 "voxels": int(values[0]),
                 "cells": int(values[1]),
-                "draws": int(values[2]),
                 "args": [int(v) for v in values[4:8]],
             }
             self._last = out
@@ -881,7 +972,9 @@ class VoxelComputeRaster:
             "cells": self._width * self._height,
             "cell_bytes": self._cell_stride * 2,
             "allocations": self._allocations,
-            "jobs": len(self._job_cache),
+            "jobs": len(self._planned),
+            "buckets": len(self._buckets),
+            "dispatch_voxels": self._bucket_voxels,
             "visible": dict(getattr(self, "_counts", {})),
             "last": dict(self._last),
             "notes": list(self._skips),
@@ -917,6 +1010,7 @@ class VoxelComputeRaster:
             except Exception:
                 pass
         for pipeline in (getattr(self, "_raster_pipeline", None),
+                         getattr(self, "_publish_pipeline", None),
                          getattr(self, "_finalize_pipeline", None),
                          getattr(self, "_resolve_pipeline", None)):
             try:
@@ -933,7 +1027,6 @@ class VoxelComputeRaster:
         self._buckets = []
         self._planned = []
         self._planned_key = None
-        self._job_cache.clear()
 
 
 # ---------------------------------------------------------------------------
