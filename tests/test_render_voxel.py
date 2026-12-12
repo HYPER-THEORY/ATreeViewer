@@ -224,11 +224,13 @@ def disclosure(renderer):
 
     ``stats`` describes the most recent frame, so this belongs to the call right after the
     compute ``shoot``; ``shoot`` switches the backend back to hardware without rendering.
+    A lane that reads ``None`` is a part that does not exist -- no raster, no overlay -- and
+    so never stated anything, which is a different answer from an empty lane.
     """
     stats = renderer.stats()
     notes = [text
              for group in renderer.fidelity_notes().values()
-             for text in group if "voxel" in text]
+             for text in (group if group is not None else ()) if "voxel" in text]
     return int(stats.get("voxel_fallbacks", 0)), notes
 
 
@@ -452,7 +454,9 @@ class _ReportOnlyRaster(VoxelComputeRaster):
 
     The refusal lane and the per-frame visibility block are cpu bookkeeping: they need the
     cull, not a pipeline. Building the real object would need an adapter, and this case has
-    to run on a machine where none exists.
+    to run on a machine where none exists. The list is the cpu half of
+    ``VoxelComputeRaster.__init__``; a field added there that ``select`` or ``stats`` reads
+    has to appear here too, or these cases raise ``AttributeError`` instead of reporting.
     """
 
     def __init__(self):
@@ -467,6 +471,22 @@ class _ReportOnlyRaster(VoxelComputeRaster):
         self._height = 1
         self._cell_stride = 0
         self._bucket_voxels = 1
+        # The coverage witness: ``select`` reads the plan key and the armed flag to decide
+        # whether a frame has to be sampled, and ``stats`` reports the whole block, so the
+        # cpu half of it lives here even though no buffer does.
+        self._witness = []
+        self._witness_pool = []
+        self._witness_samples = 0
+        self._witness_drops = 0
+        self._witness_stalled = 0
+        self._witness_lag = 0
+        self._witness_key = None
+        self._witness_zero = False
+        self._witness_due = False
+        self._witness_unclaimed = 0
+        self._zero_writes = 0
+        self._encoded_frames = 0
+        self._poll_token = None
         self._disposed = False
 
 
@@ -483,8 +503,13 @@ class VoxelComputeReportScopeTest(unittest.TestCase):
         self.clear = np.array([[-0.4, -0.4, 2.0], [0.4, 0.4, 2.8]], np.float32)
 
     def _job(self, voxels=8):
+        # Both rows are part of what ``select`` remembers about a plan: the plan key decides
+        # whether this frame's coverage has to be witnessed, and it folds the bytes of each
+        # row in. The dataclass default is ``None`` because a draw without a row never
+        # becomes a job, so a stand-in job carries arrays of its own.
         return voxel_compute_module.VoxelJob(
-            material_group=None, workgroups=1, voxels=voxels, node=0, cluster=0)
+            material_group=None, workgroups=1, voxels=voxels, node=0, cluster=0,
+            params_row=np.zeros(10, np.float32), material_row=np.zeros(4, np.float32))
 
     def test_a_moved_camera_adds_no_new_refusal_sentence(self):
         """The note names the backend's limit; the count of one frame lives in ``visible``.
