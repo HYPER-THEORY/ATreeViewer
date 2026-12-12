@@ -33,6 +33,9 @@ UV_FIELD_BITS = 16
 K_INVALID_INDEX = 0xFFFFFFFF
 MAX_ARRAYS = 12
 MAX_MATERIAL_NAME_BLOB = 1 << 24
+#: ``appendNormal`` packs the octahedral pair into two ``u8`` lanes (see
+#: :func:`attribute_dtype`), and CONTRACT.md section 2 records the field as always 8.
+NORMAL_BITS_STORED = 8
 
 ARRAY_NAMES = (
     "material_names",
@@ -297,11 +300,16 @@ class ContainerHeader(object):
         # packs an octahedral pair as two single bytes and a UV pair as two u16, so
         # a header that claims more bits than the field holds describes values the
         # file cannot contain. Checked here rather than left to the first decode
-        # because a stride that is merely wide enough still reads (contract 9.1).
-        if not 1 <= self.normal_bits <= OCTAHEDRAL_FIELD_BITS:
+        # because a stride that is merely wide enough still reads (contract 9.1), and
+        # because the decoder cannot discover a wrong ``normal_bits`` by itself: it
+        # divides by ``(1 << bits) - 1`` and hands back plausible unit vectors that are
+        # all wrong (10.71). CONTRACT.md 2 states the field is always 8, so the exact
+        # value is the rule rather than one number inside a range the reader likes.
+        if self.normal_bits != NORMAL_BITS_STORED:
             raise AtreeFormatError(
-                "normal_bits %d does not fit the two byte octahedral field (1..%d)"
-                % (self.normal_bits, OCTAHEDRAL_FIELD_BITS)
+                "normal_bits %d is not supported: the attribute record stores the "
+                "octahedral pair as two %d bit lanes, and shipped assets write %d"
+                % (self.normal_bits, OCTAHEDRAL_FIELD_BITS, NORMAL_BITS_STORED)
             )
         if self.uv_bits != UV_FIELD_BITS:
             raise AtreeFormatError(
@@ -697,6 +705,7 @@ __all__ = [
     "FLAG_KNOWN_BITS",
     "OCTAHEDRAL_FIELD_BITS",
     "UV_FIELD_BITS",
+    "NORMAL_BITS_STORED",
     "HEADER_DTYPE",
     "HEADER_FIELD_OFFSETS",
     "HEADER_SIZE",

@@ -131,15 +131,23 @@ def channel_label(name: str) -> str:
     return CHANNEL_LABELS.get(str(name), str(name))
 
 
+#: Diagnostic colour for "the asset did not answer", mirrored by ``MISSING_STREAM``
+#: in ``shaders/common.wgsl``. A unit direction encoded as ``n * 0.5 + 0.5`` and the
+#: dimmed rgb of the semantic vertex colour mode are both too far from it to reach, so
+#: a pixel in this colour is the channel reporting an absent or unusable stream rather
+#: than reporting a value.
+MISSING_STREAM_RGB = (255, 0, 255)
+
 #: Channels that need UV data, in UV-set order.
 #: channel names that show a uv set, in dropdown order
 UV_CHANNELS = (UV0, UV1, UV2, UV3)
 
 #: UV view constants, mirrored by ``shaders/common.wgsl`` under the same names.
-#: Decision 11 fixes the mapping to ``rgb = vec3(u, v, 0) * checker(fract(uv *
-#: UV_TILE_N))`` and the same scale for all four sets, so the tests can evaluate
-#: it per texel. Contract 9.2 freezes the spelling: ``UV_TILE_N`` and ``UV_DARK``
-#: must be the identifier on both sides of the ABI.
+#: Decision 11 fixes the mapping to ``rgb = vec3(u, v, clipped) * checker(fract(uv *
+#: UV_TILE_N))``, where ``clipped`` flags a lane that left [0, 1] because an eight bit
+#: ramp cannot show a coordinate past 1.0. The same scale is used for all four sets, so
+#: the tests can evaluate it per texel. Contract 9.2 freezes the spelling:
+#: ``UV_TILE_N`` and ``UV_DARK`` must be the identifier on both sides of the ABI.
 UV_TILE_N = 8.0
 UV_DARK = 0.35
 
@@ -314,6 +322,12 @@ def _read_params(source) -> dict:
     return out
 
 
+def _reason(exc: BaseException) -> str:
+    """One line naming why a read failed, for the note that goes with a fallback."""
+    text = str(exc).strip().replace("\n", " ")
+    return "%s: %s" % (type(exc).__name__, text[:160]) if text else type(exc).__name__
+
+
 def material_entries(table) -> list:
     """Return one plain dict per material for any table shape.
 
@@ -326,7 +340,8 @@ def material_entries(table) -> list:
     Every returned dict carries ``index``, ``name``, ``base_color_map_path``,
     ``normal_map_path``, ``alpha_clip``, ``double_sided`` (``None`` when the
     table does not resolve it), ``base_color``, ``model`` and ``params`` (the
-    shading parameters the ``Material`` record is packed from) and ``source``.
+    shading parameters the ``Material`` record is packed from), ``params_error``
+    (``None``, or why ``params`` could not be read) and ``source``.
     """
     if table is None:
         return []
@@ -340,6 +355,7 @@ def material_entries(table) -> list:
         table = [table]
     raw = None
     names = None
+    params_errors: dict = {}
     params = getattr(table, "params", None)
     if callable(params):
         # The core MaterialTable: len(table) names, params(i) their state.
@@ -351,8 +367,13 @@ def material_entries(table) -> list:
         for index in range(count):
             try:
                 raw.append(params(index))
-            except Exception:
+            except Exception as exc:
+                # The row still has to be bindable, but the reason it is not carrying the
+                # asset's numbers has to travel with it. A discarded exception here made
+                # an unreadable material answer with the neutral defaults, which is the
+                # same picture a material that legitimately declares nothing answers with.
                 raw.append(None)
+                params_errors[index] = _reason(exc)
         names = getattr(table, "names", None)
         if names is None or not hasattr(names, "__getitem__"):
             names = None
@@ -394,6 +415,9 @@ def material_entries(table) -> list:
                 "base_color": _attr(source, _COLOR_KEYS, None),
                 "model": _read_model(source),
                 "params": _read_params(source),
+                # ``None`` means the table answered for this row. A string is why it did
+                # not, and the row's shading numbers are the neutral ones below it.
+                "params_error": params_errors.get(index),
                 "source": source,
             }
         )

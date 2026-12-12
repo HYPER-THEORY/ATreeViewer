@@ -134,6 +134,34 @@ def boxes_in_frustum(boxes: np.ndarray, planes: np.ndarray) -> np.ndarray:
     return (reach + plane[:, 3]).min(axis=1) >= 0.0
 
 
+#: Index of the near plane in :func:`frustum_planes` ordering
+#: (left, right, bottom, top, near, far).
+NEAR_PLANE = 4
+
+
+def boxes_cross_near(boxes: np.ndarray, planes: np.ndarray) -> np.ndarray:
+    """Per box ``True`` when any part of it is nearer to the eye than the near plane.
+
+    The mirror of the inside test in :func:`boxes_in_frustum`: the corner that
+    *minimises* ``dot(plane.xyz, corner)`` is ``center - sign(plane.xyz) * half``, so the
+    nearest corner is ``dot(n, center) - dot(abs(n), half)``. A straddling box passes the
+    frustum test and fails this one, and it is exactly the case the rasterizer declines
+    to clip (``dist_near <= 1.0e-6`` in ``voxel_compute.wgsl``), so the hardware path
+    paints those pixels and this path does not.
+
+    Measured on the world space AABB of a whole material range, so it names the ranges
+    that contain such a voxel rather than counting the voxels: conservative, never
+    under-reported.
+    """
+    plane = np.asarray(planes, np.float32).reshape(6, 4)[NEAR_PLANE]
+    array = np.asarray(boxes, np.float32).reshape(-1, 2, 3)
+    center = (array[:, 0] + array[:, 1]) * 0.5
+    half = (array[:, 1] - array[:, 0]) * 0.5
+    normal = plane[:3]
+    nearest = center @ normal - np.abs(half) @ np.abs(normal)
+    return (nearest + float(plane[3])) < 0.0
+
+
 def _box_stack(boxes: Sequence[Any],
                valid: Optional[np.ndarray]):
     """Normalise the two shapes ``select`` accepts into one array and one mask.
@@ -232,9 +260,11 @@ class VoxelComputeRaster:
         self._material_layout = material_layout
         self._color_format = str(color_format)
         #: The cell stores display space bytes, so the resolve pass has to know whether
-        #: the attachment will encode them again. Derived from the same helper the frame
-        #: uniform uses, and the resolve pipeline captures the format at creation time,
-        #: which is why a format switch rebuilds this backend instead of reusing it.
+        #: the attachment will encode them again. An ``-srgb`` attachment re-encodes the
+        #: fragment it is given, so the resolve linearizes the display space cell; a
+        #: linear one takes it as authored. Derived from the same helper the frame
+        #: uniform uses, and the renderer disposes this backend on a format switch, so
+        #: the flag cannot go stale under a rebuilt pipeline.
         # Local import for the same reason as ``max_workgroups_per_dimension``: the
         # module must stay importable without wgpu.
         from .device import srgb_target_is_linearizing
@@ -399,13 +429,15 @@ class VoxelComputeRaster:
             label="atree-voxel-screen", size=32,
             usage=wgpu_usage("UNIFORM", "COPY_DST"),
         )
-        self._queue.write_buffer(
-            screen, 0,
-            np.array(
-                [self._width, self._height, 1.0 / self._width, 1.0 / self._height,
-                 float(self._srgb_target), 0.0, 0.0, 0.0], np.float32,
-            ).tobytes(),
+        screen_block = np.array(
+            [self._width, self._height, 1.0 / self._width, 1.0 / self._height,
+             0.0, 0.0, 0.0, 0.0], np.float32,
         )
+        # Float slot 6 is byte 24 of the block, which is where both Screen structs
+        # declare the u32 sRGB lane. Writing it as an integer keeps the flag exactly
+        # 0 or 1 instead of trusting a float comparison in the shader.
+        screen_block.view(np.uint32)[6] = np.uint32(self._srgb_target)
+        self._queue.write_buffer(screen, 0, screen_block.tobytes())
         self._buffers = {
             "cells": cells, "colors": colors, "counters": counters,
             "args": args, "screen": screen,
@@ -592,11 +624,24 @@ class VoxelComputeRaster:
             # ``wgpuQueueSubmit`` as a destroyed resource, which aborts the process with
             # a Rust panic instead of raising.  Returning ``None`` routes the range
             # through the reported fallback, the same answer a missing buffer gets.
+            self._note(
+                "cluster %s has no usable voxel record buffer, so the compute pass cannot "
+                "rasterize its %d indices"
+                % (
+                    getattr(draw, "cluster", -1),
+                    int(getattr(draw, "index_count", 0) or 0),
+                )
+            )
             return None
         index_count = int(getattr(draw, "index_count", 0) or 0)
         first_index = int(getattr(draw, "first_index", 0) or 0)
         voxels = index_count // INDICES_PER_VOXEL
         if voxels <= 0:
+            self._note(
+                "cluster %s range holds %d indices, which is fewer than one box, so the "
+                "compute pass rasterizes nothing from it"
+                % (getattr(draw, "cluster", -1), index_count)
+            )
             return None
         if voxels > self._bucket_voxels:
             # One range can be split across buckets by record offset, but not this way:
@@ -679,15 +724,35 @@ class VoxelComputeRaster:
         if planes is None:
             kept = list(jobs)
             culled = 0
+            crossing = 0
+            crossing_voxels = 0
         else:
             array, usable = _box_stack(boxes, valid)
             if array is None:
                 kept = list(jobs)
                 culled = 0
+                crossing = 0
+                crossing_voxels = 0
             else:
                 inside = boxes_in_frustum(array, planes) | ~usable
                 kept = [job for job, ok in zip(jobs, inside) if bool(ok)]
                 culled = len(jobs) - len(kept)
+                # Of the ranges that survive the cull, the ones reaching the near plane
+                # are the ones the rasterizer declines to clip. Counting them here is
+                # what makes the shader's "reported through the coverage difference"
+                # statement carry an actual number.
+                crosses = boxes_cross_near(array, planes) & inside & usable
+                crossing = int(crosses.sum())
+                crossing_voxels = 0
+                if crossing:
+                    crossing_voxels = sum(
+                        int(job.voxels) for job, ok in zip(jobs, crosses) if bool(ok)
+                    )
+                    self._note(
+                        "compute pass does not clip boxes across the near plane: %d "
+                        "ranges (%d voxels) reach it and are painted by the hardware "
+                        "path only" % (crossing, crossing_voxels)
+                    )
         # The merged buffers are built from the whole plan, never from the surviving
         # subset: a culling change is then one small visibility write instead of a
         # rebuild that copies every voxel record again.
@@ -697,6 +762,8 @@ class VoxelComputeRaster:
             "culled": culled,
             "voxels": sum(job.voxels for job in kept),
             "workgroups": sum(job.workgroups for job in kept),
+            "near_plane_ranges": crossing,
+            "near_plane_voxels": crossing_voxels,
         }
         return kept
 

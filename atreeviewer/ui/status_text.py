@@ -225,7 +225,12 @@ def image_saved(path: Any, width: Any = 0, height: Any = 0,
     if int(width or 0) > 0 and int(height or 0) > 0:
         parts.append("{0}x{1} px".format(int(width), int(height)))
     if int(bytes_written or 0) > 0:
-        parts.append("{0} KB".format(max(1, int(bytes_written) // 1024)))
+        # Bytes below one KiB, one decimal above. Flooring at ``max(1, n // 1024)`` printed a
+        # 300 byte stub and a 1500 byte image alike as "1 KB", which is the wrong direction
+        # for a number this line exists to be trusted by.
+        total = int(bytes_written)
+        parts.append("{0} B".format(total) if total < 1024
+                     else "{0:.1f} KB".format(total / 1024.0))
     return " | ".join(parts)
 
 
@@ -245,6 +250,24 @@ def image_refused(detail: Any = None) -> str:
     return one_line("{0}: {1}".format(IMAGE_FAILED, reason))
 
 
+def fidelity_summary(count: Any) -> str:
+    """The status bar tail naming how many render substitutions are in force.
+
+    ``0`` answers with the empty string: a frame drawn from no fallback needs no badge, and
+    an honest ``fidelity 0`` would read as a claim the renderer never made -- the notes are
+    a capped list, so the absence of a note is "nothing was recorded", not "nothing fell
+    back".  Any other number is printed, because a picture assembled from a placeholder is
+    the one thing this window must not display silently.
+    """
+    try:
+        total = int(count)
+    except (TypeError, ValueError):
+        total = 0
+    if total <= 0:
+        return ""
+    return "fidelity notes {0} - see log".format(total)
+
+
 def session_line(name: Optional[str] = "", nodes: Any = 0, tabs: Any = 0,
                 layout: Optional[str] = "", note: str = "") -> str:
     """The window's summary line: which asset, how much of it, how the docks are arranged.
@@ -257,7 +280,10 @@ def session_line(name: Optional[str] = "", nodes: Any = 0, tabs: Any = 0,
     the same line twice reads as a bug.
     """
     parts = [one_line(name) or NO_ASSET,
-             "nodes {0}".format(int(nodes or 0)),
+             # ``None`` and ``0`` are different facts: an asset with no nodes is empty, a
+             # session that never answered the question is unknown. Printed as one number
+             # the line claims the viewer counted something.
+             "nodes {0}".format("not reported" if nodes is None else int(nodes or 0)),
              "tabs {0}".format(int(tabs or 0)),
              "layout {0}".format(layout or "tabs")]
     extra = one_line(note)
@@ -287,4 +313,7 @@ def fallback_strings() -> Dict[str, str]:
         "image_failed": IMAGE_FAILED,
         "no_image": NO_IMAGE,
         "image_saved": IMAGE_SAVED,
+        # A produced line, not a template: the count varies per frame, and the pin is on
+        # the spelling a user reads.
+        "fidelity_notes": fidelity_summary(1),
     }

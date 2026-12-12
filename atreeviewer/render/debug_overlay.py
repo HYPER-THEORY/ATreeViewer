@@ -210,6 +210,7 @@ def grid_lines(
     out: List[float], bounds: Sequence[float], pitch: float,
     color: Sequence[float], transform: Optional[np.ndarray] = None,
     max_steps: int = GRID_MAX_STEPS_PER_AXIS,
+    thinned: Optional[List[Tuple[str, int, int]]] = None,
 ) -> int:
     """Append the voxel lattice of one cluster box at ``pitch`` spacing.
 
@@ -217,25 +218,50 @@ def grid_lines(
     grid pitch, with the line placed on both extremes of the third axis. The stride
     keeps the count under ``max_steps`` per axis, so a fine cluster still shows its
     outline instead of a solid block: the hint says "voxels live here".
+
+    ``bounds`` is the AABB of the voxel *centers* (``core.resource`` builds it with
+    ``positions_bounds`` over the centers it expands later by half an edge), so the faces
+    of the outermost cubes sit half a pitch outside it. Walking the box as given anchored
+    the first line on the center plane and drew a lattice inset from the voxels a viewer is
+    looking at; growing it by half a pitch per side puts each line on a cube face and makes
+    ``steps`` the voxel count, which is what the hint is supposed to count.
+
+    ``thinned`` collects one ``(axis, planes kept, planes total)`` per decimated axis so the
+    caller can say so: a thinned grid shows some planes and not others, and a reader counting
+    the lines against the cluster's voxel count has to be able to tell thinning from an
+    absent plane.
     """
     array = np.asarray(bounds, np.float32).reshape(2, 3)
-    lo = array[0].astype(np.float32)
-    hi = array[1].astype(np.float32)
+    half = 0.5 * float(pitch)
+    lo = array[0].astype(np.float32) - np.float32(half)
+    hi = array[1].astype(np.float32) + np.float32(half)
     span = hi - lo
     if not np.all(np.isfinite(array)) or float(pitch) <= 0.0:
         return 0
     before = len(out)
+    local: List[Tuple[str, int, int]] = []
+    budget = max(2, int(max_steps) + 1)
     for direction in range(3):
         perp = [axis for axis in range(3) if axis != direction]
         near_axis, far_axis = perp
         extent = float(span[near_axis])
         if extent <= 0.0:
             continue
-        steps = max(1, int(round(extent / float(pitch))))
-        stride = max(1, int(math.ceil(steps / float(max_steps))))
-        for index in range(0, steps + 1, stride):
-            t = min(1.0, index * float(pitch) / max(extent, 1.0e-6))
-            position = float(lo[near_axis]) + t * extent
+        # A box grown by half a pitch per side holds ``extent / pitch`` cubes and therefore
+        # that many planes plus one.
+        planes = max(2, int(round(extent / float(pitch))) + 1)
+        # Evenly spread indices that keep both end faces. A fixed stride dropped the far
+        # plane whenever the count was not a multiple of it, so the grid quietly stopped
+        # short of the cluster instead of showing the whole lattice thinned.
+        count = min(planes, budget)
+        if count >= planes:
+            picks = range(planes)
+        else:
+            picks = [int(round(step * (planes - 1) / float(count - 1)))
+                     for step in range(count)]
+            local.append(("xyz"[near_axis], count, planes))
+        for index in picks:
+            position = float(lo[near_axis]) + index * float(pitch)
             for extreme in (float(lo[far_axis]), float(hi[far_axis])):
                 p0 = lo.copy()
                 p1 = lo.copy()
@@ -251,6 +277,8 @@ def grid_lines(
                     _to_world(p1.reshape(1, 3), transform)[0],
                     color,
                 )
+    if thinned is not None:
+        thinned.extend(local)
     return (len(out) - before) // VERTEX_FLOATS
 
 
@@ -556,6 +584,7 @@ def build_scene(
             notes.append("selection_hull: %d draws have no usable box" % missed)
     if layers.get("voxel_grid_hint"):
         missing_box = 0
+        thinned: List[Tuple[str, int, int]] = []
         for draw in draws:
             if not bool(draw.voxel):
                 continue
@@ -579,10 +608,22 @@ def build_scene(
             # points through the transform itself, so it wants the local bounds; handing it
             # the world hull too multiplied the instance matrix and left the grid where the
             # cluster had been before it was placed.
-            grid_lines(lines, draw.bounds, pitch, palette["voxel_grid_hint"], draw.model)
+            grid_lines(lines, draw.bounds, pitch, palette["voxel_grid_hint"], draw.model,
+                       thinned=thinned)
         if missing_box:
             notes.append(
                 "voxel_grid_hint: %d draws have no usable box" % missing_box
+            )
+        if thinned:
+            # One line for the whole layer rather than three per cluster: the cap is a
+            # property of this hint, and the picture is still the lattice -- thinned. Naming
+            # the worst ratio is what lets a reader see that the orange planes are not all
+            # of them without drowning the note list.
+            kept, total = max((k, t) for _axis, k, t in thinned)
+            notes.append(
+                "voxel_grid_hint: %d axes drawn thinner than the lattice, worst %d of %d "
+                "planes (cap %d per axis)"
+                % (len(thinned), kept, total, int(GRID_MAX_STEPS_PER_AXIS) + 1)
             )
         # A mesh-only asset legitimately has no lattice, which the loop above stays
         # quiet about on purpose; having no draws at all is a different state and is

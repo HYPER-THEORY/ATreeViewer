@@ -272,7 +272,9 @@ which the same class proves by replacing `atreeviewer.render.device.get_device` 
 
 The empty session, from this checkout over the same transport, with nothing loaded. Verbatim except
 that the `debug_layers` map, the `view` and `proj` matrices the frame now publishes, the
-submit/readback/stats split, a few trailing keys and the png directory are elided the way the block
+submit/readback/stats split, the `renderer_notes` disclosure the frame answers with, the
+`foreground_levels` and `foreground_histogram_cap` pair that says how much of the frame the eight
+bucket histogram left out, a few trailing keys and the png directory are elided the way the block
 below elides them:
 
 ```

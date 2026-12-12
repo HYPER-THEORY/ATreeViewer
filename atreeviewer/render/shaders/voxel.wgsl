@@ -40,9 +40,10 @@ struct VoxelVertex {
 fn vs_main(in: VoxelVertex) -> Varyings {
     var out: Varyings;
     // A cluster whose lod_error is 0 was expanded into zero area boxes and will
-    // not be visible. That is a data error, reported by core decoding, and is
-    // deliberately not patched here: silently inflating voxels would hide it. The
-    // compute raster rejects the same voxel instead of flooring its extent, so an
+    // not be visible. That is a data error: core/resource.py refuses the cluster
+    // before a draw exists for it, and it is deliberately not patched here, because
+    // silently inflating voxels would hide it behind a blob of an invented volume.
+    // The compute raster rejects the same voxel instead of flooring its extent, so an
     // invisible box stays invisible in both backends.
     let world = Draw.transform * vec4<f32>(in.position.xyz, 1.0);
     out.world = world.xyz;

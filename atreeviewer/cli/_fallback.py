@@ -383,6 +383,14 @@ class FallbackResource(object):
         self.voxel_ndf = int(struct.unpack_from("<I", header, 108)[0]) != 0
         self.normal_bits = struct.unpack_from("<I", header, 124)[0]
         self.uv_bits = struct.unpack_from("<I", header, 128)[0]
+        # Same ceiling as ``core.container.Header.validate``: the octahedral pair is
+        # two u8 lanes, so a different claimed quantum decodes to plausible looking
+        # vectors that are simply the wrong numbers.
+        if int(self.normal_bits) != 8:
+            raise AtreeFormatError(
+                "normal_bits %d is not supported, shipped assets write 8"
+                % int(self.normal_bits)
+            )
         self.num_tex_coords = int(struct.unpack_from("<I", header, 132)[0])
         self.has_tangents = struct.unpack_from("<I", header, 136)[0] != 0
         self.has_vertex_colors = struct.unpack_from("<I", header, 140)[0] != 0

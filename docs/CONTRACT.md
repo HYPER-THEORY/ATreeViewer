@@ -335,7 +335,9 @@ Channel semantics that are fixed by the decisions round:
   so they stay fully visible.
 - UV channels: `r = uv.x`, `g = uv.y`, `b = 0`, multiplied by a checkerboard
   derived from `fract(uv * k)` with `k` a named constant, so overlapping and
-  stretched UV regions are visible. UV1..UV3 use the same formula.
+  stretched UV regions are visible. UV1..UV3 use the same formula. (`b = 0` holds
+  only for a coordinate inside [0, 1]; 10.71 below makes the lane a clipping flag,
+  because an eight bit ramp cannot show `u` past 1.0.)
 - `vertex_color` has a sub-mode set through `set_vertex_color_mode`: `raw` shows
   the stored RGBA as is, `semantic` treats `a` as the NDF anisotropy of the
   voxel builder and shows it separately from the color.
@@ -5417,3 +5419,94 @@ without ``--allow-offscreen`` refuses before it captures and still writes the pr
 out, so check 91 reports that refusal as ``new product keys ['dock/layout_mode', ...]`` against a scope it
 had measured at 0 keys; it is why the gate above was run on a desktop, and it is a tool defect with its own
 subject.
+
+## 10.71 A value the asset never stated is now reported as unstated
+
+**The report.**  The user asked, in two steps, for a ranked inventory of everywhere this tree
+over-processes the data or prints a number it never measured -- P0 through P3 -- and then for
+all four tiers fixed, with the work confined to `worktrees/dev2` and every other branch,
+`main` included, off limits.  The inventory was written against the merged 10.66 tree.  Four of
+its findings did not survive being read back against the code, and they are in **Not claimed**
+below rather than in the fix list, so they are not filed a third time.
+
+**What came out.**  The guessing, layer by layer.  In `core`: `Header.validate` accepted any
+`normal_bits` and `decode` masked it down to 8, so a wider octahedral code was read out of a
+two byte lane and printed as a direction; a `lod_error` that was not positive reached the voxel
+path and became a box with no edge; `HierarchyProjection._fill_voxel_space` returned silently
+when the index array was empty while nodes still claimed ranges from it, and
+`node_voxel_clusters` clipped a range that ran past the array, so a corrupt node reported only
+the levels that survived the clip.  In `render/geometry.py`, `has_color` was raised from
+`any(rgb != 0)` rather than from the presence of the stream -- and three shader rules key on
+that flag, so a part whose colour is legitimately black lost its opacity gate and became
+indistinguishable from a part with no colour.  In `common.wgsl`, a normal with no length was
+replaced by the +Z that keeps the lighting finite and then painted as an answer in
+`vertex_normal` and `world_normal`; `vertex_color` painted black for a draw with no stream; and
+`uv_view` held its blue lane at zero, which made `u = 1.0` and `u = 1.7` the same pixel.  In
+the compute voxel backend the cell packed `finalize()`'s output -- a linear value -- into eight
+bits, while the hardware backend quantised the same colour on the display grid the canvas
+attachment uses.  And every substitution the render layer had already decided to write down
+(`_material_for` handing a missing row 0, a table capped at 64 rows, a texture bound smaller
+than the file, a declined voxel range, a thinned grid hint) went into note lists that nothing
+outside the render tests read, while the UI printed a count nobody had taken as `0`.
+
+**What went in.**  Refusals first.  `NORMAL_BITS_STORED` is the one value `container.Header`
+and the CLI's own header reader accept, `decode._NORMAL_BITS_MAX` refuses a wider read instead
+of masking it, `resource` refuses a non-positive `lod_error` for a voxel cluster, and `model`
+raises on an out of range node span and on an empty index array with claims on it; all four are
+`AtreeFormatError` lines naming both sides of the comparison, and `docs/FORMAT.md` 7 lists them
+with the rest of the rejection rules.  Presence next.  `build_vertex_block` sets `has_color`
+when the geometry carries a colour array of the right length, whatever it contains, and a
+truncated array raises.  `common.wgsl` gained `MISSING_STREAM`, painted at the three points
+where an absent input used to read as a value, with `channels.MISSING_STREAM_RGB` as its Python
+mirror; `uv_view`'s blue lane is now `clipped`, and `test_render_channels.py` shows a texel at
+`u = 1.0` and one at `u = 1.7` arriving at the same red and different blue.  The compute path
+packs display space bytes and `voxel_resolve.wgsl` decodes them with its own `cell_to_linear()`,
+which duplicates the curve on purpose because that module is deliberately prefix free, and the
+`srgb_target` flag rides in the `Screen` block that `voxel_compute.py` builds.  The notes got a
+reader: `ViewerRenderer.fidelity_notes()` returns them keyed by the part that wrote them
+(`frame`, `runtime`, `material`, `voxel_compute`, `overlay`), the CLI frame reply carries them as
+`renderer_notes` -- `None` when the renderer reports nothing, never an empty dict standing for
+an empty one -- `stats` metrics carry `adapter_selection`, and `device.describe()` records the
+route itself: `backend filter`, `runtime request`, `discrete scan`, `catalog order`, `adapter
+index N override`, or `wgpu global default` when the device predates any pick, with the record
+cleared before each attempt so a failed pick cannot leave its predecessor's story behind.  The
+UI prints what it has: `_stated_int` and `_stated_float` answer `None` for a field the bundle
+omits rather than `0` and `0.0`, `_count_or_missing` renders `not reported`, an unmeasured
+representation count renders `rep ?`, the bounded unfold says how many matches stay folded, a
+saved image reports the size it wrote rather than a rounded one, and each new fidelity note
+goes to the log once and to the permanent line as a count with the tooltip holding the text.
+`debug_overlay.grid_lines` also grew the center bounds by half a pitch and spreads its picks
+evenly, so a lattice hint is drawn on cube faces and never stops short of the far plane -- and
+says so when it thins.
+
+**Evidence.**  The fifteen self test modules run 1031 cases on this tree, 7 skipped, none red;
+27 of them are new, and each is a gate on a claim in the paragraph above rather than on the code
+that implements it.  Three were checked by mutation: reverting the compute pack to
+`rgba_pack(finalize(...))` moves the sRGB ladder case from `hardware=[5] compute=[5]` to
+`hardware=[5] compute=[0]` over 5978 pixels, removing the `clipped` lane makes the uv case
+report a 255 level error in the blue lane, and painting the substituted +Z in `vertex_normal`
+brings back `[127, 127, 255]` for a normal with no length.  The sRGB finding was measured before
+it was fixed: packing on the linear grid reaches 183 of the 256 display levels, with a 13 level
+gap at the darkest end, which is where a leaf edge and a shadow live.
+
+**Not claimed.**  Four audit findings were withdrawn on inspection and the code was left alone
+for each.  `aux`'s `(0.5, 0.5, 0.0, 1)` normal placeholder does not contradict the bound
+`(128, 128, 255)`: `has_nm` stays 0 whenever a map is missing, so the placeholder texture is
+never sampled and the constant is the single deliberate no-map answer.  `node_ids =
+list(range(count))` in the bridge is not a fabrication, it is the documented contiguous node id
+model that `controller.node_ids()` uses.  Raw vertex colour is reachable from the GUI through
+`Render > vertex color`.  `controller.nodes()` has no default cap of 20 and already reports
+`count`, `shown` and `limit`.  Beyond those, three limits stand.  `MISSING_STREAM` is reachable
+by an asset whose raw vertex colour literally stores `(1, 0, 1)`, so the colour names the
+channel's answer rather than a rule about the file.  The notes are surfaced, not completed: a
+substitution nobody wrote down still reaches the frame with no line, and this ruling does not
+claim the five lanes are exhaustive.  And the committed pixel archive under `tools/pixel_baseline`
+was not re-graded here -- the shipped assets are absent from this machine and an offscreen
+capture is refused by the tool's own rule (it compares a 1280x716 grab against a 2240x1239
+archive), so the UI text changes in this section are gated by `test_ui_docks.py` and
+`test_ui_app.py` and not by a picture.
+
+**Numbering note.**  This section is 10.71, not the 10.67 the work started under: while it was
+in progress `main` took dev1's corner card ruling as 10.67, dev5's dock split as 10.68, the
+status line reading as 10.69 and the representation pick as 10.70.  Nothing here depends on
+those four, and nothing in them depends on this one.

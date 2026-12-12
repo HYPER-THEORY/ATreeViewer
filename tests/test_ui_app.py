@@ -1288,6 +1288,79 @@ class TestControllerSelection(unittest.TestCase):
 # bootstrap and teardown inside one process
 # ---------------------------------------------------------------------------
 
+class _UnstatedRowsController(object):
+    """A session whose node rows leave the LOD columns out, or fill them with noise.
+
+    The bridge's own docstring promises that what it cannot serve comes back as ``None``.
+    These are the two ways a real controller row fails to state a number: the key is absent,
+    or it holds text that is not a number.  Both have to read as "unanswered", because a
+    substituted ``0`` says the node is a leaf at full precision, which is an answer the
+    asset never gave.
+    """
+
+    rows = {
+        0: {"node": 0, "children": [1]},
+        1: {"node": 1, "mip_level": "2", "lod_error": "0.25", "children": []},
+        2: {"node": 2, "mip_level": "coarse", "lod_error": "", "children": []},
+    }
+    #: Node 2 is the one the degraded path can reach: the listing door is broken, but the
+    #: controller still knows which cluster it would draw.
+    chosen = {2: 7}
+
+    def nodes(self, limit=None):
+        return {"items": [dict(row) for row in self.rows.values()]}
+
+    def node_row(self, node):
+        return dict(self.rows.get(int(node), {}))
+
+    def summary(self):
+        return {}
+
+    def representations(self, node):
+        raise RuntimeError("this controller cannot list representations")
+
+    def chosen_cluster(self, node):
+        return self.chosen.get(int(node))
+
+
+class TestBridgeUnstatedFields(unittest.TestCase):
+
+    def setUp(self):
+        self.bridge = ControllerBridge(_UnstatedRowsController())
+
+    def test_an_unstated_number_stays_unstated(self):
+        absent = self.bridge.node_info(0)
+        self.assertIsNone(absent["mip_level"], absent)
+        self.assertIsNone(absent["lod_error"], absent)
+        unreadable = self.bridge.node_info(2)
+        self.assertIsNone(unreadable["mip_level"], unreadable)
+        self.assertIsNone(unreadable["lod_error"], unreadable)
+
+    def test_a_stated_number_still_comes_through_as_a_number(self):
+        """The refusal is about absence, not about distrusting the row."""
+        stated = self.bridge.node_info(1)
+        self.assertEqual(stated["mip_level"], 2, stated)
+        self.assertEqual(stated["lod_error"], 0.25, stated)
+
+    def test_the_representation_count_is_counted_not_assumed(self):
+        # No representation door and no chosen cluster, so the honest answer is zero --
+        # and it is zero because the list was empty, not because a default was written.
+        info = self.bridge.node_info(0)
+        self.assertEqual(info["representations"], [], info)
+        self.assertEqual(info["representation_count"], 0, info)
+        # The same field on a node the controller does have a cluster for: the row never
+        # states a count, so it is counted off the representations the bridge returned.
+        self.assertEqual(self.bridge.node_info(2)["representation_count"], 1, info)
+
+    def test_a_degraded_representation_entry_keeps_the_missing_edge_unstated(self):
+        """The badge menu reads ``lod_error`` off the entry, so an absent column stays absent."""
+        self.assertEqual(self.bridge.representations(0), [])
+        entries = self.bridge.representations(2)
+        self.assertEqual(len(entries), 1, entries)
+        self.assertEqual(entries[0]["cluster"], 7, entries)
+        self.assertIsNone(entries[0]["lod_error"], entries)
+
+
 class TestBootstrapTeardown(unittest.TestCase):
 
     def setUp(self):

@@ -1059,14 +1059,29 @@ class ViewerRenderer:
     # -- draw list ----------------------------------------------------------
 
     def _material_for(self, index: int) -> Tuple[Any, Any, bool]:
-        """Return ``(bind_group, packed_record, two_sided)`` for a material id."""
+        """Return ``(bind_group, packed_record, two_sided)`` for a material id.
+
+        An id the table does not hold is named in a note rather than passed over in
+        silence. Contract 10.12 rejected exactly this shape once already (a cluster
+        drawn entirely with material 0 while nothing said so), and the ``material_id``
+        channel keeps painting the real index, so the two channels disagree unless the
+        substitution is stated.
+        """
         entries = self._material_entries
         if index >= 0 and index < len(entries):
             entry = entries[index]
             return entry.bind_group, entry.packed, entry.two_sided
         if entries:
+            self._note(
+                "material %d is not in the bound table of %d rows: its draws are given "
+                "row 0, so the material channels and the material_id channel disagree"
+                % (int(index), len(entries))
+            )
             entry = entries[0]
             return entry.bind_group, entry.packed, entry.two_sided
+        self._note(
+            "material %d has no table at all: its draws are skipped" % int(index)
+        )
         return None, None, False
 
     def _rebuild_draws(self) -> None:
@@ -1739,15 +1754,27 @@ class ViewerRenderer:
         planes = frustum_planes_for(self._camera)
         jobs = []
         picked = []
+        wanted = 0
         for draw in self._draws:
             if not draw.voxel:
                 continue
+            wanted += 1
             job = raster.job_for(draw)
             draw.voxel_fallback = job is None
             if job is None:
                 continue
             jobs.append(job)
             picked.append(draw)
+        if wanted and not jobs:
+            # No range could even build a job, which is not the same as every range
+            # being culled. ``[]`` must still resolve, so the frame publishes "nothing
+            # is visible" rather than last frame's cells; ``None`` here hands the ranges
+            # back to the hardware pipeline, which can draw them, and says why.
+            self._note(
+                "compute pass built no job for %d voxel ranges, so this frame draws "
+                "them through the hardware pipeline" % wanted
+            )
+            return None
         # One batched box pass for the frame rather than a corner expansion per
         # cluster: the cull has to cost far less than the dispatch it protects.
         boxes, usable = world_aabbs(
@@ -1764,9 +1791,10 @@ class ViewerRenderer:
         """Record the compute passes.
 
         Returns the jobs that survived culling, or ``None`` when this frame has no
-        voxel pass at all: no voxel cluster, or no raster could be built. The
-        caller must not draw the resolve in that case, and must fall back to the
-        hardware pipeline, because the cell buffers then hold an older frame.
+        voxel pass at all: no voxel cluster, no raster could be built, or no range
+        could build a job. The caller must not draw the resolve in that case, and
+        must fall back to the hardware pipeline, because the cell buffers then hold
+        an older frame.
 
         An empty job list is a different answer from ``None`` and stays one: the
         resolve does run, publishes nothing, and every record the raster refused keeps
@@ -1789,6 +1817,12 @@ class ViewerRenderer:
             # the stats line, not to a note list that would fill up on a resize.
             self._note("voxel ranges the compute raster refused drew hardware")
             self._voxel_fallback_ranges = refused
+        if jobs is None:
+            # ``_voxel_jobs`` named the reason already: no voxel range could build a
+            # job, which is not the same claim as "the camera culled them all". The
+            # caller keeps the hardware pipeline, and nothing reads the cells this
+            # frame, so the stale contents cannot reach a pixel.
+            return None
         # Clearing and finalizing happen even with zero visible jobs. Skipping the
         # reset would leave last frame's cells in the buffer, and a fully culled
         # frame would then resolve a stale image; the zero instance indirect draw
@@ -2208,6 +2242,27 @@ class ViewerRenderer:
         return allocated, True
 
     # -- diagnostics / teardown --------------------------------------------
+
+    def fidelity_notes(self) -> Dict[str, List[str]]:
+        """Every substitution this renderer recorded, keyed by the part that made it.
+
+        ``_note``, the material table, the voxel compute pass and the overlay each keep a
+        list for a condition that still leaves a frame on screen: a draw given row 0 of a
+        table, a voxel range the compute pass declined to clip, a texture bound at a
+        fraction of its stored size, a node list cut at its ceiling.  None of them is an
+        error, and all of them are the difference between a picture of the asset and a
+        picture of a fallback, so they have to be readable in one call by the CLI reply
+        and the status panel alike.  An empty list means that part answered for itself,
+        which is a different claim from the lists never being collected.
+        """
+        notes: Dict[str, List[str]] = {
+            "frame": list(self._stats.notes),
+            "runtime": list(self._runtime_notes),
+            "material": list(self._materials.notes),
+            "voxel_compute": list(self._raster.notes) if self._raster is not None else [],
+            "overlay": list(self._overlay.notes) if self._overlay is not None else [],
+        }
+        return notes
 
     def stats(self) -> Dict[str, Any]:
         data = self._stats.as_dict()

@@ -10,7 +10,7 @@
 //
 // Binding ABI (must match atreeviewer/render/voxel_compute.py):
 //   resolve layout, group 0:
-//     @binding(0) uniform   Screen      viewport size
+//     @binding(0) uniform   Screen      viewport size and the sRGB lane below
 //     @binding(1) storage   u32[]       inverted depth cells, read only
 //     @binding(2) storage   u32[]       packed RGBA8 cells, read only
 //   finalize layout, group 0:
@@ -29,9 +29,10 @@
 struct Screen {
     size: vec2<f32>,
     inv_size: vec2<f32>,
-    // Mirrors the raster module: 1 when the attachment encodes sRGB itself.
-    srgb_target: f32,
-    pad: f32,
+    pad: vec2<f32>,
+    // Mirrors the raster module: 1 when the attachment encodes sRGB itself, at the
+    // byte offset render/voxel_compute.py writes the integer flag.
+    srgb_target: u32,
 };
 
 struct Counters {
@@ -67,24 +68,20 @@ fn unpack_rgba(packed: u32) -> vec4<f32> {
     );
 }
 
-/// The sRGB decode, written out here instead of prefixed in from common.wgsl: this
-/// module is the half of the backend that binds no atomics and no shading, and that
-/// separation is what keeps the indirect argument buffer out of a render pipeline,
-/// which wgpu-native rejects. A transfer function is a cheap thing to duplicate; the
-/// shading code and the atomic bindings are not.
-fn srgb_to_linear_scalar(v: f32) -> f32 {
-    if (v <= 0.04045) {
-        return v / 12.92;
-    }
-    return pow((v + 0.055) / 1.055, 2.4);
-}
-
-fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(
-        srgb_to_linear_scalar(c.x),
-        srgb_to_linear_scalar(c.y),
-        srgb_to_linear_scalar(c.z)
-    );
+/// The display -> linear step of common.wgsl, copied rather than prefixed in.
+///
+/// This module is the half of the backend that binds no atomics and no shading, and
+/// that separation is what keeps the indirect argument buffer out of a render
+/// pipeline, which wgpu-native rejects. A transfer function is a cheap thing to
+/// duplicate; the shading code and the atomic bindings are not. It is the same
+/// piecewise curve as ``srgb_to_linear`` in common.wgsl and must keep moving with it:
+/// an sRGB attachment re-encodes whatever this returns, so a drifted copy shifts every
+/// voxel the compute backend paints.
+fn cell_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / vec3<f32>(12.92);
+    let hi = pow(max((c + vec3<f32>(0.055)) / vec3<f32>(1.055), vec3<f32>(0.0)),
+                 vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
 }
 
 /// One workgroup, one thread: publishes the draw arguments for the resolve from
@@ -127,16 +124,15 @@ fn fs_resolve(input: ResolveIn) -> ResolveOut {
     // restores the exact [0, 1] value the rasterizer computed. Writing it here
     // keeps the depth buffer meaningful for whatever is drawn after this pass.
     out.depth = bitcast<f32>(0xFFFFFFFFu - packed);
-    // The cell holds the bytes the viewer is meant to show, quantized once by the
-    // raster. An sRGB target encodes whatever it is handed, so it is handed the decoded
-    // value and the bytes that land in the frame are the bytes of the cell. Writing the
-    // cell value in directly would encode it a second time, and the quantizing that
-    // first pass did was in linear space, where eight bits show.
-    let shown = unpack_rgba(ColorCells[idx]);
-    var color = shown;
-    if (ScreenInfo.srgb_target >= 0.5) {
-        color = vec4<f32>(srgb_to_linear(shown.rgb), shown.a);
-    }
-    out.color = color;
+    // The cell is a display space colour, quantized once by the raster, so it only
+    // becomes what the attachment expects here: an sRGB target re-encodes the fragment
+    // value, hence the same linearization step finalize() applies on the hardware path,
+    // and the bytes that land in the frame are the bytes of the cell. A linear target
+    // takes the authored value untouched. Doing it at the output rather than at the
+    // pack keeps the 8 bit cell step in the display domain, where it matches the
+    // attachment's own step instead of crushing the dark end onto a linear grid.
+    let cell = unpack_rgba(ColorCells[idx]);
+    let painted = select(cell.rgb, cell_to_linear(cell.rgb), ScreenInfo.srgb_target == 1u);
+    out.color = vec4<f32>(painted, cell.a);
     return out;
 }

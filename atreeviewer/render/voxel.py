@@ -226,11 +226,12 @@ def _center_size(geo: Any) -> Tuple[np.ndarray, float]:
     if size <= 0.0:
         size = float(getattr(geo, "lod_error", 0.0) or 0.0)
     if size <= 0.0:
-        # Defensive: a voxel cluster with no lod_error would collapse to zero
-        # area and render nothing. Derive a size from the bounds instead.
-        bounds = np.asarray(getattr(geo, "bounds", np.zeros((2, 3), np.float32)))
-        span = float(np.max(np.abs(bounds[1] - bounds[0]))) if bounds.size == 6 else 0.0
-        size = span / 64.0 if span > 0.0 else 1.0
+        # A voxel cluster without a positive edge length has no box to draw: its
+        # centers were already multiplied by that length, so every voxel sits on the
+        # same point. ``core.resource`` refuses such a cluster, and inventing a size
+        # here would turn a data error into a visible blob of the wrong volume, which
+        # is what ``shaders/voxel.wgsl`` says this path must not do.
+        size = 0.0
     return positions, size
 
 

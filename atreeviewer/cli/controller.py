@@ -53,6 +53,9 @@ BACKGROUND_TOLERANCE = 6
 
 _FALBACK_MODULE = "atreeviewer.cli._fallback"
 
+#: How many geometry notes a frame reply carries before it says how many it left out.
+GEOMETRY_NOTES_IN_REPLY = 4
+
 #: How long ``wait`` blocks for a pending ``load_async`` when given no argument.
 DEFAULT_WAIT_S = 30.0
 
@@ -2806,7 +2809,10 @@ class HeadlessController(object):
         except Exception as exc:
             raise CommandError("render failed: %s: %s" % (type(exc).__name__, self._one_line(exc)))
         submit_ms = (time.perf_counter() - submitted) * 1000.0
-        gpu_ms = float(reported) if isinstance(reported, (int, float)) else 0.0
+        # Contract 9.5: a renderer that does not time the GPU has no number, and 0.0 is a
+        # number. "the GPU took no measurable time" and "nothing was measured" have to stay
+        # apart in the reply, the same way ``readback_ms`` below already keeps them apart.
+        gpu_ms = float(reported) if isinstance(reported, (int, float)) else None
         self._renders += 1
         #: An unmeasured frame has no download and no statistics, so those two stages report
         #: ``None`` (contract 9.5: an unmeasured value is never dressed up as a zero).
@@ -2835,7 +2841,7 @@ class HeadlessController(object):
             #: states with the gradient behind them (requirement 1 plus 4.3).
             "asset": None if self.resource is None else str(self.path or ""),
             "items": len(items),
-            "gpu_ms": round(gpu_ms, 3),
+            "gpu_ms": None if gpu_ms is None else round(gpu_ms, 3),
             "ms": round(total_ms, 3),
             #: The three stages ``ms`` is made of, so a slow frame can be attributed without
             #: a second run: the submit bracket, the pixel download, the frame statistics.
@@ -2851,6 +2857,11 @@ class HeadlessController(object):
             "vertices": self._uploaded.get("vertices"),
             "indices": self._uploaded.get("indices"),
             "geometry_notes": self._uploaded.get("notes", []),
+            # The renderer records a silent substitution, a declined voxel range or a
+            # truncated table in its own note lists, and until now those lists had no
+            # reader outside tests. Contract 9.5: they are surfaced by source, so an
+            # empty list means "that part answered for itself" rather than "nobody asked".
+            "renderer_notes": self._renderer_notes(renderer),
         }
         if pixels is not None:
             payload["pixels"] = pixels
@@ -2874,6 +2885,63 @@ class HeadlessController(object):
             return str(getter())
         except Exception:
             return None
+
+    def _renderer_notes(self, renderer: Any) -> Optional[Dict[str, List[str]]]:
+        """The disclosure lists the render layer keeps, gathered for the reply.
+
+        ``ViewerRenderer`` records a material fallback, a voxel range the compute pass
+        declined, a texture it downscaled or a overlay it truncated as a *note* rather
+        than an error, because each of them still leaves a frame on screen.  That is only
+        honest while somebody reads the note, and nothing outside the render tests did.
+        Keyed by the part that wrote it so a reader can attribute the sentence; ``None``
+        when the active renderer exposes no statistics at all (contract 9.5 - an absent
+        reporter is not an empty one).
+        """
+        getter = getattr(renderer, "fidelity_notes", None)
+        if callable(getter):
+            try:
+                data = getter()
+            except Exception:
+                return None
+        else:
+            # A renderer without the dedicated reader still keeps the same lists inside
+            # its statistics. ``stats()`` builds more than this reply needs, so it is the
+            # fallback and not the path.
+            reporter = getattr(renderer, "stats", None)
+            if not callable(reporter):
+                return None
+            try:
+                data = reporter()
+            except Exception:
+                return None
+        if not isinstance(data, dict):
+            return None
+
+        def texts(*paths: str) -> List[str]:
+            """First list found under any of the dotted paths, as strings.
+
+            Both shapes the render layer answers with are accepted: ``fidelity_notes``
+            keys the lists short ("runtime"), ``stats`` carries them with their historical
+            suffix ("runtime_notes") and nests the two sub-reporters.
+            """
+            for name in paths:
+                node: Any = data
+                for key in name.split("."):
+                    if not isinstance(node, dict):
+                        node = None
+                        break
+                    node = node.get(key)
+                if isinstance(node, (list, tuple)):
+                    return [str(note) for note in node]
+            return []
+
+        return {
+            "frame": texts("frame", "notes"),
+            "runtime": texts("runtime", "runtime_notes"),
+            "material": texts("material", "material_notes"),
+            "voxel_compute": texts("voxel_compute", "voxel_compute.notes"),
+            "overlay": texts("overlay", "overlay.notes"),
+        }
 
     def _reported_voxel_backend(self, renderer: Any) -> Optional[str]:
         """Contract section 9.5: null when the runtime cannot report it."""
@@ -3254,7 +3322,16 @@ class HeadlessController(object):
         # The overlay needs its source and selection on every frame, not only when
         # the flag moved: the selection can change between two renders (10.3).
         self._apply_debug_overlay()
-        self._uploaded["notes"] = notes[:4]
+        # Contract 9.5: a reader has to be able to tell "these are all the notes" from
+        # "the reply was cut short here", so the trim says how much it dropped instead of
+        # quietly handing back four of them.
+        if len(notes) > GEOMETRY_NOTES_IN_REPLY:
+            self._uploaded["notes"] = notes[:GEOMETRY_NOTES_IN_REPLY] + [
+                "%d further geometry note(s) not shown in this reply"
+                % (len(notes) - GEOMETRY_NOTES_IN_REPLY)
+            ]
+        else:
+            self._uploaded["notes"] = list(notes)
 
     def renderer_materials(self) -> Any:
         """The material table in the shape the render layer can read.
@@ -3364,8 +3441,10 @@ class HeadlessController(object):
         foreground = rgb[mask]
         quantized = (foreground >> 4).astype(np.int64) if foreground.size else np.zeros((0, 3), np.int64)
         histogram: Dict[str, int] = {}
+        levels = 0
         if quantized.size:
             keys, counts = _unique_row_counts(quantized)
+            levels = int(keys.shape[0])
             order = np.argsort(-counts, kind="stable")[:8]
             histogram = {"%d_%d_%d" % (int(keys[i][0]), int(keys[i][1]), int(keys[i][2])): int(counts[i]) for i in order}
         return {
@@ -3376,6 +3455,11 @@ class HeadlessController(object):
             "signature": _digest(rgb.tobytes()),
             "foreground_signature": _digest(foreground.tobytes()),
             "foreground_histogram": histogram,
+            # The histogram is the eight commonest 4-bit levels, so its total is short of
+            # the truth on any frame with anti-aliased edges. Without the real count a
+            # reader sums eight buckets and reports the frame's colour variety as 8.
+            "foreground_levels": levels,
+            "foreground_histogram_cap": 8,
             "top_row_rgb": [int(v) for v in np.median(top_row, axis=0)],
             "bottom_row_rgb": [int(v) for v in np.median(bottom_row, axis=0)],
             # The camera-anchored model of the ramp, so a downstream assertion can
@@ -3648,6 +3732,9 @@ class HeadlessController(object):
             "renderer_alpha_clip": stats.get("alpha_clip"),
             "adapter": self._device_report.get("summary"),
             "gpu_backend": self._device_report.get("backend"),
+            # How the adapter was reached, not only which one answered: a fallback or
+            # catalog-order pick reads differently from a discrete GPU the runtime chose.
+            "adapter_selection": self._device_report.get("selection") or None,
             "vertex_bytes_uploaded": self._uploaded.get("vertex_bytes"),
             "index_bytes_uploaded": self._uploaded.get("index_bytes"),
             "voxel_record_bytes_uploaded": self._uploaded.get("voxel_record_bytes"),

@@ -68,7 +68,9 @@ from atreeviewer.render.geometry import (  # noqa: E402
 )
 from atreeviewer.render.materials_gpu import (  # noqa: E402
     DEFAULT_ALPHA_CLIP,
+    DEFAULT_MAX_SIZE,
     MaterialLibrary,
+    _MAX_MATERIALS_PER_TABLE,
 )
 from atreeviewer.render import renderer as renderer_module  # noqa: E402
 from atreeviewer.render.renderer import ShaderCompileError, ViewerRenderer  # noqa: E402
@@ -739,6 +741,142 @@ class RenderChannelTest(unittest.TestCase):
                 "%s differs from uv0 on identical uv data" % name,
             )
 
+    def test_a_uv_lane_beyond_the_ramp_says_so_in_blue(self):
+        """The blue lane is a clipping flag, and it only exists for uv outside 0..1.
+
+        ``uv_view`` paints ``rgb = (u, v, clipped) * checker`` into an eight bit
+        target, so ``u = 1.0`` and ``u = 1.7`` arrive as the same red. Without the
+        third lane a tiling or wrap fault past the unit square is indistinguishable
+        from a texel that sits exactly on its edge. The flag has to appear where the
+        coordinate leaves the square and stay absent where it does not, which is what
+        this case measures per texel; the stock plane of every other uv case has
+        ``clipped == 0`` throughout, so only this fixture can show it firing.
+        """
+        scale = channels.UV_TILE_N
+        dark = channels.UV_DARK
+        aspect = float(WIDTH) / float(HEIGHT)
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        tiled = _fake.uv_plane_geometry(
+            cluster=23, half_x=1.0 * aspect, half_y=1.0, uv_scale=2.0
+        )
+        item = RenderItem(
+            geo=_STATE["renderer"].geometry_cache.upload(tiled, ident),
+            node=23, cluster=23,
+        )
+        pixels = render_plane(channels.UV0, background=False, items=[item])
+        covered = pixels[..., 3] > 0
+        self.assertGreater(
+            int(np.count_nonzero(covered)), WIDTH * HEIGHT // 2, "uv0 painted almost nothing"
+        )
+        xs = np.arange(2, WIDTH - 2)
+        ys = np.arange(2, HEIGHT - 2)
+        u = 2.0 * (xs + 0.5) / float(WIDTH)
+        v = 2.0 * (1.0 - (ys + 0.5) / float(HEIGHT))
+        # One horizontal sweep is one row of the checkerboard, so the vertical
+        # position enters the parity as a constant.
+        row = HEIGHT // 2
+        got_r = pixels[row, xs, 0].astype(np.float64)
+        got_b = pixels[row, xs, 2].astype(np.float64)
+        row_parity = (
+            np.floor(u * scale).astype(np.int64)
+            + int(math.floor(v[row] * scale))
+        ) % 2
+        checker = np.where(row_parity == 0, 1.0, dark)
+        clipped = (u > 1.0) | (v[row] > 1.0) | (u < 0.0) | (v[row] < 0.0)
+        self.assertEqual(sorted(set(clipped.tolist())), [False, True],
+                         "the fixture never leaves the unit square")
+        want_r = np.minimum(255.0, 255.0 * u * checker)
+        want_b = np.where(clipped, 255.0 * checker, 0.0)
+        for label, got, want in (("red", got_r, want_r), ("blue", got_b, want_b)):
+            self.assertLessEqual(
+                int(np.max(np.abs(got - want))), 2,
+                "uv0 %s lane: max error %d px against the clipping formula"
+                % (label, int(np.max(np.abs(got - want)))),
+            )
+        # The point of the lane: two texels the red ramp cannot tell apart.
+        edge = (np.abs(u - 1.0) < 4.0 / WIDTH) & (row_parity == 0)
+        over = (np.abs(u - 1.7) < 4.0 / WIDTH) & (row_parity == 0)
+        self.assertTrue(int(edge.sum()) and int(over.sum()), "no bright texels to compare")
+        self.assertGreater(int(got_r[edge].min()), 250, got_r[edge].tolist())
+        self.assertGreater(int(got_r[over].min()), 250, got_r[over].tolist())
+        self.assertEqual(
+            int(np.count_nonzero(got_b[edge] > 1)), 0, "u = 1.0 was flagged as clipped"
+        )
+        self.assertEqual(
+            int(np.count_nonzero(got_b[over] < 250)), 0, "u = 1.7 was not flagged"
+        )
+
+    def test_an_unanswered_stream_is_painted_as_missing_not_as_a_guess(self):
+        """A diagnostic channel may not invent the value it was asked to report.
+
+        The lighting path needs a finite vector to survive, so ``shade_fragment``
+        substitutes +Z for a zero length normal; that substitution is a stand-in, not
+        a measurement, and the normal channels used to publish it as though the asset
+        had answered. ``MISSING_STREAM`` is painted instead, in the three places an
+        absent input is otherwise indistinguishable from a real one: a degenerate
+        vertex normal, the world normal derived from it, and a draw with no colour
+        stream. Each is checked against the same fixture with the stream present, so
+        the magenta cannot be what the channel always paints.
+        """
+        magenta = np.asarray(channels.MISSING_STREAM_RGB, np.int16)
+        aspect = float(WIDTH) / float(HEIGHT)
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        keep = []
+
+        def item(geo, cluster):
+            return RenderItem(
+                geo=_STATE["renderer"].geometry_cache.upload(geo, ident),
+                node=cluster, cluster=cluster,
+            )
+
+        broken = _fake.uv_plane_geometry(cluster=24, half_x=aspect, half_y=1.0)
+        broken.normals[:] = 0.0
+        keep.append(broken)
+        for name in ("vertex_normal", "world_normal"):
+            pixels = render_plane(name, background=False, items=[item(broken, 24)])
+            centre = pixels[HEIGHT // 2, WIDTH // 2, :3].astype(np.int16)
+            self.assertTrue(
+                bool(np.all(np.abs(centre - magenta) <= 1)),
+                "%s published %s for a normal with no length, which is the +Z the "
+                "lighting substitutes rather than the missing stream"
+                % (name, centre.tolist()),
+            )
+        lit = _fake.uv_plane_geometry(cluster=25, half_x=aspect, half_y=1.0)
+        keep.append(lit)
+        for name in ("vertex_normal", "world_normal"):
+            pixels = render_plane(name, background=False, items=[item(lit, 25)])
+            centre = pixels[HEIGHT // 2, WIDTH // 2, :3].astype(np.int16)
+            self.assertFalse(
+                bool(np.all(np.abs(centre - magenta) <= 1)),
+                "%s paints %s for a real normal too, so the flag says nothing"
+                % (name, centre.tolist()),
+            )
+
+        bare = _fake.cube_geometry(cluster=26, half=0.7, with_colors=False)
+        self.assertIsNone(bare.colors)
+        keep.append(bare)
+        bare_camera = camera_util.fit_view(bare.bounds, aspect)[:3]
+        pixels = render_plane(
+            "vertex_color", background=False, items=[item(bare, 26)], camera=bare_camera
+        )
+        centre = pixels[HEIGHT // 2, WIDTH // 2, :3].astype(np.int16)
+        self.assertTrue(
+            bool(np.all(np.abs(centre - magenta) <= 1)),
+            "vertex_color painted %s for a draw with no colour stream; black would "
+            "read the same as an asset that really stored (0,0,0)" % (centre.tolist(),),
+        )
+        coloured = _fake.cube_geometry(cluster=27, half=0.7)
+        keep.append(coloured)
+        pixels = render_plane(
+            "vertex_color", background=False, items=[item(coloured, 27)],
+            camera=camera_util.fit_view(coloured.bounds, aspect)[:3],
+        )
+        self.assertFalse(
+            bool(np.all(np.abs(pixels[HEIGHT // 2, WIDTH // 2, :3].astype(np.int16)
+                               - magenta) <= 1)),
+            "vertex_color paints the placeholder for coloured geometry too",
+        )
+
     def test_base_color_channel_uses_the_material_constant(self):
         """Without a base color map the channel is the material color."""
         color = (0.85, 0.55, 0.35, 1.0)
@@ -1014,6 +1152,57 @@ class RenderChannelTest(unittest.TestCase):
         # statement about shading rather than about drawing nothing.
         self.assertGreater(
             int(np.count_nonzero(frames[("plain", "vertex_normal")][..., 3] > 0)), 2000,
+        )
+
+    def test_the_missing_stream_colour_cannot_be_reached_by_an_answer(self):
+        """The placeholder is only a flag if the encodings it opposes cannot print it.
+
+        Three claims sit in the ``MISSING_STREAM`` comment: one name and one value on
+        each side of the ABI, no unit direction encoded as ``n * 0.5 + 0.5`` landing
+        within one LSB of it, and the semantic vertex colour mode kept out of it by its
+        own dimming. The first two make the colour readable in ``vertex_normal`` and
+        ``world_normal``; the third is what stops ``vertex_color`` from confusing an
+        absent stream with a present one. All three are swept here rather than trusted,
+        because a palette coincidence would otherwise be indistinguishable from a
+        report and no pixel test could tell them apart.
+        """
+        source = renderer_module.read_source_file("common")
+        match = re.search(
+            r"^const\s+MISSING_STREAM:\s*vec3<f32>\s*=\s*vec3<f32>\(([^)]*)\);",
+            source, re.MULTILINE,
+        )
+        self.assertIsNotNone(match, "common.wgsl declares no MISSING_STREAM")
+        lanes = tuple(int(round(float(v) * 255.0)) for v in match.group(1).split(","))
+        self.assertEqual(
+            lanes, tuple(channels.MISSING_STREAM_RGB),
+            "the placeholder differs between Python %s and WGSL %s"
+            % (list(channels.MISSING_STREAM_RGB), list(lanes)),
+        )
+        target = np.asarray(channels.MISSING_STREAM_RGB, np.float64)
+        steps = np.linspace(-1.0, 1.0, 61)
+        grid = np.stack(np.meshgrid(steps, steps, steps, indexing="ij"), -1).reshape(-1, 3)
+        grid = grid[np.linalg.norm(grid, axis=1) > 1e-6]
+        grid = grid / np.linalg.norm(grid, axis=1, keepdims=True)
+        encoded = np.round((grid * 0.5 + 0.5) * 255.0)
+        # Analytically the nearest unit direction is (1, -1, 1) / sqrt(3), 54 levels
+        # away in every lane; a grid that coarse would need this to be much lower.
+        self.assertGreaterEqual(
+            int(np.min(np.max(np.abs(encoded - target), axis=1))), 50,
+            "a real normal encodes within a few levels of the missing-stream colour",
+        )
+        # The semantic mode paints ``rgb * scale + (0, 0, a)``, so the blue lane can be
+        # set to whatever the target wants and only the dimmed red and green are left to
+        # argue. That makes the assertion below a best case, not a sample.
+        scale = np.asarray(channels.VERTEX_COLOR_SEMANTIC_SCALE, np.float64)
+        ramp = np.linspace(0.0, 1.0, 17)
+        rgb = np.stack(np.meshgrid(ramp, ramp, ramp, indexing="ij"), -1).reshape(-1, 3)
+        best = np.round(
+            np.stack([rgb[:, 0] * scale[0], rgb[:, 1] * scale[1], np.ones(rgb.shape[0])], 1)
+            * 255.0
+        )
+        self.assertGreaterEqual(
+            int(np.min(np.max(np.abs(best - target), axis=1))), 100,
+            "a coloured draw could print the placeholder in semantic mode",
         )
 
     def test_shared_uv_constants_match_the_shader_source(self):
@@ -1582,6 +1771,59 @@ class RenderChannelTest(unittest.TestCase):
             device_util.limit(dev, "not-a-limit", 7), 7,
             "an unknown limit must fall back to the caller default",
         )
+
+    def test_the_adapter_selection_says_how_it_was_made(self):
+        """``describe()["selection"]`` is the record of why this GPU answers.
+
+        A machine with an integrated and a discrete part can end up on either, and the
+        route decides what the numbers mean: a backend filter, the runtime's own pick,
+        a discrete scan, catalog order, or an override from the environment. The path
+        was being thrown away before, so ``stats`` showed an adapter with no story,
+        and a reader could not tell a fallback adapter from the one the tool preferred.
+        A failed pick has to leave nothing behind either, or the report keeps naming the
+        adapter from some earlier call.
+        """
+        info = device_util.describe()
+        selection = info["selection"]
+        self.assertIsInstance(selection, dict)
+        for key, value in selection.items():
+            self.assertIsInstance(key, str)
+            self.assertIsInstance(value, str)
+            self.assertTrue(key.isascii() and value.isascii(), "%s=%r" % (key, value))
+        path = selection.get("path")
+        self.assertTrue(path, "no selection path was recorded for the live adapter")
+        self.assertIn(
+            path,
+            ("runtime request", "catalog order", "discrete scan", "wgpu global default"),
+            "an undocumented selection route reached the report: %r" % path,
+        )
+        # The override is a selection like any other, and it is the only route the
+        # test can drive without depending on how many adapters this machine has.
+        previous = os.environ.get("ATREEVIEWER_ADAPTER_INDEX")
+        try:
+            os.environ["ATREEVIEWER_ADAPTER_INDEX"] = "0"
+            device_util.pick_adapter()
+            self.assertEqual(
+                device_util.describe()["selection"].get("path"),
+                "adapter index 0 override",
+                "the environment override vanished from the selection record",
+            )
+            os.environ["ATREEVIEWER_ADAPTER_INDEX"] = "99999"
+            with self.assertRaises(device_util.RenderDeviceError):
+                device_util.pick_adapter()
+            self.assertEqual(
+                device_util.describe()["selection"], {},
+                "a pick that failed left the previous adapter's story in the report",
+            )
+        finally:
+            if previous is None:
+                os.environ.pop("ATREEVIEWER_ADAPTER_INDEX", None)
+            else:
+                os.environ["ATREEVIEWER_ADAPTER_INDEX"] = previous
+        # Whatever this machine picked before the override has to be recoverable, so
+        # the case cannot leave the process reporting an empty choice for its successors.
+        device_util.pick_adapter()
+        self.assertTrue(device_util.describe()["selection"].get("path"))
 
     # -- availability table ------------------------------------------------
 
@@ -2664,6 +2906,46 @@ class MaterialReadingTest(unittest.TestCase):
         finally:
             library.dispose()
 
+    def test_the_library_notes_a_material_it_had_to_pack_from_defaults(self):
+        """The reader-side half of the same disclosure.
+
+        ``channels.material_entries`` keeps the reason; the library is what turns it into the
+        note a frame carries.  Without this half a silently defaulted material reaches the
+        picture with no trace of it anywhere in the reply, the log or the overlay.
+        """
+        class _RefusingTable:
+            names = ["/M/Bark", "/M/Leaf_Foliage_CA"]
+
+            def __len__(self):
+                return 2
+
+            def params(self, index):
+                if index == 1:
+                    raise KeyError("no parameter block stored for material 1")
+                return {"roughness": 0.4}
+
+        library = MaterialLibrary(_STATE["device"])
+        try:
+            library.sync(_RefusingTable())
+            joined = " || ".join(library.notes)
+            self.assertIn("shading parameters unreadable", joined, library.notes)
+            self.assertIn("KeyError", joined, library.notes)
+            self.assertIn("Leaf_Foliage_CA", joined, library.notes)
+            # The good row is not apologised for: the note names the material that failed.
+            self.assertEqual(
+                [line for line in library.notes if "shading parameters" in line],
+                [line for line in library.notes if "material 1" in line],
+                library.notes,
+            )
+            stats = library.stats()
+            # A cap that is not printed is a cap that will be read as "no limit", and the
+            # published number has to be the one the code actually truncates against.
+            self.assertEqual(stats["material_cap"], _MAX_MATERIALS_PER_TABLE, stats)
+            self.assertEqual(stats["max_size"], DEFAULT_MAX_SIZE, stats)
+            self.assertEqual(stats["resized_textures"], 0, stats)
+        finally:
+            library.dispose()
+
     def test_table_installed_double_sided_reaches_the_reader(self):
         """A flag set through dev1's own API must not be re-derived away."""
         from atreeviewer.core.materials import MaterialParams, MaterialTable
@@ -2698,6 +2980,36 @@ class MaterialReadingTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertIsNone(rows[0]["double_sided"], "a name was invented for the rule")
         self.assertEqual(rows[0]["alpha_clip"], 0.5)
+
+    def test_a_row_whose_parameters_cannot_be_read_carries_the_reason(self):
+        """The swallowed read is the defect; the reason travelling with it is the fix.
+
+        ``params(index)`` failing used to append ``None`` and drop the exception, so the
+        packed record went out with the neutral defaults and the frame looked exactly like
+        a material that legitimately declares no parameters.  Contract 9.5 asks the
+        unfilled slot to stay visibly unfilled, so the failure name is kept on the row.
+        """
+        class _RefusingTable:
+            names = ["/M/Bark", "/M/Leaf_Foliage_CA"]
+
+            def __len__(self):
+                return 2
+
+            def params(self, index):
+                if index == 1:
+                    raise KeyError("no parameter block stored for material 1")
+                return {"roughness": 0.4}
+
+        rows = channels.material_entries(_RefusingTable())
+        self.assertEqual(len(rows), 2, rows)
+        self.assertIsNone(rows[0]["params_error"], rows[0])
+        self.assertIn("KeyError", rows[1]["params_error"], rows[1])
+        self.assertIn("no parameter block", rows[1]["params_error"], rows[1])
+        # One line, so the note it becomes survives the status bar and the log.
+        self.assertNotIn("\n", rows[1]["params_error"], rows[1])
+        # The row is still bindable: the refusal is disclosed, not propagated, because an
+        # unreadable material still has to draw rather than take the frame down.
+        self.assertEqual(rows[1]["name"], "/M/Leaf_Foliage_CA", rows[1])
         self.assertEqual(
             channels.material_entries(None), [], "an absent table is not a material"
         )
@@ -2937,9 +3249,10 @@ class VoxelNormalByteTest(unittest.TestCase):
     def _voxel(self, byte, cluster, away_share=0, axis=(0.0, 0.0, 1.0)):
         """A voxel fixture whose colour alpha is ``byte`` on every voxel.
 
-        The rgb stays white because ``geometry`` only raises ``has_color`` when a
-        colour carries a non zero channel, and the byte rule is written to stay
-        silent for a draw that has no colours at all. ``away_share`` of the axes
+        The rgb stays white so nothing in the frame has to depend on a lit colour;
+        the byte rule itself is written to stay silent for a draw whose geometry
+        carries no colour stream at all, which ``geometry`` now decides from the
+        presence of the stream rather than from its rgb. ``away_share`` of the axes
         are negated, which is the shape a solver produces: an axis, not a direction.
         ``axis`` is the stored direction itself, because what the viewer paints from a
         lobe depends on how that lobe lies against the camera: an axis across the frame

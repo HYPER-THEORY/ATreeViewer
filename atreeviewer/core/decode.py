@@ -26,6 +26,9 @@ BRICK_FLAT_BITS = 6
 _POS_MASK = np.uint32((1 << BRICK_POSITION_BITS) - 1)
 _POS_SIGN = np.int64(1 << (BRICK_POSITION_BITS - 1))
 _NORMAL_BITS_DEFAULT = 8
+# Two u8 lanes per normal in the attribute record, so 8 is the widest quantum the
+# stored pair can carry.
+_NORMAL_BITS_MAX = 8
 
 _U16_MAX = 65535.0
 
@@ -189,8 +192,14 @@ def octahedron_decode_xy(x, y, bits=_NORMAL_BITS_DEFAULT):
     qy = _as_1d(y, np.float32)
     if qx.shape != qy.shape:
         raise AtreeFormatError("octahedral x and y must have matching shapes")
-    if bits < 1 or bits > 31:
-        raise AtreeFormatError("octahedral bit count out of range: %d" % bits)
+    if bits < 1 or bits > _NORMAL_BITS_MAX:
+        # The record stores the pair as two u8 lanes, so bits beyond 8 cannot be
+        # represented no matter what a header claims; container.Header.validate
+        # refuses such a file, and this guard keeps a direct caller from silently
+        # dividing by a quantum the data was never written in.
+        raise AtreeFormatError(
+            "octahedral bit count out of range 1..%d: %d" % (_NORMAL_BITS_MAX, bits)
+        )
     quant_max = np.float32((1 << int(bits)) - 1)
     scale = np.float32(2.0) / quant_max
 

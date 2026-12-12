@@ -161,6 +161,18 @@ def _iou(first, second):
     return 1.0 if either == 0 else both / float(either)
 
 
+def _without_grid_thinning(notes):
+    """Overlay notes minus the ``voxel_grid_hint`` plane-cap disclosure.
+
+    The hint thins its lattice to ``GRID_MAX_STEPS_PER_AXIS`` planes per axis, which is the
+    layer working as designed on any cluster bigger than that -- so the disclosure travels
+    with the layer a person switched on, and the "a healthy asset stays quiet" pins below
+    are about complaints.  The thinning note is still asserted where it belongs, in
+    :meth:`OverlayGeometryTest.test_a_thinned_grid_says_so`.
+    """
+    return [note for note in notes or () if "drawn thinner than the lattice" not in note]
+
+
 def _write_png(path, pixels):
     from PIL import Image
 
@@ -434,6 +446,53 @@ class OverlayGeometryTest(unittest.TestCase):
             self.assertEqual(changed, 1, "grid segment is not axis aligned")
         self.assertEqual(grid_lines([], _box(-1.0, 1.0), 0.0, (1, 1, 1, 1)), 0)
 
+    def test_the_grid_sits_on_the_voxel_faces_not_the_centers(self):
+        """``bounds`` is the AABB of voxel centers, so the lattice starts half a pitch out.
+
+        ``core.resource`` fills the cluster bounds from the centers and the renderer expands
+        each one by half an edge, so a plane drawn on the reported minimum crosses the middle
+        of the outermost cubes rather than bounding them.
+        """
+        pitch = 0.5
+        out = []
+        grid_lines(out, _box(-1.0, 1.0), pitch, LAYER_COLORS["voxel_grid_hint"])
+        rows = _rows(out)[:, 4:7]
+        for axis in range(3):
+            planes = sorted(set(float(value) for value in rows[:, axis]))
+            self.assertAlmostEqual(min(planes), -1.0 - 0.5 * pitch, places=5,
+                                   msg="axis %d first plane" % axis)
+            self.assertAlmostEqual(max(planes), 1.0 + 0.5 * pitch, places=5,
+                                   msg="axis %d last plane" % axis)
+            # Every coordinate is a cube face: half a pitch out from a stored center.  The
+            # stepped axis differs per line direction, so the count is not asserted here --
+            # what is asserted is that no plane lands on a center plane any more.
+            for value in planes:
+                self.assertAlmostEqual(
+                    (value + 1.0 - 0.5 * pitch) % pitch, 0.0, places=5,
+                    msg="axis %d plane %r off the lattice" % (axis, value))
+                self.assertNotAlmostEqual(
+                    (value + 1.0) % pitch, 0.0, places=5,
+                    msg="axis %d plane %r is a center plane" % (axis, value))
+        stepped = sorted(set(float(v) for v in rows[:, 0]))
+        self.assertEqual(len(stepped), 6, "x should carry six faces: %s" % stepped)
+
+    def test_a_thinned_grid_says_so(self):
+        """A cap is only honest while the picture says it is a cap."""
+        out = []
+        thinned = []
+        grid_lines(out, _box(-2.0, 2.0), 0.01, LAYER_COLORS["voxel_grid_hint"],
+                   thinned=thinned)
+        self.assertEqual(len(thinned), 3, thinned)
+        for axis, kept, total in thinned:
+            self.assertIn(axis, "xyz")
+            self.assertEqual(kept, GRID_MAX_STEPS_PER_AXIS + 1, axis)
+            self.assertGreater(total, kept, "%s reported thinning it did not do" % axis)
+        out = []
+        quiet = []
+        grid_lines(out, _box(-1.0, 1.0), 0.5, LAYER_COLORS["voxel_grid_hint"],
+                   thinned=quiet)
+        self.assertEqual(quiet, [], "a whole lattice was reported as thinned")
+
     def test_transform_moves_the_geometry(self):
         box = _box(-1.0, 1.0)
         lift = camera_util.translate([0.0, -3.0, 0.0])
@@ -563,7 +622,8 @@ class OverlayGeometryTest(unittest.TestCase):
                 "%s wrote another layer's note: %s" % (name, notes),
             )
             if name != "selection_hull":
-                self.assertEqual(notes, [], "%s complained: %s" % (name, notes))
+                self.assertEqual(_without_grid_thinning(notes), [],
+                                 "%s complained: %s" % (name, notes))
             else:
                 self.assertEqual(len(notes), 1, notes)
             if name == "mip_label":
@@ -1264,12 +1324,14 @@ class RealAssetOverlayTest(unittest.TestCase):
                 counts[name], 0, "%s painted no pixel on the real asset" % name
             )
             notes = self.renderer.stats()["overlay"]["notes"]
-            self.assertEqual(notes, [], "%s notes %s" % (name, notes))
+            self.assertEqual(_without_grid_thinning(notes), [],
+                             "%s notes %s" % (name, notes))
         for name in REAL_REQUIRED_LAYERS:
             self.assertGreater(counts[name], 0, name)
         every = self._shoot(LAYER_NAMES)
         overlay = self.renderer.stats()["overlay"]
-        self.assertEqual(overlay["notes"], [], overlay["notes"])
+        self.assertEqual(_without_grid_thinning(overlay["notes"]), [],
+                         overlay["notes"])
         self.assertGreater(overlay["glyphs"], 0, "no mip_label text on a real tree")
         self.assertGreater(overlay["line_vertices"], 0)
         self.assertGreaterEqual(overlay["rebuilt"], len(LAYER_NAMES) + 1)

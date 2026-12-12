@@ -120,6 +120,11 @@ MAX_SELECT_DEFAULT = 256
 #: Levels the tree is opened to on a fresh asset: the ruling's "default expansion two
 #: levels deep", i.e. rows at depth 0 and 1 are expanded so depth 2 is visible.
 EXPAND_DEPTH = 2
+#: How many hits a search unfolds the ancestors of. Opening every ancestor of a broad filter
+#: can open the whole tree in one keystroke, so the unfold is bounded the way the selection
+#: is -- and the bound is reported in :meth:`OutlineView.set_filter` instead of leaving the
+#: later hits folded with nothing saying why.
+FILTER_UNFOLD_LIMIT = 200
 #: Font size bounds for Ctrl+wheel.  The theme's size is the middle of the range, and the
 #: bounds keep a scrolled-off value from making :data:`COUNT_W` too narrow for its text.
 FONT_MIN_PX = 9
@@ -351,7 +356,7 @@ class HierarchyOutlineModel(QAbstractItemModel):
             node = self._node[row]
             kind = kinds[row] if row < len(kinds) and kinds[row] else None
             cluster = clusters[row] if row < len(clusters) else -1
-            own = counts[row] if row < len(counts) else 0
+            own = counts[row] if row < len(counts) else None
             parent = self._parent[row]
             if parent < 0 or parent >= rows:
                 role = "root"
@@ -366,6 +371,11 @@ class HierarchyOutlineModel(QAbstractItemModel):
                 badge = "mesh {0}".format(cluster)
             elif own:
                 badge = "{0} rep".format(own)
+            elif own is None:
+                # A reader that answers no representation column at all is not a node with
+                # no representations: "none" would be the asset's answer, and this is only
+                # the viewer's silence.
+                badge = "rep ?"
             else:
                 badge = "none"
             material = -1 if row >= len(mats) else int(mats[row])
@@ -377,9 +387,9 @@ class HierarchyOutlineModel(QAbstractItemModel):
                 if row < len(mat_counts) and int(mat_counts[row]) > 1:
                     extra = "+{0}".format(int(mat_counts[row]) - 1)
                 tag = "M{0}{1} {2}".format(material, extra, label).strip()
-            tri = tris[row] if row < len(tris) else 0
-            deep = deep_tris[row] if row < len(deep_tris) else 0
-            brick = vox[row] if row < len(vox) else 0
+            tri = tris[row] if row < len(tris) else None
+            deep = deep_tris[row] if row < len(deep_tris) else None
+            brick = vox[row] if row < len(vox) else None
             detail = "n{0}".format(self._size[row])
             lo = lows[row] if row < len(lows) else []
             hi = highs[row] if row < len(highs) else []
@@ -390,13 +400,19 @@ class HierarchyOutlineModel(QAbstractItemModel):
                     self._node[self._parent[row]] if 0 <= self._parent[row] < rows else "-",
                     len(self._all_children[row]), self._size[row]),
                 "representation {0}  cluster {1}  {2} owned".format(
-                    kind or "unknown", cluster, own),
+                    kind or "unknown", cluster, _count_or_missing(own)),
                 "material {0}{1}".format(
                     names[material] if 0 <= material < len(names) else "not reported",
                     "  ({0} ranges)".format(mat_counts[row])
                     if row < len(mat_counts) and mat_counts[row] > 1 else ""),
+                # ``triangles_subtree`` is an optional column of the projection, so a plain
+                # reader prints this line for every row.  A zero there would say the node
+                # covers no geometry, which is a claim about the asset the viewer has no
+                # right to make.  The old ``deep or tri`` also hid it, and turned a real
+                # subtree count into the own count whenever the two happened to differ.
                 "triangles {0} own, {1} in subtree  voxels {2} own".format(
-                    tri, deep or tri, brick),
+                    _count_or_missing(tri), _count_or_missing(deep),
+                    _count_or_missing(brick)),
                 "bounds {0} .. {1}".format(_vector(lo), _vector(hi)),
             ]
             self._name.append(name)
@@ -941,6 +957,17 @@ def _vector(value: Any) -> str:
     return "({0:.3f}, {1:.3f}, {2:.3f})".format(parts[0], parts[1], parts[2])
 
 
+def _count_or_missing(value: Optional[int]) -> str:
+    """A count the bundle does not carry prints as such, never as a zero.
+
+    Several columns of the hierarchy bundle are optional: an older reader answers with the
+    attribute missing, the facade gives back an empty list, and every row would then fall
+    through to the padding.  ``0`` is a real measurement that says "this node covers nothing",
+    which is a different statement from "nobody measured it".
+    """
+    return "not reported" if value is None else str(int(value))
+
+
 def _material_tail(name: str) -> str:
     """The part of a material slot name that tells two slots apart, within the budget."""
     text = str(name or "")
@@ -1480,7 +1507,7 @@ class HierarchyOutline(QTreeView):
             # A search that leaves its own results folded is a search you cannot read.
             for row in matches:
                 self._open_nodes.add(self._model.node_at(row))
-            for row in matches[:200]:
+            for row in matches[:FILTER_UNFOLD_LIMIT]:
                 for ancestor in self._model.ancestors(row):
                     self._open_nodes.add(self._model.node_at(ancestor))
         self._apply_expansion()
@@ -1498,6 +1525,18 @@ class HierarchyOutline(QTreeView):
                 self.scrollTo(index, QTreeView.PositionAtCenter)
         stats = self._model.stats()
         stats["matches"] = len(matches)
+        if len(matches) > FILTER_UNFOLD_LIMIT:
+            # The hits past the bound are matched and reachable with Locate, they are just
+            # still folded -- which a reader has to be told, or the panel looks like it lost
+            # part of the search.
+            stats["unfold_limit"] = FILTER_UNFOLD_LIMIT
+            stats["unfolded"] = FILTER_UNFOLD_LIMIT
+            stats["folded_matches"] = len(matches) - FILTER_UNFOLD_LIMIT
+            before = str(stats.get("note") or "").strip()
+            shortfall = ("ancestors unfolded for the first %d of %d matches, %d stay folded"
+                         % (FILTER_UNFOLD_LIMIT, len(matches),
+                            len(matches) - FILTER_UNFOLD_LIMIT))
+            stats["note"] = "%s; %s" % (before, shortfall) if before else shortfall
         return stats
 
     def locate_next(self, backward: bool = False, fly: bool = True) -> int:

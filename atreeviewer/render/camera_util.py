@@ -145,6 +145,14 @@ def fit_view(
     ``direction`` is the camera offset direction relative to the bounds center,
     normalized on input. ``margin`` leaves headroom so a mesh exactly on the
     bounds edge is still fully visible.
+
+    ``margin`` is not ``core.camera.FIT_MARGIN`` and the two distances are not meant to
+    agree. This one solves the frustum: ``radius / sin(half_fov)`` for the tighter of the
+    vertical and horizontal cone, times the headroom, which lands near 1.36 box diagonals
+    at the shipped 50 degree field. ``FIT_MARGIN`` (1.7) is the orbit camera's fixed
+    multiple of the diagonal, and CONTRACT.md section 10 rules that ``OrbitCamera.fit`` owns
+    the landing pose -- which is why a flight can land at a different distance than this
+    function frames at, by ruling rather than by drift.
     """
     center, radius = bounds_center_radius(bounds)
     direction_v = np.asarray(direction, np.float32).reshape(3)

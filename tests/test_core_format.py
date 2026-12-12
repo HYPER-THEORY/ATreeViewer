@@ -3785,6 +3785,38 @@ class ContainerHeaderMagicTest(unittest.TestCase):
             self.assertIn(repr(bad), text)
             self.assertTrue(all(ord(ch) <= 127 for ch in text), text)
 
+    def test_a_normal_bit_count_the_record_cannot_store_is_refused(self):
+        # type: () -> None
+        """A header claiming a wider octahedral quantum must not reach the decoder.
+
+        ``appendNormal`` writes the pair as two u8 lanes (``attribute_dtype`` builds the
+        field as ``(u1, (2,))``), so ``bits`` above 8 describes a grid the bytes cannot
+        hold.  The decoder cannot discover this on its own: it divides by
+        ``max((1 << bits) - 1), 1)`` and returns normalized vectors that look fine.
+        Measured on asset D with ``normal_bits = 16``, every one of the decoded normals
+        lands in the far hemisphere, which is the shape this guard exists to prevent.
+        """
+        raw = bytearray((ASSETS / FILES["D"]).read_bytes())
+        self.assertEqual(int.from_bytes(bytes(raw[124:128]), "little"), 8)
+        for bad in (0, 9, 16, 32):
+            patched = bytearray(raw)
+            patched[124:128] = int(bad).to_bytes(4, "little")
+            with self.assertRaises(AtreeFormatError) as caught:
+                C.parse_header(bytes(patched))
+            text = str(caught.exception)
+            self.assertIn("normal_bits %d is not supported" % bad, text)
+            self.assertTrue(all(ord(ch) <= 127 for ch in text), text)
+
+    def test_the_octahedral_decoder_refuses_a_bit_count_above_the_storage(self):
+        # type: () -> None
+        """Second line of defence: the decode primitive itself, not only the header."""
+        for bad in (0, 9, 16, 32):
+            with self.assertRaises(AtreeFormatError) as caught:
+                D.octahedron_decode_xy([1], [2], bad)
+            self.assertIn("octahedral bit count out of range", str(caught.exception))
+        # 8 is the shipped width and stays accepted.
+        self.assertEqual(D.octahedron_decode_xy([0], [128], 8).shape, (1, 3))
+
 
 class DepsTest(unittest.TestCase):
     def test_assets_dir_is_discovered_not_hardcoded(self):

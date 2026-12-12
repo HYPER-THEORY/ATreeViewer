@@ -974,6 +974,20 @@ def _bundle_from_projection(projection: Any, resource: Any) -> Optional[Dict[str
     bundle["depth"] = [int(v) for v in depth[:rows]] + [0] * max(0, rows - len(depth))
     bundle["leaf"] = [bool(v) for v in leaf[:rows]] + [True] * max(0, rows - len(leaf))
     bundle["subtree_size"] = [int(v) for v in subtree_size[:rows]] + [1] * max(0, rows - len(subtree_size))
+    # The three columns above are padded because the outline indexes one value per row and
+    # would otherwise misalign every badge. Padding is a shape requirement, not an answer:
+    # depth 0 says "root", leaf True says "no children", subtree_size 1 says "one node per
+    # subtree", and all three are wrong for a reader that simply did not fill the column.
+    # So the shortfall is named, the way ``rep_cluster`` answers -1 for the same silence.
+    short = [name for name, column in (("depth", depth), ("leaf", leaf),
+                                       ("subtree_size", subtree_size))
+             if len(column) < rows]
+    if short:
+        shortfall = "%d of %d rows padded: the projection answered no %s column" % (
+            max(rows - len(depth), rows - len(leaf), rows - len(subtree_size)),
+            rows, ", ".join(short))
+        before = str(bundle.get("note") or "").strip()
+        bundle["note"] = "%s; %s" % (before, shortfall) if before else shortfall
     kids: List[List[int]] = []
     for row in range(rows):
         start = int(indptr[row])
@@ -1640,6 +1654,26 @@ def _as_float(value: Any, default: float = 0.0) -> float:
         return float(value)
     except (TypeError, ValueError):
         return float(default)
+
+
+def _stated_int(value: Any) -> Optional[int]:
+    """``int(value)``, or ``None`` when nothing was stated.
+
+    The counterpart of :func:`_as_int` for a number that has a meaning at zero: a
+    substituted ``0`` and an asset's ``0`` have to stay apart, so the answer to "unreadable"
+    is the same ``None`` every other unreadable field gets.
+    """
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _stated_float(value: Any) -> Optional[float]:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _positive(value: Any) -> Optional[int]:
@@ -2614,18 +2648,25 @@ class ControllerBridge(object):
         children = _child_ids(row)
         if not self._rows:
             self._ensure_rows()
+        # The bridge's own rule is that what it cannot serve comes back as ``None``, so a
+        # column the controller left unstated stays unstated here.  A ``0`` would be a
+        # claim: mip level zero says "leaf", lod error zero says "this node draws at full
+        # precision", a representation count zero says "nothing to draw" -- each a wrong
+        # answer to a question the asset never got asked.
+        reps = self.representations(index)
+        stated = first_of(row, ("representation_count",), None)
         return {
             "id": index,
             "parent": self._parents.get(index),
             "children": children,
             "is_leaf": bool(first_of(row, ("leaf", "is_leaf"), not children)),
-            "mip_level": _as_int(row.get("mip_level"), 0),
-            "lod_error": _as_float(row.get("lod_error"), 0.0),
+            "mip_level": _stated_int(row.get("mip_level")),
+            "lod_error": _stated_float(row.get("lod_error")),
             "instance": _positive(row.get("instance")),
             "part": _positive(first_of(row, ("mesh_cluster", "part"), None)),
-            "representation_count": _as_int(
-                first_of(row, ("representations", "representation_count"), 0), 0),
-            "representations": [],
+            "representation_count": (
+                _stated_int(stated) if stated is not None else len(reps)),
+            "representations": reps,
         }
 
     def bounds(self) -> Optional[Tuple[Sequence[float], Sequence[float]]]:
@@ -2672,7 +2713,7 @@ class ControllerBridge(object):
             "kind": kind,
             "index": 0,
             "label": "node {0} {1} cluster {2}".format(node, kind, cluster),
-            "lod_error": _as_float(row.get("lod_error"), 0.0),
+            "lod_error": _stated_float(row.get("lod_error")),
             "selected": True,
             "from_controller_choice": True,
         }]

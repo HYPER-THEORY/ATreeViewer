@@ -272,6 +272,9 @@ class MaterialLibrary:
         self._cache: Dict[Tuple[str, int], TextureHandle] = {}
         self._groups: Dict[int, MaterialEntry] = {}
         self._notes: List[str] = []
+        #: Map path to ``(file size, bound size)`` for every texture the upload cap
+        #: resized. Reported through ``notes`` and ``stats``; see ``texture``.
+        self._resized: Dict[str, Tuple[Tuple[int, int], Tuple[int, int]]] = {}
         self._stats = {"decodes": 0, "texture_bytes": 0, "cache_hits": 0}
         #: Bumped whenever the texture cache loses entries a resolved table points
         #: at, so the sync gate below re builds instead of keeping bind groups over
@@ -489,6 +492,12 @@ class MaterialLibrary:
         self._cache[key] = handle
         self._stats["decodes"] += 1
         self._stats["texture_bytes"] += uploaded
+        if tuple(original) != (width, height):
+            # The bound texel is the BOX mean of a block of stored texels, and the
+            # sampler then magnifies it. Naming the pair is the difference between a
+            # memory decision the user can inspect and a texture that quietly stopped
+            # being the one in the file.
+            self._resized[str(path)] = (tuple(original), (width, height))
         return handle
 
     def _write_rgba(self, texture: Any, pixels: np.ndarray, level: int) -> None:
@@ -562,6 +571,20 @@ class MaterialLibrary:
         rows: List[_MaterialRow] = []
         notes: List[str] = []
         undetermined = 0
+        if len(materials) > _MAX_MATERIALS_PER_TABLE:
+            # The parameter buffer holds exactly this many records, so the tail of a
+            # longer table cannot be bound at all. Naming it here is the difference
+            # between a capped render and a render that quietly redraws the first row:
+            # draws past the cap fall through ``Renderer._material_for`` and say so too.
+            notes.append(
+                "material table holds %d rows, the bound table carries %d: the last %d "
+                "are not on the GPU and their draws use row 0"
+                % (
+                    len(materials),
+                    _MAX_MATERIALS_PER_TABLE,
+                    len(materials) - _MAX_MATERIALS_PER_TABLE,
+                )
+            )
         for record in materials[:_MAX_MATERIALS_PER_TABLE]:
             index = int(record["index"])
             name = str(record["name"])
@@ -585,6 +608,14 @@ class MaterialLibrary:
             model = str(record.get("model") or "standard")
             raw_params = record.get("params") or {}
             params = dict(raw_params) if isinstance(raw_params, dict) else {}
+            if record.get("params_error"):
+                # The shading parameters are the packed defaults, not the asset's. Without
+                # this line the frame is indistinguishable from one whose material really
+                # declares nothing.
+                notes.append(
+                    "material %d (%s): shading parameters unreadable, the packed defaults "
+                    "are used (%s)" % (index, name, record["params_error"])
+                )
 
             bc_handle = self._placeholder_bc
             nm_handle = self._placeholder_nm
@@ -861,7 +892,22 @@ class MaterialLibrary:
 
     @property
     def notes(self) -> List[str]:
-        return list(self._notes)
+        notes = list(self._notes)
+        for path in sorted(self._resized):
+            stored, bound = self._resized[path]
+            notes.append(
+                "texture %s is %dx%d in the file and bound as %dx%d: every texel on "
+                "screen is the mean of a stored block (upload cap %d, 0 means no cap)"
+                % (
+                    os.path.basename(path),
+                    stored[0],
+                    stored[1],
+                    bound[0],
+                    bound[1],
+                    self._max_size,
+                )
+            )
+        return notes
 
     @property
     def entries(self) -> List[MaterialEntry]:
@@ -909,6 +955,8 @@ class MaterialLibrary:
             "materials": len(self._groups),
             "cached_textures": len(self._cache),
             "max_size": self._max_size,
+            "resized_textures": len(self._resized),
+            "material_cap": _MAX_MATERIALS_PER_TABLE,
             "mips": self._mips,
             # Contract 9.5 evidence: how many rows answered for themselves and what
             # the fallback says for the rest.
