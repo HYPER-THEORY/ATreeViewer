@@ -3573,11 +3573,21 @@ class HierarchyProjectionAssetTest(unittest.TestCase):
         Fifty hits is more than any Outliner rebuild loop needs, and it has to stay
         cheaper than the single build it avoids. The identity of the cached object is
         pinned by ``test_geometry_cache_and_projection_are_independent``.
+
+        The build side is the resource's own first read. It used to be a separately
+        constructed projection, which does not fill ``res``'s cache, so the loop that was
+        meant to price 50 reads priced one build plus 49 reads instead: measured on this
+        box, 0.86 ms of "hits" against 0.93 ms of "build", a verdict that flipped with any
+        scheduler preemption and that CONTRACT.md 10.8 cannot honour as a budget for the
+        reason this file gives two tests below for the tier table -- a sample this close to
+        the timer resolution is not a claim. Read the cache's own way, the same assertion
+        sits ~270x inside its bound (0.9 ms of build against 3 us of reads), so it still fails the
+        regression it exists to catch and stops failing the machine it ran on.
         """
         res = loaded("A")
         res.invalidate_hierarchy_projection()
         start = time.perf_counter()
-        HierarchyProjection(res.nodes, res.clusters, res.voxel_cluster_indices)
+        res.hierarchy_projection()
         batch = time.perf_counter() - start
         start = time.perf_counter()
         for _ in range(50):
