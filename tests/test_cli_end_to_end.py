@@ -4797,6 +4797,80 @@ class LoadWitnessTest(unittest.TestCase):
         self.assertIn("41.05 s wall", reported.getvalue(), reported.getvalue())
 
 
+#: Contract 10.8 bills this group for child processes, and the two launches whose claim is
+#: about *what the child reported* -- not about how long the parent waited -- are started
+#: here and joined by their own case.  Measured on this box, the three GUI children back to
+#: back cost 6.1 s of the tier's wall and the same three started together cost 2.25 s,
+#: because the floor of one child is interpreter + Qt + a cold device rather than the CPU
+#: the parent is already using.  ``test_exit_after_bounds_the_live_shell`` stays synchronous
+#: on purpose: its assertion reads the launch's own stopwatch, so a child joined late would
+#: be measured against the suite instead of against the switch.  A launch that cannot start
+#: is never registered, which leaves its case to launch it the slow way and report the same
+#: error.  What this overlaps is the wait, never a claim.
+_GUI_FIRED: dict = {}
+
+
+def _fire_gui(name: str, argv, env=None, script=None) -> None:
+    """Start one GUI child now so its cold start overlaps the suite rather than its case."""
+    if name in _GUI_FIRED:
+        return
+    cmd = [harness.python_exe()] + ([script] if script else ["-m", "atreeviewer"]) + list(argv)
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=harness.REPO_ROOT,
+            env=harness.child_env(env),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError:  # pragma: no cover - the case launches it and reports the failure
+        return
+    _GUI_FIRED[name] = {"proc": proc, "started": time.perf_counter(), "cmd": cmd}
+    atexit.register(_reap_gui_children)
+
+
+def _reap_gui_children() -> None:
+    """A fired child nobody joined may not outlive the run."""
+    for name in list(_GUI_FIRED):
+        entry = _GUI_FIRED.pop(name)
+        proc = entry["proc"]
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            proc.communicate(timeout=2.0)
+        except Exception:  # pragma: no cover - a dead child whose pipe will not close
+            pass
+
+
+def setUpModule() -> None:
+    """Warm the two overlappable launches before the suite has spent a case on them."""
+    _value, stopped = harness.resolve_member("atreeviewer.app", "main")
+    if stopped is None:
+        _fire_gui(
+            "present_shell",
+            ["--load", synthetic()],
+            env={"ATREEVIEWER_GUI_EXIT_AFTER_MS": "400"},
+        )
+    if not SKIP_ASSETS and harness.has_asset("D"):
+        driver = os.path.join(harness.cache_dir("drivers"), "gui_smoke_driver.py")
+        with io.open(driver, "w", encoding="utf-8") as handle:
+            handle.write(GUI_SMOKE_DRIVER)
+        _fire_gui(
+            "offscreen",
+            [harness.REPO_ROOT, harness.asset_file("D"), synthetic(),
+             str(GuiLinkageTest.GUI_LOAD_WAIT_MS)],
+            script=driver,
+        )
+
+
+def tearDownModule() -> None:
+    """Nothing a case never reached may keep running behind the next suite."""
+    _reap_gui_children()
+
+
 class GuiLinkageTest(unittest.TestCase):
     """The GUI entry points and the live offscreen window.
 
@@ -4821,6 +4895,32 @@ class GuiLinkageTest(unittest.TestCase):
         cls.driver = os.path.join(harness.cache_dir("drivers"), "gui_smoke_driver.py")
         with open(cls.driver, "w", encoding="utf-8") as handle:
             handle.write(GUI_SMOKE_DRIVER)
+
+    def _join_fired(self, name: str):
+        """The finished result of a launch :func:`_fire_gui` started earlier, or ``None``.
+
+        The 15 s ceiling of contract 10.7 is charged to the launch rather than to the join,
+        so a child that hangs is still cut short by this harness.  ``elapsed_s`` is the
+        lifetime the parent watched, which every case that reads it uses as a ceiling; the
+        one case that needs it as a floor keeps its own synchronous launch.
+        """
+        entry = _GUI_FIRED.pop(name, None)
+        if entry is None:
+            return None
+        proc = entry["proc"]
+        remaining = max(0.05, self.GUI_TIMEOUT_S - (time.perf_counter() - entry["started"]))
+        try:
+            out, err = proc.communicate(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, err = proc.communicate()
+            raise self.failureException(
+                "the GUI child fired at set-up (%s) did not return within %.1f s (contract 10.7): "
+                "stdout=%r stderr=%r" % (name, self.GUI_TIMEOUT_S, (out or "")[-400:], (err or "")[-400:])
+            )
+        finished = subprocess.CompletedProcess(entry["cmd"], proc.returncode, out, err)
+        finished.elapsed_s = round(time.perf_counter() - entry["started"], 3)
+        return finished
 
     def _module(self, argv, env=None, cwd=None, timeout=None):
         """Run ``python -m atreeviewer`` under a bounded timeout (contract 10.7).
@@ -5055,7 +5155,7 @@ class GuiLinkageTest(unittest.TestCase):
         _value, stopped = harness.resolve_member("atreeviewer.app", "main")
         if stopped is not None:
             harness.skip_blocked("dev3", "9.6", "atreeviewer.app.%s is not in this tree, so there is no shell to start" % stopped)
-        proc = self._module(
+        proc = self._join_fired("present_shell") or self._module(
             ["--load", synthetic()],
             env={"ATREEVIEWER_GUI_EXIT_AFTER_MS": "400"},
         )
@@ -5070,7 +5170,7 @@ class GuiLinkageTest(unittest.TestCase):
             raise unittest.SkipTest("assets/yoshino_cherry_01 is not present in this checkout")
         asset = harness.asset_file("D")
         other = synthetic()
-        proc = subprocess.run(
+        proc = self._join_fired("offscreen") or subprocess.run(
             [harness.python_exe(), self.driver, harness.REPO_ROOT, asset, other, str(self.GUI_LOAD_WAIT_MS)],
             cwd=harness.REPO_ROOT,
             env=harness.child_env(),

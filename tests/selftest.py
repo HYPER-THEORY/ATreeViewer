@@ -56,6 +56,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 import time
 import traceback
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -826,6 +827,114 @@ def _demo_map() -> str:
     return path.replace("\\", "/")
 
 
+#: The demo child is one cold process: 1.79 s measured on this box, of which the first
+#: ``render`` alone is 1.15 s of device initialisation the parent is not doing.  Started here
+#: it runs while the suites run and ``step_demo`` joins the finished conversation, so what the
+#: tier pays at the end is the reply read rather than the wait.  Overlapped, never weakened:
+#: the same lines go to the same child and every assertion below reads the replies it read
+#: before (CONTRACT.md 10.8 bills the child process, not the claim; 10.30 forbids turning a
+#: step into a conditional skip, so a child that was started and cannot be joined is a FAIL).
+_DEMO_SESSION: Dict[str, Any] = {}
+_DEMO_LINES: Optional[Tuple[Optional[List[str]], Optional[str]]] = None
+
+
+def _demo_lines(paths: Dict[str, str]):
+    """``(lines, reason, fields)`` for the documented session.
+
+    ``lines`` is ``None`` when the fixtures cannot be built, and ``reason`` then says why.
+
+    Memoised because both the fire and the join need the same lines, and the base colour map
+    is written into a fresh cache name every time it is built -- two calls would build two
+    sessions and the join would find neither.
+    """
+    global _DEMO_LINES
+    if _DEMO_LINES is not None:
+        return _DEMO_LINES
+    _DEMO_LINES = _build_demo_lines(paths)
+    return _DEMO_LINES
+
+
+def _build_demo_lines(paths: Dict[str, str]):
+    """One build of the session lines and the fixtures they name."""
+    asset = paths.get("default_lz4") or next(iter(paths.values()), "")
+    if not asset or not os.path.isfile(asset):
+        return None, "no synthetic asset to load", {}
+    png = harness.unique_path("demo.png", "png").replace("\\", "/")
+    normal = harness.unique_path("demo_normal.png", "png").replace("\\", "/")
+    base = harness.unique_path("demo_base.png", "png").replace("\\", "/")
+    try:
+        map_path = _demo_map()
+    except Exception as exc:
+        return None, "no base colour map for the material channel: %s" % exc, {}
+    fields = {
+        "asset": asset.replace("\\", "/"),
+        "png": png,
+        "png_normal": normal,
+        "png_base": base,
+        "map": map_path,
+    }
+    return [line.format(**fields) for line in DEMO_LINES + DEMO_PIXEL_LINES] + ["quit"], None, fields
+
+
+def _start_demo_session(lines: Sequence[str]) -> None:
+    """Run the demo conversation on a worker thread so its cold start overlaps the suites."""
+    if _DEMO_SESSION or not lines:
+        return
+
+    def work() -> None:
+        started = time.perf_counter()
+        try:
+            result = harness.run_cli(
+                lines,
+                budget=harness.Budget(DEMO_CHILD_BUDGET_S, "demo session"),
+                timeout=DEMO_LINE_TIMEOUT_S,
+            )
+        except BaseException as exc:  # pragma: no cover - the join below reports it
+            _DEMO_SESSION["error"] = exc
+        else:
+            _DEMO_SESSION["result"] = result
+        _DEMO_SESSION["lifetime_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
+
+    thread = threading.Thread(target=work, name="atreeviewer-demo-child", daemon=True)
+    _DEMO_SESSION["thread"] = thread
+    _DEMO_SESSION["lines"] = list(lines)
+    thread.start()
+
+
+def _join_demo_session(lines: Sequence[str], budget: Optional[harness.Budget], grace_s: float = DEMO_CHILD_BUDGET_S):
+    """The demo child's finished ``((replies, code, stderr), lifetime_ms)``.
+
+    A session nobody started is run here the slow way, with the tier's remaining seconds as
+    its ceiling as before, so this step still works when it is reached on its own.  A thread
+    alive past the child's own ceiling is a failure rather than a quiet skip, and the reported
+    ``ms`` is the child's lifetime instead of the join because the lifetime is what this step
+    brought to the run.
+    """
+    if not _DEMO_SESSION or _DEMO_SESSION.get("lines") != list(lines):
+        remaining = budget.remaining() if budget is not None else DEMO_CHILD_BUDGET_S
+        started = time.perf_counter()
+        result = harness.run_cli(
+            lines,
+            budget=harness.Budget(max(DEMO_CHILD_BUDGET_S, remaining), "demo session"),
+            timeout=DEMO_LINE_TIMEOUT_S,
+        )
+        return result, round((time.perf_counter() - started) * 1000.0, 1)
+    thread = _DEMO_SESSION["thread"]
+    thread.join(timeout=max(0.0, grace_s))
+    if thread.is_alive():
+        raise RuntimeError(
+            "the overlapped demo child was still running %.1f s after the suites ended "
+            "(its own ceiling is %.1f s)" % (grace_s, DEMO_CHILD_BUDGET_S)
+        )
+    error = _DEMO_SESSION.pop("error", None)
+    if error is not None:
+        raise error
+    result = _DEMO_SESSION.pop("result", None)
+    if result is None:  # pragma: no cover - the worker recorded neither outcome
+        raise RuntimeError("the overlapped demo child recorded no result")
+    return result, _DEMO_SESSION.get("lifetime_ms", 0.0)
+
+
 def step_demo(budget: harness.Budget, paths: Dict[str, str], stream, quiet: bool) -> List[List[Any]]:
     """The documented end to end session on the real reader and the real GPU.
 
@@ -837,38 +946,16 @@ def step_demo(budget: harness.Budget, paths: Dict[str, str], stream, quiet: bool
     seconds the tier happens to have left.
     """
     rows: List[List[Any]] = []
-    asset = paths.get("default_lz4") or next(iter(paths.values()), "")
-    if not asset or not os.path.isfile(asset):
-        rows.append(["steps", "demo", "FAIL", 0.0, "no synthetic asset to load"])
+    lines, reason, fields = _demo_lines(paths)
+    if lines is None:
+        rows.append(["steps", "demo", "FAIL", 0.0, reason])
         return rows
-    png = harness.unique_path("demo.png", "png").replace("\\", "/")
-    normal = harness.unique_path("demo_normal.png", "png").replace("\\", "/")
-    base = harness.unique_path("demo_base.png", "png").replace("\\", "/")
+    png = fields["png"]
     try:
-        map_path = _demo_map()
+        (replies, code, stderr), ms = _join_demo_session(lines, budget)
     except Exception as exc:
-        rows.append(["steps", "demo", "FAIL", 0.0, "no base colour map for the material channel: %s" % exc])
+        rows.append(["steps", "demo", "FAIL", 0.0, "%s: %s" % (type(exc).__name__, exc)])
         return rows
-    fields = {
-        "asset": asset.replace("\\", "/"),
-        "png": png,
-        "png_normal": normal,
-        "png_base": base,
-        "map": map_path,
-    }
-    lines = [line.format(**fields) for line in DEMO_LINES + DEMO_PIXEL_LINES] + ["quit"]
-    started = time.perf_counter()
-    try:
-        replies, code, stderr = harness.run_cli(
-            lines,
-            budget=harness.Budget(max(DEMO_CHILD_BUDGET_S, budget.remaining()), "demo session"),
-            timeout=DEMO_LINE_TIMEOUT_S,
-        )
-    except Exception as exc:
-        ms = (time.perf_counter() - started) * 1000.0
-        rows.append(["steps", "demo", "FAIL", round(ms, 1), "%s: %s" % (type(exc).__name__, exc)])
-        return rows
-    ms = (time.perf_counter() - started) * 1000.0
     if not quiet:
         stream.write("  demo session (python -m atreeviewer.cli --json-stdio, real device):\n")
         for line, reply in zip(lines, replies):
@@ -876,6 +963,8 @@ def step_demo(budget: harness.Budget, paths: Dict[str, str], stream, quiet: bool
             stream.write("    <- %s\n" % json.dumps(reply, sort_keys=True)[:200])
     problems: List[str] = []
     notes: List[str] = []
+    if _DEMO_SESSION.get("thread") is not None:
+        notes.append("child fired at the start of the run, row ms is its lifetime (contract 10.8)")
     if code != 0:
         problems.append("exit code %d" % code)
     if stderr:
@@ -1000,6 +1089,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     asset_rows, paths = step_assets(budget, args.refresh, stream)
     steps_ms += (time.perf_counter() - assets_started) * 1000.0
     step_rows.extend(asset_rows)
+
+    #: Started before discovery so the child's device initialisation overlaps the whole run
+    #: instead of sitting at the tail of it.  ``--suite`` runs keep it too: the step is part of
+    #: the delivered path whatever was selected, and a filtered run is not recorded as a tier.
+    if paths and args.demo:
+        demo_lines, _reason, _fields = _demo_lines(paths)
+        if demo_lines:
+            _start_demo_session(demo_lines)
 
     suites = harness.discover(args.suite or None)
     if not suites:

@@ -2383,9 +2383,10 @@ class TestDockStoreIsolation(unittest.TestCase):
     :class:`DockManager` behind it and cannot persist anything.  What this gate cannot see is a
     child driver carried as a source string -- ``GUI_SMOKE_DRIVER`` in
     ``test_cli_end_to_end.py`` is one, and it is the site that shipped the widest miss -- so
-    that call is scoped by hand and reviewed rather than pinned here.  Cost, measured: 0.34 s
-    to parse and walk the 15 ``test_*.py`` files against the 3 s CONTRACT.md 10.8 pays this
-    group.
+    that call is scoped by hand and reviewed rather than pinned here.  Cost, measured: 0.65 s
+    to parse and walk all 15 ``test_*.py`` files, 0.37 s once the three files that name a
+    builder are the only ones parsed -- against the 3 s CONTRACT.md 10.8 pays this group, and
+    every file that could carry an offender is still read and scanned.
     """
 
     #: Constructors whose ``settings=`` keyword decides which dock store the window writes.
@@ -2400,6 +2401,8 @@ class TestDockStoreIsolation(unittest.TestCase):
             path = os.path.join(here, name)
             with open(path, "r", encoding="utf-8") as handle:
                 source = handle.read()
+            if not any(name in source for name in self.BUILDERS):
+                continue
             try:
                 tree = ast.parse(source)
             except SyntaxError:  # pragma: no cover - a test file that will not import

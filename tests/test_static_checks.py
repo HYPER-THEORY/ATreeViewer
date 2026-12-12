@@ -59,7 +59,7 @@ _TREE_CACHE: dict = {}
 #: one shared parse per file at that level. ``parsed`` caches the tree and the syntax
 #: error together, so the suite costs one read and one parse per module instead of
 #: three of each (the contract 10.8 re-cut pays the static group 3 s of the 50 s
-#: guard, and this suite is 1.85 to 1.88 s of it).
+#: guard, and this suite is 2.57 s of the tier once the whole-tree walks are shared).
 _FEATURE_VERSION = (3, 10)
 
 
@@ -75,6 +75,29 @@ def _load_tool(name: str):
     spec.loader.exec_module(module)
     _TOOL_CACHE[name] = module
     return module
+
+
+_TREE_WALKS: dict = {}
+
+
+def walk_nodes(tree: ast.AST) -> list:
+    """Every node of a parsed file, in ``ast.walk`` order, built once per parse.
+
+    Four rules below each want the whole tree of the same files -- the two tools-boundary
+    routes, the pytest import ban, the Qt binding scan and the reply-level rule -- and an
+    ``ast.walk`` of a module tree is the same list every time.  Cost, measured on this box:
+    the suite went 3.91 s to 2.57 s with this cache and the prefilter in the reply rule
+    below, against the 3 s CONTRACT.md 10.8 pays this group.  Only the walk was shared, never
+    a promise: each rule still reads every node it read before.
+    """
+    if tree is None:
+        return []
+    found = _TREE_WALKS.get(tree)
+    if found is None:
+        # The cache holds the tree itself, so no other object can reuse its identity.
+        found = list(ast.walk(tree))
+        _TREE_WALKS[tree] = found
+    return found
 
 
 def iter_files(suffixes=SOURCE_SUFFIXES):
@@ -265,7 +288,7 @@ class StaticCheckTest(unittest.TestCase):
         why this walks the syntax tree instead of the text.
         """
         routes = []
-        for node in ast.walk(tree):
+        for node in walk_nodes(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     if alias.name.split(".")[0] == "tools":
@@ -352,7 +375,7 @@ class StaticCheckTest(unittest.TestCase):
             tree = tree_for(path)
             if tree is None:
                 continue
-            for node in ast.walk(tree):
+            for node in walk_nodes(tree):
                 root = None
                 if isinstance(node, ast.Import):
                     root = next((alias.name.split(".")[0] for alias in node.names if alias.name.split(".")[0] == _PYTEST), None)
@@ -402,6 +425,11 @@ class StaticCheckTest(unittest.TestCase):
         ``harness.assert_ok`` (or an explicit ``["data"]``) is what every other reply read
         in the suite already does, so this is a level rule and not a standard rule: it
         never asks a test to assert less.
+
+        Cost, measured: 930 ms of walks over the 20 test modules before the two cuts below,
+        74 ms after.  A reply envelope is only ever bound by a call that spells ``send(``, so
+        a module without that text has nothing here to flag, and the surviving modules are
+        walked once, collecting both halves, instead of twice.
         """
         offenders = []
         seen = set()
@@ -409,19 +437,22 @@ class StaticCheckTest(unittest.TestCase):
             relative = path.replace("\\", "/")
             if not relative.startswith("tests/"):
                 continue
+            if "send(" not in read(path):
+                continue
             tree = tree_for(path)
             if tree is None:
                 continue
-            for function in [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]:
+            for function in [node for node in walk_nodes(tree) if isinstance(node, ast.FunctionDef)]:
                 envelopes = {}
+                reads = []
                 for node in ast.walk(function):
                     if isinstance(node, ast.Assign) and _sends_reply(node.value):
                         for target in node.targets:
                             if isinstance(target, ast.Name):
                                 envelopes.setdefault(target.id, node.lineno)
-                for node in ast.walk(function):
-                    if not isinstance(node, ast.Subscript) or not isinstance(node.value, ast.Name):
-                        continue
+                    elif isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+                        reads.append(node)
+                for node in reads:
                     bound = envelopes.get(node.value.id)
                     if bound is None:
                         continue
@@ -630,7 +661,7 @@ def _has_future_annotations(tree: ast.AST) -> bool:
 
 def _imported_roots(tree: ast.AST):
     names = set()
-    for node in ast.walk(tree):
+    for node in walk_nodes(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 names.add(alias.name.split(".")[0])

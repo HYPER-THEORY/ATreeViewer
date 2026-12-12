@@ -8273,7 +8273,14 @@ class TestModuleHygiene(unittest.TestCase):
                     continue
                 path = os.path.join(base, entry)
                 with open(path, "r", encoding="utf-8") as handle:
-                    tree = ast.parse(handle.read(), filename=path)
+                    source = handle.read()
+                # The gate flags an ``ast.Attribute`` whose name is exactly this, and such a
+                # node cannot exist in a file whose text does not spell it, so the 44 modules
+                # that never mention the door cost a read instead of a parse.  Measured on
+                # this box: 927 ms of parses and walks for the whole product, 311 ms now.
+                if "add_selection_listener" not in source:
+                    continue
+                tree = ast.parse(source, filename=path)
                 for node in ast.walk(tree):
                     # A definition is a ``FunctionDef``; only a load of the name is a call.
                     if isinstance(node, ast.Attribute) and node.attr == "add_selection_listener":
