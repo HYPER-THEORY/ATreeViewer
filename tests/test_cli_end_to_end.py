@@ -1216,7 +1216,7 @@ class NewVerbTest(CliSessionCase):
         renderer cannot report is refused rather than drawn halfway, so the pixel claims
         are asserted only behind the member probe.
 
-        Ruling 10.72 adds the two claims this one used to make wrongly.  Before the first
+        Ruling 10.73 adds the two claims this one used to make wrongly.  Before the first
         frame the switch is *queued*, so the reply says ``pending`` and not ``applied``:
         a session that has drawn nothing has applied nothing.  Afterwards the numbers the
         ``stats`` reply measures have to be the numbers the frame reply measured, field by
@@ -1239,7 +1239,7 @@ class NewVerbTest(CliSessionCase):
             "the switch surface reply does not list both granularities",
         )
         # Which half of the triple is set here depends on whether this pooled child has
-        # drawn yet, so the claim ruling 10.72 makes is the pair: an option the bound
+        # drawn yet, so the claim ruling 10.73 makes is the pair: an option the bound
         # renderer has a member for is either applied to an instance or queued for the
         # first frame, and never both.  A switch that reported itself applied *and* queued
         # is the misreport this ruling removes.
@@ -1290,7 +1290,7 @@ class NewVerbTest(CliSessionCase):
         metrics = reported["metrics"]
         self.assertEqual(metrics["voxel_granularity"], "voxel_brick", metrics)
         # ``metrics`` and the frame reply measure the same three things out of the same
-        # renderer, so they are answerable against each other (ruling 10.72).  A field that
+        # renderer, so they are answerable against each other (ruling 10.73).  A field that
         # disagrees is a field one of the two invented.
         for key in ("voxel_backend", "voxel_granularity", "debug_layers"):
             self.assertEqual(
@@ -1318,7 +1318,7 @@ class NewVerbTest(CliSessionCase):
             )
 
     def test_a_switch_the_renderer_refuses_is_not_recorded(self):
-        """Ruling 10.72: the session records a switch only once the renderer took it.
+        """Ruling 10.73: the session records a switch only once the renderer took it.
 
         ``_push_to_renderer`` uploads geometry built from the *recorded* granularity and
         replays the recorded values into a renderer that appears later, so a session that
@@ -1467,7 +1467,7 @@ class NewVerbTest(CliSessionCase):
         )
         self.assertFalse(
             bool(raw["applied"]) and bool(raw["pending"]),
-            "applied and pending are two answers to one question (ruling 10.72): %r" % (raw,),
+            "applied and pending are two answers to one question (ruling 10.73): %r" % (raw,),
         )
         self.assertTrue(
             bool(raw["applied"]) or bool(raw["pending"]),
@@ -1514,7 +1514,7 @@ class NewVerbTest(CliSessionCase):
         )
         self.assertFalse(
             bool(hardware["applied"]) and bool(hardware["pending"]),
-            "applied and pending are two answers to one question (ruling 10.72): %r" % (hardware,),
+            "applied and pending are two answers to one question (ruling 10.73): %r" % (hardware,),
         )
         self.assertTrue(
             bool(hardware["applied"]) or bool(hardware["pending"]),
@@ -1585,7 +1585,7 @@ class NewVerbTest(CliSessionCase):
         )
         self.assertFalse(
             bool(on["applied"]) and bool(on["pending"]),
-            "applied and pending are two answers to one question (ruling 10.72): %r" % (on,),
+            "applied and pending are two answers to one question (ruling 10.73): %r" % (on,),
         )
         self.assertTrue(
             bool(on["applied"]) or bool(on["pending"]),
@@ -3102,7 +3102,7 @@ class ControllerBehaviourTest(unittest.TestCase):
         self.assertFalse(
             queued["applied"],
             "no renderer instance exists yet, so the switch has been queued and not applied "
-            "(ruling 10.72; the bound renderer is %s)" % queued["renderer"],
+            "(ruling 10.73; the bound renderer is %s)" % queued["renderer"],
         )
         self.assertTrue(queued["pending"], "no renderer instance exists yet, so the switch is queued")
         self.controller.set_selection([0, 1])

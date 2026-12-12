@@ -448,7 +448,7 @@ class ViewportTab(QWidget):
         back by the same read.  Skipping the re-read is how a checkbox ends up
         contradicting the renderer, which is the symptom CONTRACT.md section 10.2 was
         written about; running it only on success is how a refused dropdown kept the
-        refused value (section 10.72).
+        refused value (section 10.73).
         """
         if self._facade is None:
             return

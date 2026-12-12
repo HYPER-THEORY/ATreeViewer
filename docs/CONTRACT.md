@@ -5511,7 +5511,7 @@ in progress `main` took dev1's corner card ruling as 10.67, dev5's dock split as
 status line reading as 10.69 and the representation pick as 10.70.  Nothing here depends on
 those four, and nothing in them depends on this one.
 
-## 10.72 The renderer takes a switch before the session records it, and a report answers only what it measured
+## 10.73 The renderer takes a switch before the session records it, and a report answers only what it measured
 
 **The report.**  The user handed over audit finding L3 -- render switches: validation before
 the write, measured numbers only, one source for the criteria -- together with the exclusive
@@ -5635,5 +5635,5 @@ named above and that the new cases are not among their causes, because `unittest
 before the corner tests started.  And there is no picture here: the corner's rows are
 gated by widgets and replies, not by a capture.
 
-**Numbering note.**  10.72 was the next free number.  10.71 states the same rule about a value an
+**Numbering note.**  10.73 was the next free number.  10.71 states the same rule about a value an
 asset never stated; this one is that rule about a switch the runtime never measured.

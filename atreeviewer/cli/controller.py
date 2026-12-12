@@ -59,7 +59,7 @@ GEOMETRY_NOTES_IN_REPLY = 4
 #: Bytes in one index element of an uploaded mesh.  Contract section 4 freezes the index
 #: dtype as ``uint32``, which is what ``render/geometry.py`` builds every index buffer
 #: with; dev2 publishes no byte-width symbol for it, so the count follows the dtype rather
-#: than a literal that would read as a number taken from the render layer (10.72).
+#: than a literal that would read as a number taken from the render layer (10.73).
 INDEX_ELEMENT_BYTES = int(np.dtype(np.uint32).itemsize)
 
 #: How long ``wait`` blocks for a pending ``load_async`` when given no argument.
@@ -1940,7 +1940,7 @@ class HeadlessController(object):
 
         ``flags`` is the map to hand over when the caller has not recorded its change
         yet -- the verbs push first and record only what the renderer took, so the
-        prospective map is what gets drawn (contract 10.72).
+        prospective map is what gets drawn (contract 10.73).
         """
         wanted = self.debug_state() if flags is None else dict(flags)
         result = {"applied": False, "pending": False, "source": False, "selection": False}
@@ -3290,7 +3290,7 @@ class HeadlessController(object):
         # its own upload path builds (contract section 4: "indexed triangles with uint32
         # indices").  Asking ``getattr(geometry_module, "INDEX_ELEMENT_BYTES", 0) or 4`` read as a
         # number taken from the render layer while it was a literal that no layout change could
-        # move (10.72).
+        # move (10.73).
         index_stride = INDEX_ELEMENT_BYTES
         vertices = 0
         indices = 0
@@ -3819,7 +3819,7 @@ class HeadlessController(object):
             "geometry_max_bytes": geometry_stats.get("max_bytes"),
             "material_decodes": material_stats.get("decodes"),
             "material_texture_bytes": material_stats.get("texture_bytes"),
-            # Contract 9.5 with 10.72: these three are measurements, so they read the
+            # Contract 9.5 with 10.73: these three are measurements, so they read the
             # renderer's own report and nothing else -- the same reporters the frame reply
             # uses, which is what makes the two answerable against each other.  A session
             # with no renderer, or one that cannot say, answers null; the request the

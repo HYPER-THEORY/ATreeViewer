@@ -1366,7 +1366,7 @@ class _SwitchSession(object):
 
     ``refuse`` names the verbs that answer by raising, which is what
     ``HeadlessController`` does for a switch its renderer will not take (section
-    10.72).  The read doors keep answering from this object's own state, so a row that
+    10.73).  The read doors keep answering from this object's own state, so a row that
     rolls back after a refusal rolls back to what the session publishes -- which is the
     only way the test can tell a re-read apart from a reset to row zero.
 
@@ -1447,7 +1447,7 @@ class _SwitchSession(object):
 class TestSwitchDoorsRollBack(unittest.TestCase):
     """A switch the session refuses has to leave the corner as it found it.
 
-    Section 10.72: the dropdown is moved by the click *before* the controller is
+    Section 10.73: the dropdown is moved by the click *before* the controller is
     asked, so the ask either sticks or is undone.  Both doors used to keep their
     ``mark_dirty()`` and their re-read inside the ``if not self._switch_error``
     branch, so a refusal left the refused value on screen and the next frame was
@@ -1534,7 +1534,7 @@ class TestSwitchDoorsRollBack(unittest.TestCase):
         cannot be emptied either.  Keeping the shown value is the only reading that says
         "this is what the corner last had"; rewriting the row to item 0 would have the
         corner name a unit the session never reported, which is the same class of error
-        as the metrics fallback section 10.72 removes.
+        as the metrics fallback section 10.73 removes.
         """
         tab, stub = self._attach(refuse=["voxel_granularity"], readable=False)
         self.assertEqual(tab.switch_state()["granularity"], "voxel", tab.switch_state())

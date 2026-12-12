@@ -1758,7 +1758,7 @@ class FakeController:
         #: The render switches this stand-in holds, under the controller's own key names.
         #: Every value here is a *request*: the fake binds no renderer, so its replies say
         #: ``applied: false`` and the readback accessors answer what was asked for, which is
-        #: the split CONTRACT.md section 10.72 makes the real controller keep as well.
+        #: the split CONTRACT.md section 10.73 makes the real controller keep as well.
         self._switch: Dict[str, str] = {
             "vertex_color_mode": "raw",
             "requested_voxel_backend": "hardware",
@@ -2331,7 +2331,7 @@ class FakeController:
         """Record one accepted switch and answer with the controller's triple.
 
         ``applied`` is false and ``pending`` true because this stand-in binds no renderer
-        instance: the request is held, nothing measured it (CONTRACT.md section 10.72).
+        instance: the request is held, nothing measured it (CONTRACT.md section 10.73).
         A test that wants the measured side uses ``HeadlessController``, which answers the
         same keys from the renderer's own report.
         """
@@ -2568,7 +2568,7 @@ def switch_names(reader: str, fallback: Sequence[str]) -> List[str]:
     """One of dev2's render-switch catalogs, read at call time through the authority.
 
     CONTRACT.md section 9.2 makes ``render/channels.py`` the owner of the backend, box
-    granularity, vertex-color and debug-layer names, and section 10.72 says a UI that
+    granularity, vertex-color and debug-layer names, and section 10.73 says a UI that
     keeps its own copy of a switch list can offer a name nobody draws with.  The reader
     is called by name so a table can be added without touching this function; the
     ``fallback`` only serves a tree that cannot import ``render`` at all, and is the
@@ -2596,7 +2596,7 @@ def granularity_is_offered(name: Any) -> Optional[bool]:
 
     Section 4 lists ``is_voxel_granularity`` as the public door to
     ``VOXEL_GRANULARITY_NAMES``.  Asking it is how the UI and the CLI validate against
-    one list instead of two that can drift (section 10.72).
+    one list instead of two that can drift (section 10.73).
     """
     channels = channel_authority()
     member = getattr(channels, "is_voxel_granularity", None) if channels is not None else None
@@ -3130,7 +3130,7 @@ class ControllerBridge(object):
         Only for a session that has no readback accessor or attribute for the switch:
         the accessor above is the answer whenever it exists.  ``HeadlessController``
         publishes its requests inside ``stats()["state"]``, under the ``requested_*``
-        names section 10.72 gives them, so the fallback reads what is really there.  The
+        names section 10.73 gives them, so the fallback reads what is really there.  The
         ``stats().get("voxel_backend")`` this replaces looked at the top level of a reply
         that never had that key, so the fallback could only ever answer empty -- the row
         kept whatever the click had put there and nothing said the session disagreed.

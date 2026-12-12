@@ -889,7 +889,7 @@ class OwnershipBoundaryTest(unittest.TestCase):
             )
         # Ruling 10.67 made the box unit a switch the CLI can name and the expander has to
         # honour, so the two lists are one set spelled twice.  Nothing checked that: a drift
-        # answers "applied" for a unit ``voxel.py`` would raise on (ruling 10.72).
+        # answers "applied" for a unit ``voxel.py`` would raise on (ruling 10.73).
         voxel = _constants(os.path.join(ROOT, "atreeviewer", "render", "voxel.py"))
         self.assertEqual(
             tuple(voxel["VOXEL_UNITS"]),
@@ -908,7 +908,7 @@ class OwnershipBoundaryTest(unittest.TestCase):
 
         A published predicate with no caller is a second authority nobody can see drift, and
         that was the state of the file: the CLI granularities were tested against a copy of
-        the names.  Ruling 10.72 points the controller at the owner's predicate; this pins
+        the names.  Ruling 10.73 points the controller at the owner's predicate; this pins
         that the door stays used rather than re-listed.
         """
         source = _source(os.path.join(CLI_DIR, "controller.py"))
