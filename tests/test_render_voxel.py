@@ -15,6 +15,17 @@ percent and a centre half MAD of at most twelve LSB. Every measured number this
 file computes is printed, so the handoff can quote it instead of restating the
 tolerance.
 
+A tolerance on its own licenses a silence. A cluster whose colour publish rejects
+every pixel it owns is a hundred percent loss for that cluster, and in a scene with
+other geometry it is a rounding error for the frame -- which is how the defect
+contract 10.74 names reached a shipped tree with a passing test suite. So every
+coverage gate here is paired with a disclosure gate: ``assert_coverage_matches``
+accepts a difference beyond the tolerance only while the renderer reported the loss
+itself, through ``voxel_fallbacks`` and a note that names voxels, and it demands
+that report for a coverage collapse or a cross granularity jump even when the ratio
+would have let it through. Widening a tolerance is not a fix available to this file;
+naming the loss is.
+
 The frustum and record packing cases need no device, which keeps the CPU side of
 the backend covered on a machine where wgpu cannot create one. The pixel cases
 skip with a reason in that situation.
@@ -63,7 +74,12 @@ from atreeviewer.render.voxel_compute import (  # noqa: E402
     frustum_planes,
 )
 
-#: Contract 9.2 acceptance limits for the compute versus hardware pair.
+#: Contract 9.2 acceptance limits for the compute versus hardware pair. These are the
+#: limits the contract states, and they are not the whole gate: ``assert_coverage_matches``
+#: pairs them with the renderer's own disclosure, because a loss the renderer never reported
+#: is a defect no tolerance can describe -- an all-or-nothing loss on one of twenty clusters
+#: of similar size is a five percent frame difference, which is what "inside the limit" means
+#: for a whole cluster that stopped painting.
 MAX_COVERAGE_RATIO = 0.05
 MAX_CENTRE_MAD_LSB = 12
 #: The channels the consistency matrix walks. ``vertex_tangent`` and ``world_normal``
@@ -139,9 +155,18 @@ def gpu(case):
     return wrapper
 
 
-def shoot(channel, backend, items=None, camera=None, background=False, materials=None):
-    """Render one frame with the shared renderer and read it back."""
+def shoot(channel, backend, items=None, camera=None, background=False, materials=None,
+          gran=None):
+    """Render one frame with the shared renderer and read it back.
+
+    ``gran`` asks for a voxel unit other than the default cell picture -- the caller has to
+    have uploaded its geometry at that unit too -- and the previous unit is restored before the
+    frame comes back, so one case cannot leave the shared renderer on bricks.
+    """
     renderer = _STATE["renderer"]
+    previous = renderer.voxel_granularity() if gran else None
+    if gran:
+        renderer.set_voxel_granularity(gran)
     renderer.set_background_enabled(background)
     renderer.set_channel(channel)
     renderer.set_camera(*(camera if camera is not None else _STATE["camera"]))
@@ -154,6 +179,8 @@ def shoot(channel, backend, items=None, camera=None, background=False, materials
     pixels = offscreen.render_to_array(renderer)
     elapsed = (time.perf_counter() - started) * 1000.0
     renderer.set_voxel_backend("hardware")
+    if gran:
+        renderer.set_voxel_granularity(previous)
     return pixels, elapsed
 
 
@@ -184,6 +211,110 @@ def centre_half_mad(a, b, mask):
         a[window][inside].astype(np.int16) - b[window][inside].astype(np.int16)
     )
     return float(np.median(diff)), int(inside.sum())
+
+
+def disclosure(renderer):
+    """What the renderer itself said about the frame it last drew: ``(ranges, notes)``.
+
+    ``voxel_fallbacks`` is the count of voxel ranges the compute path did not finish --
+    refused at plan time, or found unwritten afterwards by the coverage witness -- and the
+    notes are the same text the CLI reply and the status panel show. Only lines naming voxels
+    are returned: runtime notes live for the whole session and deduplicate, so a note left by
+    an unrelated case must not read as this frame's disclosure.
+
+    ``stats`` describes the most recent frame, so this belongs to the call right after the
+    compute ``shoot``; ``shoot`` switches the backend back to hardware without rendering.
+    """
+    stats = renderer.stats()
+    notes = [text
+             for group in renderer.fidelity_notes().values()
+             for text in group if "voxel" in text]
+    return int(stats.get("voxel_fallbacks", 0)), notes
+
+
+def assert_coverage_matches(self, hardware, compute, label, renderer=None,
+                            require_disclosure=False, min_pixels=400):
+    """Gate a compute frame: agree with hardware, or have said that you do not.
+
+    Contract 9.2's tolerance is stated two ways in this file -- pixels hardware painted that
+    compute did not, and the symmetric difference over their union -- and both are checked, so
+    neither a call that gained silhouette pixels nor one that lost them can borrow the other's
+    slack. On top of that sits the second half of the rule. A frame that painted nothing where
+    hardware painted, or that lost more than the tolerance, has to have been counted by the
+    renderer: ``voxel_fallbacks`` above zero and a note naming voxels. ``require_disclosure``
+    tightens that to *any* lost pixel, for the fixtures whose expected loss is exactly zero --
+    the head-on poses and the brick unit, where the two paths are the same boxes through the
+    same rounding and a disagreement is the defect rather than the silhouette. ``min_pixels``
+    is how big the hardware reference has to be for the comparison to mean anything; a lattice
+    block of one voxel is a real picture of 144 pixels and needs a smaller bar than an organic
+    cluster does.
+
+    That ordering is the point. A loss with no note behind it is a defect a percentage cannot
+    describe, and it is the shape of the failure this gate exists for: the colour publish
+    rejected the owner of every pixel a box covered, the cells kept their depths, and a frame
+    holding a dozen similar clusters lost one of them at a ratio the tolerance reads as a
+    rounding error. This file has no route to widening 9.2; naming the loss is the fix.
+    """
+    renderer = renderer if renderer is not None else _STATE["renderer"]
+    a, b = coverage(hardware), coverage(compute)
+    want, got = int(a.sum()), int(b.sum())
+    self.assertGreater(want, min_pixels,
+                       "%s: the hardware frame painted %d pixels, too few to judge"
+                       % (label, want))
+    lost = int(np.count_nonzero(a & ~b))
+    union = int(np.count_nonzero(a | b))
+    one_sided = lost / float(max(1, want))
+    symmetric = int(np.count_nonzero(a ^ b)) / float(max(1, union))
+    ranges, notes = disclosure(renderer)
+    limit = 0.0 if require_disclosure else MAX_COVERAGE_RATIO
+    if got == 0 or one_sided > limit:
+        self.assertGreater(
+            ranges, 0,
+            "%s: compute painted %d pixels against hardware's %d (lost %.2f%%) while "
+            "voxel_fallbacks was 0 and %d voxel notes were written. The frame lost geometry "
+            "and reported nothing, so no tolerance applies to it yet."
+            % (label, got, want, one_sided * 100.0, len(notes)),
+        )
+        self.assertTrue(
+            notes,
+            "%s: %d voxel ranges came back as hardware draws with no note naming the reason"
+            % (label, ranges),
+        )
+    self.assertLessEqual(
+        one_sided, MAX_COVERAGE_RATIO,
+        "%s: compute lost %d of %d pixels (%.2f%%), disclosed as %d fallback ranges"
+        % (label, lost, want, one_sided * 100.0, ranges),
+    )
+    self.assertLessEqual(
+        symmetric, MAX_COVERAGE_RATIO,
+        "%s: the two silhouettes differ over %d pixels (%.2f%%), disclosed as %d fallback "
+        "ranges" % (label, union, symmetric * 100.0, ranges),
+    )
+    return {"hardware": want, "compute": got, "lost": lost,
+            "one_sided": one_sided, "symmetric": symmetric, "fallbacks": ranges}
+
+
+def face_on(bounds, aspect, distance=2.0, aim=(0.5, 0.5, 0.5)):
+    """A camera straight down +Z at a point of ``bounds``, from ``distance`` away.
+
+    ``aim`` is a fraction of the bounds box: ``(0, 0, 0)`` puts the sight line through the
+    centre of the first cell, ``(0.5, 0.5, 0.5)`` through the middle of the block. Both are
+    face-on -- the view direction is an axis, so every front face sits on one view depth -- and
+    they differ in what the rounding of that depth does. That difference is the whole reason
+    this helper takes a distance and an aim instead of calling ``fit_view``: measured on the
+    unpatched tree, ``fit_view`` aims and frames the 2x2x2 block so that the colour publish
+    still lands every pixel even with the hull guard band removed, while the sight line through
+    the first cell's centre at a 50 degree field and a 0.01 near plane loses all of them. A
+    gate written against one pose cannot tell a correct shader from a lucky one, so the lattice
+    cases walk the family and each cell of it has to agree.
+    """
+    low = np.asarray(bounds[0], np.float32)
+    high = np.asarray(bounds[1], np.float32)
+    span = (high - low) * np.asarray(aim, np.float32)
+    point = (low + span).astype(np.float32)
+    eye = (point + np.array([0.0, 0.0, distance], np.float32)).astype(np.float32)
+    return (camera_util.look_at(eye, point),
+            camera_util.perspective(50.0, aspect, near=0.01, far=40.0), eye)
 
 
 class VoxelComputeLogicTest(unittest.TestCase):
@@ -478,6 +609,11 @@ class VoxelComputePixelTest(unittest.TestCase):
             union = int(np.count_nonzero(a | b))
             xor = int(np.count_nonzero(a ^ b))
             ratio = xor / float(max(1, union))
+            # The paired gate: contract 9.2's ratio in both directions, and a renderer that
+            # reported any loss big enough to matter. The channel loop keeps its own ratio
+            # assert below as well, because its failure message carries the rows measured so far
+            # and a stopped loop prints no table.
+            assert_coverage_matches(self, hardware, compute, "%s channel" % channel)
             mad, samples = centre_half_mad(hardware, compute, a & b)
             rows.append((channel, int(a.sum()), int(b.sum()), xor, ratio, mad, ms_b))
             self.assertLessEqual(
@@ -513,7 +649,7 @@ class VoxelComputePixelTest(unittest.TestCase):
 
     @gpu
     def test_a_face_parallel_to_the_image_plane_publishes_its_colour(self):
-        """The head on pose is where the hull bound is tightest, so it is gated.
+        """The head on pose is where the hull bound is tightest, so it is gated twice.
 
         ``raster_walk`` skips a pixel whose cell already holds a key nearer than the best this
         footprint can reach. A box with a front face parallel to the image plane sits on one
@@ -521,28 +657,26 @@ class VoxelComputePixelTest(unittest.TestCase):
         that an inclusive test in the publish pass discards the voxel that owns the cell and
         leaves the cell holding a depth with no colour. This fixture lands on the far side of
         that rounding, so what is asserted here is that the two dispatches paint the pose the
-        hardware path paints, not that the tie was reproduced.
+        hardware path paints, not that the tie was reproduced; the lattice fixtures in
+        ``VoxelHeadOnLatticeTest`` are the ones that sit on the near side and reproduce it.
+
+        The pairing is ``require_disclosure``: this is the pose the defect lived in, so a loss
+        here is only survivable if the renderer wrote it down.
         """
         camera = camera_util.fit_view(
             _STATE["voxels"].bounds, float(WIDTH) / float(HEIGHT),
             direction=(0.0, 0.0, 1.0))[:3]
         hardware, _ms = shoot(NEUTRAL_CHANNEL, "hardware", camera=camera)
         compute, _ms = shoot(NEUTRAL_CHANNEL, "compute", camera=camera)
-        a = coverage(hardware)
-        b = coverage(compute)
-        self.assertGreater(int(a.sum()), 400, "hardware painted nothing head on")
-        lost = int(np.count_nonzero(a & ~b))
-        self.assertLessEqual(
-            lost, int(MAX_COVERAGE_RATIO * max(1, int(a.sum()))),
-            "compute lost %d of %d head on pixels: cells the claim pass won and the colour "
-            "publish left empty" % (lost, int(a.sum())),
-        )
+        gate = assert_coverage_matches(self, hardware, compute, "head on face",
+                                      require_disclosure=True)
+        a, b = coverage(hardware), coverage(compute)
         mad, samples = centre_half_mad(hardware, compute, a & b)
         self.assertLessEqual(
             mad, MAX_CENTRE_MAD_LSB, "head on MAD %s LSB over %d pixels" % (mad, samples))
         print(
-            "  head on face: hardware=%d compute=%d lost=%d mad=%.2f LSB"
-            % (int(a.sum()), int(b.sum()), lost, mad)
+            "  head on face: hardware=%d compute=%d lost=%d fallbacks=%d mad=%.2f LSB"
+            % (gate["hardware"], gate["compute"], gate["lost"], gate["fallbacks"], mad)
         )
 
     @gpu
@@ -702,6 +836,300 @@ def _nearest_color_masks(pixels, colors):
     worst = int(distance.min(axis=0)[mask].max()) if mask.any() else 0
     groups = [int(np.count_nonzero(mask & (best == index))) for index in range(len(want))]
     return groups, worst
+
+
+class VoxelHeadOnLatticeTest(unittest.TestCase):
+    """Contract 10.74: face on lattice blocks, head on, on both voxel units.
+
+    The acceptance fixture the backend has always been scored on is an organic fake cluster, and
+    no face of it is ever exactly parallel to the image plane -- so it agreed between the two
+    paths while a cube of two voxels per edge painted nothing at all. These are the shapes that
+    reproduce it: an axis aligned block of occupied cells, seen down an axis, where every front
+    face sits on one view depth and the publish pass has to accept a key equal to its own hull
+    bound up to rounding. Growing the block is what makes the defect show: one voxel painted,
+    two per edge lost the whole cluster. Both units are swept, because the brick unit's boxes are
+    the ranges the file stored and the same rounding decides them too.
+
+    Each case is asked for the mask the hardware path produced, with the pairing gate on the
+    strict setting: the expected loss on these fixtures is zero, so any loss at all has to
+    arrive with ``voxel_fallbacks`` above zero and a note that says why.
+    """
+
+    PITCH = 0.1
+    SHAPES = ((1, 1, 1), (2, 2, 2), (4, 4, 1), (4, 4, 2), (3, 3, 3), (4, 4, 4))
+    UNITS = ("voxel", "voxel_brick")
+    #: Sight line through the first cell's centre at the measured distance, through the middle
+    #: of the block, and the middle again from nearer. The three are the same face-on pose up to
+    #: where the rounding of the face depth lands: with the shipped band every one of them
+    #: paints, and with the band taken out two of them lose the whole block while the third is
+    #: untouched. That split is the reason the family is swept rather than sampled.
+    POSES = (((0.0, 0.0, 0.0), 2.0), ((0.5, 0.5, 0.5), 2.0), ((0.5, 0.5, 0.5), 1.0))
+
+    def _block(self, shape, gran):
+        """Upload one lattice block as a renderable item at ``gran``.
+
+        The renderer uploads per unit and the unit has to be selected before the frame, so the
+        pair is built here rather than in ``shoot``: the geometry cache entry carries the record
+        layout the cell raster reads, and asking for bricks of a cell upload would be a
+        different picture under the same name.
+        """
+        renderer = _STATE["renderer"]
+        dx, dy, dz = shape
+        offsets = [(x, y, z) for x in range(dx) for y in range(dy) for z in range(dz)]
+        geo = _fake.brick_voxel_geometry(cluster=0, lod_error=self.PITCH,
+                                        bricks=[((0, 0, 0), offsets)])
+        ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+        up = renderer.geometry_cache.upload(geo, ident, gran)
+        return RenderItem(geo=up, node=3, cluster=0)
+
+    @gpu
+    def test_a_face_on_block_paints_the_pixels_hardware_paints(self):
+        """Every block, on both units, at every face-on pose the family holds."""
+        rows = []
+        for shape in self.SHAPES:
+            for gran in self.UNITS:
+                item = self._block(shape, gran)
+                tag = "x".join(str(s) for s in shape)
+                for aim, distance in self.POSES:
+                    camera = face_on(item.geo.bounds, float(WIDTH) / float(HEIGHT),
+                                     distance=distance, aim=aim)
+                    name = "%s %s aim%s d%.1f head on" % (tag, gran, "".join(
+                        str(int(a * 2)) for a in aim), distance)
+                    hardware, _ms = shoot(NEUTRAL_CHANNEL, "hardware", items=[item],
+                                          camera=camera, gran=gran)
+                    compute, _ms = shoot(NEUTRAL_CHANNEL, "compute", items=[item],
+                                         camera=camera, gran=gran)
+                    gate = assert_coverage_matches(self, hardware, compute, name,
+                                                  require_disclosure=True, min_pixels=25)
+                    self.assertEqual(
+                        gate["lost"], 0,
+                        "%s: compute kept %d of hardware's %d pixels; the hull bound is exact "
+                        "for a face parallel to the image plane, so a lost pixel is an owner "
+                        "the publish pass rejected (%s)"
+                        % (name, gate["compute"], gate["hardware"], gate),
+                    )
+                    self.assertEqual(
+                        gate["fallbacks"], 0,
+                        "%s: %d voxel ranges were handed back to hardware, which means the "
+                        "compute path declined a box it is meant to draw"
+                        % (name, gate["fallbacks"]),
+                    )
+                    rows.append((name, gate["hardware"], gate["compute"], gate["lost"],
+                                 gate["fallbacks"]))
+        for name, want, got, lost, ranges in rows:
+            print("  head on %-34s hardware=%-6d compute=%-6d lost=%d fallbacks=%d"
+                  % (name, want, got, lost, ranges))
+        print("  head on family: %d cases, %d pixels lost in total"
+              % (len(rows), sum(row[3] for row in rows)))
+
+    #: The hull guard band on ``near_key`` is there because a box face parallel to the image
+    #: plane answers the publish test with a key a ulp or two past its own hull bound. Taking the
+    #: band out re-creates the defect this family is about; whether it bites a given pose is a
+    #: question about how that depth rounds, so it is swept rather than asserted once.
+    NO_BAND = ("    let guard_depth = near_depth - 256.0 * 5.9604645e-8;",
+               "    let guard_depth = near_depth;")
+    #: The same signature with nothing left to rounding: the colour pass keeps its walk and its
+    #: compare and simply never stores, on every pose and every driver. Cells still get claimed,
+    #: so this is the case no claim-side counter can see.
+    NO_PUBLISH = ("                } else if (current == key) {",
+                  "                } else if (current == key && mode == 0u) {")
+
+    def _defect_frames(self, replace, shape=(2, 2, 2), aim=(0.0, 0.0, 0.0), distance=2.0,
+                       limit=12):
+        """Paint one lattice block on a throwaway renderer whose compute source is patched.
+
+        ``replace`` is the ``(find, with)`` pair applied to ``voxel_compute``. The file on disk
+        stays the shipped one: the raster reads its shader through ``read_shader`` when it builds
+        its pipelines, which is the injection ``test_render_channels.py`` uses too.
+
+        A renderer is built here instead of reusing the shared one because the claim under test is
+        about disclosure. A fresh renderer's note lists start empty and its fallback count begins
+        at zero, so anything this returns can only have come from these frames. One hardware frame
+        is drawn first as the reference the covered frame has to match, and compute frames are
+        rendered until the coverage witness arms -- the frames before it are the undisclosed window
+        contract 10.74 writes down rather than pretends not to exist.
+
+        Returns ``{"hardware": mask, "frames": [(mask, stats), ...], "ranges": int, "notes": [...]}``.
+        """
+        find, with_ = replace
+        original = renderer_module.read_shader
+        seen = []
+
+        def patched(name):
+            source = original(name).replace("\r\n", "\n")
+            if name != "voxel_compute":
+                return source
+            self.assertIn(find, source,
+                          "the compute shader no longer holds the line this case patches: %r"
+                          % find.strip())
+            seen.append(name)
+            return source.replace(find, with_, 1)
+
+        renderer_module.read_shader = patched
+        renderer = None
+        try:
+            renderer = offscreen.make_renderer(
+                WIDTH, HEIGHT, device=_STATE["renderer"]._device)
+            renderer.set_background_enabled(False)
+            renderer.set_channel(NEUTRAL_CHANNEL)
+            renderer.set_materials(_fake.material_table(
+                colors=[(0.8, 0.2, 0.2, 1.0)], alpha_clip=0.0))
+            dx, dy, dz = shape
+            offsets = [(x, y, z) for x in range(dx) for y in range(dy) for z in range(dz)]
+            geo = _fake.brick_voxel_geometry(cluster=0, lod_error=self.PITCH,
+                                            bricks=[((0, 0, 0), offsets)])
+            ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
+            renderer.set_voxel_granularity("voxel")
+            up = renderer.geometry_cache.upload(geo, ident, "voxel")
+            item = RenderItem(geo=up, node=3, cluster=0)
+            renderer.set_camera(*face_on(up.bounds, float(WIDTH) / float(HEIGHT),
+                                         distance=distance, aim=aim))
+            renderer.set_voxel_backend("hardware")
+            renderer.set_items([item])
+            hardware = coverage(np.asarray(offscreen.render_to_array(renderer)))
+            renderer.set_voxel_backend("compute")
+            frames = []
+            for _attempt in range(limit):
+                renderer.set_items([item])
+                frames.append((coverage(np.asarray(offscreen.render_to_array(renderer))),
+                               renderer.stats()))
+                if frames[-1][1].get("voxel_witness_armed"):
+                    break
+            ranges, notes = disclosure(renderer)
+            renderer.set_voxel_backend("hardware")
+            self.assertTrue(seen, "the patched compute source was never read")
+            return {"hardware": hardware, "frames": frames, "ranges": ranges, "notes": notes}
+        finally:
+            renderer_module.read_shader = original
+            if renderer is not None:
+                renderer.dispose()
+
+    @gpu
+    def test_an_unwritten_publish_names_itself_and_gives_the_frame_to_hardware(self):
+        """Jobs accepted, colour never written: the frame reports itself instead of going blank.
+
+        The claim pass fills cells and the colour pass stores nothing. That is the one loss on this
+        path no claim-side counter can see: the resolve still runs, draws an empty colour lane, and
+        the frame simply has no pixels in it. Contract 10.74 says such a frame cannot be silent --
+        the coverage witness counts its ranges, a note says the compute pass published no colour,
+        and the hardware path draws the frame whole.
+
+        The defect is injected by severing the store (``NO_PUBLISH``) rather than by taking the
+        guard band out. Band removal is pose specific: it eats a whole cluster only where the front
+        face rounds past the record's own bound, so it proves the witness fires at that pose and
+        says nothing about the others. A store that cannot happen is the same signature everywhere,
+        which is what these assertions need; ``test_a_blackout_from_the_hull_bound_is_never_silent``
+        keeps the band removal case for the poses where it does bite.
+
+        The witness is one frame behind, so the first compute frame of a plan is drawn with the
+        defect and no report. That window is asserted to exist, not wished away: a gate that only
+        fires on frame zero would be measuring the sample rate rather than the loss.
+        """
+        out = self._defect_frames(self.NO_PUBLISH)
+        frames = out["frames"]
+        self.assertTrue(frames, "no compute frame was rendered")
+        counts = [int(np.count_nonzero(mask)) for mask, _stats in frames]
+        want = int(np.count_nonzero(out["hardware"]))
+        self.assertEqual(counts[0], 0,
+                         "the severed colour pass painted %d pixels against hardware's %d, so "
+                         "these frames are not the blackout the witness is meant to catch"
+                         % (counts[0], want))
+        blind = [stats for _mask, stats in frames
+                 if int(stats.get("voxel_witness_ranges", 0)) == 0]
+        self.assertTrue(blind, "the witness armed on the very first frame, so no frame was ever "
+                                "drawn with the defect and nothing reported")
+        self.assertEqual(blind[0].get("voxel_witness_armed"), False,
+                         "the frame that counted as undisclosed was already armed: %s" % blind[0])
+        mask, stats = frames[-1]
+        self.assertTrue(stats.get("voxel_witness_armed"),
+                        "the coverage witness never armed on a frame that painted nothing: %s"
+                        % [s.get("voxel_compute", {}).get("witness") for _m, s in frames])
+        self.assertGreaterEqual(int(stats["voxel_fallbacks"]), 1, stats)
+        self.assertEqual(out["ranges"], int(stats["voxel_witness_ranges"])
+                         + int(stats.get("voxel_refused_ranges", 0)),
+                         "the fallback total does not add up across its two sources: %s" % stats)
+        self.assertGreaterEqual(out["ranges"], 1, stats)
+        joined = " | ".join(out["notes"])
+        self.assertIn("coverage witness", joined,
+                      "the frame was handed back to hardware without a note saying so: %s"
+                      % out["notes"])
+        self.assertIn("published no colour", joined,
+                      "the raster's own account of the loss is missing: %s" % out["notes"])
+        last = (stats.get("voxel_compute") or {}).get("last") or {}
+        witness = (stats.get("voxel_compute") or {}).get("witness") or {}
+        self.assertGreater(int(last.get("cells", 0)), 0,
+                           "the claim pass wrote no cells either, which is the empty job case and "
+                           "not the ownership case: %s" % last)
+        self.assertEqual(int(last.get("published", -1)), 0,
+                         "the colour pass published %r colours, so the frame is not the signature "
+                         "this case is about: %s" % (last.get("published"), last))
+        self.assertEqual(int(witness.get("unclaimed", 0)), 0,
+                         "the witness fired on a frame that claimed no cell: %s" % witness)
+        self.assertEqual(int(np.count_nonzero(out["hardware"] & ~mask)), 0,
+                         "the armed frame missed %d of the hardware path's %d pixels"
+                         % (int(np.count_nonzero(out["hardware"] & ~mask)), want))
+        print("  witness: armed after %d frames, %d undisclosed, voxels=%d cells=%d published=0 "
+              "fallbacks=%d hardware=%d pixels"
+              % (len(frames), len(blind), int(last.get("voxels", 0)), int(last["cells"]),
+                 out["ranges"], want))
+
+    @gpu
+    def test_a_blackout_from_the_hull_bound_is_never_silent(self):
+        """The measured defect, re-created: take the band back out and the frame has to say so.
+
+        The head-on family is green on the shipped shader at every pose, and it stays green at the
+        poses whose face depth rounds inside the hull with the band gone. At the pose where it
+        rounds past it -- the sight line through the first cell's centre, the measurement that
+        started this work -- the block loses every pixel it had against hardware's 529. What this
+        case forbids is a frame like that arriving quietly: whichever poses the un-banded hull
+        actually blinds, the blinding has to be counted and handed to the hardware path, and
+        whichever poses it does not blind must produce no fallback and no note.
+
+        How many poses land on the wrong side of the rounding is a driver question this repo does
+        not control, so the case reports that count instead of requiring it. The invariant is the
+        pairing, and it holds in both directions.
+        """
+        blind_poses = 0
+        for aim, distance in self.POSES:
+            out = self._defect_frames(self.NO_BAND, aim=aim, distance=distance)
+            frames = out["frames"]
+            counts = [int(np.count_nonzero(mask)) for mask, _stats in frames]
+            want = int(np.count_nonzero(out["hardware"]))
+            mask, stats = frames[-1]
+            lost = int(np.count_nonzero(out["hardware"] & ~mask))
+            name = "aim%s d%.1f" % (aim, distance)
+            self.assertGreater(want, 25, "%s: the hardware reference painted %d pixels"
+                               % (name, want))
+            self.assertEqual(lost, 0,
+                             "%s: the last un-banded frame still misses %d of hardware's %d "
+                             "pixels with the witness reading armed=%s and %d fallback ranges -- "
+                             "a frame the witness arms belongs to the hardware path, so it paints "
+                             "it whole" % (name, lost, want,
+                                           bool(stats.get("voxel_witness_armed")), out["ranges"]))
+            if counts[0] < want:
+                blind_poses += 1
+                self.assertTrue(stats.get("voxel_witness_armed"),
+                                "%s: the un-banded hull lost %d of %d pixels on frame 0 and the "
+                                "witness never armed" % (name, want - counts[0], want))
+                self.assertGreaterEqual(out["ranges"], 1,
+                                        "%s: the un-banded hull lost pixels and no range was "
+                                        "handed back: %s" % (name, stats))
+                self.assertIn("coverage witness", " | ".join(out["notes"]),
+                              "%s: the loss was covered without a note naming it: %s"
+                              % (name, out["notes"]))
+            else:
+                self.assertEqual(out["ranges"], 0,
+                                 "%s: the un-banded hull lost nothing here, so the %d fallback "
+                                 "ranges came from somewhere else: %s"
+                                 % (name, out["ranges"], stats))
+                self.assertEqual(out["notes"], [],
+                                 "%s: a clean frame wrote voxel notes: %s" % (name, out["notes"]))
+            print("  no band %-26s hardware=%-5d frame0=%-5d last=%-5d armed=%s fallbacks=%d"
+                  % (name, want, counts[0], counts[-1],
+                     bool(stats.get("voxel_witness_armed")), out["ranges"]))
+        print("  no band: %d of %d face-on poses lost pixels the shipped band protects; every one "
+              "of them was handed to hardware and written down"
+              % (blind_poses, len(self.POSES)))
 
 
 class VoxelMaterialSplitTest(unittest.TestCase):
@@ -1824,16 +2252,12 @@ class VoxelGranularityTest(unittest.TestCase):
         renderer.set_voxel_granularity("voxel")
         hardware, compute = frames["hardware"], frames["compute"]
         a, b = coverage(hardware), coverage(compute)
-        union = int(np.count_nonzero(a | b))
-        ratio = int(np.count_nonzero(a ^ b)) / float(max(1, union))
+        gate = assert_coverage_matches(self, hardware, compute, "brick unit")
         mad, samples = centre_half_mad(hardware, compute, a & b)
-        self.assertLessEqual(
-            ratio, MAX_COVERAGE_RATIO,
-            "the two backends disagree on the brick silhouette by %.1f%%" % (ratio * 100.0))
         self.assertLessEqual(mad, MAX_CENTRE_MAD_LSB,
                              "the two backends disagree on brick colour by %s LSB" % mad)
-        print("  brick frame: coverage=%.2f%% mad=%.2f LSB over %d px"
-              % (ratio * 100.0, mad, samples))
+        print("  brick frame: coverage=%.2f%% lost=%d fallbacks=%d mad=%.2f LSB over %d px"
+              % (gate["symmetric"] * 100.0, gate["lost"], gate["fallbacks"], mad, samples))
         cell_pixels, _ms = shoot(NEUTRAL_CHANNEL, "hardware",
                                  items=[_STATE["voxel_item"]], camera=camera)
         self.assertLess(

@@ -85,6 +85,15 @@ def max_workgroups_per_dimension(device: Any) -> int:
 COUNTER_BYTES = 16
 #: Bytes of the indirect argument block consumed by ``draw_indirect``.
 ARG_BYTES = 16
+#: Coverage witnesses kept in flight. A slot is copied on a witnessed frame and read back
+#: without blocking, so the answer arrives a frame or two after the frame it judges. The
+#: ring depth is how much of that lag the raster tolerates before samples have to be
+#: dropped, and ``encode_witness`` names a drop rather than swallowing it.
+WITNESS_RING = 4
+#: Frames a witness read may stay outstanding before it is called stalled and named. At
+#: 60 fps that is about two seconds of a map the device never finished settling; longer is
+#: a wait nobody is blocking on, and an unsettled read is an unchecked frame.
+WITNESS_SETTLE_FRAMES = 120
 
 
 # ---------------------------------------------------------------------------
@@ -284,6 +293,24 @@ class VoxelComputeRaster:
         #: set (``invalidate_jobs`` clears it) and capped at ``channels.NOTE_LIMIT``.
         self._skips: List[str] = []
         self._last: Dict[str, int] = {}
+        #: The coverage witness: slots holding a copied counter block, the ones free for
+        #: reuse, and what the last finished read said. See ``encode_witness``.
+        self._witness: List[Dict[str, Any]] = []
+        self._witness_pool: List[Any] = []
+        self._witness_samples = 0
+        self._witness_drops = 0
+        self._witness_stalled = 0
+        self._witness_lag = 0
+        self._encoded_frames = 0
+        self._poll_token: Any = None
+        self._zero_writes = 0
+        #: How many of those zero writes claimed no cell either. The split is the difference
+        #: between a publish pass that rejected its own owners and a frame the jobs do not
+        #: cover, and the two notes say different things, so the counts have to as well.
+        self._witness_unclaimed = 0
+        self._witness_zero = False
+        self._witness_key: Any = None
+        self._witness_due = False
         self._disposed = False
         #: The merged dispatch state: one bucket per texture set, plus the job list the
         #: buffers were built for. Held so the buffer identities the buckets copy from
@@ -777,6 +804,19 @@ class VoxelComputeRaster:
         # subset: a culling change is then one small visibility write instead of a
         # rebuild that copies every voxel record again.
         self._planned = list(jobs)
+        # Whether this frame's coverage has to be witnessed. Whether a plan writes any
+        # cell at all is a property of the plan -- the same records under the same
+        # frustum claim the same cells every frame -- so the first frame of a plan is
+        # sampled and a steady plan is not, except while the last sample said "nothing",
+        # when every frame is sampled until one of them writes a cell again.
+        key = None
+        if kept:
+            key = (self._plan_key(kept),
+                   None if planes is None else np.asarray(planes).tobytes(),
+                   self._width, self._height)
+        if key != self._witness_key or self._witness_zero:
+            self._witness_due = bool(key)
+        self._witness_key = key
         self._counts = {
             "clusters": len(kept),
             "culled": culled,
@@ -793,8 +833,214 @@ class VoxelComputeRaster:
         """Reset cells and counters. No upload, no reallocation."""
         if self._disposed:
             return
+        self._pump_witness()
+        self._encoded_frames += 1
         encoder.clear_buffer(self._buffers["cells"], 0, self._cell_stride)
         encoder.clear_buffer(self._buffers["counters"], 0, COUNTER_BYTES)
+
+    def encode_witness(self, encoder: Any, jobs: List[VoxelJob]) -> None:
+        """Copy the coverage counters of a frame that has to be witnessed.
+
+        ``read_counters`` cannot be used here: its own docstring says the blocking copy is a
+        diagnostic and is never called per frame, and it is right that ``map_sync`` waits for
+        the queue. The witness records a 16 byte copy instead and lets ``_pump_witness`` map
+        it on a later frame, after the submit that ran the copy. Mapping is ``map_async``, so
+        the calling thread never waits for the GPU; the mode is the plain ``READ`` rather than
+        the unsynchronised one because wgpu-py flushes the queue when a read map is set up
+        (its comment cites gfx-rs/wgpu-native#305, "otherwise the memory may be all zeros"),
+        and a witness that reads zeros it never earned would say the opposite of the truth.
+
+        A frame whose plan was fully culled is never due: zero cells is the correct answer
+        for it, and reporting it as a skip would be a claim about nothing.
+        """
+        if self._disposed or not self._witness_due or not jobs:
+            return
+        self._witness_due = False
+        if len(self._witness_pool):
+            slot = self._witness_pool.pop()
+        elif len(self._witness) < WITNESS_RING:
+            slot = self._device.create_buffer(
+                label="atree-voxel-witness", size=COUNTER_BYTES,
+                usage=wgpu_usage("COPY_DST", "MAP_READ"),
+            )
+        else:
+            # The ring is full, so the reads are lagging behind the frames. Saying so is
+            # the whole point of the witness: an unchecked frame must not read as a
+            # checked one.
+            self._witness_drops += 1
+            self._note("coverage witness is %d frames behind: those frames were not "
+                       "checked for a zero write" % self._witness_drops)
+            return
+        encoder.copy_buffer_to_buffer(self._buffers["counters"], 0, slot, 0,
+                                      COUNTER_BYTES)
+        self._witness_samples += 1
+        self._witness.append({
+            "buffer": slot,
+            "clusters": len(jobs),
+            "voxels": sum(int(job.voxels) for job in jobs),
+            "frame": self._encoded_frames,
+            "mapping": False,
+            "promise": None,
+        })
+
+    def _pump_witness(self) -> None:
+        """Settle finished counter reads and name the frames that wrote no cell."""
+        if self._disposed:
+            return
+        outstanding = []
+        for entry in self._witness:
+            buffer = entry["buffer"]
+            if not entry["mapping"]:
+                try:
+                    self._keep_polling()
+                    entry["promise"] = buffer.map_async(_map_mode_read())
+                    entry["mapping"] = True
+                    entry["tries"] = 0
+                except Exception as exc:
+                    self._drop_slot(buffer)
+                    self._note("coverage witness could not map its counters (%s), so "
+                               "frames that paint nothing stay unreported" % str(exc)[:120])
+                    continue
+                outstanding.append(entry)
+                continue
+            if not self._promise_settled(entry["promise"]):
+                # ``map_state`` is not the thing to wait on. The native callback only marks
+                # the promise fulfilled; ``buffer.map_state`` flips to ``mapped`` when the
+                # promise's own handler runs, and with no event loop on this thread that
+                # handler is run by ``sync_wait`` below. Waiting for the mapped state here
+                # would watch a frame that already arrived still look pending.
+                #
+                # ``_keep_polling`` holds a token so the device's poll thread keeps working
+                # while the ring is not empty, and the promise itself is kept on the entry:
+                # dropping the last reference to an unresolved promise is not a thing this
+                # file should rely on. If the answer still has not come after the grace
+                # period, say so: an outstanding witness is an unchecked frame, and the
+                # difference has to be readable.
+                entry["tries"] = int(entry.get("tries", 0)) + 1
+                if entry["tries"] < WITNESS_SETTLE_FRAMES:
+                    outstanding.append(entry)
+                    continue
+                self._witness_stalled += 1
+                entry["promise"] = None
+                self._drop_slot(buffer)
+                self._note("coverage witness reads never settled, so %d frames were not "
+                           "checked for a zero write" % self._witness_stalled)
+                continue
+            promise = entry["promise"]
+            entry["promise"] = None
+            try:
+                # Already fulfilled, so this runs the handler and returns without blocking.
+                promise.sync_wait()
+                values = np.frombuffer(buffer.read_mapped()[:COUNTER_BYTES], np.uint32)
+                voxels = int(values[0])
+                cells = int(values[1])
+                published = int(values[2])
+            except Exception as exc:
+                self._witness_zero = False
+                self._drop_slot(buffer)
+                self._note("coverage witness could not read its counters (%s), so frames "
+                           "that paint nothing stay unreported" % str(exc)[:120])
+                continue
+            try:
+                buffer.unmap()
+            except Exception:
+                pass
+            self._witness_pool.append(buffer)
+            self._last["voxels"] = voxels
+            self._last["cells"] = cells
+            self._last["published"] = published
+            # ``cells`` is the claim pass and only says a depth landed. ``published`` says a
+            # colour landed, and a frame that took jobs and stored no colour paints nothing:
+            # the resolve draws cells whose colour lane is empty. That is the case this
+            # witness exists for, so it is keyed on colours rather than depths.
+            # The flag is the latest settled answer, so a frame that publishes again ends
+            # the hardware fallback on its own.
+            self._witness_zero = published == 0
+            if published:
+                continue
+            self._zero_writes += 1
+            self._witness_lag = self._encoded_frames - int(entry["frame"])
+            # Two different losses arrive here, and the two halves of the pass say which.
+            # Claims without colours is the ownership bug: the raster found the pixels and the
+            # publish half rejected the record that owns them. No claims at all is a frame the
+            # job list covers nothing of -- a camera that puts the boxes off screen, a record
+            # set the walk never reaches -- which the resolve publishes as empty instances
+            # rather than as empty colour. Both hand the frame to hardware, and neither may
+            # borrow the other's sentence: contract 10.71 is about a report naming the
+            # condition it actually measured. Fixed text for each, since ``_note``
+            # deduplicates and the counts belong to the stats line.
+            if cells:
+                self._note(
+                    "compute pass took voxel jobs and published no colour though its claims "
+                    "filled cells: the hardware path draws those ranges while that stands"
+                )
+            else:
+                self._witness_unclaimed += 1
+                self._note(
+                    "compute pass took voxel jobs and claimed no cell at all: the hardware "
+                    "path draws those ranges while that stands"
+                )
+        self._witness = outstanding
+        if not outstanding:
+            self._stop_polling()
+
+    def _keep_polling(self) -> None:
+        """Hold a poll token for as long as a witness read is in flight.
+
+        ``map_async`` takes a token from the device's poll thread and drops it when it
+        returns, and that thread only runs callbacks while a token is alive -- so a buffer
+        mapped this way could sit in ``pending``. The raster holds one itself from the first
+        map until the ring empties and gives it back then, which keeps the thread asleep in
+        the steady state instead of polling for a number nobody is waiting on.
+
+        A device that exposes no poll thread is not an error here: app-level submits poll it
+        anyway, and a witness that settles late still settles. The stall note the pump
+        raises after the grace period is what names a read that never lands, so this path
+        stays silent rather than adding an alarm about a thing that may well work.
+        """
+        if self._poll_token is not None:
+            return
+        poller = getattr(self._device, "_poller", None)
+        if poller is not None:
+            self._poll_token = poller.get_token()
+
+    @staticmethod
+    def _promise_settled(promise: Any) -> bool:
+        """True once the native map callback has answered, before the handler has run.
+
+        ``wgpu`` marks a fulfilled async map ``pending-fulfilled`` and only flips the
+        buffer's ``map_state`` when the promise's own handler runs. Any non-zero window of
+        that state machine means the bytes are there, so this reads the promise rather than
+        the buffer's state, and the caller settles the handler with a ``sync_wait`` that
+        cannot block.
+        """
+        return str(getattr(promise, "_state", "pending")) != "pending"
+
+    def _stop_polling(self) -> None:
+        token, self._poll_token = self._poll_token, None
+        if token is not None:
+            try:
+                token.set_done()
+            except Exception:
+                pass
+
+    def _drop_slot(self, buffer: Any) -> None:
+        """Return a witness slot to the pool, unmapping it first if the device allows."""
+        try:
+            buffer.unmap()
+        except Exception:
+            pass
+        self._witness_pool.append(buffer)
+
+    @property
+    def witness_zero(self) -> bool:
+        """The last settled witness read found a frame with jobs that published no colour.
+
+        Which of the two conditions that was -- claims without colours, or no claims at all --
+        is in ``stats()["witness"]["unclaimed"]`` and in the note the read published, not here;
+        this flag only says the compute path is not trusted with the frame it counted.
+        """
+        return bool(self._witness_zero)
 
     def _build_buckets(self, encoder: Any, jobs: List[VoxelJob]) -> None:
         """Pack the planned jobs into the arrays one merged dispatch reads.
@@ -1033,6 +1279,7 @@ class VoxelComputeRaster:
             out = {
                 "voxels": int(values[0]),
                 "cells": int(values[1]),
+                "published": int(values[2]),
                 "args": [int(v) for v in values[4:8]],
             }
             self._last = out
@@ -1096,6 +1343,21 @@ class VoxelComputeRaster:
             "dispatch_voxels": self._bucket_voxels,
             "visible": dict(getattr(self, "_counts", {})),
             "last": dict(self._last),
+            # The coverage witness, in the same "reported, not assumed" terms as the
+            # visibility counts: how many frames were sampled, how many copies are still
+            # in flight, how many frames the ring could not cover, and what the last
+            # settled sample said.
+            "witness": {
+                "frames": self._encoded_frames,
+                "samples": self._witness_samples,
+                "outstanding": len(self._witness),
+                "drops": self._witness_drops,
+                "stalled": self._witness_stalled,
+                "zero_writes": self._zero_writes,
+                "unclaimed": self._witness_unclaimed,
+                "lag": self._witness_lag,
+                "armed": bool(self._witness_zero),
+            },
             "notes": list(self._skips),
         }
 
@@ -1121,6 +1383,22 @@ class VoxelComputeRaster:
             except Exception:
                 pass
         self._buffers.clear()
+        self._stop_polling()
+        # The witness slots are the renderer's own buffers, mapped or not; a mapped one
+        # cannot be destroyed cleanly on every backend, so unmap first and let the device
+        # finish whatever the poll thread was doing with them.
+        for entry in self._witness:
+            try:
+                entry["buffer"].unmap()
+            except Exception:
+                pass
+        self._witness = []
+        for buffer in self._witness_pool:
+            try:
+                buffer.destroy()
+            except Exception:
+                pass
+        self._witness_pool = []
         for module in (getattr(self, "_raster_module", None),
                        getattr(self, "_resolve_module", None)):
             try:
