@@ -636,9 +636,10 @@ class RenderChannelTest(unittest.TestCase):
         self.assertEqual(int(centre[0]), 255, "tangent x should map to 1.0")
         for index in (1, 2):
             self.assertLessEqual(abs(int(centre[index]) - 128), 1)
-        # The shipped assets have no tangents, so a tangentless draw must fall
-        # back to the documented placeholder instead of printing whatever the
-        # zero filled vertex slot happens to encode with the sign bit set.
+        # The shipped assets have no tangents, so a tangentless draw has to say so
+        # rather than paint the vertex stage's zero pad. The principle test below,
+        # "an unanswered stream is painted as missing", holds the reason the answer
+        # is the flag colour.
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
         bare = _fake.cube_geometry(cluster=21, half=0.7, with_tangents=False)
         self.assertIsNone(bare.tangents)
@@ -651,11 +652,10 @@ class RenderChannelTest(unittest.TestCase):
             camera=camera_util.fit_view(bare.bounds, WIDTH / HEIGHT)[:3],
         )
         flat = fallback[HEIGHT // 2, WIDTH // 2, :3].tolist()
-        # 0.5 maps to 127 or 128 depending on the rounding rule of the format
-        # conversion, so the placeholder is checked with one LSB of slack.
-        self.assertTrue(
-            all(abs(value - 128) <= 1 for value in flat),
-            "unexpected tangent placeholder: %s" % flat,
+        magenta = channels.MISSING_STREAM_RGB
+        self.assertEqual(
+            flat, list(magenta),
+            "a draw with no tangent stream painted %s instead of the missing flag" % flat,
         )
         self.assertNotEqual(flat, centre.tolist(), "the has_tangent flag was ignored")
 
@@ -812,11 +812,12 @@ class RenderChannelTest(unittest.TestCase):
         The lighting path needs a finite vector to survive, so ``shade_fragment``
         substitutes +Z for a zero length normal; that substitution is a stand-in, not
         a measurement, and the normal channels used to publish it as though the asset
-        had answered. ``MISSING_STREAM`` is painted instead, in the three places an
+        had answered. ``MISSING_STREAM`` is painted instead, in the four places an
         absent input is otherwise indistinguishable from a real one: a degenerate
-        vertex normal, the world normal derived from it, and a draw with no colour
-        stream. Each is checked against the same fixture with the stream present, so
-        the magenta cannot be what the channel always paints.
+        vertex normal, the world normal derived from it, a draw with no colour
+        stream, and a draw with no tangent stream. Each is checked against the same
+        fixture with the stream present, so the magenta cannot be what the channel
+        always paints.
         """
         magenta = np.asarray(channels.MISSING_STREAM_RGB, np.int16)
         aspect = float(WIDTH) / float(HEIGHT)
@@ -875,6 +876,32 @@ class RenderChannelTest(unittest.TestCase):
             bool(np.all(np.abs(pixels[HEIGHT // 2, WIDTH // 2, :3].astype(np.int16)
                                - magenta) <= 1)),
             "vertex_color paints the placeholder for coloured geometry too",
+        )
+
+        unframed = _fake.cube_geometry(cluster=28, half=0.7, with_tangents=False)
+        self.assertIsNone(unframed.tangents)
+        keep.append(unframed)
+        pixels = render_plane(
+            "vertex_tangent", background=False, items=[item(unframed, 28)],
+            camera=camera_util.fit_view(unframed.bounds, aspect)[:3],
+        )
+        centre = pixels[HEIGHT // 2, WIDTH // 2, :3].astype(np.int16)
+        self.assertTrue(
+            bool(np.all(np.abs(centre - magenta) <= 1)),
+            "vertex_tangent painted %s for a draw with no tangent stream; that grey is "
+            "the zero vector the vertex stage pads with, which an asset that really "
+            "stored zero tangents also paints" % (centre.tolist(),),
+        )
+        framed = _fake.cube_geometry(cluster=29, half=0.7)
+        keep.append(framed)
+        pixels = render_plane(
+            "vertex_tangent", background=False, items=[item(framed, 29)],
+            camera=camera_util.fit_view(framed.bounds, aspect)[:3],
+        )
+        self.assertFalse(
+            bool(np.all(np.abs(pixels[HEIGHT // 2, WIDTH // 2, :3].astype(np.int16)
+                               - magenta) <= 1)),
+            "vertex_tangent paints the placeholder for an asset that has tangents too",
         )
 
     def test_base_color_channel_uses_the_material_constant(self):

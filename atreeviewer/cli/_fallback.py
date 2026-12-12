@@ -30,6 +30,16 @@ HEADER_SIZE = 240
 FLAG_COMPRESSED = 1
 INVALID_INDEX = 0xFFFFFFFF
 
+#: The header rules ``core.container.Header.validate`` enforces on the fields this
+#: reader used to take on trust, restated with the numbers spelled out for the same
+#: reason ``ARRAY_NAMES`` is: an oracle that imports the production constants cannot
+#: disagree with the reader it checks, and ``FallbackParityTest`` is the thing that
+#: notices when the two tables drift.
+NORMAL_BITS_STORED = 8
+UV_BITS_STORED = 16
+MAX_TEX_COORDS = 4
+MAX_MATERIAL_NAME_BLOB = 1 << 24
+
 #: Deliberately spelled out again instead of imported from atreeviewer.core.container
 #: (ARRAY_NAMES and ARRAY_ELEMENT_SIZES live there too): an oracle that reuses the
 #: production table cannot disagree with it, and the point of this file is to read the
@@ -304,7 +314,39 @@ def _load_lz4():
 class FallbackGeometry(object):
     """Mirror of the contract section 3 Geometry dataclass."""
 
+    #: Every field ``core.model.Geometry`` carries. A name outside this list is a typo in a
+    #: caller, and a caller that spells a field wrongly used to have it dropped without a
+    #: word: ``_decode_voxels`` passed ``block_max`` for a cycle while nothing read it, so the
+    #: brick box the file stores was invisible to the render layer and brick granularity had
+    #: no answer at all.
+    FIELDS = (
+        "cluster",
+        "kind",
+        "space",
+        "lod_error",
+        "positions",
+        "indices",
+        "normals",
+        "tangents",
+        "colors",
+        "uv_sets",
+        "element_material",
+        "voxel_size",
+        "voxel_ndf",
+        "bounds",
+        "brick_counts",
+        "voxel_brick_index",
+        "brick_origin",
+        "brick_extent",
+    )
+
     def __init__(self, **kwargs) -> None:
+        unknown = sorted(str(key) for key in kwargs if key not in self.FIELDS)
+        if unknown:
+            raise AtreeFormatError(
+                "unknown geometry field %s, this mirror holds: %s"
+                % (", ".join(repr(name) for name in unknown), ", ".join(self.FIELDS))
+            )
         self.cluster = int(kwargs.get("cluster", 0))
         self.kind = str(kwargs.get("kind", "mesh"))
         self.space = str(kwargs.get("space", "part"))
@@ -319,6 +361,14 @@ class FallbackGeometry(object):
         self.voxel_size = float(kwargs.get("voxel_size", 0.0))
         self.voxel_ndf = int(bool(kwargs.get("voxel_ndf", 0)))
         self.bounds = kwargs.get("bounds", np.zeros((2, 3), dtype=np.float32))
+        # The four brick rows, in the dtypes ``Geometry`` declares them in, so a renderer that
+        # groups voxels by brick gets the same answer from either reader. ``voxel_size`` is
+        # ``lod_error`` for a voxel cluster and 0 for a mesh, the same identity the core
+        # reader writes and FORMAT.md 4 now states: the container stores no independent pitch.
+        self.brick_counts = kwargs.get("brick_counts", np.zeros(0, dtype=np.int32))
+        self.voxel_brick_index = kwargs.get("voxel_brick_index", np.zeros(0, dtype=np.int64))
+        self.brick_origin = kwargs.get("brick_origin", np.zeros((0, 3), dtype=np.int32))
+        self.brick_extent = kwargs.get("brick_extent", np.zeros((0, 3), dtype=np.int32))
 
     def vertex_count(self) -> int:
         return int(self.positions.shape[0])
@@ -335,6 +385,9 @@ class FallbackGeometry(object):
             "has_tangents": self.tangents is not None,
             "has_colors": self.colors is not None,
             "uv_sets": len(self.uv_sets),
+            # A voxel cluster's brick rows are part of what it is, and the CLI's ``geom``
+            # output is the only place a reader disagreement about them can show up.
+            "bricks": int(np.asarray(self.brick_counts).shape[0]),
             "bounds": [[float(v) for v in self.bounds[0]], [float(v) for v in self.bounds[1]]],
         }
 
@@ -370,6 +423,16 @@ class FallbackResource(object):
         self.container_version = int(container_version)
         self.format_version = int(format_version)
         self.flags = int(flags)
+        # ``core.container`` refuses a container whose undefined bits are set, and this
+        # reader used to treat any bit pattern with bit 0 clear as "uncompressed". A flag
+        # this file has no meaning for is a format this file has not read, so guessing that
+        # the rest of the bytes are the layout it knows would put an unread container's
+        # numbers on the screen instead of naming the bits.
+        if self.flags & ~FLAG_COMPRESSED:
+            raise AtreeFormatError(
+                "unknown container flag bits 0x%x set, only 0x%x is defined"
+                % (self.flags & ~FLAG_COMPRESSED, FLAG_COMPRESSED)
+            )
         payload_size, voxel_mask = struct.unpack_from("<QQ", header, 16)
         self.payload_size = int(payload_size)
         self.voxel_materials_mask = int(voxel_mask)
@@ -381,17 +444,30 @@ class FallbackResource(object):
         # anisotropy, and a reader that assumed the distribution would veto a plane
         # the geometry earned on the strength of a byte that means something else.
         self.voxel_ndf = int(struct.unpack_from("<I", header, 108)[0]) != 0
-        self.normal_bits = struct.unpack_from("<I", header, 124)[0]
-        self.uv_bits = struct.unpack_from("<I", header, 128)[0]
-        # Same ceiling as ``core.container.Header.validate``: the octahedral pair is
-        # two u8 lanes, so a different claimed quantum decodes to plausible looking
-        # vectors that are simply the wrong numbers.
-        if int(self.normal_bits) != 8:
-            raise AtreeFormatError(
-                "normal_bits %d is not supported, shipped assets write 8"
-                % int(self.normal_bits)
-            )
+        self.normal_bits = int(struct.unpack_from("<I", header, 124)[0])
+        self.uv_bits = int(struct.unpack_from("<I", header, 128)[0])
         self.num_tex_coords = int(struct.unpack_from("<I", header, 132)[0])
+        # All three field rules run together, before any byte of the payload is read, so
+        # the refusal names the header rather than the first decode that tripped over it.
+        # Same reasons ``core.container.Header.validate`` gives: the octahedral pair is two
+        # u8 lanes and a UV pair is two u16, so a header claiming a wider quantum decodes to
+        # plausible looking vectors and coordinates that are simply the wrong numbers, and the
+        # uv slots are sliced out of a fixed stride a fifth set has no room in (10.71).
+        if self.normal_bits != NORMAL_BITS_STORED:
+            raise AtreeFormatError(
+                "normal_bits %d is not supported: the attribute record stores the "
+                "octahedral pair as two 8 bit lanes, and shipped assets write %d"
+                % (self.normal_bits, NORMAL_BITS_STORED)
+            )
+        if self.uv_bits != UV_BITS_STORED:
+            raise AtreeFormatError(
+                "only %d bit UV quantization is supported, got %d"
+                % (UV_BITS_STORED, self.uv_bits)
+            )
+        if self.num_tex_coords > MAX_TEX_COORDS:
+            raise AtreeFormatError(
+                "num_tex_coords %d out of range 0..%d" % (self.num_tex_coords, MAX_TEX_COORDS)
+            )
         self.has_tangents = struct.unpack_from("<I", header, 136)[0] != 0
         self.has_vertex_colors = struct.unpack_from("<I", header, 140)[0] != 0
         self.bounds_min = np.array(struct.unpack_from("<3f", header, 144), dtype=np.float32)
@@ -400,6 +476,16 @@ class FallbackResource(object):
         self.num_materials = int(struct.unpack_from("<I", header, 184)[0])
         counts = [int(c) for c in struct.unpack_from("<12I", header, 188)]
         self.counts = dict(zip(ARRAY_NAMES, counts))
+        # Both material limits are the core reader's, for the core reader's reasons: a
+        # name count the byte blob cannot hold walks off the end of it into the next array,
+        # and a blob of no plausible size is a corrupt field rather than a library of names.
+        if self.num_materials > counts[0]:
+            raise AtreeFormatError(
+                "num_materials %d exceeds the %d byte material name blob"
+                % (self.num_materials, counts[0])
+            )
+        if counts[0] > MAX_MATERIAL_NAME_BLOB:
+            raise AtreeFormatError("material name blob is implausibly large")
         expected = sum(c * e for c, e in zip(counts, ELEMENT_SIZES))
         if expected != self.payload_size:
             raise AtreeFormatError("array table needs %d bytes, header says %d" % (expected, self.payload_size))
@@ -630,15 +716,19 @@ class FallbackResource(object):
         uv_start = stride - 4 * self.num_tex_coords
         normals = np.zeros((count, 3), dtype=np.float32)
         if count:
+            # ``self.normal_bits`` and not ``self.normal_bits or 8``: ``_parse`` refuses any
+            # other value the way ``core.container.Header.validate`` does, so the fallback
+            # would be reading a header that never got here, and a default spelled a second
+            # time is how a quantum stops being one rule (contract 10.71).
             normals = octahedron_decode_arrays(
-                records[:, 0].astype(np.float32), records[:, 1].astype(np.float32), self.normal_bits or 8
+                records[:, 0].astype(np.float32), records[:, 1].astype(np.float32), self.normal_bits
             )
         tangents = None
         if self.has_tangents and count:
             tx = records[:, 4].astype(np.float32)
             ty = records[:, 5].astype(np.float32)
             tw = np.where(records[:, 6] == 0xFF, 1.0, -1.0).astype(np.float32)
-            base = octahedron_decode_arrays(tx, ty, self.normal_bits or 8)
+            base = octahedron_decode_arrays(tx, ty, self.normal_bits)
             tangents = np.concatenate([base, tw.reshape(-1, 1)], axis=1).astype(np.float32)
         colors = None
         color_slot = 8 if self.has_tangents else 4
@@ -666,15 +756,42 @@ class FallbackResource(object):
     def _decode_mesh(self, cluster: int, row: np.void) -> FallbackGeometry:
         count = int(row["num_verts"])
         start = int(row["position_offset"])
+        # Every range is checked against the array it indexes before it is sliced, which is
+        # what ``core.resource`` does for the same three fields. numpy clips an over running
+        # slice instead of raising, so a cluster claiming more than the file holds used to
+        # decode into a shorter array whose attribute rows still had the claimed count --
+        # the two readers agreeing by accident rather than by rule.
+        if start + count > self.mesh_positions.shape[0]:
+            raise AtreeFormatError(
+                "cluster %d positions [%d, %d) exceed the mesh position array"
+                % (cluster, start, start + count)
+            )
         positions = self.mesh_positions[start : start + count].astype(np.float32)
         tri_count = int(row["num_tris"])
         index_start = int(row["index_offset"])
+        if index_start + tri_count * 3 > self.mesh_indices.size:
+            raise AtreeFormatError(
+                "cluster %d indices [%d, %d) exceed the mesh index array"
+                % (cluster, index_start, index_start + tri_count * 3)
+            )
         indices = self.mesh_indices[index_start : index_start + tri_count * 3].astype(np.uint32)
-        stride = int(row["attribute_stride"]) or (
-            4 + (4 if self.has_tangents else 0) + (4 if self.has_vertex_colors else 0) + 4 * self.num_tex_coords
-        )
+        # ``or`` would let a cluster that stores a zero stride read at the width the header
+        # flags imply. That is the repair the core reader refuses: a record this file cannot
+        # hold, read at a width the file never declared (contract 10.71).
+        stride = int(row["attribute_stride"])
+        want = 4 + (4 if self.has_tangents else 0) + (4 if self.has_vertex_colors else 0) + 4 * self.num_tex_coords
+        if stride != want:
+            raise AtreeFormatError(
+                "cluster %d declares a mesh attribute stride of %d, the header flags make it %d"
+                % (cluster, stride, want)
+            )
         attr_start = int(row["attribute_offset"])
         if count:
+            if attr_start < 0 or attr_start + stride * count > self.mesh_attributes.nbytes:
+                raise AtreeFormatError(
+                    "attribute range [%d, %d) is outside the %d byte stream"
+                    % (attr_start, attr_start + stride * count, self.mesh_attributes.nbytes)
+                )
             records = self.mesh_attributes[attr_start : attr_start + stride * count].reshape(count, stride)
         else:
             records = np.zeros((0, stride), dtype=np.uint8)
@@ -707,8 +824,27 @@ class FallbackResource(object):
     def _decode_voxels(self, cluster: int, row: np.void) -> FallbackGeometry:
         brick_start = int(row["brick_offset"])
         brick_count = int(row["num_bricks"])
+        # The same three refusals ``core.resource._decode_voxel_cluster`` makes before it
+        # touches a brick: a range running past the array, a mask total disagreeing with the
+        # cluster's own voxel count, and an edge length that is not a length. Clipping the
+        # slice instead would decode a cluster with fewer bricks than it claims, and the
+        # attribute stream would still be read at the claimed count.
+        if brick_start + brick_count > self.bricks.shape[0]:
+            raise AtreeFormatError(
+                "cluster %d bricks [%d, %d) exceed the brick array"
+                % (cluster, brick_start, brick_start + brick_count)
+            )
         bricks = self.bricks[brick_start : brick_start + brick_count]
         lod = float(row["lod_error"])
+        # ``lod_error`` is the voxel edge: it scales the centers below and the box the
+        # renderer expands from them, so a cluster that does not carry a positive one has no
+        # volume. The core reader refuses it; reading it as zero boxes would be the second
+        # implementation quietly agreeing instead of disagreeing.
+        if not lod > 0.0:
+            raise AtreeFormatError(
+                "voxel cluster %d has lod_error %g, which is not a positive voxel edge"
+                % (cluster, lod)
+            )
         if bricks.shape[0] == 0:
             return FallbackGeometry(
                 cluster=cluster,
@@ -724,6 +860,22 @@ class FallbackResource(object):
         )
         counts = popcount64(mask)
         total = int(counts.sum())
+        claimed = int(row["num_voxels"])
+        if total != claimed:
+            raise AtreeFormatError(
+                "cluster %d brick masks hold %d voxels, its header says %d"
+                % (cluster, total, claimed)
+            )
+        # FORMAT.md 4 orders the bricks of a cluster by strictly increasing ``vertex_offset``,
+        # which a mask holding nothing cannot do: it would start on the same index as its
+        # predecessor. ``core.resource`` refuses the same shape for the same reason.
+        empty = np.flatnonzero(counts == 0)
+        if empty.size:
+            at = int(empty[0])
+            raise AtreeFormatError(
+                "cluster %d brick %d holds no voxel, which the strictly increasing "
+                "vertex_offset rule forbids" % (cluster, at)
+            )
         starts = np.concatenate([[0], np.cumsum(counts)])[:-1].astype(np.int64)
         brick_order = np.repeat(np.arange(brick_count, dtype=np.int64), counts)
         # Voxel records follow ascending mask bit order inside each brick, so the
@@ -750,18 +902,68 @@ class FallbackResource(object):
         block_max = np.stack([(low & 3) + 1, ((low >> 2) & 3) + 1, ((low >> 4) & 3) + 1], axis=1)
         offsets = np.stack([bits & 3, (bits >> 2) & 3, (bits >> 4) & 3], axis=1)
         positions = (origin[brick_order].astype(np.float32) + offsets.astype(np.float32) + np.float32(0.5)) * np.float32(lod)
-        stride = int(row["voxel_attribute_stride"]) or (
-            4 + (4 if self.has_tangents else 0) + 4 + 4 * self.num_tex_coords
-        )
+        # The record width is the header's answer, not something this cluster may claim
+        # beside it: reading a record at a width the flags never declared lands every field
+        # on the wrong bytes and still decodes into plausible vectors (contract 10.71). The
+        # old code wrote ``or`` here, which turned a stored zero into the header's own number
+        # and made the disagreement invisible.
+        stride = int(row["voxel_attribute_stride"])
+        want = 4 + (4 if self.has_tangents else 0) + 4 + 4 * self.num_tex_coords
+        if stride != want:
+            raise AtreeFormatError(
+                "cluster %d declares a voxel attribute stride of %d, the header flags make "
+                "it %d" % (cluster, stride, want)
+            )
+        attr_off = int(row["voxel_attribute_offset"])
+        if attr_off % stride:
+            raise AtreeFormatError(
+                "cluster %d voxel attributes start at byte %d, mid record of a %d byte stride"
+                % (cluster, attr_off, stride)
+            )
+        base = attr_off // stride
+        # ``vertex_offset`` is a global voxel record index, as the builder writes it, so the
+        # first brick of a cluster starts on the cluster's own attribute base. When it did not,
+        # this used to subtract the base from every record and hope the result was the local
+        # numbering: a repair that could go negative, and a negative index into ``gathered``
+        # reads from the end of the array, so a cluster whose stream ran off one end answered
+        # with the attributes of a cluster at the other. Now the disagreement is what it is --
+        # a file whose two tables do not describe each other -- and it is refused by name.
+        first = int(bricks["vertex_offset"][0])
+        if first != base:
+            raise AtreeFormatError(
+                "cluster %d starts at voxel %d but its attribute stream starts at %d"
+                % (cluster, first, base)
+            )
+        local = bricks["vertex_offset"].astype(np.int64) - base
+        if brick_count > 1:
+            gaps = np.diff(local)
+            wrong = np.flatnonzero(gaps != counts[:-1].astype(np.int64))
+            if wrong.size:
+                at = int(wrong[0])
+                raise AtreeFormatError(
+                    "cluster %d brick %d starts %d voxels after brick %d, which holds %d"
+                    % (cluster, at + 1, int(gaps[at]), at, int(counts[at]))
+                )
         inner = np.arange(total, dtype=np.int64) - starts[brick_order]
+        # Global record indices, straight off the stored ``vertex_offset``, so the gather below
+        # indexes the whole stream the way the file lays it out rather than trusting the base
+        # this function just derived from the cluster's own offset field.
         record = bricks["vertex_offset"].astype(np.int64)[brick_order] + inner
-        # vertex_offset is a global voxel record index, as the builder writes it.
         all_attributes = self.voxel_attributes
         limit = int(all_attributes.shape[0])
+        if attr_off + total * stride > limit:
+            raise AtreeFormatError(
+                "cluster %d voxel attribute range [%d, %d) is outside the %d byte stream"
+                % (cluster, attr_off, attr_off + total * stride, limit)
+            )
         if record.size:
-            highest = int(record.max()) * stride + stride
-            if highest > limit:
-                record = record - int(row["voxel_attribute_offset"]) // stride
+            lowest = int(record.min())
+            highest = int(record.max())
+            if lowest < 0 or highest >= limit:
+                raise AtreeFormatError(
+                    "cluster %d voxel records run %d..%d, the attribute array holds %d"
+                    % (cluster, lowest, highest, limit)
+                )
         gathered = all_attributes[(record * stride)[:, None] + np.arange(stride)[None, :]]
         attrs = self._decode_attributes(gathered, self.decode_infos[int(row["decode_info_index"])])
         per_brick = self._per_brick_material(brick_count, row)
@@ -781,7 +983,15 @@ class FallbackResource(object):
             voxel_size=lod,
             voxel_ndf=1 if self.voxel_ndf else 0,
             bounds=bounds,
-            block_max=block_max,
+            # The four per brick arrays of contract section 3, under the names ``Geometry``
+            # gives them. ``brick_extent`` is the stored ``block_max``, so the box a brick
+            # draws is the range the file states and not a lattice re-derived from the
+            # float centers; without these rows the render layer cannot answer a brick
+            # granularity at all and the fallback reader silently had no such mode.
+            brick_counts=counts.astype(np.int32),
+            voxel_brick_index=brick_order.astype(np.int64),
+            brick_origin=origin.astype(np.int32),
+            brick_extent=block_max.astype(np.int32),
             **attrs,
         )
 
@@ -847,6 +1057,14 @@ class FallbackResource(object):
 
 def octahedron_decode_arrays(x: np.ndarray, y: np.ndarray, bits: int) -> np.ndarray:
     """Vectorized form of the C++ octahedronDecode for 8 bit coordinates."""
+    # The same guard ``core.decode.octahedron_decode_xy`` carries. ``_parse`` refuses a
+    # header that claims anything but 8, so the reader cannot reach this with a bad count;
+    # a direct caller can, and bits outside 1..8 divides by a quantum the two u8 lanes were
+    # never written in -- 0 divides by zero and 16 reads back the pair scaled to nothing.
+    if bits < 1 or bits > NORMAL_BITS_STORED:
+        raise AtreeFormatError(
+            "octahedral bit count out of range 1..%d: %d" % (NORMAL_BITS_STORED, bits)
+        )
     qmax = np.float32((1 << int(bits)) - 1)
     fx = x.astype(np.float32) * np.float32(2.0) / qmax - np.float32(1.0)
     fy = y.astype(np.float32) * np.float32(2.0) / qmax - np.float32(1.0)

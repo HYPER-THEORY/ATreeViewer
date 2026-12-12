@@ -121,7 +121,7 @@ parent's index.
 | Offset | Type | Field | Meaning |
 | --- | --- | --- | --- |
 | 0 | u32 | `flags` | 0 = mesh, 1 = voxel; the other payload is zero |
-| 4 | f32 | `lod_error` | voxel size for a voxel cluster, 0 for a mesh cluster |
+| 4 | f32 | `lod_error` | voxel size for a voxel cluster, 0 for a mesh cluster; the container stores no second pitch, so a reader that names the field `voxel_size` is copying this number, not measuring another one |
 | 8 | u32 | `decode_info_index` | index into `decode_infos` |
 | 12 | u32 | `first_material_range` | index into `material_ranges` |
 | 16 | u32 | `num_material_ranges` | count of them |
@@ -424,6 +424,15 @@ the CLI shows to the user.
 Every message is forced onto a single line of printable ASCII by
 `errors.single_line_ascii`, because the CLI writes errors into a one line JSON
 envelope.
+
+The list above is enforced twice, by design. `cli/_fallback.py` is the header and
+payload reader a `--fallback-reader` session uses when the core import is unavailable,
+and it restates these conditions with the same numbers spelled out -- `normal_bits` 8,
+`uv_bits` 16, `num_tex_coords` 0..4, a positive `lod_error`, a strictly increasing
+`vertex_offset` with no brick of zero voxels -- rather than accepting a field and
+masking it down. A mirror that rejected less than the reader it mirrors would answer a
+query about a file the product calls corrupt, so the two are checked against each other
+by `tests/test_core_format.py` on the same fixture.
 
 ## 8. What the reader guarantees
 

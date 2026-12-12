@@ -67,8 +67,8 @@ struct DrawParams {
     space: u32,              // 0 = part, 1 = assembly (informational only)
     two_sided: u32,          // 1 flips normals toward the viewer, resolved on the cpu
     material_index: i32,     // -1 when no material is bound
-    has_tangent: u32,        // 0 -> vertex_tangent channel is undefined
-    has_color: u32,          // 0 -> vertex_color channel is undefined
+    has_tangent: u32,        // 0 -> vertex_tangent channel paints MISSING_STREAM
+    has_color: u32,          // 0 -> vertex_color channel paints MISSING_STREAM
     vertex_count: u32,
     index_count: u32,
     node: i32,
@@ -778,11 +778,17 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
             out = vec4<f32>(normal * 0.5 + 0.5, alpha);
         }
     } else if (frame.channel == CH_VERTEX_TANGENT) {
-        var tangent = v.tangent;
         if (draw.has_tangent == 0u) {
-            tangent = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+            // The lie the colour branch below used to tell, one lane over. A draw with no
+            // tangent stream varies a zero vector (``mesh.wgsl`` passes it through because
+            // ``tangent_frame`` expects exactly that), and zero * 0.5 + 0.5 is mid gray --
+            // the same grey an asset that really stored zero tangents paints. The channel
+            // answers "what did the asset say", and for an unbound stream the answer is
+            // nothing, not a direction.
+            out = vec4<f32>(MISSING_STREAM, alpha);
+        } else {
+            out = vec4<f32>(v.tangent.xyz * 0.5 + 0.5, alpha);
         }
-        out = vec4<f32>(tangent.xyz * 0.5 + 0.5, alpha);
     } else if (frame.channel == CH_VERTEX_COLOR) {
         if (draw.has_color == 0u) {
             // No colour stream at all. Black would be indistinguishable from an
