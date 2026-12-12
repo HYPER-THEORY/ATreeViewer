@@ -5060,14 +5060,22 @@ at brick granularity the column is read directly instead of expanded by `brick_c
 normal and attribute lanes are the mean of the occupied cells inside it, with the axis lane folded onto one
 hemisphere before the mean is taken, because a bare mean of eigenvectors that disagree about sign cancels to a
 zero-length direction and paints a black box.  The compute path takes the same box through `extent` in the
-`Voxel` struct rather than a constant side, `setup_voxel` clamps it with
-`let half = max(v.extent.xyz, vec3<f32>(1.0e-6));`, and `pack_voxel_records` writes the half extents into
-record lane 24:27 beside the pitch in lane 3.  A box is a box either way: eight vertices, twelve triangles,
+`Voxel` struct rather than a constant side, `setup_voxel` refuses a unit whose three extents are all
+non-positive rather than flooring them, and `pack_voxel_records` writes the half extents into record lane
+24:27 beside the pitch in lane 3.  (This sentence read `setup_voxel clamps it with let half =
+max(v.extent.xyz, vec3<f32>(1.0e-6));`, which was the code at the time of writing and is not the code now;
+10.72 records why the floor became a refusal and what each spelling does to a flat box.)  A box is a box
+either way: eight vertices, twelve triangles,
 thirty-six indices, one record, one material run.  Only the count changes.  `voxel_aabb` answers the same two
 corners for both units on every cluster of D, worst delta 2.4e-07, which is what the stored tightness buys: the
 union of the brick boxes is the union of the cells they wrap, so the switch moves no silhouette and
 `GpuGeometry.bounds` stays the cluster's own stored box in either unit.  A drawn box already reaches half a cell
-past that stored box at cell granularity, and this change neither fixes nor worsens it.
+past that stored box at cell granularity, and this change neither fixes nor worsens it -- 10.72 owns the cull box
+that margin was being spent on.  Measured again per cluster over four shipped assets while that cull was being
+read: the worst over-reach of the drawn boxes past the centre span is 0.5000 cell against an inflation of exactly
+0.5 cell, which is the sentence above stated as a margin instead of as a box -- the half cell is exactly enough and
+carries no slack, and a few clusters come back a hair above 0.5 in float32 at the asset's own ULP scale rather than
+disagreeing about the lattice.
 
 **The wiring.**  `ViewerRenderer.set_voxel_granularity` and `voxel_granularity`, the controller's
 `_apply_render_option` group with `_renderer_has` guarding the reply's `applied`, `voxel_granularity
@@ -5510,3 +5518,189 @@ archive), so the UI text changes in this section are gated by `test_ui_docks.py`
 in progress `main` took dev1's corner card ruling as 10.67, dev5's dock split as 10.68, the
 status line reading as 10.69 and the representation pick as 10.70.  Nothing here depends on
 those four, and nothing in them depends on this one.
+
+## 10.72 The eye is not the near plane, a tie is a race, and half a cell is not a brick's reach
+
+**The report.**  L5 arrived as six items with a constraint: the work stays in
+`worktrees/dev5` on `dev/5`, every other branch including `main` is off limits, nothing merges
+back.  Five of the six are not pixel defects -- on this machine every one of them measured zero
+pixels lost -- and all six are the same fault as 10.71's: a number, a comment, or a box that
+states something the code does not do.  What differs is how they were found.  10.71's came out of
+asking what a frame printed; these came out of reading the shader against its own Python mirror,
+line against line, which is the check that finds a count answering the wrong question.
+
+**Two planes, not one set measured twice.**  `boxes_cross_near` asks whether a box's nearest
+corner falls outside the projection's near plane.  `setup_voxel` declines on
+`dist_near = -(box_view.z + radius.z) <= 1.0e-6`, which is the distance from the *camera*, because
+the hull below it divides by that distance.  Those are two planes `near` apart on one axis and two
+thresholds, so the gap between them is a set difference and not a rounding margin -- the report
+insisted on that wording and it is the correct one.  Reaching the eye implies crossing the near
+plane, not the reverse: the eye set is the subset, and the difference is boxes that straddle the
+near plane while sitting wholly in front of the camera.  A box lying *entirely* inside that slab is
+culled by the frustum test before either count is taken, so the surviving case is the straddle --
+and a straddling box is rasterized.  It loses only the pixels whose hit lands nearer than the near
+plane, to the per pixel depth test, where the triangle pipeline clips the polygon and paints the
+remainder.  That is a coverage difference.  The counter published as `near_plane_ranges` answered
+neither question, in both directions, and the note attached to it claimed those ranges are
+"painted by the hardware path only", which contradicts two lines of the same tree:
+`voxel_fallback` is set when `job_for` answers `None`, and `_encode_draws` skips a voxel record once
+the compute pass took a job for it.  A range the shader declines has already lost its triangles, so
+it leaves the frame on both backends and the honest disclosure is that it leaves.  `eye_plane(view)`
+and `boxes_reach_eye(boxes, view)` mirror the shader's plane and its un-normalised constant exactly,
+`select()` takes the view and reports `near_plane_ranges`/`near_plane_voxels` beside
+`eye_ranges`/`eye_voxels` with `eye_measured` saying whether a view was even there, and the note
+names both shapes and refuses to promise a rescue.  A frame with the camera inside a cluster reads
+`hardware=28152 compute=28152 lost=0 eye_ranges=2 eye_voxels=5`; the same fixture with the eye half
+a near plane in front of the drawn hull reads `near_plane_ranges=2 eye_ranges=0` with no pixels
+either way lost.  Both backends agreed before this change and after it.  What changed is that the
+number next to them means what the shader does.
+
+**The tie was a plain store.**  Eleven of the twelve cell accesses in `raster_walk` are atomic.
+`else if (current == key)` published with `Colors[idx] = painted`.  The key carries depth and no
+box index, so *every* box at one quantized depth matches the cell and writes the pixel: two threads
+of one dispatch, one location, two plain stores, which WGSL calls a data race with undefined
+behaviour rather than a harmless last writer wins.  The comment above the function said the publish
+half "needs no atomic of its own" and did not count that branch, and a barrier is no help either --
+the race is between the writers, not across the boundary.  `atomicStore(&Colors[idx], painted)` now,
+with `@group(4) @binding(1)` declared `array<atomic<u32>>`.  `voxel_resolve.wgsl` still reads the
+same memory as a plain `array<u32>`, which is legal only because the two views never share a usage
+scope; that sentence used to live in one module and now lives in both, because a reader of the
+resolve alone would otherwise take the mismatch for a bug.  Witness: two coincident boxes -- 2
+voxels in 1 workgroup, so the race is intra-workgroup and there is no barrier to blame -- paint
+`hardware=30276 compute=30276 lost=0 interior=0 mad=0.00 LSB`.  The interior count is the shape
+that matters: a cell left with a depth and no colour resolves to nothing, so damage shows up as a
+hole *inside* a silhouette.  A machine that shows no hole is not evidence the store was legal, so
+the gate that forbids the plain form is on the source text.
+
+**What one pass may not claim.**  The claim dispatches and the publish dispatches sit in one
+compute pass, and two comments said the dispatch boundary orders them "absolutely", in the same
+breath as "the ordering the one pass design could not get".  WebGPU puts visibility at pass
+boundaries; two dispatches inside one pass are ordered by the implementation.  The upstream record
+has an issue opened in January 2026 and closed in March by a pull request about precisely this
+shape -- a same-pass dispatch pair judged ordered because the buffer usage had not changed, and the
+barrier skipped -- and `wgpu==0.33.0` is pinned here without anyone having shown which side of that
+fix it sits on.  The part of the item that is not in question is done: the wording states a
+dependence, names the failure shape the dependence protects against, points at the local gate, and
+says the gate is not portable evidence given that the tearing acceptance already tolerates five per
+cent of a silhouette and 12 LSB.  Moving publish into its own compute pass is written as the fix
+rather than being taken: `wgpu` charges about four microseconds per dispatch record, and whether
+that is affordable is the same ledger L4's dispatch-count root cause has to close.
+
+**`all()` against `any()`, measured.**  The reject is `if (all(half <= vec3<f32>(0.0)))` and its
+mirror test pinned the source text under a failure message claiming the opposite of the contract:
+"a box with no extent is being inflated instead of painted nothing", filed at a time when nothing
+was being inflated.  The message is fixed and the choice is now behavioural.  `box_template()`'s
+eight signs and twelve triangles are put through the same corner scaling the mesh path uses and the
+triangle areas answer it: 12 paintable triangles for a cube, 4 for a sheet with one collapsed axis,
+0 for a line with two.  `all` accepts both flat classes, `any` refuses both.  So `all` keeps a box
+the mesh cannot paint and `any` would decline a box the mesh paints -- neither spelling is the
+mesh's rule, and the shipped one is the one that keeps a paintable flat box paintable, which is
+also what a347f3b chose rejection over flooring for.  The class `all` diverges on is unreachable
+through the API today: `render/voxel.py` refuses a brick with a non-positive extent on any axis and
+a cell carries the same length on all three.  A second case measures that unreachability instead of
+asserting it, so an asset that ever makes the class reachable fails here rather than silently.
+
+**The doc line, and the margin it was spent on.**  10.67 says `setup_voxel` clamps the record's
+extent with `let half = max(v.extent.xyz, vec3<f32>(1.0e-6));`.  The code refuses; the sentence is
+corrected in place and says what it used to claim.  Re-measured per cluster over four shipped
+assets while the cull was being read: the worst over-reach of the drawn boxes past the centre span
+is 0.5000 cell against an inflation of exactly 0.5 cell, and a few clusters come back a hair above
+0.5 in float32 at the asset's own ULP scale.  That is 10.67's own "the union of the brick boxes is
+the union of the cells they wrap" stated as a margin instead of as a box: the half cell is exactly
+enough at cell granularity and carries no slack.  A margin of zero deserves to be named where it is
+spent, so `voxel_cull_bounds` says so on the line that spends it, and buys no epsilon nobody
+measured.
+
+**A brick is wider than half a cell.**  `voxel_cull_bounds` could not see `brick_extent`.  Its
+margin is `voxel_size / 2`, which is exactly a cell's reach and nothing like a brick's: the half
+range of a brick is `brick_extent * voxel_size / 2` per axis.  10.67's per-cluster measurement came
+back 0.0000 over-reach because cluster 1 of the shipped assets fills its lattice -- every
+`brick_counts` entry is 64 -- which is a property of the bake, and the report's own objection that
+the sign of that measurement was taken the wrong way is fair: no number about a bake bounds a rule
+about a box.  The construction instead: one occupied cell at offset `(3, 3, 3)` of a four wide
+brick, pitch 0.1, puts the centre at 0.35, the drawn box at `[0.0, 0.4]`, and the cull box at
+`[0.30, 0.40]` -- three cells short on the low side, measured as `cull box short of the drawn box
+by 3.00 cells`.  Aimed a four degree cone at the low part of that brick, the two answers differ
+completely: with the drawn hull the cluster enters the raster and paints 144,000 pixels, with the
+half cell margin it is culled and paints 0.  `GpuGeometry` therefore carries `box_bounds`, the hull
+of the centre and extent lanes read back off the packed records at upload with the same finiteness
+gate the records get, `_Draw` copies it beside `voxel_unit`, and the cull prefers it.  A brick draw
+with no hull still takes the old margin and now says so -- `voxel cull fell back to a half cell
+margin on a brick draw ...`, fixed text, into `fidelity_notes()["runtime"]`, which the CLI frame
+reply carries and the status line counts.  Measured per granularity rather than once: at cell
+granularity the drawn hull and the inflated centre box are the same box, which the same case
+asserts, so the shipped zero over-reach is confirmed as an assembly effect and not as evidence that
+the rule was right.
+
+**The lattice stepped the same axis twice.**  `grid_lines` took `near_axis, far_axis = perp` out of
+a fixed pair, so its three directions walked y, x and x: Z was never thinned and the docstring
+described a cycle the code did not do.  Planes were counted `max(2, round(extent / pitch) + 1)`,
+which overshoots a box whose span is not a whole number of pitches -- 0.200 of a box, measured as
+0.5 of a pitch in three directions -- and 10.71's `min(1.0, ...)` clamp, deleted in this batch,
+was treating that symptom.  Restoring the clamp is not the fix: with planes laid out from the low
+face at whole pitches, a clamped count pushes the last face onto `hi` and makes the spacing uneven,
+so the count and the layout had to change together.  Planes are now counted by flooring the span
+with a trust floor of eight float32 epsilons of the box's own coordinates over the pitch, capped at
+a quarter of a pitch, so a remainder that small is storage error rather than a fact about the asset
+and a whole-pitch box is never called ragged by 4e-7.  Directions cycle `(d+1)%3, (d+2)%3`, so each
+of the three steps a different axis exactly once, and a pitch that does not tile the box is
+reported -- `voxel_grid_hint: %d axes whose pitch does not tile the box, remainder up to %.3f of a
+pitch on axis %s` -- through the overlay lane of the same fidelity list.  No line leaves the box
+now: pitch 0.7 on a box of half width 1 keeps every coordinate inside it, lattice gaps equal the
+pitch, and three axes report a remainder between 0.5 and 1.0.  Three exactly tiling boxes report
+none.  The real asset is undisturbed: 48 voxel draws across 24 pitch kinds from 0.0091 to 0.1412,
+`voxel_grid_hint` 8415 px, all layers 19760 px, and a rebuild-every-frame cost of 5.84 ms.
+
+**Evidence.**  The fourteen new cases cost 2.46 s.  `tests/selftest.py` answers 1085 pass, 0 fail,
+0 error, 7 skip (0 blocked) in 88.50 s of a raised 240 s budget, load witness 1.27x at the start and
+1.38x at the end, both inside the 1.60 quiet band; the repeat run answered the same 1085 in 83.99 s
+with its start sample at 1.80x and its end sample at 1.41x, so the machine was louder when that one
+began and quieter when it ended.  `test_render_voxel` (60) and `test_render_debug` (50) together run
+110 cases in 3.7 s.  Two earlier runs on a machine that got busier mid suite came
+back with five and two failures, and every one of them was a wall clock gate on a module this change
+does not reach -- `test_core_format.HierarchyProjectionAssetTest.test_fifty_cache_hits_stay_below_one_build`,
+`test_ui_app.TestAsyncLoad.test_the_event_loop_keeps_answering_through_a_long_load` and
+`test_ui_docks.TestFirstFrameAfterClose.test_closing_the_viewport_itself_leaves_nothing_owing_a_frame`,
+which pass together in 0.909 s on an idle process.  `tools/check_ascii.py` is clean over 85 files and
+`tools/check_py310.py` over 71.  Nothing moved in the channels this report did not accuse: the five
+attribute channels still agree at `xor=1` over roughly 7,324 pixels, 0.01 per cent of the union, with
+worst difference 1.00 LSB and a frame between 1.8 and 3.0 ms, and the head-on-face pose still reads
+`hardware=4660 compute=4660 lost=0 mad=0.00 LSB`.  The default tier's own 50 s guard was exceeded by
+this machine before these cases existed -- 10.67 reports 69.46 s for the same tree on the same kind
+of run -- and 2.46 s of 88.50 s is not what puts it there.
+
+**The gate.**  `VoxelComputeLogicTest` gained `test_the_near_plane_and_the_eye_plane_are_two_different_sets`,
+which measures three witness boxes with both functions and requires the near-only box to be the whole
+difference and the eye set to be a subset; `test_the_eye_count_needs_the_view_it_was_measured_with`,
+which walks the unusable-view door and checks the row comes back un-normalised because normalising it
+would move the shader's threshold; `test_select_reports_the_two_declines_apart`, which reads four
+counters and the note off a stand-in raster and asserts the old hardware phrase is absent;
+`test_the_colour_publish_is_atomic_on_the_branch_where_it_can_race` and
+`test_the_resolve_reads_the_atomic_cells_as_plain_after_a_pass_boundary`, both on shader text;
+`test_the_zero_extent_reject_and_the_expansion_are_measured_not_argued` and
+`test_both_divergent_extent_classes_are_unreachable_from_a_geometry`.  `VoxelComputePixelTest` gained
+`test_two_coincident_boxes_leave_no_hole_in_the_cell_colour`, `test_a_camera_inside_a_cluster_declines_every_box_and_says_so`
+and `test_a_box_across_the_near_plane_is_rasterized_by_the_compute_pass`; the last two shoot both
+backends in one pose and attribute every lost pixel to the interior or the edge of the silhouette.
+`VoxelGranularityTest.test_a_brick_past_the_half_cell_margin_stays_in_the_frame` is the cull case and
+measures both granularities in one run.  `OverlayGeometryTest` gained
+`test_the_three_directions_step_three_different_axes`, which regroups the drawn segments by the single
+axis each one steps and requires `[0, 1, 2]`, and `test_a_box_that_is_not_whole_pitches_stays_inside_itself`
+with `test_a_whole_box_reports_no_remainder` on either side of the ragged report.  One existing pin
+changed wording rather than meaning: the zero-extent mirror test now points at the behavioural case
+instead of restating its own guess.
+
+**Not claimed.**  The one-pass encoding still depends on the dispatch boundary, and nothing in this
+ruling proves that dependency holds on a second backend; the fix is a separate pass and it is
+unwritten because its cost belongs to L4.  The eye count is taken on the world hull of a whole
+material range, so it never under-reports at range level and is free to over-report -- an empty corner
+of a hull reaches a plane no voxel inside it does -- and the shader's own decline is per voxel.
+`box_bounds` is computed at upload, so a geometry mutated after its entry was built keeps a stale hull
+until the draw signature changes; the test forces that with `set_items([])` rather than trusting it.
+`voxel_grid_hint` still draws the cell lattice under a brick picture, which 10.67 chose and this
+change leaves alone.  The ragged note says the pitch does not tile the box, not which of the two is
+wrong, and a pitch far smaller than a cluster's offset cannot resolve its own lattice at all -- below
+the trust floor the function declines to call it ragged.  No pixel difference was expected from any
+of these six items and none was found: the frame was already the frame.  What was wrong was the
+count beside it, the atomicity of one store, four sentences about ordering, one line of 10.67, the box
+a cull read, and the axis a lattice stepped.

@@ -8,11 +8,17 @@
 // wgpu-native rejects: a buffer used for draw_indirect may not appear in a bind
 // group of the same usage scope.
 //
+// Both cell arrays are declared atomic by the raster module and plain here, and that mix
+// is only legal because the two views never share a usage scope: the raster writes them in
+// a compute pass and this module reads them in a render pass. A pixel written by an
+// atomicStore and read by a plain load across a pass boundary is the defined case; the
+// undefined one would be a plain store racing another plain store inside the dispatch.
+//
 // Binding ABI (must match atreeviewer/render/voxel_compute.py):
 //   resolve layout, group 0:
 //     @binding(0) uniform   Screen      viewport size and the sRGB lane below
 //     @binding(1) storage   u32[]       inverted depth cells, read only
-//     @binding(2) storage   u32[]       packed RGBA8 cells, read only
+//     @binding(2) storage   u32[]       packed RGBA8 cells, read only, written atomic
 //   finalize layout, group 0:
 //     @binding(3) storage   Counters    read only
 //     @binding(4) storage   u32[]       indirect arguments, read write

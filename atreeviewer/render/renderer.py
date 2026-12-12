@@ -204,6 +204,13 @@ class _Draw:
     geo: Any = None
     #: Cluster local bounds and the model matrix, used for the frustum test.
     bounds: Any = None
+    #: Local space hull of the boxes this record draws, from ``GpuGeometry.box_bounds``.
+    #: ``bounds`` is the cluster's stored box, which a brick reaches past, so the cull asks
+    #: for this one and falls back to the centre span grown by half a cell.
+    box_bounds: Any = None
+    #: What one drawn box stands for here, copied off the uploaded entry so a note can say
+    #: which unit was being culled.
+    voxel_unit: str = "voxel"
     model: Any = None
     #: Box edge length of a voxel cluster, 0.0 for a mesh cluster. The debug overlay
     #: uses it to place the voxel lattice of ``voxel_grid_hint``, and the compute cull
@@ -375,26 +382,76 @@ def world_aabbs(bounds: Sequence[Any], models: Sequence[Any]):
     return boxes, usable
 
 
-def voxel_cull_bounds(bounds: Any, voxel_size: float, lod_error: float = 0.0) -> Any:
-    """``bounds`` grown by half a voxel edge, so it spans the boxes not the centers.
+def voxel_cull_bounds(bounds: Any, voxel_size: float, lod_error: float = 0.0,
+                      drawn: Any = None) -> Any:
+    """A local space box that contains every box the cluster draws, for the frustum test.
 
-    ``core.decode.voxel_centers`` gives the position of each occupied cell, and
-    ``positions_bounds`` of those centers is what lands in ``draw.bounds``; the cluster
-    then draws a box of ``voxel_size`` around every one of them. Culling on the center
-    span therefore clips a margin of half a voxel on all six sides, and a cluster whose
-    boxes cover screen pixels while every center sits outside the frustum disappears
-    for the frame. The inflate is done in local space so ``world_aabbs`` pushes the
-    margin through the instance rotation the same way it pushes the box.
+    ``drawn`` is that box already, as ``GpuGeometry.box_bounds``: the hull of the expanded
+    boxes, read off the same centre and extent lanes the rasterizer uses. When it is there
+    it is the answer, because it is the thing being drawn and it is right at any granularity.
+
+    ``voxel_size`` is the fallback, and it is only right for one unit. A cell box is
+    ``voxel_size`` wide around an occupied centre, and ``core.decode.voxel_centers`` reports
+    the centres, whose ``positions_bounds`` is what lands in ``draw.bounds``, so the center
+    span grown by half an edge spans the cells exactly. A brick is not: its half range is
+    ``brick_extent * voxel_size / 2`` per axis, so a brick whose cells reach four deep
+    stands two cells proud of the centre it was counted from, and a box inflated by half a
+    cell does not contain it. Culling on that smaller box drops a cluster whose bricks cover
+    screen pixels, with nothing said about it. Ruling 10.67 measured the shipped assets at
+    zero over-reach per cluster because their bricks fill their lattice, which is a property
+    of the bake rather than a rule: a single occupied cell at offset ``(3, 3, 3)`` of a
+    four wide brick puts its centre at ``3.5 * pitch``, draws a box from ``0`` to
+    ``4 * pitch``, and leaves the inflated centre box short by three cells on the low side.
+
+    ``lod_error`` stays as the pitch stand-in it always was. The inflate is done in local
+    space so ``world_aabbs`` pushes the margin through the instance rotation the same way it
+    pushes the box.
     """
+    if bounds is None or _box_is_absent(bounds):
+        return bounds
+    if drawn is not None and not _box_is_absent(drawn):
+        try:
+            hull = np.asarray(drawn, np.float32).reshape(2, 3)
+        except (TypeError, ValueError):
+            hull = None
+        if hull is not None and bool(np.isfinite(hull).all()) and bool(
+                (hull[1] >= hull[0]).all()):
+            return hull
     size = float(voxel_size or 0.0) or float(lod_error or 0.0)
-    if bounds is None or size <= 0.0 or _box_is_absent(bounds):
+    if size <= 0.0:
         return bounds
     try:
         local = np.asarray(bounds, np.float32).reshape(2, 3)
     except (TypeError, ValueError):
         return bounds
+    # Exactly enough and no more. A cell box is ``voxel_size`` wide on an occupied centre, so
+    # the centre span grown by half an edge is the union of the cells, to the last bit of the
+    # arithmetic: ruling 10.67's measurement of four shipped assets puts the worst per cluster
+    # over-reach of the drawn boxes at 0.5000 cell against an inflation of exactly 0.5. That is
+    # 10.67's "the union of the brick boxes is the union of the cells they wrap" read as a margin
+    # instead of as a box. The margin is therefore zero, and a few of those clusters come back a
+    # hair above half a cell in float32 -- ULP scale at the asset's own coordinates, not a fact
+    # about the lattice. This line does not buy slack for it, because an epsilon here is a number
+    # nobody measured; the case where the margin matters at all is the brick draw, and that one
+    # reads ``drawn``.
     half = np.float32(size * 0.5)
     return np.stack([local[0] - half, local[1] + half]).astype(np.float32)
+
+
+def eye_plane_for(camera: Dict[str, Any]) -> Optional[np.ndarray]:
+    """The view row the compute rasterizer measures its own reject against, or ``None``.
+
+    ``voxel_compute.boxes_reach_eye`` needs the matrix the frame was drawn with, not the
+    frustum planes derived from it: the shader declines a box at the eye plane, and the
+    projected near plane is a different plane. Same ``None`` door as
+    :func:`frustum_planes_for` -- no view, or an unreadable one, means count nothing.
+    """
+    try:
+        from .voxel_compute import eye_plane
+    except ImportError:
+        return None
+    view = camera.get("view") if isinstance(camera, dict) else None
+    return eye_plane(view)
 
 
 def frustum_planes_for(camera: Dict[str, Any]) -> Optional[np.ndarray]:
@@ -1219,6 +1276,8 @@ class ViewerRenderer:
                     material_index=material_index,
                     geo=geo,
                     bounds=geo.bounds,
+                    box_bounds=getattr(geo, "box_bounds", None),
+                    voxel_unit=str(getattr(geo, "unit", "voxel") or "voxel"),
                     model=geo.transform,
                     voxel_size=float(getattr(geo, "voxel_size", 0.0) or 0.0),
                 )
@@ -1747,6 +1806,11 @@ class ViewerRenderer:
         its own docstring promises a reported fallback: leaving the record out of the
         job list is not a fallback, because the resolve replaces every voxel draw once
         any job survives, so the cluster would render in neither path.
+
+        The box the cull works on is the hull of the boxes being drawn, not the cluster's
+        stored bounds: a brick stands proud of the centre it was counted from by half its
+        own extent, and a margin of half a cell does not cover that. See
+        :func:`voxel_cull_bounds`.
         """
         raster = self._raster
         if raster is None:
@@ -1777,15 +1841,32 @@ class ViewerRenderer:
             return None
         # One batched box pass for the frame rather than a corner expansion per
         # cluster: the cull has to cost far less than the dispatch it protects.
-        boxes, usable = world_aabbs(
-            [voxel_cull_bounds(draw.bounds, draw.voxel_size) for draw in picked],
-            [draw.model for draw in picked])
+        cull = []
+        blind = 0
+        for draw in picked:
+            hull = draw.box_bounds
+            if (hull is None or _box_is_absent(hull)) and draw.voxel_unit != "voxel":
+                # A brick draw with no drawn hull falls back to the centre span grown by
+                # half a cell, and a brick reaches further than that, so the cull may drop
+                # boxes that are on screen. Say so instead of being quiet about the one
+                # case that margin was not derived for.
+                blind += 1
+            cull.append(voxel_cull_bounds(draw.bounds, draw.voxel_size, drawn=hull))
+        if blind:
+            # Fixed text for the same reason as the fallback note below: this list
+            # deduplicates by sentence, and a count in it costs a line per change.
+            self._note(
+                "voxel cull fell back to a half cell margin on a brick draw, whose boxes "
+                "reach past it, so a cluster may be culled while still on screen"
+            )
+        boxes, usable = world_aabbs(cull, [draw.model for draw in picked])
         # The margin must not buy an absent box a small one: ``world_aabbs`` cannot see
         # the difference any more once the row is padded, so re-apply the judgement to
         # the entry the draw actually carries.
         usable = usable & ~np.fromiter(
             (_box_is_absent(draw.bounds) for draw in picked), bool, len(picked))
-        return raster.select(jobs, boxes, planes, usable)
+        return raster.select(jobs, boxes, planes, usable,
+                             view=eye_plane_for(self._camera))
 
     def _encode_voxel_compute(self, encoder, width, height):
         """Record the compute passes.
@@ -1883,6 +1964,13 @@ class ViewerRenderer:
             if resolve and draw.voxel and not draw.voxel_fallback:
                 # Replaced by the cell resolve. A record the raster refused is not
                 # replaced by anything, so it keeps its hardware draw.
+                #
+                # The trade is per range, and the rasterizer's own rejects are per voxel,
+                # so the two do not line up: a box ``setup_voxel`` declines -- one that
+                # reaches the eye, or one with no extent -- is skipped here as well, and
+                # lands in neither picture. That is the asymmetry ``VoxelComputeRaster
+                # .select`` counts and names in its note, and the reason that note may not
+                # claim the hardware path picks the boxes up.
                 continue
             vertex_buffer = draw.vertex_buffer
             index_buffer = draw.index_buffer

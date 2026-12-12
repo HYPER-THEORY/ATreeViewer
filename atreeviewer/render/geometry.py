@@ -240,6 +240,16 @@ class GpuGeometry:
     voxel_size: float = 0.0
     #: What one drawn box stands for: ``"voxel"`` or ``"voxel_brick"``.
     unit: str = "voxel"
+    #: ``(2, 3)`` local space hull of the boxes this entry actually draws, read back off
+    #: the packed records rather than re-derived from the source geometry.
+    #:
+    #: ``bounds`` is the cluster's own stored box, which is the same pair of corners in
+    #: either unit, and a brick is wider than half a cell: its half range is
+    #: ``brick_extent * voxel_size / 2`` per axis, so at brick granularity the drawn hull
+    #: reaches further than the stored box on any axis whose brick is not a single cell.
+    #: Frustum culling needs the hull, not the stored box, or it drops a cluster whose
+    #: boxes are on screen. Zeroed for a mesh cluster, which has no unit and no records.
+    box_bounds: Optional[np.ndarray] = None
     #: The asset's ``voxel_ndf`` header field, copied off the decoded record so a
     #: draw can say which payload its colour A lane carries. 0 for a mesh, whose
     #: lane is the imported vertex alpha.
@@ -1188,10 +1198,25 @@ class GeometryCache:
         voxel_buffer = None
         voxel_count = 0
         voxel_size = 0.0
+        box_bounds = np.zeros((2, 3), np.float32)
         if str(getattr(geo, "kind", "mesh")) == "voxel" and block.shape[0]:
             records, voxel_size = pack_voxel_records(geo, key[2])
             voxel_count = int(records.shape[0])
             if voxel_count:
+                # The hull of the boxes that will actually be drawn, from the same two
+                # lanes the compute shader rasterizes against. No second pass over the
+                # source geometry: the records are already in hand here, and a brick's
+                # reach is exactly its centre lane plus its extent lane. A row with no
+                # number in it leaves the hull zeroed, which is the absent box
+                # ``voxel_cull_bounds`` falls back away from the hull on -- the centre span
+                # grown by half a cell, and the renderer says when that is a brick.
+                corners = np.stack([
+                    records[:, 0:3] - records[:, 24:27],
+                    records[:, 0:3] + records[:, 24:27],
+                ])
+                hull = np.stack([corners.min(axis=(0, 1)), corners.max(axis=(0, 1))])
+                if bool(np.isfinite(hull).all()):
+                    box_bounds = hull.astype(np.float32)
                 voxel_buffer = device.create_buffer(
                     label="atree-voxels-%s" % getattr(geo, "cluster", -1),
                     size=max(16, int(records.nbytes)),
@@ -1238,6 +1263,7 @@ class GeometryCache:
             voxel_count=voxel_count,
             voxel_size=voxel_size,
             unit=key[2],
+            box_bounds=box_bounds,
             voxel_ndf=1 if int(getattr(geo, "voxel_ndf", 0) or 0) else 0,
             byte_size=byte_size,
         )
