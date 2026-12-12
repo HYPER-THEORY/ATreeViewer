@@ -5510,3 +5510,115 @@ archive), so the UI text changes in this section are gated by `test_ui_docks.py`
 in progress `main` took dev1's corner card ruling as 10.67, dev5's dock split as 10.68, the
 status line reading as 10.69 and the representation pick as 10.70.  Nothing here depends on
 those four, and nothing in them depends on this one.
+
+## 10.72 A hull bound the walk can outrun is not a bound, so the band widened and a blank frame names itself
+
+**The report.**  The task came in as L4, three parts, on `worktrees/dev4`, to be committed to that
+branch only with no merge into `main`.  L4-1 was filed P1 with a table measured at `voxel`
+granularity on lattice blocks seen head on: 1x1x1 painted 100 pixels, 2x2x2 and 4x4x2 painted
+nothing where the same camera through `voxel_brick` painted 529 and 2209 and the hardware path
+painted 529 and 2209, 3x3x3 agreed at 1369 and 4x4x4 came out 2601 against 2652 -- the same answer
+across eight frame reruns and across fresh renderers, and it entered no disclosure channel at all,
+no note and no fallback count.  Cross-cluster aliasing of the geometry entry, degenerate extents
+and the near plane had already been ruled out.  The first instruction was not to fix anything:
+re-run the whole-cluster scanner over the four shipped assets and either confirm P1 or downgrade it
+and write the downgrade down.  L4-2: a job that is accepted and then writes nothing has no
+self-check, and any frame in which compute paints 0 pixels while hardware does not has to produce a
+note and count as a fallback.  L4-3: `MAX_COVERAGE_RATIO = 0.05` in `tests/test_render_voxel.py`
+tolerates one cluster of a twenty-cluster frame vanishing entirely, and the named fix was to pair
+the tolerance with a disclosure assertion rather than to widen it.
+
+**What came out.**  One rounding, and it accounts for both halves of the table.  `setup_voxel`
+turns the nearest depth any hit of a record's footprint can reach into `near_key`, which is
+`clamp(near_depth, 0, 1)` of `proj[3].z / dist_near - proj[2].z`, and `raster_walk` skips a cell
+whose key beats that bound in *both* passes -- while the depth it stores comes by another route,
+`dot(proj_z, dir) * hit + proj_zw` over `dot(proj_w, dir) * hit + proj_ww`.  For a face parallel to
+the image plane `hit` and `dist_near` are the same distance and the two roundings disagree, the
+walk coming out nearer.  A record's real key then sits past its own bound: the claim pass wins the
+cell, the publish pass looks for exactly the key that is now in it, is skipped by the bound it
+shares with the claim pass, and the cell keeps a depth with no colour -- which the resolve draws as
+nothing.  `cache/probe_band.py` counts those owners with the reject lifted for the publish pass: on
+the 2x2x2 block 529 are turned away and on the 4x4x2 2209, which is every pixel either paints, at
+1 ulp past the bound; across all 2866 voxel clusters of assets A to D at three axis aligned
+cameras, 3,334,963 owners, worst 2 ulps, on an NVIDIA GeForce RTX 4060 Laptop GPU.  The same probe
+reads *no* dropped owners at the camera the viewer fits, because `fit_view`'s direction is
+`(0.65, 0.45, 0.62)` -- no face is parallel, so the walk's hit sits many ulps behind the hull's
+nearest point and the bound is a bound.  That is why the shipped assets lose pixels along edges
+while a synthetic block loses its face, and why the reported whole-cluster blackout is a property of
+the aligned pose rather than of the trees.
+
+**What went in.**  The bound first.  `guard_depth = near_depth - 256.0 * 5.9604645e-8` is 256 ulps
+of the tightest spacing a depth in [0, 1] can have -- 128 times the worst overshoot measured -- and
+`near_key` is built from it now.  A wider band can cost pixel work and cannot change a painted
+result, because the exact key tests in `raster_walk` still decide who wins a cell and who publishes
+to it.  Then the counter the loss needs.  `Counters.pad` became `published` in both shaders' mirror
+structs and `cs_publish` accumulates one atomic per workgroup, the shape the claim pass already
+uses, because `cells` is written by the claim pass and says only that a depth landed: a frame whose
+cells hold depths and whose colour lane is empty used to read as a healthy dispatch.  Then the
+witness.  `encode_witness` records a 16 byte copy of the counter block on the first frame of a plan
+-- plan key, frustum, viewport -- and on every frame while the last settled sample said "nothing";
+`_pump_witness` maps the copies with `map_async` and settles them a frame or two later by reading
+the *promise's* state rather than `buffer.map_state`, since the native callback only marks the
+promise and, with no event loop on this thread, `map_state` flips when `sync_wait` runs the handler
+-- waiting on the buffer watched frames that had already arrived still look pending.  Four slots, a
+reuse pool, a 120 frame settle grace, and a note for every way a read can fail to answer: dropped
+because the ring is full, stalled because it never settled, and refused when the map or the read
+raises.  An outstanding witness is an unchecked frame, so it is described as one.  `witness_zero`
+arms the renderer, and the arm is total: `resolve = jobs is not None and not arm`, because the
+answer is aggregate -- what it says is that no colour landed *anywhere* -- and recording the resolve
+anyway would write cell depths straight over the hardware pixels the arm had just taken back.  The
+raster passes stay recorded, because the sample that ends the arm has to come from a real dispatch.
+`voxel_fallbacks` is refused ranges plus witness ranges now, broken out as `voxel_refused_ranges`,
+`voxel_witness_ranges` and `voxel_witness_armed`, and the two conditions that reach it carry two
+fixed note texts and two counts -- claims without colours, and no claims at all -- because 10.71 is
+about a report naming the condition it measured.  Those notes leave through the channel 10.71
+built: `renderer_notes` on the CLI frame reply and the fidelity line in the UI.  Last, the gate.
+`disclosure(renderer)` reads what a renderer said about the frame it last drew, and
+`assert_coverage_matches` scores the silhouette difference in both directions and, on a fixture
+whose expected loss is zero, asks for a fallback count *and* a note for any lost pixel at all.
+`MAX_COVERAGE_RATIO` and `MAX_CENTRE_MAD_LSB` are the two numbers 9.2 states and neither moved;
+what widened is the coverage of the defect, not the tolerance for losing it.
+
+**Evidence.**  `VoxelHeadOnLatticeTest` sweeps 6 blocks x 2 units x 3 face-on poses, 36 cases, and
+every one paints what hardware paints -- 0 pixels lost across the family.  Two cases then break it
+on purpose.  Severing the store, so `current == key` can never run in the publish pass, buys the
+frame's own account: `cells=2252`, `published=0`, `unclaimed=0`, armed after 3 frames with 2 of them
+drawn blind, `voxel_fallbacks=1`, and the armed frame painting every pixel the hardware path paints
+(1225, at this file's 480x300).  Taking the band out instead reproduces what was reported: 2 of the
+3 poses lose every pixel on their blind frame -- the sight line through the first cell's centre at
+`d=2.0` and the middle of the block at `d=1.0` -- and both return whole through the arm, while the
+third pose loses nothing with or without it.  That third pose is the reason the case is written as a
+sweep: the defect is pose specific, which is how it lived beside a green suite.  The scanner
+(`cache/probe_cluster_scan.py`, gitignored like every probe named here) ran over all four assets
+before the fix and after, both units, at the fitted camera and three head-on ones.  Neither run
+painted an empty compute frame for any cluster and neither lost 75 percent of one, so L4-1 is
+recorded as **P2** for the shipped trees and stands only for the aligned-pose fixtures.  What the
+band moved is the head-on residue: asset A's worst undisclosed cluster loss falls from 0.194
+(cluster 1, 1835 hardware pixels against 1479) to 0.020 (cluster 306) and C's from 0.011 to 0.007,
+while B (0.016) and D (0.007) hold their own worst clusters.  At the fitted camera 542/1230,
+395/836, 270/636 and 71/164 clusters differ from hardware by a pixel or two with no note, before and
+after alike, worst 0.005 -- silhouette edge rounding, not a rejected owner, and the band probe sees
+no dropped owners there.  Totals on this tree: `tests.test_render_voxel` 52 cases, the render and
+static modules 274, the CLI and format modules 371 with 7 skipped, and `tests/selftest.py --full`
+at 1081 cases with no failure in 116.67 s of its 120 s guard.
+
+**Not claimed.**  Five limits, all of them in the code as well as here.  The blind window is
+asserted, not removed: a witness reads the frame it copied one or two frames back, so the first
+frame of a new plan, camera or size is drawn with the defect and no report, and
+`test_an_unwritten_publish_names_itself_and_gives_the_frame_to_hardware` fails if that window ever
+disappears rather than pretending it has.  The witness is aggregate and per frame, not per cluster:
+a frame that publishes *some* colour is not witnessed at all, so one cluster of a dozen going blank
+while the others paint is invisible to it -- that residue is the fit-camera gap above, and it is
+caught by the gate at test time and by nothing at run time.  256 ulps is measured, not proved: it is
+128 times what this GPU does, and a driver that rounds worse is exactly what the witness exists for,
+so the band and the self-check are one answer rather than two.  `published` costs one atomic per
+publish workgroup and a witnessed frame costs a 16 byte copy plus an asynchronous map, which is why
+sampling is keyed to plan changes and not to frames.  And the P1 downgrade is a statement about
+these four assets at these four cameras on this machine; the fix and the gate are written so that a
+machine where it is wrong says so in the frame's own notes instead of painting nothing.
+
+**Numbering note.**  This is 10.72; the L4 label came from the task list, not from a section.  It
+extends 9.2's backend agreement by giving the compute path a way to admit it broke the agreement,
+and it uses 10.71's note channel and its rule about naming the condition measured.  Nothing in 10.66
+through 10.71 depends on this section, and the `Counters` layout change is internal to the two voxel
+shaders and the raster that reads their block.

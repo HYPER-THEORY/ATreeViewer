@@ -38,9 +38,11 @@ struct Screen {
 struct Counters {
     voxels: u32,
     cells: u32,
-    // The tail of the 16 byte block. There used to be a counter here that the raster
-    // incremented in the same branch as ``voxels``; see voxel_compute.wgsl.
-    pad: u32,
+    // The tail of the 16 byte block. Word two used to be padding for a counter that
+    // repeated word one under a wrong name; it now counts the colours the publish pass
+    // stored, which is what its coverage witness reads. Only ``voxels`` is consumed here,
+    // and the layout is unchanged either way: see voxel_compute.wgsl.
+    published: u32,
     pad2: u32,
 };
 

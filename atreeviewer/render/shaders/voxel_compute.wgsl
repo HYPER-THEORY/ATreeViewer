@@ -97,7 +97,13 @@ struct Counters {
     // was incremented in the same branch as ``voxels``, so it reported the same number
     // under a name that promised the number of raster dispatches. A bucket is a dispatch
     // and a voxel is not, and nothing downstream needed the distinction.
-    pad: u32,
+    //
+    // ``published`` is the second half of what those two words cannot say. ``cells`` is
+    // written by the claim pass, so a frame whose cells hold a depth and no colour -- the
+    // shape a colour publish turned away from reports as a healthy dispatch. Counting the
+    // colours here is what lets VoxelComputeRaster witness "a job was taken and nothing
+    // was painted" without a per frame blocking read.
+    published: atomic<u32>,
     pad2: u32,
 };
 
@@ -351,7 +357,25 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     // The key of the nearest depth any hit of this footprint can reach. Clamping the
     // depth keeps a box that starts behind the near plane from claiming a key larger
     // than the biggest real one: the reject below may be conservative, never wrong.
-    let near_key = 0xFFFFFFFFu - bitcast<u32>(clamp(near_depth, 0.0, 1.0));
+    //
+    // "Never wrong" needs the slack on the line above it. The walk reaches the same real
+    // depth by a different route -- it computes -proj[2].z + proj[3].z / hit where this
+    // computes proj[3].z / dist_near - proj[2].z, and for a box face parallel to the image
+    // plane hit and dist_near are the same distance -- and the two roundings disagree. The
+    // walk comes out nearer, so a tight hull key rejects the record that really owns the
+    // pixel: the claim pass stores the depth (it won the cell), the publish pass is then
+    // turned away by its own bound, and the cell holds a depth with no colour, which the
+    // resolve draws as nothing. cache/probe_band.py counts exactly those pixels: 1 ulp and every
+    // owner of the 2x2x2 and 4x4x2 fixtures, 3334963 owners at worst 2 ulps across the voxel
+    // clusters of assets A to D seen down an axis, and none at all at the camera the viewer fits
+    // -- measured on an NVIDIA GeForce RTX 4060 Laptop GPU.
+    //
+    // 256 ulps of the tightest spacing a depth in [0, 1] can have, so at least 256 ulps
+    // and 128 times the measured overshoot everywhere. A wider band can only cost pixel
+    // work, never change a painted result: the exact key tests in raster_walk still decide
+    // which record wins a cell and which one publishes to it.
+    let guard_depth = near_depth - 256.0 * 5.9604645e-8;
+    let near_key = 0xFFFFFFFFu - bitcast<u32>(clamp(guard_depth, 0.0, 1.0));
     let w = u32(max(ScreenInfo.size.x, 1.0));
     let h = u32(max(ScreenInfo.size.y, 1.0));
     let x0 = max(i32(floor(min_x)), 0);
@@ -524,7 +548,9 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
 // pass reads cells that no claim thread can still touch, and needs no atomic of its
 // own to know who won.
 //
-// ``mode`` picks the half: 0u claims cells and counts what it won, 1u paints them.
+// ``mode`` picks the half: 0u claims cells and counts what it won, 1u paints them and
+// counts the colours it stored. Both counts reach the same 16 byte block, one atomic per
+// workgroup.
 // The claim pass cannot skip the shading either, because an alpha clipped material has
 // to reject the whole footprint before the depth test, and the clip answer comes out of
 // shade_fragment(). What it does skip is the second shade of an edge on footprint and
@@ -583,8 +609,8 @@ fn raster_walk(mode: u32, gid_x: u32, lane: u32) -> u32 {
             for (var px = px0; px <= x1; px = px + step_x) {
                 let idx = u32(py) * w + u32(px);
                 // Read the cell before the ray. No hit of this footprint can be nearer
-                // than the closest point of the hull that encloses it, so a cell whose
-                // key already beats ``r.near.x`` cannot be won here, and the ray, the
+                // than the bound ``r.near.x`` carries, so a cell whose key already beats
+                // it cannot be won here, and the ray, the
                 // slab test and its three divisions are skipped for it. In a canopy
                 // where nine records of ten lose the pixel is usually claimed before
                 // the walk reaches it: this is the depth reject of the pre-test moved
@@ -594,10 +620,11 @@ fn raster_walk(mode: u32, gid_x: u32, lane: u32) -> u32 {
                 // pass. A cell that already holds this footprint's nearest key cannot be won
                 // again by it, which is what the claim pass is asking. Holding that key is
                 // exactly what the publish pass is looking for, so the tie has to fall through
-                // there. A box whose front face is parallel to the image plane sits on a
-                // single view depth, so every pixel of its footprint answers with the hull's
-                // own key up to rounding, and a reject that swallowed the tie would leave
-                // those cells holding a depth with no colour.
+                // there. The tie is the smaller half of the problem: the walk's own key can
+                // also land a ulp or two *past* the hull, which is what the band on
+                // ``near_key`` in setup_voxel is for. Without that band the reject is not
+                // conservative but simply wrong for a box face parallel to the image plane,
+                // and it eats the owner of every pixel that box covers.
                 if (current > r.near.x || (mode == 0u && current == r.near.x)) {
                     continue;
                 }
@@ -642,6 +669,7 @@ fn raster_walk(mode: u32, gid_x: u32, lane: u32) -> u32 {
                         painted = r.flags.y;
                     }
                     Colors[idx] = painted;
+                    covered = covered + 1u;
                 }
             }
         }
@@ -675,9 +703,16 @@ fn cs_raster(@builtin(global_invocation_id) gid: vec3<u32>,
 
 /// The publishing half of the pass, over the same buckets with the same bind groups
 /// and the same workgroup counts: whatever a claim dispatch left in a cell, this one
-/// colors. No counters, because the claim pass already decided which job painted.
+/// colors. It counts its own colours because the claim count does not say a colour landed,
+/// and the coverage witness has to be able to tell a painted frame from a claimed one.
 @compute @workgroup_size(64)
 fn cs_publish(@builtin(global_invocation_id) gid: vec3<u32>,
               @builtin(local_invocation_id) lid: vec3<u32>) {
-    _ = raster_walk(1u, gid.x, lid.x);
+    // One atomic per workgroup for the whole dispatch, the shape the claim pass already
+    // uses. A per pixel atomic here would tax every published pixel for a number a frame
+    // reads once.
+    let painted = raster_walk(1u, gid.x, lid.x);
+    if (painted != 0u) {
+        atomicAdd(&Stats.published, painted);
+    }
 }

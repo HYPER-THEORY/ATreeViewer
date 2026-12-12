@@ -476,6 +476,10 @@ class ViewerRenderer:
         #: Voxel ranges the compute raster refused this frame, so a caller can see the
         #: hardware fallback happening instead of wondering where the cluster went.
         self._voxel_fallback_ranges = 0
+        #: Ranges the coverage witness sent back to the hardware path this frame, and the
+        #: arm that says it is standing. See ``VoxelComputeRaster.encode_witness``.
+        self._voxel_witness_fallbacks = 0
+        self._voxel_witness_arm = False
         self._fallback_group: Any = None
         #: Content revision of the material table. Only a table that really
         #: resolved to different rows moves it, see ``set_materials``.
@@ -1829,9 +1833,19 @@ class ViewerRenderer:
         # is the intended way to publish "nothing was rasterized", not an early
         # return that leaves the arguments of the previous frame in place.
         raster.begin_frame(encoder)
+        # ``begin_frame`` settled whatever counter reads were in flight. If the last one
+        # found a frame that took voxel jobs and published no colour, the compute path is
+        # not trusted with those pixels this frame either: ``_render`` reads this flag and
+        # keeps the whole frame on the hardware pipeline while the arm stands.
+        self._voxel_witness_arm = bool(raster.witness_zero)
+        if self._voxel_witness_arm and jobs:
+            self._voxel_witness_fallbacks = len(jobs)
+            # Fixed text, like the refused-range note: the numbers belong to the stats.
+            self._note("voxel ranges the coverage witness found unwritten drew hardware")
         if jobs:
             raster.encode_raster(encoder, jobs, self._frame_group)
         raster.encode_finalize(encoder)
+        raster.encode_witness(encoder, jobs or [])
         return jobs
 
     def _note(self, text: str) -> None:
@@ -1882,7 +1896,10 @@ class ViewerRenderer:
         for draw in self._draws:
             if resolve and draw.voxel and not draw.voxel_fallback:
                 # Replaced by the cell resolve. A record the raster refused is not
-                # replaced by anything, so it keeps its hardware draw.
+                # replaced by anything, so it keeps its hardware draw, and neither does
+                # any record while the coverage witness says the last sampled frame wrote
+                # no colour at all -- that case arrives as ``resolve`` already false, since
+                # the resolve is the thing the witness disowned.
                 continue
             vertex_buffer = draw.vertex_buffer
             index_buffer = draw.index_buffer
@@ -1960,13 +1977,21 @@ class ViewerRenderer:
         # Per frame bookkeeping: a frame that records no compute pass refused nothing,
         # so the count of the previous compute frame must not outlive it in ``stats``.
         self._voxel_fallback_ranges = 0
+        self._voxel_witness_fallbacks = 0
+        self._voxel_witness_arm = False
         if compute:
             # The compute passes are recorded before the render pass so the cell
             # buffers are complete when the resolve reads them, and the finalize
             # pass is what publishes the indirect arguments. A ``None`` result means
             # there is no voxel pass this frame, so the hardware pipeline stays in use.
             jobs = self._encode_voxel_compute(encoder, width, height)
-        resolve = jobs is not None
+        # A frame the coverage witness armed belongs to the hardware pipeline entirely.
+        # The witness answer is aggregate, so what it says is that no colour landed anywhere:
+        # recording the resolve then would write cell depths whose colour lane nobody filled,
+        # straight over the hardware pixels the arm just gave back. The raster passes are
+        # still recorded, because the next witness sample has to come from a real dispatch --
+        # dropping the work would also drop the evidence that ends the arm.
+        resolve = jobs is not None and not self._voxel_witness_arm
         # The load op is always clear. Skipping render() entirely is what keeps
         # the previous frame visible; clearing inside render() is what stops
         # geometry from accumulating across redraws of the same target.
@@ -2285,7 +2310,14 @@ class ViewerRenderer:
                 "last_background_ms": round(self._last_background_ms, 4),
                 "channel": self._channel,
                 "channel_code": self._channel_code,
-                "voxel_fallbacks": int(self._voxel_fallback_ranges),
+                "voxel_fallbacks": int(self._voxel_fallback_ranges)
+                + int(self._voxel_witness_fallbacks),
+                # Which half of that total came from where. A witness fallback is a range
+                # the raster took and, per the last settled sample, did not write: it is a
+                # loss the compute path named itself rather than one it declined.
+                "voxel_refused_ranges": int(self._voxel_fallback_ranges),
+                "voxel_witness_ranges": int(self._voxel_witness_fallbacks),
+                "voxel_witness_armed": bool(self._voxel_witness_arm),
                 "vertex_color_mode": self.vertex_color_mode(),
                 "sample_format": self._sample_format,
                 "srgb_target": bool(self._srgb_target),
