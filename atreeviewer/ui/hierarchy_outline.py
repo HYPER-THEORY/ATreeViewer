@@ -1414,6 +1414,44 @@ class HierarchyOutline(QTreeView):
             self._syncing = False
         return nodes
 
+    def session_selection(self) -> Optional[List[int]]:
+        """The selection the session publishes, or None when it says nothing.
+
+        A read and not a verb, which is ruling 10.69's rule for anything that reports state:
+        ``selected_nodes`` is the facade door that states the settled order and it cannot
+        refuse a question it has already answered.  ``None`` is the unstated answer, so a caller
+        distinguishes "the session keeps no order" from "the session holds an empty one".
+        """
+        getter = getattr(self._controller, "selected_nodes", None)
+        if not callable(getter):
+            return None
+        try:
+            return [int(node) for node in getter()]
+        except Exception:
+            return None
+
+    def publish_settled_selection(self) -> List[int]:
+        """Announce the band the panel actually holds, an empty one included.
+
+        The shape is :meth:`refresh`'s -- restore quietly, then state the settled answer --
+        aimed at the case a rebuild cannot reach: a filter that hides rows the user had chosen.
+        Two guards used to stand in front of that announcement and both of them failed open.  A
+        bundle row keeps its number when the filter hides it, so comparing the candidate rows
+        with the chosen nodes said "nothing moved" on every search even where the model refused
+        every index; and a gate on a non-empty candidate list meant that the one case which
+        always needs the announcement, the search that hides the whole band, was the one case
+        that never made it.  So the answer is compared with what the session holds now, and an
+        empty set is published like any other.  ``describe``, the material editor, the viewport
+        highlight and the CLI all read that selection, and a hidden row is a row the user cannot
+        see: leaving it published has every one of them answering for a node nobody is looking at.
+        """
+        nodes = self.selected_nodes()
+        if self.session_selection() == nodes:
+            return nodes
+        self._push_to_session(nodes)
+        self.selection_changed.emit(nodes)
+        return nodes
+
     def selected_rows(self) -> List[int]:
         # ``selectedRows`` rather than walking the selection: a ``QItemSelectionRange`` is a
         # rectangle, not a sequence, so ``for proxy in range_`` raises on PySide6.  The model
@@ -1496,6 +1534,10 @@ class HierarchyOutline(QTreeView):
         user had just picked, on rows that were still on screen, and the session inherited the
         empty set.  :meth:`refresh` already captures and restores around its own reset; this is
         the same contract, aimed at the rows the filter kept.
+
+        Keeping is one half though, and the announcement is the other: whatever survives is what
+        the user can now see, so :meth:`publish_settled_selection` states that band to the session
+        whether or not any of it survived (ruling 10.77).
         """
         before = set(self._open_nodes)
         kept_nodes = self.selected_nodes()
@@ -1514,8 +1556,13 @@ class HierarchyOutline(QTreeView):
         self._match_cursor = -1
         rows = self._model.rows_of_nodes(kept_nodes)
         if rows or kept_nodes:
-            kept_after = [self._model.node_at(r) for r in rows]
-            self.set_selected_rows(rows, emit=bool(rows) and kept_after != kept_nodes)
+            # ``rows`` is the *candidate* list: a bundle row keeps its number when the filter
+            # hides it, so the answer only narrows once :meth:`set_selected_rows` asks the model
+            # for a valid index.  Comparing candidates with the chosen nodes therefore says
+            # "nothing moved" on every search, which is how a filtered away row used to leave the
+            # session holding it; the settled band is read back and published instead.
+            self.set_selected_rows(rows, emit=False)
+        self.publish_settled_selection()
         if rows:
             stay = self._model.row_of_node(cursor_node)
             if stay < 0:
@@ -1794,7 +1841,10 @@ class HierarchyOutline(QTreeView):
             self.draw_changed.emit({"action": "representation", "node": node, "ref": ref,
                                     "kind": row_kind, "cluster": row_cluster})
         self.status_message.emit(
-            refusal or "node {0}: representation {1}".format(node, ref))
+            # The cluster the session answered with, not the argument: a bare default pick
+            # arrives as ``None`` and prints the level it restored.
+            refusal or "node {0}: representation {1}".format(
+                node, row_cluster if row_cluster is not None else "the default"))
         return {"reply": value, "refusal": refusal, "node": node}
 
     def representations_of(self, row: int) -> List[Dict[str, Any]]:

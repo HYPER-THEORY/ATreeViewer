@@ -2365,6 +2365,70 @@ class TestRealAssetLaunch(unittest.TestCase):
         self.assertEqual(after.get(node), target,
                          "the frame disagrees with the badge after a click: %r" % (after,))
 
+    def test_the_way_back_and_a_hidden_band_reach_the_shipped_session(self):
+        """Ruling 10.77 on the asset a person opens: the menu's default entry and a search.
+
+        10.70's own diagnosis was that ``facade.FakeController`` was "more faithful to section 3
+        than the controller was", and it still is: the fake answers a bare ``choose`` with the
+        default and counts ``set_selection`` calls, so a case built on it could not see either
+        half of this.  On the real session a pick could not be given back -- the "Controller
+        Default" entry re-picked whatever the row already held -- and a search that hid the
+        chosen rows left them published, so ``describe``, the material editor and the CLI kept
+        answering for nodes the panel no longer showed.
+        """
+        if not _has_asset():
+            self.skipTest("the shipped tier D asset is not on disk")
+        info = self.launch(["--load", _ASSET])
+        window = info["window"]
+        outline = window.hierarchy_tab()
+        view = outline.view
+        model = view.model
+        found = None
+        for candidate in range(40):
+            row = model.row_of_node(candidate)
+            if row < 0:
+                continue
+            clusters = [int(rep.get("cluster", -1)) for rep in view.representations_of(row)]
+            if len(set(clusters)) < 2:
+                continue
+            rows = view.representations_of(row)
+            default = [int(r["cluster"]) for r in rows if r.get("default")]
+            if default:
+                found = (candidate, row, int(default[0]))
+                break
+        self.assertIsNotNone(found, "no node in the first 40 states a default it can return to")
+        node, row, default = found
+        others = [int(rep.get("cluster", -1)) for rep in view.representations_of(row)
+                  if int(rep.get("cluster", -1)) != default]
+        outline.set_selected_nodes([node])
+        outline.draw_selection()
+        _pump(3)
+        self.assertTrue(others, "node %d has one cluster only" % node)
+        moved = view.choose_representation(row, others[0])
+        _pump(3)
+        self.assertFalse(moved["refusal"], moved)
+        self.assertEqual(model.representation_ref(row), others[0],
+                         "the fixture never left the default")
+        entry = [a for a in view.build_representation_menu(row).actions()
+                 if a.text() == "Controller Default"]
+        self.assertEqual(len(entry), 1, [a.text() for a in view.build_representation_menu(row).actions()])
+        entry[0].trigger()
+        _pump(3)
+        self.assertEqual(model.representation_ref(row), default,
+                         "the default entry left node %d on cluster %s"
+                         % (node, model.representation_ref(row)))
+        drawn = {int(n): int(c) for n, c, _kind in outline.render_items()}
+        self.assertEqual(drawn.get(node), default,
+                         "the badge came back and the frame did not: %r" % (drawn,))
+        # The other half: the session holds what the panel shows.  One row is selected, then a
+        # search that matches nothing hides it, and the published band has to follow.
+        self.assertEqual(window.snapshot()["selected_nodes"], [node], window.snapshot()["status"])
+        view.set_filter("zzzznomatch")
+        _pump(3)
+        self.assertEqual(view.selected_nodes(), [])
+        self.assertEqual(window.snapshot()["selected_nodes"], [],
+                         "the panel hid every chosen row and the session still reports them")
+
 
 # ---------------------------------------------------------------------------
 # CONTRACT.md section 5: the load runs on a worker thread

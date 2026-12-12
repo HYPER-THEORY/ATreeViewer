@@ -1209,9 +1209,15 @@ class SyntheticSessionTest(CliSessionCase):
         self.assertEqual(moved["cluster"], multi[0]["cluster"])
         self.assertEqual(moved["node"], 2, "a lone argument is the reference, not a node")
         self.assertTrue(moved["changed"], "coarser than the default is a real change")
-        kept = self.ok("pick", "bare pick keeps the stored choice")
-        self.assertEqual(kept["cluster"], multi[0]["cluster"])
-        self.assertFalse(kept["changed"])
+        # Ruling 10.77: a bare ``pick`` restores the node's default, which is what section 6 and
+        # ``protocol`` have always said it does.  The stored choice is what the verb overwrites,
+        # not what it repeats -- reading it back first left the coarser level above as the only
+        # answer the verb could give, so nothing on the wire could undo a pick.
+        restored = self.ok("pick", "bare pick restores the default the grammar promises")
+        self.assertEqual(restored["cluster"], multi[-1]["cluster"], restored)
+        self.assertTrue(restored["changed"], "leaving a stored level for the default is a real change")
+        settled = self.ok("pick", "a second bare pick has nothing left to restore")
+        self.assertFalse(settled["changed"], settled)
         # Section 6 spells the verb ``pick <representation-label-or-index>``, so a lone argument
         # is the reference and the node is the selection -- reading it as a node would make the
         # line above act on node 0 while answering for node 2.  The two argument form is the
@@ -1224,13 +1230,26 @@ class SyntheticSessionTest(CliSessionCase):
         self.assertEqual(other["selected"], [2, 4], "the pick dropped the row it started from")
         cursor = self.ok("pick", "a bare pick follows the node the last line named")
         self.assertEqual(cursor["node"], 4, cursor)
-        self.assertFalse(cursor["changed"], "node 4 lost the level the node first line chose")
+        self.assertEqual(cursor["cluster"], fourth[-1]["cluster"], cursor)
+        self.assertTrue(cursor["changed"], "the bare pick left the level the node first line chose")
+        chosen = self.ok("pick 4 0", "node 4 takes a level of its own again")
+        self.assertEqual(chosen["cluster"], fourth[0]["cluster"], chosen)
         second = self.ok("pick 2 1", "the node first form reaches the other row")
         self.assertEqual(second["node"], 2, second)
         self.assertEqual(second["cluster"], multi[1]["cluster"], second)
         self.assertEqual(second["selected"], [2, 4], second)
-        still = self.ok("pick 4 0", "node 4 holds its own choice")
-        self.assertFalse(still["changed"], "a pick on node 2 moved node 4's stored level")
+        # Ruling 10.77 again, on the other side of the pair: ``describe`` is a report, so naming a
+        # level in it answers for that level without recording it.  Read back through the same
+        # row, the published answer is still the one the last ``pick`` wrote.
+        held = self.ok("describe 4", "the other row's level is still its own")
+        self.assertEqual(held["published_cluster"], fourth[0]["cluster"], held)
+        self.assertIsNone(held["requested"], "a describe that named no level reported one anyway")
+        asked = self.ok("describe 4 1", "describing another level reports it without choosing it")
+        self.assertEqual(asked["cluster"], fourth[1]["cluster"], asked)
+        self.assertEqual(asked["published_cluster"], fourth[0]["cluster"], asked)
+        self.assertEqual(asked["requested"], fourth[1]["cluster"], asked)
+        unchanged = self.ok("pick 4 0", "the report left the row where it found it")
+        self.assertFalse(unchanged["changed"], "describe wrote a pick it was only asked to read")
 
 
 class NodeDrawSetTest(CliSessionCase):
@@ -3567,6 +3586,132 @@ class RepresentationChoiceSurvivesSelectionTest(unittest.TestCase):
                 hasattr(self.controller.selection, name),
                 "Selection still carries %s, so replacing it drops representation state" % name,
             )
+
+
+class RepresentationChoicePublicationTest(unittest.TestCase):
+    """Ruling 10.77: the verb that chooses, the report that reads, and the event that follows.
+
+    Three seams of one door drifted apart while the pick was moving out of ``Selection``.  The
+    bare ``pick`` started answering with the stored choice instead of the default that section 6
+    and ``protocol`` promise, so a coarser level could be asked for but never given back.
+    ``describe`` still called the chooser to answer "what does this level look like", so a report
+    wrote a pick and moved the selection.  And a ``pick`` that reached a row outside the band
+    changed the selection without publishing it on the channel every other selection change uses,
+    so a listener kept reading the band from before the verb.
+
+    These run on the real controller for the same reason 10.70's do: ``facade.FakeController``
+    answers a bare ``choose`` with the default and notifies listeners through its own list, so the
+    stand-in has always behaved the way the product was documented to.
+    """
+
+    def setUp(self):
+        # type: () -> None
+        from atreeviewer.cli.controller import HeadlessController
+
+        self.controller = HeadlessController(stub_renderer=True)
+        self.path = synthetic()
+        self.controller.load(self.path)
+        self.events = []
+        self.controller.add_listener(
+            lambda event, payload: self.events.append((event, dict(payload or {}))))
+
+    def tearDown(self):
+        # type: () -> None
+        self.controller.dispose()
+
+    def _other(self, node):
+        # type: (int) -> dict
+        """A representation row of ``node`` whose cluster differs from its default, or None."""
+        default = self.controller.default_representation(node)
+        if default is None:
+            return None
+        wanted = int(default["cluster"])
+        for rep in self.controller.representations(node):
+            if int(rep["cluster"]) != wanted:
+                return rep
+        return None
+
+    def _multi_rep_nodes(self):
+        # type: () -> list
+        return [node for node in range(self.controller.node_count()) if self._other(node)]
+
+    def test_a_bare_pick_returns_the_row_to_its_own_default(self):
+        node = self._multi_rep_nodes()[0]
+        default = int(self.controller.default_representation(node)["cluster"])
+        self.controller.set_selection([node])
+        target = self._other(node)
+        moved = self.controller.choose(node, int(target["index"]))
+        self.assertEqual(int(moved["cluster"]), int(target["cluster"]), moved)
+        self.assertNotEqual(moved["cluster"], default, "the fixture picked the default anyway")
+        restored = self.controller.choose(node, None)
+        self.assertEqual(restored["cluster"], default,
+                         "a bare pick answered with the stored choice instead of the default")
+        self.assertTrue(restored["changed"], "coming back from a named level is a real change")
+        self.assertEqual(self.controller.chosen_cluster(node), default)
+        again = self.controller.choose(node, None)
+        self.assertFalse(again["changed"], "the second bare pick had nothing left to restore")
+
+    def test_describe_reports_a_level_without_choosing_it(self):
+        node = self._multi_rep_nodes()[0]
+        self.controller.set_selection([])
+        default = int(self.controller.default_representation(node)["cluster"])
+        target = self._other(node)
+        del self.events[:]
+        report = self.controller.describe(node, int(target["index"]))
+        self.assertEqual(report["cluster"], int(target["cluster"]), report)
+        self.assertEqual(report["published_cluster"], default, report)
+        self.assertEqual(report["requested"], int(target["cluster"]),
+                         "the level that was named is not stated as the thing that was named")
+        self.assertEqual(self.controller.chosen_cluster(node), default,
+                         "describe recorded the level it was only asked to read")
+        self.assertEqual(self.controller.selected_nodes(), [],
+                         "describe added the row it described to the selection")
+        self.assertEqual(self.events, [], "a report notified listeners: %r" % (self.events,))
+        settled = self.controller.choose(node, None)
+        self.assertFalse(settled["changed"], "the report had already moved the pick")
+
+    def test_a_pick_that_reaches_a_new_row_publishes_the_selection(self):
+        a, b = self._multi_rep_nodes()[0], self._multi_rep_nodes()[-1]
+        self.assertNotEqual(a, b, "the fixture has one choosable node")
+        self.controller.set_selection([a])
+        del self.events[:]
+        reply = self.controller.choose(b, int(self._other(b)["index"]))
+        self.assertEqual(reply["selected"], [a, b], reply)
+        names = [event for event, _payload in self.events]
+        self.assertIn("pick", names, self.events)
+        self.assertIn(
+            "selection", names,
+            "the pick moved the band but only announced itself, so a listener still reads %r"
+            % ([e for e, _p in self.events],),
+        )
+        payload = [p for event, p in self.events if event == "selection"][-1]
+        self.assertEqual(payload["selected"], [a, b], payload)
+        del self.events[:]
+        self.controller.choose(a, int(self._other(a)["index"]))
+        self.assertEqual(
+            [event for event, _p in self.events], ["pick"],
+            "a pick inside the band announced a selection that did not move",
+        )
+
+    def test_the_ui_forwards_the_event_the_controller_publishes(self):
+        """The facade whitelist names a real event, not a remembered one.
+
+        ``atreeviewer/ui`` may not import ``atreeviewer.cli`` at module scope, so the pairing this
+        file is for: the name the bridge forwards has to be a name a selection change is really
+        published under.
+        """
+        from atreeviewer.ui import facade
+
+        self.controller.set_selection([])
+        del self.events[:]
+        node = self._multi_rep_nodes()[0]
+        self.controller.choose(node, int(self._other(node)["index"]))
+        published = {event for event, _payload in self.events}
+        self.assertEqual(
+            sorted(published), sorted(["pick", facade.SELECTION_EVENT]),
+            "a verb that moved the selection published %r while the bridge forwards %r"
+            % (sorted(published), facade.SELECTION_EVENT),
+        )
 
 
 class MalformedContainerTest(CliSessionCase):
