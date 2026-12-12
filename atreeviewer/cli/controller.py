@@ -1123,33 +1123,31 @@ class HeadlessController(object):
                 picked = reps[-1]
         return self._representation_row(index, picked)
 
-    def choose(self, node: int, ref: Any) -> Dict[str, Any]:
-        """Resolve a representation by list index, cluster index or exact label.
+    def _match_representation(self, node: int, ref: Any) -> Dict[str, Any]:
+        """Resolve a representation reference against one node's list and nothing else.
 
-        ``ref`` may be None, which means the default representation of the node.
+        Read-only: it records no pick, touches no selection and notifies no listener, so
+        a report can use it.  The matching order is the one the CLI grammar promises:
+        exact label, then a kind that names one row, then a list index, then a cluster id.
+
+        ``ref`` None is the node's default representation, which is what section 6 and
+        :data:`atreeviewer.cli.protocol` promise for a bare ``pick``.  The stored choice is
+        deliberately not consulted here (ruling 10.72): it is what ``pick <label>`` writes,
+        not what ``pick`` repeats, and reading it first made the bare verb unable to get back.
         """
-        resource = self.require_resource()
+        self.require_resource()
         reps = self.representations(node)
         if not reps:
             raise CommandError("node %d has no representation" % int(node))
-        match: Optional[Dict[str, Any]] = None
         if ref is None:
-            stored = self._picked_cluster(int(node))
-            for rep in reps:
-                if stored is not None and int(rep.get("cluster", -1)) == int(stored):
-                    match = rep
-                    break
-            if match is None:
-                default = self.default_representation(int(node))
-                if default is not None:
-                    for rep in reps:
-                        if int(rep.get("cluster", -1)) == int(default["cluster"]):
-                            match = rep
-                            break
-            if match is None:
-                match = reps[-1]
-            return self._apply_choice(int(node), match)
+            default = self.default_representation(int(node))
+            if default is not None:
+                for rep in reps:
+                    if int(rep.get("cluster", -1)) == int(default["cluster"]):
+                        return rep
+            return reps[-1]
         text = str(ref).strip()
+        match: Optional[Dict[str, Any]] = None
         for rep in reps:
             if text and str(rep.get("label", "")) == text:
                 match = rep
@@ -1177,6 +1175,14 @@ class HeadlessController(object):
                         break
         if match is None:
             raise CommandError("representation '%s' does not belong to node %d" % (text, int(node)))
+        return match
+
+    def choose(self, node: int, ref: Any) -> Dict[str, Any]:
+        """Resolve a representation by list index, cluster index or label, and record it.
+
+        ``ref`` may be None, which means the default representation of the node.
+        """
+        match = self._match_representation(int(node), ref)
         return self._apply_choice(int(node), match)
 
     def _apply_choice(self, node: int, match: Dict[str, Any]) -> Dict[str, Any]:
@@ -1186,9 +1192,16 @@ class HeadlessController(object):
         # selecting it, so it is recorded outside Selection -- clicking another
         # row cannot take this node's representation away.
         self._picks[int(node)] = int(cluster)
-        if node not in self.selection.nodes():
+        moved = node not in self.selection.nodes()
+        if moved:
             self.selection.add(node)
         self.notify("pick", {"node": node, "cluster": cluster, "kind": match.get("kind")})
+        if moved:
+            # Ruling 10.72: a verb that moves the selection publishes it on the channel the
+            # selection has, not only on its own name.  ``select_nodes``, ``unselect`` and
+            # ``clear_selection`` all announce a settled selection; this one did not, so a
+            # listener kept reading the row set from before the pick.
+            self.notify("selection", {"selected": self.selection.nodes()})
         return {
             "node": node,
             "cluster": cluster,
@@ -3601,7 +3614,16 @@ class HeadlessController(object):
         return self._cluster_summary(index)
 
     def describe(self, node: Optional[int] = None, ref: Any = None) -> Dict[str, Any]:
-        """Asset detail for the UI inspector and the CLI, JSON safe and ASCII."""
+        """Asset detail for the UI inspector and the CLI, JSON safe and ASCII.
+
+        A report, so it publishes nothing (ruling 10.72, the rule 10.69 set for the status
+        line applied to this verb): ``describe <node> <representation>`` answers for the
+        representation it was handed without recording it as the node's pick, without adding
+        the node to the selection and without a notification.  The reply keeps both answers in
+        view -- ``cluster`` is what this call describes, ``published_cluster`` is what the
+        session will draw -- and ``requested`` says which of the two the caller asked for, so
+        a read that named another level cannot be mistaken for a pick that made it current.
+        """
         resource = self.require_resource()
         if node is None:
             summary = self.summary()
@@ -3618,16 +3640,18 @@ class HeadlessController(object):
             }
         index = self._check_node(resource, node)
         row = self.node_row(index)
-        cluster = self.chosen_cluster(index)
+        published = self.chosen_cluster(index)
+        requested = None
         if ref is not None:
-            chosen = self.choose(index, ref)
-            cluster = int(chosen["cluster"])
-            row = self.node_row(index)
+            requested = int(self._match_representation(index, ref)["cluster"])
+        cluster = published if requested is None else requested
         data: Dict[str, Any] = {
             "target": "node",
             "node": index,
             "node_summary": self._node_summary(index, row),
             "cluster": cluster,
+            "published_cluster": published,
+            "requested": requested,
             "cluster_summary": None if cluster is None else self._cluster_summary(cluster),
             "state": self.state(),
             "metrics": self.metrics(),
@@ -3928,7 +3952,9 @@ class HeadlessController(object):
             # Section 6 spells the verb ``pick <representation-label-or-index>``, so a lone
             # argument is the representation and the node comes from the selection; the second,
             # node first reading is the extension ``representations <node>`` needs. Both replies
-            # name the node they acted on, so the narrower reading is never invisible.
+            # name the node they acted on, so the narrower reading is never invisible.  With no
+            # argument at all the verb does what section 6 and ``protocol`` say: it restores that
+            # node's default, which is the only way back from a level the user has since named.
             selected = self.selected_nodes()
             if len(args) >= 2:
                 node = command.int_at(0, "node")

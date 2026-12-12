@@ -2493,6 +2493,14 @@ def wrap_controller(candidate: Any) -> Any:
     return ControllerBridge(candidate)
 
 
+#: The controller events that carry the settled selection.  The CLI publishes a selection under
+#: exactly this name (``select``, ``unselect``, ``clear`` and -- since ruling 10.72 -- a ``pick``
+#: that reached a new row), so the whitelist here is the whole channel list rather than a guess
+#: at it.  ``atreeviewer/ui`` may not import ``atreeviewer.cli`` at module scope, so the pairing
+#: is pinned by ``tests/test_cli_end_to_end.py`` instead of by an import.
+SELECTION_EVENT = "selection"
+
+
 class ControllerBridge(object):
     """Name and shape translation for a controller that lacks facade methods.
 
@@ -2782,8 +2790,14 @@ class ControllerBridge(object):
         self._call(("add_listener",), self._forward_selection)
 
     def _forward_selection(self, event: Any, payload: Any = None) -> None:
-        # The controller broadcasts every event name; the UI only wants selection.
-        if str(event) != "selection":
+        # The controller broadcasts every event name; the UI only wants the ones that carry a
+        # settled selection, which is the single name in ``SELECTION_EVENT``.  A verb that moves
+        # the selection publishes it here, so nothing has to know that the verb happened; what
+        # this does **not** do is claim a consumer.  No production widget calls
+        # :meth:`add_selection_listener` -- the outline pushes its rows and reads them back from
+        # the model, ruling 10.42's one-way door -- so the chain ends at this method in the
+        # shipped window, and CONTRACT.md 10.72 records that as unwired rather than as fixed.
+        if str(event) != SELECTION_EVENT:
             return
         data = payload if isinstance(payload, dict) else {}
         try:

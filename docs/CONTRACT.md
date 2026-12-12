@@ -276,7 +276,8 @@ map_presence(res: AtreeResource, cluster: int | None = None) -> (bool, bool, boo
 voxel_backends() -> list[str]      # ["hardware", "compute"]
 voxel_granularities() -> list[str] # ["voxel", "voxel_brick"]  (ruling 10.67)
 debug_layers() -> list[str]        # ["bvh_box", "lod_sphere", "cluster_bounds",
-                                   #  "mip_label", "selection_hull"]
+                                   #  "mip_label", "selection_hull", "voxel_grid_hint"]
+                                   #  six names, per 9.2 below and channels.DEBUG_LAYER_NAMES
 
 device.py
   get_device() -> (adapter, device, queue)   # cached process-wide
@@ -341,7 +342,8 @@ Channel semantics that are fixed by the decisions round:
 - `vertex_color` has a sub-mode set through `set_vertex_color_mode`: `raw` shows
   the stored RGBA as is, `semantic` treats `a` as the NDF anisotropy of the
   voxel builder and shows it separately from the color.
-- LOD is fully manual: whatever representation the UI picked is drawn. The
+- LOD is fully manual: whatever representation the UI picked is drawn, and a pick with no
+  argument restores the node's own default (10.72 below). The
   renderer must not cull by `lod_error`; the field stays in the uniform only for
   a future automatic pass.
 
@@ -5267,23 +5269,23 @@ it did the opposite of its name.
 timed note ran out with nobody asking; that is the trigger, and it is why the report arrived now rather
 than in `059b1b3`, which wrote the ask.  The ask itself -- `len(getter())` on `node_ids` -- is the defect:
 `node_ids` is a node verb, and a node verb refuses an empty session by contract.  The suite never saw it
-because `FakeController.stats()` answers `"nodes"` (`facade.py:2279`), so the fallback line was dead in
-every UI case, while the product's `HeadlessController.stats()` has no such key (`controller.py:3661`), so
+because `FakeController.stats()` answers `"nodes"` (`facade.py:2310`), so the fallback line was dead in
+every UI case, while the product's `HeadlessController.stats()` has no such key (`controller.py:3785`), so
 it was the only path in the shipped window.  One assertion now pins that asymmetry instead of trusting it:
 `assertNotIn("nodes", self.controller.stats())`.
 
-**The door was already built.**  `5ac60c9` added `draw_state()` (`controller.py:1404`) and documented it as
+**The door was already built.**  `5ac60c9` added `draw_state()` (`controller.py:1425`) and documented it as
 "the state the row toggles paint from and the status line reads", answering
 `self.node_count() if self.resource is not None else 0`.  It states a published count and it cannot refuse,
 and nothing read it: the status line asked the verb instead.  This ruling walks through the door that
 ruling built rather than inventing a third shape.
 
 **The rule.**  A report reads published state; it does not issue a command whose refusal has nobody to
-answer it.  `_status_node_count` (`main_window.py:1204`) takes the count in that order: the state dict the
+answer it.  `_status_node_count` (`main_window.py:1220`) takes the count in that order: the state dict the
 controller names for this line, then the node list from a session that publishes neither (an older or
 bridged controller -- the facade only promises `node_ids`), and a refusal at that last step reads as the
 empty answer it is, the same way `hierarchy_bundle` turns `node_ids refused` into an empty bundle
-(`facade.py:1057`).  No number is invented at either step, and nothing about the CLI changed: a typed node
+(`facade.py:1072`, in `_bundle_from_rows`).  No number is invented at either step, and nothing about the CLI changed: a typed node
 verb on an empty session still refuses in one line, because the swallow is scoped to this method.
 
 **Evidence.**  `cache/status_probe.py` (scratch, untracked) drives an empty real session through all four
@@ -5330,17 +5332,17 @@ the ask is 22 -- then click any other row, and node 0 is back on 20.  Its frame,
 twelve picks spread over the tree went back to their defaults in the one click.
 
 **Where the choice lived.**  ``Selection`` held two unrelated things: the ordered node list and a
-``_picks`` map (controller.py:177, born together in ``42c15d3``).  Every selection change replaces,
+``_picks`` map (controller.py:180, born together in ``42c15d3``).  Every selection change replaces,
 because ``select_nodes`` puts the first cleaned node in with ``add(node, replace=True)``
-(controller.py:1232) and that call emptied ``_picks`` whole; ``discard`` popped one entry and
+(controller.py:1248) and that call emptied ``_picks`` whole; ``discard`` popped one entry and
 ``clear_selection`` cleared the map the same way.  The outliner mirrors the current row onto the
 session whenever the row selection moves -- ``_on_selection_changed`` -> ``_push_to_session`` ->
-``setter(nodes)`` (hierarchy_outline.py:1350, 1382) -- so a click whose only job was to look at a
+``setter(nodes)`` (hierarchy_outline.py:1377, 1385, 1409) -- so a click whose only job was to look at a
 different node erased the pick for all 291 of them.  Nothing could win it back, because the three
 doors that answer "what does this node show" all read the erased map: ``chosen_cluster``,
 ``node_row["chosen"]`` and the ``selected`` flag ``representations`` marks, and ``render_items``
 resolves every drawn node through ``chosen_cluster``.  Section 3 already had the rule on the books:
-"LOD is fully manual: whatever representation the UI picked is drawn" (docs/CONTRACT.md:342).  A
+"LOD is fully manual: whatever representation the UI picked is drawn" (docs/CONTRACT.md:345).  A
 pick a click can erase is not a manual LOD; it is a default with extra steps.
 
 **Which change owns it.**  Three, none of them intending this.  ``42c15d3`` (2026-11-29) wrote
@@ -5348,14 +5350,14 @@ pick a click can erase is not a manual LOD; it is a default with extra steps.
 by clearing, which is what turned the shared container into a shared lifetime.  ``5ac60c9``
 (contract 10.35) replaced the graph tab with the outliner and started pushing the row selection into
 the session, which is what put the erasing call behind a mouse click.  No rule asked for the coupling:
-``pick`` was already refused without an asset (controller.py:261) precisely because it is a statement
+``pick`` was already refused without an asset (controller.py:264) precisely because it is a statement
 about a node, not about a cursor.
 
-**The fix.**  The choice is the controller's own ``Dict[int, int]`` (controller.py:296), written at
-one door -- ``_apply_choice`` (controller.py:1185) -- and read through ``_picked_cluster``
-(controller.py:1417) by the three reporting doors above.  It is reset where its meaning ends: a load,
-because a cluster number only means something inside one resource, and a teardown (controller.py:638,
-3756).  ``Selection`` is now an ordered set and nothing else; ``pick``, ``set_pick``, ``forget`` and
+**The fix.**  The choice is the controller's own ``Dict[int, int]`` (controller.py:299), written at
+one door -- ``_apply_choice`` (controller.py:1188) -- and read through ``_picked_cluster``
+(controller.py:1433) by the three reporting doors above.  It is reset where its meaning ends: a load,
+because a cluster number only means something inside one resource, and a teardown (controller.py:641,
+3867).  ``Selection`` is now an ordered set and nothing else; ``pick``, ``set_pick``, ``forget`` and
 ``_picks`` are gone from it, ``forget`` having had no caller anywhere in the repository.  A node the
 user never selected keeps its own pick and reports it, which is what makes ``node_row["chosen"]`` a
 statement about the node rather than about the cursor.
@@ -5373,7 +5375,7 @@ the erase.  ``cache/rep_leak_probe.py`` runs the same sequence against the gener
 frame in the diff.
 
 **Why no test saw it.**  ``facade.FakeController`` keeps its picks in its own per-node ``_chosen``
-dict (facade.py:1715, written at 2250), which ``set_selection`` never touches.  Every UI case in this
+dict (facade.py:1749, written at 2284), which ``set_selection`` never touches.  Every UI case in this
 repository has therefore been asserting a session that behaved correctly while the product did not --
 the stand-in was more faithful to section 3 than the controller was, which is the same asymmetry 10.69
 records for ``stats()``.  That is why both new cases run on the real controller.
@@ -5413,7 +5415,10 @@ leaves ``_drawn`` to the row toggle, which is 10.42 and still asserted by
 ``test_choosing_a_representation_never_draws_the_row``.  Picks never cascaded to children and this does
 not start.  A bare ``pick`` with no argument still pins the default explicitly rather than deleting the
 entry, so "the user chose the default" and "the user chose nothing" stay indistinguishable on the frame --
-they were before too, and narrowing that is a protocol question, not a leak.  Nothing here persists a pick
+they were before too, and narrowing that is a protocol question, not a leak.  What this ruling did *not*
+settle was what a bare ``pick`` should answer when a pick already exists: it kept the stored choice, which
+is why ``protocol.py`` and section 3 disagreed with the code; 10.72 below takes that half back and makes
+the bare verb mean the default, as both documents always said.  Nothing here persists a pick
 across processes.  And one observation this ruling leaves where it found it: an offscreen acceptance run
 without ``--allow-offscreen`` refuses before it captures and still writes the product dock scope on the way
 out, so check 91 reports that refusal as ``new product keys ['dock/layout_mode', ...]`` against a scope it
@@ -5510,3 +5515,156 @@ archive), so the UI text changes in this section are gated by `test_ui_docks.py`
 in progress `main` took dev1's corner card ruling as 10.67, dev5's dock split as 10.68, the
 status line reading as 10.69 and the representation pick as 10.70.  Nothing here depends on
 those four, and nothing in them depends on this one.
+
+## 10.72 A bare pick restores the default, a report reports, and a hidden band stops being published
+
+**The report.**  Five findings about the seam between what the outliner shows and what the session
+says is chosen, filed against `worktrees/dev7` with exclusive ownership of `atreeviewer/cli/**`,
+`atreeviewer/ui/facade.py`, `atreeviewer/ui/hierarchy_outline.py`, `docs/CONTRACT.md` and the two
+test modules, and with `main` and the sibling worktrees off limits.  Three are behaviors this tree
+lost, one is an event chain that was never wired, and one is this document citing lines that no
+longer hold what it says they hold.  Every one of them was read back against the code before it was
+believed, and all five are true.  What the report did not know is that its first finding is a
+regression this branch shipped in the very commit that closed 10.70, which is where the history below
+starts.  "HEAD" below means `cded43f`, the tree this ruling was measured against while uncommitted.
+
+**How the bare verb came to answer itself.**  `pick` with no argument has promised the same thing in
+two places since the grammar was frozen: section 6's table ("no argument restores its default",
+docs/CONTRACT.md:529) and `protocol.py:31` ("no argument restores that node's default").  Neither one
+was ever implemented on its own terms.  Before 10.70 the bare verb read `self.selection.pick(node)`,
+a map that `add(node, replace=True)` and `clear()` emptied, so any re-selection erased the choice and
+the next bare `pick` fell through to the default -- the documented behavior arrived by accident,
+through the very leak 10.70 was written to close.  `2a8b933` moved the map to the controller and made
+it durable, and the fall-through stopped happening: `stored = self._picked_cluster(int(node))` became
+the first thing the `ref is None` branch tried, so a pick could be asked for and never given back.
+Measured on the generated asset, node 2 (representations `[(0,1), (1,2), (2,3), (3,0)]`, default
+cluster 0): `pick 0` stores cluster 1, and the next bare `pick` answers **1 with `changed: false`**
+instead of the default 0.  On tier D, node 0: pick 21, then the menu's "Controller Default" entry
+leaves it on **21**.  That entry -- `hierarchy_outline.py:2104`, shown whenever a node has more than
+one representation -- was a promise the product did not keep: on the real session it re-picked the level
+the row already held, so the only way back was a reload, and only the stand-in it was tested against
+answered the way the grammar said it would.
+
+**What the doors became.**  `_match_representation` (`controller.py:1126`) is now the one resolver
+and it is read-only: it records nothing, touches no selection, notifies nobody, and a `ref` of `None`
+means the node's default -- the stored pick is deliberately not consulted, because it is what
+`pick <level>` writes rather than what `pick` repeats.  `choose` (`controller.py:1185`) is that match
+followed by `_apply_choice` (`controller.py:1188`), which stays the only door that writes `_picks`.
+`describe` (`controller.py:3616`) no longer calls the chooser at all; it answers with `cluster` (what
+this call describes), `published_cluster` (what the session will draw) and `requested` (which level it
+was handed, `None` when it was handed none), so a read that named another level cannot be mistaken for
+a pick that made it current.  This is 10.69's rule -- a report reads published state, it does not
+issue a command -- applied to the one verb that was still on the wrong side of it, and it is the same
+rule 10.69 found broken in the status line and 10.71 found broken in every silent fallback.  The
+outliner's own half is `session_selection()` (`hierarchy_outline.py:1417`) and
+`publish_settled_selection()` (`hierarchy_outline.py:1433`), and `set_filter`
+(`hierarchy_outline.py:1528`) ends on the second one (at :1564, :1565) whatever the filter left behind.
+
+**Two guards that failed open.**  The filter never announced a shrunk band, and the reason was not one
+bug but two independent ones in the same expression.  First, `set_filter` computed the after-set from
+the rows the *candidate* nodes still had numbers in; a bundle row keeps its number when the filter hides
+it, so `kept_after == kept_nodes` held on every search and the emit flag was false even where the model
+had refused every index.  Second, that flag was `emit = bool(rows) and ...`, which made an empty
+candidate list its own refusal -- so the case that most needs the announcement, a search that hides
+every chosen row, was the case structurally unable to make it.  `set_selected_rows`
+(`hierarchy_outline.py:1470`) is not the rescue either: `index_for_row` (`:605`) hands back an invalid
+index for a hidden row and the method drops it, shrinking the widget's band without a word to anyone.
+What the panel and the session disagree about after that is not cosmetic: `describe`, the material
+editor, the viewport highlight and the CLI all read the published selection, so they keep answering for
+nodes nobody can see.  Measured on HEAD, choosing rows 0/1/2 and searching `#0` leaves the panel on
+`[0]` and the session on `[0, 1, 2]`; searching `zzzznomatch` leaves the panel empty and the session
+still holding all three, with **zero** `set_selection` calls in either case.
+
+**The event chain, and what it is not.**  A pick that reached a row outside the band changed the
+selection and published only `pick`; the band check at `controller.py:1195` and the `selection` publish
+at `:1204` are new here, and the publish is conditional so a pick inside the band stays one event.  The
+other half of the report was about the consumer, and reading
+it is what changed the shape of this ruling: `facade.ControllerBridge.add_selection_listener`
+(`facade.py:2786`) has **no caller anywhere in `atreeviewer`** -- the AST walk in the new
+`TestModuleHygiene` case proves it -- because the outliner pushes its rows and reads them back from its
+own model, which is 10.42's one-way door.  So the honest fix is not a longer whitelist.  One name,
+`facade.SELECTION_EVENT` (`facade.py:2501`), now says which channel the bridge forwards, and it is the
+name `HeadlessController.notify` already routes into `_selection_listeners` (`controller.py:449`,
+`:461`); the pairing is pinned by `test_the_ui_forwards_the_event_the_controller_publishes`, because
+`atreeviewer/ui/facade.py` imports nothing from `atreeviewer.cli` -- module scope or otherwise -- and
+must not.  What the shipped window still does **not** have is a subscriber: the chain ends at
+`_forward_selection` (`facade.py:2792`), which is documented as unwired rather than described away, and
+the hygiene case fails the day somebody wires it so this paragraph has to be rewritten with the real
+chain.  Wiring it is a design decision, not a leak: with the outliner as the only writer of the
+session's band, a listener would have one possible client and that client already knows.
+
+**Documentation drift.**  The fifth finding is this file, and it was worse than reported.  Every line
+number in 10.70 had moved -- `Selection` was cited at `controller.py:177` and is at :180, the replacing
+`add` at `1232`/`:1248`, the outliner chain at `1350, 1382`/`:1377, :1385, :1409`, the asset gate at
+`261`/`:264`, the map at `296`/`:299`, `_apply_choice` at `1185`/`:1188`, `_picked_cluster` at
+`1417`/`:1433`, the two resets at `638, 3756`/`:641, :3867`, `FakeController._chosen` at `1715, 2250`/
+`:1749, :2284`, and the section 3 "LOD is fully manual" line at `342`/`:345` -- and the same audit over
+10.69 moved five more: `FakeController.stats()` `2279`/`:2310`,
+`HeadlessController.stats()` `3661`/`:3785`, `draw_state()` `1404`/`:1425`, `_status_node_count`
+`1204`/`:main_window.py:1220`, the `node_ids refused` swallow `1057`/`:1072`.  All fifteen are corrected
+above their own rulings now.  The `debug_layers()` list in section 4 was the substantive one: five names,
+while `channels.DEBUG_LAYER_NAMES`, `protocol.DEBUG_LAYERS`, 9.2 of this file and
+`test_cli_end_to_end.py:1227` all hold six, so a reader who took section 4 at its word built a panel
+missing `voxel_grid_hint`.  Section 4 now lists six and names the ruling that froze them.
+
+**The gate.**  Thirteen new cases and one rewrite, and each behavior above has one on the real controller
+rather than on the stand-in, because 10.70's diagnosis still holds: `FakeController.choose`
+(`facade.py:2254`) answers `ref is None` with `default_representation` (`:2266`) and counts
+`set_selection` calls, so it has always behaved the way the product was documented to.  That is why the
+UI case `test_the_controller_default_entry_gives_the_default_back` fails on HEAD only on its status line
+(`representation None` where the restored cluster belongs, `hierarchy_outline.py:1846`) and why the
+semantics are gated elsewhere.  In `tests/test_cli_end_to_end.py`, `SyntheticSessionTest` holds
+`test_pick_defaults_to_the_selected_node`, which had been asserting the regression by name --
+`kept = self.ok("pick", "bare pick keeps the stored choice")` plus `assertFalse(kept["changed"])` -- which is the
+assertion the report asked to invert, and now reads the restore, the idempotent second bare pick, the
+cursor handoff and the two report halves.  `tests/test_cli_end_to_end.py:RepresentationChoicePublicationTest`
+adds four cases on a real `HeadlessController`: a bare pick returns a row to its own default, `describe`
+reports a level without choosing it, a pick that reaches a new row publishes the selection and one inside
+the band does not, and the event the bridge forwards is the event the controller publishes.  Against
+HEAD's `controller.py` and `hierarchy_outline.py` (swapped in and restored by `cache/l7_head_check.py`,
+scratch) those four return **3 failures and 1 error** -- the error is `KeyError: 'published_cluster'`,
+the key not existing yet -- and the rewritten case fails `1 != 0`.  `tests/test_ui_docks.py` adds the
+three filter cases (rows hidden, whole band hidden, nothing hidden -- the last one holds the announcement
+to a diff rather than a tax on typing), the menu entry, three `TestSelectionForwarding` cases on a stub
+source, and the hygiene walk; on HEAD the filter pair fails `[0, 1, 2] != [0]` and
+`[0, 1, 2] != []`.  `tests/test_ui_app.py` adds `test_the_way_back_and_a_hidden_band_reach_the_shipped_session`,
+which drives the real window on tier D through the menu entry and a search, and fails on HEAD with
+`21 != 20`.
+
+**Tiers and pixels.**  `tools/check_ascii.py` and `tools/check_py310.py` clean, at the same 85 and 71
+files 10.70 recorded.  `tools/visual_acceptance.py --budget 600` on a visible desktop: 60 shots, 0 failed,
+0 blocked, 0 checks failed, archive 5 compared / 0 drifted, exit 0, 63.6 s of the 600 s budget -- the same
+shape 10.70 recorded, which is the expected result, because no acceptance step chooses a representation,
+types a search, or asks `describe` for a level, so nothing in this ruling reaches a picture.  The
+delivered selftest is **1083 pass / 1 fail / 0 error / 7 skip** (1084 cases measured) in 100.50 s, against
+10.70's 1044 and 10.71's 1031, with this ruling's fifteen cases inside it: 118 pass + 2 skip in
+`test_cli_end_to_end`, 263 in `test_ui_docks`, 95 in `test_ui_app`.  Two things about that number are
+stated rather than smoothed.  The tier no longer fits its own 50 s guard on this machine -- two runs
+stopped mid-tier, one at `test_render_channels` and one at `test_cli_empty_session` -- so the figure above
+was recorded under the tool's own suggestion, `--budget 110`, and its load witness says both samples were
+**above** the quiet band (2.89x at the start, 3.13x at the end), which is exactly what 10.30 settled: a
+timing figure quoted from this tree names its load or it is not worth quoting.  And the one red case is
+the same species 10.70 recorded for `test_fifty_cache_hits_stay_below_one_build`:
+`TestAsyncLoad.test_the_event_loop_keeps_answering_through_a_long_load` compares two wall-clock samples
+("the loop answered every 9.93 ms without a load but drifted to 14.11 ms during one") and passes alone in
+0.85 s, max gap 71.9 ms inside a 362.9 ms window.  None of the code this ruling touches runs in it, and it
+is recorded here so the next reader does not charge it to 10.72.
+
+**Not claimed.**  Five things this ruling leaves where it found them.  Nothing subscribes to the
+selection channel in the shipped window: the name is now stated once in code, the door says what it
+forwards, and the hygiene case fails the day somebody wires it -- adding a subscriber is a product
+decision this report did not ask for, and with the outliner as the only writer of the band a listener
+would have exactly one possible client, which already knows.  A bare `pick` still *writes* the default
+rather than deleting the entry, so "chose the default" and "chose nothing" remain indistinguishable on
+the frame; that is 10.70's non-claim untouched, and this ruling changes which cluster the bare verb
+picks, not whether the act is remembered.  Choosing still does not draw (10.42, still asserted by
+`test_choosing_a_representation_never_draws_the_row`), picks still do not cascade to children, and
+nothing here persists a pick across processes.  `describe`'s three keys are additive and the verb has
+no production UI caller -- the only two are the CLI dispatch at `controller.py:3932` and `:3935` --
+so the read-only change is invisible to the window and visible on the wire, which is where the report
+read it from; an inspector that later wants it must ask, not assume the ask moved the band.  And the
+documentation half is bounded: the citations corrected above are the ones the report named plus the ones
+this branch touched, not the file's whole history, so rulings back to 10.1 still carry line numbers that
+have moved.  The durable fix is a tool check that resolves every `file.py:123` in the sections a commit
+edits and goes red when the named line holds neither the cited symbol nor a comment about it; that is a
+subject with its own number, and shipping it inside a behavior fix would have hidden this one.

@@ -53,7 +53,8 @@ from atreeviewer.ui.dock_manager import (  # noqa: E402
     TabPanel, VIEWPORT_RATIO, ascii_slug,
 )
 from atreeviewer.ui.facade import (  # noqa: E402
-    FallbackOrbitCamera, FakeController, FakeRenderer, HIERARCHY_BUNDLE_KEYS,
+    ControllerBridge, FallbackOrbitCamera, FakeController, FakeRenderer, HIERARCHY_BUNDLE_KEYS,
+    SELECTION_EVENT,
     box_numbers, can_control_draw, channel_reason, clear_drawn_nodes,
     controller_target, draw_all_nodes, draw_nodes, draw_state, drawn_node_ids,
     default_available_channels, describe_available_channels, facade_attempt, facade_probe,
@@ -2837,6 +2838,67 @@ class TestHierarchyOutline(unittest.TestCase):
         self.assertNotIn("unfold_limit", under, under)
         self.assertNotIn("stay folded", str(under.get("note")), under)
 
+    def test_a_filter_that_hides_rows_moves_the_band_the_session_holds(self):
+        """Ruling 10.72: the panel and the session hold one band, filtered or not.
+
+        A bundle row keeps its number when the filter hides it, so the rows a search leaves
+        behind look like the rows the user chose.  The comparison that decides the announcement
+        has to run on what the model actually accepted, against what the session publishes --
+        otherwise ``describe``, the material editor, the viewport highlight and the CLI keep
+        answering for nodes the user scrolled away from.
+        """
+        self.tab.set_selected_nodes([0, 1, 2])
+        _pump()
+        self.assertEqual(self.controller.selected_nodes(), [0, 1, 2])
+        emitted = []
+        self.view.selection_changed.connect(lambda nodes: emitted.append(list(nodes)))
+        self.controller.selection_calls = 0
+        stats = self.view.set_filter("#0")
+        _pump()
+        self.assertEqual(self.view.selected_nodes(), [0], stats)
+        self.assertEqual(self.controller.selected_nodes(), [0],
+                         "the session still holds the rows this filter hid")
+        self.assertEqual(self.controller.selection_calls, 1)
+        self.assertEqual(emitted, [[0]], emitted)
+
+    def test_a_filter_that_hides_the_whole_band_empties_the_session(self):
+        """The branch the old guard could never reach: nothing survived, so say nothing is held.
+
+        ``emit = bool(rows) and ...`` made an empty candidate list its own refusal, which is
+        exactly the case that needs the announcement.  A search that hides every chosen row
+        leaves a panel with no rows and a session holding three.
+        """
+        self.tab.set_selected_nodes([0, 1, 2])
+        _pump()
+        emitted = []
+        self.view.selection_changed.connect(lambda nodes: emitted.append(list(nodes)))
+        self.controller.selection_calls = 0
+        self.view.set_filter("zzzznomatch")
+        _pump()
+        self.assertEqual(self.view.selected_nodes(), [])
+        self.assertEqual(self.controller.selected_nodes(), [],
+                         "the whole band was hidden and the session was never told")
+        self.assertEqual(self.controller.selection_calls, 1)
+        self.assertEqual(emitted, [[]], emitted)
+
+    def test_a_filter_that_hides_nothing_says_nothing_new(self):
+        """The announcement is a diff, not a tax on typing.
+
+        Publishing the settled band on every keystroke would push an unchanged selection through
+        the window and rebuild the readout for no reason, so a search that leaves the band whole
+        leaves the session alone too.
+        """
+        self.tab.set_selected_nodes([0, 1, 2])
+        _pump()
+        emitted = []
+        self.view.selection_changed.connect(lambda nodes: emitted.append(list(nodes)))
+        self.controller.selection_calls = 0
+        self.view.set_filter("#")
+        _pump()
+        self.assertEqual(self.view.selected_nodes(), [0, 1, 2])
+        self.assertEqual(self.controller.selection_calls, 0)
+        self.assertEqual(emitted, [], emitted)
+
     def test_row_zones_never_land_on_each_other(self):
         """One source for the painted rectangles and for the hit test, and no overlap.
 
@@ -3607,6 +3669,43 @@ class TestHierarchyOutline(unittest.TestCase):
         # And there is no badge zone left to miss.
         zones = self._zones(0)
         self.assertEqual(sorted(zones), ["branch", "count", "eye", "name"])
+
+    def test_the_controller_default_entry_gives_the_default_back(self):
+        """Ruling 10.72: the menu's way back is a live entry, not a line that stops answering.
+
+        ``pick <node> <level>`` stores a choice, and until the bare verb meant the default again
+        the "Controller Default" entry hit the same stored answer the row already held -- a
+        person could ask for a coarser level and had no way to undo it but a reload.
+        """
+        row = self._row(0)
+        reps = self.controller.representations(0)
+        default = int(self.controller.default_representation(0)["cluster"])
+        other = [int(r["cluster"]) for r in reps if int(r["cluster"]) != default][0]
+        lines = []
+        self.view.status_message.connect(lines.append)
+        self.controller.set_selection([0])
+        self.view.choose_representation(row, other)
+        _pump()
+        self.assertEqual(self.controller.chosen_cluster(0), other)
+        self.assertEqual(self.model.representation_ref(row), other)
+        menu = self.view.build_representation_menu(row)
+        entry = [a for a in menu.actions() if a.text() == "Controller Default"]
+        self.assertEqual(len(entry), 1, [a.text() for a in menu.actions()])
+        del lines[:]
+        entry[0].trigger()
+        _pump()
+        self.assertEqual(self.controller.chosen_cluster(0), default,
+                         "the default entry left the row on the level it had picked")
+        self.assertEqual(
+            [line for line in lines if "representation" in line],
+            ["node 0: representation %d" % default],
+            "the way back announced the argument it was handed instead of the level it restored")
+        self.assertEqual(self.model.representation_ref(row), default,
+                         "the row still claims the pick the menu entry just gave back")
+        self.assertEqual(
+            [a.data() for a in self.view.build_representation_menu(row).actions()
+             if a.isCheckable() and a.isChecked()], [default])
+        menu.deleteLater()
 
     def test_choosing_a_representation_never_draws_the_row(self):
         self.tab.set_selected_nodes([0])
@@ -7146,6 +7245,64 @@ class TestControlTextHygiene(unittest.TestCase):
 # integration inside the window
 # ---------------------------------------------------------------------------
 
+class _EventSource(object):
+    """The smallest controller the bridge's forwarding half can be read against."""
+
+    def __init__(self):
+        self.listeners = []
+
+    def add_listener(self, callback):
+        self.listeners.append(callback)
+
+    def emit(self, event, payload=None):
+        for callback in list(self.listeners):
+            callback(event, payload if payload is not None else {})
+
+
+class TestSelectionForwarding(unittest.TestCase):
+    """Ruling 10.72: the bridge forwards one channel, and forwards it whole.
+
+    The controller broadcasts every event name it has; the UI's door is the selection channel,
+    which is one name -- ``facade.SELECTION_EVENT`` -- and every verb that moves the band publishes
+    under it, ``pick`` included now that a pick can reach a new row.  A second name on this list
+    would mean the whitelist and the events had started to disagree, which is how the outliner
+    would come to miss a change it was being told about.
+    """
+
+    def setUp(self):
+        self.app = _app()
+        self.source = _EventSource()
+        self.bridge = ControllerBridge(self.source)
+        self.seen = []
+        self.bridge.add_selection_listener(self.seen.append)
+
+    def test_the_selection_event_reaches_a_listener_as_integers(self):
+        self.source.emit(SELECTION_EVENT, {"selected": ["3", 4]})
+        self.assertEqual(self.seen, [[3, 4]], self.seen)
+
+    def test_another_event_name_reaches_nobody(self):
+        for event, payload in (("pick", {"node": 3, "cluster": 9}),
+                               ("loaded", {"path": "x.atree"}),
+                               ("camera", {"action": "fit"}),
+                               ("material", {"index": 0})):
+            self.source.emit(event, payload)
+        self.assertEqual(self.seen, [], "a non selection event reached the selection channel")
+
+    def test_the_channel_is_one_name_not_a_list_to_grow(self):
+        """A whitelist that names the events keeps the UI and the CLI from drifting apart.
+
+        ``tests/test_cli_end_to_end.py`` compares this literal with the events a real pick
+        publishes; here the same name is what a listener is registered under -- once, so one
+        change answers one callback.
+        """
+        self.assertEqual(SELECTION_EVENT, "selection")
+        self.source.emit(SELECTION_EVENT, {"selected": [1]})
+        self.assertEqual(self.seen, [[1]], "the listener was registered more than once")
+        self.assertEqual(len(self.source.listeners), 1, self.source.listeners)
+        self.bridge.add_selection_listener(self.seen.append)
+        self.assertEqual(len(self.source.listeners), 1, "a repeat subscribe doubled the channel")
+
+
 class TestWindowWiring(unittest.TestCase):
     def setUp(self):
         self.app = _app()
@@ -7662,6 +7819,32 @@ class TestModuleHygiene(unittest.TestCase):
             findings.extend(_phantom_self_reads(path))
         self.assertEqual(findings, [],
                          "test gates reading an attribute nothing sets: %r" % (findings,))
+
+    def test_the_selection_channel_has_no_subscriber_in_the_product(self):
+        """Ruling 10.72 records an unwired door instead of describing it away.
+
+        ``add_selection_listener`` is the only way onto the session's selection channel, and after
+        this batch nothing in :mod:`atreeviewer` takes it: the outliner pushes its rows and reads
+        them back from its own model -- ruling 10.42's one way door -- so a band that moved
+        somewhere else never re highlights an open panel.  The claim is structural, so a reader
+        finds it where the code is rather than in a comment nobody executes, and the day a widget
+        does subscribe this case says the ruling has to be rewritten with the chain it now has.
+        """
+        callers = []
+        for base, _dirs, files in os.walk(os.path.join(_PKG_ROOT, "atreeviewer")):
+            for entry in sorted(files):
+                if not entry.endswith(".py"):
+                    continue
+                path = os.path.join(base, entry)
+                with open(path, "r", encoding="utf-8") as handle:
+                    tree = ast.parse(handle.read(), filename=path)
+                for node in ast.walk(tree):
+                    # A definition is a ``FunctionDef``; only a load of the name is a call.
+                    if isinstance(node, ast.Attribute) and node.attr == "add_selection_listener":
+                        callers.append("{0}:{1}".format(
+                            os.path.relpath(path, _PKG_ROOT).replace("\\", "/"), node.lineno))
+        self.assertEqual(callers, [],
+                         "the selection channel gained a subscriber: %r" % (callers,))
 
     def test_import_works_in_clean_subprocess(self):
         script = (
