@@ -869,6 +869,32 @@ class TestDockManager(unittest.TestCase):
                                  "archived widths {0} came back {1}: {2}".format(
                                      widths, revived, self._rects(fresh)))
 
+    def test_a_panel_the_archive_never_named_is_not_read_as_put_away(self):
+        """Absence from a preference list is unstated, which is not the same answer as hidden.
+
+        The arrangement describes the panels the writing session had, so a panel that arrived only
+        this run -- the material editor, which a window without an asset never builds -- is not in
+        it at all.  Reading that silence as a hiding put a panel away that nobody ever touched, and
+        it became reachable exactly when startup stopped pre-filling the store before reading it:
+        the archive is the last session's answer about the last session's panels, and nothing more.
+        The panel that session *did* name, and left out of the shown list, still stays away.
+        """
+        self._add(("A", "B"))
+        self.docks.set_tab_visible("B", False)
+        _pump(8)
+        self.docks.persist()
+        self.assertEqual(list(self.settings.value("dock/order") or []), ["A", "B"],
+                         "the writing session named a panel it never had")
+        fresh = self._second_session(("A", "B", "C"))
+        self.assertTrue(fresh.restore())
+        _pump(12)
+        self.assertIn("B", fresh._hidden, "a stated hiding stopped being applied")
+        self.assertFalse(fresh.panel("B").isVisible(), self._rects(fresh))
+        self.assertNotIn("C", fresh._hidden, "a panel the archive never named was put away")
+        self.assertTrue(fresh.panel("C").isVisibleTo(fresh._window),
+                        "a panel the archive never named was hidden: {0}".format(
+                            self._rects(fresh)))
+
     def test_an_old_archive_enters_the_migration_gate_on_a_real_startup(self):
         """The version check has to survive the order a startup actually runs in.
 

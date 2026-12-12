@@ -936,16 +936,25 @@ class DockManager(QObject):
         self._order = wanted
         return True
 
-    def _restore_visibility(self, visible: Sequence[str]) -> int:
+    def _restore_visibility(self, visible: Sequence[str],
+                            named: Sequence[str] = ()) -> int:
         """Hide the panels the saved session kept hidden; returns how many.
 
         Routed through :meth:`set_tab_visible` rather than ``panel.hide()`` because the hidden
         list is what the View menu reads for its ticks and what an arrangement rebuild filters
         on: a panel hidden by hand would come back on the next mode change while still reading
         unchecked.  Persisting is paused for the loop so one restore costs one write.
+
+        Only a panel the store *named* can be hidden by it.  A panel this session built and the
+        last session never had -- the material editor on a window that opened no asset -- is absent
+        from the shown list because it was absent from the archive, which is unstated rather than
+        put away, and reading it as a choice hides a panel nobody touched.  ``named`` is the panel
+        list as the archive left it, so a hiding the person asked for still arrives.
         """
         wanted = set(visible)
-        hidden = [tab_id for tab_id in self._order if tab_id not in wanted]
+        stated = set(visible) | set(named)
+        hidden = [tab_id for tab_id in self._order
+                  if tab_id not in wanted and tab_id in stated]
         if not hidden:
             return 0
         self.set_persist_enabled(False)
@@ -1047,7 +1056,7 @@ class DockManager(QObject):
         if self._restore_order(order):
             self.apply_layout_mode(self._mode, persist=False)
             self.order_changed.emit()
-        if self._restore_visibility(visible):
+        if self._restore_visibility(visible, order):
             restored = True
         if restored:
             self.persist()
