@@ -120,6 +120,11 @@ def _rows(vertices):
     return np.asarray(vertices, np.float32).reshape(-1, VERTEX_FLOATS)
 
 
+def _gaps(values):
+    """Successive differences of a sorted list of coordinates."""
+    return [b - a for a, b in zip(values, values[1:])]
+
+
 def _colors(vertices):
     if not vertices:
         return np.zeros((0, 4), np.float32)
@@ -526,6 +531,103 @@ class OverlayGeometryTest(unittest.TestCase):
         _axis, kept, total = overlay_module._worst_thinning(thinned)
         self.assertIn("worst %d of %d planes" % (kept, total), grid[0], grid)
         self.assertIn("%d axes" % len(thinned), grid[0], grid)
+
+    def test_the_three_directions_step_three_different_axes(self):
+        """A box the hint describes as a lattice has to be latticed along every axis.
+
+        Each line direction holds two axes constant: the plane the lattice is stepped along,
+        and the box face the segment runs on. Taking the perpendicular pair in stored order
+        instead of rotating it made ``x`` the stepped axis of two directions and left ``z``
+        with only its two faces, so the hint drew two lattices in one axis and none in the
+        other while still looking like a grid from a distance. The grouping here recovers the
+        stepped axis from the geometry alone -- the axis of a direction that takes more than
+        two values -- so it does not encode which rotation was chosen, only that the three
+        directions cover three different axes.
+        """
+        out = []
+        grid_lines(out, _box(-1.0, 1.0), 0.5, LAYER_COLORS["voxel_grid_hint"])
+        rows = _rows(out)[:, 4:7]
+        groups = {}
+        for index in range(0, len(rows), 2):
+            first, second = rows[index], rows[index + 1]
+            moved = [int(axis) for axis in range(3)
+                     if abs(float(first[axis]) - float(second[axis])) > 1.0e-5]
+            self.assertEqual(len(moved), 1, "grid segment is not along one axis")
+            groups.setdefault(moved[0], []).append(first)
+        self.assertEqual(sorted(groups), [0, 1, 2], "a line direction drew nothing")
+        stepped = []
+        for direction, segments in sorted(groups.items()):
+            rest = [axis for axis in range(3) if axis != direction]
+            planes = [sorted(set(float(s[axis]) for s in segments)) for axis in rest]
+            index = 0 if len(planes[0]) >= len(planes[1]) else 1
+            self.assertEqual(len(planes[index]), 6,
+                             "xyz"[direction] + ": %r" % ([len(p) for p in planes],))
+            self.assertEqual(len(planes[1 - index]), 2,
+                             "xyz"[direction] + ": the face axis is not the two box faces")
+            stepped.append(rest[index])
+            for gap in _gaps(planes[index]):
+                self.assertAlmostEqual(gap, 0.5, places=5,
+                                       msg="xyz"[direction] + " lattice is not one pitch apart")
+        self.assertEqual(sorted(stepped), [0, 1, 2],
+                         "directions stepped the same axes: %s" % stepped)
+
+    def test_a_box_that_is_not_whole_pitches_stays_inside_itself(self):
+        """The lattice stops at the last whole pitch; it does not reach for the far face.
+
+        ``voxel_grid_hint`` is a claim about where voxels live, and a plane drawn outside the
+        box is a voxel that does not exist. Rounding the plane count instead of flooring it
+        put a plane up to half a pitch past the box -- a whole pitch in the reported
+        measurement -- and clamping that plane back onto the far face, as an older version of
+        the function did, keeps the overshoot honest about the box while breaking the even
+        spacing that makes it a lattice. Both failures are pinned: no coordinate leaves the
+        grown box, and the stepped planes of each direction are one pitch apart.
+        """
+        pitch = 0.7
+        out = []
+        ragged = []
+        grid_lines(out, _box(-1.0, 1.0), pitch, LAYER_COLORS["voxel_grid_hint"],
+                   ragged=ragged)
+        rows = _rows(out)[:, 4:7]
+        lo = -1.0 - 0.5 * pitch
+        hi = 1.0 + 0.5 * pitch
+        for axis in range(3):
+            for value in rows[:, axis]:
+                self.assertLessEqual(float(value), hi + 1.0e-4,
+                                     "axis %d plane %r is outside the box" % (axis, value))
+                self.assertGreaterEqual(float(value), lo - 1.0e-4,
+                                        "axis %d plane %r is outside the box" % (axis, value))
+        groups = {}
+        for index in range(0, len(rows), 2):
+            first, second = rows[index], rows[index + 1]
+            moved = [int(axis) for axis in range(3)
+                     if abs(float(first[axis]) - float(second[axis])) > 1.0e-5]
+            groups.setdefault(moved[0], []).append(first)
+        for direction, segments in groups.items():
+            rest = [axis for axis in range(3) if axis != direction]
+            planes = [sorted(set(float(s[axis]) for s in segments)) for axis in rest]
+            lattice = max(planes, key=len)
+            self.assertGreater(len(lattice), 2, "no stepped axis to measure")
+            for gap in _gaps(lattice):
+                self.assertAlmostEqual(gap, pitch, places=5,
+                                       msg="xyz"[direction] + " spacing is not the pitch")
+        self.assertEqual(len(ragged), 3, ragged)
+        for axis, leftover in ragged:
+            self.assertIn(axis, "xyz")
+            self.assertGreater(leftover, 0.5, "%s: %r" % (axis, leftover))
+            self.assertLess(leftover, 1.0, "%s: %r" % (axis, leftover))
+
+    def test_a_whole_box_reports_no_remainder(self):
+        """An asset whose centers do tile its box has nothing to disclose.
+
+        Five cells of half a pitch is a box of two and a half, so the last plane of the
+        lattice is the far face and the remainder is float32 noise. Reporting it anyway would
+        make the note mean nothing on the assets it is meant to be silent about.
+        """
+        for bounds, pitch in ((_box(-1.0, 1.0), 0.5), (_box(-2.0, 2.0), 1.0),
+                              (_box(3.0, 3.4), 0.2)):
+            ragged = []
+            grid_lines([], bounds, pitch, LAYER_COLORS["voxel_grid_hint"], ragged=ragged)
+            self.assertEqual(ragged, [], "%r at %r" % (bounds.tolist(), pitch))
 
     def test_transform_moves_the_geometry(self):
         box = _box(-1.0, 1.0)

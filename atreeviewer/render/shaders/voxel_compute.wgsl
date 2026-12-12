@@ -18,7 +18,7 @@
 //   @group(2) @binding(3)  storage   Material       FRAGMENT | COMPUTE
 //   @group(3) @binding(0)  storage   Voxel[]        112 bytes per voxel
 //   @group(4) @binding(0)  storage   atomic u32[]   inverted depth, one per pixel
-//   @group(4) @binding(1)  storage   u32[]          packed RGBA8 in display space,
+//   @group(4) @binding(1)  storage   atomic u32[]   packed RGBA8 in display space,
 //                                                  one per pixel, publish pass only
 //   @group(4) @binding(2)  storage   Counters       voxels/cells written
 //   @group(5) @binding(0)  uniform   Screen         viewport size
@@ -71,7 +71,10 @@
 //     one unordered case: two voxels whose keys are bit identical both match the cell in
 //     the publish walk, so the colour that survives is whichever store landed last. Those
 //     two voxels sit at the same quantized depth, which is the whole ambiguity the depth
-//     test could not answer anyway.
+//     test could not answer anyway. The loser is chosen by an atomic store, not by a
+//     plain one, because "arbitrary winner" needs the writes to be defined first: two
+//     plain stores to one location from two threads of one dispatch are a data race,
+//     which WGSL calls undefined rather than merely unspecified.
 
 struct Voxel {
     center: vec4<f32>,   // xyz cluster space centre, w box edge length
@@ -135,7 +138,14 @@ const VOXELS_PER_BOX: u32 = 8u;
 @group(2) @binding(3) var<storage, read> Mat: Material;
 @group(3) @binding(0) var<storage, read> Voxels: array<Voxel>;
 @group(4) @binding(0) var<storage, read_write> Cells: array<atomic<u32>>;
-@group(4) @binding(1) var<storage, read_write> Colors: array<u32>;
+// Atomic because the publish walk writes a pixel from whichever box matches its key, and an
+// equal key is matched by every box that reaches it. Two touching bricks at one quantized
+// depth are two threads writing one pixel, in one workgroup or two, and neither pairing is
+// ordered without an atomic. The resolve side reads the same buffer as a plain
+// ``array<u32>`` in ``voxel_resolve.wgsl``; that mix is legal because the two uses are in
+// different passes, and it is a plain read there because no second writer is alive to race it.
+// See render/voxel_compute.py.
+@group(4) @binding(1) var<storage, read_write> Colors: array<atomic<u32>>;
 @group(4) @binding(2) var<storage, read_write> Stats: Counters;
 @group(5) @binding(0) var<uniform> ScreenInfo: Screen;
 
@@ -268,6 +278,19 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     // triangles it becomes have no area. Flooring this line instead of rejecting on it
     // inflated the box, which made the compute backend show geometry the mesh path
     // refuses to, on data that core decoding already reports as an error.
+    //
+    // The predicate is the weakest reject that closes the point case, and it is worth
+    // naming what it does not close. The expansion paints a box when at least two of its
+    // three axes have length (one flat axis leaves the other four faces as a rectangle,
+    // two collapsed axes leave every triangle with no area), while this rejects only at
+    // zero. So a slab with one zero axis agrees -- both paint the rectangle -- and a box
+    // with two zero axes does not: the mesh draws nothing and this walk still owns a
+    // one pixel wide hull whose degenerate slab a ray can hit. `any()` would close that
+    // class by rejecting the paintable slab too, so neither spelling is the mesh's rule,
+    // and `tests/test_render_voxel.py` measures the three classes against the expansion
+    // instead of trusting the wording here. It is unreachable through the API for now:
+    // `render/voxel.py` refuses a brick with a non-positive extent on any axis and a cell
+    // carries the same length on all three.
     let half = v.extent.xyz;
     if (all(half <= vec3<f32>(0.0))) {
         return rec;
@@ -319,11 +342,18 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     // View space looks down -z, so minus z is the distance from the eye.
     let dist_near = -(box_view.z + radius.z);
     let dist_far = -(box_view.z - radius.z);
-    // A box that straddles the near plane is not worth the clipping a proper polygon
-    // rasterizer would need; the hardware path draws those today. The count of ranges
-    // that reach this line is published, not assumed: VoxelRaster.select() reports it as
-    // ``near_plane_ranges`` / ``near_plane_voxels`` in stats and names it in a note, so
-    // the coverage difference between the two backends has a number attached to it.
+    // A box that reaches the eye is declined here, and this is the *eye* plane, not the
+    // frustum near plane: the quantity is the distance from the camera, not the distance
+    // from the near plane, because the hull below divides by it. The two planes accept
+    // different sets of boxes, so a count of one is not a receipt for the other, and
+    // VoxelComputeRaster.select() reports both apart -- ``eye_ranges`` for this line and
+    // ``near_plane_ranges`` for the frustum plane. Neither case is handed to the hardware
+    // path either: a range the compute pass took a job for is skipped by the triangle
+    // pipeline (``ViewerRenderer._encode_draws``), so a voxel declined here leaves the
+    // frame on both backends rather than changing rasterizer. A box that only straddles
+    // the near plane is not declined at all; it is projected with a conservative hull and
+    // loses the pixels nearer than the near plane to the ``depth < 0.0`` test below,
+    // where the hardware rasterizer would clip them. Both are disclosed, not assumed.
     if (dist_near <= 1.0e-6) {
         return rec;
     }
@@ -544,9 +574,15 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
 // the cell can still land after the color stored by the thread that later beat it, and
 // the pixel then shows the shading of a voxel the depth test rejected. The silhouette
 // is right and what it hides is wrong, which on a canopy reads as a branch wearing a
-// leaf's color. A dispatch boundary orders the two passes absolutely, so the publish
-// pass reads cells that no claim thread can still touch, and needs no atomic of its
-// own to know who won.
+// leaf's color. Everything after that split rests on the memory ordering of the dispatch
+// boundary: the publish pass is written to read cells no claim thread can still touch, so
+// it needs no atomic to know who won. That is a dependence, not a guarantee -- WebGPU
+// states visibility at a pass boundary, and two dispatches inside one pass are ordered by
+// the implementation rather than by the specification. Contract 10.75 records what the
+// device here does, what the spec says, and what would have to change if the two ever
+// disagreed on another backend. The one write the publish pass does take atomically is
+// the colour, because two workgroups can match one cell with an equal key, and there the
+// ordering of the boundary is no help at all: the race is between them, not across it.
 //
 // ``mode`` picks the half: 0u claims cells and counts what it won, 1u paints them and
 // counts the colours it stored. Both counts reach the same 16 byte block, one atomic per
@@ -668,7 +704,18 @@ fn raster_walk(mode: u32, gid_x: u32, lane: u32) -> u32 {
                     if (r.flags.w == 1u && dot(r.nview.xyz, dir) < 0.0) {
                         painted = r.flags.y;
                     }
-                    Colors[idx] = painted;
+                    // The one store this half of the walk makes, and it is atomic because
+                    // the test above is satisfied by every box whose key equals the cell's.
+                    // Two touching bricks at one quantized depth are two threads writing
+                    // one pixel, in one workgroup or two, and WGSL calls two plain stores to
+                    // one location inside one dispatch a data race with undefined behaviour
+                    // -- not a harmless last-writer-wins. The winner is still whichever
+                    // store lands last, because the key carries no box index to settle a tie
+                    // with, but the outcome is now one the memory model describes.
+                    atomicStore(&Colors[idx], painted);
+                    // Counted next to the store, not after the walk: the claim count says a
+                    // cell was won, and only this line says a colour landed in it, which is
+                    // what the coverage witness has to be able to tell apart.
                     covered = covered + 1u;
                 }
             }

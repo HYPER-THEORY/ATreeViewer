@@ -211,13 +211,18 @@ def grid_lines(
     color: Sequence[float], transform: Optional[np.ndarray] = None,
     max_steps: int = GRID_MAX_STEPS_PER_AXIS,
     thinned: Optional[List[Tuple[str, int, int]]] = None,
+    ragged: Optional[List[Tuple[str, float]]] = None,
 ) -> int:
     """Append the voxel lattice of one cluster box at ``pitch`` spacing.
 
-    For each of the three line directions the two perpendicular axes are walked at
-    grid pitch, with the line placed on both extremes of the third axis. The stride
-    keeps the count under ``max_steps`` per axis, so a fine cluster still shows its
-    outline instead of a solid block: the hint says "voxels live here".
+    Each of the three line directions draws segments parallel to itself, stepped along one
+    perpendicular axis at grid pitch and placed on both extremes of the other perpendicular
+    axis. The stepped axis cycles with the direction -- ``y`` for the ``x`` direction, ``z``
+    for ``y``, ``x`` for ``z`` -- so every axis carries the stepped lattice of exactly one
+    direction and no axis is only ever an extreme. Taking the perpendicular pair in stored
+    order instead stepped ``x`` twice and never stepped ``z`` at all, so a reader comparing
+    the hint against the cluster's voxel count was counting two lattices in one axis and
+    none in the other.
 
     ``bounds`` is the AABB of the voxel *centers* (``core.resource`` builds it with
     ``positions_bounds`` over the centers it expands later by half an edge), so the faces
@@ -226,10 +231,25 @@ def grid_lines(
     looking at; growing it by half a pitch per side puts each line on a cube face and makes
     ``steps`` the voxel count, which is what the hint is supposed to count.
 
+    Planes are laid out from the low face at whole pitches and the count is what
+    ``floor``s into the box, so the last plane of a box that is a whole number of pitches
+    wide lands exactly on its far face and a box that is not leaves its remainder outside.
+    Rounding the count instead put a plane up to half a pitch past the box the hint is
+    supposed to describe, and clamping that plane back onto the far face -- which an older
+    version of this function did -- keeps the overshoot honest about the box while lying
+    about the pitch, so neither is what is done here. Ask for the remainder instead: a
+    nonzero ``ragged`` entry means this cluster's reported pitch does not tile the box its
+    centers describe, which is a fact about the asset rather than about the hint.
+
+    ``max_steps`` keeps the count per axis under a limit so a fine cluster still shows its
+    outline instead of a solid block: the hint says "voxels live here", not every voxel.
     ``thinned`` collects one ``(axis, planes kept, planes total)`` per decimated axis so the
     caller can say so: a thinned grid shows some planes and not others, and a reader counting
     the lines against the cluster's voxel count has to be able to tell thinning from an
-    absent plane.
+    absent plane. ``ragged`` collects one ``(axis, leftover pitches)`` per axis whose far
+    face is not a cube face for the same reason. A leftover is only reported when it is
+    larger than what float32 storage of ``bounds`` can distinguish, since the box arrives as
+    world coordinates and the pitch as a separate number.
     """
     array = np.asarray(bounds, np.float32).reshape(2, 3)
     half = 0.5 * float(pitch)
@@ -240,28 +260,45 @@ def grid_lines(
         return 0
     before = len(out)
     local: List[Tuple[str, int, int]] = []
+    rough: List[Tuple[str, float]] = []
     budget = max(2, int(max_steps) + 1)
+    step = float(pitch)
+    # Nothing this box says about a fraction of a pitch is trustworthy below about an
+    # ulp of its own coordinates divided by the pitch, so a remainder that small is
+    # storage error rather than a fact about the asset. Capped because a pitch far
+    # smaller than the box offset cannot resolve its own lattice at all, and this
+    # function then declines to claim it is ragged.
+    noise = min(0.25, 8.0 * float(np.finfo(np.float32).eps)
+                * max(1.0, float(np.max(np.abs(array)))) / step)
     for direction in range(3):
-        perp = [axis for axis in range(3) if axis != direction]
-        near_axis, far_axis = perp
+        # The axis the lattice is stepped along rotates with the line direction instead of
+        # following list order, so the three directions step the three different axes.
+        near_axis = (direction + 1) % 3
+        far_axis = (direction + 2) % 3
         extent = float(span[near_axis])
         if extent <= 0.0:
             continue
-        # A box grown by half a pitch per side holds ``extent / pitch`` cubes and therefore
-        # that many planes plus one.
-        planes = max(2, int(round(extent / float(pitch))) + 1)
-        # Evenly spread indices that keep both end faces. A fixed stride dropped the far
-        # plane whenever the count was not a multiple of it, so the grid quietly stopped
-        # short of the cluster instead of showing the whole lattice thinned.
+        # Whole pitches that fit between the two faces, plus the face they end on. The
+        # tolerance is float32 noise on a box that was built by multiplying an integer cell
+        # count by a pitch, which has to count as a whole number of cells.
+        ratio = extent / step
+        cells = int(math.floor(ratio + noise))
+        planes = max(1, cells + 1)
+        leftover = ratio - float(cells)
+        if leftover > noise:
+            rough.append(("xyz"[near_axis], leftover))
+        # Evenly spread indices that keep both end planes of the lattice. A fixed stride
+        # dropped the far plane whenever the count was not a multiple of it, so the grid
+        # quietly stopped short of the cluster instead of showing the whole lattice thinned.
         count = min(planes, budget)
         if count >= planes:
             picks = range(planes)
         else:
-            picks = [int(round(step * (planes - 1) / float(count - 1)))
-                     for step in range(count)]
+            picks = [int(round(idx * (planes - 1) / float(count - 1)))
+                     for idx in range(count)]
             local.append(("xyz"[near_axis], count, planes))
         for index in picks:
-            position = float(lo[near_axis]) + index * float(pitch)
+            position = float(lo[near_axis]) + index * step
             for extreme in (float(lo[far_axis]), float(hi[far_axis])):
                 p0 = lo.copy()
                 p1 = lo.copy()
@@ -279,6 +316,8 @@ def grid_lines(
                 )
     if thinned is not None:
         thinned.extend(local)
+    if ragged is not None:
+        ragged.extend(rough)
     return (len(out) - before) // VERTEX_FLOATS
 
 
@@ -598,6 +637,7 @@ def build_scene(
     if layers.get("voxel_grid_hint"):
         missing_box = 0
         thinned: List[Tuple[str, int, int]] = []
+        ragged: List[Tuple[str, float]] = []
         for draw in draws:
             if not bool(draw.voxel):
                 continue
@@ -622,7 +662,7 @@ def build_scene(
             # the world hull too multiplied the instance matrix and left the grid where the
             # cluster had been before it was placed.
             grid_lines(lines, draw.bounds, pitch, palette["voxel_grid_hint"], draw.model,
-                       thinned=thinned)
+                       thinned=thinned, ragged=ragged)
         if missing_box:
             notes.append(
                 "voxel_grid_hint: %d draws have no usable box" % missing_box
@@ -638,6 +678,16 @@ def build_scene(
                 "voxel_grid_hint: %d axes drawn thinner than the lattice, worst %d of %d "
                 "planes (cap %d per axis)"
                 % (len(thinned), kept, total, int(GRID_MAX_STEPS_PER_AXIS) + 1)
+            )
+        if ragged:
+            # Planes are laid out from the low face at whole pitches, so the remainder is
+            # drawn as empty box rather than as a line the reader would count as a plane.
+            # For a cluster the size its own pitch implies the remainder is zero, and a
+            # nonzero one says the draw's pitch does not tile the box its centers describe.
+            axis, worst = max(ragged, key=lambda item: item[1])
+            notes.append(
+                "voxel_grid_hint: %d axes whose pitch does not tile the box, remainder up to "
+                "%.3f of a pitch on axis %s" % (len(ragged), worst, axis)
             )
         # A mesh-only asset legitimately has no lattice, which the loop above stays
         # quiet about on purpose; having no draws at all is a different state and is

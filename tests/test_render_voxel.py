@@ -189,6 +189,25 @@ def coverage(pixels):
     return pixels[..., 3] > 0
 
 
+def _interior_pixels(lost, silhouette):
+    """Lost pixels that no rasterization edge rule explains.
+
+    A pixel on the boundary of the hardware silhouette can go missing because the two backends
+    cover a box by different rules -- the walk owns a rectangle around the projected hexagon,
+    the triangles own the hexagon. A pixel with painted neighbours on all four sides cannot: the
+    only way to lose it is to hold a cell whose depth was claimed and whose colour never landed,
+    which is the failure shape of an unordered or racing publish. Counting these separately is
+    what turns "lost pixels" from a tolerance into an attribution.
+    """
+    if not lost.any():
+        return 0
+    shield = np.zeros((silhouette.shape[0] + 2, silhouette.shape[1] + 2), bool)
+    shield[1:-1, 1:-1] = silhouette
+    around = (shield[:-2, 1:-1] & shield[2:, 1:-1]
+              & shield[1:-1, :-2] & shield[1:-1, 2:])
+    return int(np.count_nonzero(lost & around))
+
+
 def centre_half_mad(a, b, mask):
     """Median absolute difference over the middle half of ``mask``.
 
@@ -317,6 +336,30 @@ def face_on(bounds, aspect, distance=2.0, aim=(0.5, 0.5, 0.5)):
     eye = (point + np.array([0.0, 0.0, distance], np.float32)).astype(np.float32)
     return (camera_util.look_at(eye, point),
             camera_util.perspective(50.0, aspect, near=0.01, far=40.0), eye)
+def _brick_geo(positions, extent, pitch=0.25):
+    """A voxel cluster shaped like stored brick rows, with ``extent`` as given.
+
+    ``_fake.brick_voxel_geometry`` derives the extent from occupancy offsets and refuses an
+    offset outside the grid a ``PackedBrick`` stores, which is the right rule for a fixture
+    that stands in for an asset and the wrong one for a test that wants to ask what the
+    shader does with a brick whose extent has collapsed on an axis. This builds the row
+    directly.
+    """
+    count = int(np.asarray(positions).reshape(-1, 3).shape[0])
+    return _fake.FakeGeometry(
+        cluster=3,
+        kind="voxel",
+        space="part",
+        lod_error=float(pitch),
+        positions=np.asarray(positions, np.float32).reshape(-1, 3),
+        indices=np.zeros((0,), np.uint32),
+        normals=np.tile(np.array([0.0, 0.0, 1.0], np.float32), (count, 1)),
+        element_material=np.zeros((1,), np.uint32),
+        brick_counts=np.array([count], np.int32),
+        voxel_brick_index=np.zeros((count,), np.int64),
+        brick_origin=np.zeros((1, 3), np.int32),
+        brick_extent=np.array([list(extent)], np.int32),
+    )
 
 
 class VoxelComputeLogicTest(unittest.TestCase):
@@ -435,6 +478,261 @@ class VoxelComputeLogicTest(unittest.TestCase):
         # Attribute slots: what the vertex stages interpolate has to be the record
         # value, because the expansion repeats it over the eight corners.
         self.assertTrue(np.allclose(records[:, 4:7], normals, atol=1.0e-6))
+
+    def test_the_near_plane_and_the_eye_plane_are_two_different_sets(self):
+        """The shader declines a box at the eye; the frustum declines it at the near plane.
+
+        ``boxes_cross_near`` used to be reported as the set the compute rasterizer "declines
+        to clip", which reads as one set measured twice. It is not: ``setup_voxel`` rejects on
+        ``dist_near <= 1.0e-6``, and ``dist_near`` is the distance from the *camera*, because
+        the hull under it divides by that distance. The frustum's near plane sits ``near``
+        further along the same axis. Two planes and two thresholds, with a slab of the scene
+        between them where the answers differ -- a difference in which boxes are counted, not
+        in how finely one threshold was rounded.
+
+        Each box below is measured by both functions, so the two cannot be swapped for one
+        another without failing here.
+        """
+        view = camera_util.look_at([0.0, 0.0, 4.0], [0.0, 0.0, 0.0])
+        proj = camera_util.perspective(50.0, 1.6, 0.1, 100.0)
+        planes = frustum_planes(view, proj)
+        # ``look_at`` places the eye at +z looking down -z, so this camera's near plane is the
+        # world plane z = 3.9: a point's distance in front of the camera is ``4 - z``. The
+        # witness boxes are thin in x and y so they stay inside the side planes; only depth
+        # is what this test is about.
+        across_near = np.array([[-0.01, -0.01, 3.85], [0.01, 0.01, 3.95]], np.float32)
+        across_eye = np.array([[-0.01, -0.01, 3.89], [0.01, 0.01, 4.05]], np.float32)
+        ordinary = np.array([[-0.2, -0.2, 2.0], [0.2, 0.2, 3.0]], np.float32)
+        boxes = np.stack([across_near, across_eye, ordinary])
+        crosses = voxel_compute_module.boxes_cross_near(boxes, planes)
+        reaches = voxel_compute_module.boxes_reach_eye(boxes, view)
+        # Straddles the near plane, sits wholly in front of the eye: the frustum count names
+        # it, the shader rasterizes it and loses only the pixels whose hit lands nearer than
+        # the near plane. A box *entirely* inside the slab is culled by the frustum before
+        # either count, so this -- the box that survives the cull -- is the case that matters.
+        self.assertTrue(bool(crosses[0]), "a box across the near plane went uncounted")
+        self.assertFalse(bool(reaches[0]), "a box in front of the eye was called a decline")
+        # Reaches the eye: named by both, and the shader paints nothing at all for it.
+        self.assertTrue(bool(crosses[1]))
+        self.assertTrue(bool(reaches[1]))
+        # Neither: an ordinary visible box.
+        self.assertFalse(bool(crosses[2]))
+        self.assertFalse(bool(reaches[2]))
+        self.assertFalse(np.array_equal(crosses, reaches),
+                         "the two plane tests agreed, so nothing was measured here")
+        self.assertEqual(list(np.nonzero(crosses & ~reaches)[0]), [0],
+                         "the near-only box is the whole difference between the two sets")
+        self.assertEqual(list(np.nonzero(reaches & ~crosses)[0]), [],
+                         "a declined box escaped the near plane count, so neither number "
+                         "bounds the other")
+
+    def test_the_eye_count_needs_the_view_it_was_measured_with(self):
+        """No view means count nothing, not count the near plane's answer.
+
+        ``frustum_planes_for`` returns ``None`` for a camera it cannot read and the cull keeps
+        every cluster. The eye test has the same door, and it may not fall back to the
+        projection's near plane: that would print a number for a question the shader never
+        asked, which is the defect this file exists to keep open.
+        """
+        view = camera_util.look_at([0.0, 0.0, 4.0], [0.0, 0.0, 0.0])
+        boxes = np.array([[[-0.2, -0.2, 3.95], [0.2, 0.2, 4.05]]], np.float32)
+        self.assertTrue(bool(voxel_compute_module.boxes_reach_eye(boxes, view)[0]))
+        for unusable in (None, "x", np.full((4, 4), np.nan, np.float32)):
+            self.assertFalse(
+                bool(voxel_compute_module.boxes_reach_eye(boxes, unusable)[0]),
+                "an unreadable view counted a box",
+            )
+        self.assertIsNone(voxel_compute_module.eye_plane("x"))
+        self.assertIsNone(voxel_compute_module.eye_plane(None))
+        row = voxel_compute_module.eye_plane(view)
+        self.assertEqual(row.shape, (4,))
+        # The row comes back un-normalised because the shader compares its constant against
+        # an un-normalised quantity; normalising here would move the threshold.
+        self.assertGreater(abs(float(row[2])), 0.9, "row 2 of a look_at view is the depth axis")
+
+    def test_select_reports_the_two_declines_apart(self):
+        """The disclosure carries both numbers, and no longer claims a hardware rescue.
+
+        ``near_plane_ranges`` is the straddle the pass has no clipper for; ``eye_ranges`` is
+        the box ``setup_voxel`` returns early on. A note that says the hardware path paints
+        either one contradicts ``ViewerRenderer._encode_draws``, which skips a voxel record
+        whose job was accepted -- the range has no triangle draw left to fall back to.
+        """
+        view = camera_util.look_at([0.0, 0.0, 4.0], [0.0, 0.0, 0.0])
+        proj = camera_util.perspective(50.0, 1.6, 0.1, 100.0)
+        planes = frustum_planes(view, proj)
+        boxes = np.array(
+            [[[-0.01, -0.01, 3.85], [0.01, 0.01, 3.95]],
+             [[-0.01, -0.01, 3.89], [0.01, 0.01, 4.05]],
+             [[-0.2, -0.2, 2.0], [0.2, 0.2, 3.0]]], np.float32)
+        jobs = [self._job(7), self._job(11), self._job(13)]
+        raster = _ReportOnlyRaster()
+        kept = VoxelComputeRaster.select(raster, jobs, boxes, planes, view=view)
+        self.assertEqual(len(kept), 3, "a box inside the near plane was culled away")
+        counts = raster._counts
+        self.assertEqual(counts["near_plane_ranges"], 2, counts)
+        self.assertEqual(counts["eye_ranges"], 1, counts)
+        self.assertEqual(counts["near_plane_voxels"], 18, counts)
+        self.assertEqual(counts["eye_voxels"], 11, counts)
+        self.assertEqual(len(raster.notes), 1, raster.notes)
+        for phrase in ("declines boxes that reach the eye", "does not clip boxes across",
+                       "does not paint them either"):
+            self.assertIn(phrase, raster.notes[0])
+        self.assertNotIn("hardware path only", raster.notes[0])
+        # Without a view the eye counters report that nothing was measured rather than
+        # borrowing the near plane's number, and a zero would be an answer.
+        raster = _ReportOnlyRaster()
+        VoxelComputeRaster.select(raster, jobs, boxes, planes)
+        self.assertIsNone(raster._counts["eye_ranges"], raster._counts)
+        self.assertIsNone(raster._counts["eye_voxels"], raster._counts)
+        self.assertEqual(raster._counts["near_plane_ranges"], 2, raster._counts)
+
+    def _job(self, voxels):
+        # ``select`` folds both rows into the plan key that decides whether the frame's
+        # coverage has to be witnessed, so a stand-in job carries arrays rather than the
+        # dataclass default of ``None``; a draw without a row never becomes a job.
+        return voxel_compute_module.VoxelJob(
+            material_group=None, workgroups=1, voxels=int(voxels),
+            params_row=np.zeros(10, np.float32), material_row=np.zeros(4, np.float32),
+            node=1, cluster=1)
+
+    def test_the_colour_publish_is_atomic_on_the_branch_where_it_can_race(self):
+        """Two workgroups, one pixel, one quantized depth: the tie has to be atomic.
+
+        The publish half of the walk paints a cell whose key it holds, and the key is depth
+        alone -- no box index rides in it. A box whose front face is parallel to the image
+        plane sits on a single view depth, so two touching bricks (or two ranges, or a
+        cluster seen straight on) can answer with the same key for the same pixel, and both
+        pass ``current == key``. WGSL calls two plain stores to one location inside one
+        dispatch a data race with undefined behaviour, not a last-writer-wins: the second
+        ``else if`` branch of ``raster_walk`` was the only cell write that was not atomic,
+        while every other store in the file was.
+
+        A barrier would not fix it -- the two writers are different workgroups. This gate is
+        on the source, because undefined behaviour is not reliably measurable: the machine
+        this file runs on was observed to lose no pixels either way.
+        """
+        path = os.path.join(
+            _ROOT, "atreeviewer", "render", "shaders", "voxel_compute.wgsl")
+        with open(path, "r", encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertIn("var<storage, read_write> Colors: array<atomic<u32>>;", source,
+                      "the colour cells are no longer declared atomic")
+        # The tie branch, by name: the equality test that lets a box publish on a cell it
+        # did not win the claim on is exactly the branch two writers can enter at once.
+        self.assertIn("} else if (current == key) {", source,
+                      "the publish tie branch is gone, so a parallel face loses its colour")
+        branch = source.split("} else if (current == key) {", 1)[1]
+        branch = branch.split("\n            }\n", 1)[0]
+        self.assertIn("atomicStore(&Colors[idx], painted);", branch,
+                      "the tie branch writes the colour cell with a plain store")
+        self.assertNotIn("Colors[idx] =", branch,
+                         "a plain colour assignment is back inside the tie branch")
+        for name in ("Cells", "Colors"):
+            plain = [line.strip() for line in source.splitlines()
+                     if ("%s[idx] =" % name) in line.replace("atomicStore", "")]
+            self.assertEqual(plain, [], "a plain store to %s is back: %s" % (name, plain))
+        # Every indexed cell access takes its address, which is what the atomic builtins
+        # require: a bare ``Cells[idx]`` in this file would be a plain load or store.
+        for name in ("Cells", "Colors"):
+            self.assertEqual(source.count("%s[idx]" % name),
+                             source.count("&%s[idx]" % name),
+                             "a %s cell access is not an atomic builtin call" % name)
+
+    def test_the_resolve_reads_the_atomic_cells_as_plain_after_a_pass_boundary(self):
+        """Atomic on one side of the pass boundary, plain load on the other.
+
+        The raster dispatch writes both cell arrays through ``array<atomic<u32>>`` and the
+        fullscreen resolve reads them back as ``array<u32>``. wgpu accepts that mix only
+        because the two uses are in different usage scopes: an atomic view and a non atomic
+        view of the same memory inside one scope is a validation error. If the resolve ever
+        gains a write, or the two passes collapse into one, this pair stops being legal and
+        the resolve has to bind atomics too.
+        """
+        here = os.path.join(_ROOT, "atreeviewer", "render", "shaders")
+        with open(os.path.join(here, "voxel_compute.wgsl"), "r", encoding="utf-8") as handle:
+            raster = handle.read()
+        with open(os.path.join(here, "voxel_resolve.wgsl"), "r", encoding="utf-8") as handle:
+            resolve = handle.read()
+        self.assertIn("var<storage, read_write> Cells: array<atomic<u32>>;", raster)
+        self.assertIn("var<storage, read_write> Colors: array<atomic<u32>>;", raster)
+        self.assertIn("var<storage, read> DepthCells: array<u32>;", resolve)
+        self.assertIn("var<storage, read> ColorCells: array<u32>;", resolve)
+        self.assertNotIn("atomic", resolve.split("fn fs_resolve", 1)[1],
+                         "the resolve pass touches atomics, so the two views share a scope")
+
+    def test_the_zero_extent_reject_and_the_expansion_are_measured_not_argued(self):
+        """What ``all()`` accepts that the mesh cannot paint, and what ``any()`` would lose.
+
+        The compute pass declines a unit whose half extents are all non positive. The choice
+        between ``all`` and ``any`` is measured here rather than described, because the two
+        spellings are not equivalent and neither is the mesh's own rule. That rule is area:
+        the expansion scales the eight corners of ``box_template()`` and a box with two
+        collapsed axes has no triangle left with any, while a box with one collapsed axis
+        keeps four painted faces.
+
+        So ``all`` over paints the line class and ``any`` under paints the sheet class. The
+        shipped spelling is the one that keeps a flat box -- which the mesh really does draw
+        -- drawing, and the class it diverges on is the one the API refuses, as
+        :meth:`test_both_divergent_extent_classes_are_unreachable_from_a_geometry` checks.
+        """
+        signs, tris = voxel_module.box_template()
+        self.assertEqual(signs.shape, (8, 3))
+        triangles = np.asarray(tris, np.int64).reshape(-1, 3)
+        self.assertEqual(triangles.shape, (TRIS_PER_VOXEL, 3))
+
+        def painted(extent):
+            corners = signs * (2.0 * np.asarray(extent, np.float32))
+            first = corners[triangles[:, 0]]
+            second = corners[triangles[:, 1]]
+            third = corners[triangles[:, 2]]
+            area = np.linalg.norm(np.cross(second - first, third - first), axis=-1)
+            return int(np.count_nonzero(area > 1.0e-9))
+
+        def declines(extent, spelling):
+            half = np.asarray(extent, np.float32)
+            test = np.all if spelling == "all" else np.any
+            return bool(test(half <= 0.0))
+
+        point, line, sheet = (0.0, 0.0, 0.0), (0.25, 0.0, 0.0), (0.25, 0.25, 0.0)
+        self.assertEqual(painted((0.25, 0.25, 0.25)), TRIS_PER_VOXEL, "the template lost a face")
+        self.assertEqual(painted(point), 0)
+        self.assertEqual(painted(line), 0, "a box with two collapsed axes was paintable")
+        self.assertEqual(painted(sheet), 4, "a flat box keeps four faces")
+        self.assertTrue(declines(point, "all") and declines(point, "any"))
+        # Both flat classes are accepted by ``all`` and refused by ``any``, which is the whole
+        # disagreement: the line class is the one the mesh cannot paint and the sheet class is
+        # the one it can.
+        self.assertFalse(declines(line, "all"))
+        self.assertTrue(declines(line, "any"))
+        self.assertFalse(declines(sheet, "all"))
+        self.assertTrue(declines(sheet, "any"))
+        # The two divergences, stated as the direction each spelling gets them in.
+        self.assertEqual((painted(line) > 0, declines(line, "all")), (False, False),
+                         "all() keeps a box the mesh cannot paint")
+        self.assertEqual((painted(sheet) > 0, declines(sheet, "any")), (True, True),
+                         "any() declines a box the mesh paints")
+
+    def test_both_divergent_extent_classes_are_unreachable_from_a_geometry(self):
+        """The reject's weak spot is closed upstream, and this gate keeps it closed.
+
+        ``_brick_rows`` refuses a brick with a non positive extent on any axis -- both the
+        line and the sheet class of the test above -- and a cell record carries the same half
+        edge on all three axes, so the only degenerate cell is the point case that both
+        spellings reject. Move that refusal and the ``all``/``any`` difference stops being a
+        footnote and becomes a visible bug.
+        """
+        positions = np.array([[0.5, 0.5, 0.5]], np.float32)
+        for extent in ((4, 0, 4), (4, 4, 0), (0, 0, 0), (0, 4, 4)):
+            with self.assertRaises(ValueError, msg="extent %r was accepted" % (extent,)):
+                voxel_module.voxel_units(
+                    _brick_geo(positions, extent), "voxel_brick")
+        records, side = pack_voxel_records(_brick_geo(positions, (4, 4, 4)), "voxel")
+        self.assertGreater(side, 0.0)
+        reach = records[:, 24:27]
+        self.assertTrue(np.allclose(reach, reach[:, :1]),
+                        "a cell record no longer carries the same half edge on three axes: %s"
+                        % reach[:3])
 
     def test_mesh_clusters_have_no_records(self):
         records, side = pack_voxel_records(_fake.cube_geometry(cluster=1))
@@ -703,6 +1001,184 @@ class VoxelComputePixelTest(unittest.TestCase):
             "  head on face: hardware=%d compute=%d lost=%d fallbacks=%d mad=%.2f LSB"
             % (gate["hardware"], gate["compute"], gate["lost"], gate["fallbacks"], mad)
         )
+
+    @gpu
+    def test_two_coincident_boxes_leave_no_hole_in_the_cell_colour(self):
+        """The tie the head on pose only nearly reaches, two identical boxes reach fully.
+
+        :meth:`VoxelComputePixelTest.test_a_face_parallel_to_the_image_plane_publishes_its_colour`
+        says of itself that it does not reproduce the tie: the hull bound lands a rounding
+        step off the keys the pixels actually carry. Two boxes with the same centre and the
+        same extent cannot. They are two threads of one dispatch walking the same footprint
+        and the same hit depth, so every pixel of that footprint enters ``current == key``
+        twice -- the branch that used to write the colour cell with a plain store, which WGSL
+        calls a data race with undefined behaviour rather than a last writer winning. One
+        workgroup or two is the same argument here: the lanes of a workgroup are not ordered
+        against each other without a barrier, and two workgroups never were, which is why the
+        publish walk needed an atomic rather than a synchronisation point.
+
+        What is asserted is the shape the race would leave: a cell that holds a depth with no
+        colour resolves to nothing, so the pixel is missing *inside* the silhouette, not at its
+        edge. The hardware path paints both boxes with one colour, so any interior hole is the
+        publish half losing a write, and the count is printed either way because a machine that
+        shows no damage is not evidence that the store was legal -- the source gate in
+        :meth:`VoxelComputeLogicTest.test_the_colour_publish_is_atomic_on_the_branch_where_it_can_race`
+        is what forbids it.
+        """
+        renderer = _STATE["renderer"]
+        pitch = 0.2
+        center = np.array([0.5, 0.5, 0.5], np.float32) * pitch
+        geo = _fake.FakeGeometry(
+            cluster=9, kind="voxel", space="part", lod_error=pitch,
+            positions=np.stack([center, center]),
+            indices=np.zeros((0,), np.uint32),
+            normals=np.tile(np.array([0.0, 0.0, 1.0], np.float32), (2, 1)),
+            element_material=np.zeros((2,), np.uint32),
+            voxel_size=pitch,
+            bounds=np.array([[0.0, 0.0, 0.0], [pitch, pitch, pitch]], np.float32),
+        )
+        records, side = pack_voxel_records(geo, "voxel")
+        self.assertEqual(records.shape[0], 2, "the fixture lost a box")
+        self.assertEqual(np.unique(records[:, 0:3], axis=0).shape[0], 1,
+                         "the two boxes are not coincident: %s" % records[:, 0:3])
+        self.assertTrue(np.allclose(records[:, 24:27], records[0, 24:27]),
+                        "the two boxes do not reach the same far face either")
+        self.assertGreater(side, 0.0)
+        uploaded = renderer.geometry_cache.upload(geo, np.eye(4, dtype=np.float32))
+        item = RenderItem(geo=uploaded, node=9, cluster=9)
+        camera = camera_util.fit_view(
+            geo.bounds, float(WIDTH) / float(HEIGHT), direction=(0.0, 0.0, 1.0))[:3]
+        hardware, _ms = shoot(NEUTRAL_CHANNEL, "hardware", items=[item], camera=camera)
+        compute, _ms = shoot(NEUTRAL_CHANNEL, "compute", items=[item], camera=camera)
+        a = coverage(hardware)
+        b = coverage(compute)
+        self.assertGreater(int(a.sum()), 200, "the coincident pair painted nothing")
+        visible = renderer._raster.stats()["visible"]
+        self.assertGreaterEqual(visible["voxels"], 2, visible)
+        lost = int(np.count_nonzero(a & ~b))
+        holes = _interior_pixels(a & ~b, a)
+        mad, samples = centre_half_mad(hardware, compute, a & b)
+        print(
+            "  coincident pair: hardware=%d compute=%d lost=%d interior=%d mad=%.2f LSB "
+            "(voxels %d, workgroups %d)"
+            % (int(a.sum()), int(b.sum()), lost, holes, mad,
+               visible["voxels"], visible["workgroups"])
+        )
+        self.assertEqual(holes, 0, "%d pixels vanished inside the silhouette of a box the "
+                                  "hardware path paints: a cell claimed and never coloured"
+                         % holes)
+        self.assertLessEqual(
+            lost, int(MAX_COVERAGE_RATIO * max(1, int(a.sum()))),
+            "compute lost %d of %d coincident pixels" % (lost, int(a.sum())),
+        )
+        self.assertLessEqual(mad, MAX_CENTRE_MAD_LSB,
+                             "tie MAD %s LSB over %d pixels" % (mad, samples))
+
+    @gpu
+    def test_a_camera_inside_a_cluster_declines_every_box_and_says_so(self):
+        """The eye plane case on a real device: nothing is painted, on either backend.
+
+        With the camera inside the boxes, ``setup_voxel`` declines every voxel of the range and
+        the cell resolve paints no pixel at all. The hardware path is not a rescue: the range
+        has a job, so ``_encode_draws`` skips its triangles and the frame is empty the same
+        way. That makes this a disclosure case rather than a pixel case -- the two backends
+        still agree -- and what has to be true is that the numbers say what happened:
+        ``eye_ranges`` counts the ranges and the note names both planes without claiming a
+        fallback.
+        """
+        renderer = _STATE["renderer"]
+        voxels = _STATE["voxels"]
+        # An eye at the centre of the cluster's box: every range hull contains it, so every
+        # box of the range reaches the plane ``setup_voxel`` declines on. ``fit_view`` keeps
+        # the camera outside by construction, which is why this pose is built by hand.
+        center = (np.asarray(voxels.bounds[0], np.float32)
+                  + np.asarray(voxels.bounds[1], np.float32)) * 0.5
+        eye = center.astype(np.float32)
+        view = camera_util.look_at(eye, eye + np.array([0.0, 0.0, -1.0], np.float32))
+        proj = camera_util.perspective(50.0, float(WIDTH) / float(HEIGHT), 0.1, 100.0)
+        camera = (view, proj, eye)
+        hardware, _ms = shoot(NEUTRAL_CHANNEL, "hardware", camera=camera)
+        compute, _ms = shoot(NEUTRAL_CHANNEL, "compute", camera=camera)
+        raster = renderer._raster
+        visible = raster.stats()["visible"]
+        self.assertIsNotNone(visible.get("eye_ranges"),
+                             "the frame ran the eye test with no view: %s" % visible)
+        a = coverage(hardware)
+        b = coverage(compute)
+        lost = int(np.count_nonzero(a & ~b))
+        extra = int(np.count_nonzero(b & ~a))
+        print("  camera inside the cluster: hardware=%d compute=%d lost=%d extra=%d "
+              "eye_ranges=%s eye_voxels=%s near_plane_ranges=%s"
+              % (int(a.sum()), int(b.sum()), lost, extra,
+                 visible.get("eye_ranges"), visible.get("eye_voxels"),
+                 visible.get("near_plane_ranges")))
+        self.assertGreaterEqual(visible["eye_ranges"], 1, visible)
+        self.assertGreaterEqual(visible["eye_voxels"], 1, visible)
+        # The divergence is symmetric, which is the point of shooting both backends: the
+        # pixels the compute pass declines are pixels the triangle path never had either, so
+        # this frame agrees with itself and the defect was always the wording of the count.
+        self.assertLessEqual(lost, int(MAX_COVERAGE_RATIO * max(1, int(a.sum()))),
+                             "compute lost %d of %d pixels" % (lost, int(a.sum())))
+        self.assertLessEqual(extra, int(MAX_COVERAGE_RATIO * max(1, int(a.sum()))),
+                             "compute gained %d pixels the hardware path never painted" % extra)
+        notes = " | ".join(raster.notes or ())
+        self.assertIn("declines boxes that reach the eye", notes, notes)
+        self.assertNotIn("painted by the hardware path only", notes, notes)
+
+    @gpu
+    def test_a_box_across_the_near_plane_is_rasterized_by_the_compute_pass(self):
+        """The other half of the two plane tests, measured on the device rather than on paper.
+
+        With the eye ``0.05`` in front of the hull the boxes actually draw -- the centre span
+        grown by the half extents of its records, not the stored bounds -- the nearest faces sit
+        between the eye and the frustum's near plane. So ``near_plane_ranges`` is the counter
+        that is non zero here and ``eye_ranges`` the one that is not. That is the same set
+        difference
+        :meth:`VoxelComputeLogicTest.test_the_near_plane_and_the_eye_plane_are_two_different_sets`
+        pins in numpy, on the real camera and the real records -- and the pixels say what the
+        count means: a straddling box is rasterized, losing only the pixels whose hit lands
+        nearer than the near plane, which is a coverage difference rather than a decline.
+        """
+        voxels = _STATE["voxels"]
+        center = (np.asarray(voxels.bounds[0], np.float32)
+                  + np.asarray(voxels.bounds[1], np.float32)) * 0.5
+        near = 0.1
+        gap = float(near) * 0.5
+        # The eye has to clear the brick margin, or it sits inside the boxes it is meant to
+        # be in front of and this frame measures the other plane.
+        hull = np.asarray(_STATE["voxel_geo"].box_bounds, np.float32)
+        eye = np.array([center[0], center[1], float(hull[1][2]) + gap], np.float32)
+        view = camera_util.look_at(eye, np.array([center[0], center[1], center[2]], np.float32))
+        proj = camera_util.perspective(50.0, float(WIDTH) / float(HEIGHT), near, 100.0)
+        camera = (view, proj, eye)
+        hardware, _ms = shoot(NEUTRAL_CHANNEL, "hardware", camera=camera)
+        compute, _ms = shoot(NEUTRAL_CHANNEL, "compute", camera=camera)
+        visible = _STATE["renderer"]._raster.stats()["visible"]
+        a = coverage(hardware)
+        b = coverage(compute)
+        lost = int(np.count_nonzero(a & ~b))
+        extra = int(np.count_nonzero(b & ~a))
+        print("  eye just outside the near face: hardware=%d compute=%d lost=%d extra=%d "
+              "near_plane_ranges=%s eye_ranges=%s"
+              % (int(a.sum()), int(b.sum()), lost, extra,
+                 visible["near_plane_ranges"], visible["eye_ranges"]))
+        self.assertGreaterEqual(visible["near_plane_ranges"], 1, visible)
+        self.assertEqual(visible["eye_ranges"], 0,
+                         "a box in front of the eye was counted as declined: %s" % visible)
+        self.assertGreater(int(a.sum()), 400, "the hardware path painted nothing")
+        # The straddle costs pixels at whichever end the two rasterizers disagree about: the
+        # hardware path clips the geometry at the near plane, the compute hull projects the
+        # whole box and drops the hits outside [0, 1] depth. Both directions are bounded
+        # because a decline would show up here as a hole the silhouette cannot explain.
+        budget = int(MAX_COVERAGE_RATIO * max(1, int(a.sum())))
+        self.assertLessEqual(lost, budget,
+                             "the straddling box lost %d of %d pixels, which is a decline "
+                             "rather than a clip difference" % (lost, int(a.sum())))
+        self.assertLessEqual(extra, budget,
+                             "the conservative hull of a straddling box painted %d pixels "
+                             "beyond the silhouette the hardware path drew" % extra)
+        self.assertEqual(_interior_pixels(a & ~b, a), 0,
+                         "a near plane straddle left a hole inside the silhouette")
 
     @gpu
     def test_cell_buffer_is_only_reallocated_on_resize(self):
@@ -2176,7 +2652,9 @@ class VoxelGranularityTest(unittest.TestCase):
         self.assertIn("let half = v.extent.xyz;", source,
                       "the slab test no longer reads the record's own extents")
         self.assertIn("if (all(half <= vec3<f32>(0.0))) {", source,
-                      "a box with no extent is being inflated instead of painted nothing")
+                      "the zero extent reject is no longer the all axes form; see "
+                      "test_the_zero_extent_reject_and_the_expansion_are_measured_not_argued "
+                      "for what each spelling does to a flat box")
         self.assertIn(
             "// Mirrored by render/geometry.py VOXEL_RECORD_FLOATS.", source,
             "the mirror comment that ties the two layouts together is gone",
@@ -2204,6 +2682,114 @@ class VoxelGranularityTest(unittest.TestCase):
         self.assertEqual(sum(int(r.count) for r in ranges), indices.size)
 
     @gpu
+    def test_a_brick_past_the_half_cell_margin_stays_in_the_frame(self):
+        """The cull box has to contain the boxes being drawn, at the unit actually drawn.
+
+        Two ways to name the clusters a viewer can see, computed independently in one pose.
+        The first is the box the raster really gets: ``voxel_units`` answers a brick's half
+        range as ``brick_extent * pitch / 2``, and ``pack_voxel_records`` copies that into the
+        record's extent lane, which is the lane ``setup_voxel`` walks. The second is the box
+        ``voxel_cull_bounds`` used before the drawn hull was carried: the stored centre span
+        grown by half a *cell*, which is the cell rule and not the brick one.
+
+        A single occupied cell at offset ``(3,3,3)`` of a four wide brick puts the centre at
+        ``0.35`` and the brick box at ``[0, 0.4]``, so the cull box is short by three cells on
+        the low side. The pose here aims a four degree cone at the low part of that brick, so
+        the centre box misses it entirely and the brick box is mostly inside it. With the drawn
+        hull the cluster is in the job list and paints; with the fallback it is culled and
+        paints nothing. Ruling 10.67 measured the shipped assets at zero over-reach per cluster
+        because their bricks fill their lattice -- a property of the bake, not a rule, and not
+        something a cull may rely on.
+
+        Measured once per granularity, because the two units answer different boxes for one
+        cluster: at cell granularity the drawn hull and the inflated centre box are the same
+        box, which is what the last block below asserts.
+        """
+        renderer = _STATE["renderer"]
+        pitch = 0.1
+        stored = np.array([[3.5, 3.5, 3.5]], np.float32) * pitch
+        geo = _brick_geo(stored, (4, 4, 4), pitch=pitch)
+        geo.bounds = np.stack([stored[0], stored[0]]).astype(np.float32)
+        _cells, cell_half = voxel_module.voxel_units(geo, "voxel")
+        _centers, brick_half = voxel_module.voxel_units(geo, "voxel_brick")
+        self.assertAlmostEqual(float(cell_half[0][0]), 0.5 * pitch, places=6)
+        self.assertAlmostEqual(float(brick_half[0][0]), 2.0 * pitch, places=6,
+                               msg="a four wide brick no longer reaches two cells")
+        ident = np.eye(4, dtype=np.float32)
+        brick = renderer.geometry_cache.upload(geo, ident, unit="voxel_brick")
+        hull = np.asarray(brick.box_bounds, np.float32)
+        np.testing.assert_allclose(hull, np.array([[0.0, 0.0, 0.0], [0.4, 0.4, 0.4]]),
+                                   atol=1.0e-6, err_msg="the drawn hull is not the brick box")
+        fallback = np.asarray(
+            renderer_module.voxel_cull_bounds(geo.bounds, pitch), np.float32)
+        np.testing.assert_allclose(fallback, np.array([[0.3, 0.3, 0.3], [0.4, 0.4, 0.4]]),
+                                   atol=1.0e-6,
+                                   err_msg="the half cell margin is no longer the centre span "
+                                           "grown by half a cell")
+        over_reach = float((fallback[0] - hull[0]).max()) / pitch
+        print("  single occupied brick: cull box short of the drawn box by %.2f cells"
+              % over_reach)
+        self.assertGreater(over_reach, 1.0, "the construction stopped over-reaching")
+        self.assertTrue(np.array_equal(
+            np.asarray(renderer_module.voxel_cull_bounds(
+                geo.bounds, pitch, drawn=hull), np.float32), hull),
+            "the drawn hull did not win the cull box")
+
+        eye = np.array([3.0, 0.15, 0.2], np.float32)
+        view = camera_util.look_at(eye, np.array([0.0, 0.15, 0.2], np.float32))
+        proj = camera_util.perspective(4.0, float(WIDTH) / float(HEIGHT), 0.1, 100.0)
+        camera = (view, proj, eye)
+        # The two boxes answer the frustum differently, or the pose proves nothing.
+        planes = frustum_planes(view, proj)
+        self.assertTrue(bool(voxel_compute_module.boxes_in_frustum(
+            hull[None], planes)[0]), "the drawn box misses the cone")
+        self.assertFalse(bool(voxel_compute_module.boxes_in_frustum(
+            fallback[None], planes)[0]), "the cull box is inside the cone too")
+        item = RenderItem(geo=brick, node=31, cluster=31)
+        try:
+            renderer.set_items([])
+            before = len(renderer._runtime_notes or ())
+            pixels, _ms = shoot(NEUTRAL_CHANNEL, "compute", items=[item], camera=camera)
+            visible = renderer._raster.stats()["visible"]
+            kept = int(coverage(pixels).sum())
+            self.assertEqual(visible["clusters"], 1, visible)
+            self.assertEqual(visible["culled"], 0, visible)
+            # The renderer keeps runtime notes for the whole session, so compare against
+            # what this frame added rather than against the whole list.
+            notes = " | ".join(renderer._runtime_notes[before:])
+            self.assertNotIn("fell back to a half cell margin", notes, notes)
+            renderer.set_items([])
+            brick.box_bounds = None
+            pixels, _ms = shoot(NEUTRAL_CHANNEL, "compute", items=[item], camera=camera)
+            blind = renderer._raster.stats()["visible"]
+            dropped = int(coverage(pixels).sum())
+        finally:
+            brick.box_bounds = hull
+            renderer.set_items([])
+        print("  brick in the cone: with the drawn hull %d px, with the half cell margin "
+              "%d px (clusters %d, culled %d)"
+              % (kept, dropped, blind["clusters"], blind["culled"]))
+        self.assertGreater(kept, 400, "the brick painted nothing in a cone aimed at it")
+        self.assertEqual(blind["clusters"], 0, blind)
+        self.assertGreaterEqual(blind["culled"], 1, blind)
+        self.assertLess(dropped, kept, "the premature cull cost nothing visible")
+        self.assertIn("fell back to a half cell margin",
+                      " | ".join(renderer._runtime_notes or ()))
+        # The other granularity, same cluster: a cell's box is the centre grown by half an
+        # edge, so the two rules agree and the margin was never wrong here. This is the
+        # measurement the shipped assets report as zero over-reach, done on the box rule
+        # rather than on the bake.
+        renderer.set_items([])
+        cell = renderer.geometry_cache.upload(geo, ident, unit="voxel")
+        cell_hull = np.asarray(cell.box_bounds, np.float32)
+        np.testing.assert_allclose(
+            cell_hull,
+            np.asarray(renderer_module.voxel_cull_bounds(geo.bounds, pitch), np.float32),
+            atol=1.0e-6,
+            err_msg="at cell granularity the drawn hull and the half cell margin are "
+                    "different boxes, which they should not be",
+        )
+
     def test_the_cache_holds_both_units_of_one_cluster(self):
         """Switching granularity is an upload of the other shape, and back is a hit."""
         from atreeviewer.render.geometry import GeometryCache

@@ -29,8 +29,9 @@ renderer already begins so voxels share the mesh depth buffer:
    colour plus real ``[0, 1]`` depth.
 
 Cluster level culling is the CPU frustum test in :func:`frustum_planes` and
-:func:`aabb_in_frustum`, run against the cluster bounds the geometry cache already
-carries. It is view culling only: contract section 4 forbids culling by
+:func:`aabb_in_frustum`, run against the box the geometry cache draws -- the hull of the
+record centre and extent lanes, falling back to the cluster's stored bounds grown by half a
+cell. It is view culling only: contract section 4 forbids culling by
 ``lod_error``, and whatever level the user picked is always drawn.
 """
 
@@ -148,28 +149,116 @@ def boxes_in_frustum(boxes: np.ndarray, planes: np.ndarray) -> np.ndarray:
 #: (left, right, bottom, top, near, far).
 NEAR_PLANE = 4
 
+#: Row of a view matrix whose dot product gives view space z, which is the axis the
+#: rasterizer measures its own reject against. See :func:`boxes_reach_eye`.
+EYE_PLANE_ROW = 2
+
+#: The slack ``setup_voxel`` compares its eye distance with, copied rather than compared
+#: against a normalised plane so the CPU count asks the shader's own question.
+EYE_PLANE_SLACK = 1.0e-6
+
+
+def _corner_reach(boxes: np.ndarray, plane: Sequence[float]) -> tuple:
+    """``(farthest, nearest)`` signed corner distance of each box to one plane.
+
+    The same analytic corner elimination :func:`boxes_in_frustum` uses for six planes at
+    once: the corner that maximises ``dot(n, corner)`` takes ``center + sign(n) * half``
+    per axis, so the maximum is ``dot(n, center) + dot(abs(n), abs(half))`` and the
+    minimum is the same expression negated. Two matrix products, no corner expansion.
+    """
+    array = np.asarray(boxes, np.float32).reshape(-1, 2, 3)
+    normal = np.asarray(plane, np.float32).reshape(4)
+    center = (array[:, 0] + array[:, 1]) * 0.5
+    half = (array[:, 1] - array[:, 0]) * 0.5
+    base = center @ normal[:3] + float(normal[3])
+    reach = np.abs(half) @ np.abs(normal[:3])
+    return base + reach, base - reach
+
 
 def boxes_cross_near(boxes: np.ndarray, planes: np.ndarray) -> np.ndarray:
     """Per box ``True`` when any part of it is nearer to the eye than the near plane.
 
-    The mirror of the inside test in :func:`boxes_in_frustum`: the corner that
-    *minimises* ``dot(plane.xyz, corner)`` is ``center - sign(plane.xyz) * half``, so the
-    nearest corner is ``dot(n, center) - dot(abs(n), half)``. A straddling box passes the
-    frustum test and fails this one, and it is exactly the case the rasterizer declines
-    to clip (``dist_near <= 1.0e-6`` in ``voxel_compute.wgsl``), so the hardware path
-    paints those pixels and this path does not.
+    The mirror of the inside test in :func:`boxes_in_frustum` for one plane: a box passes
+    when its *nearest* corner falls on the outside of the frustum's near plane, which is
+    the straddling case the compute rasterizer has no polygon clipper for. It is measured
+    against the near plane of the projection, and that is *not* the plane the shader
+    declines a box on -- ``setup_voxel`` divides by its own hull distance from the camera
+    and rejects at the eye plane (:func:`boxes_reach_eye`). The two sets are different
+    boxes, not one set with a rounding margin between them: a box can straddle the near
+    plane and still sit entirely in front of the eye, and a box entirely in front of the
+    near plane can reach the eye when the camera is inside the cluster.
+
+    What a straddling box does cost is the clipping itself. The hull projection stays
+    finite for it, so it walks its rectangle and loses the pixels whose hit lands nearer
+    than the near plane to the per pixel ``depth < 0.0`` test, where the triangle pipeline
+    clips the polygon and paints the remainder. That is the divergence this count names.
 
     Measured on the world space AABB of a whole material range, so it names the ranges
-    that contain such a voxel rather than counting the voxels: conservative, never
-    under-reported.
+    that contain such a voxel rather than counting the voxels. The range box is a hull of
+    the boxes inside it, which makes the count never under-reporting at that level and
+    free to over-report: an empty corner of a hull reaches a plane the voxels in it do not.
     """
-    plane = np.asarray(planes, np.float32).reshape(6, 4)[NEAR_PLANE]
     array = np.asarray(boxes, np.float32).reshape(-1, 2, 3)
-    center = (array[:, 0] + array[:, 1]) * 0.5
-    half = (array[:, 1] - array[:, 0]) * 0.5
-    normal = plane[:3]
-    nearest = center @ normal - np.abs(half) @ np.abs(normal)
-    return (nearest + float(plane[3])) < 0.0
+    plane = np.asarray(planes, np.float32).reshape(6, 4)[NEAR_PLANE]
+    _farthest, nearest = _corner_reach(array, plane)
+    return nearest < 0.0
+
+
+def eye_plane(view: np.ndarray) -> np.ndarray:
+    """The ``(a, b, c, d)`` row pair of ``view`` that carries the shader's eye distance.
+
+    Row 2 of the view matrix is view space z, and view space looks down ``-z``, so a
+    point's distance in front of the camera is ``-dot(row2, (p, 1))``. Returning the row
+    un-normalised is deliberate: ``setup_voxel`` compares ``1.0e-6`` against that same
+    un-normalised quantity, and normalising here would compare the constant with something
+    else instead.
+
+    ``None`` stands for "no view, so no eye test", the same answer an unreadable camera
+    gives :func:`frustum_planes_for` upstream.
+    """
+    if view is None:
+        return None
+    try:
+        row = np.asarray(view, np.float32).reshape(4, 4)[EYE_PLANE_ROW]
+    except (TypeError, ValueError):
+        return None
+    return row.astype(np.float32) if bool(np.isfinite(row).all()) else None
+
+
+def eye_row(view: Any) -> Optional[np.ndarray]:
+    """The plane row the eye test measures against, however the caller happens to have it.
+
+    ``ViewerRenderer`` derives the row once for the frame and passes that; a caller holding a
+    camera passes the matrix and gets the same row out of :func:`eye_plane`. One door for
+    both, because "could this frame measure the eye plane at all" has to have one answer --
+    the count and the disclosure read it the same way, and ``None`` says it could not rather
+    than leaving a zero that reads as "no box reached it" (contract 10.71).
+    """
+    if isinstance(view, np.ndarray) and np.ndim(view) == 1:
+        row = np.asarray(view, np.float32)
+        return row if bool(np.isfinite(row).all()) else None
+    return eye_plane(view)
+
+
+def boxes_reach_eye(boxes: np.ndarray, view: Any) -> np.ndarray:
+    """Per box ``True`` when any part of it reaches the plane the shader rejects on.
+
+    The CPU mirror of ``dist_near <= 1.0e-6`` in ``setup_voxel``, plane for plane and
+    threshold for threshold: the shader widens the box centre by the hull radius along z
+    and declines when that reaches the camera, which for an axis aligned box is the
+    *farthest* corner test against row 2 of ``view``. A box counted here is a box the
+    compute pass paints nothing at all, early in its setup, so this is the count the
+    disclosure needs; :func:`boxes_cross_near` counts a different plane.
+
+    Same hull caveat as :func:`boxes_cross_near`: range level, never under-reporting, able
+    to over-report.
+    """
+    plane = eye_row(view)
+    if plane is None:
+        return np.zeros((int(np.asarray(boxes).reshape(-1, 2, 3).shape[0]),), bool)
+    array = np.asarray(boxes, np.float32).reshape(-1, 2, 3)
+    farthest, _nearest = _corner_reach(array, plane)
+    return farthest >= -float(EYE_PLANE_SLACK)
 
 
 def _box_stack(boxes: Sequence[Any],
@@ -180,6 +269,16 @@ def _box_stack(boxes: Sequence[Any],
     without a frame wide batch has, is copied into one. Entries that are missing or
     cannot be read as numbers are reported unusable rather than raising, because an
     unreadable box may not cost pixels, only frames.
+
+    The mask that comes back when the caller supplies no ``valid`` says one thing only:
+    the row is finite and not inverted, so a corner arithmetic on it returns a number
+    rather than a lie. It does not say the row is a box the rasterizer would draw --
+    a flat or empty entry passes it, and the shader declines those on its own terms --
+    and it does not say the row is the *drawn* hull rather than whatever the caller
+    measured. :func:`boxes_in_frustum` is only ever run against a box that over-approximates
+    the geometry, so an over-approximation is what has to come back here; a caller that
+    hands over a box narrower than what it draws gets a mask that reads as usable and a
+    cull that drops visible ranges.
     """
     if isinstance(boxes, np.ndarray) and boxes.ndim == 3 and boxes.shape[1:] == (2, 3):
         array = boxes.astype(np.float32, copy=False)
@@ -434,10 +533,14 @@ class VoxelComputeRaster:
         # the block once nothing references it, which is the same answer
         # ``GeometryCache`` eviction gives.
         self._buffers.clear()
-        # Two separate buffers rather than two views of one block: the depth cells
-        # are an array<atomic<u32>> in the raster module and the colour cells are a
-        # plain array<u32>, and wgpu rejects atomic and non atomic views of the same
-        # memory inside one usage scope.
+        # Two separate buffers rather than two views of one block. The raster binds the
+        # depth cells and the colour cells as ``array<atomic<u32>>`` -- a colour has to be
+        # atomic because two boxes at one quantized depth both publish to one pixel -- and
+        # the resolve reads both back as plain ``array<u32>``, which wgpu only allows for
+        # memory that no atomic view reaches inside the same usage scope. Separate buffers
+        # also keep the per frame reset a clear of the depth cells alone: a colour left
+        # behind by an older frame is unreadable, because the resolve discards any pixel
+        # whose depth is the empty sentinel.
         cells = self._device.create_buffer(
             label="atree-voxel-cells-%dx%d" % (self._width, self._height),
             size=stride,
@@ -750,7 +853,8 @@ class VoxelComputeRaster:
 
     def select(self, jobs: List[VoxelJob], boxes: Sequence[Any],
                planes: Optional[np.ndarray],
-               valid: Optional[np.ndarray] = None) -> List[VoxelJob]:
+               valid: Optional[np.ndarray] = None,
+               view: Any = None) -> List[VoxelJob]:
         """Drop jobs whose cluster bounds miss the frustum, keep the statistics.
 
         ``boxes`` is either the ``(N, 2, 3)`` stack the renderer builds for the whole
@@ -763,12 +867,21 @@ class VoxelComputeRaster:
         ``None``, not ``0``, when the test could not run -- no planes from a degenerate
         camera, or no usable box to test. A frame that was not measured is not a frame in
         which nothing crossed the near plane.
+
+        ``view`` is the frame's view matrix, which is what makes the eye plane test
+        possible at all: the rasterizer declines a box whose hull reaches the camera, and
+        that is a different box from the one straddling the projected near plane, so the
+        ``eye_*`` pair is counted apart and is ``None`` too when no view answers the
+        question. Neither pair borrows the other's number for a test the shader did not
+        run.
         """
         if planes is None:
             kept = list(jobs)
             culled = 0
             crossing = None
             crossing_voxels = None
+            eye = None
+            eye_voxels = None
         else:
             array, usable = _box_stack(boxes, valid)
             if array is None:
@@ -776,14 +889,16 @@ class VoxelComputeRaster:
                 culled = 0
                 crossing = None
                 crossing_voxels = None
+                eye = None
+                eye_voxels = None
             else:
                 inside = boxes_in_frustum(array, planes) | ~usable
                 kept = [job for job, ok in zip(jobs, inside) if bool(ok)]
                 culled = len(jobs) - len(kept)
-                # Of the ranges that survive the cull, the ones reaching the near plane
-                # are the ones the rasterizer declines to clip. Counting them here is
-                # what makes the shader's "reported through the coverage difference"
-                # statement carry an actual number.
+                # Two declines, two planes, two numbers. ``boxes_cross_near`` is the
+                # straddle the pass has no clipper for; ``boxes_reach_eye`` is the box
+                # ``setup_voxel`` returns early on. They are not subsets of each other --
+                # see their docstrings -- so neither is reported as the other's receipt.
                 crosses = boxes_cross_near(array, planes) & inside & usable
                 crossing = int(crosses.sum())
                 crossing_voxels = 0
@@ -791,14 +906,37 @@ class VoxelComputeRaster:
                     crossing_voxels = sum(
                         int(job.voxels) for job, ok in zip(jobs, crosses) if bool(ok)
                     )
-                    # No count in the sentence: the note states the backend's standing
-                    # limit, while the numbers belong to one frame. Embedding them made
-                    # every camera notch a new string in a list that never expired, so two
-                    # contradictory totals sat in it in the present tense.
+                if eye_row(view) is None:
+                    # The eye plane is measured from the camera, so a view with no depth axis gives
+                    # this test no answer at all. A zero here would read as "no box reaches the
+                    # eye", which is a claim about a frame nobody measured (contract 10.71).
+                    eye = None
+                    eye_voxels = None
+                else:
+                    reaches = boxes_reach_eye(array, view) & inside & usable
+                    eye = int(reaches.sum())
+                    eye_voxels = 0
+                    if eye:
+                        eye_voxels = sum(
+                            int(job.voxels) for job, ok in zip(jobs, reaches) if bool(ok)
+                        )
+                if crossing or eye:
+                    # Fixed text, and one sentence for both declines: the numbers belong to
+                    # ``stats()["visible"]``, the note states a standing limit of this backend. A
+                    # count inside the sentence made every camera notch a new entry in a lane that
+                    # is capped and expires with the draw set, so two contradictory totals sat in it
+                    # in the present tense.
+                    #
+                    # What may not be said is that the hardware path picks these up. A
+                    # range that reached this point has a job, and a job replaces the
+                    # triangle draw (``ViewerRenderer._encode_draws`` skips a voxel record
+                    # whose ``voxel_fallback`` is clear), so a voxel the compute pass
+                    # declines is declined by both paths for the frame. Only a range the
+                    # raster refused outright keeps its hardware draw.
                     self._note(
-                        "compute pass does not clip boxes across the near plane, so the "
-                        "ranges that reach it are painted by the hardware path only "
-                        "(per frame counts in stats visible)"
+                        "compute pass declines boxes that reach the eye and does not clip "
+                        "boxes across the near plane; the replaced triangle draw does not "
+                        "paint them either, so both fall out of the frame"
                     )
         # The merged buffers are built from the whole plan, never from the surviving
         # subset: a culling change is then one small visibility write instead of a
@@ -824,6 +962,8 @@ class VoxelComputeRaster:
             "workgroups": sum(job.workgroups for job in kept),
             "near_plane_ranges": crossing,
             "near_plane_voxels": crossing_voxels,
+            "eye_ranges": eye,
+            "eye_voxels": eye_voxels,
         }
         return kept
 
@@ -1194,10 +1334,12 @@ class VoxelComputeRaster:
 
         The publishing dispatch walks the same footprints a second time, and its setup runs
         again with them, so a voxel is shaded for the frame twice. That is the price of a
-        pixel being two locations instead of one, and what it buys is the guarantee that no
-        pixel shows the shading of a voxel that lost its own depth test. Each half pays part
-        of it back: the claim pass neither runs the per pixel side test nor stores a colour,
-        and the publish pass issues no atomic at all.
+        pixel being two locations instead of one, and what it buys is that no pixel shows the
+        shading of a voxel that lost its own depth test. Each half pays part of it back: the
+        claim pass neither runs the per pixel side test nor stores a colour, and the publish
+        pass issues no atomic on the depth cell -- it reads a winner there rather than
+        competing for one. Its single store is atomic, because an equal key is matched by every
+        box that reaches the cell and two of them are two threads writing one pixel.
         """
         if not jobs or self._disposed:
             return
@@ -1236,8 +1378,22 @@ class VoxelComputeRaster:
         # Every claim of the frame precedes every publish. Two buckets can reach the same
         # pixel, and a publish interleaved between the two claims would be reading a cell
         # the second claim was still free to take, which is the ordering the one pass
-        # design could not get. Dispatch boundaries order the writes, so the color the
-        # resolve reads now belongs by construction to the voxel whose depth it holds.
+        # design could not get.
+        #
+        # This encoding depends on the dispatch boundary to order those writes: the publish
+        # pass reads cells no claim thread can still touch, so it can name the winner with
+        # an equality test instead of a second depth atomic. That dependence is not a
+        # guarantee this module may state as one. WebGPU puts its visibility rules at pass
+        # boundaries, and two dispatches inside one pass are ordered by the implementation;
+        # wgpu has shipped a requirements analysis that called same pass dispatches ordered
+        # whenever the usage did not change and skipped the barrier (contract 10.75), and
+        # the pinned version here has not been shown to sit on either side of that fix. On
+        # a backend where the assumption is untrue the failure is silent and specific: a
+        # cell whose claim landed after its publish reads it keeps a depth with no colour,
+        # which the resolve discards, so pixels go missing inside the silhouette rather
+        # than at its edge. ``tests/test_render_voxel.py`` gates that shape on this machine;
+        # it is not portable evidence, and moving the publish dispatch into its own compute
+        # pass is the fix if it ever stops holding.
         pass_encoder.set_pipeline(self._publish_pipeline)
         for bucket in self._buckets:
             pass_encoder.set_bind_group(1, bucket["groups"][0])
