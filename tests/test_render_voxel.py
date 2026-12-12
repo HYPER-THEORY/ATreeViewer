@@ -18,7 +18,7 @@ tolerance.
 A tolerance on its own licenses a silence. A cluster whose colour publish rejects
 every pixel it owns is a hundred percent loss for that cluster, and in a scene with
 other geometry it is a rounding error for the frame -- which is how the defect
-contract 10.72 names reached a shipped tree with a passing test suite. So every
+contract 10.74 names reached a shipped tree with a passing test suite. So every
 coverage gate here is paired with a disclosure gate: ``assert_coverage_matches``
 accepts a difference beyond the tolerance only while the renderer reported the loss
 itself, through ``voxel_fallbacks`` and a note that names voxels, and it demands
@@ -710,7 +710,7 @@ def _nearest_color_masks(pixels, colors):
 
 
 class VoxelHeadOnLatticeTest(unittest.TestCase):
-    """Contract 10.72: face on lattice blocks, head on, on both voxel units.
+    """Contract 10.74: face on lattice blocks, head on, on both voxel units.
 
     The acceptance fixture the backend has always been scored on is an organic fake cluster, and
     no face of it is ever exactly parallel to the image plane -- so it agreed between the two
@@ -818,7 +818,7 @@ class VoxelHeadOnLatticeTest(unittest.TestCase):
         at zero, so anything this returns can only have come from these frames. One hardware frame
         is drawn first as the reference the covered frame has to match, and compute frames are
         rendered until the coverage witness arms -- the frames before it are the undisclosed window
-        contract 10.72 writes down rather than pretends not to exist.
+        contract 10.74 writes down rather than pretends not to exist.
 
         Returns ``{"hardware": mask, "frames": [(mask, stats), ...], "ranges": int, "notes": [...]}``.
         """
@@ -881,7 +881,7 @@ class VoxelHeadOnLatticeTest(unittest.TestCase):
 
         The claim pass fills cells and the colour pass stores nothing. That is the one loss on this
         path no claim-side counter can see: the resolve still runs, draws an empty colour lane, and
-        the frame simply has no pixels in it. Contract 10.72 says such a frame cannot be silent --
+        the frame simply has no pixels in it. Contract 10.74 says such a frame cannot be silent --
         the coverage witness counts its ranges, a note says the compute pass published no colour,
         and the hardware path draws the frame whole.
 

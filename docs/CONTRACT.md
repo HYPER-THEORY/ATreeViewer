@@ -5511,7 +5511,7 @@ in progress `main` took dev1's corner card ruling as 10.67, dev5's dock split as
 status line reading as 10.69 and the representation pick as 10.70.  Nothing here depends on
 those four, and nothing in them depends on this one.
 
-## 10.72 A hull bound the walk can outrun is not a bound, so the band widened and a blank frame names itself
+## 10.74 A hull bound the walk can outrun is not a bound, so the band widened and a blank frame names itself
 
 **The report.**  The task came in as L4, three parts, on `worktrees/dev4`, to be committed to that
 branch only with no merge into `main`.  L4-1 was filed P1 with a table measured at `voxel`
@@ -5617,7 +5617,7 @@ sampling is keyed to plan changes and not to frames.  And the P1 downgrade is a 
 these four assets at these four cameras on this machine; the fix and the gate are written so that a
 machine where it is wrong says so in the frame's own notes instead of painting nothing.
 
-**Numbering note.**  This is 10.72; the L4 label came from the task list, not from a section.  It
+**Numbering note.**  This is 10.74; the L4 label came from the task list, not from a section.  It
 extends 9.2's backend agreement by giving the compute path a way to admit it broke the agreement,
 and it uses 10.71's note channel and its rule about naming the condition measured.  Nothing in 10.66
 through 10.71 depends on this section, and the `Counters` layout change is internal to the two voxel
