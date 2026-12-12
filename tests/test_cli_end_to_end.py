@@ -37,6 +37,7 @@ import ast
 import importlib.util
 import io
 import json
+import math
 import os
 import shutil
 import struct
@@ -337,6 +338,9 @@ REQUIREMENT_MAP: tuple = (
             "test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope",
             "NewVerbTest.test_grammar_lists_the_new_verbs",
             "GrammarErrorTest.test_each_error_path",
+            "GrammarErrorTest.test_every_line_this_conversation_wrote_is_strict_json",
+            "NumberProtocolTest.test_the_envelope_writes_no_number_json_has_no_name_for",
+            "test_cli_empty_session.EmptySessionWireTest.test_the_wire_refuses_a_non_finite_camera_argument_and_still_steers",
             "test_cli_empty_session.EmptySessionPostureTest.test_a_machine_without_an_adapter_refuses_the_frame_in_one_line",
             "ControllerBehaviourTest.test_command_surface_is_complete",
         ),
@@ -636,11 +640,157 @@ class EnvelopeTest(unittest.TestCase):
         self.assertEqual(first["data"]["backend"], "core", "--load must use the default reader")
 
 
+def _floats(node):
+    """Every float inside one reply payload, so a test can say all of them are finite."""
+    if isinstance(node, dict):
+        for value in node.values():
+            for item in _floats(value):
+                yield item
+    elif isinstance(node, (list, tuple)):
+        for value in node:
+            for item in _floats(value):
+                yield item
+    elif isinstance(node, float):
+        yield node
+
+
+def _read(path: str) -> str:
+    with open(path, "r", encoding="utf-8") as handle:
+        return handle.read()
+
+
+class NumberProtocolTest(unittest.TestCase):
+    """Ruling 10.76: what the wire may carry, and what the grammar may accept.
+
+    Section 6 promises "one JSON object per line", and ``float`` makes that a claim with two
+    ends to it: Python's own serializer spells ``NaN`` and ``Infinity`` for a non-finite
+    number, which every strict reader rejects, and its parser accepts the three words a user
+    can type to get one into session state.  Both ends were open.  These are the gates on the
+    protocol module itself, so they run in process and cost no child: the wire conversation
+    that carries the same lines is :class:`EnvelopeTest` and
+    ``test_cli_empty_session.EmptySessionWireTest``, and after this round every reply they
+    read goes through :func:`harness.strict_reply_loads`.
+    """
+
+    POISON = (float("nan"), float("inf"), float("-inf"))
+
+    def test_the_envelope_writes_no_number_json_has_no_name_for(self):
+        """A non-finite value in a payload is a refusal that names its own field."""
+        for value in self.POISON:
+            payload = {"eye": [value, 1.0, 2.0], "depth": {"far": value}, "kept": 2.5}
+            line = protocol.envelope(True, "camera", payload, 3.5, "")
+            reply = harness.strict_reply_loads(line)
+            self.assertFalse(reply["ok"], "%r reached the wire inside a success" % value)
+            self.assertEqual(reply["cmd"], "camera", "the refusal stopped echoing the command")
+            self.assertEqual(sorted(reply), sorted(protocol.ENVELOPE_KEYS), "the refusal lost the envelope")
+            self.assertIn("data.eye[0]", reply["err"], "the refusal did not name the field: %s" % reply["err"])
+            self.assertIn("data.depth.far", reply["err"], "the refusal did not name every field")
+            self.assertIsNone(reply["data"]["eye"][0], "an unstatable number was written as a value")
+            self.assertEqual(reply["data"]["kept"], 2.5, "the refusal dropped the numbers it could carry")
+            # The mutation check, stated as a fact about the standard library rather than a
+            # skipped assertion: the default serializer really did write the line 10.76 forbids.
+            naive = json.dumps({"data": payload}, ensure_ascii=True)
+            self.assertIn("NaN" if math.isnan(value) else "Infinity", naive)
+            self.assertRaises(harness.HarnessError, harness.strict_reply_loads, naive)
+
+    def test_an_unmeasurable_timing_refuses_the_reply_instead_of_raising(self):
+        """``ms`` is the envelope's other number, and it arrives from a measurement.
+
+        The net has to answer with a line rather than with an exception, because an exception
+        out of :func:`protocol.envelope` is a REPL printing a traceback where section 6
+        promises one JSON object.  A duration that cannot be written is stated as unstated,
+        and :func:`protocol.parse_envelope` still refuses to read it back as a number.
+        """
+        for value in self.POISON:
+            line = protocol.envelope(True, "render", {"items": 4}, value, "")
+            reply = harness.strict_reply_loads(line)
+            self.assertFalse(reply["ok"], "%r reached the wire as a timing" % value)
+            self.assertIn("ms", reply["err"], "the refusal did not name the timing: %s" % reply["err"])
+            self.assertIsNone(reply["ms"], "an unmeasurable duration was written as a value")
+            self.assertEqual(reply["data"]["items"], 4, "the refusal dropped what it could carry")
+            self.assertRaises(AssertionError, protocol.parse_envelope, line)
+
+    def test_both_reply_doors_refuse_the_same_line(self):
+        """The protocol's own reader and the harness reader cannot drift apart.
+
+        ``parse_envelope`` is what an in process test reads, ``strict_reply_loads`` is what a
+        wire test reads.  Python's ``json.loads`` accepts both forms of the same line, so a
+        door that only checks the envelope keys is not a strictness gate at all.
+        """
+        line = '{"ok": true, "cmd": "stats", "data": {"yaw": NaN}, "ms": 1.0, "err": ""}'
+        self.assertTrue(math.isnan(json.loads(line)["data"]["yaw"]), "what a lenient read gave")
+        self.assertRaises(AssertionError, protocol.parse_envelope, line)
+        self.assertRaises(harness.HarnessError, harness.strict_reply_loads, line)
+        clean = protocol.envelope(True, "stats", {"yaw": 0.75}, 1.0, "")
+        self.assertEqual(protocol.parse_envelope(clean)["data"]["yaw"], 0.75)
+        self.assertEqual(harness.strict_reply_loads(clean)["data"]["yaw"], 0.75)
+
+    def test_the_argument_door_names_the_rule_for_every_spelling(self):
+        """``float()`` accepts words that are not numbers the protocol can hold."""
+        for spelling in protocol.NON_FINITE_SPELLINGS:
+            for line in ("camera orbit %s 1", "camera pan 1 %s", "camera zoom %s", "wait %s"):
+                command = protocol.parse(line % spelling)[0]
+                with self.assertRaises(protocol.CommandError, msg="%s was a legal argument" % (line % spelling)):
+                    if command.name == "wait":
+                        command.float_at(0, "timeout")
+                    else:
+                        command.tail_floats(1)
+        legal = protocol.parse("camera pan -2 1.5")[0]
+        self.assertEqual(legal.tail_floats(1), [-2.0, 1.5], "a legal pair no longer survives the door")
+        self.assertEqual(protocol.parse("wait 2.5")[0].float_at(0, "timeout"), 2.5)
+
+    def test_a_session_poisoned_behind_the_door_still_answers_legally(self):
+        """The net, not the guard: state made non-finite without going through the grammar.
+
+        An asset that stores one, or a verb this module does not gate, leaves the same camera
+        state the camera verbs used to.  The envelope cannot carry it and must not crash the
+        REPL either, so the answer becomes a refusal that names the field, and the session
+        keeps serving: an unwritable reply is a lost answer, not a lost process.
+        """
+        from atreeviewer.cli.controller import HeadlessController
+
+        controller = HeadlessController()
+        self.addCleanup(controller.dispose)
+        controller.camera.yaw = float("nan")
+        poisoned = False
+        for line in ("stats", "camera orbit 0.1 0.1", "ping"):
+            for reply in controller.run_line(line):
+                raw = protocol.envelope(*reply)
+                parsed = protocol.parse_envelope(raw)
+                self.assertNotIn("NaN", raw, "%s wrote a word JSON has no name for" % line)
+                self.assertNotIn("Infinity", raw, "%s wrote a word JSON has no name for" % line)
+                if not any(not math.isfinite(value) for value in _floats(reply[2])):
+                    self.assertEqual(parsed["ok"], reply[0], "%s changed a clean reply" % line)
+                    continue
+                poisoned = True
+                self.assertFalse(parsed["ok"], "%s carried a non-finite number inside ok" % line)
+                self.assertIn("JSON cannot represent", parsed["err"], "the refusal did not say why")
+                self.assertIn("data.", parsed["err"], "the refusal did not name the field")
+        self.assertTrue(poisoned, "nothing here reached the net at all")
+        controller.camera.yaw = 0.75
+        ok, _name, data, _ms, err = controller.run_line("camera orbit 0.1 0.1")[0]
+        self.assertTrue(ok, "the session refused a legal move after the poison left: %s" % err)
+        self.assertTrue(all(math.isfinite(v) for v in _floats(data)), "the camera never came back")
+
+    def test_the_grammar_and_its_docs_state_the_rule(self):
+        """10.76's other half: the promise is published where a user reads it."""
+        summary = protocol.help_text()
+        self.assertIn(protocol.NUMBER_RULE, summary, "the grammar summary no longer states the number rule")
+        self.assertTrue(summary.endswith(protocol.NUMBER_RULE), "the rule belongs at the end of the summary")
+        self.assertIn("finite", protocol.help_text("camera"), "the camera line no longer says what it refuses")
+        self.assertTrue(protocol.help_text().isascii())
+        contract = _read(os.path.join(ROOT, "docs", "CONTRACT.md"))
+        section = contract[contract.index("## 6. CLI protocol"):contract.index("## 7. Conventions")]
+        self.assertIn("finite", section, "contract section 6 does not state the number rule")
+        self.assertIn("strict", section, "contract section 6 does not state the strict JSON rule")
+        readme = _read(os.path.join(ROOT, "README.md"))
+        envelope = readme[readme.index("### Reply envelope"):readme.index("### Commands")]
+        self.assertIn("finite", envelope, "README states an envelope the protocol does not enforce")
+
+
 # -----------------------------------------------------------------------------
 # shared CLI child sessions, so the wall clock of contract 9.4 fits
 # -----------------------------------------------------------------------------
-
-
 _SESSIONS: dict = {}
 # Unittest runs the pooled classes one after another, so a session has to outlive
 # each individual class or the reuse saves nothing.
@@ -806,6 +956,15 @@ class GrammarErrorTest(CliSessionCase):
             ("camera twist 1 2", "expected fit|focus|orbit|pan|zoom"),
             ("camera orbit", "needs 2"),
             ("camera orbit a b", "must be numbers"),
+            # Ruling 10.76: the same door refuses the three words ``float`` can spell and
+            # JSON cannot carry. They are grammar errors, not dirty state.
+            ("camera orbit nan 0", "must be finite"),
+            ("camera pan 1 NAN", "must be finite"),
+            ("camera zoom inf", "must be finite"),
+            ("camera zoom -Infinity", "must be finite"),
+            ("camera focus nan 0 0 1 1 1", "must be finite"),
+            ("wait nan", "finite number"),
+            ("wait inf", "finite number"),
             ("node nonsense", "expected draw|undraw|toggle|drawn"),
             ("node draw", "needs a node index"),
             ("node draw 999999", "out of range"),
@@ -858,6 +1017,30 @@ class GrammarErrorTest(CliSessionCase):
         final = harness.assert_ok(self.send("stats"), "stats after errors")
         self.assertGreater(final["errors"], 0)
         self.assertIsNone(self.proc.returncode, "the child must still be running")
+
+    def test_every_line_this_conversation_wrote_is_strict_json(self):
+        """Ruling 10.76 on the bytes, not on the dict a lenient parse produced.
+
+        The pooled child is the one the whole grammar conversation runs through, so this
+        reads the refusals, the dirty state paths and the ok replies together: every line it
+        wrote has to survive a reader that refuses ``NaN`` and ``Infinity`` outright.  The
+        harness already decodes with that reader (``strict_reply_loads``), which is what kept
+        this from being a claim about one class; what is added here is the bytes themselves.
+        """
+        for line in (
+            "camera orbit nan 0",
+            "camera zoom -inf",
+            "wait inf",
+            "camera orbit 0.2 0.1",
+            "stats",
+            "describe 999999",
+            "frobnicate",
+        ):
+            self.send(line)
+        self.assertTrue(self.proc.exchanges, "the shared child wrote no reply line at all")
+        self.assertEqual(len(self.proc.exchanges), len(self.proc.replies), "a reply line went unrecorded")
+        for sent, raw in self.proc.exchanges:
+            harness.strict_reply_loads(raw)
 
 
 
@@ -1200,6 +1383,10 @@ class NewVerbTest(CliSessionCase):
         self.assertIn("layer|all|none", usage["debug"])
         self.assertIn("clear_map", usage["material"])
         self.assertIn("timeout", usage["wait"])
+        # Ruling 10.76: the grammar says out loud that a number has to be finite.
+        docs = dict((name, doc) for name, _usage, doc in protocol.COMMANDS)
+        self.assertIn("finite", docs["camera"], "the camera line no longer names what it refuses")
+        self.assertIn(protocol.NUMBER_RULE, protocol.help_text())
         for name in ("debug", "voxel_backend", "voxel_granularity", "vertex_color",
                      "material", "wait", "load_async", "describe"):
             text = protocol.help_text(name)

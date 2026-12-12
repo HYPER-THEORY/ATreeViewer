@@ -531,6 +531,7 @@ voxel_backend <hardware|compute>
 voxel_granularity <voxel|voxel_brick>
 debug <layer|all|none> <on|off>
 camera fit|focus <x0> <y0> <z0> <x1> <y1> <z1>|orbit <dx> <dy>|pan <dx> <dy>|zoom <delta>
+                           # the numbers are finite; nan, inf and -inf are refused (10.76)
 render <width> <height> [png_path]
 material list
 material <index> map <bc|normal> <path>
@@ -553,6 +554,14 @@ Reply envelope, always on stdout, exactly one line:
 
 `ok` is false when the command failed, then `err` is a single line ASCII
 message. Any output that is not part of the envelope goes to stderr.
+
+The envelope is strict JSON: it carries no `NaN` and no `Infinity`, because neither
+word exists in JSON and a line that holds one is not parseable outside Python.
+A number a command asks for is a finite number: `nan`, `inf`, `-inf` and
+`infinity` are refused at the argument, since the orbit camera adds what it is
+given and a value that enters session state leaves only when the session is
+rebuilt. A non-finite number that reaches the envelope from anywhere else is
+reported as a failure naming the field that held it (10.76).
 
 ## 7. Conventions
 
@@ -6061,3 +6070,166 @@ the trust floor the function declines to call it ragged.  No pixel difference wa
 of these six items and none was found: the frame was already the frame.  What was wrong was the
 count beside it, the atomicity of one store, four sentences about ordering, one line of 10.67, the box
 a cull read, and the axis a lattice stepped.
+
+## 10.76 A number JSON has no name for is refused at the argument, never written to the wire
+
+**The report.**  The user handed over a three item batch, L6, holding `atreeviewer/cli/protocol.py`,
+the camera numeric arguments in the controller and the CLI protocol compliance tests as one
+lane's exclusive surface, with the work confined to `worktrees/dev6` and `main` off limits.
+L6-1 said an empty session could be poisoned through its own camera verb because
+`HeadlessController.drive_camera` turned the arguments it was handed with a bare
+``float(arg)``, and that the review had graded it P1 twice and P2 by majority.  L6-2 said
+`protocol.envelope` serialized with ``json.dumps`` and never passed
+``allow_nan=False``, so a reply could hold the bare word ``NaN``, which the documented consumers
+of section 6 cannot parse -- graded P2 because it takes an explicit feeding, with dev4's P1 on
+record and the batch's own instruction that a fix priority does not follow a grade.  L6-3 was
+not a defect but an absence: section 6 promises exactly one JSON object per line, and no test
+anywhere had ever read a reply as a strict reader reads one.  The batch asked for the two doors
+to close together -- a refused argument and a serializer that cannot write the word -- and for
+the rule to be stated where the promise is already made, next to the envelope.
+
+**What came out.**  `float()` spells a number out of words a user can type, and the orbit
+camera adds what it is given.  The review measured `camera orbit nan 0` answering `ok:true` with
+`eye: [NaN, NaN, NaN]`; on this tree the same line reached the same state, and two consequences
+were wider than the report.  `camera_state()` is composed into more than the camera reply --
+`render` and `stats` carry it too (contract 9.1.2) -- so the poison left through verbs nobody
+had flagged.  And the brief's way out was not one: `camera fit` reframes `target` and
+`distance` and leaves `yaw` alone, measured here as `ok:true` with a new distance of 17.903 and
+`yaw` still `nan`, while a second `load` -- which reaches `_reset_camera` at
+`atreeviewer/cli/controller.py:647` -- restored the default 0.75.  One accepted argument
+therefore lasted until the session was rebuilt.  The report's own comparison is the shape of
+the bug: `_focus_camera` has refused non-finite box corners since 10.36, so the rule existed as
+a per verb habit, and the three movers that needed it most were the three without it.
+`wait nan` was the same hole in a different verb: `limit <= 0.0` is false for a NaN, so the
+guard at `atreeviewer/cli/controller.py:592` let it through, `started + limit` made the polling
+loop's condition unreachable, and a load still running was reported as *"still running after
+nan s"* -- a number in prose that stands for no duration.  On the wire side the serializer was
+the second half of the same sentence: with the default ``allow_nan``, ``json.dumps`` writes
+`NaN` and `Infinity` for exactly these values, and dev3's measurement of `camera zoom inf`
+showed the word arriving in the line itself.
+
+**What went in.**  Two doors and a net, in that order.
+
+*The argument door* is in the grammar, because the grammar is what the user typed into.
+`protocol.finite_float(text, what)` converts and refuses, naming both the argument and the text
+it rejected; `protocol.Command.float_at` now routes every single numeric
+argument through it, which is what closes `wait` and `material <i> alpha_clip <value>` as a
+side effect of the door rather than of a per verb patch.  `Command.tail_floats` is new for
+the one verb that takes a tail of numbers after an action word, and it keeps the legacy message
+for a token that is not a number at all (`must be numbers`) while adding `must be finite` for
+the three words that are.  `NON_FINITE_SPELLINGS` names them in one place, for the help text, the
+tests and this section.
+
+*The number door* is inside `HeadlessController.drive_camera`, after the frame guard
+`test_the_camera_door_takes_the_frame_guard_as_ruling_10_39_orders` pins as its first statement,
+and it checks numbers rather than text.  It has to be there and not only at the dispatch site,
+because the UI does not pass `execute`: `atreeviewer/ui/viewport_tab.py:2266` hands the facade
+`[float(v) for v in values]` straight from a drag, a key or a flight,
+`atreeviewer/ui/viewport_tab.py:2242` and `:2292` call it the same way, and
+`atreeviewer/ui/facade.py:1484` and `:2840` forward to the controller without ever consulting the
+grammar.  A rule enforced only on typed text would have left that route open.  `_focus_camera`
+keeps its own copy of the check as the second door for its direct callers, which is the shape
+10.36 left and this ruling does not undo.
+
+*The net* is on the envelope, because a value can arrive from somewhere this lane does not gate:
+`_dumps` serializes with ``allow_nan=False``, and `protocol.envelope` turns
+the resulting `ValueError` into a reply instead of a crash -- the offending floats are dropped to
+`null`, `ok` goes false, and `err` names up to `NON_FINITE_FIELD_LIMIT` fields by path, counting
+the rest.  Measured on a session whose material table was set behind the doors:
+`reply carries 2 number(s) JSON cannot represent: data.value, data.params.normal_strength`, and
+with `camera.yaw` set directly, `stats` answers `reply carries 4 number(s) JSON cannot represent:
+data.camera.yaw, data.camera.eye[0], data.camera.eye[1], data.camera.eye[2]`.  `ms` is handled the
+same way, since it is the envelope's other number and it arrives from a measurement: an
+unmeasurable duration is written as `null` and named, and `parse_envelope` still refuses to read
+`null` back as a timing.  Dropping the value is half the fix only; this is 10.71's rule applied to
+the envelope itself -- a number that cannot be stated is reported as unstated rather than rounded
+into a number that can.
+
+The rule is written where a reader meets it: `protocol.py`'s module docstring, `NUMBER_RULE` as
+the last line of `help_text()` and in `test_the_grammar_lists_the_new_verbs`, the camera line of
+`COMMANDS`, the grammar block and the envelope paragraph of contract section 6 above, and README's
+`### Reply envelope` section.
+
+**The gate.**  The strictness half is placed in the shared runner rather than in this lane's
+files, so it cannot be skipped by a suite nobody thought to update: `harness.strict_reply_loads`
+decodes with `parse_constant=refuse_constant`, and `tests.harness.CliProcess.send` -- the one
+door every CLI child conversation in the whole suite passes through -- now refuses any reply
+carrying `NaN` or `Infinity` as a `HarnessError` and records the raw line in
+`CliProcess.exchanges` for byte level audits.  Nine named cases carry the rest.
+`NumberProtocolTest` (six cases, all in process) checks the net against each poison value and
+against a payload that keeps its finite siblings, checks that a non-finite `ms` is refused rather
+than raised, checks that `protocol.parse_envelope` and
+`harness.strict_reply_loads` cannot drift apart on one lenient line, checks that every spelling
+in `NON_FINITE_SPELLINGS` is refused for every numeric form the grammar has while `-2 1.5` and
+`wait 2.5` still pass, checks a session poisoned behind the doors, and checks that the help text,
+the camera doc, section 6 and README all say the rule.
+`GrammarErrorTest.test_every_line_this_conversation_wrote_is_strict_json` audits the raw bytes of
+every reply a pooled child wrote, successes and refusals alike, and `GrammarErrorTest` gained
+seven pinned lines for the five camera forms and the two `wait` ones.
+`test_cli_empty_session.EmptySessionPostureTest.test_a_non_finite_camera_argument_refuses_and_changes_nothing`
+asserts the refusal is the whole effect of the argument -- same state in, same state out, every
+camera scalar and vector finite, a legal move still a move, no wgpu device created -- and
+`EmptySessionWireTest.test_the_wire_refuses_a_non_finite_camera_argument_and_still_steers`
+proves it across the process boundary on the conversation that already exists: eight refusals
+and one legal orbit take the camera revision from 4 to 5, so a refusal counted as nothing.
+
+**Evidence.**  The delivered run of this tree is 1080 pass / 0 fail / 0 error / 7 skip (0 blocked)
+in 92.45 s, exit 0, with the load witness pair 1.34x -> 1.36x inside the 1.60 quiet band
+(`--budget 600`, because of the guard paragraph below) [cache/l6_run_600b.txt].  The two suites
+this lane grew read `test_cli_end_to_end` 121 pass and 2 skip in 28.92 s and
+`test_cli_empty_session` 31 pass in 5.17 s, with `test_static_rules` (55) and `test_static_checks`
+(18) green beside them, so the
+changed envelope moved none of the shape gates 10.39 and 10.42 pin.  Everything new here costs
+6.9 ms of measured case time -- `NumberProtocolTest`'s six cases 3.8 ms (0.1 to 1.9 ms each),
+`GrammarErrorTest.test_every_line_this_conversation_wrote_is_strict_json` 2.2 ms, the two
+`test_cli_empty_session` cases 0.9 ms -- because no new child process was bought: the nine
+non-finite camera lines ride the `EmptySessionWireTest` conversation that already existed, and
+the seven newly pinned refusals ride the pooled children `GrammarErrorTest` already pays for.
+
+Three claims are checked by mutation rather than by reading.
+`test_the_envelope_writes_no_number_json_has_no_name_for` states the pre-fix serializer as a fact
+about the standard library: `json.dumps` with the default `allow_nan` really writes the word, and
+`harness.strict_reply_loads` rejects the line it wrote.  `test_both_reply_doors_refuse_the_same_line`
+feeds one hand written line holding a bare `NaN`, shows a lenient `json.loads` reading it as a
+number and shows both strict readers this repo uses refusing it, so the gate is not an accident of
+one decoder.  `test_a_session_poisoned_behind_the_door_still_answers_legally` sets `camera.yaw`
+directly, behind both doors, and asks for a refusal naming `data.camera.yaw` where the tree used
+to answer a line `JSON.parse` rejects.
+
+One run of the same tree, taken a few minutes earlier at 1.64x -> 1.48x [cache/l6_run_600.txt],
+was red on two cases
+outside this lane and both are timing rather than behaviour: `HierarchyProjectionAssetTest`'s
+50-cache-hits-vs-one-build comparison (0.0025 s against a 0.0022 s build) and
+`TestFirstFrameAfterClose.test_closing_the_viewport_itself_leaves_nothing_owing_a_frame`
+(`owed: 0` where the probe wanted one).  Both are green in the quoted run.  That run's third
+failure was this lane's and is fixed: README's matrix row 6 had to grow with
+`REQUIREMENT_MAP` row 6, which is what 10.21's mirror gate checks.
+
+**Not claimed.**  Four things this batch does not say it did.  *The material parameter door is
+still open*: `material <i> param <name> nan` converts with a bare ``float(token)`` at
+`atreeviewer/cli/controller.py:2537`, and the colour form at `:2530`, so the value still enters
+dev1's table and stays there.  What section 6 promises now holds anyway -- the reply is a refusal
+naming `data.value` and `data.params.normal_strength` -- which is the net doing its job over a
+state this lane does not own, and it is a symptom, not a fix.  The follow-up belongs to the
+material lane: the same `protocol.finite_float` call, at that verb's own argument.  *No claim
+that every number in the grammar is checked at the text door*: the two remaining raw conversions
+of a command argument are `:2016` (already finite-checked by 10.36) and `:2154` (checked by this
+ruling), and `int_at` cannot produce a non-finite value; a number converted inside a method body
+after its own parsing is outside what was changed here.  *No claim that `strict` means
+complete*: a refusal naming a dropped field is a failure to state a value, and no reader should
+mistake the `null` for a measurement of zero -- which is exactly why `ok` goes false with it.
+*And the delivered budget is not this lane's to re-cut*: `DEFAULT_BUDGET_S` (50 s, contract 10.8)
+is dev4's number, and an unraised run of this tree stops at 55.92 s inside `test_render_channels`
+with exit 3 -- a suite this batch did not touch, on a branch whose case count has grown from the
+806 README's last delivered record quotes.  The cost of this lane's own cases is the 6.9 ms in
+**Evidence** above, and it is milliseconds.  Two further items are left where they were found
+rather than edited: the P1/P2
+disagreement on L6-2 stays on record as the review wrote it (dev1 and dev4 P1, majority P2), and
+README's camera table is missing the `focus` and `voxel_granularity` rows, which is dev4's
+surface and pre-dates this batch.
+
+**Numbering note.**  This section is 10.76, one past the merged 10.71 that the branch was cut at.
+It touches the same `protocol.py` the 10.71 round left alone and no code 10.71 changed, so it
+cannot disagree with it; it does correct one fact in the review that produced it, in **What came
+out** above -- `camera fit` does not clear a poisoned `yaw`.
+

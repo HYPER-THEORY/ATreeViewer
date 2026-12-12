@@ -4,6 +4,9 @@ Responsibilities:
 
 * drive the CLI across a real process boundary: spawn, send commands, read the
   JSON envelope back, with a per command timeout and a total wall clock budget;
+  a reply line is decoded strictly, so a bare ``NaN`` or ``Infinity`` is a harness
+  error on every wire test and not a number that parses into a passing assertion
+  (contract 10.76);
 * assert on envelopes without importing pytest (contract section 7 forbids it);
 * discover tests/test_*.py by file path, run them per suite and keep every
   item's duration;
@@ -1027,6 +1030,23 @@ class ReplyError(HarnessError):
     pass
 
 
+def refuse_constant(name: str) -> Any:
+    """``json.loads`` hook for the names JSON never defined.
+
+    Contract section 6 promises one JSON object per line, which a bare ``NaN`` or
+    ``Infinity`` breaks for every strict reader: Python's decoder spells them back as
+    floats and never complains, so a session poisoned by a non-finite number used to
+    read as a passing conversation.  Ruling 10.76 makes this the only way the harness
+    decodes a reply line.
+    """
+    raise HarnessError("a reply may not carry %s; the envelope holds finite numbers only" % name)
+
+
+def strict_reply_loads(text: str) -> Dict[str, Any]:
+    """Decode one reply line the way ``JSON.parse`` would, refusing NaN and Infinity."""
+    return json.loads(text, parse_constant=refuse_constant)
+
+
 class CliProcess(object):
     """A live ``python -m atreeviewer.cli --json-stdio`` child process."""
 
@@ -1048,6 +1068,10 @@ class CliProcess(object):
         self._reader = None
         self._stderr_lines: List[str] = []
         self.replies: List[Dict[str, Any]] = []
+        #: ``(sent line, reply line)`` for every exchange, with the reply as the child wrote
+        #: it.  A gate on the wire format has to judge those bytes: once a lenient parser has
+        #: turned ``NaN`` into a float the dict looks exactly like a passing reply.
+        self.exchanges: List[Tuple[str, str]] = []
         self.sent: List[str] = []
 
     # -- lifecycle -------------------------------------------------------------
@@ -1137,8 +1161,9 @@ class CliProcess(object):
             )
         if raw is None:
             raise ReplyError("stdout closed while waiting for %r, stderr: %s" % (line, self.stderr_text()))
-        reply = json.loads(raw)
+        reply = strict_reply_loads(raw)
         self._validate(reply, line)
+        self.exchanges.append((line, raw))
         self.replies.append(reply)
         return reply
 

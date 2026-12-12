@@ -2219,6 +2219,12 @@ class HeadlessController(object):
         if len(args) < need:
             raise CommandError("camera %s needs %d number(s)" % (action, need))
         values = [float(v) for v in args[:need]]
+        # The command door filters the text; this one guards the numbers, because the UI's
+        # drag and wheel handlers call this method directly. ``_focus_camera`` has held its
+        # own copy of this rule since 10.36 and the three movers never did, so a non-finite
+        # delta arrived through the CLI grammar alone (CONTRACT.md 10.76).
+        if not all(protocol.is_finite(value) for value in values):
+            raise CommandError("camera %s needs finite numbers, got %s" % (action, values))
         try:
             getattr(camera, mover)(*values)
         except AttributeError as exc:
@@ -4061,13 +4067,12 @@ class HeadlessController(object):
             return self.apply_debug_layers(args[0], enabled)
         if name == "camera":
             command.require(1)
-            values = []
-            for arg in args[1:]:
-                try:
-                    values.append(float(arg))
-                except ValueError:
-                    raise CommandError("camera arguments after the action must be numbers, got '%s'" % arg)
-            return self.drive_camera(args[0], values)
+            # ``float`` spells nan, inf and -inf out of the text a user typed, and the orbit
+            # camera adds them to itself: one accepted value leaves every later camera reply
+            # -- stats included -- carrying a number the protocol has no form for, and only a
+            # reload rebuilt the object, because ``fit`` reframes target and distance and
+            # leaves ``yaw`` alone (CONTRACT.md 10.76).
+            return self.drive_camera(args[0], command.tail_floats(1))
         if name == "render":
             command.require(2)
             png = command.rest(2) if len(args) > 2 else None
