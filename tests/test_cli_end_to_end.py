@@ -1213,8 +1213,14 @@ class NewVerbTest(CliSessionCase):
         The hard evidence is the uploaded vertex count, which is eight per drawn box:
         a brick picture cannot hold more boxes than the file holds bricks, so the count
         has to fall while the frame still has geometry in it.  A granularity the bound
-        renderer cannot report is refused rather than drawn halfway, so ``applied`` is
-        asserted only behind the member probe.
+        renderer cannot report is refused rather than drawn halfway, so the pixel claims
+        are asserted only behind the member probe.
+
+        Ruling 10.72 adds the two claims this one used to make wrongly.  Before the first
+        frame the switch is *queued*, so the reply says ``pending`` and not ``applied``:
+        a session that has drawn nothing has applied nothing.  Afterwards the numbers the
+        ``stats`` reply measures have to be the numbers the frame reply measured, field by
+        field -- the two used to answer a request where a measurement was asked for.
         """
         self.fresh()
         self.ok("select 0 1", "the granularity claim needs voxel backed nodes in the frame")
@@ -1232,18 +1238,36 @@ class NewVerbTest(CliSessionCase):
             sorted(VOXEL_GRANULARITIES),
             "the switch surface reply does not list both granularities",
         )
+        # Which half of the triple is set here depends on whether this pooled child has
+        # drawn yet, so the claim ruling 10.72 makes is the pair: an option the bound
+        # renderer has a member for is either applied to an instance or queued for the
+        # first frame, and never both.  A switch that reported itself applied *and* queued
+        # is the misreport this ruling removes.
+        self.assertFalse(
+            bool(cells["applied"]) and bool(cells["pending"]),
+            "applied and pending are two answers to one question: %r" % (cells,),
+        )
+        self.assertTrue(
+            bool(cells["applied"]) or bool(cells["pending"]),
+            "the bound %s has set_voxel_granularity, so the switch either reached a renderer "
+            "instance or waits in session state for the first frame: %r" % (cells["renderer"], cells),
+        )
         probe = require_renderer_support(
             cells,
             ("set_voxel_granularity",),
             "no frame can be attributed to a granularity switch",
         )
-        self.assertTrue(
-            cells["applied"],
-            "the bound %s has the setter but the reply says it was not applied" % probe["bound"],
-        )
         cell_frame = harness.assert_ok(
             self.send("render 64 64 %s" % png("vg_voxel.png")), "render at voxel size")
         self.assertEqual(cell_frame["voxel_granularity"], "voxel", "the frame reports another unit")
+        queued_now = harness.assert_ok(
+            self.send("voxel_granularity voxel"), "voxel with a live renderer")
+        self.assertTrue(
+            queued_now["applied"],
+            "the bound %s has the setter and a frame has been drawn, so the switch has an "
+            "instance to reach" % probe["bound"],
+        )
+        self.assertFalse(queued_now["pending"], "a renderer instance exists, so nothing may be queued")
         bricks = harness.assert_ok(self.send("voxel_granularity voxel_brick"), "voxel_brick")
         self.assertTrue(bricks["applied"], "voxel_brick was not applied to %s" % bricks["renderer"])
         self.assertFalse(bricks["pending"], "a renderer instance exists, so nothing may still be queued")
@@ -1263,9 +1287,20 @@ class NewVerbTest(CliSessionCase):
             % (brick_frame["vertices"], cell_frame["vertices"]),
         )
         reported = harness.assert_ok(self.send("stats"), "stats names the granularity")
-        self.assertEqual(reported["metrics"]["voxel_granularity"], "voxel_brick", reported["metrics"])
-        self.assertTrue(
+        metrics = reported["metrics"]
+        self.assertEqual(metrics["voxel_granularity"], "voxel_brick", metrics)
+        # ``metrics`` and the frame reply measure the same three things out of the same
+        # renderer, so they are answerable against each other (ruling 10.72).  A field that
+        # disagrees is a field one of the two invented.
+        for key in ("voxel_backend", "voxel_granularity", "debug_layers"):
+            self.assertEqual(
+                metrics[key], brick_frame[key],
+                "metrics() and the frame reply report %s differently: %r against %r"
+                % (key, metrics[key], brick_frame[key]),
+            )
+        self.assertEqual(
             harness.assert_ok(self.send("voxel_granularity voxel"), "restore")["applied"],
+            True,
             "restoring the cell granularity was refused",
         )
         restored = harness.assert_ok(self.send("render 64 64 %s" % png("vg_restore.png")), "render again")
@@ -1274,6 +1309,130 @@ class NewVerbTest(CliSessionCase):
             int(restored["vertices"]), int(cell_frame["vertices"]),
             "the second cell picture is not the first one: the cache did not hold both units",
         )
+        after = harness.assert_ok(self.send("stats"), "stats after the restore")
+        for key in ("voxel_backend", "voxel_granularity", "debug_layers"):
+            self.assertEqual(
+                after["metrics"][key], restored[key],
+                "the last two reports of %s disagree: %r against %r"
+                % (key, after["metrics"][key], restored[key]),
+            )
+
+    def test_a_switch_the_renderer_refuses_is_not_recorded(self):
+        """Ruling 10.72: the session records a switch only once the renderer took it.
+
+        ``_push_to_renderer`` uploads geometry built from the *recorded* granularity and
+        replays the recorded values into a renderer that appears later, so a session that
+        kept a refused choice draws the refused picture while its reply says the switch
+        failed.  A renderer that raises is the only way to watch that ordering without
+        waiting for a device to disagree, so the session hands one in.
+
+        A second session, with a renderer that reports nothing, is the null side of the
+        same ruling: ``metrics`` answers ``None`` for all three measured fields while
+        ``state`` still names the request, which is the split 10.71 asked for.  Neither
+        session touches the GPU, so the injected renderer is the whole fixture.
+        """
+        from atreeviewer.cli.controller import HeadlessController
+
+        class Refusing(object):
+            """A renderer that has the member and says no to it."""
+
+            def set_voxel_granularity(self, unit):
+                raise RuntimeError("no brick geometry here")
+
+            def set_vertex_color_mode(self, mode):
+                raise RuntimeError("no semantic colours here")
+
+            def set_voxel_backend(self, backend):
+                raise RuntimeError("no compute rasterizer here")
+
+            def set_channel(self, name):
+                raise RuntimeError("no such channel here")
+
+        path = harness.synthetic_assets()["default_lz4"]
+        session = HeadlessController(renderer=Refusing())
+        try:
+            session.load(path)
+            before = session.state()
+            for line, verb in (("voxel_granularity voxel_brick", "requested_voxel_granularity"),
+                               ("vertex_color semantic", "vertex_color_mode"),
+                               ("voxel_backend compute", "requested_voxel_backend")):
+                reply = self._command(session, line)
+                self.assertEqual(reply["ok"], False, "%s was accepted by a refusing renderer" % line)
+                self.assertEqual(
+                    session.state()[verb], before[verb],
+                    "%s kept the refused value, so the next frame is built from a switch "
+                    "the reply says failed" % line,
+                )
+                if line != "voxel_backend compute" or "compute" in session.voxel_backends():
+                    self.assertIn(
+                        "the renderer refused", reply["error"],
+                        "%s was refused somewhere other than the renderer: %s" % (line, reply["error"]),
+                    )
+            # The channel verb joins the family, and it is the one whose reply used to carry
+            # no triple at all: without ``applied`` a caller cannot tell a drawn channel
+            # from a queued one.
+            others = [name for name in session.available_channels()
+                      if str(name) != str(before["channel"])]
+            if others:
+                channel = self._command(session, "channel %s" % others[0])
+                self.assertEqual(channel["ok"], False, channel)
+                self.assertIn("the renderer refused", channel["error"], channel)
+                self.assertEqual(
+                    session.channel(), before["channel"], "the refused channel became the session's")
+        finally:
+            session.dispose()
+
+        class Silent(object):
+            """A renderer that cannot report anything about its switches."""
+
+        quiet = HeadlessController(renderer=Silent())
+        try:
+            quiet.load(path)
+            taken = quiet.set_voxel_granularity("voxel")
+            self.assertFalse(
+                taken["applied"], "a renderer with no such member applied nothing, whatever else it does")
+            self.assertFalse(taken["pending"], "nothing is queued either: the member is absent")
+            self.assertEqual(quiet.state()["requested_voxel_granularity"], "voxel")
+            measured = quiet.metrics()
+            self.assertIsNone(measured["voxel_granularity"], measured)
+            self.assertIsNone(measured["voxel_backend"], measured)
+            self.assertIsNone(measured["debug_layers"], measured)
+            # The request is still answerable, under its own name and nowhere else.
+            self.assertEqual(quiet.state()["requested_voxel_granularity"], "voxel")
+            self.assertEqual(quiet.stats()["state"]["requested_voxel_granularity"], "voxel")
+        finally:
+            quiet.dispose()
+
+        # A session of the real renderer class that has not drawn a frame yet: the switch is
+        # queued, and every measured field is null.  This is the shape that used to answer
+        # ``voxel_granularity: 'voxel'`` out of the request while the renderer never said so.
+        pending_session = HeadlessController()
+        try:
+            pending_session.load(path)
+            self.assertIsNone(pending_session.renderer, "warm-up has to be asked for, not implied")
+            queued = pending_session.set_voxel_granularity("voxel_brick")
+            self.assertFalse(queued["applied"], "no instance exists to take the switch")
+            self.assertTrue(queued["pending"], "the queued switch has to say it is queued")
+            unmeasured = pending_session.metrics()
+            self.assertIsNone(unmeasured["voxel_granularity"], unmeasured)
+            self.assertIsNone(unmeasured["voxel_backend"], unmeasured)
+            self.assertIsNone(unmeasured["debug_layers"], unmeasured)
+            self.assertEqual(
+                pending_session.state()["requested_voxel_granularity"], "voxel_brick",
+                "a queued switch is the session's own request and belongs in state")
+        finally:
+            pending_session.dispose()
+
+    def _command(self, session, line: str) -> dict:
+        """Run one CLI line through an in-process session, refusal folded into the reply."""
+        replies = session.run_line(line)
+        if not replies:
+            return {"ok": False, "error": "the line named no command", "data": {}}
+        ok, _name, data, _ms, error = replies[-1]
+        result = dict(data) if isinstance(data, dict) else {}
+        result["ok"] = bool(ok)
+        result["error"] = str(error)
+        return result
 
     def test_async_load_and_wait(self):
         started = harness.assert_ok(self.send("load_async %s" % synthetic()), "load_async")
@@ -1306,7 +1465,15 @@ class NewVerbTest(CliSessionCase):
             ("set_vertex_color_mode",),
             "the colour mode is CLI state only and no frame can be attributed to it",
         )
-        self.assertTrue(raw["applied"], "the bound %s has the setter but the reply says it was not applied" % probe["bound"])
+        self.assertFalse(
+            bool(raw["applied"]) and bool(raw["pending"]),
+            "applied and pending are two answers to one question (ruling 10.72): %r" % (raw,),
+        )
+        self.assertTrue(
+            bool(raw["applied"]) or bool(raw["pending"]),
+            "the bound %s has set_vertex_color_mode, so the mode is either on an instance or "
+            "queued for the first frame" % probe["bound"],
+        )
         self.assertIn("blue", raw["semantic_encoding"], "the semantic encoding must be documented in the reply")
         frame_raw = harness.assert_ok(self.send("render 64 64 %s" % raw_path), "render raw")
         self.assertEqual(frame_raw["vertex_color_mode"], "raw")
@@ -1345,7 +1512,15 @@ class NewVerbTest(CliSessionCase):
             ("set_voxel_backend",),
             "even the hardware choice stays CLI state only and no frame can be attributed to a backend switch",
         )
-        self.assertTrue(hardware["applied"], "the bound %s has the setter but the reply says it was not applied" % probe["bound"])
+        self.assertFalse(
+            bool(hardware["applied"]) and bool(hardware["pending"]),
+            "applied and pending are two answers to one question (ruling 10.72): %r" % (hardware,),
+        )
+        self.assertTrue(
+            bool(hardware["applied"]) or bool(hardware["pending"]),
+            "the bound %s has set_voxel_backend, so the backend is either on an instance or "
+            "queued for the first frame" % probe["bound"],
+        )
         warm = harness.assert_ok(self.send("render 64 64 %s" % png("vb_warm.png")), "build the renderer")
         self.assertEqual(warm["renderer"], probe["bound"], "the frame was drawn by another renderer")
         paths = {}
@@ -1408,7 +1583,15 @@ class NewVerbTest(CliSessionCase):
         probe = require_renderer_support(
             on, overlay_api, "no overlay layer can reach a frame and the pixel evidence would be missing"
         )
-        self.assertTrue(on["applied"], "the bound %s has the setter but the reply says it was not applied" % probe["bound"])
+        self.assertFalse(
+            bool(on["applied"]) and bool(on["pending"]),
+            "applied and pending are two answers to one question (ruling 10.72): %r" % (on,),
+        )
+        self.assertTrue(
+            bool(on["applied"]) or bool(on["pending"]),
+            "the bound %s has set_debug_layers, so the flags are either on an instance or "
+            "queued for the first frame" % probe["bound"],
+        )
         self.assertEqual(sorted(on["state"]), sorted(DEBUG_LAYERS))
         self.assertEqual(
             sorted(on["offered"]), sorted(DEBUG_LAYERS), "the CLI may only offer the six names dev2 spells"
@@ -2916,7 +3099,11 @@ class ControllerBehaviourTest(unittest.TestCase):
         self.controller.load(self.path)
         self.assertIsNone(self.controller.last_frame_ms(), "no frame has been drawn yet")
         queued = self.controller.set_voxel_backend("compute")
-        self.assertTrue(queued["applied"], "the bound %s has the setter" % queued["renderer"])
+        self.assertFalse(
+            queued["applied"],
+            "no renderer instance exists yet, so the switch has been queued and not applied "
+            "(ruling 10.72; the bound renderer is %s)" % queued["renderer"],
+        )
         self.assertTrue(queued["pending"], "no renderer instance exists yet, so the switch is queued")
         self.controller.set_selection([0, 1])
         self.controller.draw_nodes([0, 1])

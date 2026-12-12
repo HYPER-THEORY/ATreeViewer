@@ -56,6 +56,12 @@ _FALBACK_MODULE = "atreeviewer.cli._fallback"
 #: How many geometry notes a frame reply carries before it says how many it left out.
 GEOMETRY_NOTES_IN_REPLY = 4
 
+#: Bytes in one index element of an uploaded mesh.  Contract section 4 freezes the index
+#: dtype as ``uint32``, which is what ``render/geometry.py`` builds every index buffer
+#: with; dev2 publishes no byte-width symbol for it, so the count follows the dtype rather
+#: than a literal that would read as a number taken from the render layer (10.72).
+INDEX_ELEMENT_BYTES = int(np.dtype(np.uint32).itemsize)
+
 #: How long ``wait`` blocks for a pending ``load_async`` when given no argument.
 DEFAULT_WAIT_S = 30.0
 
@@ -1616,10 +1622,17 @@ class HeadlessController(object):
         if name not in available:
             reason = self._channel_reason(name)
             raise CommandError("channel '%s' is not available: %s (available: %s)" % (name, reason, " ".join(available)))
-        self._channel = name
+        state = self._take_render_option("channel", name)
         self._last_frame = {}
         self.notify("channel", {"channel": name})
-        return {"channel": name, "available": available, "exclusive": True}
+        return {
+            "channel": name,
+            "available": available,
+            "exclusive": True,
+            "applied": state["applied"],
+            "pending": state["pending"],
+            "renderer": self._bound_renderer_name(),
+        }
 
     def _channel_reason(self, name: str) -> str:
         flags = self.summary() if self.resource is not None else {}
@@ -1694,10 +1707,10 @@ class HeadlessController(object):
         """The renderer a render option is meant to reach, object or class.
 
         A render option set before the first frame is not lost: the session state
-        holds it and ``_push_to_renderer`` applies it when the renderer appears.  So
-        ``applied`` describes the renderer the session is bound to instead of
-        whether an instance happens to exist yet, and ``--stub-renderer`` still
-        answers ``false`` because the CPU placeholder has no such member.
+        holds it and ``_push_to_renderer`` applies it when the renderer appears, which
+        is what the reply's ``pending`` says.  ``applied`` is narrower and means a live
+        instance took the call, so ``--stub-renderer`` answers ``false`` for a member the
+        CPU placeholder does not have as well as for a switch it merely has queued.
         """
         if self.renderer is not None:
             return self.renderer
@@ -1744,18 +1757,31 @@ class HeadlessController(object):
         """
         return [str(single) for single in names if not self._renderer_has(str(single))]
 
+    #: The four render switches that each hold one value: the session field they own and
+    #: the renderer member they are handed to.  Kept as a table so the family has one
+    #: ordering rule (``_take_render_option``) instead of four copies that can drift.
+    _RENDER_SWITCHES = {
+        "channel": ("_channel", "set_channel"),
+        "vertex_color_mode": ("_vertex_color_mode", "set_vertex_color_mode"),
+        "voxel_backend": ("_voxel_backend", "set_voxel_backend"),
+        "voxel_granularity": ("_voxel_granularity", "set_voxel_granularity"),
+    }
+
     def _apply_render_option(self, name: str, *args: Any) -> Dict[str, bool]:
         """Forward one render option to the renderer bound by ``_renderer_object``.
 
-        The reply distinguishes the three real cases: the bound renderer has no
-        such member (``applied: false``), it has one and the object exists so the
-        member was called, or it has one but the first frame has not run yet, which
-        is ``pending`` because ``_push_to_renderer`` applies the stored state.
+        The reply distinguishes the three real cases, and only the first one is
+        ``applied``: the member ran on a live renderer instance, or it is ``pending``
+        because the bound renderer has it while no instance exists yet (so
+        ``_push_to_renderer`` reaches it with the stored value), or the bound renderer has
+        no such member at all and neither flag is set.  ``applied`` and ``pending`` are
+        never both true: a queued option describes a frame nobody has drawn, so calling it
+        applied is the same claim 10.71 refuses for an unmeasured value.
         """
         if not self._renderer_has(name):
             return {"applied": False, "pending": False}
         if self.renderer is None:
-            return {"applied": True, "pending": True}
+            return {"applied": False, "pending": True}
         setter = getattr(self.renderer, name)
         try:
             setter(*args)
@@ -1763,11 +1789,30 @@ class HeadlessController(object):
             raise CommandError("the renderer refused %s: %s" % (name, self._one_line(exc)))
         return {"applied": True, "pending": False}
 
+    def _take_render_option(self, switch: str, value: Any) -> Dict[str, bool]:
+        """Hand one switch value to the renderer, and record it only once he took it.
+
+        The ordering is the whole point, and it is the reason all four verbs come through
+        here rather than each writing its own session field: ``_push_to_renderer`` uploads
+        geometry built from the *recorded* value and replays it into a renderer that appears
+        later, so a session that recorded a choice the renderer refused answers
+        ``applied: false`` over a picture the user was told it did not get.  Asking first
+        means a refusal leaves nothing behind but the ``CommandError``.
+
+        A ``pending`` switch does record -- a render option set before the first frame is
+        not lost, which is what the ``renderer``/``applied``/``pending`` triple 10.67 wired
+        here is for -- and a switch the bound renderer has no member for records as the
+        session's request while its reply says it was not applied.
+        """
+        field, member = self._RENDER_SWITCHES[switch]
+        state = self._apply_render_option(member, value)
+        setattr(self, field, value)
+        return state
+
     def set_vertex_color_mode(self, mode: str) -> Dict[str, Any]:
         if mode not in protocol.COLOR_MODES:
             raise CommandError("vertex_color mode must be raw or semantic, got '%s'" % mode)
-        self._vertex_color_mode = mode
-        state = self._apply_render_option("set_vertex_color_mode", mode)
+        state = self._take_render_option("vertex_color_mode", mode)
         self.notify("vertex_color", {"mode": mode})
         return {
             "vertex_color": mode,
@@ -1809,8 +1854,7 @@ class HeadlessController(object):
                 "voxel backend '%s' is not available: %s has no set_voxel_backend "
                 "(owner dev2, contract 9.2)" % (backend, self._bound_renderer_name())
             )
-        self._voxel_backend = backend
-        state = self._apply_render_option("set_voxel_backend", backend)
+        state = self._take_render_option("voxel_backend", backend)
         self.notify("voxel_backend", {"backend": backend})
         return {
             "voxel_backend": backend,
@@ -1833,7 +1877,7 @@ class HeadlessController(object):
         that cannot report the granularity still draws ``voxel``, the untouched
         default, so only a brick request needs a runtime that can be told about it.
         """
-        if unit not in protocol.VOXEL_GRANULARITIES:
+        if not self._granularity_is_known(unit):
             raise CommandError(
                 "voxel granularity must be voxel or voxel_brick, got '%s'" % unit)
         offered = self.voxel_granularities()
@@ -1845,8 +1889,7 @@ class HeadlessController(object):
             raise CommandError(
                 "voxel granularity '%s' is not available: %s has no set_voxel_granularity "
                 "(owner dev2, contract 9.2)" % (unit, self._bound_renderer_name()))
-        self._voxel_granularity = unit
-        state = self._apply_render_option("set_voxel_granularity", unit)
+        state = self._take_render_option("voxel_granularity", unit)
         self.notify("voxel_granularity", {"granularity": unit})
         return {
             "voxel_granularity": unit,
@@ -1857,6 +1900,22 @@ class HeadlessController(object):
             "default": "voxel",
         }
 
+    def _granularity_is_known(self, unit: Any) -> bool:
+        """dev2's own box-unit predicate, with the CLI grammar as the only fallback.
+
+        Contract section 4 lists ``is_voxel_granularity`` as the public predicate for
+        ``VOXEL_GRANULARITY_NAMES``, and 10.67 says ``render/channels.py`` owns the two
+        names.  Asking it rather than testing a copy here is what keeps the CLI and the
+        renderer to one list; ``protocol.VOXEL_GRANULARITIES`` speaks only for a session
+        that cannot reach the render layer at all, and
+        ``tests/test_static_rules.py`` pins the three lists together.
+        """
+        module = _optional("channels")
+        predicate = getattr(module, "is_voxel_granularity", None) if module is not None else None
+        if callable(predicate):
+            return bool(predicate(unit))
+        return str(unit) in protocol.VOXEL_GRANULARITIES
+
     def _voxel_backend_reason(self, backend: str, module: Any) -> str:
         if backend != "compute":
             return "the renderer does not offer it"
@@ -1866,10 +1925,11 @@ class HeadlessController(object):
             return "atreeviewer/render/voxel_compute.py does not exist (owner dev2, contract 9.2)"
         return "the active adapter cannot run the compute backend"
 
-    def _debug_wanted(self) -> bool:
-        return any(bool(self._debug_layers.get(name)) for name in protocol.DEBUG_LAYERS)
+    def _debug_wanted(self, flags: Optional[Dict[str, bool]] = None) -> bool:
+        wanted = self.debug_state() if flags is None else flags
+        return any(bool(wanted.get(name)) for name in protocol.DEBUG_LAYERS)
 
-    def _apply_debug_overlay(self) -> Dict[str, bool]:
+    def _apply_debug_overlay(self, flags: Optional[Dict[str, bool]] = None) -> Dict[str, bool]:
         """Push the overlay flags, and the source and selection they read (10.3).
 
         ``set_debug_layers`` alone draws nothing: dev2's node layers read a node
@@ -1877,16 +1937,20 @@ class HeadlessController(object):
         layer is on the controller feeds both.  Doing it here rather than in the UI
         is what makes ``debug bvh_box on`` change pixels from the CLI and from the
         GUI menu through the same path.
+
+        ``flags`` is the map to hand over when the caller has not recorded its change
+        yet -- the verbs push first and record only what the renderer took, so the
+        prospective map is what gets drawn (contract 10.72).
         """
+        wanted = self.debug_state() if flags is None else dict(flags)
         result = {"applied": False, "pending": False, "source": False, "selection": False}
         if not self._renderer_has("set_debug_layers"):
             return result
         if self.renderer is None:
-            result["applied"] = True
             result["pending"] = True
             return result
         renderer = self.renderer
-        if self._debug_wanted():
+        if self._debug_wanted(wanted):
             for name, value in (("set_debug_source", self.resource), ("set_debug_selection", self.selected_nodes())):
                 member = getattr(renderer, name, None)
                 if not callable(member):
@@ -1896,7 +1960,7 @@ class HeadlessController(object):
                     result["source" if name.endswith("source") else "selection"] = True
                 except Exception as exc:
                     self.last_error = "%s: %s" % (name, self._one_line(exc))
-        state = self._apply_render_option("set_debug_layers", self.debug_state())
+        state = self._apply_render_option("set_debug_layers", wanted)
         result["applied"] = state["applied"]
         result["pending"] = state["pending"]
         return result
@@ -1915,8 +1979,10 @@ class HeadlessController(object):
                 "debug layer '%s' is not offered by atreeviewer.render.channels.debug_layers(): %s"
                 % (layer, " ".join(offered))
             )
+        wanted = self.debug_state()
+        wanted[layer] = bool(enabled)
+        overlay = self._apply_debug_overlay(wanted)
         self._debug_layers[layer] = bool(enabled)
-        overlay = self._apply_debug_overlay()
         self.notify("debug", {"layer": layer, "enabled": bool(enabled)})
         return {
             "layer": layer,
@@ -1948,9 +2014,10 @@ class HeadlessController(object):
         if target == "none":
             if enabled:
                 raise CommandError("the debug target 'none' can only be turned off")
+            overlay = self._apply_debug_overlay(
+                dict((name, False) for name in protocol.DEBUG_LAYERS))
             for layer in protocol.DEBUG_LAYERS:
                 self._debug_layers[layer] = False
-            overlay = self._apply_debug_overlay()
             self.notify("debug", {"target": "none", "enabled": False})
             return {
                 "target": "none",
@@ -3214,13 +3281,17 @@ class HeadlessController(object):
         index_bytes = 0
         device_bytes = 0
         record_bytes = 0
-        # The vertex pitch and the index width belong to dev2's layout, so they are read from
-        # ``atreeviewer.render.geometry`` rather than restated here: a widened vertex would
-        # otherwise turn the uploaded byte count into a number that quietly stops matching the
-        # device. The literals are the pre-layout answer, kept for a session with no render
-        # layer at all -- which cannot upload anything, so they only reach the reply shape.
+        # The vertex pitch belongs to dev2's layout and is read from ``atreeviewer.render.geometry``,
+        # so a widened vertex cannot turn the uploaded byte count into a number that quietly stops
+        # matching the device.  The literal is the pre-layout answer, kept for a session with no
+        # render layer at all -- which cannot upload anything, so it only reaches the reply shape.
         vertex_stride = int(getattr(geometry_module, "VERTEX_STRIDE", 0) or 128)
-        index_stride = int(getattr(geometry_module, "INDEX_ELEMENT_BYTES", 0) or 4)
+        # dev2 publishes no byte-width symbol for an index element, so this one follows the dtype
+        # its own upload path builds (contract section 4: "indexed triangles with uint32
+        # indices").  Asking ``getattr(geometry_module, "INDEX_ELEMENT_BYTES", 0) or 4`` read as a
+        # number taken from the render layer while it was a literal that no layout change could
+        # move (10.72).
+        index_stride = INDEX_ELEMENT_BYTES
         vertices = 0
         indices = 0
         notes: List[str] = []
@@ -3722,7 +3793,6 @@ class HeadlessController(object):
                     stats = {}
         geometry_stats = stats.get("geometry") if isinstance(stats.get("geometry"), dict) else {}
         material_stats = stats.get("materials") if isinstance(stats.get("materials"), dict) else {}
-        reported_backend = self._reported_voxel_backend(renderer) if renderer is not None else None
         return {
             "frames": stats.get("frames"),
             "last_frame_ms": stats.get("last_frame_ms"),
@@ -3749,9 +3819,14 @@ class HeadlessController(object):
             "geometry_max_bytes": geometry_stats.get("max_bytes"),
             "material_decodes": material_stats.get("decodes"),
             "material_texture_bytes": material_stats.get("texture_bytes"),
-            "voxel_backend": reported_backend,
-            "voxel_granularity": self.voxel_granularity() if renderer is not None else None,
-            "debug_layers": self._reported_debug_layers(renderer) if renderer is not None else None,
+            # Contract 9.5 with 10.72: these three are measurements, so they read the
+            # renderer's own report and nothing else -- the same reporters the frame reply
+            # uses, which is what makes the two answerable against each other.  A session
+            # with no renderer, or one that cannot say, answers null; the request the
+            # session holds lives in ``state()`` under ``requested_*``.
+            "voxel_backend": self._reported_voxel_backend(renderer),
+            "voxel_granularity": self._reported_voxel_granularity(renderer),
+            "debug_layers": self._reported_debug_layers(renderer),
             "last_render_ms": self._stats.get("last_render_ms"),
             "last_load_ms": self._stats.get("last_load_ms"),
         }
