@@ -2178,7 +2178,7 @@ class TestRealAssetLaunch(unittest.TestCase):
                          "the frame disagrees with the badge after a click: %r" % (after,))
 
     def test_the_way_back_and_a_hidden_band_reach_the_shipped_session(self):
-        """Ruling 10.72 on the asset a person opens: the menu's default entry and a search.
+        """Ruling 10.77 on the asset a person opens: the menu's default entry and a search.
 
         10.70's own diagnosis was that ``facade.FakeController`` was "more faithful to section 3
         than the controller was", and it still is: the fake answers a bare ``choose`` with the

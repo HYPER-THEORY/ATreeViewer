@@ -343,7 +343,7 @@ Channel semantics that are fixed by the decisions round:
   the stored RGBA as is, `semantic` treats `a` as the NDF anisotropy of the
   voxel builder and shows it separately from the color.
 - LOD is fully manual: whatever representation the UI picked is drawn, and a pick with no
-  argument restores the node's own default (10.72 below). The
+  argument restores the node's own default (10.77 below). The
   renderer must not cull by `lod_error`; the field stays in the uniform only for
   a future automatic pass.
 
@@ -5417,7 +5417,7 @@ not start.  A bare ``pick`` with no argument still pins the default explicitly r
 entry, so "the user chose the default" and "the user chose nothing" stay indistinguishable on the frame --
 they were before too, and narrowing that is a protocol question, not a leak.  What this ruling did *not*
 settle was what a bare ``pick`` should answer when a pick already exists: it kept the stored choice, which
-is why ``protocol.py`` and section 3 disagreed with the code; 10.72 below takes that half back and makes
+is why ``protocol.py`` and section 3 disagreed with the code; 10.77 below takes that half back and makes
 the bare verb mean the default, as both documents always said.  Nothing here persists a pick
 across processes.  And one observation this ruling leaves where it found it: an offscreen acceptance run
 without ``--allow-offscreen`` refuses before it captures and still writes the product dock scope on the way
@@ -5516,7 +5516,7 @@ in progress `main` took dev1's corner card ruling as 10.67, dev5's dock split as
 status line reading as 10.69 and the representation pick as 10.70.  Nothing here depends on
 those four, and nothing in them depends on this one.
 
-## 10.72 A bare pick restores the default, a report reports, and a hidden band stops being published
+## 10.77 A bare pick restores the default, a report reports, and a hidden band stops being published
 
 **The report.**  Five findings about the seam between what the outliner shows and what the session
 says is chosen, filed against `worktrees/dev7` with exclusive ownership of `atreeviewer/cli/**`,
@@ -5648,7 +5648,7 @@ the same species 10.70 recorded for `test_fifty_cache_hits_stay_below_one_build`
 `TestAsyncLoad.test_the_event_loop_keeps_answering_through_a_long_load` compares two wall-clock samples
 ("the loop answered every 9.93 ms without a load but drifted to 14.11 ms during one") and passes alone in
 0.85 s, max gap 71.9 ms inside a 362.9 ms window.  None of the code this ruling touches runs in it, and it
-is recorded here so the next reader does not charge it to 10.72.
+is recorded here so the next reader does not charge it to 10.77.
 
 **Not claimed.**  Five things this ruling leaves where it found them.  Nothing subscribes to the
 selection channel in the shipped window: the name is now stated once in code, the door says what it

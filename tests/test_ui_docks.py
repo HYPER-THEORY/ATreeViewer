@@ -2839,7 +2839,7 @@ class TestHierarchyOutline(unittest.TestCase):
         self.assertNotIn("stay folded", str(under.get("note")), under)
 
     def test_a_filter_that_hides_rows_moves_the_band_the_session_holds(self):
-        """Ruling 10.72: the panel and the session hold one band, filtered or not.
+        """Ruling 10.77: the panel and the session hold one band, filtered or not.
 
         A bundle row keeps its number when the filter hides it, so the rows a search leaves
         behind look like the rows the user chose.  The comparison that decides the announcement
@@ -3671,7 +3671,7 @@ class TestHierarchyOutline(unittest.TestCase):
         self.assertEqual(sorted(zones), ["branch", "count", "eye", "name"])
 
     def test_the_controller_default_entry_gives_the_default_back(self):
-        """Ruling 10.72: the menu's way back is a live entry, not a line that stops answering.
+        """Ruling 10.77: the menu's way back is a live entry, not a line that stops answering.
 
         ``pick <node> <level>`` stores a choice, and until the bare verb meant the default again
         the "Controller Default" entry hit the same stored answer the row already held -- a
@@ -7260,7 +7260,7 @@ class _EventSource(object):
 
 
 class TestSelectionForwarding(unittest.TestCase):
-    """Ruling 10.72: the bridge forwards one channel, and forwards it whole.
+    """Ruling 10.77: the bridge forwards one channel, and forwards it whole.
 
     The controller broadcasts every event name it has; the UI's door is the selection channel,
     which is one name -- ``facade.SELECTION_EVENT`` -- and every verb that moves the band publishes
@@ -7821,7 +7821,7 @@ class TestModuleHygiene(unittest.TestCase):
                          "test gates reading an attribute nothing sets: %r" % (findings,))
 
     def test_the_selection_channel_has_no_subscriber_in_the_product(self):
-        """Ruling 10.72 records an unwired door instead of describing it away.
+        """Ruling 10.77 records an unwired door instead of describing it away.
 
         ``add_selection_listener`` is the only way onto the session's selection channel, and after
         this batch nothing in :mod:`atreeviewer` takes it: the outliner pushes its rows and reads

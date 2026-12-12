@@ -1026,7 +1026,7 @@ class SyntheticSessionTest(CliSessionCase):
         self.assertEqual(moved["cluster"], multi[0]["cluster"])
         self.assertEqual(moved["node"], 2, "a lone argument is the reference, not a node")
         self.assertTrue(moved["changed"], "coarser than the default is a real change")
-        # Ruling 10.72: a bare ``pick`` restores the node's default, which is what section 6 and
+        # Ruling 10.77: a bare ``pick`` restores the node's default, which is what section 6 and
         # ``protocol`` have always said it does.  The stored choice is what the verb overwrites,
         # not what it repeats -- reading it back first left the coarser level above as the only
         # answer the verb could give, so nothing on the wire could undo a pick.
@@ -1055,7 +1055,7 @@ class SyntheticSessionTest(CliSessionCase):
         self.assertEqual(second["node"], 2, second)
         self.assertEqual(second["cluster"], multi[1]["cluster"], second)
         self.assertEqual(second["selected"], [2, 4], second)
-        # Ruling 10.72 again, on the other side of the pair: ``describe`` is a report, so naming a
+        # Ruling 10.77 again, on the other side of the pair: ``describe`` is a report, so naming a
         # level in it answers for that level without recording it.  Read back through the same
         # row, the published answer is still the one the last ``pick`` wrote.
         held = self.ok("describe 4", "the other row's level is still its own")
@@ -3215,7 +3215,7 @@ class RepresentationChoiceSurvivesSelectionTest(unittest.TestCase):
 
 
 class RepresentationChoicePublicationTest(unittest.TestCase):
-    """Ruling 10.72: the verb that chooses, the report that reads, and the event that follows.
+    """Ruling 10.77: the verb that chooses, the report that reads, and the event that follows.
 
     Three seams of one door drifted apart while the pick was moving out of ``Selection``.  The
     bare ``pick`` started answering with the stored choice instead of the default that section 6

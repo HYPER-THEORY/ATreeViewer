@@ -1537,7 +1537,7 @@ class HierarchyOutline(QTreeView):
 
         Keeping is one half though, and the announcement is the other: whatever survives is what
         the user can now see, so :meth:`publish_settled_selection` states that band to the session
-        whether or not any of it survived (ruling 10.72).
+        whether or not any of it survived (ruling 10.77).
         """
         before = set(self._open_nodes)
         kept_nodes = self.selected_nodes()

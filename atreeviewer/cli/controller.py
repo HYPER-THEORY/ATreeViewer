@@ -1132,7 +1132,7 @@ class HeadlessController(object):
 
         ``ref`` None is the node's default representation, which is what section 6 and
         :data:`atreeviewer.cli.protocol` promise for a bare ``pick``.  The stored choice is
-        deliberately not consulted here (ruling 10.72): it is what ``pick <label>`` writes,
+        deliberately not consulted here (ruling 10.77): it is what ``pick <label>`` writes,
         not what ``pick`` repeats, and reading it first made the bare verb unable to get back.
         """
         self.require_resource()
@@ -1197,7 +1197,7 @@ class HeadlessController(object):
             self.selection.add(node)
         self.notify("pick", {"node": node, "cluster": cluster, "kind": match.get("kind")})
         if moved:
-            # Ruling 10.72: a verb that moves the selection publishes it on the channel the
+            # Ruling 10.77: a verb that moves the selection publishes it on the channel the
             # selection has, not only on its own name.  ``select_nodes``, ``unselect`` and
             # ``clear_selection`` all announce a settled selection; this one did not, so a
             # listener kept reading the row set from before the pick.
@@ -3616,7 +3616,7 @@ class HeadlessController(object):
     def describe(self, node: Optional[int] = None, ref: Any = None) -> Dict[str, Any]:
         """Asset detail for the UI inspector and the CLI, JSON safe and ASCII.
 
-        A report, so it publishes nothing (ruling 10.72, the rule 10.69 set for the status
+        A report, so it publishes nothing (ruling 10.77, the rule 10.69 set for the status
         line applied to this verb): ``describe <node> <representation>`` answers for the
         representation it was handed without recording it as the node's pick, without adding
         the node to the selection and without a notification.  The reply keeps both answers in
