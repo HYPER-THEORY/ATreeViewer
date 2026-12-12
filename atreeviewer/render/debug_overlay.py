@@ -457,6 +457,19 @@ def status_text(
     return "".join(ch for ch in text if 32 <= ord(ch) <= 126 or ch == "\n")[:255]
 
 
+def _worst_thinning(entries: Sequence[Tuple[str, int, int]]) -> Tuple[str, int, int]:
+    """The ``(axis, kept, total)`` triple that kept the smallest share of its planes.
+
+    Comparing the tuples instead -- which is what this did -- answers "largest kept count,
+    then largest total", and that only coincides with the worst axis while every thinned
+    axis keeps the same number of planes.  ``grid_lines`` currently does keep a uniform
+    count, so the two agree today; the share is the claim the sentence makes, so it is the
+    thing computed.
+    """
+    return min(entries, key=lambda entry: (
+        (float(entry[1]) / float(entry[2])) if entry[2] > 0 else 1.0, -entry[2]))
+
+
 def build_scene(
     layers: Dict[str, bool],
     draws: Sequence[Any],
@@ -616,10 +629,11 @@ def build_scene(
             )
         if thinned:
             # One line for the whole layer rather than three per cluster: the cap is a
-            # property of this hint, and the picture is still the lattice -- thinned. Naming
-            # the worst ratio is what lets a reader see that the orange planes are not all
-            # of them without drowning the note list.
-            kept, total = max((k, t) for _axis, k, t in thinned)
+            # property of this hint, and the picture is still the lattice -- thinned.
+            # "Worst" is the axis that kept the smallest share of its planes, which is what
+            # lets a reader see that the orange planes are not all of them without drowning
+            # the note list.
+            _axis, kept, total = _worst_thinning(thinned)
             notes.append(
                 "voxel_grid_hint: %d axes drawn thinner than the lattice, worst %d of %d "
                 "planes (cap %d per axis)"

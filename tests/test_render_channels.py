@@ -1709,7 +1709,10 @@ class RenderChannelTest(unittest.TestCase):
         frame_ms = renderer.render()
         self.assertGreater(frame_ms, 0.0, "the frame after the release was not recorded")
         pixels = renderer.read_pixels()
-        notes = renderer.stats()["runtime_notes"]
+        # ``stats()["notes"]`` is the frame lane: the release is a fact about the frames
+        # built from the released geometry, so it may not be recorded as a standing
+        # property of the session (contract 10.72).
+        notes = renderer.stats()["notes"]
         self.assertTrue(
             any("no buffers" in note for note in notes),
             "a frame that dropped its only geometry reported nothing: %s" % notes,
@@ -1717,6 +1720,39 @@ class RenderChannelTest(unittest.TestCase):
         # Only the background is left, so the cluster's pixels are gone as well -- the
         # note describes a real loss rather than a bookkeeping complaint.
         self.assertFalse(np.array_equal(plain[..., :3], pixels[..., :3]))
+
+    def test_a_frame_fact_lives_in_the_frame_lane_only(self):
+        """Two scopes, two lanes (contract 10.72).
+
+        A sentence about the frame being assembled used to be written into the session
+        lane, which is capped, never reset and documented as session-visible: one compute
+        jitter made the status bar claim "this frame draws them through the hardware
+        pipeline" for the rest of the session, in the present tense, about frames that
+        were not drawn that way.  ``_note_frame`` is the frame lane and dies with the
+        frame; ``_note`` keeps the session scope.
+        """
+        renderer = ViewerRenderer(_STATE["device"], "rgba8unorm", 96, 72)
+        self.addCleanup(renderer.dispose)
+        renderer.set_materials(_STATE["default_materials"])
+        frame_fact = "this frame draws them through the hardware pipeline"
+        session_fact = "compute voxel backend unavailable (nothing)"
+        renderer._note_frame(frame_fact)
+        renderer._note(session_fact)
+        notes = renderer.fidelity_notes()
+        self.assertIn(frame_fact, notes["frame"], notes)
+        self.assertNotIn(frame_fact, notes["runtime"], notes)
+        self.assertIn(session_fact, notes["runtime"], notes)
+        # One shape, not two: the stats route and the note route read the same lane.
+        self.assertEqual(renderer.stats()["notes"], notes["frame"], renderer.stats())
+        renderer.set_items([])
+        renderer.render()
+        notes = renderer.fidelity_notes()
+        self.assertEqual(
+            notes["frame"], [],
+            "a fact about one frame was still being read out of the next one: %s" % (notes,),
+        )
+        self.assertIn(session_fact, notes["runtime"], notes)
+        self.assertEqual(renderer.stats()["notes"], [], renderer.stats())
 
     def test_device_and_channel_helpers(self):
         self.assertEqual(
@@ -1780,11 +1816,20 @@ class RenderChannelTest(unittest.TestCase):
         a discrete scan, catalog order, or an override from the environment. The path
         was being thrown away before, so ``stats`` showed an adapter with no story,
         and a reader could not tell a fallback adapter from the one the tool preferred.
-        A failed pick has to leave nothing behind either, or the report keeps naming the
-        adapter from some earlier call.
+        The record belongs to the adapter it describes, not to the process: one module
+        dict let a ``pick_adapter`` for another GPU overwrite the live adapter's story,
+        so the report attributed a route the described device never went through.  And
+        a pick that failed has to leave nothing behind, neither a working record nor a
+        claim about the live adapter.
         """
+        live = device_util.get_device()[0]
+        live_route = device_util.selection_for(live)
         info = device_util.describe()
         selection = info["selection"]
+        self.assertEqual(
+            selection, live_route,
+            "the report described a route other than the described adapter's own",
+        )
         self.assertIsInstance(selection, dict)
         for key, value in selection.items():
             self.assertIsInstance(key, str)
@@ -1802,24 +1847,44 @@ class RenderChannelTest(unittest.TestCase):
         previous = os.environ.get("ATREEVIEWER_ADAPTER_INDEX")
         try:
             os.environ["ATREEVIEWER_ADAPTER_INDEX"] = "0"
-            device_util.pick_adapter()
+            chosen = device_util.pick_adapter()
             self.assertEqual(
-                device_util.describe()["selection"].get("path"),
+                device_util.selection_for(chosen).get("path"),
                 "adapter index 0 override",
                 "the environment override vanished from the selection record",
+            )
+            # Whichever adapter the override named is the one the record describes.  On
+            # a single GPU machine that is the live adapter, and the report says so.
+            self.assertEqual(
+                device_util.describe()["selection"],
+                device_util.selection_for(live),
+                "the override was attributed to an adapter it did not choose",
             )
             os.environ["ATREEVIEWER_ADAPTER_INDEX"] = "99999"
             with self.assertRaises(device_util.RenderDeviceError):
                 device_util.pick_adapter()
             self.assertEqual(
-                device_util.describe()["selection"], {},
-                "a pick that failed left the previous adapter's story in the report",
+                device_util.last_selection(), {},
+                "a pick that failed left its route on the working record",
+            )
+            self.assertEqual(
+                device_util.selection_for(chosen).get("path"),
+                "adapter index 0 override",
+                "a pick that chose nothing rewrote the record of the adapter that was",
+            )
+            self.assertEqual(
+                device_util.describe()["selection"], device_util.selection_for(live),
+                "a pick that failed changed what the live adapter reports",
             )
         finally:
             if previous is None:
                 os.environ.pop("ATREEVIEWER_ADAPTER_INDEX", None)
             else:
                 os.environ["ATREEVIEWER_ADAPTER_INDEX"] = previous
+            # The case must not leave the machine's own GPU describing an override that
+            # no longer exists in the environment.
+            if live_route:
+                device_util.remember_selection(live, live_route)
         # Whatever this machine picked before the override has to be recoverable, so
         # the case cannot leave the process reporting an empty choice for its successors.
         device_util.pick_adapter()
@@ -2946,6 +3011,38 @@ class MaterialReadingTest(unittest.TestCase):
         finally:
             library.dispose()
 
+    def test_a_dropped_texture_stops_being_reported_as_resized(self):
+        """The scaling note describes a bound texture, so it expires with the binding.
+
+        ``notes`` renders :attr:`_resized` in the present tense -- "is 64x64 in the file
+        and bound as 16x16".  ``clear_textures`` released every handle and bumped the
+        generation so the sync gate rebuilds, but left that table alone, so the note kept
+        being published about textures that were no longer bound, and a reload reported the
+        previous file's texture sizes.  (Contract 10.72.)
+        """
+        from atreeviewer.render.materials_gpu import MaterialLibrary
+
+        library = MaterialLibrary(_STATE["device"], max_size=16)
+        try:
+            path = _write_banded_map(ext="png")
+            library.texture(path)
+            joined = " || ".join(library.notes)
+            self.assertIn("is 64x64 in the file and bound as 16x16", joined, library.notes)
+            self.assertEqual(library.stats()["resized_textures"], 1, library.stats())
+            library.clear_textures()
+            self.assertEqual(
+                library.notes, [],
+                "a released texture was still announced as bound",
+            )
+            self.assertEqual(library.stats()["resized_textures"], 0, library.stats())
+            # The cap is a property of the library, not of the note, so the next upload
+            # has to record it again rather than stay quiet about a second resize.
+            library.texture(path)
+            self.assertIn(
+                "bound as 16x16", " || ".join(library.notes), library.notes)
+        finally:
+            library.dispose()
+
     def test_table_installed_double_sided_reaches_the_reader(self):
         """A flag set through dev1's own API must not be re-derived away."""
         from atreeviewer.core.materials import MaterialParams, MaterialTable
@@ -3816,8 +3913,63 @@ class FirstFrameStateTest(unittest.TestCase):
         self.assertEqual(state["voxel_backend"], "hardware")
         self.assertTrue(state["frame_pending"])
 
+    def test_a_frame_sentence_dies_with_the_frame_that_wrote_it(self):
+        """The scope of the call site, not of the lane helpers (contract 10.72).
+
+        ``_note_frame`` versus ``_note`` is only worth having if the sentences that name
+        one frame are put down by the frames that name them, so this drives the real
+        branch: a compute backend whose raster cannot build a job for any range hands the
+        ranges to the hardware path and says so. The claim a reader makes from
+        ``fidelity_notes()["runtime"]`` is that everything in it is still true, and
+        "this frame draws them through the hardware pipeline" stops being true the moment
+        a frame does not.
+        """
+        renderer = self._fresh()
+        self._load_scene(renderer)
+        renderer.set_voxel_backend("compute")
+        renderer.set_camera(*_STATE["scene_camera"])
+        renderer.render()
+        real = renderer._raster
+        self.assertIsNotNone(real, "the compute backend never built a raster")
+
+        class _NoJobRaster(object):
+            """The real raster, except that no range can build a job."""
+
+            def __init__(self, inner):
+                self._inner = inner
+
+            def job_for(self, draw):
+                return None
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        renderer._raster = _NoJobRaster(real)
+        self.addCleanup(setattr, renderer, "_raster", real)
+        renderer.render()
+        notes = renderer.fidelity_notes()
+        sentence = [note for note in notes["frame"] if "this frame draws" in note]
+        self.assertEqual(len(sentence), 1, notes["frame"])
+        self.assertNotIn(
+            sentence[0], notes["runtime"],
+            "a frame claim was written into the session lane, which is capped, never "
+            "reset and documented as still true: %r" % (notes["runtime"],),
+        )
+        # A frame drawn the other way round: the compute pass is off the path entirely,
+        # so the sentence it provokes has to be gone rather than on screen forever.
+        renderer._raster = real
+        renderer.set_voxel_backend("hardware")
+        renderer.render()
+        after = renderer.fidelity_notes()
+        for lane, lines in sorted(after.items()):
+            frame_tense = [note for note in (lines or ()) if "this frame" in note]
+            self.assertEqual(
+                frame_tense, [], "%s still reports %s" % (lane, frame_tense))
+
 
 class EmptyViewportFrameTest(unittest.TestCase):
+
+
     """Contract 10.20: an empty viewport is a rendered frame, not a black rectangle.
 
     Requirement 4.3 fixes the gradient and requirement 1 starts the application with an
@@ -5509,7 +5661,7 @@ class DrawStateCallTest(unittest.TestCase):
         calls, skipped = self._encode()
         self.assertEqual(skipped, len(self.renderer._draws))
         self.assertEqual(calls, [], "a released buffer was named to the device")
-        notes = self.renderer.stats()["runtime_notes"]
+        notes = self.renderer.stats()["notes"]
         self.assertTrue(any("no buffers" in note for note in notes), notes)
 
     def test_resolving_skips_voxel_records(self):

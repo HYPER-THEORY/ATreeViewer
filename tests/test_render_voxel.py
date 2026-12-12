@@ -315,6 +315,134 @@ class VoxelComputeLogicTest(unittest.TestCase):
         self.assertTrue(hasattr(VoxelComputeRaster, "encode_raster"))
 
 
+class _ReportOnlyRaster(VoxelComputeRaster):
+    """The fields :meth:`select` writes and :meth:`stats` reads, with no device behind them.
+
+    The refusal lane and the per-frame visibility block are cpu bookkeeping: they need the
+    cull, not a pipeline. Building the real object would need an adapter, and this case has
+    to run on a machine where none exists.
+    """
+
+    def __init__(self):
+        self._skips = []
+        self._counts = {}
+        self._planned = []
+        self._planned_key = None
+        self._buckets = []
+        self._last = {}
+        self._allocations = 0
+        self._width = 1
+        self._height = 1
+        self._cell_stride = 0
+        self._bucket_voxels = 1
+        self._disposed = False
+
+
+class VoxelComputeReportScopeTest(unittest.TestCase):
+    """Contract 10.72: the compute lane states a limit, capped, and it expires."""
+
+    def setUp(self):
+        view = camera_util.look_at([0.0, 0.0, 4.0], [0.0, 0.0, 0.0])
+        proj = camera_util.perspective(50.0, 1.6, 0.1, 100.0)
+        self.planes = frustum_planes(view, proj)
+        #: A box straddling the near plane, so the raster counts it and declines to clip it.
+        self.straddle = np.array([[-0.001, -0.001, 3.85], [0.001, 0.001, 3.95]], np.float32)
+        #: A box wholly in front of it, which the same frame keeps without a refusal.
+        self.clear = np.array([[-0.4, -0.4, 2.0], [0.4, 0.4, 2.8]], np.float32)
+
+    def _job(self, voxels=8):
+        return voxel_compute_module.VoxelJob(
+            material_group=None, workgroups=1, voxels=voxels, node=0, cluster=0)
+
+    def test_a_moved_camera_adds_no_new_refusal_sentence(self):
+        """The note names the backend's limit; the count of one frame lives in ``visible``.
+
+        The sentence used to carry ``%d ranges (%d voxels)``, so every camera notch wrote a
+        new string into a list that never expired, and two totals that contradicted each
+        other sat in the same report in the present tense.
+        """
+        raster = _ReportOnlyRaster()
+        raster.select([self._job()], [self.straddle], self.planes)
+        stated = list(raster.notes)
+        self.assertEqual(len(stated), 1, stated)
+        self.assertTrue(any("near plane" in line for line in stated), stated)
+        self.assertEqual(
+            raster.stats()["visible"]["near_plane_ranges"], 1, raster.stats()["visible"])
+        # The same limit, now with three ranges and twice the voxels crossing it.
+        raster.select([self._job(16) for _ in range(3)],
+                      [self.straddle] * 3, self.planes)
+        self.assertEqual(
+            raster.notes, stated,
+            "a per frame count entered the refusal sentence, so one list now holds two "
+            "contradictory totals: %s" % (raster.notes,),
+        )
+        self.assertEqual(
+            raster.stats()["visible"]["near_plane_ranges"], 3, raster.stats()["visible"])
+        self.assertEqual(
+            raster.stats()["visible"]["near_plane_voxels"], 48, raster.stats()["visible"])
+        self.assertTrue(
+            all(not any(char.isdigit() for char in line) for line in raster.notes),
+            "a per frame number is back inside the standing sentence: %s" % (raster.notes,),
+        )
+
+    def test_an_unmeasured_frame_reports_none_and_a_cleared_frame_reports_nothing(self):
+        """``None`` is "the test could not run"; an empty block is "no frame was measured".
+
+        Both used to read as a zero: the near plane count was ``0`` when there were no
+        planes to test against, and the whole block survived a frame that never reached the
+        cull, so a hardware frame published the last compute frame's counts as its own.
+        """
+        raster = _ReportOnlyRaster()
+        self.assertEqual(raster.stats()["visible"], {}, raster.stats())
+        raster.select([self._job()], [self.straddle], None)
+        visible = raster.stats()["visible"]
+        self.assertIsNone(visible["near_plane_ranges"], visible)
+        self.assertIsNone(visible["near_plane_voxels"], visible)
+        self.assertEqual(raster.notes, [], "an unrunnable test was reported as a refusal")
+        raster.select([self._job()], [self.clear], self.planes)
+        visible = raster.stats()["visible"]
+        self.assertEqual(visible["near_plane_ranges"], 0, visible)
+        self.assertEqual(visible["culled"], 0, visible)
+        self.assertEqual(
+            raster.notes, [],
+            "a frame whose ranges stay clear of the near plane stated a refusal",
+        )
+        raster.clear_frame_report()
+        self.assertEqual(raster.stats()["visible"], {}, "the counts survived the frame")
+
+    def test_the_refusal_lane_is_capped_and_expires_with_the_draw_set(self):
+        """One ceiling for every session level lane, and a reload empties this one.
+
+        The renderer's runtime lane was capped at 32 while this list carried none, so the
+        same audit found both an asymmetric pair of numbers and an unbounded one.  The
+        sentences name record buffers of one asset, and an asset reload keeps this raster
+        alive, so ``invalidate_jobs`` is the point they stop being true.
+        """
+        raster = _ReportOnlyRaster()
+        for index in range(channels.NOTE_LIMIT + 40):
+            raster._note("cluster %d has no usable voxel records" % index)
+        self.assertEqual(
+            len(raster.notes), channels.NOTE_LIMIT,
+            "the compute lane grew past the ceiling the other lanes carry",
+        )
+        self.assertEqual(raster.notes[0], "cluster 0 has no usable voxel records")
+        self.assertEqual(raster.notes[-1],
+                         "cluster %d has no usable voxel records" % (channels.NOTE_LIMIT - 1))
+        raster._note("cluster 0 has no usable voxel records")
+        self.assertEqual(len(raster.notes), channels.NOTE_LIMIT, "the lane lost its dedup")
+        raster.select([self._job()], [self.straddle], self.planes)
+        self.assertTrue(
+            raster.stats()["visible"],
+            "the fixture measured nothing, so the expiry below proves nothing",
+        )
+        raster.invalidate_jobs()
+        self.assertEqual(raster.notes, [], "the previous asset's refusals outlived its buffers")
+        self.assertEqual(
+            raster.stats()["visible"], {},
+            "the refusals expired with the draw set and the visibility counts did not",
+        )
+
+
 class VoxelComputePixelTest(unittest.TestCase):
     """Contract 9.2 consistency between the two voxel backends."""
 

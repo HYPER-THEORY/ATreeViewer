@@ -634,8 +634,125 @@ def frame_pixels(result: Any) -> Dict[str, Any]:
 REPRESENTATION_KEYS = ("node", "cluster", "kind", "label", "lod_error",
                        "is_voxel", "space")
 
-#: Last CONTRACT 10.1 boundary violation the UI read, "" when none did.
-_BOUNDARY_NOTE = ""
+#: Notes about CONTRACT 10.1 boundary violations one session has produced.  The
+#: renderer caps its disclosure lanes at ``render.channels.NOTE_LIMIT``; this lane
+#: answers the same question one layer up -- how many boundary refusals stay
+#: readable -- and carries the same ceiling so a reader assumes one number, not two.
+BOUNDARY_NOTE_LIMIT = 32
+
+#: How many lines of that lane one read renders.  The value is a status line, so the
+#: sweep's first three refusals are shown and the rest are counted, never dropped.
+#: ``controller.renderer_geometry`` truncates its reply the same way, at
+#: ``GEOMETRY_NOTES_IN_REPLY``.
+BOUNDARY_NOTE_LINES = 3
+
+#: How many sessions the registry holds before the oldest is retired.  ``id()`` alone
+#: is not a key: a freed controller's address can be handed to the next one, and that
+#: stranger would inherit the old session's complaints.  So the registry keeps the
+#: controller alive for as long as it keeps the notes, and the ceiling bounds that.
+BOUNDARY_SESSION_LIMIT = 8
+
+#: ``session id -> (session, notes)`` in first-seen order.  ``0`` is the anonymous
+#: lane for a write that names no session.  ``_BOUNDARY_NOTE_SESSIONS`` is a ``dict``
+#: on purpose: insertion order is the report order, and the oldest key retires first.
+_BOUNDARY_NOTE_SESSIONS: Dict[int, Tuple[Any, List[str]]] = {}
+
+#: Key of the lane used when no session is named.
+_ANONYMOUS_SESSION = 0
+
+
+def _session_key(target: Any) -> int:
+    """The registry slot a session's boundary notes live in."""
+    return _ANONYMOUS_SESSION if target is None else id(target)
+
+
+def _boundary_lane(target: Any, create: bool) -> List[str]:
+    """The note list belonging to ``target``, or the anonymous list when unnamed.
+
+    Notes live on the registry rather than on the controller because the controller is
+    dev4's object: writing an attribute onto a session to store the UI's own complaint
+    would be a boundary violation of a different kind, and one a ``__slots__`` class
+    would refuse anyway.  A session that arrives after :data:`BOUNDARY_SESSION_LIMIT`
+    windows exist retires the oldest lane, because the alternative is a registry that
+    outlives every window in the process.
+    """
+    key = _session_key(target)
+    entry = _BOUNDARY_NOTE_SESSIONS.get(key)
+    if entry is not None:
+        return entry[1]
+    if not create:
+        return []
+    if len(_BOUNDARY_NOTE_SESSIONS) >= BOUNDARY_SESSION_LIMIT:
+        for stale in list(_BOUNDARY_NOTE_SESSIONS):
+            if stale == key:
+                continue
+            _BOUNDARY_NOTE_SESSIONS.pop(stale, None)
+            break
+    notes: List[str] = []
+    _BOUNDARY_NOTE_SESSIONS[key] = (target, notes)
+    return notes
+
+
+def boundary_shape_note(value: Any = None, facade: Any = None) -> str:
+    """Record a CONTRACT 10.1 boundary violation, or read the ones on record.
+
+    Passing ``value`` appends it to the lane of the session named by ``facade`` --
+    ``facade=None`` writes to the anonymous lane -- and returns "".  A duplicate
+    sentence is not appended a second time, which is what lets a sweep over a whole
+    asset name every refusing node instead of only the last one, and the lane holds at
+    most :data:`BOUNDARY_NOTE_LIMIT` of them.
+
+    Reading with no value prefers the wrapped bridge's own ``last_error``, so a single
+    status line still tells the whole story.  With a ``facade`` it then returns that
+    session's notes: a second viewport tab cannot overwrite or be overwritten by this
+    one, and cannot be described by the other's violation either.  Without one it
+    returns every session's notes, oldest session first, because the caller has not
+    said which session it means and the alternative is to guess.  Either way at most
+    :data:`BOUNDARY_NOTE_LINES` lines are rendered and the remainder is counted.
+    """
+    target = controller_target(facade) if facade is not None else None
+    if value is not None:
+        lane = _boundary_lane(target, create=True)
+        line = _ascii_line(value)
+        if line and line not in lane and len(lane) < BOUNDARY_NOTE_LIMIT:
+            lane.append(line)
+        return ""
+    if facade is not None:
+        bridge = getattr(facade, "last_error", "")
+        if callable(bridge):
+            try:
+                bridge = bridge()
+            except Exception:  # pragma: no cover - defensive
+                bridge = ""
+        bridge = str(bridge or "")
+        if bridge:
+            return bridge
+        return _boundary_report(_boundary_lane(target, create=False))
+    return _boundary_report([line for key in list(_BOUNDARY_NOTE_SESSIONS)
+                            for line in _BOUNDARY_NOTE_SESSIONS[key][1]])
+
+
+def _boundary_report(lines: Sequence[str]) -> str:
+    """Render recorded violations as the one status line every reader expects."""
+    shown = list(lines[:BOUNDARY_NOTE_LINES])
+    extra = len(lines) - len(shown)
+    if extra > 0:
+        shown.append("%d further boundary note(s) not shown in this reply" % extra)
+    return " | ".join(shown)
+
+
+def reset_boundary_shape_note(facade: Any = None) -> None:
+    """Forget recorded boundary violations.
+
+    With a ``facade`` only that session's lane is cleared, which is what a fresh load
+    in one window means: the previous asset's refusals describe a session that may
+    still be drawing another tab.  Without one every lane is cleared, the process-wide
+    reset a test uses to start from a known state.
+    """
+    if facade is None:
+        _BOUNDARY_NOTE_SESSIONS.clear()
+        return
+    _BOUNDARY_NOTE_SESSIONS.pop(_session_key(controller_target(facade)), None)
 
 
 def default_representation(facade: Any, node: int) -> Optional[Dict[str, Any]]:
@@ -657,7 +774,7 @@ def default_representation(facade: Any, node: int) -> Optional[Dict[str, Any]]:
     if found is not None:
         boundary_shape_note(
             "CONTRACT 10.1: default_representation(%d) returned %s, not a dict"
-            % (int(node), type(found).__name__))
+            % (int(node), type(found).__name__), facade=facade)
     rows = facade_value(facade, ("representations",), int(node)) or []
     dict_rows = [row for row in rows if isinstance(row, dict)]
     if not dict_rows:
@@ -667,7 +784,8 @@ def default_representation(facade: Any, node: int) -> Optional[Dict[str, Any]]:
             return dict(row)
     boundary_shape_note(
         "CONTRACT 9.5: no default for %d, so representation %s stands in"
-        % (int(node), dict_rows[0].get("label", dict_rows[0].get("cluster", "?"))))
+        % (int(node), dict_rows[0].get("label", dict_rows[0].get("cluster", "?"))),
+        facade=facade)
     return dict(dict_rows[0])
 
 
@@ -685,7 +803,7 @@ def representation_items(facade: Any, node: int) -> List[Dict[str, Any]]:
         # is the whole point of the note, otherwise the badge menu just looks empty.
         boundary_shape_note(
             "CONTRACT 10.1: representations(%d) returned %d %s rows, not dicts"
-            % (int(node), len(rows), type(rows[0]).__name__))
+            % (int(node), len(rows), type(rows[0]).__name__), facade=facade)
     default = default_representation(facade, node)
     if default and not any(_same_representation(row, default) for row in out):
         out.append(default)
@@ -706,36 +824,6 @@ def representation_space(item: Any) -> str:
     if not isinstance(item, dict):
         return ""
     return str(first_of(item, ("space", "cluster_space"), "") or "")
-
-
-def boundary_shape_note(value: Any = None, facade: Any = None) -> str:
-    """Record and read the last CONTRACT 10.1 boundary violation.
-
-    Passing ``value`` records it (ASCII, single line) and returns "".  Reading
-    with no value prefers the wrapped bridge's own ``last_error`` so a single
-    status line still tells the whole story, then falls back to the module note.
-    """
-    global _BOUNDARY_NOTE
-    if value is not None:
-        _BOUNDARY_NOTE = _ascii_line(value)
-        return ""
-    if facade is not None:
-        bridge = getattr(facade, "last_error", "")
-        if callable(bridge):
-            try:
-                bridge = bridge()
-            except Exception:  # pragma: no cover - defensive
-                bridge = ""
-        bridge = str(bridge or "")
-        if bridge:
-            return bridge
-    return _BOUNDARY_NOTE
-
-
-def reset_boundary_shape_note() -> None:
-    """Forget the recorded boundary violation (a fresh load starts clean)."""
-    global _BOUNDARY_NOTE
-    _BOUNDARY_NOTE = ""
 
 
 def _same_representation(left: Dict[str, Any], right: Dict[str, Any]) -> bool:
@@ -898,6 +986,23 @@ def _empty_bundle(source: str = "none", note: str = "") -> Dict[str, Any]:
     return bundle
 
 
+def _append_bundle_note(bundle: Dict[str, Any], text: str) -> None:
+    """Add one disclosure sentence to a bundle's note without erasing what is already there.
+
+    A bundle is built in stages, and each stage can fail on its own: the projection can be
+    short a column and the node table can be missing its bounds. Written as an assignment,
+    the later failure replaces the earlier one, so the outline reports one hole where the
+    bundle has two. Every stage that discloses something goes through here instead.
+    """
+    before = str(bundle.get("note") or "").strip()
+    line = _ascii_line(text)
+    if not line:
+        return
+    if line in before:
+        return
+    bundle["note"] = "%s; %s" % (before, line) if before else line
+
+
 def _bundle_materials(projection: Any, resource: Any, rows: int, cluster_total: int) -> Tuple[List[int], List[int], List[str]]:
     """First material index and material range count per row, plus the asset's names.
 
@@ -986,8 +1091,7 @@ def _bundle_from_projection(projection: Any, resource: Any) -> Optional[Dict[str
         shortfall = "%d of %d rows padded: the projection answered no %s column" % (
             max(rows - len(depth), rows - len(leaf), rows - len(subtree_size)),
             rows, ", ".join(short))
-        before = str(bundle.get("note") or "").strip()
-        bundle["note"] = "%s; %s" % (before, shortfall) if before else shortfall
+        _append_bundle_note(bundle, shortfall)
     kids: List[List[int]] = []
     for row in range(rows):
         start = int(indptr[row])
@@ -1025,7 +1129,9 @@ def _bundle_from_projection(projection: Any, resource: Any) -> Optional[Dict[str
             bundle["bounds_min"] = [list(v) for v in _plain_list(nodes_arr["bounds_min"][order])]
             bundle["bounds_max"] = [list(v) for v in _plain_list(nodes_arr["bounds_max"][order])]
         except Exception:
-            bundle["note"] = "the node table has no bounds columns, so the outline cannot fly the camera to one row"
+            _append_bundle_note(
+                bundle,
+                "the node table has no bounds columns, so the outline cannot fly the camera to one row")
     # Its own block, not the bounds one: a table without a mip column must not also cost the
     # outline its bounds, and the note above is pinned to that one failure.
     _fill_bundle_mips(bundle, nodes_arr)
@@ -1048,7 +1154,7 @@ def _swept_default(target: Any, node: int,
     if found is not None:
         boundary_shape_note(
             "CONTRACT 10.1: default_representation(%d) returned %s, not a dict"
-            % (int(node), type(found).__name__))
+            % (int(node), type(found).__name__), facade=target)
     for rep in reps:
         if rep.get("default") or rep.get("selected"):
             return rep
@@ -1138,13 +1244,16 @@ def _bundle_from_rows(facade: Any) -> Dict[str, Any]:
         # Ruling 10.36 keeps the loud note with the sweep: a node whose representations
         # crossed as sequences (CONTRACT.md section 10.1) loses its badge, and the reason
         # has to reach ``boundary_shape_note`` rather than leaving the column blank.  The
-        # rows are still dropped, never guessed at (section 10.2).
+        # rows are still dropped, never guessed at (section 10.2).  Every refusing node
+        # gets its own line now: the lane is a bounded list, so a sweep over a whole asset
+        # reports which nodes failed rather than only the last one, and each sentence
+        # names its node, so the dedup inside the lane cannot collapse two of them.
         raw = list(info.get("representations") or ())
         reps = [rep for rep in raw if isinstance(rep, dict)]
-        if raw and not reps and not boundary_shape_note():
+        if raw and not reps:
             boundary_shape_note(
                 "CONTRACT 10.1: node %d reported %d %s representations, not dicts"
-                % (node, len(raw), type(raw[0]).__name__))
+                % (node, len(raw), type(raw[0]).__name__), facade=target)
         own = _as_int(first_of(info, ("representation_count",), len(reps)), len(reps))
         leaf_value = bool(first_of(info, ("leaf", "is_leaf"), not kids))
         leaf.append(leaf_value)

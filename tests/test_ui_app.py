@@ -4743,6 +4743,115 @@ class TestEmptySessionCameraDrag(unittest.TestCase):
             _flush_deletes()
 
 
+class TestBoundaryNoteLane(unittest.TestCase):
+    """Contract 10.72: the boundary lane accumulates per session instead of holding one line.
+
+    ``_BOUNDARY_NOTE`` was a single module level string, so the disclosure it exists to make
+    was the thing that got lost: a sweep over an asset that refuses twelve nodes reported the
+    twelfth, a second viewport tab's violation replaced the first one's, and the first window
+    then read out the other window's defect as its own.  The lane is a bounded, deduplicated,
+    ordered list per session, and a read that names no session says so by covering them all.
+    """
+
+    class _TupleRows(object):
+        """A session whose representations cross the boundary as sequences (section 10.1)."""
+
+        def default_representation(self, node):
+            return None
+
+        def representations(self, node):
+            return [("mesh", int(node)), ("voxel", int(node))]
+
+    def tearDown(self):
+        reset_boundary_shape_note()
+
+    def test_a_sweep_names_every_refusing_node(self):
+        reset_boundary_shape_note()
+        session = self._TupleRows()
+        for node in range(6):
+            self.assertEqual(representation_items(session, node), [])
+        note = boundary_shape_note()
+        self.assertIn("CONTRACT 10.1", note, note)
+        for node in range(3):
+            self.assertIn(
+                "representations(%d)" % node, note,
+                "the lane kept one node of a six node sweep: %r" % note,
+            )
+        self.assertNotIn("representations(5)", note, note)
+        self.assertIn("3 further boundary note(s) not shown", note, note)
+        self.assertTrue(note.isascii(), note)
+        self.assertNotIn("\n", note, note)
+
+    def test_one_session_does_not_overwrite_another(self):
+        reset_boundary_shape_note()
+        first, second = self._TupleRows(), self._TupleRows()
+        boundary_shape_note("CONTRACT 10.1: the first tab refused", facade=first)
+        boundary_shape_note("CONTRACT 10.1: the second tab refused", facade=second)
+        mine = boundary_shape_note(facade=first)
+        self.assertIn("first tab", mine, mine)
+        self.assertNotIn("second tab", mine, mine)
+        theirs = boundary_shape_note(facade=second)
+        self.assertIn("second tab", theirs, theirs)
+        self.assertNotIn("first tab", theirs, theirs)
+        # A duplicate is not a new disclosure, and it may not push the tail off the line.
+        boundary_shape_note("CONTRACT 10.1: the first tab refused", facade=first)
+        self.assertEqual(boundary_shape_note(facade=first), mine, mine)
+        # Reading without a session is the process wide view, not a guess at one of them.
+        both = boundary_shape_note()
+        self.assertIn("first tab", both, both)
+        self.assertIn("second tab", both, both)
+        # Reset is scoped the same way the writes are.
+        reset_boundary_shape_note(facade=second)
+        self.assertEqual(boundary_shape_note(facade=second), "")
+        self.assertIn("first tab", boundary_shape_note(facade=first), both)
+        reset_boundary_shape_note()
+        self.assertEqual(boundary_shape_note(), "")
+
+    def test_a_second_bundle_failure_keeps_the_first_note(self):
+        """Two holes in one bundle are two disclosures, not the later one only.
+
+        The projection path wrote its bounds refusal with a bare assignment onto the note
+        field the column shortfall had just appended to, so a table that was short a column
+        *and* had no bounds reported the bounds alone -- and the outline's fly-to row is the
+        only reason either sentence exists.
+        """
+        import numpy as np
+
+        from atreeviewer.ui import facade as facade_module
+
+        class _ShortProjection(object):
+            row_count = 3
+            node_at_row = np.array([0, 1, 2], np.int32)
+            parent_row = np.array([-1, 0, 1], np.int32)
+            #: Deliberately one row short: the shortfall note is the first disclosure.
+            depth = np.array([0], np.int32)
+            leaf = np.array([False, True, True], np.bool_)
+            subtree_size = np.array([3, 1, 1], np.int32)
+            child_indptr = np.array([0, 2, 2, 2], np.int32)
+            child_rows = np.array([1, 2], np.int32)
+            rep_cluster = np.array([0, 0, 0], np.int32)
+
+            def rep_kind_name(self, row):
+                return "mesh"
+
+        class _NoBoundsResource(object):
+            clusters = None
+            material_names = []
+            material_ranges = None
+            #: A node table with rows and neither bounds column nor a mip column.
+            nodes = np.zeros(3, dtype=[("label", "U8")])
+
+        bundle = facade_module._bundle_from_projection(_ShortProjection(), _NoBoundsResource())
+        self.assertIsNotNone(bundle)
+        note = bundle["note"]
+        self.assertIn("the projection answered no depth column", note, note)
+        self.assertIn("has no bounds columns", note, note)
+        self.assertEqual(
+            bundle["bounds_min"], [],
+            "the bounds failure stopped the bundle from being honest about its rows",
+        )
+
+
 class TestEmptySessionStatusLine(unittest.TestCase):
     """The session line reports an empty session; it never commands one (ruling 10.69).
 
@@ -4825,9 +4934,11 @@ class TestEmptySessionStatusLine(unittest.TestCase):
         """The fallback still counts what it can reach, and a refusal is nothing to report as.
 
         A session that publishes no state dict is asked for its node list -- an older controller
-        or a bridged one -- and the answer is the length of that list. A session that refuses the
-        question has answered it: a report has no caller to hand the error back to, so the line
-        says 0 and the name field says ``no asset loaded``.
+        or a bridged one -- and the answer is the length of that list.  A session that refuses
+        the question never answered it, and contract 10.72 says the line reports that rather
+        than printing ``nodes 0``: zero is a count of an empty asset, and a refusal measured
+        nothing.  The reason is not that a report has nobody to hand an error back to -- the
+        status line is the place an unanswered question gets said out loud.
         """
         from atreeviewer.cli.protocol import CommandError
 
@@ -4843,10 +4954,52 @@ class TestEmptySessionStatusLine(unittest.TestCase):
                     raise CommandError("no asset loaded, run 'load <path>' first")
                 return list(range(self.answer))
 
-        for answer, expected in ((3, "nodes 3"), (None, "nodes 0")):
+        for answer, expected in ((3, "nodes 3"), (None, "nodes not reported")):
             self._swap_controller(_VerbOnly(answer))
             self.window._update_status()
             self.assertIn(expected, self._line(), self._line())
+
+        class _NoDoorAtAll(object):
+            """Publishes nothing and cannot be asked: neither route answers at all."""
+
+            def stats(self):
+                return {}
+
+        self._swap_controller(_NoDoorAtAll())
+        self.window._update_status()
+        self.assertIn(
+            "nodes not reported", self._line(),
+            "a session with no node door at all printed a count it never stated",
+        )
+
+    def test_a_published_count_that_is_not_a_count_reads_as_unreported(self):
+        """``nodes 0`` is a measurement of an empty asset, and nothing else earns it.
+
+        A session that answers the node question with a string, a list or a bare ``None``
+        has not reported a count.  Coercing that to zero on the fast path would print a
+        number the session never stated, which is the claim contract 10.72 exists to stop;
+        the fallback door is asked first, and only two silent doors print "not reported".
+        """
+        class _Uncoercible(object):
+            def __init__(self, value):
+                self.value = value
+
+            def stats(self):
+                return {"nodes": self.value}
+
+            def draw_state(self):
+                return {"nodes": self.value}
+
+            def node_ids(self):
+                return [0, 1]
+
+        for value in ("many", [1, 2, 3], None):
+            self._swap_controller(_Uncoercible(value))
+            self.window._update_status()
+            if value is None:
+                self.assertIn("nodes 2", self._line(), self._line())
+            else:
+                self.assertIn("nodes not reported", self._line(), self._line())
 
 
 class TestExitNoiseClassifier(unittest.TestCase):

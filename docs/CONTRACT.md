@@ -5510,3 +5510,120 @@ archive), so the UI text changes in this section are gated by `test_ui_docks.py`
 in progress `main` took dev1's corner card ruling as 10.67, dev5's dock split as 10.68, the
 status line reading as 10.69 and the representation pick as 10.70.  Nothing here depends on
 those four, and nothing in them depends on this one.
+
+## 10.72 A lane that goes dark says it went dark, so a note cannot outlive the frame that wrote it
+
+**The report.**  The L2 audit read the disclosure channel that 10.71 had just surfaced -- its
+lifecycle, its ceilings, its empty state, and whose note is allowed to be read as whose -- against
+the merged tree, and found six places where a sentence that was true once is still being read as
+true now.  Named exclusive scope: the three note channels in `render/renderer.py`, `_skips` in
+`render/voxel_compute.py`, the notes passthrough in `cli/controller.py`, `ui/status_text.py`,
+`_status_node_count` in `ui/main_window.py`, the `_BOUNDARY_NOTE` block in `ui/facade.py`,
+`render/device.py` and the note plumbing in `ui/viewport_tab.py`.  The work stayed in
+`worktrees/dev2` and is committed to `dev/2` alone; `main` and the other branches were not touched.
+
+**What came out.**  Four findings were about time and two about identity.  The overlay lane only
+wrote: `DebugOverlay.set_notes` has one caller, `_refresh_overlay`, and it sat inside the branch that
+runs when at least one debug layer is lit, so switching the last one off left the sentences of the
+last lit frame in `fidelity_notes()["overlay"]` for the rest of the session -- a diagnostic panel
+reported for a picture that no longer had one.  One frame's fact was filed under session: the
+renderer wrote "compute pass built no job for %d voxel ranges, so this frame draws them through the
+hardware pipeline" into `_runtime_notes`, which is capped, never reset and documented as device level,
+so a single compute jitter made the status line say "this frame" about every frame after it; the
+refused-range sentence and the released-records sentence were the same mistake with different nouns.
+`voxel_compute._skips` carried no ceiling at all while the renderer carried 32, embedded
+`%d ranges (%d voxels)` so every camera notch wrote a new string, and was cleared only by
+`_dispose_raster` -- which an asset reload does not call -- so the previous file's declines read as
+declines of the ranges now on screen.  "There is no sub-reporter" and "it answered and found nothing"
+were the same `[]`, in `fidelity_notes` and again in `controller._renderer_notes`, which filled the
+miss back in; a session that never selected the compute backend reported a clean `voxel_compute` lane.
+`nodes not reported` was unreachable text: `status_text.session_line` renders it for `None`
+(`ui/status_text.py:286`) precisely because an empty asset and an unanswered question differ, and
+`_status_node_count` returned `0` from every failure path.  And disclosure collapsed into single
+slots: `_BOUNDARY_NOTE` was one module string, so a sweep over N refusing nodes kept only the last,
+a second viewport tab overwrote the first, and the shortfall sentence appended inside
+`_bundle_from_projection` was erased by the bounds sentence a few lines below it; `device.py`'s
+`_last_selection` was process-global while `describe()` reports a cached device, so one GPU's report
+could carry another's route, and the clear ran after an enumeration
+that can throw -- which is not the "reset per call" the module promises.  Attached to the same root
+cause: the thinning sentence names "worst K of T planes" but chose the largest tuple, and
+`clear_textures()` retired a texture while its "bound as WxH" caption stayed on record.
+
+**What went in.**  Scope first.  The renderer keeps two lists and says which is which:
+`_runtime_notes` holds the session claims and now takes its ceiling from `channels.NOTE_LIMIT`,
+`_frame_notes` is rebuilt by every `_render` and emptied by `dispose`, and the three frame-tense
+sentences go through `_note_frame`.  `fidelity_notes()["frame"]` and `stats()["notes"]` both answer
+`_frame_lane()` -- the draw set's substitutions from `RenderStats.notes` plus the decisions of the
+pass that recorded them -- so the two routes into that block cannot disagree about which frame they
+describe.  The overlay branch grew the other half of its edge: on the same `_overlay_dirty` transition
+that would have rebuilt it, empty content goes down once, and not through `_refresh_overlay`, which
+with every layer off would reach for the font atlas to learn there is nothing to label; a failure
+there is named rather than allowed to cost the frame.  One ceiling: `channels.NOTE_LIMIT = 32` is now
+read by the renderer's runtime lane and the raster's refusal lane alike (`debug_overlay` keeps its
+smaller `set_notes` cap, because a per-layer panel is not a scrollback), the near-plane refusal states
+the backend's standing limit with no count in it -- the count lives in `stats()["visible"]` --
+`invalidate_jobs` retires the refusals together with the record buffers they name, and
+`clear_frame_report`, called by every frame, empties `visible` for a frame that never reached the
+cull.  `None` is the answer for a part that does not exist: `fidelity_notes` reports `voxel_compute`
+and `overlay` as `None` when there is no raster or no overlay and the controller passes the miss
+through instead of filling it in, while a clean frame of a loaded asset still reports five empty
+lanes, which is 10.71's requirement rather than a defect -- and `viewport_tab.frame_notes` needed no
+change because its read already skips a lane that is not a list.  The status line reads one claim
+through one coercion: `_node_count_or_unreported` answers `None` for anything that is not a number,
+`_status_node_count` answers `None` when neither door replies, so an empty asset still prints
+`nodes 0` and a session that never answered prints what it is.  Boundary refusals are a per-session
+lane: `_BOUNDARY_NOTE_SESSIONS`, keyed on `id(controller_target(facade))` and holding that target so a
+recycled address cannot hand a new session the old one's complaints, capped at
+`BOUNDARY_NOTE_LIMIT = 32` lines per session, rendered `BOUNDARY_NOTE_LINES = 3` at a time with the
+remainder counted in the form `GEOMETRY_NOTES_IN_REPLY` already uses in the CLI's geometry reply,
+bounded to
+`BOUNDARY_SESSION_LIMIT = 8` sessions; every write site and all three read sites name their session,
+`_finish_load` clears only its own, and 10.36's loud note now fires for every refusing node instead
+of only when the slot happened to be empty.  An adapter's route belongs to the adapter: `_selections`
+keys on `backend_type|vendor|device|name` because wgpu re-creates wrappers and `device.adapter` is not
+the object that was picked, `SELECTION_LIMIT = 16` bounds the record, `_last_selection` is demoted to
+the working copy of the call in progress and cleared before the enumeration rather than after it, and
+`describe()` publishes `selection_for(adapter)`.  `_append_bundle_note` makes a second failure in one
+bundle build add a sentence instead of replacing one, `_worst_thinning` computes the kept share the
+sentence claims, and `clear_textures()` retires the scaling record with the textures it describes.
+
+**Evidence.**  The delivered default tier is 1083 pass / 0 fail / 0 error / 7 skip -- 1090 cases,
+twelve more than the same tree collected before this batch and none retired -- 96.40 s under a raised
+`--budget 420.00` rather than the tier guard of 50.  Its load witness was not quiet at the start (2.99x
+against the 1.60 band, 1.55x at the end: the machine got quieter while it ran).  Two earlier runs of
+this tree were each red by one case, and that case was
+``test_core_format.HierarchyProjectionAssetTest.test_fifty_cache_hits_stay_below_one_build`` both
+times -- "50 cache hits (0.002136 s) exceeded one build (0.002119 s)", seventeen microseconds -- which
+is the wall-clock comparison 10.70 recorded as machine noise and not a gate this batch can move.  The
+two loosest timing gates in the suite were looped five times each on this tree: the cache-hit case
+gives two reds, and
+``test_ui_app.TestAsyncLoad.test_the_event_loop_keeps_answering_through_a_long_load`` -- which measures
+event-loop gaps against a bound derived from the observed window, 110.8 ms against 100.2 ms on its red
+runs -- gives two here and three on a copy of the pre-batch tree.  Neither belongs to this batch, and
+tightening either is a debt this ruling does not take on.  Eleven mutations -- each one
+reverting a single fix in this section -- were run against the case that is supposed to hold it, and
+all eleven died: the overlay clear, the frame-versus-session call site, the missing cap, the counts
+surviving `invalidate_jobs`, an absent reporter coerced back to `[]`, `return 0` in the no-door path,
+the boundary lane reduced to one slot, the bundle note written as an assignment, `describe()` reading
+`_last_selection` again, `_resized` left behind by `clear_textures`, and `max(thinned)` back in place
+of the share.  Two of those gates failed their first version and were rewritten rather than dropped:
+the frame-scope case had poked `_note_frame` directly, so it could not see a call site that chose the
+wrong lane, and it now drives the real branch through a raster that cannot build a job; the expiry
+case asserted an empty `visible` after `invalidate_jobs` on a raster that had never measured anything,
+so it now selects first and witnesses that the block was non-empty.  `tools/check_ascii.py` and
+`tools/check_py310.py` are clean (85 and 71 files).  `--suite core_format` alone: 188 cases, 0 red.
+
+**Not claimed.**  The clear-on-empty rule is enforced where a caller exists, not everywhere a lane
+lives: `RenderStats.notes` still describes the draw set rather than the frame that used it, and this
+ruling does not claim the five lanes are exhaustive -- 10.71's "surfaced, not completed" stands.  The
+per-session registry is a ceiling and not a lifetime: it keys on `id()` and keeps the controller alive
+as long as it keeps the notes, which bounds retention without bounding it exactly.  `selection_for`
+records the route of a *pick*, so a device that predates any pick in this module reports
+`wgpu global default`, which names an absence rather than describing a choice.  `_worst_thinning`
+fixes a rule, not a visible misreport: `grid_lines` keeps a uniform count per axis today, so the old
+tuple order and the new share agree on every frame this tree can produce, and the case pins the rule
+for the day they do not.  The status-line and boundary-note changes are gated by `test_ui_app.py`,
+not by a picture -- `tools/visual_acceptance.py` was not run on this tree, and no pixel change is
+expected from a batch that only moves text.  And `test_core_format.HierarchyProjectionAssetTest.test_fifty_cache_hits_stay_below_one_build`
+was neither fixed nor gated here; it is the wall-clock comparison 10.70 recorded as machine noise, and
+it is why a red in that suite is not evidence about this batch.

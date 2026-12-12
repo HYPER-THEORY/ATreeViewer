@@ -493,6 +493,40 @@ class OverlayGeometryTest(unittest.TestCase):
                    thinned=quiet)
         self.assertEqual(quiet, [], "a whole lattice was reported as thinned")
 
+    def test_the_worst_thinning_is_the_smallest_kept_share(self):
+        """One axis kept 3 of 400 planes, another 9 of 20: the first is the worse loss.
+
+        ``voxel_grid_hint`` names "worst K of T planes" in a status line whose every other
+        refusal reports the worst case, so the sentence has to mean the largest loss rather
+        than the largest numbers.  Choosing by tuple order coincided with that only while
+        each thinned axis kept the same count -- which is what ``grid_lines`` does today --
+        and the assertion below pins the rule that holds when it does not.
+        """
+        entries = [("x", 9, 20), ("x", 3, 400)]
+        self.assertEqual(overlay_module._worst_thinning(entries), ("x", 3, 400), entries)
+        self.assertEqual(
+            max(entries), ("x", 9, 20),
+            "the fixture stopped separating the two readings, so this case proves nothing",
+        )
+        draws = [
+            _DrawStub(1, 1, _box(-2.0, 2.0), _identity(), voxel=True, voxel_size=0.01),
+            _DrawStub(2, 2, _box(-1.0, 1.0), _identity(), voxel=True, voxel_size=0.05),
+        ]
+        thinned = []
+        for draw in draws:
+            grid_lines([], draw.bounds, draw.voxel_size,
+                       LAYER_COLORS["voxel_grid_hint"], thinned=thinned)
+        self.assertTrue(thinned, thinned)
+        _lines, _labels, notes = build_scene(
+            _only("voxel_grid_hint"), draws, source=self.table,
+            world_aabb=renderer_module.world_aabb,
+        )
+        grid = [note for note in notes if note.startswith("voxel_grid_hint:")]
+        self.assertEqual(len(grid), 1, notes)
+        _axis, kept, total = overlay_module._worst_thinning(thinned)
+        self.assertIn("worst %d of %d planes" % (kept, total), grid[0], grid)
+        self.assertIn("%d axes" % len(thinned), grid[0], grid)
+
     def test_transform_moves_the_geometry(self):
         box = _box(-1.0, 1.0)
         lift = camera_util.translate([0.0, -3.0, 0.0])
@@ -1051,6 +1085,46 @@ class DebugOverlayPixelTest(unittest.TestCase):
         self.assertGreater(
             _layer_pixels(restored, self.plain, "mip_label"), 0,
             "the overlay never came back once the dependency was present again",
+        )
+
+    def test_the_overlay_lane_empties_when_the_last_layer_goes_off(self):
+        """The overlay is a write and a clear, not a scrollback (contract 10.72).
+
+        ``_refresh_overlay`` was the only ``set_notes`` caller and sat inside the branch
+        that runs when at least one debug layer is lit, so turning everything off left the
+        sentences of the last lit frame in ``fidelity_notes()["overlay"]`` forever.  The
+        status line then kept reporting a diagnostic panel for a picture that no longer had
+        one, and the log counted notes nobody had re-stated.
+        """
+        renderer = self.renderer
+        self._shoot(["bvh_box", "cluster_bounds"], source="none")
+        lit = renderer.fidelity_notes()["overlay"]
+        self.assertTrue(
+            any("set_debug_source" in line for line in lit),
+            "the lit frame did not state its refusal, so this case proves nothing: %s" % (lit,),
+        )
+        self.assertGreater(renderer.stats()["overlay"]["lines"], 0, renderer.stats())
+        renderer.set_debug_layers([])
+        renderer.render()
+        cleared = renderer.fidelity_notes()["overlay"]
+        self.assertEqual(cleared, [], "a dark overlay lane kept the lit frame's sentences")
+        self.assertEqual(
+            renderer.stats()["overlay"]["lines"], 0,
+            "the overlay still reported the lines of a scene it no longer drew",
+        )
+        self.assertIsNotNone(
+            renderer._overlay,
+            "an empty lane must be the reporter answering for itself, not a missing one",
+        )
+        # And it is one clear on the edge, not a rebuild every tick: the counter for
+        # overlay rebuilds may not climb on frames with nothing to draw on top.
+        before = renderer.stats()["overlay"]["rebuilt"]
+        renderer.render()
+        renderer.render()
+        self.assertEqual(renderer.fidelity_notes()["overlay"], [], renderer.fidelity_notes())
+        self.assertEqual(
+            renderer.stats()["overlay"]["rebuilt"], before,
+            "an empty overlay was rebuilt on every frame",
         )
 
     def test_voxel_backend_does_not_move_the_overlay(self):

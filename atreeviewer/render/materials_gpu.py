@@ -980,6 +980,10 @@ class MaterialLibrary:
         # same path can land on a recycled address, so the gate has to forget it.
         self._generation += 1
         self._sync_key = None
+        # And the scaling record goes with them: ``notes`` reads it as "bound as WxH",
+        # which is a claim about a texture that is no longer bound.  A caption outliving
+        # the picture it describes is the failure this lane keeps being asked about.
+        self._resized.clear()
 
     def dispose(self) -> None:
         """Release every GPU object this library owns. Idempotent."""

@@ -2886,7 +2886,7 @@ class HeadlessController(object):
         except Exception:
             return None
 
-    def _renderer_notes(self, renderer: Any) -> Optional[Dict[str, List[str]]]:
+    def _renderer_notes(self, renderer: Any) -> Optional[Dict[str, Any]]:
         """The disclosure lists the render layer keeps, gathered for the reply.
 
         ``ViewerRenderer`` records a material fallback, a voxel range the compute pass
@@ -2896,6 +2896,11 @@ class HeadlessController(object):
         Keyed by the part that wrote it so a reader can attribute the sentence; ``None``
         when the active renderer exposes no statistics at all (contract 9.5 - an absent
         reporter is not an empty one).
+
+        A lane is ``None`` for the same reason and keeps it: contract 10.71 says a part
+        that does not exist must not be reported as a part that answered and found nothing,
+        and coercing the miss to ``[]`` here is what made ``voxel_compute: []`` on a session
+        that never selected the compute backend read as a clean lane.
         """
         getter = getattr(renderer, "fidelity_notes", None)
         if callable(getter):
@@ -2917,12 +2922,14 @@ class HeadlessController(object):
         if not isinstance(data, dict):
             return None
 
-        def texts(*paths: str) -> List[str]:
+        def texts(*paths: str) -> Optional[List[str]]:
             """First list found under any of the dotted paths, as strings.
 
             Both shapes the render layer answers with are accepted: ``fidelity_notes``
             keys the lists short ("runtime"), ``stats`` carries them with their historical
-            suffix ("runtime_notes") and nests the two sub-reporters.
+            suffix ("runtime_notes") and nests the two sub-reporters. ``None`` is the
+            answer when no path carries a list, which covers both a renderer that omits
+            the key and one that reports the lane as having no reporter.
             """
             for name in paths:
                 node: Any = data
@@ -2933,7 +2940,7 @@ class HeadlessController(object):
                     node = node.get(key)
                 if isinstance(node, (list, tuple)):
                     return [str(note) for note in node]
-            return []
+            return None
 
         return {
             "frame": texts("frame", "notes"),

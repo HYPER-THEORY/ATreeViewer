@@ -630,12 +630,29 @@ class EmptySessionFrameTest(_EmptySessionCase):
             "the reply lost a lane the renderer reports",
         )
         for lane, lines in sorted(notes.items()):
-            self.assertIsInstance(lines, list, lane)
-            for line in lines:
+            # A lane is a list or ``None``, and the two answers mean different things
+            # (contract 10.72): ``[]`` is the part answering for itself and finding
+            # nothing to substitute, ``None`` is the part not existing yet.  An empty
+            # session has neither a compute raster nor an overlay, because nothing was
+            # drawn that would have created one, and reporting ``[]`` there would claim a
+            # measurement nobody made.
+            self.assertTrue(lines is None or isinstance(lines, list),
+                            "%s=%r" % (lane, lines))
+            for line in lines or ():
                 self.assertTrue(line.isascii(), line)
                 self.assertNotIn("\n", line, line)
                 self.assertEqual(line, " ".join(line.split()), line)
-        live = self.session["controller"].renderer.fidelity_notes()
+        renderer = self.session["controller"].renderer
+        self.assertEqual(
+            [lane for lane in sorted(notes) if notes[lane] is None],
+            ["overlay", "voxel_compute"],
+            "the sub-reporters of a session that drew no clusters and lit no debug layer "
+            "were reported as having answered empty",
+        )
+        self.assertEqual(notes["frame"], [], notes)
+        self.assertEqual(notes["runtime"], [], notes)
+        self.assertEqual(notes["material"], [], notes)
+        live = renderer.fidelity_notes()
         self.assertEqual(sorted(live), sorted(notes), live)
         for lane in live:
             self.assertEqual(live[lane], notes[lane], lane)
