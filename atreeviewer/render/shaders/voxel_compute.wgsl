@@ -554,7 +554,7 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
 // boundary: the publish pass is written to read cells no claim thread can still touch, so
 // it needs no atomic to know who won. That is a dependence, not a guarantee -- WebGPU
 // states visibility at a pass boundary, and two dispatches inside one pass are ordered by
-// the implementation rather than by the specification. Contract 10.72 records what the
+// the implementation rather than by the specification. Contract 10.75 records what the
 // device here does, what the spec says, and what would have to change if the two ever
 // disagreed on another backend. The one write the publish pass does take atomically is
 // the colour, because two workgroups can match one cell with an equal key, and there the

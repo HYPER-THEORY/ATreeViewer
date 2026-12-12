@@ -1103,7 +1103,7 @@ class VoxelComputeRaster:
         # guarantee this module may state as one. WebGPU puts its visibility rules at pass
         # boundaries, and two dispatches inside one pass are ordered by the implementation;
         # wgpu has shipped a requirements analysis that called same pass dispatches ordered
-        # whenever the usage did not change and skipped the barrier (contract 10.72), and
+        # whenever the usage did not change and skipped the barrier (contract 10.75), and
         # the pinned version here has not been shown to sit on either side of that fix. On
         # a backend where the assumption is untrue the failure is silent and specific: a
         # cell whose claim landed after its publish reads it keeps a depth with no colour,

@@ -5064,13 +5064,13 @@ zero-length direction and paints a black box.  The compute path takes the same b
 non-positive rather than flooring them, and `pack_voxel_records` writes the half extents into record lane
 24:27 beside the pitch in lane 3.  (This sentence read `setup_voxel clamps it with let half =
 max(v.extent.xyz, vec3<f32>(1.0e-6));`, which was the code at the time of writing and is not the code now;
-10.72 records why the floor became a refusal and what each spelling does to a flat box.)  A box is a box
+10.75 records why the floor became a refusal and what each spelling does to a flat box.)  A box is a box
 either way: eight vertices, twelve triangles,
 thirty-six indices, one record, one material run.  Only the count changes.  `voxel_aabb` answers the same two
 corners for both units on every cluster of D, worst delta 2.4e-07, which is what the stored tightness buys: the
 union of the brick boxes is the union of the cells they wrap, so the switch moves no silhouette and
 `GpuGeometry.bounds` stays the cluster's own stored box in either unit.  A drawn box already reaches half a cell
-past that stored box at cell granularity, and this change neither fixes nor worsens it -- 10.72 owns the cull box
+past that stored box at cell granularity, and this change neither fixes nor worsens it -- 10.75 owns the cull box
 that margin was being spent on.  Measured again per cluster over four shipped assets while that cull was being
 read: the worst over-reach of the drawn boxes past the centre span is 0.5000 cell against an inflation of exactly
 0.5 cell, which is the sentence above stated as a margin instead of as a box -- the half cell is exactly enough and
@@ -5519,7 +5519,7 @@ in progress `main` took dev1's corner card ruling as 10.67, dev5's dock split as
 status line reading as 10.69 and the representation pick as 10.70.  Nothing here depends on
 those four, and nothing in them depends on this one.
 
-## 10.72 The eye is not the near plane, a tie is a race, and half a cell is not a brick's reach
+## 10.75 The eye is not the near plane, a tie is a race, and half a cell is not a brick's reach
 
 **The report.**  L5 arrived as six items with a constraint: the work stays in
 `worktrees/dev5` on `dev/5`, every other branch including `main` is off limits, nothing merges
