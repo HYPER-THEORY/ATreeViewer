@@ -5627,3 +5627,129 @@ not by a picture -- `tools/visual_acceptance.py` was not run on this tree, and n
 expected from a batch that only moves text.  And `test_core_format.HierarchyProjectionAssetTest.test_fifty_cache_hits_stay_below_one_build`
 was neither fixed nor gated here; it is the wall-clock comparison 10.70 recorded as machine noise, and
 it is why a red in that suite is not evidence about this batch.
+## 10.73 The renderer takes a switch before the session records it, and a report answers only what it measured
+
+**The report.**  The user handed over audit finding L3 -- render switches: validation before
+the write, measured numbers only, one source for the criteria -- together with the exclusive
+ownership it comes under: the controller's four verb setters, `_apply_render_option` and
+`metrics`, the switch section of `viewport_tab.py`, the `ControllerBridge` and `FakeController`
+sections of `facade.py`, `channels.py`, the unit name list in `voxel.py`, and the test that
+holds `test_cli_end_to_end.py:1210`.  Work was confined to `worktrees/dev3`, `main` and every
+other branch off limits, commit on this branch, no merge.  Five sub-findings came with it:
+L3-1 (P1) that session state settled before the renderer was asked, L3-2 (P1) that `metrics()`
+passed a request off as a report, L3-3 (P2) that "not wired yet" was encoded as "already
+applied", L3-4 (P2) that a widget kept the value a controller had refused, and L3-5 (P2/P3)
+that the criteria and constants had no single source.
+
+**What came out.**  In the order they bite.  All four verbs wrote their own field first and
+asked the renderer second -- `self._channel`, `_vertex_color_mode`, `_voxel_backend`,
+`_voxel_granularity` each preceded `_apply_render_option`, which turns a renderer refusal into a
+`CommandError`.  So a reply that said *no* had already said *yes*: the command failed and the
+switch took effect anyway, because the next frame replays the session's fields onto whichever
+renderer it finds.  `metrics()` answered the granularity question with the request
+(`reported or self._voxel_granularity`) while its sibling `voxel_backend` lane took the bare
+report and the frame reply took `_reported_voxel_granularity`, so a `StubRenderer` session
+printed `voxel_backend: null` beside `voxel_granularity: "voxel"` -- one lane admitting it had
+measured nothing, the other inventing an answer -- and no test had ever put the two replies
+side by side, which is why the disagreement had no gate.  A switch asked for before any renderer
+existed returned `{"applied": True, "pending": True}`: the field chain that L8 misread had a
+source, and it was here.  Both dropdown doors on the corner put `mark_dirty()` and the re-read
+inside the same `if not self._switch_error:` branch, so a refused pick stayed on screen as if it
+had been taken, while `toggle_layer` -- eleven lines of the same file away -- already rolled
+back and re-synced unconditionally.  And the criteria were copied, not shared:
+`channels.is_voxel_granularity`, which section 4 lists as the public predicate, had no caller
+anywhere in the repository; the accepted unit names were retyped as literals in the controller
+and in the renderer; `voxel.VOXEL_UNITS` and `channels.VOXEL_GRANULARITY_NAMES` duplicated each
+other with nothing cross-checking them; `_push_to_renderer` held a `getattr(..., 0) or 4` that is
+identically 4 under a comment saying the value comes from `render.geometry`; and `FakeController`
+had no backend or granularity door at all -- only `ControllerBridge` did -- so under the fake
+backend every switch in this family was inert, which is exactly how the first two findings
+survived review.
+
+**What went in.**  Order first.  `_RENDER_SWITCHES` is the one table naming the four pairs, and
+`_take_render_option` is the one function every verb now goes through: it applies, and only then
+records, so a refusal records nothing and the session keeps answering with the state the renderer
+actually has.  `applied` is true when a live instance ran the member and `pending` is true when
+the request waits for one; the two are never both true, and a switch that was taken answers one
+of them.  The debug-layer verbs were folded into the same rule by handing the overlay the
+*prospective* flag map -- what the session would hold if the renderer agrees -- and recording only
+after it does, because a second standard inside one file is the finding again.  `metrics()`
+reads `_reported_voxel_backend`, `_reported_voxel_granularity` and `_reported_debug_layers` and
+nothing else, so a lane the runtime never measured is `null` there as it is in the frame reply;
+the request stays where it already lived -- `state()` and `stats()["state"]`, under `requested_*`
+-- and the dead `or 4` became `INDEX_ELEMENT_BYTES`, derived from the numpy dtype, with the
+`VERTEX_STRIDE` read that was real left alone.  On the tab, every switch door calls
+`_sync_switches()` outside the success branch, so the re-read is not conditional on the ask
+having worked; `_refresh_switches` takes the controller's answer and falls back to the value
+already on the row when the session cannot say, because `OverlayControls._fill` has no way to
+express an unknown current -- it parks an unmatched value on the first item -- so the alternative
+to the controller's answer is not nothing, it is a guess.  `FakeController` gained the whole
+switch family (color modes, backends, granularities, debug layers) behind one `_accepted_switch`
+door that answers `applied false`, `pending true`, `renderer "none (FakeController)"` plus the
+list it would accept, and it validates a unit through `granularity_is_offered`, which is
+`channels.is_voxel_granularity`; `ControllerBridge`'s three read fallbacks read
+`_published_switch` -- the `state` table the controller really returns -- instead of the top level
+keys it never wrote.
+
+**Evidence.**  Four runs of the delivered tier on this tree, reported as measured and not averaged:
+1077 pass / 1 fail / 7 skip in 95.40 s (witness 1.59x -> 1.57x, both inside the 1.60 quiet band),
+1077 / 1 / 7 in 97.98 s (1.50x -> 1.63x), 1075 / 3 / 7 in 118.75 s (2.94x -> 1.49x) and 1076 / 2 / 7
+in 96.78 s (1.73x -> 1.74x).  Every red in all four is an in-process timing ratio -- dev1's
+`test_core_format.HierarchyProjectionAssetTest.test_fifty_cache_hits_stay_below_one_build` (50 cache
+reads against one build, 2.64 ms against 2.28 ms on the last run),
+`test_ui_app.TestAsyncLoad.test_the_event_loop_keeps_answering_through_a_long_load` (a 102 ms gap
+against a 98 ms window the suite measures for itself) and one
+`test_ui_docks.TestFirstFrameAfterClose` counter -- all three millisecond ratios on the desktop this
+phase was written on.  The two UI ones were green when re-run alone; the core one has been green
+alone (0.09 s) and red alone on the same tree, and none of the three is reached by a line this
+section changed.  The suites it does reach: `test_cli_end_to_end` printed 115 pass / 2 skip / 0 fail
+in every one of the four, `test_static_rules` 56 / 0 / 0, and `test_ui_app` 99 / 0 twice and 98 / 1
+twice, its single red always the event-loop case above.  An
+earlier run of the same tree hit the shipped 50 s guard at 53.03 s on a 2.33x -> 2.17x machine with
+no case red, which is why these four were taken with `--budget 150`; the guard's own stop is the case
+contract 10.31 describes, not a statement about this code.  The gates themselves, claim by claim.
+`NewVerbTest.test_a_switch_the_renderer_refuses_is_not_recorded` runs a renderer whose
+members raise: all four verbs answer `ok false` with the wording the refusal names, and the
+session's own `state()` still says what it said before the ask.  The same case runs a renderer
+without the members: `applied false`, `pending false`, all three `metrics()` lanes `null`, and the
+request visible only under `requested_*`; and a controller with no renderer at all: `applied
+false`, `pending true`.  `test_voxel_granularity_switch` asserts the pair invariant on the one
+reply that can arrive before the first frame, applied-and-not-pending once a frame exists, and
+reconciles `metrics()` against the frame reply on all three lanes.  `TestSwitchDoorsRollBack`
+drives the corner through `ControllerBridge` -- the path a click uses -- and shows a refused backend
+moving back, asking for no frame, and leaving the session's own value alone; a refused granularity
+doing the same; a refused layer leaving its check box unchecked; and a session that cannot read back
+keeping the row it shows instead of snapping it to item zero.  `test_the_box_unit_predicate_has_a_consumer` fails
+if the controller or the facade stops calling `is_voxel_granularity`, and the universals rule now
+cross-checks `VOXEL_GRANULARITIES` against `channels.VOXEL_GRANULARITY_NAMES`,
+`voxel.VOXEL_UNITS`, and `voxel.UNIT_VOXEL == channels.DEFAULT_VOXEL_GRANULARITY`.  Six of those
+gates were checked by turning the fix back into the bug, and every one of them went red: recording
+the session field before the renderer is asked leaves the refused unit in `state()`; answering
+`metrics()` with `reported or self._voxel_granularity` prints `voxel_granularity: 'voxel'` beside
+`voxel_backend: None` again, which is the pair 10.71 forbids; calling a queued switch `applied`
+reds both the pending case and the granularity switch; moving the re-read back inside the success
+branch reds a corner case at each of the two dropdown doors; and dropping the keep-shown fallback
+reds the snapping case.
+
+**Not claimed.**  Four assertions outside the named test were edited -- `test_vertex_color_modes`,
+`test_voxel_backend_grammar`, `test_debug_layer_grammar` and
+`ControllerBehaviourTest.test_frame_surface_reports_measured_numbers` -- and each of them asserted
+`applied true` on a switch the same pooled child may only have queued, which is the claim this
+section removes.  Nothing else outside the ownership changed.  The pooled CLI child is a limit on
+what any of those pre-frame cases can say: `CliSessionCase` reuses one child process, so whether a
+renderer instance exists when a switch is asked depends on what ran first.  The pooled cases
+therefore assert the invariant rather than a direction, and the deterministic pending claim is made
+against an in-process controller.  dev2 still owns the other half of L3-5: inside `render`, the
+unit names are still compared as literals and the public predicate has no caller there -- this
+section gives it a CLI consumer and a UI consumer and a rule that watches both.  The L8 field chain
+(which reply carries which key) stays in L8.  The comment above the hoist in `select_backend` keeps
+its wording: it describes the staleness bug the hoist fixed, not a promise about the refusal path,
+and dev2 records that distinction publicly.  No fully green run of the delivered tier was produced
+today and this section does not claim one; what it claims is that the reds are the three ratios
+named above and that the new cases are not among their causes, because `unittest` runs
+`TestAsyncLoad` before `TestSwitchDoorsRollBack` in the same process, so that case had finished
+before the corner tests started.  And there is no picture here: the corner's rows are
+gated by widgets and replies, not by a capture.
+
+**Numbering note.**  10.73 was the next free number.  10.71 states the same rule about a value an
+asset never stated; this one is that rule about a switch the runtime never measured.

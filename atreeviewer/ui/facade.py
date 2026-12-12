@@ -1830,7 +1830,11 @@ class FakeController:
     (:meth:`load_async`, :meth:`wait`, :meth:`pending_load`, refused reentry
     included) on a real worker thread, so the async path is testable in-process:
     ``load_delay_s`` stretches the loading window and ``load_error`` makes the
-    worker fail.  This class stays unreachable from ``atreeviewer.app.main``.
+    worker fail.  The render-switch surface of section 10.2 is mirrored as well, so a
+    corner-panel or menu claim has a session to talk to in the UI suite: the names come
+    from dev2's catalogs at call time and the replies carry the triple 10.67 wired here, with
+    ``applied`` false because a stand-in that binds no renderer measures nothing.  This
+    class stays unreachable from ``atreeviewer.app.main``.
     """
 
     def __init__(self, node_count: int = 21, materials: Optional[int] = 2,
@@ -1860,6 +1864,20 @@ class FakeController:
         self._cluster_seq = 0
         #: Times the viewport asked for a material push, so the frame-path door is countable.
         self.material_syncs = 0
+        #: The render switches this stand-in holds, under the controller's own key names.
+        #: Every value here is a *request*: the fake binds no renderer, so its replies say
+        #: ``applied: false`` and the readback accessors answer what was asked for, which is
+        #: the split CONTRACT.md section 10.73 makes the real controller keep as well.
+        self._switch: Dict[str, str] = {
+            "vertex_color_mode": "raw",
+            "requested_voxel_backend": "hardware",
+            "requested_voxel_granularity": switch_default("DEFAULT_VOXEL_GRANULARITY", "voxel"),
+        }
+        #: Per debug layer, always the owner's full name list, as ``debug_state`` is.
+        self._layers: Dict[str, bool] = dict(
+            (str(name), False) for name in switch_names("debug_layers", ()))
+        #: Times a switch verb was accepted, so a test can tell a no-op from a request.
+        self.switch_calls = 0
         self.materials_list: List[Dict[str, Any]] = []
         if node_count > 0:
             self._build_tree(node_count)
@@ -2416,6 +2434,110 @@ class FakeController:
                         "space": str(self.nodes.get(node, {}).get("space", "part"))})
         return out
 
+    # ---- render switches --------------------------------------------------
+    def _accepted_switch(self, key: str, reply_key: str, value: str,
+                         offered: Sequence[str]) -> Dict[str, Any]:
+        """Record one accepted switch and answer with the controller's triple.
+
+        ``applied`` is false and ``pending`` true because this stand-in binds no renderer
+        instance: the request is held, nothing measured it (CONTRACT.md section 10.73).
+        A test that wants the measured side uses ``HeadlessController``, which answers the
+        same keys from the renderer's own report.
+        """
+        self._switch[key] = str(value)
+        self.switch_calls += 1
+        return {
+            reply_key: str(value),
+            "applied": False,
+            "pending": True,
+            "renderer": "none (FakeController)",
+            "offered": list(offered),
+        }
+
+    def color_modes(self) -> List[str]:
+        return switch_names("color_modes", ("raw",))
+
+    def color_mode(self) -> str:
+        return self._switch["vertex_color_mode"]
+
+    def set_color_mode(self, mode: str) -> Dict[str, Any]:
+        name = str(mode or "")
+        offered = self.color_modes()
+        if name not in offered:
+            raise ValueError(
+                "vertex_color mode must be %s, got '%s'" % (" or ".join(offered), name))
+        return self._accepted_switch("vertex_color_mode", "vertex_color", name, offered)
+
+    def voxel_backends(self) -> List[str]:
+        return switch_names("voxel_backends", ("hardware",))
+
+    def voxel_backend(self) -> str:
+        """The backend the fake session holds; it never measures one."""
+        return self._switch["requested_voxel_backend"]
+
+    def set_voxel_backend(self, backend: str) -> Dict[str, Any]:
+        name = str(backend or "")
+        offered = self.voxel_backends()
+        if name not in offered:
+            raise ValueError(
+                "voxel backend must be %s, got '%s'" % (" or ".join(offered), name))
+        return self._accepted_switch(
+            "requested_voxel_backend", "voxel_backend", name, offered)
+
+    def voxel_granularities(self) -> List[str]:
+        return switch_names("voxel_granularities", ("voxel",))
+
+    def voxel_granularity(self) -> str:
+        """The box unit the fake session holds, requested and never reported."""
+        return self._switch["requested_voxel_granularity"]
+
+    def set_voxel_granularity(self, unit: str) -> Dict[str, Any]:
+        """Accept a box unit only when dev2's own predicate does (section 10.67).
+
+        The real controller refuses a granularity the bound renderer has no member for.
+        The stand-in has no renderer to probe, so it refuses the names that are not box
+        units at all and reports the rest as queued -- which is what lets a UI test watch
+        the corner row snap back after a rejection instead of sitting inert.
+        """
+        name = str(unit or "")
+        known = granularity_is_offered(name)
+        offered = self.voxel_granularities()
+        if known is False or (known is None and name not in offered):
+            raise ValueError(
+                "voxel granularity must be %s, got '%s'" % (" or ".join(offered), name))
+        return self._accepted_switch(
+            "requested_voxel_granularity", "voxel_granularity", name, offered)
+
+    def debug_layers(self) -> List[str]:
+        """Offered overlay layers; the on/off map is :meth:`debug_state`."""
+        return switch_names("debug_layers", ())
+
+    def debug_layers_offered(self) -> List[str]:
+        return self.debug_layers()
+
+    def debug_state(self) -> Dict[str, bool]:
+        """On/off for every offered layer, so the menu needs no local default."""
+        return dict((str(name), bool(self._layers.get(name, False)))
+                    for name in self.debug_layers())
+
+    def set_debug_layer(self, layer: str, enabled: bool) -> Dict[str, Any]:
+        name = str(layer or "")
+        offered = self.debug_layers()
+        if name not in offered:
+            raise ValueError(
+                "unknown debug layer '%s', expected: %s" % (name, " ".join(offered)))
+        self._layers[name] = bool(enabled)
+        self.switch_calls += 1
+        return {
+            "layer": name,
+            "enabled": bool(enabled),
+            "applied": False,
+            "pending": True,
+            "renderer": "none (FakeController)",
+            "offered": offered,
+            "state": self.debug_state(),
+        }
+
     def stats(self) -> Dict[str, Any]:
         return {
             "path": self._path or "",
@@ -2549,6 +2671,50 @@ def channel_reason(flags: Dict[str, Any], name: str, cluster: Any = None) -> str
         if row.get("name") == name:
             return str(row.get("reason") or "")
     return ""
+
+
+def switch_names(reader: str, fallback: Sequence[str]) -> List[str]:
+    """One of dev2's render-switch catalogs, read at call time through the authority.
+
+    CONTRACT.md section 9.2 makes ``render/channels.py`` the owner of the backend, box
+    granularity, vertex-color and debug-layer names, and section 10.73 says a UI that
+    keeps its own copy of a switch list can offer a name nobody draws with.  The reader
+    is called by name so a table can be added without touching this function; the
+    ``fallback`` only serves a tree that cannot import ``render`` at all, and is the
+    owner's default alone -- enough to keep the row describing one legal value.
+    """
+    channels = channel_authority()
+    member = getattr(channels, reader, None) if channels is not None else None
+    if not callable(member):
+        return [str(name) for name in fallback]
+    try:
+        return [str(name) for name in member()]
+    except Exception:
+        return [str(name) for name in fallback]
+
+
+def switch_default(name: str, fallback: str) -> str:
+    """One of dev2's switch defaults (``DEFAULT_VOXEL_GRANULARITY`` and friends)."""
+    channels = channel_authority()
+    value = getattr(channels, name, None) if channels is not None else None
+    return str(value) if value else str(fallback)
+
+
+def granularity_is_offered(name: Any) -> Optional[bool]:
+    """dev2's own predicate for a box granularity, or ``None`` when unreachable.
+
+    Section 4 lists ``is_voxel_granularity`` as the public door to
+    ``VOXEL_GRANULARITY_NAMES``.  Asking it is how the UI and the CLI validate against
+    one list instead of two that can drift (section 10.73).
+    """
+    channels = channel_authority()
+    member = getattr(channels, "is_voxel_granularity", None) if channels is not None else None
+    if not callable(member):
+        return None
+    try:
+        return bool(member(name))
+    except Exception:
+        return None
 
 
 def human_ms(value: float) -> str:
@@ -3067,12 +3233,34 @@ class ControllerBridge(object):
         return result if isinstance(result, dict) else None
 
     # ------------------------------------- render switches (section 5 overlay)
+    def _published_switch(self, *keys: str) -> str:
+        """A switch value read out of the state the controller publishes itself.
+
+        Only for a session that has no readback accessor or attribute for the switch:
+        the accessor above is the answer whenever it exists.  ``HeadlessController``
+        publishes its requests inside ``stats()["state"]``, under the ``requested_*``
+        names section 10.73 gives them, so the fallback reads what is really there.  The
+        ``stats().get("voxel_backend")`` this replaces looked at the top level of a reply
+        that never had that key, so the fallback could only ever answer empty -- the row
+        kept whatever the click had put there and nothing said the session disagreed.
+        """
+        stats = self.stats()
+        state = stats.get("state") if isinstance(stats, dict) else None
+        if not isinstance(state, dict):
+            return ""
+        for key in keys:
+            value = state.get(key)
+            if value:
+                return str(value)
+        return ""
+
     def voxel_backends(self) -> List[str]:
         found = self._call_safe(("voxel_backends",))
         return [str(name) for name in found] if found else []
 
     def voxel_backend(self) -> str:
-        return str(self._call_safe(("voxel_backend",)) or self.stats().get("voxel_backend") or "")
+        return str(self._call_safe(("voxel_backend",))
+                   or self._published_switch("requested_voxel_backend", "voxel_backend"))
 
     def set_voxel_backend(self, name: str) -> Optional[Dict[str, Any]]:
         return self._call(("set_voxel_backend",), str(name))
@@ -3083,7 +3271,8 @@ class ControllerBridge(object):
 
     def voxel_granularity(self) -> str:
         return str(self._call_safe(("voxel_granularity",))
-                   or self.stats().get("voxel_granularity") or "")
+                   or self._published_switch("requested_voxel_granularity",
+                                             "voxel_granularity"))
 
     def set_voxel_granularity(self, name: str) -> Optional[Dict[str, Any]]:
         return self._call(("set_voxel_granularity",), str(name))
@@ -3107,7 +3296,7 @@ class ControllerBridge(object):
 
     def color_mode(self) -> str:
         value = self._call_safe(("color_mode", "vertex_color_mode"))
-        return str(value or self.stats().get("vertex_color_mode") or "")
+        return str(value or self._published_switch("vertex_color_mode"))
 
     def set_color_mode(self, mode: str) -> Optional[Dict[str, Any]]:
         return self._call(("set_color_mode", "set_vertex_color_mode"), str(mode))

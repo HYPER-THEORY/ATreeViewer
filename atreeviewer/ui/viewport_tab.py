@@ -415,12 +415,18 @@ class ViewportTab(QWidget):
             self.controls.set_granularities([], "")
             self.controls.set_layers([], {})
             return
+        # A row is only corrected when the controller says what it holds.  ``OverlayControls._fill``
+        # has no way to express "unknown current" -- it parks an unmatched value on the first item
+        # -- so asking a session with no readback used to rewrite the row to whichever backend the
+        # list happened to start with, which reads as a report and is a guess.  Keeping the shown
+        # value keeps the correction where it is available and absent where it is not.
+        shown = self.controls.values()
         self.controls.set_backends(
             facade_value(facade, ("voxel_backends",)) or [],
-            facade_value(facade, ("voxel_backend",)) or "")
+            facade_value(facade, ("voxel_backend",)) or shown.get("backend") or "")
         self.controls.set_granularities(
             facade_value(facade, ("voxel_granularities",)) or [],
-            facade_value(facade, ("voxel_granularity",)) or "")
+            facade_value(facade, ("voxel_granularity",)) or shown.get("granularity") or "")
         layers = facade_value(facade, ("debug_layers_offered", "debug_layers")) or []
         state = facade_value(facade, ("debug_state", "debug_layers_state",
                                      "debug_layers")) or {}
@@ -434,13 +440,15 @@ class ViewportTab(QWidget):
         self.controls.set_layers(layers, state)
 
     def _sync_switches(self) -> None:
-        """Re-read the controller's switch surface after a change it accepted.
+        """Re-read the controller's switch surface after the tab asked for a change.
 
         The menu and the corner panel have to show what the controller *has*, not
         what was asked for: a debug layer that switched on comes back checked, one it
-        refused comes back unchecked.  Skipping the re-read is how a checkbox ends up
+        refused comes back unchecked, and a dropdown the person already moved is moved
+        back by the same read.  Skipping the re-read is how a checkbox ends up
         contradicting the renderer, which is the symptom CONTRACT.md section 10.2 was
-        written about.
+        written about; running it only on success is how a refused dropdown kept the
+        refused value (section 10.73).
         """
         if self._facade is None:
             return
@@ -461,16 +469,18 @@ class ViewportTab(QWidget):
             self._facade, ("set_voxel_backend",), name)
         if not self._switch_error:
             # The backend decides how the voxels are rasterised, so the picture on screen is
-            # stale the moment the controller accepts the switch.  Every other door on this tab
-            # asks for the redraw it just caused (``select_color_mode``, ``toggle_layer``,
-            # ``set_channel``); this one only re-synced the widgets, so a hardware->compute change
-            # left the old frame up and the pump already idled -- the panel said compute, the
-            # canvas showed hardware until the next unrelated change.
+            # stale once the controller accepts the switch.  Every other door on this tab asks
+            # for the redraw it just caused (``select_color_mode``, ``toggle_layer``,
+            # ``set_channel``); this one only re-synced the widgets, so a hardware->compute
+            # change left the old frame up and the pump already idled -- the panel said compute,
+            # the canvas showed hardware until the next unrelated change.  The request is what
+            # is conditional here, never the re-read below.
             self.mark_dirty()
-            self.controls.set_backends(
-                [item for item in self.controls.values().get("backends") or []
-                 if item != "-"], name)
-            self._sync_switches()
+        # Outside the ``if`` on purpose, and the same for every switch door: the dropdown was
+        # moved by the click before the controller was asked, so a refusal has to be undone by
+        # reading back the state the controller publishes.  Leaving the sync inside the success
+        # branch is what made a refused choice stay on screen as if it had been taken.
+        self._sync_switches()
         return self._switch_error
 
     def _on_granularity_choice(self, index: int) -> None:
@@ -482,6 +492,8 @@ class ViewportTab(QWidget):
         Unlike :meth:`select_backend`, an accepted change has to be *redrawn*: the
         granularity is baked into the buffers the geometry cache builds (contract
         10.67), so the tab marks itself dirty and the pump uploads the other shape.
+        The re-read runs whether or not the controller took it, so a refusal puts the
+        row back to the unit the next frame is actually drawn with.
         """
         name = str(name or "")
         if not name or self._facade is None:
@@ -490,7 +502,7 @@ class ViewportTab(QWidget):
             self._facade, ("set_voxel_granularity",), name)
         if not self._switch_error:
             self.mark_dirty()
-            self._sync_switches()
+        self._sync_switches()
         return self._switch_error
 
     def _on_mode_choice(self, index: int) -> None:
@@ -510,6 +522,9 @@ class ViewportTab(QWidget):
 
         ``chosen_by_user`` is what the Render menu passes.  It marks the mode as the
         person's own, so the attach-time pin does not undo it on the next session swap.
+        The re-read is not part of that condition: a mode the controller refused has to
+        leave the tab reporting the state the controller publishes, not the one that was
+        asked for, which is what ``switch_state`` and the corner rows are read from.
         """
         name = str(name or "")
         if not name or self._facade is None:
@@ -522,7 +537,7 @@ class ViewportTab(QWidget):
             else:
                 self.color_mode_note = ""
             self.mark_dirty()
-            self._sync_switches()
+        self._sync_switches()
         return self._switch_error
 
     def _force_semantic_color_mode(self) -> None:

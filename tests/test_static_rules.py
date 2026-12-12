@@ -879,6 +879,7 @@ class OwnershipBoundaryTest(unittest.TestCase):
             ("DEBUG_LAYERS", tuple(channels["DEBUG_LAYER_NAMES"])),
             ("COLOR_MODES", tuple(channels["COLOR_MODES"])),
             ("VOXEL_BACKENDS", tuple(channels["VOXEL_BACKEND_NAMES"])),
+            ("VOXEL_GRANULARITIES", tuple(channels["VOXEL_GRANULARITY_NAMES"])),
         )
         for name, owner in pairs:
             self.assertEqual(
@@ -886,6 +887,49 @@ class OwnershipBoundaryTest(unittest.TestCase):
                 owner,
                 "cli/protocol.py %s is no longer render/channels.py's universe" % name,
             )
+        # Ruling 10.67 made the box unit a switch the CLI can name and the expander has to
+        # honour, so the two lists are one set spelled twice.  Nothing checked that: a drift
+        # answers "applied" for a unit ``voxel.py`` would raise on (ruling 10.73).
+        voxel = _constants(os.path.join(ROOT, "atreeviewer", "render", "voxel.py"))
+        self.assertEqual(
+            tuple(voxel["VOXEL_UNITS"]),
+            tuple(channels["VOXEL_GRANULARITY_NAMES"]),
+            "render/voxel.py VOXEL_UNITS is no longer render/channels.py's box unit set",
+        )
+        self.assertEqual(
+            str(voxel["UNIT_VOXEL"]),
+            str(channels["DEFAULT_VOXEL_GRANULARITY"]),
+            "render/voxel.py's default unit and channels.py's disagree, so a session can "
+            "advertise a unit its first frame does not draw",
+        )
+
+    def test_the_box_unit_predicate_has_a_consumer(self):
+        """Section 4 promises ``is_voxel_granularity`` as the public door to the unit names.
+
+        A published predicate with no caller is a second authority nobody can see drift, and
+        that was the state of the file: the CLI granularities were tested against a copy of
+        the names.  Ruling 10.73 points the controller at the owner's predicate; this pins
+        that the door stays used rather than re-listed.
+        """
+        source = _source(os.path.join(CLI_DIR, "controller.py"))
+        self.assertIn(
+            "is_voxel_granularity",
+            source,
+            "cli/controller.py validates a box unit against its own list again; ask "
+            "render/channels.py's is_voxel_granularity instead of a second copy",
+        )
+        self.assertIn(
+            "_granularity_is_known",
+            source,
+            "the single door the four render switches share is gone from the controller",
+        )
+        ui_source = _source(os.path.join(ROOT, "atreeviewer", "ui", "facade.py"))
+        self.assertIn(
+            "is_voxel_granularity",
+            ui_source,
+            "ui/facade.py validates a box unit on its own again; the stand-in has to accept "
+            "what render/channels.py accepts, or a UI test watches a row that no CLI would move",
+        )
 
     def test_the_protocol_universals_equal_the_ui_and_core_owners(self):
         docks = _constants(os.path.join(ROOT, "atreeviewer", "ui", "dock_manager.py"))

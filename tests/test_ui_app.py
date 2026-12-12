@@ -1361,6 +1361,194 @@ class TestBridgeUnstatedFields(unittest.TestCase):
         self.assertIsNone(entries[0]["lod_error"], entries)
 
 
+class _SwitchSession(object):
+    """A session that publishes the corner's switch surface and can refuse a verb.
+
+    ``refuse`` names the verbs that answer by raising, which is what
+    ``HeadlessController`` does for a switch its renderer will not take (section
+    10.73).  The read doors keep answering from this object's own state, so a row that
+    rolls back after a refusal rolls back to what the session publishes -- which is the
+    only way the test can tell a re-read apart from a reset to row zero.
+
+    ``readable`` is the other half: a session that lists the options it would accept but
+    says nothing about which one it draws -- no accessor answer and no ``stats()["state"]``
+    entry either, which is the only case where the corner has nothing to read back.
+    """
+
+    def __init__(self, refuse=(), readable=True):
+        self.refuse = set(refuse)
+        self.readable = readable
+        self.state_backend = "hardware"
+        self.state_granularity = "voxel"
+        self.state_color_mode = "raw"
+        self.layers = ["normals", "grid"]
+        self.on = {}
+        self.calls = []
+
+    def _take(self, verb, field, value):
+        self.calls.append((verb, value))
+        if verb in self.refuse:
+            raise RuntimeError("the renderer refused %s: %s" % (verb, value))
+        setattr(self, field, value)
+        return {"applied": True, "pending": False, "renderer": "stub"}
+
+    # ------------------------------------------------------------------ reads
+    def voxel_backends(self):
+        return ["hardware", "compute"]
+
+    def voxel_backend(self):
+        return self.state_backend if self.readable else None
+
+    def voxel_granularities(self):
+        return ["voxel", "voxel_brick"]
+
+    def voxel_granularity(self):
+        return self.state_granularity if self.readable else None
+
+    def color_modes(self):
+        return ["raw", "semantic"]
+
+    def color_mode(self):
+        return self.state_color_mode
+
+    def debug_layers(self):
+        return list(self.layers)
+
+    def debug_state(self):
+        return dict((name, bool(self.on.get(name))) for name in self.layers)
+
+    # ---------------------------------------------------------------- writes
+    def set_voxel_backend(self, name):
+        return self._take("voxel_backend", "state_backend", str(name))
+
+    def set_voxel_granularity(self, name):
+        return self._take("voxel_granularity", "state_granularity", str(name))
+
+    def set_color_mode(self, mode):
+        return self._take("color_mode", "state_color_mode", str(mode))
+
+    def set_debug_layer(self, layer, enabled):
+        layer = str(layer)
+        self.calls.append(("debug_layer", (layer, bool(enabled))))
+        if "debug_layer" in self.refuse:
+            raise RuntimeError("the renderer refused the overlay")
+        self.on[layer] = bool(enabled)
+        return {"applied": True, "pending": False, "renderer": "stub"}
+
+    def stats(self):
+        if not self.readable:
+            # No accessor and no published state table either: the one shape where the
+            # corner has nothing to read the switch off.
+            return {}
+        return {"state": {"requested_voxel_backend": self.state_backend,
+                          "requested_voxel_granularity": self.state_granularity}}
+
+
+class TestSwitchDoorsRollBack(unittest.TestCase):
+    """A switch the session refuses has to leave the corner as it found it.
+
+    Section 10.73: the dropdown is moved by the click *before* the controller is
+    asked, so the ask either sticks or is undone.  Both doors used to keep their
+    ``mark_dirty()`` and their re-read inside the ``if not self._switch_error``
+    branch, so a refusal left the refused value on screen and the next frame was
+    drawn with what the session had said no to.
+    """
+
+    def setUp(self):
+        self.app = _app()
+        self.tab = None
+
+    def tearDown(self):
+        tab = self.tab
+        self.tab = None
+        if tab is not None:
+            if not tab.is_disposed():
+                tab.dispose()
+            tab.hide()
+            tab.setParent(None)
+            tab.deleteLater()
+        _flush_deletes()
+        _pump(2)
+
+    def _attach(self, **session):
+        """The bridge is the door the corner actually uses (section 9.6)."""
+        stub = _SwitchSession(**session)
+        tab = ViewportTab()
+        self.tab = tab
+        tab.set_controller(ControllerBridge(stub))
+        self.assertIsNotNone(tab.controls)
+        _pump(2)
+        return tab, stub
+
+    def _pick(self, combo, value):
+        index = combo.findData(value)
+        self.assertGreaterEqual(index, 0, [combo.itemData(i)
+                                          for i in range(combo.count())])
+        combo.setCurrentIndex(index)
+        _pump(1)
+
+    def test_a_refused_backend_is_moved_back_and_asks_for_no_frame(self):
+        tab, stub = self._attach(refuse=["voxel_backend"])
+        self.assertEqual(tab.controls.backend(), "hardware", tab.switch_state())
+        tab._needs_render = False  # the refusal below is the only thing allowed to dirty it
+        self._pick(tab.controls.backend_combo, "compute")
+        state = tab.switch_state()
+        self.assertEqual([c for c in stub.calls if c[0] == "voxel_backend"],
+                         [("voxel_backend", "compute")], state)
+        self.assertEqual(state["backend"], "hardware", state)
+        self.assertTrue(state["error"], "a refusal has to reach the status line: %s" % state)
+        self.assertFalse(tab._needs_render,
+                         "a switch nobody took must not ask the pump for frames")
+        self.assertEqual(stub.state_backend, "hardware",
+                         "the refusal must not have moved the session either")
+
+    def test_an_accepted_backend_stays_where_the_user_put_it(self):
+        tab, stub = self._attach()
+        tab._needs_render = False
+        self._pick(tab.controls.backend_combo, "compute")
+        state = tab.switch_state()
+        self.assertEqual(state["backend"], "compute", state)
+        self.assertEqual("", state["error"], state)
+        self.assertTrue(tab._needs_render, state)
+        self.assertEqual(stub.state_backend, "compute", state)
+
+    def test_a_refused_granularity_leaves_the_box_unit_alone(self):
+        tab, stub = self._attach(refuse=["voxel_granularity"])
+        self._pick(tab.controls.granularity_combo, "voxel_brick")
+        state = tab.switch_state()
+        self.assertEqual(state["granularity"], "voxel", state)
+        self.assertTrue(state["error"], state)
+        self.assertEqual(stub.state_granularity, "voxel", state)
+
+    def test_a_refused_layer_leaves_the_menu_check_box_as_the_session_has_it(self):
+        tab, stub = self._attach(refuse=["debug_layer"])
+        self.assertTrue(tab.toggle_layer("normals", True))
+        self.assertEqual(tab.controls.layer_state().get("normals"), False,
+                         tab.switch_state())
+        self.assertEqual(stub.on.get("normals"), None, tab.switch_state())
+
+    def test_a_row_the_session_cannot_read_back_is_left_alone_not_snapped(self):
+        """``_fill`` parks an unmatched value on item 0, so a blank read must not reach it.
+
+        The list is still offered -- the session would accept either unit -- so the row
+        cannot be emptied either.  Keeping the shown value is the only reading that says
+        "this is what the corner last had"; rewriting the row to item 0 would have the
+        corner name a unit the session never reported, which is the same class of error
+        as the metrics fallback section 10.73 removes.
+        """
+        tab, stub = self._attach(refuse=["voxel_granularity"], readable=False)
+        self.assertEqual(tab.switch_state()["granularity"], "voxel", tab.switch_state())
+        self._pick(tab.controls.granularity_combo, "voxel_brick")
+        state = tab.switch_state()
+        self.assertTrue(state["error"], state)
+        self.assertEqual(state["granularities"], ["voxel", "voxel_brick"], state)
+        self.assertEqual(state["granularity"], "voxel_brick", state)
+        # The same door on a session that *can* say what it draws puts the row back.
+        stub.readable = True
+        tab.select_granularity("voxel")
+        self.assertEqual(tab.switch_state()["granularity"], "voxel", tab.switch_state())
+
+
 class TestBootstrapTeardown(unittest.TestCase):
 
     def setUp(self):
