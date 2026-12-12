@@ -49,8 +49,8 @@ from atreeviewer.ui import icons  # noqa: E402
 from atreeviewer.ui import status_text  # noqa: E402
 from atreeviewer.ui import theme as theme_module  # noqa: E402
 from atreeviewer.ui.dock_manager import (  # noqa: E402
-    DockManager, LAYOUT_MODES, LAYOUT_VERSION, MIN_COLUMN_W, SETTLE_MS, TabPanel, VIEWPORT_RATIO,
-    ascii_slug,
+    BALANCE_SLACK_PX, DockManager, LAYOUT_MODES, LAYOUT_VERSION, MIN_COLUMN_W, SETTLE_MS,
+    TabPanel, VIEWPORT_RATIO, ascii_slug,
 )
 from atreeviewer.ui.facade import (  # noqa: E402
     FallbackOrbitCamera, FakeController, FakeRenderer, HIERARCHY_BUNDLE_KEYS,
@@ -677,7 +677,7 @@ class TestDockManager(unittest.TestCase):
         keys = self.settings.allKeys()
         self.assertIn("dock/version", keys, keys)
         self.assertEqual(self.settings.value("dock/version"), str(LAYOUT_VERSION))
-        self.assertEqual(LAYOUT_VERSION, 4,
+        self.assertEqual(LAYOUT_VERSION, 5,
                          "bump only with a ruling that moves a shipped default, then re-archive")
         self.docks.clear_persisted()
         self.assertNotIn("dock/version", self.settings.allKeys())
@@ -730,6 +730,36 @@ class TestDockManager(unittest.TestCase):
         self.assertEqual(self.docks._frame_shares([column, column], 1280), [640, 640])
         self.assertEqual(self.docks._frame_shares([frame, column, column], 1280),
                          [426, 426, 426])
+
+    def test_the_frame_share_is_on_screen_when_the_ask_returns(self):
+        """Ruling 10.68: the arrangement lands its ratio inside the call, not on a timer.
+
+        The share is what a caller of ``set_layout_mode`` is promised, so it has to be readable
+        when that call returns.  Reading it later was the defect: one ask moved the pair only part
+        of the way toward the share, so a snapshot taken between the passes recorded whatever
+        intermediate split that machine had reached -- one tree measured the same panel 767, 669
+        and 581 wide on three runs.  Both halves are pinned here: the width agrees with the ask
+        with no event loop pass in between, and the deferred pass does not move it, which is what
+        makes that pass a backstop rather than a fourth chance to shift the answer.
+        """
+        self.docks.add_tab("viewport", "3D viewport", _content("frame"), tab_id="viewport:1")
+        self.docks.add_tab("hierarchy", "Hierarchy outliner", _content("column"),
+                           tab_id="hierarchy:2")
+        _pump()
+        self.docks.set_layout_mode("split_h")
+        frame = self.docks.panel("viewport:1")
+        column = self.docks.panel("hierarchy:2")
+        asked = self.docks._frame_shares([frame, column], self.window.width())
+        landed = [frame.width(), column.width()]
+        self.assertTrue(all(abs(one - ask) <= BALANCE_SLACK_PX
+                            for one, ask in zip(landed, asked)),
+                        "asked %r, read back %r with no event loop pass in between"
+                        % (asked, landed))
+        self.assertGreater(frame.width(), column.width(), landed)
+        self.assertGreaterEqual(column.width(), MIN_COLUMN_W, landed)
+        _settle(SETTLE_MS + 40, 4)
+        self.assertEqual([frame.width(), column.width()], landed,
+                         "the split moved after the arrangement had already been asked for")
 
     def test_floating_and_area_moves(self):
         self._add(("A", "B"))
@@ -7056,9 +7086,10 @@ class TestWindowWiring(unittest.TestCase):
         self.assertEqual(bar.tabText(bar.currentIndex()), "Hierarchy Outliner",
                          "a fresh load showed the texture table, not the tree")
         self.window.resize(1280, 800)
-        # Wall clock, not a pump: the share the frame asks for is only read once Qt has laid the
-        # docks out, which is what ``SETTLE_MS`` exists for.  Without that pass this fixture (it
-        # loads into a window that is not on screen yet) stays on the equal split.
+        # Wall clock, not a pump: the arrangement was balanced against the window the tabs
+        # arrived in, and this fixture resizes it afterwards, so the shares are only true of
+        # 1280 once the backstop pass has re-asked them against the size the window has now.
+        # (Ruling 10.68 put the first ask inside the call; this wait is about the resize.)
         _settle(SETTLE_MS + 40, 6)
         self.assertLess(docks.panel(tabs["viewport"]).geometry().right(),
                         docks.panel(tabs["hierarchy"]).geometry().left(),
@@ -7067,9 +7098,10 @@ class TestWindowWiring(unittest.TestCase):
         outline = self.window.hierarchy_tab()
         self.assertGreaterEqual(outline.view.width(), row_minimum(4),
                                 "the outliner is too narrow to read at the default layout")
-        # And the frame gets VIEWPORT_RATIO times the column (ruling: default width ratio).
-        # Qt treats what it is given as a weight, so the width only travels toward the ask; the
-        # request is what is pinned exactly, and the surface only that it left the equal split.
+        # And the frame gets VIEWPORT_RATIO times the column (ruling 10.55), which the pair is
+        # measured to after the backstop re-asked it here.  The request is what is pinned exactly;
+        # the widgets are pinned to be wider than the column and off the equal split, because a
+        # window resized out from under its arrangement is Qt's redistribution to reckon with.
         frame = docks.panel(tabs["viewport"])
         column = docks.panel(tabs["hierarchy"])
         wanted = docks._frame_shares([frame, column], self.window.width())

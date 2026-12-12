@@ -2955,6 +2955,9 @@ pinned 639 px would be measuring the harness.  **The split moved after this ruli
 records where it went: a person asked for the frame wider still, so `_frame_shares` now asks for
 `VIEWPORT_RATIO = 1.7` times the column and the square numbers above are the history of the rule
 rather than its measure.  The floor, the two clamps and the three passes are untouched.
+**Both of the two loose claims above are dead**: 10.68 activated the layout inside the ask, so the
+result is now pinned to the request within a handle, and "an offscreen window never fully converges"
+was the symptom of asking on timers, not a property of Qt.
 
 **The stored arrangement has a version now.**  `LAYOUT_VERSION = 2`, 3 since the split 10.55
 records, 4 since `dock/visible` stopped meaning "which panel is painted" and started meaning
@@ -5167,3 +5170,84 @@ lattice under a brick picture, which is deliberate.  The brick columns are read 
 call as `positions`, so a file that stores a `block_max` overshooting its mask will draw a box that overshoots
 its cells, and the tightness above is a measurement of two assets rather than a guarantee the reader enforces.
 `02_hierarchy_outliner` and `09_material_editor` still fail their archives, and this ruling does not own why.
+
+## 10.68 The split is asked for and read back in one call, so a panel stops depending on when it was measured
+
+**What was reported, and what it was not.**  10.67 closed with two archives it could not explain: the material
+editor grab came back 767, 669 and 581 wide from three runs of one tree, against an archive 767 wide, and a
+detached worktree at `346fa5d` -- this change absent -- did the same thing.  So the drift was not a merge
+conflict, not the asset, and not the machine being busy; it was the code.  `cache/flap_probe.py` (scratch,
+untracked, like 10.67's probes) says where: `MainWindow.add_tab("material")` returned with the pair sitting at
+**637/637** -- the equal split -- and 600 ms of event loop later the same pair read 803/471.  The arrangement
+reached its ratio at a time nothing named, so anything that measured in between -- a snapshot, a menu toggle, a
+pixel archive -- was reading a promise the product had made and not yet kept.
+
+**The ask is bracketed by an activation.**  `resizeDocks` redistributes against the geometry that is currently
+*activated*, and a split made a moment earlier is not activated until something asks for it, which is why an ask
+issued beside the splits was aimed at the pre-split geometry.  `_balance` now activates, asks, activates, and
+reads the extents back; it repeats while the read back is further than `BALANCE_SLACK_PX = 3` from the ask, at
+most `BALANCE_PASSES = 4` times, and returns the moment they agree.  On the 1280-wide window `_frame_shares`
+asks `[806, 474]` and the docks come back `[803, 471]` -- the three pixels are the handle and the redistributed
+shortfall -- and that is the geometry *inside the call that asked*, not 600 ms after it.  A pass that agrees is
+a no-op, which is the only reason the trailing replay below is safe to run more than once.
+
+**A nested pair divides its own span.**  Timing alone made the window worse, and the measurement is why this
+half exists.  In `split_h` the right area holds a horizontal chain of two panels, and `_balance` asked them for
+equal shares of `self._window.width()` -- 640 each inside a column of 471.  Once the ask was actually landing
+instead of traveling toward it, that overreached claim took the frame from 803 down to **49 px**.  Nothing had
+changed about Qt: the old code had simply never finished doing what it was told, so the bug had always been
+there and had always been read as a wide-enough tolerance.  `_group_side` now hands `sizes` the extents the
+group has, falling back to the window only when nothing has been measured yet.
+
+**A resize used to take the arrangement with it.**  Qt scales docks in proportion to the widths it happens to
+have, so the acceptance tool's own step 01 -- 1280x800 out to the empty-resize pair and back -- left the pair
+at **637/637** on `346fa5d`.  That is the second half of why the gate could not agree with itself: whether a
+backstop pass happened to land after that resize was a matter of timing.  `DockManager` now filters the host
+window's `Resize`, debounces it by `SETTLE_MS`, and replays the recorded asks with `_rebalance`, which walks
+`_balance_targets` **backwards** because the heads are balanced last during a build: the frame takes its share
+of the window first, and a nested group divides only the column that leaves.  1280 -> 900 -> 1280 now returns
+803/471.
+
+**One replay rather than one pass per pair.**  Every `_balance` records its target and restarts a single shared
+timer, so a deferred pass can only produce the ordered arrangement.  This matters: with a per-pair deferred
+pass, a nested replay could land before its outer pair had taken the window's share, and the run-to-run drift
+survived the two fixes above.  It did not survive this one.
+
+**Evidence.**  `cache/seq_probe.py` (scratch) walked the acceptance sequence -- show, load tier D, three
+window resizes, all four modes, ensure the material tab, raise it, ensure the canvas.  On `346fa5d` the resize
+round trip ended 637/637 and `split_h` laid out 397/436/435; this tree ends the round trip at 803/471 and lays
+`split_h` out 516/436/316, with the editor back on the column's 471 the moment it is raised.  Repeated in
+separate processes, every step is the same number.  The gate: three runs with six busy loops plus one idle run
+wrote identical grabs -- editor 565x1239, outliner 828x1174, viewport 1411x1239 -- 60 shots, 0 failed, 0 checks
+failed; two more loaded runs of the *comparison* came back 5 compared, 0 drifted, exit 0.  `LAYOUT_VERSION`
+went 4 -> 5 because `persist()` runs at the end of `apply_layout_mode`, so every state written before this
+recorded the equal split the arrangement had not left yet, and `restore()` drops rather than applies a geometry
+the product no longer opens with.
+
+**The baselines this moved.**  Four of the five archives were cut against the old behavior and were
+re-recorded, from a visible-desktop session -- the manifest of the run reads `platform_name windows`,
+`visible_desktop true`, one screen at `device_pixel_ratio 1.75` -- which is the condition 10.23 asks of
+an archive; an `--allow-offscreen` run still signs nothing off.  The numbers are:
+`02_hierarchy_outliner` 830 -> 828, `02_viewport_after_load` 1409 -> 1411, `03_selection_single_viewport`
+1409 -> 1411 -- two pixels each, which is the handle the pair now keeps instead of eating into the frame -- and
+`09_material_editor` 767 -> 565, which is 202 px of an archive that had been cut mid convergence, in the
+`split_h` arrangement step 09 runs in.  `01_empty_viewport` compares at 0.000 and its pixels did not move, so it
+was restored from HEAD rather than kept from `--update-baseline`.  10.67's closing sentence -- the two archives
+whose failure it did not own -- is owned here.
+
+**The gate.**  `test_ui_docks.TestDockManager.test_the_frame_share_is_on_screen_when_the_ask_returns` pins both
+halves: the read back is within `BALANCE_SLACK_PX` of the ask with no event loop pass in between, and the
+trailing replay does not move it.  It has teeth -- with `_activate_layout` reduced to a no-op the same fixture
+reads `[1042, 237]` against the ask `[806, 474]`.  `test_the_default_arrangement_puts_the_tree_beside_the_viewport`
+keeps its wall clock wait, but the comment now says what it is for: the fixture resizes *after* the load built
+the arrangement, so the shares have to be re-asked against the new size.  `test_persist_stamps_the_layout_version`
+carries the bump.
+
+**Not claimed.**  A three-dock row is not the two-dock promise.  `_frame_shares` is still asked of the *heads*
+pair, so a third dock in the row is Qt's redistribution to place; 516/436/316 at 1280 puts one member under
+`MIN_COLUMN_W`, which is a floor on a *column* (10.44) and not on every member of one, and the step 02 checks
+that own that claim run in the default arrangement.  A person who drags a splitter and then resizes the window
+gets the shares back: the arrangement's promise outranks the drag, which is the same choice 10.44 made about a
+restored geometry.  A drag alone survives, because only a window resize schedules the replay.  And the replay is
+debounced, not coalesced into the resize: mid-drag geometry is still Qt's proportional guess, by design, because
+the alternative is a split that moves twice for every pixel the user drags.

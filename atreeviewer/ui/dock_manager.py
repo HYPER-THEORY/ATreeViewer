@@ -80,7 +80,11 @@ _KEY_VERSION = "dock/version"
 #: Version 4 is the reader side of the same rule: ``dock/visible`` stopped meaning "which panel is
 #: painted" and started meaning "which panel the user asked for", and a store written against the
 #: first reading would hide every background tab of a tabbed group on the next launch.
-LAYOUT_VERSION = 4
+#: Version 5 is the width a state was written at: :meth:`DockManager._balance` now lands the
+#: shares inside the call, and ``persist`` runs at the end of that call, so a state saved before
+#: this recorded the equal split the arrangement had not left yet.  Dropping it is what lets the
+#: shipped ratio be seen at all.
+LAYOUT_VERSION = 5
 
 #: Least room the panel column keeps regardless of viewport ratio (``_frame_shares``).  The
 #: outliner's row zones need 178px unfolded at depth 0 and 274px at depth 8, and its toolbar
@@ -90,10 +94,21 @@ MIN_COLUMN_W = 360
 #: Default width ratio of the 3D Viewport to the Hierarchy Outliner panel column.
 VIEWPORT_RATIO = 1.7
 
-#: How long :meth:`DockManager._balance` waits for its last pass.  Qt activates a changed dock
-#: arrangement after the pass that asked for it, so a zero timer can still read the pre-layout
-#: geometry; this is the pass that reads what the window really ended up with.
+#: How long :meth:`DockManager._balance` waits for its backstop pass, and how long
+#: :meth:`DockManager.eventFilter` waits at the end of a resize before it re-asks the shares.  An
+#: ask issued against a window whose geometry is not live yet (hidden, mid show, mid restore) has
+#: nothing to redistribute, so one more pass runs after the arrangement has been on screen; it
+#: asks for the same shares, which is a no-op once :meth:`_apply_balance` has landed them.
 SETTLE_MS = 40
+
+#: Room :meth:`DockManager._balance` reads as the ask having landed.  The handle between two
+#: docks and the rounding a redistributed shortfall leaves behind cost three pixels at a 1280
+#: wide window, so the geometry that comes back is never the ask to the pixel.
+BALANCE_SLACK_PX = 3
+
+#: How many asks one arrangement may spend chasing that read back.  A pass that agrees is
+#: stopped on, so this only bounds the case where a dock's minimum width outranks the share.
+BALANCE_PASSES = 4
 
 _SLUG_RE = re.compile(r"[^A-Za-z0-9_]+")
 
@@ -199,9 +214,19 @@ class DockManager(QObject):
         self._on_closing = None
         #: One line per close that could not be completed, never swallowed silently.
         self._close_errors: List[str] = []
+        #: The share asks the current arrangement made, outermost last.  Replay is what keeps a
+        #: window resize from leaving the docks on Qt's proportional guess (ruling 10.68).
+        self._balance_targets: List[tuple] = []
+        #: One trailing-edge replay for both triggers: an arrangement that was just built and a
+        #: window that was just resized get the same ordered ask, at most once.
+        self._settle_balance = QTimer(self)
+        self._settle_balance.setSingleShot(True)
+        self._settle_balance.setInterval(SETTLE_MS)
+        self._settle_balance.timeout.connect(self._rebalance)
         main_window.setDockNestingEnabled(True)
         # No central widget means the dock areas own the full client rect.
         main_window.setCentralWidget(None)
+        main_window.installEventFilter(self)
 
     # ---- introspection ----------------------------------------------------
     @property
@@ -477,6 +502,9 @@ class DockManager(QObject):
         """Rebuild the dock arrangement for ``mode``."""
         self._mode = mode or self._mode
         panels = self.panels()
+        # The record describes the arrangement being built, so the old one is dropped before the
+        # docks are detached; a replay of a stale pair would fight the rebuild.
+        self._balance_targets = []
         if panels:
             # Detach first: tabify/split state is sticky, and re-adding in the
             # requested order is the only reliable way to switch modes.
@@ -557,36 +585,125 @@ class DockManager(QObject):
         for column in (left, right):
             self._balance(column, Qt.Vertical)
 
+    def _activate_layout(self) -> None:
+        """Make the dock layout read the arrangement that was just built.
+
+        ``resizeDocks`` redistributes against the geometry that is currently *activated*, and a
+        split made a moment earlier is not activated until something asks for it, so an ask
+        issued beside a fresh split is aimed at the pre-split geometry.  Activating is what lets
+        the same call that asked also read the answer.
+        """
+        try:
+            layout = self._window.layout()
+            if layout is not None:
+                layout.activate()
+        except Exception:  # pragma: no cover - deleted host window
+            pass
+
+    def _group_side(self, panels: List[TabPanel],
+                    orientation: Qt.Orientation) -> int:
+        """The room this group has, which is the number its shares divide.
+
+        The window width is the wrong number for a pair nested inside another split: asking the
+        two docks of a 471 px column for equal shares of 1280 takes the frame down to a strip.
+        Once the layout is activated the group's own extents add up to what it was allocated,
+        handle and all; with nothing measured yet the window is the only candidate.
+        """
+        try:
+            extents = [(panel.width() if orientation == Qt.Horizontal else panel.height())
+                       for panel in panels]
+        except Exception:  # pragma: no cover - deleted dock
+            extents = []
+        span = sum(max(0, int(one)) for one in extents)
+        if span > 0:
+            return span
+        return (self._window.width() if orientation == Qt.Horizontal
+                else self._window.height())
+
+    def _apply_balance(self, panels: List[TabPanel], orientation: Qt.Orientation,
+                       sizes: Optional[Callable] = None) -> None:
+        """Ask for the group's shares until the read back agrees with the ask.
+
+        Each pass activates first, so the side it divides and the geometry it compares against are
+        both the live ones.  A pass that agrees returns, which is what makes a repeated call --
+        from the deferred pass or from a resize -- a no-op instead of another nudge.
+        """
+        if not self._window_alive():
+            return
+        try:
+            live = [panel for panel in panels if panel is not None]
+        except Exception:  # pragma: no cover - deleted dock
+            return
+        if len(live) < 2:
+            return
+        for _ in range(BALANCE_PASSES):
+            self._activate_layout()
+            side = self._group_side(live, orientation)
+            wanted = list(sizes(live, side)) if callable(sizes) else []
+            if len(wanted) != len(live):
+                wanted = [max(120, int(side / len(live)))] * len(live)
+            try:
+                self._window.resizeDocks(live, wanted, orientation)
+                self._activate_layout()
+                if not self._window_alive():
+                    return
+                got = [(panel.width() if orientation == Qt.Horizontal
+                        else panel.height()) for panel in live]
+            except Exception:  # pragma: no cover - deleted dock or odd signature
+                return
+            if all(abs(one - ask) <= BALANCE_SLACK_PX
+                   for one, ask in zip(got, wanted)):
+                return
+
     def _balance(self, panels: List[TabPanel], orientation: Qt.Orientation,
                  sizes: Optional[Callable] = None) -> None:
-        """Ask for shares, with ``sizes(panels, side)`` overriding the equal split.
+        """Ask for shares and land them before returning, then remember the ask.
 
-        ``resizeDocks`` is applied against the *current* layout, so calling it in
-        the same pass as the splits lands on the pre-split geometry.  It is run
-        once immediately, once from a zero timer and once more after
-        :data:`SETTLE_MS`, which is how it reaches the geometry the arrangement
-        actually ends up with -- which is why ``sizes`` is a callable rather than a
-        list: the geometry it describes is only true in the pass that reads it.
+        :meth:`_apply_balance` is run here rather than only on timers, because an arrangement
+        that reaches its ratio at an unspecified later moment is an arrangement whose width
+        depends on when it was looked at -- the same panel measured 767, 669 and 581 wide across
+        runs of one tree.  One replay is still scheduled, on the shared trailing edge
+        :data:`SETTLE_MS`: an arrangement built against a window that is not on screen yet has no
+        geometry to divide, and the record is what lets that later pass put the whole arrangement
+        back in one order rather than nudging one pair at a time.  The record also lets
+        :meth:`_rebalance` answer a resize, the other way the split goes stale.
         """
         if len(panels) < 2:
             return
+        target = (list(panels), orientation, sizes)
+        if target not in self._balance_targets:
+            self._balance_targets.append(target)
+        self._apply_balance(panels, orientation, sizes)
+        self._settle_balance.start()
 
-        def apply_sizes() -> None:
-            if not self._window_alive():
-                return
-            side = (self._window.width() if orientation == Qt.Horizontal
-                    else self._window.height())
-            wanted = list(sizes(panels, side)) if callable(sizes) else []
-            if len(wanted) != len(panels):
-                wanted = [max(120, int(side / len(panels)))] * len(panels)
-            try:
-                self._window.resizeDocks(panels, wanted, orientation)
-            except Exception:  # pragma: no cover - deleted dock or odd signature
-                pass
+    def _rebalance(self) -> None:
+        """Put every recorded set of shares back, outermost group first.
 
-        apply_sizes()
-        QTimer.singleShot(0, apply_sizes)
-        QTimer.singleShot(SETTLE_MS, apply_sizes)
+        Qt redistributes a resized dock pair in proportion to the widths it happens to have, so
+        a window taken 1280 -> 900 -> 1280 comes back an equal split rather than the arrangement
+        it was built with.  The heads are balanced last during a build, which makes them the
+        outermost ask, so the record is replayed backwards: the frame takes its share of the
+        window first and a nested group divides the column it is left with.
+        """
+        if not self._window_alive():
+            return
+        for panels, orientation, sizes in reversed(self._balance_targets):
+            self._apply_balance(panels, orientation, sizes)
+
+    def eventFilter(self, obj, event):  # noqa: N802 - Qt naming
+        """Re-ask the shares at the trailing edge of a window resize.
+
+        Qt redistributes a resized dock pair in proportion to the widths it happens to have, so a
+        window taken 1280 -> 900 -> 1280 comes back an equal split rather than the arrangement it
+        was built with.  The replay is debounced by :data:`SETTLE_MS`, so dragging an edge costs
+        one re-ask rather than one per pixel, and only the host window's own resize counts.
+        """
+        try:
+            if obj is self._window and event.type() == QEvent.Resize:
+                self._settle_balance.start()
+        except Exception:  # pragma: no cover - deleted host window
+            return False
+        return False
 
     def _frame_shares(self, panels: List[TabPanel], side: int) -> List[int]:
         """The frame width is ``VIEWPORT_RATIO`` times the panel column width.

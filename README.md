@@ -447,7 +447,10 @@ pixel archive: `tools/pixel_baseline/01_empty_viewport.png` and `02_viewport_aft
 hold the superseded 10.35 band bytes, and 10.23 will not let an offscreen session sign a baseline
 off (it captures at dpr 1.0 against the archive's 1.75), so both shots owe one real-desktop run of
 `tools/visual_acceptance.py --update-baseline --baseline-subset 01_empty_viewport,02_viewport_after_load`
-before they gate anything again.
+before they gate anything again.  That debt has since been paid: both archives were re-recorded from a
+visible-desktop run (ruling 10.23's condition, not the `--allow-offscreen` one), and the gate now
+compares all five subset shots at 0.000 mean absolute difference (contract 10.68 records the four
+that moved when the dock split started landing inside the call that asked for it).
 
 `stats` also carries the geometry cache block that requirement 4.2 is asserted on:
 `geometry_uploads`, `geometry_cache_hits`, `geometry_cache_stale`,
