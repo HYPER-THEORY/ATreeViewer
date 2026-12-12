@@ -2459,10 +2459,21 @@ class ViewportTab(QWidget):
         return menu
 
     def context_menu(self, at: Any) -> QMenu:
-        """Build and show the canvas menu at a global point."""
+        """Build and show the canvas menu at a global point, then let it go.
+
+        The menu is parented to the tab -- :meth:`build_context_menu` has to hand back something a
+        caller can still read -- so a popup that is shown and never released stays a child of the
+        tab for the rest of the session, and every right click added another one with its own
+        actions and submenu.  ``exec`` returns when the popup is gone, so that is the moment to
+        schedule the deletion; the returned menu is still whole for a caller that only wants to
+        read what was offered.
+        """
         menu = self.build_context_menu()
-        if not menu.isEmpty():
-            menu.exec(at)
+        try:
+            if not menu.isEmpty():
+                menu.exec(at)
+        finally:
+            menu.deleteLater()
         return menu
 
     # ----------------------------------------------------------------- layout

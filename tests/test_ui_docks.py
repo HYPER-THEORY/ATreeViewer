@@ -166,6 +166,32 @@ def _content(name: str) -> QWidget:
     return label
 
 
+def _unconverged(docks: DockManager) -> List[tuple]:
+    """Recorded groups whose arrangement is not the one their room allows.
+
+    Two independent checks, because comparing the read back against the ask the pass made is not a
+    check at all when the ask comes from the code under test: a group that divided a cardinal
+    nobody had -- ``ask=[390,665]`` in a 900 px window, ruling 10.68's unfinished follow-up -- agrees
+    with itself and stays unsettled on screen.  So a cardinal past the window the group sits in is
+    reported, and only then is the read back compared with an ask that is at least bounded.
+    """
+    bad = []
+    window = docks._window
+    for panels, orientation, sizes in docks._balance_targets:
+        live = docks._competing(panels, orientation)
+        side = docks._group_side(live, orientation)
+        got = docks._extents(live, orientation)
+        canvas = int(window.width() if orientation == Qt.Horizontal else window.height())
+        if canvas > 0 and side > canvas + BALANCE_SLACK_PX:
+            bad.append(([p.tab_id for p in live], "cardinal", side, got))
+            continue
+        ask = docks._wanted_shares(live, side, orientation, sizes)
+        if not (len(ask) == len(got) and all(
+                abs(one - want) <= BALANCE_SLACK_PX for one, want in zip(got, ask))):
+            bad.append(([p.tab_id for p in live], "ask", ask, got))
+    return bad
+
+
 def _texture(name: str) -> str:
     """A real file on disk, because the editor validates map paths."""
     os.makedirs(_TMP_DIR, exist_ok=True)
@@ -615,6 +641,12 @@ class TestDockManager(unittest.TestCase):
         set is also what :attr:`DockManager._hidden` feeds the View menu ticks and every rebuild,
         so a panel that came back merely unraised would tick as shown while being hidden by hand a
         moment later.
+
+        The reading session is a second manager on a second window, built the way the shell builds
+        one: register every tab, then read.  Hand-resetting ``_order`` and ``_hidden`` on the
+        manager that wrote the archive tested a bookkeeping exercise -- no startup ever reaches that
+        state, because ``add_tab`` rebuilds both lists before ``restore`` is called, and that is
+        precisely when the archive used to be overwritten.
         """
         self._add()
         self.docks.reorder(0, 2)
@@ -622,17 +654,247 @@ class TestDockManager(unittest.TestCase):
         _pump()
         self.assertEqual(self.docks.tab_ids(), ["B", "C", "A"])
         self.docks.persist()
-        # What a fresh session looks like before it has read anything: creation order, nothing
-        # the user asked to keep out.
-        self.docks._order = ["A", "B", "C"]
-        self.docks._hidden = []
-        self.assertTrue(self.docks.restore())
-        self.assertEqual(self.docks.tab_ids(), ["B", "C", "A"],
+        fresh = self._second_session(("A", "B", "C"))
+        # Checked at the moment the reading session finishes registering, not after the read: by
+        # then a clobber has already replaced the archive and the restore is faithfully applying the
+        # wrong thing, which reads as a passing round trip.
+        self.assertEqual(list(self.settings.value("dock/order") or []), ["B", "C", "A"],
+                         "registration overwrote the stored tab order before it was read")
+        self.assertEqual(list(self.settings.value("dock/visible") or []), ["B", "A"],
+                         "registration un-hid the stored panel before it was read")
+        self.assertTrue(fresh.restore())
+        self.assertEqual(fresh.tab_ids(), ["B", "C", "A"],
                          "the stored tab order was ignored")
-        self.assertFalse(self.docks.panel("C").isVisible(),
+        self.assertFalse(fresh.panel("C").isVisible(),
                          "a panel the last session hid came back on screen")
-        self.assertIn("C", self.docks._hidden,
+        self.assertIn("C", fresh._hidden,
                       "the hidden set was not restored, so the View menu ticks it as shown")
+
+    def _second_session(self, tab_ids, width=1280):
+        """A fresh window and manager that registered ``tab_ids`` and has not read anything yet.
+
+        This is the state a startup is in between ``add_tab`` and ``restore``: creation order,
+        nothing hidden, and an archive from the last session still unopened.  Returning it without
+        calling ``restore`` lets a test assert what that window wrote to the store on its way in.
+        """
+        window = QMainWindow()
+        window.resize(width, 800)
+        window.show()
+        _pump()
+        self.addCleanup(_destroy, window)
+        # The writing session is finished: its window is still alive in this process, and a settle
+        # callback of its own would persist its arrangement over whatever the reading session does,
+        # which is exactly the thing these gates have to see.
+        self.docks.set_persist_enabled(False)
+        fresh = DockManager(window, settings=self.settings)
+        for name in tab_ids:
+            fresh.add_tab("kind", name, _content(name), tab_id=name)
+        _pump()
+        # Wall clock, not a pump: whatever a startup writes on its way in, it writes from a settle
+        # callback as much as from ``add_tab`` itself, and a gate that only catches the synchronous
+        # half reads green on the build it is meant to catch.
+        _settle(SETTLE_MS + 60, 6)
+        return fresh
+
+    def test_startup_does_not_rewrite_the_archive_before_reading_it(self):
+        """Registration is not a preference, and the store cannot be both read and pre-filled.
+
+        Every write in this file's failing shape came from the same ordering: ``add_tab`` flushed
+        the arrangement it was building, before anything had read the arrangement the last session
+        left.  The archive therefore held "all three panels shown, geometry of a window nobody
+        looked at" by the time :meth:`DockManager.restore` ran, so the panel the user put away was
+        revived, the archived geometry never applied, and the :data:`LAYOUT_VERSION` comparison
+        below read a version this very session had just stamped.
+
+        The gate is the whole store, not one key: a hidden panel is a ``dock/visible`` entry *and*
+        a ``dock/state`` blob, and either one arriving early undoes the other.
+        """
+        self._add()
+        self.docks.set_tab_visible("C", False)
+        _pump()
+        self.docks.persist()
+        archived = (bytes(self.settings.value("dock/state") or b""),
+                    list(self.settings.value("dock/visible") or []),
+                    str(self.settings.value("dock/version")))
+        self.assertEqual(archived[1], ["A", "B"], archived[1])
+        fresh = self._second_session(("A", "B", "C"))
+        self.assertEqual(
+            (bytes(self.settings.value("dock/state") or b""),
+             list(self.settings.value("dock/visible") or []),
+             str(self.settings.value("dock/version"))),
+            archived, "the startup wrote before it read")
+        self.assertTrue(fresh.restore())
+        self.assertIn("C", fresh._hidden, "a panel the user hid was revived by startup")
+        self.assertFalse(fresh.panel("C").isVisible(), self._rects(fresh))
+
+    def _rects(self, docks):
+        return [(p.tab_id, p.geometry().getRect()) for p in docks.panels()]
+
+    def test_a_panel_put_away_stops_taking_room_in_the_split_it_left(self):
+        """The cardinal a group divides has to be the room that group actually has.
+
+        Summing every member's width -- the shape this had -- counts a dock the user put away, and
+        such a dock keeps the geometry it held at the moment it left the layout.  The ask is then
+        built from a total the window cannot show, :meth:`QMainWindow.resizeDocks` answers by
+        shaving every member, the read back never matches, and no number of passes settles it: a
+        900 px window was handed a 1055 px cardinal.  Both halves are needed -- the visible
+        members' extents *and* the window as an upper bound -- because a group nested in another
+        split owns less than the window, while a stale hidden member owns more.
+        """
+        self._add()
+        self.docks.apply_layout_mode("split_h")
+        _pump(12)
+        self.docks.set_tab_visible("C", False)
+        _pump(12)
+        stale = self.docks.panel("C").width()
+        self.assertGreater(stale, 0, "the put-away dock shed its geometry, the probe needs it")
+        self.window.resize(900, 800)
+        _pump(14)
+        self.docks._rebalance()
+        _pump(12)
+        self.assertEqual(_unconverged(self.docks), [], self._rects(self.docks))
+        for panel in self.docks.panels():
+            if panel.tab_id != "C":
+                self.assertLessEqual(panel.width(), self.window.width(), self._rects(self.docks))
+        self.assertLessEqual(self.docks.panel("A").width() + self.docks.panel("B").width(),
+                             self.window.width() + 2 * BALANCE_SLACK_PX, self._rects(self.docks))
+
+    def test_a_group_with_one_dock_left_competing_is_not_asked_to_divide(self):
+        """One member has no shares to be given, and a replay record it sits in is wasted work.
+
+        A group is remembered so a resize can be answered, but the answer is only defined while at
+        least two of its docks hold room.  The record kept every member it was handed -- hidden and
+        destroyed ones included -- and each replay pushed the ask at a group that could not move,
+        which :meth:`_apply_balance` survived only because it wraps the whole thing in a broad
+        except.  A dock whose C++ side is gone is the same waste with a ``RuntimeError`` inside.
+        """
+        self._add()
+        self.docks.apply_layout_mode("split_h")
+        _pump(12)
+        self.assertTrue(self.docks._balance_targets, "no replay record was made")
+        self.docks.set_tab_visible("B", False)
+        self.docks.set_tab_visible("C", False)
+        _pump(12)
+        self.docks._rebalance()
+        _pump(12)
+        self.assertEqual([sorted(p.tab_id for p in t[0]) for t in self.docks._balance_targets],
+                         [], "a one-dock group is still being asked to split")
+        self.docks.set_tab_visible("B", True)
+        _pump(12)
+        self.assertTrue(self.docks.close_tab("A"))
+        self.assertTrue(self.docks.close_tab("B"))
+        _pump(12)
+        self.assertFalse(self.docks._rebalance(),
+                         "a replay against closed docks reported moving something")
+        self.assertEqual(self.docks._balance_targets, [], self.docks._balance_targets)
+
+    def test_a_share_ask_that_raises_is_answered_without_reaching_the_timer(self):
+        """The callback belongs inside the guard.
+
+        :meth:`_rebalance` is a :data:`QTimer` slot, so an exception that escapes it surfaces as a
+        Qt-level error printed beside a silently unfinished layout.  The share callback was called
+        outside the block that catches this, on the reasoning that the shipped callback never
+        raises -- which is the same as not testing the boundary.
+        """
+        self._add()
+        self.docks.apply_layout_mode("split_h")
+        _pump(12)
+
+        def blow_up(panels, side):
+            raise RuntimeError("no shares here")
+
+        self.docks._balance_targets = [([p for p in self.docks.panels()], Qt.Horizontal, blow_up)]
+        self.docks._geometry_stale = False
+        self.assertFalse(self.docks._rebalance(), "a raising callback reported the shares restored")
+        _pump(12)
+
+    def test_a_rebalanced_split_is_written_back(self):
+        """A balance that lived only until the window closed was not a settled arrangement.
+
+        The replay record exists to answer a resize, and the answer changes the geometry on screen;
+        writing nothing left the archive holding the widths of the window that used to exist, so
+        the next session opened on a split nobody was looking at.  This runs on the second session
+        of an archive, which is the state where writing is allowed at all.
+        """
+        self._add()
+        self.docks.apply_layout_mode("split_h")
+        _pump(12)
+        self.docks.persist()
+        fresh = self._second_session(("A", "B", "C"))
+        self.assertTrue(fresh.restore())
+        _pump(12)
+        stored = bytes(self.settings.value("dock/state") or b"")
+        self.assertTrue(stored, "the restored session has nothing to compare against")
+        pair = [fresh.panel("A"), fresh.panel("B"), fresh.panel("C")]
+        fresh._window.resize(1000, 800)
+        _pump(14)
+        _settle(200)
+        widths = [p.width() for p in pair]
+        self.assertLess(sum(widths), 1280,
+                        "the smaller window never reached the docks: %s" % (widths,))
+        self.assertEqual(_unconverged(fresh), [], self._rects(fresh))
+        self.assertNotEqual(bytes(self.settings.value("dock/state") or b""), stored,
+                            "the rebalanced geometry never reached the store")
+
+    def test_two_sessions_on_one_archive_agree_on_hidden_set_and_geometry(self):
+        """What a preference is worth is that the next window has it too.
+
+        The archive is one file shared by two runs of the product, so the gate has to be measured
+        across a boundary rather than inside one manager: session one chooses a split and puts a
+        panel away, session two opens on the same settings and must show the same widths with the
+        same panel missing.  Both halves are asserted against the same ini because they were broken
+        by the same ordering, and a startup that writes before it reads makes the geometry it then
+        applies its own.
+        """
+        self._add()
+        self.docks.apply_layout_mode("split_h")
+        _pump(12)
+        self.docks.set_tab_visible("C", False)
+        _pump(8)
+        pair = [self.docks.panel("A"), self.docks.panel("B")]
+        self.window.resizeDocks(pair, [520, 700], Qt.Horizontal)
+        _pump(12)
+        self.docks.persist()
+        widths = [p.width() for p in pair]
+        self.assertTrue(all(w > 0 for w in widths), self._rects(self.docks))
+        fresh = self._second_session(("A", "B", "C"))
+        self.assertTrue(fresh.restore())
+        _pump(12)
+        self.assertEqual([p.tab_id for p in fresh.panels() if p.tab_id not in fresh._hidden],
+                         ["A", "B"], "the hidden set came back different")
+        self.assertFalse(fresh.panel("C").isVisible(), self._rects(fresh))
+        revived = [fresh.panel("A").width(), fresh.panel("B").width()]
+        for got, want in zip(revived, widths):
+            self.assertLessEqual(abs(got - want), BALANCE_SLACK_PX,
+                                 "archived widths {0} came back {1}: {2}".format(
+                                     widths, revived, self._rects(fresh)))
+
+    def test_an_old_archive_enters_the_migration_gate_on_a_real_startup(self):
+        """The version check has to survive the order a startup actually runs in.
+
+        Bumping :data:`LAYOUT_VERSION` is a ruling that a shipped default moved, and the gate is
+        the only thing that stops a pre-bump geometry from being applied under the new default.
+        It sat in :meth:`restore` doing nothing for the one sequence it exists for: ``add_tab`` had
+        already stamped the current version into the store, so the comparison saw a match and the
+        stale state was applied as though it were meant for this build.
+        """
+        self._add()
+        self.docks.set_layout_mode("grid")
+        self.docks.persist()
+        self.settings.setValue("dock/version", str(LAYOUT_VERSION - 1))
+        self.settings.sync()
+        state_before = bytes(self.settings.value("dock/state") or b"")
+        self.assertTrue(state_before, "nothing to migrate")
+        fresh = self._second_session(("A", "B", "C"))
+        self.assertEqual(str(self.settings.value("dock/version")), str(LAYOUT_VERSION - 1),
+                         "the stamping startup re-wrote the version before reading it")
+        self.assertFalse(fresh.restore(), "a pre-bump geometry was accepted")
+        self.assertNotIn("dock/state", self.settings.allKeys(),
+                         "the stale state was left behind to be read again next time")
+        self.assertEqual(fresh.layout_mode(), "grid",
+                         "the mode the user chose was thrown away with the geometry")
+        laid_out = [r for r in self._rects(fresh) if r[1][0] >= 0]
+        self.assertGreater(len(laid_out), 1, self._rects(fresh))
 
     def test_raising_a_hidden_panel_takes_it_out_of_the_hidden_set(self):
         """The third route that changes visibility has to keep the same bookkeeping as the other two.
@@ -4573,6 +4835,44 @@ class TestViewportTab(unittest.TestCase):
         _pump()
         self.assertGreaterEqual(self.tab.renderer().resize_count, before + 1)
 
+    def test_a_right_click_leaves_no_menu_behind(self):
+        """The canvas menu is built per click, so a click is also a thing to unbuild.
+
+        :meth:`ViewportTab.build_context_menu` parents the popup to the tab -- it has to hand back
+        something a caller can still read -- and :meth:`ViewportTab.context_menu` showed it and
+        stopped there, so every right click left another ``QMenu`` child with its own actions and its
+        export submenu attached to the tab for the rest of the session.  That is a leak whose only
+        symptom is a window that gets heavier the longer it is used, which no assertion about menu
+        *contents* can see: the count has to be measured around the clicks.  And the release must not
+        arrive before the caller reads what was offered, so the same probe reads the menu back.
+        """
+        from PySide6.QtCore import QCoreApplication, QEvent, QTimer
+        app = _app()
+
+        def dismiss():
+            for top in app.topLevelWidgets():
+                if isinstance(top, QMenu) and top.isVisible():
+                    top.close()
+
+        def flush():
+            """Run the deferred deletes, which ``processEvents`` alone does not promise."""
+            _pump(8)
+            QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+            _pump(4)
+
+        flush()
+        before = len(self.tab.findChildren(QMenu))
+        self.assertLessEqual(before, 1,
+                             "a menu was already attached before the first click: %d" % before)
+        for _ in range(6):
+            QTimer.singleShot(0, dismiss)
+            menu = self.tab.context_menu(self.tab.mapToGlobal(self.tab.rect().center()))
+            self.assertTrue(menu.actions(), "the returned menu had nothing to read")
+        flush()
+        after = len(self.tab.findChildren(QMenu))
+        self.assertEqual(after, before,
+                         "right clicks attached %d menus that outlived their popup" % (after - before))
+
     def test_placeholder_when_no_canvas(self):
         tab = ViewportTab(controller=self.controller)
         tab.resize(400, 300)
@@ -7227,6 +7527,43 @@ class TestWindowWiring(unittest.TestCase):
         self.assertEqual(bar.tabText(bar.currentIndex()), "Material Editor")
         self.assertIn(tabs["hierarchy"], docks.tab_ids())
 
+    def test_the_shares_are_honoured_in_a_narrow_window(self):
+        """Ruling 10.68's replay, at a width the default ratio does not fit into.
+
+        The promise the arrangement makes is about the shape of the pair, so it has to survive the
+        window being taken 1280 -> 900 -> 1280.  It did not: the ask was built from a cardinal that
+        counted panels nobody was looking at, and the column was asked for :data:`MIN_COLUMN_W` px
+        when the outliner's own toolbar refuses to fold below 436, so every pass re-asked a number
+        Qt answered by shaving both members and the pair stayed at ``[471,584]`` forever.  The gate
+        is the read back agreeing with the ask at each width -- and the ask being the room the group
+        has, not a ceiling this file invents for it.
+        """
+        docks = self.window.docks
+        tabs = self.window._tabs
+        frame = docks.panel(tabs["viewport"])
+        column = docks.panel(tabs["hierarchy"])
+        self.window.resize(900, 800)
+        _settle(SETTLE_MS + 60, 8)
+        self.assertEqual(_unconverged(docks), [], self._widths(docks))
+        self.assertLessEqual(frame.width() + column.width(), 900 + 2 * BALANCE_SLACK_PX,
+                             self._widths(docks))
+        self.assertGreater(frame.width(), column.width(), self._widths(docks))
+        self.window.resize(1280, 800)
+        _settle(SETTLE_MS + 60, 8)
+        self.assertEqual(_unconverged(docks), [], self._widths(docks))
+        side = docks._group_side([frame, column], Qt.Horizontal)
+        self.assertLessEqual(side, 1280, self._widths(docks))
+        asked = docks._wanted_shares([frame, column], side, Qt.Horizontal, docks._frame_shares)
+        for panel, want in zip((frame, column), asked):
+            self.assertLessEqual(abs(panel.width() - want), BALANCE_SLACK_PX,
+                                 "asked {0}, got {1}: {2}".format(
+                                     asked, self._widths(docks), side))
+        self.assertGreater(column.width(), MIN_COLUMN_W - 1, self._widths(docks))
+
+    @staticmethod
+    def _widths(docks) -> List[tuple]:
+        return [(p.tab_id, p.width(), p.isVisible()) for p in docks.panels()]
+
     @staticmethod
     def _drop(window) -> None:
         window.dispose()
@@ -7273,6 +7610,47 @@ class TestWindowWiring(unittest.TestCase):
         self.assertEqual(len(right), 2, [p.tab_id for p in right])
         self.assertEqual(second.dockWidgetArea(second.docks.panel(second._tabs["viewport"])),
                          Qt.LeftDockWidgetArea)
+
+    def test_a_panel_the_user_put_away_stays_away_after_a_restart(self):
+        """The archive is a preference, and two startup routes voted against it.
+
+        :meth:`DockManager.add_tab` flushed the arrangement it was building, so by the time
+        :meth:`DockManager.restore` read the store it held "everything a fresh window shows" and the
+        hide was gone before anything could apply it; and the raise at the end of startup treated a
+        panel the person put away like a tab they merely switched off, because
+        :meth:`DockManager.raise_tab` *is* a visibility route -- it un-hid the outliner and wrote
+        that back as the new preference.  The raise stays for the case it was asked for: a session
+        that left the tree merely unraised still opens on it.  Both halves are pinned, because
+        either one alone re-creates the complaint.
+        """
+        docks = self.window.docks
+        tab_id = self.window._tabs["hierarchy"]
+        docks.set_tab_visible(tab_id, False)
+        _pump(6)
+        docks.persist()
+        self.assertNotIn(tab_id, list(self.settings.value("dock/visible") or []),
+                         "the hide was never written, so this restart proves nothing")
+        second = MainWindow(controller=FakeController(21), settings=self.settings,
+                            restore_layout=True)
+        self.addCleanup(self._drop, second)
+        second.set_renderer(FakeRenderer())
+        second.resize(1280, 800)
+        second.show()
+        _load(second, "C:/data/Tree_Yoshino_Cherry_01_D.atree")
+        _settle(60, 8)
+        self.assertTrue(second.docks.is_hidden(tab_id),
+                        "startup revived a panel the user put away")
+        self.assertFalse(second.docks.panel(tab_id).isVisible(),
+                         [p.tab_id for p in second.docks.panels()
+                          if p.isVisibleTo(second)])
+        self.assertNotIn(tab_id, list(self.settings.value("dock/visible") or []),
+                         "the revived panel was re-solidified as shown")
+        # Asking for it is still the way back, and it is a preference change like any other.
+        self.assertTrue(second.focus_outline())
+        _pump(6)
+        self.assertTrue(second.docks.panel(tab_id).isVisibleTo(second))
+        self.assertFalse(second.docks.is_hidden(tab_id))
+        self.assertIn(tab_id, list(self.settings.value("dock/visible") or []))
 
     def test_the_title_bar_button_puts_the_outliner_away_without_losing_it(self):
         """Hiding is a window gesture, so the tree keeps its folds, its text and its cursor.
