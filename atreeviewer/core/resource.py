@@ -504,6 +504,15 @@ class AtreeResource(object):
             raise AtreeFormatError("cluster %d brick vertex offsets are not increasing" % cluster)
 
         lod_error = float(rec["lod_error"])
+        # ``lod_error`` is the voxel edge: it scales both the centers below and the box
+        # side the renderer expands from them. A zero or negative value collapses the
+        # whole cluster onto one point, and a cluster that no longer occupies the volume
+        # its bricks describe is a decode error rather than an empty look.
+        if not lod_error > 0.0:
+            raise AtreeFormatError(
+                "voxel cluster %d has lod_error %g, which is not a positive voxel edge"
+                % (cluster, lod_error)
+            )
         positions = np.empty((offsets.shape[0], 3), dtype=np.float32)
         positions[:] = (
             origin[brick_index].astype(np.float32) + offsets.astype(np.float32) + 0.5

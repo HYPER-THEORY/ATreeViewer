@@ -804,6 +804,68 @@ class VoxelMaterialSplitTest(unittest.TestCase):
                 "different direction, not a different resolution of one"
                 % (channel, float(np.percentile(delta, 95))),
             )
+
+    @gpu
+    def test_an_srgb_target_quantizes_both_backends_on_one_ladder(self):
+        """The compute cells may not put their 8 bit step on the linear grid.
+
+        ``rgba_pack`` stores the authored display colour and ``fs_resolve`` linearizes it
+        against the attachment it really draws into, which is the one arrangement where the
+        cell's step lands on the same ladder as the hardware backend's attachment write.
+        Finalizing before the pack instead quantizes on the linear grid, and re-encoded that
+        reaches only 183 of the 256 display levels with nothing between pure black and level
+        13: a voxel backend that crushes its own shadows while the hardware one keeps them.
+
+        The shared renderer of this module is ``rgba8unorm``, a linear target, where the two
+        orders agree byte for byte and the whole defect is invisible. So this case builds its
+        own sRGB target rather than reusing ``shoot``, and it compares the two backends to
+        each other with the authored byte as the witness that neither answer is vacuous.
+        """
+        raster = offscreen.make_renderer(
+            WIDTH, HEIGHT, sample_format="rgba8unorm-srgb",
+            device=device_util.get_device()[1],
+        )
+        self.addCleanup(raster.dispose)
+        ident = np.eye(4, dtype=np.float32)
+        geo = raster.geometry_cache.upload(
+            _fake.brick_voxel_geometry(cluster=57, lod_error=0.1), ident)
+        item = RenderItem(geo=geo, node=3, cluster=57)
+        camera = camera_util.fit_view(
+            geo.bounds, float(WIDTH) / float(HEIGHT))[:3]
+        # Display level 5: one step the linear grid does not have. 0.02 linearizes to
+        # 0.00155, which packs to byte 0, so a cell built from the finalized value can
+        # only ever repaint it as black.
+        dark = (0.02, 0.02, 0.02, 1.0)
+        frames = {}
+        for backend in ("hardware", "compute"):
+            raster.set_background_enabled(False)
+            raster.set_channel("base_color")
+            raster.set_camera(*camera)
+            raster.set_materials(_fake.material_table(colors=[dark], alpha_clip=0.0))
+            raster.set_voxel_backend(backend)
+            raster.set_items([item])
+            frames[backend] = offscreen.render_to_array(raster)
+        raster.set_voxel_backend("hardware")
+        overlap = coverage(frames["hardware"]) & coverage(frames["compute"])
+        self.assertGreater(int(overlap.sum()), 500,
+                           "the two backends barely painted the same pixels: %d"
+                           % int(overlap.sum()))
+        levels = {name: sorted({int(v) for v in frame[overlap, :3].reshape(-1)})
+                  for name, frame in frames.items()}
+        self.assertGreater(
+            max(levels["hardware"]), 0,
+            "the hardware path painted black, so nothing here proves a level "
+            "survived: %s" % levels,
+        )
+        self.assertEqual(
+            levels["compute"], levels["hardware"],
+            "the compute backend reached display levels the hardware one did not, "
+            "which is a second ladder rather than a second rasterizer: %s" % levels,
+        )
+        print("  srgb cell ladder: hardware=%s compute=%s over %d px"
+              % (levels["hardware"], levels["compute"], int(overlap.sum())))
+
+
 def _unit_normals(rgb):
     """Decode the ``n * 0.5 + 0.5`` of a normal channel to unit rows.
 

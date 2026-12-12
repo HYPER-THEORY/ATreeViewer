@@ -329,7 +329,13 @@ class HierarchyIndex(object):
     def _fill_voxel_space(self, space, owner_node, leaf_nodes, internal_nodes):
         # type: (np.ndarray, np.ndarray, np.ndarray, np.ndarray) -> None
         indices = self.voxel_cluster_indices
-        if self.node_count == 0 or indices.size == 0:
+        if self.node_count == 0:
+            return
+        # An empty index array is only ignorable when no node claims a range from it.
+        # Returning here for a claim would leave the cluster space unset while
+        # ``_voxel_flat`` and ``node_voxel_clusters`` both name the span as corrupt.
+        counts_all = self.nodes["voxel_index_count"]
+        if indices.size == 0 and not bool(np.any(counts_all.astype(np.int64) > 0)):
             return
         for group, value in ((leaf_nodes, 0), (internal_nodes, 1)):
             if group.size == 0:
@@ -406,7 +412,16 @@ class HierarchyIndex(object):
         count = int(self.nodes["voxel_index_count"][node])
         if count <= 0:
             return []
-        end = min(offset + count, int(self.voxel_cluster_indices.size))
+        size = int(self.voxel_cluster_indices.size)
+        end = offset + count
+        # ``HierarchyProjection._voxel_flat`` refuses the same out of range span, and
+        # clamping it here would report a node's representation list as if the asset
+        # had only ever held the levels that survived the clip.
+        if offset < 0 or end > size:
+            raise AtreeFormatError(
+                "node %d voxel range [%d, %d) is outside the voxel cluster index"
+                " array (%d entries)" % (node, offset, end, size)
+            )
         return [int(c) for c in self.voxel_cluster_indices[offset:end]]
 
     def representations(self, node):

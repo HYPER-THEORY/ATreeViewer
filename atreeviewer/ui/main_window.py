@@ -119,6 +119,9 @@ class MainWindow(QMainWindow):
         #: Last neutral "nothing to draw yet" line pushed to the status bar, so the
         #: empty session is reported once per change and never as a failure.
         self._viewport_note = ""
+        #: Fidelity notes already put in the log. The renderer's lists persist across
+        #: frames, so each line is reported the first time it is seen and not again.
+        self._frame_notes_seen: set = set()
         #: Background loading report: path, mode, phase, timings, worker, error.
         self._load_state: Dict[str, Any] = {}
         #: Loads refused because one was already in flight (section 5 reentry).
@@ -530,7 +533,9 @@ class MainWindow(QMainWindow):
             error = tab.select_backend(name)
             self.report_status(error or ("voxel backend: %s" % name))
         elif key == "color":
-            error = tab.select_color_mode(name)
+            # Marked as the person's own choice, which is what stops the next attach from
+            # pinning the sub-mode back to the viewer default.
+            error = tab.select_color_mode(name, chosen_by_user=True)
             self.report_status(error or ("vertex color: %s" % name))
         else:
             wanted = not bool(tab.controls.layer_state().get(name, False))
@@ -664,6 +669,7 @@ class MainWindow(QMainWindow):
         # Capability lists can appear with the first real frame (the controller
         # builds its renderer lazily), so the menu follows the tab's signal.
         tab.capabilities_changed.connect(self._on_capabilities_changed)
+        tab.fidelity_notes_changed.connect(self._on_fidelity_notes)
         if self._injected_renderer is not None:
             tab.set_renderer(self._injected_renderer)
         self._viewport = tab
@@ -986,6 +992,9 @@ class MainWindow(QMainWindow):
         # ... and the empty session note goes with it: a loaded asset has its own
         # state to report.
         self._viewport_note = ""
+        # ... and so do the notes of the previous asset's frames: they describe a
+        # renderer that may not even be the one drawing this file.
+        self._frame_notes_seen = set()
         self._ensure_default_tabs()
         self._refresh_after_load(summary)
         self.loaded.emit(self._loaded_path)
@@ -1142,14 +1151,75 @@ class MainWindow(QMainWindow):
         nodes = stats.get("nodes") if isinstance(stats, dict) else None
         if nodes is None:
             getter = getattr(self._controller, "node_ids", None)
-            nodes = len(getter()) if callable(getter) else 0
+            # ``None`` stays ``None``: a session with no readable node list is not a session
+            # with zero nodes, and the status line prints the difference.
+            nodes = len(getter()) if callable(getter) else None
         name = os.path.basename(self._loaded_path) if self._loaded_path else ""
         idle = self._viewport.idle_note() if self._viewport is not None else ""
+        fidelity = self._frame_note_summary()
+        if idle and fidelity:
+            note = "%s; %s" % (idle, fidelity)
+        else:
+            note = idle or fidelity
         message = status_text.session_line(
             name=name, nodes=nodes, tabs=len(self.docks.tab_ids()),
-            layout=self.docks.layout_mode(), note=idle)
+            layout=self.docks.layout_mode(), note=note)
         self.statusBar().showMessage(message)
+        self._surface_frame_notes()
         self._surface_viewport_error()
+
+    def _frame_note_lines(self) -> List[str]:
+        """The render layer's substitution notes for the frame on screen."""
+        if self._viewport is None or not hasattr(self._viewport, "frame_notes"):
+            return []
+        try:
+            lines = self._viewport.frame_notes()
+        except Exception:
+            return []
+        return [str(line) for line in lines or ()]
+
+    def _frame_note_summary(self) -> str:
+        """The permanent line's tail: how many substitutions this frame was drawn from.
+
+        A number rather than the text because the text is longer than the status bar and
+        belongs in the log; the count has to stay visible, though, or a frame that quietly
+        fell back to a placeholder reads as a clean one.
+        """
+        lines = self._frame_note_lines()
+        return status_text.fidelity_summary(len(lines))
+
+    def _surface_frame_notes(self) -> None:
+        """Put each new fidelity note in the log, once."""
+        self._publish_frame_notes(self._frame_note_lines())
+
+    def _publish_frame_notes(self, lines: List[str]) -> None:
+        """Put each new fidelity note in the log, once.
+
+        Same dedup discipline as :meth:`_surface_viewport_error`: the notes persist across
+        frames, so reprinting them every tick would bury the lines that are actual news.
+        """
+        status = self.statusBar()
+        if hasattr(status, "setToolTip"):
+            status.setToolTip("\n".join(lines))
+        fresh = False
+        for line in lines:
+            if line in self._frame_notes_seen:
+                continue
+            self._frame_notes_seen.add(line)
+            self.report_status("render note: %s" % line, 8000)
+            fresh = True
+        if fresh:
+            # The permanent line carries the count, so it is wrong until it is rewritten.
+            self._update_status()
+
+    def _on_fidelity_notes(self, lines: Any) -> None:
+        """React to the frame the viewport just drew, rather than to the next click.
+
+        A substitution leaves a picture on screen, so nothing else in this window notices:
+        no failure, no selection change, no repaint request.  The note signal is the only
+        moment the count in the status bar can be kept honest.
+        """
+        self._publish_frame_notes([str(line) for line in lines or ()])
 
     def _surface_viewport_error(self) -> str:
         """Put the viewport's frame failure in the status bar, once per change.

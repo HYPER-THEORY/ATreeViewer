@@ -1807,6 +1807,13 @@ class PixelEvidenceTest(unittest.TestCase):
         metrics = self.controller.describe()["metrics"]
         self.assertTrue(metrics["adapter"], "the adapter name must reach describe()")
         self.assertIn(metrics["gpu_backend"], ("Vulkan", "D3D12", "Metal", "OpenGL"))
+        selection = metrics.get("adapter_selection")
+        self.assertIsInstance(selection, dict, metrics)
+        self.assertTrue(
+            selection.get("path"),
+            "the CLI dropped the record of how the adapter was reached, so a fallback "
+            "GPU and a preferred one print identically",
+        )
         self.assertGreater(metrics["frames"], 0)
         self.assertEqual(self.controller.backends()["renderer"], "wgpu")
         self.assertEqual(self.controller.resource_backend, "core")

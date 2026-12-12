@@ -434,6 +434,46 @@ class EmptySessionFrameTest(_EmptySessionCase):
             "the foreground hash of an empty draw list must be the hash of nothing",
         )
 
+    def test_the_reply_carries_the_renderers_own_substitution_list(self):
+        """The notes already existed inside the renderer; the reply is where a reader looks.
+
+        A frame assembled from a placeholder is the one thing this viewer may not display
+        silently, so the lanes a real renderer reports have to arrive in the reply with the
+        same contents -- not a copy taken at a different moment, and not an empty block that
+        reads as "nothing fell back" when the renderer never answered at all.
+        """
+        frame = self.session["frame"]
+        notes = frame["renderer_notes"]
+        self.assertIsInstance(notes, dict, frame["renderer_notes"])
+        self.assertEqual(
+            sorted(notes),
+            ["frame", "material", "overlay", "runtime", "voxel_compute"],
+            "the reply lost a lane the renderer reports",
+        )
+        for lane, lines in sorted(notes.items()):
+            self.assertIsInstance(lines, list, lane)
+            for line in lines:
+                self.assertTrue(line.isascii(), line)
+                self.assertNotIn("\n", line, line)
+                self.assertEqual(line, " ".join(line.split()), line)
+        live = self.session["controller"].renderer.fidelity_notes()
+        self.assertEqual(sorted(live), sorted(notes), live)
+        for lane in live:
+            self.assertEqual(live[lane], notes[lane], lane)
+
+    def test_a_foreground_histogram_states_its_own_cap(self):
+        """Eight rows is a view of the levels, not the levels, and the reply says which.
+
+        ``foreground_levels`` is the count the frame really has; the histogram is the top
+        eight of them. Without the pair a reader of a full histogram cannot tell a scene
+        with eight colours from one with eight hundred.
+        """
+        pixels = self.session["frame"]["pixels"]
+        self.assertEqual(pixels["foreground_levels"], 0, pixels["foreground_histogram"])
+        self.assertEqual(pixels["foreground_histogram_cap"], 8, pixels)
+        self.assertLessEqual(len(pixels["foreground_histogram"]),
+                             pixels["foreground_histogram_cap"], pixels)
+
     def test_the_first_frame_is_what_created_the_renderer(self):
         """Laziness, measured around the call rather than asserted from a comment."""
         self.assertIsNone(self.session["renderer_before_frame"], "the session built a renderer up front")
@@ -501,6 +541,103 @@ class EmptySessionFrameTest(_EmptySessionCase):
                 harness.GRADIENT_LSB_TOLERANCE,
                 "the repeated frame moved pixels.%s off the contract gradient" % key,
             )
+
+
+class _NoteBearingCache(object):
+    """A geometry cache whose every upload reports notes, so the trim has something to cut.
+
+    The count is the subject: the bound itself is under it and the bound plus three is over,
+    and the reply has to distinguish those two states instead of just getting shorter.
+    """
+
+    def __init__(self, count: int) -> None:
+        self.count = count
+        self.uploads = 0
+
+    def upload(self, geometry, transform):
+        self.uploads += 1
+        return _GpuGeometry(self.count)
+
+
+class _GpuGeometry(object):
+    def __init__(self, count: int) -> None:
+        self.notes = ["the cluster was rewritten %d times" % i for i in range(count)]
+        self.vertex_count = 8
+        self.index_count = 36
+
+
+class _UntimedRenderer(object):
+    """A renderer that draws, times nothing, and reports no substitution lanes.
+
+    Contract 9.5 is the whole subject: a value nobody measured may not arrive as ``0.0``, and
+    a reporter that does not exist may not arrive as an empty answer either.  ``None`` is the
+    only reply that says "this renderer cannot tell you", and both of those cases have to stay
+    distinguishable from the honest zero a measured frame produces.
+    """
+
+    def __init__(self, note_count: int = 0) -> None:
+        self.geometry_cache = _NoteBearingCache(note_count)
+        self.drawn: list = []
+        self.camera = None
+
+    def set_camera(self, view, proj, eye):
+        self.camera = (view, proj, eye)
+
+    def resize(self, width, height):
+        self.size = (int(width), int(height))
+
+    def set_items(self, items):
+        self.drawn.append(list(items))
+
+    def render(self):
+        return None
+
+
+class FrameReplyDisclosureTest(unittest.TestCase):
+    """What a frame says about itself when a stage answered nothing, or answered too much."""
+
+    def _render_with(self, note_count: int) -> dict:
+        controller = controller_module.HeadlessController()
+        self.addCleanup(self._dispose, controller)
+        renderer = _UntimedRenderer(note_count)
+        controller.renderer = renderer
+        # The notes a frame reports come out of the uploads, and an empty session uploads
+        # nothing, so the draw list is stated rather than loaded: this is the shape of a
+        # frame that drew one cluster whose upload had something to say.
+        controller.render_items = lambda: [{
+            "geometry": object(), "transform": None, "node": 0, "cluster": 7,
+        }]
+        reply = controller.render(8, 8, pixel_evidence=False)
+        self.assertEqual(renderer.geometry_cache.uploads, 1, reply)
+        return reply
+
+    @staticmethod
+    def _dispose(controller) -> None:
+        dispose = getattr(controller, "dispose", None)
+        if callable(dispose):
+            dispose()
+
+    def test_an_unmeasured_gpu_stage_stays_unmeasured_in_the_reply(self):
+        reply = self._render_with(0)
+        self.assertIsNone(reply["gpu_ms"], reply)
+        # The wall clock the session measured itself is still a number, so the reply is not
+        # simply all-None: only the stage nobody timed is missing.
+        self.assertIsInstance(reply["ms"], float)
+        self.assertGreater(reply["ms"], 0.0, reply["ms"])
+
+    def test_a_renderer_that_reports_nothing_is_absent_not_empty(self):
+        reply = self._render_with(0)
+        self.assertIsNone(reply["renderer_notes"], reply)
+
+    def test_a_trimmed_note_list_says_how_much_it_trimmed(self):
+        kept = controller_module.GEOMETRY_NOTES_IN_REPLY
+        under = self._render_with(kept)["geometry_notes"]
+        self.assertEqual(len(under), kept, under)
+        self.assertNotIn("not shown in this reply", " ".join(under), under)
+        over = self._render_with(kept + 3)["geometry_notes"]
+        self.assertEqual(len(over), kept + 1, over)
+        self.assertEqual(over[-1],
+                         "3 further geometry note(s) not shown in this reply", over)
 
 
 class EmptySessionWireTest(unittest.TestCase):

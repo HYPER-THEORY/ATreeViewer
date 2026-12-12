@@ -105,6 +105,11 @@ class ViewportTab(QWidget):
     #: Emitted when the controller's switch surface changed, which is how a menu
     #: learns that a capability only appeared after the first real frame.
     capabilities_changed = Signal(dict)
+    #: Emitted when the set of fidelity notes the last frame was drawn from changed.
+    #: A substitution is not a failure, so it can never arrive through
+    #: :attr:`render_failed`; without this the window would only learn about it the next
+    #: time something else refreshed the status bar.
+    fidelity_notes_changed = Signal(list)
 
     def __init__(self, parent: Optional[QWidget] = None, controller: Any = None,
                  camera: Any = None, renderer: Any = None) -> None:
@@ -203,6 +208,12 @@ class ViewportTab(QWidget):
         # Normalized view of the last frame reply: milliseconds plus whatever
         # pixel readback evidence the renderer handed back with it.
         self._last_frame: Dict[str, Any] = {}
+        #: Note lines already announced through :attr:`fidelity_notes_changed`.
+        self._reported_notes: List[str] = []
+        #: The vertex color sub-mode the person picked in the Render menu, "" when nobody did.
+        self._user_color_mode = ""
+        #: What the attach-time semantic pin did to this session's reported sub-mode.
+        self.color_mode_note = ""
         self._last_pixels: Dict[str, Any] = {}
         # What the last capture_png call did: the file, its size and which door wrote
         # it, so a report can say the image came from the GPU rather than from a widget.
@@ -441,7 +452,7 @@ class ViewportTab(QWidget):
         # crash.  The corner panel no longer builds that widget.
         return
 
-    def select_color_mode(self, name: str) -> str:
+    def select_color_mode(self, name: str, chosen_by_user: bool = False) -> str:
         """raw / semantic sub mode; the controller owns the accepted names.
 
         The UI does not offer this switch any more (see
@@ -449,6 +460,9 @@ class ViewportTab(QWidget):
         ``set_color_mode`` verb and any script that still names a mode keeps
         working, and so this tab can push its own ``semantic`` default through
         the same path a user click used to use.
+
+        ``chosen_by_user`` is what the Render menu passes.  It marks the mode as the
+        person's own, so the attach-time pin does not undo it on the next session swap.
         """
         name = str(name or "")
         if not name or self._facade is None:
@@ -456,6 +470,10 @@ class ViewportTab(QWidget):
         self._switch_error = _send_command(
             self._facade, ("set_color_mode", "set_vertex_color_mode"), name)
         if not self._switch_error:
+            if chosen_by_user:
+                self._user_color_mode = name
+            else:
+                self.color_mode_note = ""
             self.mark_dirty()
             self._sync_switches()
         return self._switch_error
@@ -471,14 +489,34 @@ class ViewportTab(QWidget):
         is left untouched, and one that refuses (a stub without the setter)
         keeps the tab usable: :attr:`_switch_error` records the reason but no
         exception escapes into :meth:`set_controller`.
+
+        Two things the pin must not do.  It must not overrule a mode the person chose in
+        the Render menu -- a re-attach of the same session is not a new decision -- and it
+        must not happen silently, because ``raw`` is the controller's documented default
+        (CONTRACT.md section 4), so the viewer is replacing the session's answer with its
+        own reading of the alpha lane.  Both are recorded in :attr:`color_mode_note`, which
+        :meth:`frame_notes` folds into the note list the status bar counts.
         """
         if self._facade is None:
             return
         current = facade_value(self._facade,
                                ("color_mode", "vertex_color_mode")) or ""
-        if str(current).strip().lower() == "semantic":
+        current = str(current).strip().lower()
+        if current == "semantic":
+            return
+        if self._user_color_mode and current == str(self._user_color_mode).strip().lower():
+            # The person named this mode; a re-attach is not a reason to undo it.
             return
         self.select_color_mode("semantic")
+        if not self._switch_error and current:
+            self.color_mode_note = (
+                "vertex color: the session reported '%s', the viewer draws 'semantic' "
+                "(alpha read as the builder's anisotropy) - Render menu > vertex color "
+                "changes it" % current)
+        elif not self._switch_error:
+            self.color_mode_note = (
+                "vertex color: drawn 'semantic' (alpha read as the builder's anisotropy) "
+                "- Render menu > vertex color changes it")
 
     def _on_layer_toggle(self, layer: str, enabled: bool) -> None:
         self.toggle_layer(layer, enabled)
@@ -1392,6 +1430,14 @@ class ViewportTab(QWidget):
         self._canvas_error = ""
         self._frame_count += 1
         self._last_ms = ms
+        # The note set is what a frame was substituted from, and it changes when a
+        # material loads, a range moves past the near plane or the overlay fills up --
+        # none of which the window otherwise refreshes for.  One emit per change, so a
+        # steady scene does not reprint the same line every tick.
+        lines = self.frame_notes()
+        if lines != self._reported_notes:
+            self._reported_notes = lines
+            self.fidelity_notes_changed.emit(list(lines))
         self._items_dirty = False
         self._needs_render = False
         self._consume_camera_dirty()
@@ -1689,6 +1735,38 @@ class ViewportTab(QWidget):
     def last_frame(self) -> Dict[str, Any]:
         """The normalized reply of the last frame (``{}`` before the first)."""
         return dict(self._last_frame)
+
+    def frame_notes(self) -> List[str]:
+        """The renderer's fidelity notes for the last frame, one line each.
+
+        A note is how the render layer says "this frame is a substitution": a draw given
+        row 0 of a table, a voxel range the compute pass declined to clip, a texture bound
+        at a fraction of its stored size, an overlay list cut at its ceiling.  Each of them
+        still leaves a picture, so none of them is an error and none of them reaches
+        :meth:`frame_error` -- which is exactly why they need their own way to the user.
+        Prefixed with the part that wrote it, because "3 materials" from the table and "3
+        ranges" from the raster mean different things.
+        """
+        reply = self._last_frame if isinstance(self._last_frame, dict) else {}
+        grouped = reply.get("renderer_notes")
+        lines: List[str] = []
+        if isinstance(grouped, dict):
+            for source in sorted(grouped):
+                notes = grouped.get(source)
+                if not isinstance(notes, (list, tuple)):
+                    continue
+                for note in notes:
+                    lines.append("%s: %s" % (source, status_text.one_line(note)))
+        elif isinstance(grouped, (list, tuple)):
+            lines.extend(status_text.one_line(note) for note in grouped)
+        for note in reply.get("geometry_notes") or ():
+            text = status_text.one_line(note)
+            if text and text not in lines:
+                lines.append("geometry: %s" % text)
+        pinned = status_text.one_line(self.color_mode_note)
+        if pinned and pinned not in lines:
+            lines.append(pinned)
+        return lines
 
     def last_pixels(self) -> Dict[str, Any]:
         """Pixel evidence for the last frame, ``{}`` when nothing can report any.

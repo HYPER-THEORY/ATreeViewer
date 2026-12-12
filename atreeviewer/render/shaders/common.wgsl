@@ -143,6 +143,17 @@ fn mat_alpha_clip(mat: Material) -> f32 {
     return mat.standard.x;
 }
 
+/// Painted by a diagnostic channel when the stream it reports is absent or unusable.
+/// No unit direction encodes to this colour: bytes within one LSB of it would need
+/// ``abs(n) >= 0.992`` on all three lanes, and three such lanes cannot be a unit
+/// vector -- the closest is 54 levels away, which ``tests/test_render_channels.py``
+/// sweeps instead of trusting. The semantic vertex colour mode cannot reach it either
+/// because it dims the rgb lanes below 1.0. A raw vertex colour that literally stored
+/// (1, 0, 1) would, so the colour names the channel's own answer rather than a rule
+/// about the asset: it says "the asset did not answer", not "the asset answered with
+/// the flattest thing the viewer could invent".
+const MISSING_STREAM: vec3<f32> = vec3<f32>(1.0, 0.0, 1.0);
+
 // Channel codes: keep aligned with atreeviewer/render/channels.py.
 const CH_VERTEX_NORMAL: u32 = 0u;
 const CH_VERTEX_TANGENT: u32 = 1u;
@@ -285,11 +296,16 @@ fn decode_normal_map(sample_xy: vec2<f32>) -> vec3<f32> {
 ///   cell_u  = floor(u * UV_TILE_N)
 ///   cell    = (cell_u + floor(v * UV_TILE_N)) mod 2
 ///   checker = cell == 0 ? 1.00 : UV_DARK
-///   rgb     = vec3(u, v, 0.0) * checker
+///   clipped = any lane outside [0, 1] ? 1 : 0
+///   rgb     = vec3(u, v, clipped) * checker
 ///
-/// Red is uv.x, green is uv.y, blue stays zero, and the checkerboard makes the
-/// repeat period, any wrap seam and stretched regions readable. UV1..UV3 use the
-/// identical formula with the same constant: a set is told apart by its own data,
+/// Red is uv.x, green is uv.y, and the checkerboard makes the repeat period, any wrap
+/// seam and stretched regions readable. Blue is a saturation flag, not a value: the
+/// frame buffer holds eight bits per lane, so a coordinate beyond 1.0 cannot be painted
+/// brighter than 1.0 and u = 1.0 would be indistinguishable from u = 1.3. Setting blue
+/// says "this lane is clipped, the coordinate is larger than the ramp can show" and
+/// leaves every in range texel at zero, which is what the uv tests assert. UV1..UV3 use
+/// the identical formula with the same constant: a set is told apart by its own data,
 /// never by a hue, which is why the four sets of an asset that repeats one UV map
 /// render the same. ``tests/test_render_channels.py`` evaluates this expression
 /// per texel against the plane fixture and reads the two constants out of this
@@ -302,7 +318,9 @@ fn uv_view(uv_in: vec2<f32>) -> vec3<f32> {
     // i32 modulo keeps the sign of the dividend, so normalise into {0, 1}.
     let parity = ((cu + cv) % 2 + 2) % 2;
     let checker = select(1.0, UV_DARK, parity == 1);
-    return vec3<f32>(uv_in.x, uv_in.y, 0.0) * checker;
+    let clipped = select(0.0, 1.0,
+        uv_in.x > 1.0 || uv_in.y > 1.0 || uv_in.x < 0.0 || uv_in.y < 0.0);
+    return vec3<f32>(uv_in.x, uv_in.y, clipped) * checker;
 }
 
 fn uv_for_channel(channel: u32, v: Varyings) -> vec2<f32> {
@@ -672,9 +690,13 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
     }
 
     var normal = v.normal;
-    if (dot(normal, normal) < 1.0e-12) {
-        // Degenerate or missing normal: pick a stable direction instead of
-        // letting normalize() produce a NaN that would poison every channel.
+    // A zero length normal is missing data, not a direction. Shading needs a finite
+    // vector to survive (normalize() of zero is a NaN that poisons every channel), so
+    // the block below substitutes a stable direction. The diagnostic channels must not
+    // inherit that substitution: an asset with a broken bake would read as a surface
+    // facing +Z everywhere, which is the opposite of what the channel is for.
+    let normal_degenerate = dot(normal, normal) < 1.0e-12;
+    if (normal_degenerate) {
         normal = vec3<f32>(0.0, 0.0, 1.0);
     } else {
         normal = normalize(normal);
@@ -725,7 +747,13 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
         // normals point away from the camera reads that way here. A voxel is turned and
         // spread, because its attribute is an axis whose sign the solver chose; the
         // turn is what lets the same leaf read the same in both representations.
-        out = vec4<f32>(normal * 0.5 + 0.5, alpha);
+        // A vector with no length was never a direction, so it is shown as missing
+        // rather than as the +Z stand-in the lighting path uses to stay finite.
+        if (normal_degenerate) {
+            out = vec4<f32>(MISSING_STREAM, alpha);
+        } else {
+            out = vec4<f32>(normal * 0.5 + 0.5, alpha);
+        }
     } else if (frame.channel == CH_VERTEX_TANGENT) {
         var tangent = v.tangent;
         if (draw.has_tangent == 0u) {
@@ -734,7 +762,9 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
         out = vec4<f32>(tangent.xyz * 0.5 + 0.5, alpha);
     } else if (frame.channel == CH_VERTEX_COLOR) {
         if (draw.has_color == 0u) {
-            out = vec4<f32>(vec3<f32>(0.0), alpha);
+            // No colour stream at all. Black would be indistinguishable from an
+            // asset that really stored (0,0,0).
+            out = vec4<f32>(MISSING_STREAM, alpha);
         } else if (frame.color_mode == 0u) {
             // raw: the stored RGBA, nothing derived.
             out = vec4<f32>(v.color.rgb, alpha);
@@ -761,13 +791,20 @@ fn shade_fragment(v: Varyings, frame: FrameUniform, draw: DrawParams,
             // the unclamped Normal Strength exaggeration rather than the plain
             // vertex normal. Without a map the tangent normal is (0,0,1) and this
             // collapses to the shading normal, which is the honest answer.
-            let frame3 = tangent_frame(shading_normal, v.tangent);
-            let perturbed = frame3 * surf.tangent_normal;
-            var world = normalize(perturbed);
-            if (length(perturbed) < 1.0e-8) {
-                world = shading_normal;
+            if (normal_degenerate) {
+                // Every step below starts from the vertex normal, so with no vertex
+                // normal there is no world normal to report; the +Z the lighting path
+                // substituted is not an answer about the asset.
+                out = vec4<f32>(MISSING_STREAM, alpha);
+            } else {
+                let frame3 = tangent_frame(shading_normal, v.tangent);
+                let perturbed = frame3 * surf.tangent_normal;
+                var world = normalize(perturbed);
+                if (length(perturbed) < 1.0e-8) {
+                    world = shading_normal;
+                }
+                out = vec4<f32>(world * 0.5 + 0.5, alpha);
             }
-            out = vec4<f32>(world * 0.5 + 0.5, alpha);
         } else if (frame.channel == CH_ROUGHNESS) {
             out = vec4<f32>(vec3<f32>(surf.roughness), alpha);
         } else if (frame.channel == CH_METALLIC) {

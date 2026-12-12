@@ -201,8 +201,9 @@ pass.
 
 ## 5. Attribute streams
 
-Both streams are fixed stride records. `normal_bits` is 8 for the shipped
-assets, so each octahedral pair is two bytes followed by two padding bytes.
+Both streams are fixed stride records. `normal_bits` has to be 8 -- section 7 says what a
+reader does when it is not -- so each octahedral pair is two bytes followed by two padding
+bytes.
 
 Mesh record, `attribute_stride` bytes:
 
@@ -396,6 +397,16 @@ Other conditions that are rejected rather than guessed:
   `voxel_attribute_offset`,
 * non monotonic or out of range brick vertex offsets,
 * material ranges that do not tile the cluster's elements,
+* `normal_bits` other than the 8 the attribute record stores, because a wider
+  octahedral code would be read out of a two byte lane and come back as a
+  plausible looking direction,
+* a voxel cluster whose `lod_error` is not a positive number, because that field
+  is the voxel edge: it scales the box extent, the cluster bounds and the LOD
+  rank, so a zero or a negative value is not a fine level but no size at all,
+* a node whose voxel range runs outside the voxel cluster index array, and an
+  empty index array that some node still claims a range from. Both are reported
+  rather than clipped, since a clipped range would print the node's
+  representation list as though the asset held only the levels that survived.
 * a cluster that no node references, since then no transform rule applies.
 
 The size disagreements name the unit, because both sides of the comparison are a

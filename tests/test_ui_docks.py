@@ -63,6 +63,7 @@ from atreeviewer.ui.hierarchy_outline import (  # noqa: E402
     BRANCH_W, CAP_PRESETS, COUNT_ROLE, COUNT_W, DEPTH_ROLE, DRAWN_ROLE, EYE_W, EXPAND_DEPTH,
     FONT_MAX_PX, FONT_MIN_PX, GLYPH_GAP, INDENT_W, MAX_SELECT_DEFAULT, MODE_FILTER,
     MODE_LOCATE, NAME_MIN_W, NODE_ROLE, REPRESENTATION_MENU_TITLE, ROW_ROLE, ZONE_GAP,
+    FILTER_UNFOLD_LIMIT,
     HierarchyOutline, HierarchyOutlineDelegate, HierarchyOutlineModel, HierarchyOutlineTab,
     row_height, row_minimum, row_zones,
 )
@@ -2203,6 +2204,44 @@ class TestEmptySessionWording(unittest.TestCase):
         self.assertEqual(status_text.session_line(name="a.atree"),
                          "a.atree | nodes 0 | tabs 0 | layout tabs")
 
+    def test_a_count_that_was_never_measured_is_not_printed_as_zero(self):
+        """Contract 9.5, spelled out in the two lines that carry a count.
+
+        ``nodes`` and a substitution count are both answers to a question the shell asks
+        somebody else.  A ``None`` means the other party never answered, and printing it as
+        ``0`` claims that it answered "none" -- for the node count that is an asset with an
+        empty tree, for the fidelity count it is a frame the renderer swears drew from no
+        fallback.
+        """
+        self.assertEqual(status_text.session_line(name="a.atree", nodes=None),
+                         "a.atree | nodes not reported | tabs 0 | layout tabs")
+        self.assertEqual(
+            status_text.session_line(name="a.atree", nodes=0),
+            "a.atree | nodes 0 | tabs 0 | layout tabs",
+            "an empty tree and an unanswered question are different lines")
+        # No note means no badge: "fidelity notes 0" would be a claim the renderer never
+        # made, because the note lists are capped, so an empty list is silence, not proof.
+        self.assertEqual(status_text.fidelity_summary(0), "")
+        self.assertEqual(status_text.fidelity_summary(None), "")
+        self.assertEqual(status_text.fidelity_summary("not a number"), "")
+        self.assertEqual(status_text.fidelity_summary(-3), "")
+        self.assertEqual(status_text.fidelity_summary(2), "fidelity notes 2 - see log")
+
+    def test_a_saved_image_reports_its_own_size_not_a_rounded_one(self):
+        """The size is the whole point of the line, so it may not floor two files into one.
+
+        ``max(1, n // 1024)`` printed a 300 byte stub and a 1500 byte image alike as "1 KB",
+        which is the wrong direction for the number a person reads to decide whether the
+        export really wrote the frame.
+        """
+        stub = status_text.image_saved("out.png", 480, 300, 300)
+        self.assertIn("300 B", stub, stub)
+        self.assertNotIn("1 KB", stub, stub)
+        big = status_text.image_saved("out.png", 480, 300, 1500)
+        self.assertIn("1.5 KB", big, big)
+        self.assertNotEqual(stub, big)
+        self.assertTrue(big.isascii(), big)
+
 
 # ---------------------------------------------------------------------------
 # hierarchy outliner (CONTRACT.md 10.32 ruling 4, ruled further by 10.36)
@@ -2644,6 +2683,77 @@ class TestHierarchyOutline(unittest.TestCase):
         # Clearing the box leaves no match list but keeps every row reachable.
         self.assertEqual(model.set_filter(""), [])
         self.assertEqual(model.visible_rows(), [0, 1, 2])
+
+    def test_an_uncounted_row_prints_as_uncounted(self):
+        """A column the bundle never carried may not read as a measured zero.
+
+        ``0`` is an answer: this node covers no triangle and no voxel.  An absent column is
+        not an answer, it is nobody having been asked, and the two have to stay distinguishable
+        in the one place a person reads a node's size -- otherwise a reader who cannot project
+        looks at an empty tree.
+        """
+        model = HierarchyOutlineModel()
+        self.addCleanup(model.deleteLater)
+        bundle = {key: [] for key in HIERARCHY_BUNDLE_KEYS}
+        bundle.update({
+            "source": "rows", "note": "", "rows": 2,
+            "node": [5, 6], "row_of": [-1] * 5 + [0, 1],
+            "parent": [-1, 0], "depth": [0, 1], "children": [[1], []],
+            "leaf": [False, True], "subtree_size": [2, 1],
+            "rep_kind": ["voxel", "mesh"], "rep_cluster": [3, 4],
+            # Row 0's counts are stated and are genuinely zero; row 1 falls off the end of
+            # every column, which is the shape an older reader leaves behind.
+            "triangles_own": [0], "triangles_subtree": [7], "voxels_own": [0],
+        })
+        self.assertEqual(model.set_bundle(bundle, drawn=[]), 2)
+        stated = [line for line in model.tooltip(0).splitlines() if "triangles" in line]
+        missing = [line for line in model.tooltip(1).splitlines() if "triangles" in line]
+        self.assertEqual(stated, ["triangles 0 own, 7 in subtree  voxels 0 own"], stated)
+        self.assertEqual(missing,
+                         ["triangles not reported own, not reported in subtree"
+                          "  voxels not reported own"], missing)
+        self.assertNotIn(" 0 ", " ".join(missing), missing)
+        # A representation column that never arrived is a question mark, not the asset's
+        # "this node has none".
+        counted = HierarchyOutlineModel()
+        self.addCleanup(counted.deleteLater)
+        without = {key: [] for key in HIERARCHY_BUNDLE_KEYS}
+        without.update({
+            "source": "rows", "note": "", "rows": 2,
+            "node": [5, 6], "row_of": [-1] * 5 + [0, 1], "parent": [-1, 0],
+            "depth": [0, 1], "children": [[1], []], "leaf": [False, True],
+            "subtree_size": [2, 1],
+        })
+        counted.set_bundle(without, drawn=[])
+        self.assertEqual(counted.badge(1), "rep ?", counted.tooltip(1))
+
+    def test_a_search_past_the_unfold_bound_says_what_it_left_folded(self):
+        """The cap on unfolded ancestors is a ceiling, not a lost part of the search.
+
+        A hit past the bound is still matched and still reachable with Locate; what changes is
+        that its branch stays closed.  Nothing on screen distinguishes that from a search that
+        silently dropped rows, so the panel states the bound and the shortfall.
+        """
+        tab = HierarchyOutlineTab(controller=FakeController(260))
+        self.addCleanup(lambda: _destroy(tab))
+        tab.resize(700, 420)
+        tab.show()
+        _pump()
+        over = tab.view.set_filter("mat")
+        self.assertGreater(over["matches"], over["unfold_limit"], over)
+        self.assertEqual(over["unfold_limit"], FILTER_UNFOLD_LIMIT)
+        self.assertEqual(over["unfolded"], over["unfold_limit"])
+        self.assertEqual(over["folded_matches"],
+                         over["matches"] - over["unfold_limit"])
+        self.assertIn("stay folded", over["note"], over["note"])
+        self.assertIn("%d of %d" % (over["unfold_limit"], over["matches"]), over["note"])
+        # Under the bound the subject never comes up: a search that unfolded everything
+        # has nothing to apologise for, and a note about a limit nobody reached reads as
+        # a defect that was not present.
+        under = tab.view.set_filter("0")
+        self.assertLess(under["matches"], under.get("unfold_limit", 10 ** 9), under)
+        self.assertNotIn("unfold_limit", under, under)
+        self.assertNotIn("stay folded", str(under.get("note")), under)
 
     def test_row_zones_never_land_on_each_other(self):
         """One source for the painted rectangles and for the hit test, and no overlap.

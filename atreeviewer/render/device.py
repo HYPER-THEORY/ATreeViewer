@@ -78,6 +78,13 @@ def _adapter_matches(adapter: Any, wanted: str) -> bool:
     return any(_norm(token) in hay for token in tokens)
 
 
+#: How :func:`pick_adapter` arrived at the adapter it returned: which branch chose it,
+#: and why a branch that could not choose is being skipped. Reset per call, published by
+#: :func:`describe`, because "the viewer is on the integrated GPU" is a fact about the
+#: picture and not a fact about the asset.
+_last_selection: Dict[str, str] = {}
+
+
 def pick_adapter(
     backend: Optional[str] = None,
     power_preference: Optional[str] = None,
@@ -101,14 +108,20 @@ def pick_adapter(
             "wgpu failed to enumerate adapters: %s: %s" % (type(exc).__name__, exc)
         ) from exc
 
+    _last_selection.clear()
     if index:
         try:
-            return adapters[int(index)]
+            chosen = adapters[int(index)]
         except (ValueError, IndexError):
             raise RenderDeviceError(
                 "ATREEVIEWER_ADAPTER_INDEX=%r is not a valid adapter index "
                 "(%d adapters available)" % (index, len(adapters))
             ) from None
+        # An override is a selection path like any other. Leaving it unrecorded
+        # would make ``describe()`` report an empty choice, which a reader cannot
+        # tell apart from a device that came from a stale or skipped enumeration.
+        _last_selection["path"] = "adapter index %s override" % index
+        return chosen
 
     if not adapters:
         raise RenderDeviceError("wgpu reported zero adapters on this machine")
@@ -118,6 +131,7 @@ def pick_adapter(
         for adapter in adapters:
             if _adapter_matches(adapter, backend):
                 chosen = adapter
+                _last_selection["path"] = "backend filter %s" % backend
                 break
         if chosen is None:
             raise RenderDeviceError(
@@ -139,8 +153,15 @@ def pick_adapter(
             kwargs["power_preference"] = power_preference
         try:
             chosen = wgpu.gpu.request_adapter_sync(**kwargs)
-        except Exception:
+            if chosen is not None:
+                _last_selection["path"] = "runtime request"
+        except Exception as exc:
+            # The reason the runtime's own choice failed is kept rather than dropped: the
+            # fallback below takes ``adapters[0]``, which may be the integrated part, and a
+            # reader of ``describe()`` has to be able to tell "this machine has no discrete
+            # GPU" from "the request threw and the first row of the catalog won".
             chosen = None
+            _last_selection["reason"] = "%s: %s" % (type(exc).__name__, str(exc).strip()[:200])
         if chosen is None:
             if power_preference == "high-performance" and adapters:
                 discrete = [
@@ -149,8 +170,11 @@ def pick_adapter(
                     if "DiscreteGPU" in str(a.info or {}) or "discrete" in str(a.summary).lower()
                 ]
                 chosen = discrete[0] if discrete else adapters[0]
+                _last_selection["path"] = (
+                    "discrete scan" if discrete else "catalog order")
             else:
                 chosen = adapters[0]
+                _last_selection["path"] = "catalog order"
     return chosen
 
 
@@ -230,6 +254,12 @@ def get_device(
         adapter = device.adapter
         entry = (adapter, device, device.queue)
         _CACHE[key] = entry
+        if not _last_selection:
+            # The device was already wgpu's own default, possibly created by
+            # rendercanvas before this module picked anything. The route is genuinely
+            # unknown here, and naming that beats leaving the record empty, which a
+            # reader would take for "no adapter has been chosen yet".
+            _last_selection["path"] = "wgpu global default"
         return entry
 
     chosen = backend or os.environ.get("ATREEVIEWER_BACKEND", "").strip()
@@ -299,6 +329,7 @@ def describe() -> Dict[str, Any]:
     # report max-index-buffer-size, so uint32 index support has to be assumed.
     return {
         "summary": str(adapter.summary),
+        "selection": dict(_last_selection),
         "backend": info.get("backend_type", ""),
         "device": info.get("device", ""),
         "vendor": info.get("vendor", ""),

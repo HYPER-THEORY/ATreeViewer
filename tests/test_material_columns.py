@@ -292,6 +292,59 @@ class ElementRangesColumnTest(unittest.TestCase):
         self.assertGreater(stats["boxes"], stats["bricks"], "D never exercises the expansion")
 
 
+class ColorStreamPresenceTest(unittest.TestCase):
+    """``has_color`` answers whether a colour stream exists, not what it says.
+
+    Three shader rules key off this one flag: the opacity gate, the blue lane of
+    the semantic vertex-colour mode, and the reading of the voxel normal byte. The
+    upload raised it from ``any(rgb != 0)`` instead, so a part whose colour is
+    legitimately black -- or a part coloured pure white by the author but with the
+    anisotropy byte only in alpha -- lost all three and rendered exactly like a
+    part with no colour stream at all. Alpha is a real lane of the stream, so
+    presence is the only question the flag was ever entitled to answer.
+    """
+
+    def mesh(self, colors):
+        # type: (object) -> Geometry
+        return Geometry(
+            cluster=11,
+            kind="mesh",
+            space="part",
+            lod_error=0.0,
+            positions=np.zeros((4, 3), dtype=np.float32),
+            indices=np.asarray([0, 1, 2, 0, 2, 3], dtype=np.uint32),
+            normals=np.tile(np.asarray([0.0, 0.0, 1.0], np.float32), (4, 1)),
+            colors=None if colors is None else np.asarray(colors, np.float32).reshape(-1, 4),
+        )
+
+    def colours(self, value):
+        # type: (float) -> np.ndarray
+        return np.tile(np.asarray([value, value, value, value], np.float32), (4, 1))
+
+    def test_a_black_colour_stream_is_still_a_stream(self):
+        # type: () -> None
+        _block, _indices, meta = render_geometry.build_vertex_block(
+            self.mesh(self.colours(0.0))
+        )
+        self.assertTrue(
+            meta["has_color"],
+            "a cluster whose colour is black was handed to the shaders as though it "
+            "had no colour stream, so its alpha lane stopped gating opacity",
+        )
+
+    def test_an_absent_colour_stream_is_reported_absent(self):
+        # type: () -> None
+        _block, _indices, meta = render_geometry.build_vertex_block(self.mesh(None))
+        self.assertFalse(meta["has_color"], "no stream, yet the flag was raised")
+
+    def test_a_stream_shorter_than_the_vertex_count_is_refused(self):
+        # type: () -> None
+        geo = self.mesh(self.colours(1.0))
+        geo.colors = geo.colors[:3]
+        with self.assertRaises(render_geometry.GeometryUploadError):
+            render_geometry.build_vertex_block(geo)
+
+
 class CollapseGuardTest(unittest.TestCase):
     """10.12's other half: an unusable column must raise, never degrade to one colour.
 

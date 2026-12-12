@@ -10,7 +10,7 @@
 //
 // Binding ABI (must match atreeviewer/render/voxel_compute.py):
 //   resolve layout, group 0:
-//     @binding(0) uniform   Screen      viewport size
+//     @binding(0) uniform   Screen      viewport size and the sRGB lane below
 //     @binding(1) storage   u32[]       inverted depth cells, read only
 //     @binding(2) storage   u32[]       packed RGBA8 cells, read only
 //   finalize layout, group 0:
@@ -30,6 +30,7 @@ struct Screen {
     size: vec2<f32>,
     inv_size: vec2<f32>,
     pad: vec2<f32>,
+    srgb_target: u32,
 };
 
 struct Counters {
@@ -61,6 +62,20 @@ fn unpack_rgba(packed: u32) -> vec4<f32> {
         f32((packed >> 16u) & 255u) / 255.0,
         f32((packed >> 24u) & 255u) / 255.0
     );
+}
+
+/// The display -> linear step of common.wgsl, copied rather than included.
+///
+/// This module is compiled without the shared prefix on purpose (see the header), and
+/// the cell holds a display space colour, so the one curve needed at the output has to
+/// live here. It is the same piecewise curve as ``srgb_to_linear`` in common.wgsl and
+/// must keep moving with it: an sRGB attachment re-encodes whatever this returns, so a
+/// drifted copy shifts every voxel the compute backend paints.
+fn cell_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / vec3<f32>(12.92);
+    let hi = pow(max((c + vec3<f32>(0.055)) / vec3<f32>(1.055), vec3<f32>(0.0)),
+                 vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
 }
 
 /// One workgroup, one thread: publishes the draw arguments for the resolve from
@@ -103,6 +118,14 @@ fn fs_resolve(input: ResolveIn) -> ResolveOut {
     // restores the exact [0, 1] value the rasterizer computed. Writing it here
     // keeps the depth buffer meaningful for whatever is drawn after this pass.
     out.depth = bitcast<f32>(0xFFFFFFFFu - packed);
-    out.color = unpack_rgba(ColorCells[idx]);
+    // The cell is a display space colour, so it only becomes what the attachment
+    // expects here: an sRGB target re-encodes the fragment value, hence the same
+    // linearization step finalize() applies on the hardware path, and a linear
+    // target takes the authored value untouched. Doing it at the output rather than
+    // at the pack keeps the 8 bit cell step in the display domain, where it matches
+    // the attachment's own step instead of crushing the dark end onto a linear grid.
+    let cell = unpack_rgba(ColorCells[idx]);
+    let painted = select(cell.rgb, cell_to_linear(cell.rgb), ScreenInfo.srgb_target == 1u);
+    out.color = vec4<f32>(painted, cell.a);
     return out;
 }

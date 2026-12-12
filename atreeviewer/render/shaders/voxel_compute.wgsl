@@ -81,6 +81,11 @@ struct Screen {
     size: vec2<f32>,      // viewport in pixels
     inv_size: vec2<f32>,  // 1/size, precomputed on the cpu
     pad: vec2<f32>,
+    // 1 when the colour attachment carries already encoded display values. The
+    // raster never reads it -- the packed cell is authored in display space
+    // either way -- but the resolve does, and both modules describe this one
+    // buffer, so the lane is declared here too. See render/voxel_compute.py.
+    srgb_target: u32,
 };
 
 // Eight vertices per expanded box, mirrored by render/voxel.py VERTS_PER_VOXEL.
@@ -104,6 +109,15 @@ const VOXELS_PER_BOX: u32 = 8u;
 @group(5) @binding(0) var<uniform> ScreenInfo: Screen;
 
 /// Pack a display space colour into the RGBA8 cell layout: r in the low byte.
+///
+/// Display space is not a stylistic choice. The hardware backend writes the same
+/// authored colour as a float to the same attachment, so the only quantization it
+/// suffers is the attachment's own 8 bit step in the stored (display) domain. A
+/// cell that stored the linearized value instead would quantize on the linear grid
+/// and be re-encoded by the resolve, which reaches only 183 of the 256 display
+/// levels and leaves nothing between pure black and level 13 -- a voxel backend
+/// that bands where the hardware one does not. Linearize at the resolve output
+/// instead, see ``voxel_resolve.wgsl``.
 fn rgba_pack(c: vec4<f32>) -> u32 {
     let r = u32(clamp(c.r, 0.0, 1.0) * 255.0 + 0.5);
     let g = u32(clamp(c.g, 0.0, 1.0) * 255.0 + 0.5);
@@ -263,8 +277,10 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     let dist_near = -(box_view.z + radius.z);
     let dist_far = -(box_view.z - radius.z);
     // A box that straddles the near plane is not worth the clipping a proper polygon
-    // rasterizer would need; the hardware path draws those today, so this backend
-    // reports them through the coverage difference instead of guessing.
+    // rasterizer would need; the hardware path draws those today. The count of ranges
+    // that reach this line is published, not assumed: VoxelRaster.select() reports it as
+    // ``near_plane_ranges`` / ``near_plane_voxels`` in stats and names it in a note, so
+    // the coverage difference between the two backends has a number attached to it.
     if (dist_near <= 1.0e-6) {
         return rec;
     }
@@ -406,13 +422,17 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
         // whole footprint does.
         return rec;
     }
-    packed_front = rgba_pack(finalize(front.color, Frame.srgb_target));
+    // No finalize() here on purpose: the cell holds the authored display value and
+    // the resolve does the linearization against the attachment it actually draws
+    // into. Finalizing before the pack would quantize the dark end on the linear
+    // grid, which is a coarser ladder than the attachment's own.
+    packed_front = rgba_pack(front.color);
     packed_back = packed_front;
     if (flip == 1u) {
         // The sign genuinely changes inside this footprint, so the other side has to
         // be shaded as well and picked per pixel.
         let back = shade_fragment(vary, Frame, draw, mat, bc, nm, -front_dir, ndf_view);
-        packed_back = rgba_pack(finalize(back.color, Frame.srgb_target));
+        packed_back = rgba_pack(back.color);
     }
 
     rec.rect = vec4<f32>(f32(x0), f32(y0), f32(x1), f32(y1));

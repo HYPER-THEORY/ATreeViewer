@@ -459,7 +459,13 @@ def build_vertex_block(geo: Any) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]
 
     if tangents.shape[0] and np.any(tangents[:, :3] != 0.0):
         meta["has_tangent"] = True
-    if colors.shape[0] and np.any(colors[:, :3] != 0.0):
+    # Presence of the stream, not the content of the RGB lanes. The A lane carries the
+    # anisotropy / coverage byte, and three of the shader rules (the opacity gate, the
+    # blue lane of the semantic vertex colour mode, and the axis reading of the normal
+    # byte) key off this flag. A cluster whose colour is legitimately black would
+    # otherwise lose all three and be indistinguishable from a cluster with no colour.
+    color_stream = getattr(geo, "colors", None)
+    if count > 0 and color_stream is not None and len(color_stream) == count:
         meta["has_color"] = True
 
     indices = indices.astype(np.uint32, copy=False)

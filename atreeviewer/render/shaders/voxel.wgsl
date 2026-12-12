@@ -49,8 +49,9 @@ fn voxel_edge() -> f32 {
 fn vs_main(in: VoxelVertex) -> Varyings {
     var out: Varyings;
     // A cluster whose lod_error is 0 was expanded into zero area boxes and will
-    // not be visible. That is a data error, reported by core decoding, and is
-    // deliberately not patched here: silently inflating voxels would hide it.
+    // not be visible. That is a data error: core/resource.py refuses the cluster
+    // before a draw exists for it. It is deliberately not patched here, because
+    // silently inflating voxels would hide it behind a blob of an invented volume.
     let world = Draw.transform * vec4<f32>(in.position.xyz, 1.0);
     out.world = world.xyz;
     out.normal = (Draw.transform * vec4<f32>(in.normal.xyz, 0.0)).xyz;

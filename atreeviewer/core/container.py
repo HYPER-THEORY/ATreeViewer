@@ -27,6 +27,9 @@ FLAG_COMPRESSED = 1
 K_INVALID_INDEX = 0xFFFFFFFF
 MAX_ARRAYS = 12
 MAX_MATERIAL_NAME_BLOB = 1 << 24
+#: ``appendNormal`` packs the octahedral pair into two ``u8`` lanes (see
+#: :func:`attribute_dtype`), and CONTRACT.md section 2 records the field as always 8.
+NORMAL_BITS_STORED = 8
 
 ARRAY_NAMES = (
     "material_names",
@@ -286,6 +289,18 @@ class ContainerHeader(object):
         if self.num_tex_coords > 4:
             raise AtreeFormatError(
                 "num_tex_coords %d out of range 0..4" % self.num_tex_coords
+            )
+        # ``appendNormal`` writes the octahedral pair as two u8 lanes and CONTRACT.md
+        # section 2 states the field is always 8.  A different number is not merely
+        # unusual: the decoder cannot detect it, it would divide by ``(1 << bits) - 1``
+        # and hand back a field of plausible looking unit vectors that are all wrong.
+        # Refusing here is the same choice ``attribute_dtype`` already makes for
+        # ``uv_bits``.
+        if self.normal_bits != NORMAL_BITS_STORED:
+            raise AtreeFormatError(
+                "normal_bits %d is not supported: the attribute record stores the "
+                "octahedral pair as two 8 bit lanes, and shipped assets write 8"
+                % self.normal_bits
             )
         if self.num_materials > self.counts[0]:
             raise AtreeFormatError(
