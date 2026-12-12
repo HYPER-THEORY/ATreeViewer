@@ -392,10 +392,12 @@ class AtreeResource(object):
         row = int(self.clusters["decode_info_index"][index])
         rows = int(self.decode_infos.shape[0])
         if not 0 <= row < rows:
-            # ``load`` refuses a cluster table whose index runs past this array, so
-            # reaching here means a caller changed the table after loading. The
-            # absent marker arrives as a very large index, which is why the message
-            # prints the row it was asked for.
+            # ``load`` refuses a cluster table whose index runs past this array
+            # (``_check_decode_infos``), so reaching here means a caller changed the table
+            # after loading. This is not the absent marker: the 0xFFFFFFFF a spare field
+            # carries is past the row count too and is refused by that check, which is why
+            # this branch cannot be reached from a file and is kept as the table's own
+            # invariant instead.
             raise AtreeFormatError(
                 "cluster %d asks for decode info %d, the container has %d of them"
                 % (index, row, rows)
@@ -558,6 +560,20 @@ class AtreeResource(object):
                 "cluster %d brick masks hold %d voxels, its header says %d"
                 % (cluster, int(counts.sum()), num_voxels)
             )
+        # FORMAT.md 4: the bricks of a cluster are ordered by strictly increasing
+        # ``vertex_offset``, and a brick's voxels occupy ``[vertex_offset, vertex_offset +
+        # popcount(mask))``. A mask holding nothing therefore cannot be placed -- it would
+        # start on the same index as its predecessor -- so an empty brick is refused here, at
+        # the point the file states it, rather than reaching the renderer as a brick box whose
+        # averaged attributes describe no cell (render/voxel.py checks the same shape again
+        # because it may be handed a ``Geometry`` from anywhere).
+        empty = np.flatnonzero(counts == 0)
+        if empty.size:
+            at = int(empty[0])
+            raise AtreeFormatError(
+                "cluster %d brick %d holds no voxel, which the strictly increasing "
+                "vertex_offset rule forbids" % (cluster, at)
+            )
         stride = int(rec["voxel_attribute_stride"])
         want = self._header.voxel_attribute_stride
         if stride != want:
@@ -587,9 +603,11 @@ class AtreeResource(object):
         # Each brick's first vertex follows every voxel of the brick before it,
         # because that is the order the attribute stream is written in. An exactly
         # increasing gap is not enough: a jump of three extra voxels shifts every
-        # later attribute record away from its position while still decoding. A
-        # gap of zero is legitimate for a brick whose mask holds nothing, which is
-        # why the step is compared to the count instead to one.
+        # later attribute record away from its position while still decoding. The
+        # step is compared to the brick's own count rather than to one, and a count
+        # of zero cannot pass it: an empty brick would have to start its successor
+        # on the same index, which is the shape FORMAT.md 4 forbids and the refusal
+        # above rejects, so no gap of zero reaches here to be called legitimate.
         if num_bricks > 1:
             gaps = np.diff(local)
             wrong = np.flatnonzero(gaps != counts[:-1].astype(np.int64))
@@ -603,9 +621,12 @@ class AtreeResource(object):
 
         lod_error = float(rec["lod_error"])
         # ``lod_error`` is the voxel edge: it scales both the centers below and the box
-        # side the renderer expands from them. A zero or negative value collapses the
-        # whole cluster onto one point, and a cluster that no longer occupies the volume
-        # its bricks describe is a decode error rather than an empty look.
+        # side the renderer expands from them, and it is the only pitch the container
+        # stores, so the ``voxel_size`` this cluster's ``Geometry`` carries is a copy of
+        # this number rather than a measurement of its own (FORMAT.md 4). A zero or
+        # negative value collapses the whole cluster onto one point, and a cluster that
+        # no longer occupies the volume its bricks describe is a decode error rather
+        # than an empty look.
         if not lod_error > 0.0:
             raise AtreeFormatError(
                 "voxel cluster %d has lod_error %g, which is not a positive voxel edge"

@@ -3818,6 +3818,252 @@ class ContainerHeaderMagicTest(unittest.TestCase):
         self.assertEqual(D.octahedron_decode_xy([0], [128], 8).shape, (1, 3))
 
 
+class FallbackHeaderSymmetryTest(unittest.TestCase):
+    """``--fallback-reader`` may not answer about a container the default reader calls corrupt.
+
+    10.71 tightened ``core.container.Header.validate`` and left the CLI's mirror header
+    reader holding the older half of that list. The two readers then disagreed about the
+    same bytes on the same machine: the mirror took any flag pattern with bit 0 clear as
+    "uncompressed", accepted a wider ``uv_bits`` and a fifth uv set, and let
+    ``num_materials`` claim more names than the blob holds -- after which it decoded
+    whatever stride it liked and printed numbers. Each case patches one documented header
+    field of a readable file and asks both parsers, so a rule that lands on one side only
+    is red rather than a difference someone discovers at runtime.
+    """
+
+    #: ``(field, offset, patched value, the fragment both readers were made to share)``.
+    CASES = (
+        ("flags", 12, 0x04, "unknown container flag bits 0x4 set"),
+        ("normal_bits", 124, 16, "normal_bits 16 is not supported"),
+        ("uv_bits", 128, 8, "only 16 bit UV quantization is supported, got 8"),
+        ("num_tex_coords", 132, 5, "num_tex_coords 5 out of range 0..4"),
+    )
+
+    @staticmethod
+    def patch(raw, offset, value):
+        # type: (bytes, int, int) -> bytes
+        """``raw`` with one ``u32`` header field replaced."""
+        blob = bytearray(raw)
+        blob[offset:offset + 4] = int(value).to_bytes(4, "little")
+        return bytes(blob)
+
+    def read_both(self, blob, fragment, field):
+        # type: (bytes, str, str) -> None
+        from atreeviewer.cli import _fallback
+
+        with self.assertRaises(AtreeFormatError) as core:
+            C.parse_header(blob)
+        self.assertIn(fragment, str(core.exception), "core answered %r for %s"
+                      % (str(core.exception), field))
+        mirror = _fallback.FallbackResource.__new__(_fallback.FallbackResource)
+        # The fallback stands on its own error base, because it has to work in a
+        # process where ``atreeviewer.core`` cannot be imported at all. Asserting the
+        # core class here would turn a real refusal into an unrelated error escaping
+        # the assertion.
+        with self.assertRaises(_fallback.AtreeFormatError) as fallback:
+            mirror._parse(blob)
+        self.assertIn(fragment, str(fallback.exception),
+                      "the fallback reader answered %r for %s, so a session started with "
+                      "--fallback-reader reports a header the default reader refuses"
+                      % (str(fallback.exception), field))
+        self.assertTrue(
+            all(ord(ch) <= 127 for ch in str(fallback.exception)),
+            "a fallback refusal must stay inside the one line ASCII envelope: %r"
+            % (str(fallback.exception),),
+        )
+
+    def test_the_mirror_refuses_the_headers_the_reader_refuses(self):
+        # type: () -> None
+        raw = (ASSETS / FILES["D"]).read_bytes()
+        untouched = C.parse_header(raw)
+        for name, offset, value, fragment in self.CASES:
+            current = getattr(untouched, name)
+            self.assertNotEqual(int(current), int(value), "%s already was %d" % (name, value))
+            self.read_both(self.patch(raw, offset, value), fragment, name)
+
+    def test_a_name_count_the_blob_cannot_hold_is_refused_by_both(self):
+        # type: () -> None
+        """``num_materials`` past ``counts[0]`` walks the name reader into the next array."""
+        raw = (ASSETS / FILES["D"]).read_bytes()
+        header = C.parse_header(raw)
+        blob = int(header.counts[0])
+        self.assertGreater(blob, 1, "asset D has no material names to overflow")
+        fragment = "num_materials %d exceeds the %d byte material name blob" % (blob + 1, blob)
+        self.read_both(self.patch(raw, 184, blob + 1), fragment, "num_materials")
+
+
+class FallbackVoxelFieldTest(unittest.TestCase):
+    """The mirror's ``Geometry`` is the same shape of answer as the core one, field for field.
+
+    ``FallbackGeometry.__init__`` took a fixed keyword list and read only ``voxel_size``
+    from it, so the four brick arrays the core reader writes -- ``brick_counts``,
+    ``voxel_brick_index``, ``brick_origin``, ``brick_extent`` -- were dropped on the floor
+    whatever the decoder had found. ``render/voxel.py`` asks those names for the
+    ``voxel_brick`` granularity through ``getattr(geo, name, None) is None``, which reads a
+    missing field as "this asset has no bricks", so the request fell back to boxes per
+    voxel every frame and said nothing about it. Extra keywords were accepted and ignored
+    too, so a caller could hand the mirror a field name it had mistyped.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        # type: () -> None
+        cls.path = str(ASSETS / FILES["D"])
+        from atreeviewer.cli import _fallback
+
+        cls.FB = _fallback
+
+    def voxel_cluster(self):
+        # type: () -> tuple
+        fallback = self.FB.FallbackResource.load(self.path)
+        core = AtreeResource.load(self.path)
+        cluster = next(
+            index for index in range(fallback.cluster_count())
+            if fallback.is_voxel_cluster(index)
+        )
+        return fallback.geometry(cluster), core.geometry(cluster), cluster
+
+    def test_a_fallback_voxel_cluster_carries_the_brick_tables(self):
+        # type: () -> None
+        mirror, real, cluster = self.voxel_cluster()
+        self.assertGreater(int(real.brick_counts.shape[0]), 0, "asset D cluster %d has no bricks" % cluster)
+        for name in ("brick_counts", "voxel_brick_index", "brick_origin", "brick_extent"):
+            value = getattr(mirror, name, None)
+            self.assertIsNotNone(value, "the fallback dropped %s" % name)
+            self.assertEqual(
+                np.asarray(value).shape, np.asarray(getattr(real, name)).shape,
+                "%s is %s from the fallback and %s from the core reader"
+                % (name, np.asarray(value).shape, np.asarray(getattr(real, name)).shape),
+            )
+            np.testing.assert_array_equal(
+                np.asarray(value), np.asarray(getattr(real, name), np.asarray(value).dtype),
+                err_msg="%s disagrees between the two readers on cluster %d" % (name, cluster),
+            )
+            self.assertEqual(
+                np.asarray(value).dtype, np.asarray(getattr(real, name)).dtype,
+                "%s reached the renderer as %s, which is not the dtype Geometry declares"
+                % (name, np.asarray(value).dtype),
+            )
+        self.assertEqual(int(mirror.brick_counts.sum()), int(mirror.vertex_count()))
+        self.assertEqual(mirror.as_dict()["bricks"], int(mirror.brick_counts.shape[0]))
+
+    def test_the_brick_granularity_paints_from_a_fallback_cluster(self):
+        # type: () -> None
+        """``voxel_brick`` used to raise on every frame of a fallback session."""
+        from atreeviewer.render.geometry import pack_voxel_records
+
+        mirror, _real, _cluster = self.voxel_cluster()
+        records, side = pack_voxel_records(mirror, "voxel_brick")
+        self.assertEqual(records.shape[0], int(mirror.brick_counts.shape[0]))
+        self.assertEqual(records.shape[1], 28)
+        self.assertGreater(side, 0.0, "a brick box with no edge cannot be painted")
+
+    def test_an_unknown_field_name_is_refused_rather_than_ignored(self):
+        # type: () -> None
+        """The mirror's field list is a contract, not a suggestion.
+
+        ``brick_count`` is a derived property on ``Geometry``, never a stored field, so
+        passing one is a caller that has mistyped a name -- exactly how a field can go
+        missing from a decode and stay unnoticed.
+        """
+        geo = self.FB.FallbackGeometry(voxel_size=0.5)
+        self.assertAlmostEqual(float(geo.voxel_size), 0.5)
+        with self.assertRaises(self.FB.AtreeFormatError) as caught:
+            self.FB.FallbackGeometry(voxel_size=0.5, brick_count=6)
+        message = str(caught.exception)
+        self.assertIn("brick_count", message, message)
+        for name in ("brick_counts", "voxel_size"):
+            self.assertIn(name, message, "the refusal must name the fields that do exist")
+
+
+class EmptyBrickRefusalTest(unittest.TestCase):
+    """A brick that holds nothing is refused where the file states it, by both readers.
+
+    FORMAT.md 4 orders a cluster's bricks by strictly increasing ``vertex_offset`` and
+    places a brick's voxels at ``[vertex_offset, vertex_offset + popcount(mask))``, so a
+    mask with no bit set has nowhere to start: it would begin on its predecessor's index.
+    Nothing enforced that. ``resource`` only checked that the popcounts summed to
+    ``num_voxels``, and the fallback reader checked even less, so an empty brick reached
+    ``render/voxel.py`` as a box to paint and a zero-length gather to average, and the
+    first complaint the controller heard was a bare numpy broadcast error with no cluster
+    number in it. The mutation below empties the last brick of a real cluster and lowers
+    ``num_voxels`` by exactly its popcount, which leaves the sum rule satisfied so the
+    shape rule is the one that has to answer.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        # type: () -> None
+        if SYNTH is None:
+            raise unittest.SkipTest("synthetic asset writer is not present")
+        from atreeviewer.cli import _fallback
+
+        synth_assets, _synth_atree = SYNTH
+        cls.FB = _fallback
+        cls._tmp = tempfile.TemporaryDirectory(prefix="atree_brick_")
+        cls.addClassCleanup(cls._tmp.cleanup)
+        # Uncompressed, because the mutation is made to the stored bytes.
+        base = synth_assets.write_default_asset(
+            str(Path(cls._tmp.name) / "base.atree"), compress=False
+        )
+        cls.raw = Path(str(base["path"])).read_bytes()
+        cls.header = C.parse_header(bytes(cls.raw))
+        clean = AtreeResource.load(str(base["path"]))
+        cls.cluster = next(
+            index for index in range(clean.cluster_count())
+            if clean.is_voxel_cluster(index)
+            and int(clean.clusters[index]["num_bricks"]) > 1
+        )
+        record = clean.clusters[cls.cluster]
+        cls.brick_count = int(record["num_bricks"])
+        cls.brick_offset = int(record["brick_offset"])
+        cls.num_voxels = int(record["num_voxels"])
+
+    def array_start(self, index):
+        # type: (int) -> int
+        """Where array ``index`` begins in the file, for an uncompressed payload."""
+        counts = [int(c) for c in self.header.counts]
+        return C.HEADER_SIZE + sum(
+            counts[i] * C.ARRAY_ELEMENT_SIZES[i] for i in range(index)
+        )
+
+    def test_an_empty_brick_is_named_by_both_readers(self):
+        # type: () -> None
+        raw = bytearray(self.raw)
+        last = self.brick_offset + self.brick_count - 1
+        at = self.array_start(10) + C.BRICK_DTYPE.itemsize * last
+        mask = (
+            int.from_bytes(bytes(raw[at:at + 4]), "little")
+            | int.from_bytes(bytes(raw[at + 4:at + 8]), "little") << 32
+        )
+        held = bin(mask).count("1")
+        self.assertGreater(held, 0, "the last brick of cluster %d was already empty" % self.cluster)
+        self.assertLess(held, self.num_voxels, "emptying it removed the whole cluster")
+        raw[at:at + 8] = b"\0" * 8
+        cluster_at = self.array_start(4) + C.CLUSTER_DTYPE.itemsize * self.cluster
+        # Cluster field 44 is ``num_voxels``; lowering it keeps the mask sum rule intact so
+        # this test cannot pass on the wrong refusal.
+        raw[cluster_at + 44:cluster_at + 48] = int(self.num_voxels - held).to_bytes(4, "little")
+        self.assertEqual(len(raw), len(self.raw))
+        path = str(Path(self._tmp.name) / "empty_brick.atree")
+        Path(path).write_bytes(bytes(raw))
+        fragment = "cluster %d brick %d holds no voxel" % (self.cluster, last)
+
+        core = AtreeResource.load(path)
+        with self.assertRaises(AtreeFormatError) as caught:
+            core.geometry(self.cluster)
+        self.assertIn(fragment, str(caught.exception), str(caught.exception))
+
+        mirror = self.FB.FallbackResource.load(path)
+        with self.assertRaises(self.FB.AtreeFormatError) as caught:
+            mirror.geometry(self.cluster)
+        self.assertIn(
+            fragment, str(caught.exception),
+            "the fallback reader decoded a brick the core reader refuses: %s"
+            % str(caught.exception),
+        )
+
+
 class DepsTest(unittest.TestCase):
     def test_assets_dir_is_discovered_not_hardcoded(self):
         # type: () -> None
@@ -3874,6 +4120,60 @@ class MaterialsTest(unittest.TestCase):
             params.set_map_path("roughness", "x.tga")
         with self.assertRaises(AtreeFormatError):
             MaterialParams.from_dict(["not", "a", "dict"])
+        # A nested ``params`` is nothing but the parameter list, so a value that is
+        # not an object there is a malformed file, not a v1 preset to be read flat.
+        with self.assertRaises(AtreeFormatError):
+            MaterialParams.from_dict({"model": "standard", "params": ["roughness", 0.4]})
+
+    def test_a_loaded_material_leaves_no_slider_the_row_has_no_equation_for(self):
+        # type: () -> None
+        """Cross model parameters may not be written in, only reported as dropped.
+
+        A ``.T3D`` instance carries the overrides it inherited from a parent of
+        another family, so its parameter list routinely names a slider the switched
+        model never reads.  ``apply_material`` used to write those names anyway with
+        ``set_param(keep_model=True)`` -- the one flag that bypasses the
+        constructor's refusal -- and nothing showed the value: ``to_dict`` published
+        it, ``from_dict`` runs the strict constructor and raised, and ``copy()`` goes
+        through the same constructor, so a row the user never edited became
+        unsavable and uncopyable.
+        """
+        class Instance(object):
+            def __init__(self, model, params):
+                self.model = model
+                self.params = params
+                self.two_sided = None
+                self.alpha_clip = None
+
+        params = MaterialParams()
+        reply = params.apply_material(
+            Instance(M.MODEL_LEAVES, {
+                "normal_strength": 1.5,        # every model has this one
+                "translucency_controls": [1.0, 2.0, 1.02],
+                "roughness_ao": 0.25,          # trunk only
+                "metallic": 0.9,               # standard only
+            })
+        )
+        self.assertEqual(sorted(params.params), sorted(M.default_params(M.MODEL_LEAVES)))
+        self.assertAlmostEqual(params.param("normal_strength"), 1.5)
+        self.assertNotIn("roughness_ao", params.params)
+        self.assertNotIn("metallic", params.params)
+        self.assertEqual(sorted(reply["not_applied"]), ["metallic", "roughness_ao"])
+        # The answer is a key of the reply even when the file said nothing extra, so
+        # an empty list reads as "checked and clean" rather than as an omission.
+        self.assertEqual(
+            MaterialParams().apply_material(
+                Instance(M.MODEL_STANDARD, {"roughness": 0.4})
+            )["not_applied"],
+            [],
+        )
+        # The three doors the row leaves by all agree with each other now.
+        clone = params.copy()
+        self.assertEqual(clone.to_dict(), params.to_dict())
+        again = MaterialParams.from_dict(json.loads(json.dumps(params.to_dict())))
+        self.assertEqual(again, params)
+        self.assertEqual(again.model, M.MODEL_LEAVES)
+        self.assertAlmostEqual(again.param("normal_strength"), 1.5)
 
     def test_double_sided_is_unspecified_until_something_answers_it(self):
         # type: () -> None

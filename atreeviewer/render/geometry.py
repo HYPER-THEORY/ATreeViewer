@@ -238,8 +238,6 @@ class GpuGeometry:
     #: ``extent`` lane; the number stays the pitch of one cell because the debug overlay
     #: draws its lattice hint at it.
     voxel_size: float = 0.0
-    #: What one drawn box stands for: ``"voxel"`` or ``"voxel_brick"``.
-    unit: str = "voxel"
     #: The asset's ``voxel_ndf`` header field, copied off the decoded record so a
     #: draw can say which payload its colour A lane carries. 0 for a mesh, whose
     #: lane is the imported vertex alpha.
@@ -466,6 +464,20 @@ VOXEL_RECORD_FLOATS = 28
 VOXEL_RECORD_SIZE = VOXEL_RECORD_FLOATS * 4
 
 
+def _unit_name(unit: Any) -> str:
+    """``unit`` as :mod:`atreeviewer.render.voxel` spells it, or a refusal naming both units.
+
+    One door for every question this module asks about granularity -- the cache key, the
+    attribute reduction, the record packer -- so ``"Voxel"`` and ``"voxel"`` are one
+    granularity and not two LRU entries holding the same expansion, and so a name no control
+    can produce is refused by the same message the box expansion would give. The import is
+    lazy for the same reason every other use of ``voxel`` here is lazy.
+    """
+    from . import voxel as voxel_module
+
+    return voxel_module.normalize_unit(unit)
+
+
 def pack_voxel_records(geo: Any, unit: str = "voxel"
                        ) -> Tuple[np.ndarray, float]:
     """Return the ``(U, 28)`` float32 per unit records and the cell pitch.
@@ -514,20 +526,54 @@ def _unit_attributes(geo: Any, voxels: int, units: int, unit: str
     brick granularity each column is reduced to one row per brick first, which is the
     only reading a box that covers several cells can paint: one draw element carries one
     normal, one colour and one uv pair.
+
+    ``units`` is the box count the caller is about to paint, and it is the cross check:
+    ``voxel_units`` answers one box per row of ``brick_origin`` while ``reduce_to_bricks``
+    groups by ``brick_counts``, so a ``Geometry`` whose two tables disagree in row count
+    would otherwise reach the record block as a bare numpy broadcast error. Naming the
+    cluster here is what keeps the failure attributable.
     """
     normals = _zeros(geo, "normals", voxels, 3)
     tangents = _zeros(geo, "tangents", voxels, 4)
     colors = _zeros(geo, "colors", voxels, 4)
     uv_sets = [_uv_pairs(uv, voxels, index, "voxels")
                for index, uv in enumerate((getattr(geo, "uv_sets", None) or [])[:4])]
-    if str(unit or "voxel") != "voxel_brick":
+    if _unit_name(unit) != "voxel_brick":
         return normals, tangents, colors, uv_sets
     from . import voxel as voxel_module
 
     reduce = voxel_module.reduce_to_bricks
+    starts, counts = voxel_module.brick_runs(geo)
+    cluster = getattr(geo, "cluster", -1)
+    if int(counts.shape[0]) != int(units):
+        raise GeometryUploadError(
+            "cluster %s counts %d bricks, its brick tables became %d boxes"
+            % (cluster, int(counts.shape[0]), int(units))
+        )
+    if int(counts.sum()) != int(voxels):
+        raise GeometryUploadError(
+            "cluster %s brick_counts sum to %d for %d occupied voxels"
+            % (cluster, int(counts.sum()), int(voxels))
+        )
+    if counts.size and int(counts.min()) <= 0:
+        raise GeometryUploadError(
+            "cluster %s stores a brick with no occupied voxel, which FORMAT.md 4 forbids "
+            "and a box cannot paint" % cluster
+        )
+    # A tangent is an axis *and* the chirality of the frame that axis belongs to, and only
+    # the axis has a mean. Folding all four columns treats the +-1 handedness lane as a
+    # direction component: two cells whose axes are +X and -X keep their w, the hemisphere
+    # test sees a longer four dimensional vector, no flip happens and the axes cancel to a
+    # row of no length -- which the shader reads as a frame it has to invent. One cell also
+    # shrinks, because a (x, y, z, 1) row has length sqrt(2). So the three axis columns go
+    # through the fold and the fourth is the brick's own answer, taken from the first cell
+    # the brick stores (``decode.py`` writes one bit per cell, and ``common.wgsl`` reads
+    # only its sign, so no cell of a brick is a better answer than the first).
+    axis = reduce(geo, tangents[:, :3], direction=True)
+    handed = tangents[starts, 3:4] if starts.size else np.zeros((0, 1), np.float32)
     return (
         reduce(geo, normals, direction=True),
-        reduce(geo, tangents, direction=True),
+        np.concatenate([axis, handed], axis=1).astype(np.float32),
         reduce(geo, colors),
         [reduce(geo, uv) for uv in uv_sets],
     )
@@ -552,7 +598,7 @@ def _expand_voxel_attributes(geo: Any, count: int, unit: str = "voxel"
             % (units, unit, count)
         )
     normals, tangents, colors, uv_sets = _unit_attributes(geo, count, units, unit)
-    if str(unit or "voxel") == "voxel" and units != count:
+    if _unit_name(unit) == "voxel" and units != count:
         raise GeometryUploadError(
             "voxel expansion produced %d voxels for %d centers" % (units, count)
         )
@@ -1112,10 +1158,12 @@ class GeometryCache:
 
         Stated as a method so a caller that has to name a key -- a test that injects a
         recycled address, a future debug report -- cannot drift away from ``upload`` by
-        rebuilding the tuple itself.
+        rebuilding the tuple itself. The unit is the normalized name for the same reason:
+        ``upload`` and ``_fake`` may hand the same granularity to the box expansion in two
+        spellings, and one expansion must not occupy the byte budget twice.
         """
         matrix = np.ascontiguousarray(np.asarray(transform, np.float32).reshape(4, 4))
-        return (id(geo), matrix.tobytes(), str(unit or "voxel"))
+        return (id(geo), matrix.tobytes(), _unit_name(unit))
 
     def upload(self, geo: Any, transform: np.ndarray, unit: str = "voxel"
                ) -> GpuGeometry:
@@ -1142,7 +1190,8 @@ class GeometryCache:
         wgpu-py releases them once the exception's traceback is cleared.
         """
         matrix = np.ascontiguousarray(np.asarray(transform, np.float32).reshape(4, 4))
-        key = (id(geo), matrix.tobytes(), str(unit or "voxel"))
+        unit = _unit_name(unit)
+        key = self.key_for(geo, matrix, unit)
         hit = self._entries.get(key)
         if hit is not None and hit.owner is not None and hit.owner() is not geo:
             # The address was recycled, so this entry is not the geometry being
@@ -1164,7 +1213,7 @@ class GeometryCache:
             self._touch(key)
             return hit
 
-        block, indices, meta = build_vertex_block(geo, key[2])
+        block, indices, meta = build_vertex_block(geo, unit)
         device = self._device
         vertex_buffer = None
         if block.shape[0]:
@@ -1189,7 +1238,7 @@ class GeometryCache:
         voxel_count = 0
         voxel_size = 0.0
         if str(getattr(geo, "kind", "mesh")) == "voxel" and block.shape[0]:
-            records, voxel_size = pack_voxel_records(geo, key[2])
+            records, voxel_size = pack_voxel_records(geo, unit)
             voxel_count = int(records.shape[0])
             if voxel_count:
                 voxel_buffer = device.create_buffer(
@@ -1237,7 +1286,6 @@ class GeometryCache:
             voxel_buffer=voxel_buffer,
             voxel_count=voxel_count,
             voxel_size=voxel_size,
-            unit=key[2],
             voxel_ndf=1 if int(getattr(geo, "voxel_ndf", 0) or 0) else 0,
             byte_size=byte_size,
         )

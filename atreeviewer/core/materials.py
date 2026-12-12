@@ -577,10 +577,22 @@ class MaterialParams(object):
         import edge into :mod:`atreeviewer.core.t3d`. The model is switched first,
         then the values are written in, so an instance that overrides exactly the
         trunk sliders cannot leave leaves parameters in the record.
+
+        "written in" means written into the switched model's own keys. A ``.T3D``
+        instance carries the overrides of itself *and* the ones it inherited from a
+        parent of another family, so ``params`` routinely names a slider this model
+        has no equation for. Those names are left out and listed under
+        ``"not_applied"``, because a value the row does not carry has to read as
+        absent: written in with ``set_param(keep_model=True)`` it survives into every
+        preset, and the constructor refuses a foreign name on the way back, so the
+        round trip and :meth:`copy` raise for a row the user never edited. The reply
+        always carries the key, empty when the file said nothing extra, so "nothing
+        was dropped" is an answer rather than an omission.
         """
         model = getattr(material, "model", "") or MODEL_STANDARD
         self.set_model(model)
         applied = {}  # type: Dict[str, object]
+        not_applied = []  # type: List[str]
         for name, value in (getattr(material, "params", None) or {}).items():
             if name.endswith("_map"):
                 if isinstance(value, str):
@@ -588,8 +600,12 @@ class MaterialParams(object):
                 continue
             if name not in PARAM_SPEC:
                 continue
-            self.set_param(name, value, keep_model=True)
+            if self._model not in PARAM_SPEC[name].models:
+                not_applied.append(name)
+                continue
+            self.set_param(name, value)
             applied[name] = self._params[name]
+        applied["not_applied"] = not_applied
         sided = getattr(material, "two_sided", None)
         if sided is not None:
             self.double_sided = bool(sided)
@@ -656,18 +672,29 @@ class MaterialParams(object):
         if params is None:
             # A v1 preset carries no model and no parameter dict; the flat keys it
             # does carry are still honoured so an old file loads unchanged.
+            #
+            # The two shapes treat an unrecognised name differently, and the shapes
+            # are why: a flat preset's top level is the *material*, so a key the
+            # reader has no field for is an ordinary part of the file and is passed
+            # over. A nested ``params`` object is nothing but the parameter list, so
+            # a name in it that is not a parameter is the file claiming a slider the
+            # viewer has never heard of, and the constructor refuses it.
             params = {
                 name: data[name]
                 for name in PARAM_SPEC
                 if name in data
             }
+        elif not isinstance(params, dict):
+            raise AtreeFormatError(
+                "material params must be an object, got %s" % type(params).__name__
+            )
         out = MaterialParams(
             base_color_map_path=data.get("base_color_map_path"),
             normal_map_path=data.get("normal_map_path"),
             alpha_clip=data.get("alpha_clip", DEFAULT_ALPHA_CLIP),
             double_sided=data.get("double_sided"),
             model=data.get("model", MODEL_STANDARD),
-            params=dict(params) if isinstance(params, dict) else None,
+            params=dict(params),
         )
         # ``copy`` has always carried the provenance; the dict form dropped it, so a
         # sidedness the name rule inferred came back frozen as if the user had set it

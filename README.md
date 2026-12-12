@@ -183,12 +183,15 @@ switched to the leaf material is refused with
 of switching the model back and losing everything the leaves had. `material <i> load
 <t3d-path>` reads a material instance as authored (a `.T3D` file) and pushes what the
 port understands into that one row: it answers with the model it resolved, the values
-it applied, the map files it found next to the material, and the parameters it has no
-equation for.
+it applied, the map files it found next to the material, the parameters it has no
+equation for (`ignored`), and the parameters the file named that belong to another
+shading family (`not_applied` inside `applied`). The last two are not written into the
+row: a slider the model has no equation for would ride into every preset and make the
+row unsavable, so it is reported as dropped instead of applied.
 
 ```
 material 0 load C:/.../MI_Yoshino_Cherry_01_Foliage.T3D
-{"ok": true, "cmd": "material", "data": {"index": 0, "name": "MAT_BARK_A", "source": "C:/.../MI_Yoshino_Cherry_01_Foliage.T3D", "material": "MI_Yoshino_Cherry_01_Foliage", "model": "megaplant_leaves", "applied": {"normal_strength": 1.5, "specular_max": 0.55, "translucency_controls": [1.0, 2.0, 1.02], ...}, "maps": {"base_color": "C:/.../T_Yoshino_Cherry_01_Foliage_CA.TGA", "normal": "C:/.../T_Yoshino_Cherry_01_Foliage_NT.TGA"}, "ignored": ["Noise Tint Tiling", "Roughness Health Mask", "Health Offset", ...], ...}, "ms": 2.62, "err": ""}
+{"ok": true, "cmd": "material", "data": {"index": 0, "name": "MAT_BARK_A", "source": "C:/.../MI_Yoshino_Cherry_01_Foliage.T3D", "material": "MI_Yoshino_Cherry_01_Foliage", "model": "megaplant_leaves", "applied": {"normal_strength": 1.5, "specular_max": 0.55, "translucency_controls": [1.0, 2.0, 1.02], ..., "not_applied": ["roughness_ao"]}, "maps": {"base_color": "C:/.../T_Yoshino_Cherry_01_Foliage_CA.TGA", "normal": "C:/.../T_Yoshino_Cherry_01_Foliage_NT.TGA"}, "ignored": ["Noise Tint Tiling", "Roughness Health Mask", "Health Offset", ...], ...}, "ms": 2.62, "err": ""}
 ```
 
 The row keeps the loaded file's name and path as `source_material`, so `material
@@ -453,6 +456,16 @@ before they gate anything again.  That debt has since been paid: both archives w
 visible-desktop run (ruling 10.23's condition, not the `--allow-offscreen` one), and the gate now
 compares all five subset shots at 0.000 mean absolute difference (contract 10.68 records the four
 that moved when the dock split started landing inside the call that asked for it).
+
+That figure is the 10.68 measurement, not this tree's. Ruling 10.71 says in its own **Not claimed**
+that it did not re-grade the archive, and its changes reach the pixels the five shots hold: the
+outliner badge, the material editor's two sided label and the status line print `rep ?` or
+`not reported` where they used to print a count nobody had taken (`02_hierarchy_outliner.png`,
+`09_material_editor.png`), and `has_color` is now raised from the presence of the colour stream
+rather than from `any(rgb != 0)`, which changes the opacity gate of a part whose colour legitimately
+stores black. Until the same visible-desktop run is repeated, an all-green archive means "these bytes
+matched a tree one ruling older than this one", and the sentence above is history rather than a
+result.
 
 `stats` also carries the geometry cache block that requirement 4.2 is asserted on:
 `geometry_uploads`, `geometry_cache_hits`, `geometry_cache_stale`,

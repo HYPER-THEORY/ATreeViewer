@@ -43,6 +43,7 @@ from atreeviewer.render.geometry import (  # noqa: E402
     VOXEL_RECORD_SIZE,
     GeometryUploadError,
     RenderItem,
+    build_vertex_block,
     element_ranges,
     pack_draw_params,
     pack_voxel_records,
@@ -1442,6 +1443,82 @@ class VoxelGranularityTest(unittest.TestCase):
         self.assertGreater(float(np.linalg.norm(folded[0])), 0.9,
                            "a +X/-X brick cancelled instead of folding")
 
+    def test_a_brick_tangent_folds_the_axis_and_keeps_the_cells_handedness(self):
+        """Lane 3 of a tangent is a frame flag, not a fourth direction component.
+
+        ``core/decode.py`` fills it from one stored bit and ``common.wgsl`` reads only its
+        sign, so averaging it with the axis is a mean of something the asset never expressed
+        as a vector. The measured consequences of doing it anyway are all in the expectations
+        below and none of them are derived from the implementation:
+
+        * ``(+X, +1)`` and ``(-X, +1)`` folded in four dimensions agree on the w lane, so the
+          hemisphere test sees dot products of 2 and 0, flips neither row and the axes cancel.
+          The mean still has length 1 -- from ``w`` alone -- so even the "cancelled axis keeps
+          its first row" guard never fires, and the record ships ``(0, 0, 0, 1)``: no axis.
+        * a single cell ``(1, 0, 0, -1)`` normalises to ``(0.707, 0, 0, -0.707)``, because the
+          length it was divided by counted the flag.
+        * ``(+X, +1)`` and ``(+Y, -1)`` answer ``(0.408, -0.408, 0, 0.816)``: the second cell's
+          axis was turned to ``-Y`` to match a sign that is not an axis, so the mean points
+          between neither.
+        """
+        import copy
+
+        from atreeviewer.render.geometry import _unit_attributes
+
+        self.assertEqual(np.asarray(self.geo.brick_counts, np.int64).tolist(), [2, 3])
+        geo = copy.deepcopy(self.geo)
+        geo.tangents = np.array(
+            [[1.0, 0.0, 0.0, 1.0],     # brick 0, and its opposite with the same frame
+             [-1.0, 0.0, 0.0, 1.0],
+             [1.0, 0.0, 0.0, 1.0],     # brick 1, three axes that all stay in the lead's sign
+             [0.0, 1.0, 0.0, -1.0],
+             [0.0, 0.0, 1.0, 1.0]],
+            np.float32,
+        )
+        _normals, tangents, _colors, _uvs = _unit_attributes(geo, 5, 2, "voxel_brick")
+        self.assertEqual(tangents.shape, (2, 4))
+        np.testing.assert_allclose(
+            np.abs(tangents[0, :3]), [1.0, 0.0, 0.0], atol=1e-6,
+            err_msg="a +X/-X brick lost its axis: %s" % (tangents[0].tolist(),),
+        )
+        # The flag is the brick's own answer, read off the first cell it stores.
+        self.assertAlmostEqual(float(tangents[0, 3]), 1.0, places=6)
+        diagonal = np.array([1.0, 1.0, 1.0]) / np.sqrt(3.0)
+        np.testing.assert_allclose(tangents[1, :3], diagonal, atol=1e-6,
+                                   err_msg="brick 1 is not the mean of its three axes")
+        self.assertAlmostEqual(float(tangents[1, 3]), 1.0, places=6)
+        for row in tangents:
+            self.assertAlmostEqual(float(np.linalg.norm(row[:3])), 1.0, places=5,
+                                   msg="a brick tangent stopped being an axis: %s" % (row,))
+            self.assertIn(float(row[3]), (-1.0, 1.0),
+                          msg="the handedness lane is a flag, not a component to average")
+
+        # A brick of one cell keeps its own tangent whole, flag and all, and a brick of
+        # several answers with the flag of its first cell rather than its last.
+        solo = copy.deepcopy(geo)
+        solo.brick_counts = np.array([1, 4], np.int32)
+        solo.tangents = np.array(
+            [[1.0, 0.0, 0.0, -1.0],   # the whole of brick 0, handedness included
+             [1.0, 0.0, 0.0, 1.0],    # brick 1 leads with +1 and ends with -1
+             [-1.0, 0.0, 0.0, 1.0],
+             [0.0, 1.0, 0.0, -1.0],
+             [0.0, 0.0, 1.0, -1.0]],
+            np.float32,
+        )
+        _normals, tangents, _colors, _uvs = _unit_attributes(solo, 5, 2, "voxel_brick")
+        np.testing.assert_allclose(tangents[0], [1.0, 0.0, 0.0, -1.0], atol=1e-6,
+                                   err_msg="a one cell brick was re-normalised over four lanes")
+        self.assertAlmostEqual(float(tangents[1, 3]), 1.0, places=6,
+                               msg="brick 1 took a handedness from somewhere but its first cell")
+
+        # The same four columns through the plain mean, which is what the colour lane uses:
+        # a tangent asked of the fold with ``direction=False`` still cancels, so the record
+        # path has to be the one that separates axis from flag rather than the caller's choice.
+        cancelled = voxel_module.reduce_to_bricks(geo, geo.tangents, direction=True)
+        self.assertLess(float(np.linalg.norm(cancelled[0, :3])), 0.1,
+                        "folding lane 3 as an axis no longer cancels, so the expectations "
+                        "above no longer describe the bug")
+
     def test_an_empty_brick_is_reported_rather_than_averaged(self):
         """A zero count would divide by nothing and put a box on cells that do not exist."""
         import copy
@@ -1454,6 +1531,39 @@ class VoxelGranularityTest(unittest.TestCase):
         short.brick_counts = np.array([2, 2], np.int32)
         with self.assertRaises(ValueError):
             voxel_module.reduce_to_bricks(short, self.geo.colors)
+
+    def test_brick_tables_that_disagree_are_named_before_numpy_notices(self):
+        """``brick_counts`` rows vs ``brick_origin`` rows used to fail as a broadcast error.
+
+        ``voxel_units`` answers one box per row of the origin table while the attribute
+        reduction groups by ``brick_counts``, so a ``Geometry`` whose two disagree in row count
+        reached the record block and died inside numpy -- "could not broadcast input array from
+        shape (3,3) into shape (2,3)". The upload layer owns the claim, so it owns the name.
+        """
+        import copy
+
+        extra = copy.deepcopy(self.geo)
+        extra.brick_counts = np.array([2, 2, 1], np.int32)
+        with self.assertRaises(GeometryUploadError) as caught:
+            pack_voxel_records(extra, "voxel_brick")
+        self.assertIn("cluster 2", str(caught.exception))
+        self.assertIn("3 bricks", str(caught.exception))
+        self.assertIn("2 boxes", str(caught.exception))
+
+        short = copy.deepcopy(self.geo)
+        short.brick_counts = np.array([2, 2], np.int32)
+        with self.assertRaises(GeometryUploadError) as caught:
+            pack_voxel_records(short, "voxel_brick")
+        self.assertIn("sum to 4 for 5", str(caught.exception))
+
+        empty = copy.deepcopy(self.geo)
+        empty.brick_counts = np.array([0, 5], np.int32)
+        with self.assertRaises(GeometryUploadError) as caught:
+            pack_voxel_records(empty, "voxel_brick")
+        self.assertIn("no occupied voxel", str(caught.exception))
+        # The hardware path is the same claim through the other door.
+        with self.assertRaises(GeometryUploadError):
+            build_vertex_block(empty, "voxel_brick")
 
     def test_the_brick_record_carries_its_own_half_extent(self):
         """The compute record mirrors the box, because a scalar edge cannot hold a brick."""
@@ -1532,13 +1642,27 @@ class VoxelGranularityTest(unittest.TestCase):
             self.assertEqual(
                 bricks.vertex_count,
                 geo.brick_count * voxel_module.VERTS_PER_VOXEL)
-            self.assertEqual(bricks.unit, "voxel_brick", "the entry forgot its unit")
-            self.assertEqual(cells.unit, "voxel")
+            # Which unit an entry was built for is the key's answer, and the entry reports
+            # the picture that follows from it: one record per box, so the box count is the
+            # brick count at one granularity and the occupied cell count at the other.
+            self.assertEqual(
+                [bricks.voxel_count, cells.voxel_count],
+                [int(geo.brick_count), int(np.asarray(geo.positions).reshape(-1, 3).shape[0])],
+                "an entry forgot what one of its boxes stands for")
+            self.assertEqual(
+                GeometryCache.key_for(geo, ident, "VOXEL"),
+                GeometryCache.key_for(geo, ident, "voxel"),
+                "key_for does not normalize, so two spellings are two keys")
             stats = cache.stats()
             self.assertEqual(stats["entries"], 2, stats)
             again = cache.upload(geo, ident, "voxel")
             self.assertIs(again, cells, "coming back was not a hit")
             self.assertEqual(cache.stats()["uploads"], 2, "a hit allocated buffers")
+            # A different spelling of the same granularity is the same entry, not a second
+            # expansion of the same boxes spending the byte budget twice.
+            loud = cache.upload(geo, ident, "VOXEL")
+            self.assertIs(loud, cells, "an uppercase spelling allocated a second copy")
+            self.assertEqual(cache.stats()["uploads"], 2, "the cache key kept the spelling")
             # The pitch the overlay draws stays the file's cell pitch either way.
             self.assertAlmostEqual(float(bricks.voxel_size), float(cells.voxel_size),
                                    places=6, msg="the grid hint pitch changed with the unit")
