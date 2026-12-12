@@ -56,6 +56,7 @@ import contextlib
 import hashlib
 import io
 import json
+import math
 import os
 import sys
 import threading
@@ -131,6 +132,27 @@ CAMERA_LINES = (
 #: camera from geometry, and there is no geometry yet.  It keeps its own reason rather than the
 #: data verb line, because the thing missing is a box to frame, not a session to draw in.
 FIT_REFUSAL = "camera fit needs an asset to frame, run 'load <path>' first"
+
+#: The camera arguments ruling 10.72 refuses.  ``float()`` spells every one of these, the
+#: orbit camera adds them to itself, and the envelope has no form for them, so accepting
+#: one used to mean the session answered ``NaN`` from then on: ``camera fit`` reframes
+#: target and distance and leaves ``yaw`` alone, so nothing but a reload rebuilt the object.
+#: The guard sits on the verb and not on the spelling, so each mover is probed with more
+#: than one of the words -- ``nan``, ``NaN``, ``inf``, ``-inf``, ``-Infinity``.
+POISON_CAMERA_LINES = (
+    "camera orbit nan 0",
+    "camera orbit 0 NaN",
+    "camera pan inf 1",
+    "camera pan 1 -Infinity",
+    "camera zoom inf",
+    "camera zoom nan",
+    "camera focus nan 0 0 1 1 1",
+    "camera focus 0 0 0 1 1 -inf",
+)
+
+#: A legal move sent directly after every refusal above.  A refusal has to be a refusal and
+#: not a broken session, so this line answers, and it moves the yaw the refusals left alone.
+CAMERA_RECOVERY_LINE = "camera orbit 0.5 -0.25"
 
 #: The verbs that answered an empty session before this round and still do.  The three
 #: tab lines came over from ``EnvelopeTest`` in phase 8: a dock layout claim needs the
@@ -334,6 +356,48 @@ class EmptySessionPostureTest(unittest.TestCase):
             len(render_device._CACHE),
             self.devices_at_start,
             "moving the empty session camera created a wgpu device",
+        )
+
+    def test_a_non_finite_camera_argument_refuses_and_changes_nothing(self):
+        """Ruling 10.72: an empty session cannot be poisoned through its own camera verb.
+
+        10.39 put ``camera`` outside ``REQUIRES_ASSET`` -- the sky is a world ray, so a drag
+        has to answer with nothing loaded -- which handed a session with no asset four verbs
+        that take numbers from text.  :meth:`HeadlessController.drive_camera` then converted
+        them with a bare ``float(arg)``, so ``camera orbit nan 0`` answered ``ok:true`` with
+        ``yaw: nan`` and ``eye: [NaN, NaN, NaN]``.  ``focus`` already refused that
+        (``_focus_camera`` asks for finite box corners), which is how the leak reads: a guard
+        applied per verb instead of at the door.  Because orbit, pan and zoom add, the value
+        never left on its own, and every reply that carries the camera state -- ``stats``
+        included -- carried it after; ``camera fit`` reframes target and distance and leaves
+        ``yaw`` alone, so only a reload rebuilt the object.
+
+        So the refusal has to be the whole effect of the argument: the same state in, the
+        same state out, a line a strict reader accepts, and a legal move still a move.
+        """
+        before = self.controller.camera_state()
+        for line in POISON_CAMERA_LINES:
+            reply = run_line(self.controller, line)
+            ok, _name, _data, _ms, err = reply
+            self.assertFalse(ok, "%s was accepted into the session state" % line)
+            self.assertIn("finite", err, "%s refused without naming the rule: %s" % (line, err))
+            carried = protocol.parse_envelope(protocol.envelope(*reply))
+            self.assertFalse(carried["ok"], "%s reached the wire as a success" % line)
+        self.assertEqual(self.controller.camera_state(), before, "a refused argument moved the camera")
+        after = self.controller.camera_state()
+        for key in ("yaw", "pitch", "distance", "near", "far", "fov_deg", "aspect"):
+            self.assertTrue(math.isfinite(after[key]), "camera %s is not finite: %r" % (key, after[key]))
+        for key in ("target", "up", "eye"):
+            self.assertTrue(all(math.isfinite(v) for v in after[key]), "camera %s holds a non-finite value" % key)
+        ok, _name, moved, _ms, err = run_line(self.controller, CAMERA_RECOVERY_LINE)
+        self.assertTrue(ok, "a legal move was refused after the refusals: %s" % err)
+        self.assertNotAlmostEqual(
+            moved["camera"]["yaw"], before["yaw"], places=6, msg="the camera stopped steering"
+        )
+        self.assertEqual(
+            len(render_device._CACHE),
+            self.devices_at_start,
+            "refusing a camera argument created a wgpu device",
         )
 
     def test_a_machine_without_an_adapter_refuses_the_frame_in_one_line(self):
@@ -833,6 +897,8 @@ class EmptySessionWireTest(unittest.TestCase):
             ["ping"]
             + list(STATE_LINES)
             + list(CAMERA_LINES)
+            + list(POISON_CAMERA_LINES)
+            + [CAMERA_RECOVERY_LINE]
             + ["camera fit"]
             + list(DATA_LINES)
             + [
@@ -951,6 +1017,36 @@ class EmptySessionWireTest(unittest.TestCase):
             self.assertEqual(frame["renderer"], "ViewerRenderer")
             harness.assert_undrawn(frame["pixels"], "the wire frame")
 
+    def test_the_wire_refuses_a_non_finite_camera_argument_and_still_steers(self):
+        """Ruling 10.72 across the process boundary, on a session with nothing loaded.
+
+        A reply existing is already half the claim: every line of this conversation is decoded
+        by ``harness.strict_reply_loads``, so a single ``NaN`` anywhere in the transcript ends
+        the run rather than passing quietly.  What is pinned here is the other half -- the
+        refusal names the rule, it touches no state, and the camera steers afterwards.
+        """
+        before = data_of(self.reply_for(CAMERA_LINES[-1]), "camera")
+        for line in POISON_CAMERA_LINES:
+            reply = self.reply_for(line)
+            self.assertFalse(reply["ok"], "%s was accepted over the wire" % line)
+            self.assertIn("finite", reply["err"], "%s refused without naming the rule: %s" % (line, reply["err"]))
+            self.assertEqual(set(reply), set(protocol.ENVELOPE_KEYS), "%s lost the envelope" % line)
+            self.assertTrue(json.dumps(reply, sort_keys=True).isascii(), "%s wrote a non-ASCII reply" % line)
+        moved = data_of(self.reply_for(CAMERA_RECOVERY_LINE), "camera")
+        # ``camera orbit 12 -6`` reported revision 4 and the one legal move after eight
+        # refusals reports 5, so the refusals between them did nothing at all -- which is the
+        # half of ruling 10.72 that a refusal has to be: no state, no count, no poison.
+        self.assertEqual(
+            moved["revision"],
+            before["revision"] + 1,
+            "a refused argument counted as a camera move: %r then %r" % (before, moved),
+        )
+        self.assertNotAlmostEqual(moved["yaw"], before["yaw"], places=4, msg="the camera stopped steering")
+        self.assertNotAlmostEqual(moved["pitch"], before["pitch"], places=4, msg="the camera stopped steering")
+        for key in ("yaw", "pitch", "distance", "fov_deg", "near", "far", "aspect"):
+            self.assertTrue(math.isfinite(moved[key]), "camera %s is not finite: %r" % (key, moved[key]))
+        self.assertTrue(all(math.isfinite(v) for v in moved["eye"]), "camera eye holds a non-finite value")
+
     def test_the_wire_png_is_the_gradient(self):
         self.assertTrue(os.path.isfile(self.png_a), "the wire render wrote no png")
         self.assertTrue(os.path.isfile(self.png_b), "the repeated wire render wrote no png")
@@ -980,7 +1076,10 @@ class EmptySessionWireTest(unittest.TestCase):
         )
         stats = self.last_reply_for("stats")["data"]
         self.assertEqual(int(stats["renders"]), 3, "the session miscounted the frames it drew")
-        refused = len(DATA_LINES) + 1  # the data verbs, plus camera fit with its own reason
+        # One error per refused line: the data verbs, ``camera fit`` with its own reason, and
+        # the non-finite arguments ruling 10.72 refuses.  The legal move that follows them is
+        # not an error, so it is in none of these three counts.
+        refused = len(DATA_LINES) + 1 + len(POISON_CAMERA_LINES)
         self.assertEqual(
             int(stats["errors"]),
             refused,
