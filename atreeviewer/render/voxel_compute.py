@@ -41,6 +41,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
+from .channels import NOTE_LIMIT
 from .voxel import INDICES_PER_VOXEL  # noqa: F401  (single source, see below)
 
 # ``INDICES_PER_VOXEL`` is re-exported from ``render/voxel.py``, where it is derived
@@ -279,6 +280,8 @@ class VoxelComputeRaster:
         #: validation error that takes the frame with it.
         self._bucket_voxels = (
             max_workgroups_per_dimension(device) * VOXELS_PER_GROUP)
+        #: Ranges this backend refused, in the order it refused them. Scoped to the draw
+        #: set (``invalidate_jobs`` clears it) and capped at ``channels.NOTE_LIMIT``.
         self._skips: List[str] = []
         self._last: Dict[str, int] = {}
         self._disposed = False
@@ -288,7 +291,7 @@ class VoxelComputeRaster:
         self._planned: List[VoxelJob] = []
         self._planned_key: Any = None
         self._buckets: List[Dict[str, Any]] = []
-        self._counts: Dict[str, int] = {}
+        self._counts: Dict[str, Any] = {}
         self._layouts: Dict[str, Any] = {}
         self._groups: Dict[str, Any] = {}
         self._buffers: Dict[str, Any] = {}
@@ -699,6 +702,12 @@ class VoxelComputeRaster:
         still names them, and wgpu aborts the process when a submitted command
         references a destroyed buffer. Dropping the references lets wgpu-py release
         them once the device is done.
+
+        The refusal list goes with them. Every sentence in it names a cluster's record
+        buffer, and this is the event that retires those records -- an asset reload keeps
+        this raster alive (the renderer is reused, only its draw set changes), so without
+        the clear the previous file's declines stayed readable as declines of the ranges
+        now on screen.
         """
         for bucket in self._buckets:
             for group in bucket.get("groups", ()):
@@ -709,6 +718,8 @@ class VoxelComputeRaster:
         self._buckets = []
         self._planned = []
         self._planned_key = None
+        self._skips = []
+        self._counts = {}
 
     def select(self, jobs: List[VoxelJob], boxes: Sequence[Any],
                planes: Optional[np.ndarray],
@@ -720,19 +731,24 @@ class VoxelComputeRaster:
         ``None`` for a cluster whose bounds could not be read. ``valid`` names the rows
         of a stack that hold a usable box; an unusable one is kept, because culling is
         an optimization and a missing box may not cost pixels.
+
+        The ``near_plane_*`` pair this call publishes into ``stats()["visible"]`` is
+        ``None``, not ``0``, when the test could not run -- no planes from a degenerate
+        camera, or no usable box to test. A frame that was not measured is not a frame in
+        which nothing crossed the near plane.
         """
         if planes is None:
             kept = list(jobs)
             culled = 0
-            crossing = 0
-            crossing_voxels = 0
+            crossing = None
+            crossing_voxels = None
         else:
             array, usable = _box_stack(boxes, valid)
             if array is None:
                 kept = list(jobs)
                 culled = 0
-                crossing = 0
-                crossing_voxels = 0
+                crossing = None
+                crossing_voxels = None
             else:
                 inside = boxes_in_frustum(array, planes) | ~usable
                 kept = [job for job, ok in zip(jobs, inside) if bool(ok)]
@@ -748,10 +764,14 @@ class VoxelComputeRaster:
                     crossing_voxels = sum(
                         int(job.voxels) for job, ok in zip(jobs, crosses) if bool(ok)
                     )
+                    # No count in the sentence: the note states the backend's standing
+                    # limit, while the numbers belong to one frame. Embedding them made
+                    # every camera notch a new string in a list that never expired, so two
+                    # contradictory totals sat in it in the present tense.
                     self._note(
-                        "compute pass does not clip boxes across the near plane: %d "
-                        "ranges (%d voxels) reach it and are painted by the hardware "
-                        "path only" % (crossing, crossing_voxels)
+                        "compute pass does not clip boxes across the near plane, so the "
+                        "ranges that reach it are painted by the hardware path only "
+                        "(per frame counts in stats visible)"
                     )
         # The merged buffers are built from the whole plan, never from the surviving
         # subset: a culling change is then one small visibility write instead of a
@@ -1027,14 +1047,46 @@ class VoxelComputeRaster:
     # -- reporting ----------------------------------------------------------
 
     def _note(self, text: str) -> None:
-        if text not in self._skips:
+        """Record a refused range, deduplicated and capped.
+
+        The cap is the renderer's own ``channels.NOTE_LIMIT``, which is the number a
+        reader of ``fidelity_notes`` has to assume for every session level lane; this list
+        used to carry none, so a camera that moved was enough to grow it without bound.
+        Sentences here state a standing property of this backend -- what it declines, and
+        why -- so they are written without a per frame count: ``stats()["visible"]`` is
+        where the current frame's number lives.
+        """
+        if text not in self._skips and len(self._skips) < NOTE_LIMIT:
             self._skips.append(text)
+
+    def clear_frame_report(self) -> None:
+        """Forget the visibility numbers the last frame measured.
+
+        ``stats()["visible"]`` describes a frame, and only :meth:`select` measures one. A
+        frame that never reaches it -- the hardware backend, no voxel cluster, a pass that
+        built no job -- measured nothing, and the previous frame's counts are not that
+        answer. Contract 10.71: what was not measured has to read as unmeasured.
+        """
+        self._counts = {}
 
     @property
     def notes(self) -> List[str]:
+        """The refusals this raster stated, in the order it stated them.
+
+        Scoped to the draw set: :meth:`invalidate_jobs` drops the list when the renderer
+        retires the records the sentences named, so an entry cannot outlive the buffers it
+        describes. An empty list means the current records were asked and none was refused.
+        """
         return list(self._skips)
 
     def stats(self) -> Dict[str, Any]:
+        """What this raster holds, plus the visibility the last ``select`` measured.
+
+        ``visible`` is empty between frames (``clear_frame_report``) and carries
+        ``near_plane_*`` as ``None`` when that test could not run, so a reader never sees a
+        number where nothing was measured. ``notes`` is capped at
+        ``channels.NOTE_LIMIT``, the ceiling every other session level lane uses.
+        """
         return {
             "cells": self._width * self._height,
             "cell_bytes": self._cell_stride * 2,

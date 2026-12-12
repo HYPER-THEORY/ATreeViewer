@@ -62,6 +62,22 @@ def _label(text: str) -> str:
     return theme.title_case(text)
 
 
+def _node_count_or_unreported(value: Any) -> Optional[int]:
+    """The node count a session published, or ``None`` when what it published is not one.
+
+    Both status line routes -- ``stats()["nodes"]`` and ``draw_state()["nodes"]`` -- read the
+    same claim through this one coercion, so a door that answered with a list, a string or
+    anything else that is not a number cannot be printed as ``nodes 0``. Contract 10.71: an
+    unstated value is reported as unstated, and a stated-but-unusable one is the same thing.
+    """
+    if value is None:
+        return None
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return None
+
+
 #: File extensions accepted by the drop target and the load dialog.
 SUPPORTED_SUFFIXES = (".atree",)
 DEFAULT_WIDTH = 1280
@@ -1041,8 +1057,9 @@ class MainWindow(QMainWindow):
         state["error"] = ""
         state["summary"] = dict(summary)
         # A fresh asset starts with a clean boundary report: a violation recorded
-        # against the previous controller must not follow it here.
-        reset_boundary_shape_note()
+        # against the previous controller must not follow it here.  Only this window's
+        # lane is cleared -- another tab's session still has its own refusals to show.
+        reset_boundary_shape_note(facade=controller_target(self._controller))
         self._viewport_error = ""
         # ... and the empty session note goes with it: a loaded asset has its own
         # state to report.
@@ -1215,7 +1232,8 @@ class MainWindow(QMainWindow):
 
     def _update_status(self) -> None:
         stats = facade_call(self._controller, ("stats", "summary"), ) or {}
-        nodes = stats.get("nodes") if isinstance(stats, dict) else None
+        published = stats.get("nodes") if isinstance(stats, dict) else None
+        nodes = _node_count_or_unreported(published)
         if nodes is None:
             nodes = self._status_node_count()
         name = os.path.basename(self._loaded_path) if self._loaded_path else ""
@@ -1232,8 +1250,8 @@ class MainWindow(QMainWindow):
         self._surface_frame_notes()
         self._surface_viewport_error()
 
-    def _status_node_count(self) -> int:
-        """How many nodes the session line reports, through a door that has nothing to refuse.
+    def _status_node_count(self) -> Optional[int]:
+        """How many nodes the session line reports, or ``None`` when nothing answered.
 
         ``node_ids`` is a node verb: an empty session refuses it, which is the right reply to a
         typed command and the wrong one here, because this line is reached by routes an empty
@@ -1241,24 +1259,28 @@ class MainWindow(QMainWindow):
         in an outliner with no rows.  A report has no caller to hand an error back to, so a
         refusal used to leave a traceback in a Qt slot and a status bar stuck on the note that
         just expired.  ``draw_state`` is the state the controller documents the status line reads,
-        and it answers 0 for "nothing loaded" instead of refusing; only a session that publishes
-        neither form is asked for its node list, and there the refusal is read as the empty answer
-        it is, the way the hierarchy read takes ``node_ids refused`` as an empty bundle.
+        and it answers 0 for "nothing loaded" instead of refusing, so an empty session still
+        prints ``nodes 0``.
+
+        What may not print as 0 is a session that never answered.  ``status_text.session_line``
+        renders ``nodes not reported`` for ``None`` precisely because the two facts differ -- an
+        asset with no nodes is empty, a session that did not reply is unknown -- and returning
+        ``0`` from every failure path made that branch unreachable, which is contract 10.71's
+        "an unstated value reads as an answer" in the one place the user looks for a count.  So a
+        door that answered with something that is not a count, and a session that answers neither
+        door, report ``None`` here; a refusal of the node verb is a refusal, not an empty asset.
         """
         state = facade_call(self._controller, ("draw_state",))
         published = state.get("nodes") if isinstance(state, dict) else None
         if published is not None:
-            try:
-                return max(0, int(published))
-            except (TypeError, ValueError):
-                return 0
+            return _node_count_or_unreported(published)
         getter = getattr(self._controller, "node_ids", None)
         if not callable(getter):
-            return 0
+            return None
         try:
             return len(getter())
         except Exception:
-            return 0
+            return None
 
     def _frame_note_lines(self) -> List[str]:
         """The render layer's substitution notes for the frame on screen."""

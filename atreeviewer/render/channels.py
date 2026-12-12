@@ -669,6 +669,16 @@ VOXEL_GRANULARITY_NAMES = ("voxel", "voxel_brick")
 #: The granularity a viewport starts on, which is the picture every baseline holds.
 DEFAULT_VOXEL_GRANULARITY = "voxel"
 
+#: How many session level disclosure notes one reporter may hold.  Contract 10.71
+#: surfaced the note lists, and a list nobody truncates is a list that stops being
+#: readable: the renderer's runtime lane was capped at 32 while the compute raster's
+#: refusal lane carried no ceiling at all, so the same audit found both an asymmetric
+#: pair of numbers and one unbounded one.  One name for both, so the ceiling a reader
+#: has to assume is stated rather than remembered.  The overlay keeps its own, smaller
+#: cap (``debug_overlay.DebugOverlay.set_notes``) because a per layer note list is read
+#: as a diagnostic panel, not as a scrollback.
+NOTE_LIMIT = 32
+
 #: The accent colour contract 9.2 gives the selected node labels, as 0..1 floats
 #: so the shader and the overlay can share one value. ``#00E5A0``.
 ACCENT_RGB = (0.0, 229.0 / 255.0, 160.0 / 255.0)

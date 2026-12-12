@@ -536,6 +536,10 @@ class ViewerRenderer:
         self._destroyed_ref: Any = None
         #: Device level notes (backend fallbacks, dead targets), see _note.
         self._runtime_notes: List[str] = []
+        #: Notes about the frame now in the target, see _note_frame. Cleared by every
+        #: ``_render``, so a sentence that was true of one frame cannot be read out of
+        #: the next one; ``_runtime_notes`` is the opposite scope and stays put.
+        self._frame_notes: List[str] = []
 
         self._frame_block = pack_frame_uniform(
             self._camera["view"],
@@ -1770,7 +1774,12 @@ class ViewerRenderer:
             # being culled. ``[]`` must still resolve, so the frame publishes "nothing
             # is visible" rather than last frame's cells; ``None`` here hands the ranges
             # back to the hardware pipeline, which can draw them, and says why.
-            self._note(
+            #
+            # Frame scope, not runtime scope: the sentence names ``this frame``, and a
+            # session list would keep claiming the hardware path after a later frame put
+            # the compute pass back to work. The count is the frame's too, so it stays in
+            # the text rather than in a list that grows one entry per camera notch.
+            self._note_frame(
                 "compute pass built no job for %d voxel ranges, so this frame draws "
                 "them through the hardware pipeline" % wanted
             )
@@ -1813,9 +1822,10 @@ class ViewerRenderer:
         jobs = self._voxel_jobs()
         refused = sum(1 for draw in self._draws if draw.voxel and draw.voxel_fallback)
         if refused:
-            # Fixed text: ``_note`` deduplicates, and the per frame count belongs to
-            # the stats line, not to a note list that would fill up on a resize.
-            self._note("voxel ranges the compute raster refused drew hardware")
+            # Fixed text, and frame text: the per frame count belongs to the stats line
+            # (``voxel_fallbacks``), while the sentence describes only the frame being
+            # recorded, so it is put down again by the next one.
+            self._note_frame("voxel ranges the compute raster refused drew hardware")
             self._voxel_fallback_ranges = refused
         if jobs is None:
             # ``_voxel_jobs`` named the reason already: no voxel range could build a
@@ -1835,15 +1845,33 @@ class ViewerRenderer:
         return jobs
 
     def _note(self, text: str) -> None:
-        """Record a runtime note, deduplicated and capped.
+        """Record a session level note, deduplicated and capped.
 
         Separate from ``RenderStats.notes``: that one is rebuilt by every
         ``set_items`` call, while these describe device level events that have to
         stay visible for the whole session.
+
+        Scope is the only reason this list may be read long after the frame that
+        wrote it, so it takes only sentences that stay true: a backend that was
+        refused, a target that died, a pipeline that cannot be built. A sentence
+        about one frame belongs in :meth:`_note_frame`, because a session list
+        keeps saying "this frame" after the frame it meant is gone -- which is the
+        reading contract 10.71 exists to forbid.
         """
         notes = self._runtime_notes
-        if text not in notes and len(notes) < 32:
+        if text not in notes and len(notes) < channels_module.NOTE_LIMIT:
             notes.append(text)
+
+    def _note_frame(self, text: str) -> None:
+        """Record a note about the frame being assembled right now.
+
+        Read through ``fidelity_notes()["frame"]`` and ``stats()["notes"]``, and
+        dropped by the next ``_render`` whether or not the condition returns: a
+        frame that took the hardware path says so, and the frame after it that did
+        not says nothing.
+        """
+        if text not in self._frame_notes:
+            self._frame_notes.append(text)
 
     def _encode_draws(self, render_pass: Any, resolve: bool) -> int:
         """Record every geometry draw of one frame; return the records it skipped.
@@ -1934,7 +1962,10 @@ class ViewerRenderer:
                 base_vertex=0,
             )
         if released:
-            self._note(
+            # ``are not in this frame`` is a frame claim: the count moves with the draw
+            # set, and a session list would keep naming records the cache no longer holds
+            # after a rebuild put real buffers back under them.
+            self._note_frame(
                 "geometry released by the caller: %d draw records have no buffers "
                 "and are not in this frame" % released
             )
@@ -1960,6 +1991,13 @@ class ViewerRenderer:
         # Per frame bookkeeping: a frame that records no compute pass refused nothing,
         # so the count of the previous compute frame must not outlive it in ``stats``.
         self._voxel_fallback_ranges = 0
+        self._frame_notes = []
+        if self._raster is not None:
+            # The same rule one layer down, for the numbers the raster measures inside
+            # ``select``: a frame that never reaches it -- hardware backend, no voxel
+            # cluster, no job built -- measured nothing, and the previous compute
+            # frame's counts are not that answer.
+            self._raster.clear_frame_report()
         if compute:
             # The compute passes are recorded before the render pass so the cell
             # buffers are complete when the resolve reads them, and the finalize
@@ -2026,6 +2064,23 @@ class ViewerRenderer:
                 overlay.draw(render_pass, self._frame_group, width, height)
             except Exception as exc:
                 self._note("debug overlay draw failed (%s)" % sanitize(str(exc)))
+        elif self._overlay is not None and self._overlay_dirty:
+            # The overlay's own note list is written by ``set_content``, and
+            # ``_refresh_overlay`` is its only caller. Left inside the branch above, the
+            # list survived every layer being switched off: the sentences of the last lit
+            # frame replayed in ``fidelity_notes()["overlay"]`` forever, and the status
+            # line repainted them as the state of a frame that draws no overlay at all.
+            # So the empty content goes down once, on the same edge that would have
+            # rebuilt it. Not through ``_refresh_overlay``: with every layer off that call
+            # would allocate the font atlas to learn there is nothing to label.  Guarded
+            # like the draw above it, because a frame may not be lost to the call that
+            # only meant to tidy a note list -- and it says so when the tidy fails, since
+            # the stale lane is then exactly what is still on screen.
+            try:
+                self._overlay.set_content((), (), ())
+            except Exception as exc:
+                self._note("debug overlay clear failed (%s)" % sanitize(str(exc)))
+            self._overlay_dirty = False
         render_pass.end()
         submitted = time.perf_counter()
         self._queue.submit([encoder.finish()])
@@ -2243,7 +2298,7 @@ class ViewerRenderer:
 
     # -- diagnostics / teardown --------------------------------------------
 
-    def fidelity_notes(self) -> Dict[str, List[str]]:
+    def fidelity_notes(self) -> Dict[str, Any]:
         """Every substitution this renderer recorded, keyed by the part that made it.
 
         ``_note``, the material table, the voxel compute pass and the overlay each keep a
@@ -2252,20 +2307,47 @@ class ViewerRenderer:
         fraction of its stored size, a node list cut at its ceiling.  None of them is an
         error, and all of them are the difference between a picture of the asset and a
         picture of a fallback, so they have to be readable in one call by the CLI reply
-        and the status panel alike.  An empty list means that part answered for itself,
-        which is a different claim from the lists never being collected.
+        and the status panel alike.
+
+        Two answers, not one.  An empty list means that part answered for itself and found
+        nothing; ``None`` means the part does not exist, so nothing was ever collected --
+        the distinction contract 10.71 says an empty answer may not be read as.  A clean
+        frame of a loaded asset reports five empty lists, and that is the contract's
+        requirement, not a defect; a session that never selected the compute backend
+        reports ``voxel_compute: None``, because there is no raster to have stayed quiet.
+
+        Scopes differ per lane, and the lane name is the scope: ``frame`` is the frame now
+        in the target (its draw set plus the pipeline decisions of the pass that recorded
+        it, both dropped by the next frame), ``runtime`` and ``material`` outlive frames,
+        ``voxel_compute`` and ``overlay`` are their sub-reporters' current state.
         """
-        notes: Dict[str, List[str]] = {
-            "frame": list(self._stats.notes),
+        notes: Dict[str, Any] = {
+            "frame": self._frame_lane(),
             "runtime": list(self._runtime_notes),
             "material": list(self._materials.notes),
-            "voxel_compute": list(self._raster.notes) if self._raster is not None else [],
-            "overlay": list(self._overlay.notes) if self._overlay is not None else [],
+            "voxel_compute": (
+                list(self._raster.notes) if self._raster is not None else None),
+            "overlay": (
+                list(self._overlay.notes) if self._overlay is not None else None),
         }
         return notes
 
+    def _frame_lane(self) -> List[str]:
+        """The ``frame`` lane: the draw set's substitutions plus this frame's own.
+
+        ``RenderStats.notes`` is rebuilt by ``set_items``, so it describes the records on
+        screen; ``_frame_notes`` is rebuilt by ``_render``, so it describes the pass that
+        recorded them. Both answer for the frame a reader is looking at, and neither is a
+        session claim, so one lane carries both -- and ``stats()["notes"]`` carries the
+        same list, so the two routes into this block cannot disagree.
+        """
+        return list(self._stats.notes) + list(self._frame_notes)
+
     def stats(self) -> Dict[str, Any]:
         data = self._stats.as_dict()
+        # The merged frame lane, so a reader that only has ``stats`` sees the same list
+        # ``fidelity_notes`` hands the CLI reply instead of a second, narrower shape.
+        data["notes"] = self._frame_lane()
         if self._raster is not None:
             data["voxel_compute"] = self._raster.stats()
         data["overlay"] = (
@@ -2345,6 +2427,7 @@ class ViewerRenderer:
         self._read_cache = None
         self._attached = None
         self._last_jobs = []
+        self._frame_notes = []
         self._debug_source = None
         self._debug_selection = []
         self._dispose_overlay()

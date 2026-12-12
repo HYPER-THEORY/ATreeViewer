@@ -82,7 +82,67 @@ def _adapter_matches(adapter: Any, wanted: str) -> bool:
 #: and why a branch that could not choose is being skipped. Reset per call, published by
 #: :func:`describe`, because "the viewer is on the integrated GPU" is a fact about the
 #: picture and not a fact about the asset.
+#:
+#: The reset happens before the enumeration, not after it: an enumeration that throws has
+#: to leave the record genuinely empty rather than still holding the previous call's story,
+#: which is what "reset per call" promises and what a ``stats`` reader assumes.
+#:
+#: ``_last_selection`` is only the working copy of the call in progress. The published
+#: record belongs to the adapter it describes (``_selections``), because the process caches
+#: a device per request and ``describe()`` reports the cached one -- which is not the one
+#: the most recent ``pick_adapter`` call chose. A single module dict made an integrated
+#: GPU's report claim the discrete part's route, and vice versa.
 _last_selection: Dict[str, str] = {}
+
+#: ``adapter key -> route`` for every adapter this module picked, in pick order.  The key
+#: describes the GPU rather than the Python object: ``enumerate_adapters_sync`` hands back
+#: fresh wrappers and ``device.adapter`` is not the object that was picked, so an
+#: object-identity record would report "never picked" for the very GPU it chose.
+_selections: Dict[str, Dict[str, str]] = {}
+
+#: Adapters whose selection route stays on record. A machine enumerates a handful, so the
+#: ceiling only stops a test suite that keeps fabricating GPUs.
+SELECTION_LIMIT = 16
+
+
+def _adapter_key(adapter: Any) -> str:
+    """What identifies ``adapter`` across the wrappers wgpu keeps re-creating."""
+    if adapter is None:
+        return ""
+    try:
+        info = dict(getattr(adapter, "info", None) or {})
+        name = str(info.get("name", "") or "") or str(getattr(adapter, "summary", ""))
+        key = "%s|%s|%s|%s" % (
+            info.get("backend_type", ""), info.get("vendor", ""),
+            info.get("device", ""), name)
+    except Exception:  # pragma: no cover - a fabricated adapter object
+        return "object:%d" % id(adapter)
+    return key if key.strip("|") else "object:%d" % id(adapter)
+
+
+def remember_selection(adapter: Any, route: Dict[str, str]) -> None:
+    """Attach ``route`` to ``adapter`` as the record of how it was chosen."""
+    record = {str(key): str(value) for key, value in route.items()}
+    _selections[_adapter_key(adapter)] = record
+    while len(_selections) > SELECTION_LIMIT:
+        _selections.pop(next(iter(_selections)), None)
+    _last_selection.clear()
+    _last_selection.update(record)
+
+
+def selection_for(adapter: Any) -> Dict[str, str]:
+    """The recorded route of ``adapter``, or ``{}`` when this module never picked it."""
+    hit = _selections.get(_adapter_key(adapter))
+    return {} if hit is None else dict(hit)
+
+
+def last_selection() -> Dict[str, str]:
+    """The route the most recent :func:`pick_adapter` call reached, ``{}`` when it failed.
+
+    Diagnostics only.  :func:`describe` publishes :func:`selection_for` instead, because
+    the adapter being described is not necessarily the adapter the last call returned.
+    """
+    return dict(_last_selection)
 
 
 def pick_adapter(
@@ -100,6 +160,7 @@ def pick_adapter(
         power_preference or os.environ.get("ATREEVIEWER_POWER_PREFERENCE") or None
     )
     index = os.environ.get("ATREEVIEWER_ADAPTER_INDEX")
+    _last_selection.clear()
 
     try:
         adapters = wgpu.gpu.enumerate_adapters_sync()
@@ -108,7 +169,7 @@ def pick_adapter(
             "wgpu failed to enumerate adapters: %s: %s" % (type(exc).__name__, exc)
         ) from exc
 
-    _last_selection.clear()
+    route: Dict[str, str] = {}
     if index:
         try:
             chosen = adapters[int(index)]
@@ -120,7 +181,8 @@ def pick_adapter(
         # An override is a selection path like any other. Leaving it unrecorded
         # would make ``describe()`` report an empty choice, which a reader cannot
         # tell apart from a device that came from a stale or skipped enumeration.
-        _last_selection["path"] = "adapter index %s override" % index
+        route["path"] = "adapter index %s override" % index
+        remember_selection(chosen, route)
         return chosen
 
     if not adapters:
@@ -131,7 +193,7 @@ def pick_adapter(
         for adapter in adapters:
             if _adapter_matches(adapter, backend):
                 chosen = adapter
-                _last_selection["path"] = "backend filter %s" % backend
+                route["path"] = "backend filter %s" % backend
                 break
         if chosen is None:
             raise RenderDeviceError(
@@ -154,14 +216,14 @@ def pick_adapter(
         try:
             chosen = wgpu.gpu.request_adapter_sync(**kwargs)
             if chosen is not None:
-                _last_selection["path"] = "runtime request"
+                route["path"] = "runtime request"
         except Exception as exc:
             # The reason the runtime's own choice failed is kept rather than dropped: the
             # fallback below takes ``adapters[0]``, which may be the integrated part, and a
             # reader of ``describe()`` has to be able to tell "this machine has no discrete
             # GPU" from "the request threw and the first row of the catalog won".
             chosen = None
-            _last_selection["reason"] = "%s: %s" % (type(exc).__name__, str(exc).strip()[:200])
+            route["reason"] = "%s: %s" % (type(exc).__name__, str(exc).strip()[:200])
         if chosen is None:
             if power_preference == "high-performance" and adapters:
                 discrete = [
@@ -170,11 +232,12 @@ def pick_adapter(
                     if "DiscreteGPU" in str(a.info or {}) or "discrete" in str(a.summary).lower()
                 ]
                 chosen = discrete[0] if discrete else adapters[0]
-                _last_selection["path"] = (
+                route["path"] = (
                     "discrete scan" if discrete else "catalog order")
             else:
                 chosen = adapters[0]
-                _last_selection["path"] = "catalog order"
+                route["path"] = "catalog order"
+    remember_selection(chosen, route)
     return chosen
 
 
@@ -254,12 +317,12 @@ def get_device(
         adapter = device.adapter
         entry = (adapter, device, device.queue)
         _CACHE[key] = entry
-        if not _last_selection:
+        if not selection_for(adapter):
             # The device was already wgpu's own default, possibly created by
             # rendercanvas before this module picked anything. The route is genuinely
             # unknown here, and naming that beats leaving the record empty, which a
             # reader would take for "no adapter has been chosen yet".
-            _last_selection["path"] = "wgpu global default"
+            remember_selection(adapter, {"path": "wgpu global default"})
         return entry
 
     chosen = backend or os.environ.get("ATREEVIEWER_BACKEND", "").strip()
@@ -329,7 +392,10 @@ def describe() -> Dict[str, Any]:
     # report max-index-buffer-size, so uint32 index support has to be assumed.
     return {
         "summary": str(adapter.summary),
-        "selection": dict(_last_selection),
+        # The route of the adapter this report describes, not of whatever
+        # ``pick_adapter`` was last asked about: the process caches a device per request,
+        # so those two are different GPUs whenever a second backend was asked for.
+        "selection": selection_for(adapter),
         "backend": info.get("backend_type", ""),
         "device": info.get("device", ""),
         "vendor": info.get("vendor", ""),
