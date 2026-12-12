@@ -3913,7 +3913,12 @@ class LoadWitnessTest(unittest.TestCase):
         self.assertIn("start", pair, pair)
         self.assertIn("end", pair, pair)
         self.assertIn("unmeasured", harness.witness_pair_note(measured, None), "a missing end side says so")
-        self.assertNotIn("1.00x", harness.witness_pair_note(measured, None), harness.witness_pair_note(measured, None))
+        incomplete = harness.witness_pair_note(measured, None)
+        #: The refused side must invent no reading.  A bare "1.00x" cannot carry that claim: the
+        #: side that *did* measure prints its own cpu ratio, and a machine with one free core
+        #: prints that as `cpu ratio 1.00x` more often than not.
+        self.assertNotIn("1.00x stall", incomplete, "the end sample is refused, never invented: %s" % incomplete)
+        self.assertEqual(incomplete.count("x stall"), 1, "an incomplete pair states one reading: %s" % incomplete)
 
     def test_the_ledger_entry_stores_the_witness_beside_the_seconds(self):
         selftest, path = self._private_ledger()

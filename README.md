@@ -982,7 +982,8 @@ the incomplete-pair sentence at `tests/harness.py:417`,
 code can print it, because a delivered run samples both ends and refuses before it can lose one; the wording
 is exercised into a test stream instead, by
 `LoadWitnessTest.test_the_description_names_the_band_and_never_invents_a_quiet_reading`, which asserts that
-`witness_pair_note(reading, None)` says `unmeasured` and never a quiet `1.00x`, and by
+`witness_pair_note(reading, None)` says `unmeasured` and never invents the end side's quiet `1.00x`
+stall, and by
 `test_a_record_missing_only_the_end_sample_is_refused` on the record side. dev4 records that one as asserted
 rather than printed. What the pair still cannot say, and does not
 claim: the end reading is taken after the last suite returns, so it describes the machine at one more
