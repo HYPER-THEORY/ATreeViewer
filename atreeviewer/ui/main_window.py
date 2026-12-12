@@ -1192,8 +1192,7 @@ class MainWindow(QMainWindow):
         stats = facade_call(self._controller, ("stats", "summary"), ) or {}
         nodes = stats.get("nodes") if isinstance(stats, dict) else None
         if nodes is None:
-            getter = getattr(self._controller, "node_ids", None)
-            nodes = len(getter()) if callable(getter) else 0
+            nodes = self._status_node_count()
         name = os.path.basename(self._loaded_path) if self._loaded_path else ""
         idle = self._viewport.idle_note() if self._viewport is not None else ""
         message = status_text.session_line(
@@ -1201,6 +1200,34 @@ class MainWindow(QMainWindow):
             layout=self.docks.layout_mode(), note=idle)
         self.statusBar().showMessage(message)
         self._surface_viewport_error()
+
+    def _status_node_count(self) -> int:
+        """How many nodes the session line reports, through a door that has nothing to refuse.
+
+        ``node_ids`` is a node verb: an empty session refuses it, which is the right reply to a
+        typed command and the wrong one here, because this line is reached by routes an empty
+        session has -- the timed status note expiring after startup, a layout switch, a selection
+        in an outliner with no rows.  A report has no caller to hand an error back to, so a
+        refusal used to leave a traceback in a Qt slot and a status bar stuck on the note that
+        just expired.  ``draw_state`` is the state the controller documents the status line reads,
+        and it answers 0 for "nothing loaded" instead of refusing; only a session that publishes
+        neither form is asked for its node list, and there the refusal is read as the empty answer
+        it is, the way the hierarchy read takes ``node_ids refused`` as an empty bundle.
+        """
+        state = facade_call(self._controller, ("draw_state",))
+        published = state.get("nodes") if isinstance(state, dict) else None
+        if published is not None:
+            try:
+                return max(0, int(published))
+            except (TypeError, ValueError):
+                return 0
+        getter = getattr(self._controller, "node_ids", None)
+        if not callable(getter):
+            return 0
+        try:
+            return len(getter())
+        except Exception:
+            return 0
 
     def _surface_viewport_error(self) -> str:
         """Put the viewport's frame failure in the status bar, once per change.

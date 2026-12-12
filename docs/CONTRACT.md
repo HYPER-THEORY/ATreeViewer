@@ -5251,3 +5251,70 @@ gets the shares back: the arrangement's promise outranks the drag, which is the 
 restored geometry.  A drag alone survives, because only a window resize schedules the replay.  And the replay is
 debounced, not coalesced into the resize: mid-drag geometry is still Qt's proportional guess, by design, because
 the alternative is a split that moves twice for every pixel the user drags.
+
+## 10.69 A report is not a command, so an empty session states its status line instead of raising out of a slot
+
+**What a person saw.**  After startup, with no asset loaded, the window printed a traceback while it was
+being used: `MainWindow._on_status_message_expired` -> `_update_status` -> `controller.node_ids` ->
+`node_count` -> `require_resource` -> `CommandError: no asset loaded, run 'load <path>' first`.  The bar
+then kept the note that had just expired, so the session line never came back -- the handler that restores
+it did the opposite of its name.
+
+**Which change owns it.**  Two, and they are different.  `555654e` (the `dock/visible` ruling) connected
+`status.messageChanged` to `_on_status_message_expired`, which is what first ran `_update_status` when a
+timed note ran out with nobody asking; that is the trigger, and it is why the report arrived now rather
+than in `059b1b3`, which wrote the ask.  The ask itself -- `len(getter())` on `node_ids` -- is the defect:
+`node_ids` is a node verb, and a node verb refuses an empty session by contract.  The suite never saw it
+because `FakeController.stats()` answers `"nodes"` (`facade.py:2279`), so the fallback line was dead in
+every UI case, while the product's `HeadlessController.stats()` has no such key (`controller.py:3661`), so
+it was the only path in the shipped window.  One assertion now pins that asymmetry instead of trusting it:
+`assertNotIn("nodes", self.controller.stats())`.
+
+**The door was already built.**  `5ac60c9` added `draw_state()` (`controller.py:1404`) and documented it as
+"the state the row toggles paint from and the status line reads", answering
+`self.node_count() if self.resource is not None else 0`.  It states a published count and it cannot refuse,
+and nothing read it: the status line asked the verb instead.  This ruling walks through the door that
+ruling built rather than inventing a third shape.
+
+**The rule.**  A report reads published state; it does not issue a command whose refusal has nobody to
+answer it.  `_status_node_count` (`main_window.py:1204`) takes the count in that order: the state dict the
+controller names for this line, then the node list from a session that publishes neither (an older or
+bridged controller -- the facade only promises `node_ids`), and a refusal at that last step reads as the
+empty answer it is, the same way `hierarchy_bundle` turns `node_ids refused` into an empty bundle
+(`facade.py:1057`).  No number is invented at either step, and nothing about the CLI changed: a typed node
+verb on an empty session still refuses in one line, because the swallow is scoped to this method.
+
+**Evidence.**  `cache/status_probe.py` (scratch, untracked) drives an empty real session through all four
+routes that reach this line: before, every one of them raised `CommandError: no asset loaded`; after, every
+one states `no asset loaded | nodes 0 | tabs 1 | layout tabs`, ASCII, and the expiry route ends on its own
+note as designed.  `cache/status_desktop_probe.py` (scratch) then sits in a real event loop on the desktop
+(`platform windows`, dpr 1.75) with one timed line showing: with the old one-liner the bar goes **empty**
+at 1.59 s and the reported traceback is printed to stderr; with this fix the same instant puts a stated
+line back -- `no asset loaded - use File > Load atree, or drop an .atree file here`, the window's own
+empty-session wording -- and stderr stays clean.  A loaded tier D session is unchanged and exact:
+`node_ids()` 291, `draw_state()["nodes"]` 291, line
+`Tree_Yoshino_Cherry_01_D.atree | nodes 291 | tabs 3 | layout tabs` --
+the count still comes from the session, not from anything the window remembers.  `LAYOUT_VERSION` stays at
+5: no shipped default moved, and nothing a person stored changes meaning.
+
+**No pixel moved.**  `tools/visual_acceptance.py --budget 600` on a visible desktop after the fix: 60
+shots, 0 failed, 0 blocked, 0 checks failed, and the archive compare is still 5 compared / 0 drifted at
+mean_abs 0.000, exit 0.  The whole-window capture `01_empty_window` is the shot that would see the bar, and
+it still records the note line `no asset loaded - use File > Load atree, or drop an .atree file here` --
+step 01 takes it before any timed note has expired -- and it carries no archive, so nothing the gate holds
+depended on which of the two true lines the bar was holding.
+
+**The gate.**  `tests/test_ui_app.py:TestEmptySessionStatusLine` -- three cases: all four routes on a real
+empty `HeadlessController` state the line and raise nothing; a session that publishes both a state count
+and a node list is pinned to the published count (7), which is what stops the fallback from becoming the
+door; and a session that publishes neither is asked, answering 3 from its list and 0 from a refusal.  It
+has teeth: with `_status_node_count` reduced to the old one-liner the same three cases come back 1 failure
+and 2 errors, the error being the reported traceback.
+
+**Not claimed.**  A session that *names* an asset and then refuses to count it would read `nodes 0` beside
+its own filename; that is a controller defect, and this ruling makes it quieter rather than louder, because
+the alternative is a traceback in a Qt slot -- the window's `controller_error()` door and the bridge's
+`last_error` remain where a swallowed read is said.  The node count is not added to `stats()`: the protocol
+shape is untouched, so a delivered run's `stats` stays comparable with a recorded one.  And the `note` slot
+is still the viewport's idle line only -- what changed is how the count is obtained, not what the line says
+for any state that could already be reached.

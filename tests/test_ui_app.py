@@ -4617,6 +4617,112 @@ class TestEmptySessionCameraDrag(unittest.TestCase):
             _flush_deletes()
 
 
+class TestEmptySessionStatusLine(unittest.TestCase):
+    """The session line reports an empty session; it never commands one (ruling 10.69).
+
+    ``_update_status`` asked the session for ``node_ids()`` when its ``stats`` carried no node
+    count -- and the real session's ``stats`` never has one, only :class:`FakeController`'s does.
+    ``node_ids`` is a node verb, so an empty session refused it with a ``CommandError``, which is
+    the right reply to a typed command and a traceback in a Qt slot here: this line runs on
+    routes an empty session has, and the timed note expiring right after startup is one of them.
+    """
+
+    def setUp(self):
+        _app()
+        from atreeviewer.cli import controller as controller_module
+
+        self.settings = QSettings("ATreeViewerEmptyStatusLine", "ATreeViewerEmptyStatusLine")
+        self.settings.clear()
+        self.addCleanup(self.settings.clear)
+        self.controller = controller_module.HeadlessController()
+        self.window = app_module.make_window(self.controller, 1000, 700,
+                                             settings=self.settings, restore_layout=False)
+        self.addCleanup(self._teardown)
+
+    def _teardown(self):
+        window, controller = self.window, None
+        self.window = None
+        app_module.shutdown(window, controller)
+        _flush_deletes()
+        _pump(2)
+
+    def _line(self) -> str:
+        return str(self.window.statusBar().currentMessage())
+
+    def _swap_controller(self, replacement) -> None:
+        original = self.window._controller
+        self.window._controller = replacement
+        self.addCleanup(setattr, self.window, "_controller", original)
+
+    def test_an_empty_session_states_its_line_on_every_route(self):
+        """No route an empty session has may raise, and each one states the same line.
+
+        The four are the ones the window can reach with nothing loaded: the direct refresh, a
+        layout switch, a selection in an outliner with no rows, and the status note expiring --
+        the last is the one a person meets without touching anything, because the note the
+        empty session shows is a timed one.
+        """
+        self.assertIsNone(self.controller.resource)
+        self.assertNotIn("nodes", self.controller.stats(),
+                         "the real session has no node count in stats, which is the shape at fault")
+        routes = (
+            ("_update_status", self.window._update_status),
+            ("layout mode", lambda: self.window._on_layout_mode("split_h")),
+            ("outline selection", lambda: self.window._on_outline_selection([])),
+            ("note expiry", lambda: self.window._on_status_message_expired("")),
+        )
+        for tag, route in routes:
+            route()
+            line = self._line()
+            self.assertIn(status_text.NO_ASSET, line, "%s left %r" % (tag, line))
+            self.assertIn("nodes 0", line, "%s left %r" % (tag, line))
+            self.assertTrue(line.isascii(), line)
+
+    def test_the_published_node_state_is_read_before_the_node_verb(self):
+        """``draw_state`` is the door the controller names for the status line, so it wins."""
+
+        class _Published(object):
+            def stats(self):
+                return {}
+
+            def draw_state(self):
+                return {"drawn": [], "drawn_count": 0, "nodes": 7}
+
+            def node_ids(self):
+                raise AssertionError("the verb a loaded session answers is not the count door")
+
+        self._swap_controller(_Published())
+        self.window._update_status()
+        self.assertIn("nodes 7", self._line(), self._line())
+
+    def test_a_session_publishing_neither_is_asked_and_a_refusal_reads_as_none(self):
+        """The fallback still counts what it can reach, and a refusal is nothing to report as.
+
+        A session that publishes no state dict is asked for its node list -- an older controller
+        or a bridged one -- and the answer is the length of that list. A session that refuses the
+        question has answered it: a report has no caller to hand the error back to, so the line
+        says 0 and the name field says ``no asset loaded``.
+        """
+        from atreeviewer.cli.protocol import CommandError
+
+        class _VerbOnly(object):
+            def __init__(self, answer=None):
+                self.answer = answer
+
+            def stats(self):
+                return {}
+
+            def node_ids(self):
+                if self.answer is None:
+                    raise CommandError("no asset loaded, run 'load <path>' first")
+                return list(range(self.answer))
+
+        for answer, expected in ((3, "nodes 3"), (None, "nodes 0")):
+            self._swap_controller(_VerbOnly(answer))
+            self.window._update_status()
+            self.assertIn(expected, self._line(), self._line())
+
+
 class TestExitNoiseClassifier(unittest.TestCase):
     """The canvas-exit filter, fed child output on purpose instead of by coincidence.
 
