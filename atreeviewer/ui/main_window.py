@@ -147,6 +147,13 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
 
         self.docks = DockManager(self, settings=settings)
+        # :class:`DockManager` defers its own writes until the persisted arrangement has been read,
+        # because a startup write would overwrite the archive before anything applied it.  This
+        # window is not going to read it when ``restore_layout`` is off, so there is no read to
+        # wait for and the gate opens now; the load path leaves it closed until
+        # :meth:`DockManager.restore` runs.
+        if not self._restore_layout:
+            self.docks.set_persist_enabled(True)
         self.docks.layout_mode_changed.connect(self._on_layout_mode)
         # The manager unmounts panels; the shell releases what a panel holds.
         self.docks.set_close_handler(self._release_closed_tab)
@@ -388,7 +395,10 @@ class MainWindow(QMainWindow):
                 self.view_menu.insertAction(anchor, action)
             else:
                 self.view_menu.addAction(action)
-        self.docks.persist()
+        # Part of the tab churn, not a save the user asked for: this runs from ``tab_added``, so on
+        # a startup it fires before the persisted arrangement has been read and writing here is what
+        # replaced the archive with the fresh default.  ``record_arrangement`` defers until then.
+        self.docks.record_arrangement()
 
     def _toggle_tab(self, tab_id: str, visible: bool) -> None:
         self.docks.set_tab_visible(tab_id, bool(visible))
@@ -1124,8 +1134,13 @@ class MainWindow(QMainWindow):
         # that says what just arrived -- so the raise is said last, after the restore, and the
         # restored tab order is what loses.  Ruling 10.42 keeps the user's own tab choice for
         # every other moment.
+        # Raising a panel the person put away is not the same courtesy as raising a tab they
+        # merely switched off: :meth:`DockManager.raise_tab` treats a raise as a visibility route,
+        # so doing it here un-hid the outliner on every load and wrote that back as the preference.
+        # Saying the tree comes up is the View menu's job; the load only declines to contradict the
+        # hiding, which is the arrangement as read.
         outline_id = self._tabs.get("hierarchy")
-        if outline_id is not None:
+        if outline_id is not None and not self.docks.is_hidden(outline_id):
             self.docks.raise_tab(outline_id)
 
     def _material_table_for_flags(self):
@@ -1430,7 +1445,7 @@ class MainWindow(QMainWindow):
     def _on_layout_mode(self, mode: str) -> None:
         for name, action in self.action_layouts.items():
             action.setChecked(name == mode)
-        self.docks.persist()
+        self.docks.record_arrangement()
         self._update_status()
 
     def _on_reset_layout(self) -> None:

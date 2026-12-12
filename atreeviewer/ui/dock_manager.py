@@ -208,7 +208,16 @@ class DockManager(QObject):
         self._areas: Dict[str, Qt.DockWidgetArea] = {}
         self._mode = "tabs"
         self._counter = 0
-        self._persist_enabled = True
+        # The store is read once, by :meth:`restore`, and the manager may not write before that
+        # read.  This starts closed: an automatic write issued by :meth:`add_tab` during startup
+        # replaced the archived ``dock/visible`` with "everything a fresh window shows", so the
+        # panel the user put away came back and was immediately recorded as shown, the geometry
+        # the archive carried was overwritten by the new default before anything applied it, and
+        # the :data:`LAYOUT_VERSION` gate in :meth:`restore` compared a version this very session
+        # had just written -- dead code in the only sequence that runs it.  :meth:`restore` opens
+        # the gate; a shell that will never read the store says so with
+        # ``set_persist_enabled(True)`` at construction.
+        self._persist_enabled = False
         # Set by the shell through :meth:`set_close_handler`.  The manager knows how to
         # unmount a panel; only the shell knows what a panel is holding.
         self._on_closing = None
@@ -217,6 +226,11 @@ class DockManager(QObject):
         #: The share asks the current arrangement made, outermost last.  Replay is what keeps a
         #: window resize from leaving the docks on Qt's proportional guess (ruling 10.68).
         self._balance_targets: List[tuple] = []
+        #: Whether the window changed size since the arrangement was last written.  A resize makes
+        #: the archived geometry stale even when the replay has nothing left to move, because Qt
+        #: redistributes the pair itself and can land on the ratio by luck -- the store would then
+        #: keep the widths of the old window while the screen shows the new ones.
+        self._geometry_stale = False
         #: One trailing-edge replay for both triggers: an arrangement that was just built and a
         #: window that was just resized get the same ordered ask, at most once.
         self._settle_balance = QTimer(self)
@@ -258,6 +272,16 @@ class DockManager(QObject):
 
     def layout_mode(self) -> str:
         return self._mode
+
+    def is_hidden(self, tab_id: str) -> bool:
+        """Whether the user asked for this panel to stay put away, as opposed to merely unraised.
+
+        :meth:`snapshot` answers what is painted; this answers what was *asked for*, which is the
+        question a caller has to ask before it shows something the person hid.  A background tab
+        of a tabbed group reads hidden-but-paintable and unraised-but-shown, so no read of a
+        widget's own visibility distinguishes the two.
+        """
+        return tab_id in self._hidden
 
     def active_tab(self) -> Optional[str]:
         """The panel a command should act on: the one holding the keyboard, else the first shown.
@@ -315,7 +339,7 @@ class DockManager(QObject):
             self.tab_raised.emit(tab_id)
         self.tab_added.emit(tab_id)
         self.order_changed.emit()
-        self.persist()
+        self.record_arrangement()
         return tab_id
 
     def replace_content(self, tab_id: str, content: QWidget) -> bool:
@@ -349,7 +373,7 @@ class DockManager(QObject):
         self.tab_closed.emit(tab_id)
         self.apply_layout_mode(self._mode, persist=False)
         self.order_changed.emit()
-        self.persist()
+        self.record_arrangement()
         return True
 
     def set_close_handler(self, handler: Optional[Any]) -> None:
@@ -408,7 +432,7 @@ class DockManager(QObject):
             if tab_id not in self._hidden:
                 self._hidden.append(tab_id)
             panel.hide()
-        self.persist()
+        self.record_arrangement()
 
     def toggle_tab(self, tab_id: str) -> None:
         panel = self._panels.get(tab_id)
@@ -447,7 +471,7 @@ class DockManager(QObject):
         if was_hidden:
             # Only a real change of state is an arrangement change; a raise inside an already
             # visible group moves a tab and writes nothing the store does not already hold.
-            self.persist()
+            self.record_arrangement()
         return True
 
     def reorder(self, source: int, target: int) -> bool:
@@ -466,7 +490,7 @@ class DockManager(QObject):
         self._order.insert(target, tab_id)
         self.apply_layout_mode(self._mode, persist=False)
         self.order_changed.emit()
-        self.persist()
+        self.record_arrangement()
         return True
 
     def move_to_area(self, tab_id: str, area: Qt.DockWidgetArea) -> bool:
@@ -536,7 +560,7 @@ class DockManager(QObject):
                 # The frame is the wider half of the pair, not one of two equal strips.
                 self._balance(heads, Qt.Horizontal, sizes=self._frame_shares)
         if persist:
-            self.persist()
+            self.record_arrangement()
         return self._mode
 
     def _arrange_group(self, panels: List[TabPanel]) -> None:
@@ -600,6 +624,36 @@ class DockManager(QObject):
         except Exception:  # pragma: no cover - deleted host window
             pass
 
+    def _extents(self, panels: Sequence[TabPanel],
+                 orientation: Qt.Orientation) -> List[int]:
+        """The width (or height) of each dock, in the order asked; empty when unreadable."""
+        try:
+            return [int(panel.width() if orientation == Qt.Horizontal else panel.height())
+                    for panel in panels]
+        except Exception:  # pragma: no cover - deleted dock
+            return []
+
+    def _competing(self, panels: Sequence[Optional[TabPanel]],
+                   orientation: Optional[Qt.Orientation] = None) -> List[TabPanel]:
+        """The docks of this group that actually hold room in the arrangement.
+
+        Two kinds of member do not: one the user put away keeps the extents it had at the moment it
+        left the layout -- so summing the group counted space nobody was sitting in -- and one that
+        is floating lives in its own window, outside the split the ask is about.  A dock whose C++
+        side is gone is neither, it is a ``RuntimeError`` waiting inside a :data:`QTimer` slot.
+        """
+        out: List[TabPanel] = []
+        for panel in panels:
+            if panel is None or not self._alive(panel):
+                continue
+            try:
+                if panel.tab_id in self._hidden or panel.isFloating():
+                    continue
+            except Exception:  # pragma: no cover - deleted dock
+                continue
+            out.append(panel)
+        return out
+
     def _group_side(self, panels: List[TabPanel],
                     orientation: Qt.Orientation) -> int:
         """The room this group has, which is the number its shares divide.
@@ -608,52 +662,118 @@ class DockManager(QObject):
         two docks of a 471 px column for equal shares of 1280 takes the frame down to a strip.
         Once the layout is activated the group's own extents add up to what it was allocated,
         handle and all; with nothing measured yet the window is the only candidate.
+
+        The extents that are summed belong to the docks that hold room (:meth:`_competing`), and
+        while the window is on screen the total is capped by it: a docked group is never wider
+        than the canvas it sits in, so an ask built from this number is one Qt can honour
+        instead of one it answers by shaving every member, which is how a 900 px window came to be
+        handed a 1055 px cardinal and never agreed with an ask in four passes.  A window that has
+        never been shown has no delivered geometry, so its extents are the only thing worth
+        dividing -- capping them by a size the layout has not applied yet is an ask against a
+        geometry nobody is sitting in, and the show that follows brings a resize that re-asks.
+        """
+        span = sum(max(0, one) for one in self._extents(self._competing(panels), orientation))
+        canvas = 0
+        try:
+            if self._window.isVisible():
+                canvas = int(self._window.width() if orientation == Qt.Horizontal
+                             else self._window.height())
+        except Exception:  # pragma: no cover - deleted host window
+            canvas = 0
+        if span <= 0:
+            return max(1, canvas)
+        return max(1, min(span, canvas)) if canvas > 0 else span
+
+    def _extent_floor(self, panel: TabPanel, orientation: Qt.Orientation) -> int:
+        """The least room this dock accepts, which is the clamp Qt actually honours.
+
+        :data:`MIN_COLUMN_W` is the product's floor for a panel column; the dock's own minimum is
+        the binding one when it asks for more -- the outliner's toolbar will not fold below 436 px
+        on this machine -- and an ask under it is a promise the arrangement cannot keep.
         """
         try:
-            extents = [(panel.width() if orientation == Qt.Horizontal else panel.height())
-                       for panel in panels]
+            hint = panel.minimumSizeHint()
+            if orientation == Qt.Horizontal:
+                return max(1, int(panel.minimumWidth()), int(hint.width()))
+            return max(1, int(panel.minimumHeight()), int(hint.height()))
         except Exception:  # pragma: no cover - deleted dock
-            extents = []
-        span = sum(max(0, int(one)) for one in extents)
-        if span > 0:
-            return span
-        return (self._window.width() if orientation == Qt.Horizontal
-                else self._window.height())
+            return 1
+
+    def _fit_shares(self, wanted: Sequence[int], floors: Sequence[int], side: int) -> List[int]:
+        """Raise each share to its dock's floor and take the surplus back off the flexible ones.
+
+        A share list that sums past ``side`` asks for room the group does not have, and Qt answers
+        that by shrinking every member, so the read back can never match the ask and every pass
+        re-asks the same impossible thing.  Trimming the surplus from the members that are above
+        their own floor -- in order, so a dock already at its minimum is simply skipped -- is the
+        move that leaves a geometry the next read back can agree with.
+        """
+        shares = [max(int(one), int(floor)) for one, floor in zip(wanted, floors)]
+        surplus = sum(shares) - int(side)
+        for index in range(len(shares)):
+            if surplus <= 0:
+                break
+            room = shares[index] - int(floors[index])
+            if room <= 0:
+                continue
+            take = min(room, surplus)
+            shares[index] -= take
+            surplus -= take
+        return [max(1, one) for one in shares]
+
+    def _wanted_shares(self, panels: List[TabPanel], side: int,
+                       orientation: Qt.Orientation,
+                       sizes: Optional[Callable]) -> List[int]:
+        """The shares to ask for: the arrangement's answer, fitted to what the docks accept."""
+        wanted: List[int] = []
+        if callable(sizes):
+            asked = sizes(list(panels), side)
+            wanted = [int(one) for one in asked]
+        if len(wanted) != len(panels):
+            # No opinion from the caller, or one that does not cover the group: divide the room
+            # the group has, which is the only number that can be honoured.
+            wanted = [int(side / len(panels))] * len(panels)
+        return self._fit_shares(wanted,
+                                [self._extent_floor(panel, orientation) for panel in panels],
+                                side)
 
     def _apply_balance(self, panels: List[TabPanel], orientation: Qt.Orientation,
-                       sizes: Optional[Callable] = None) -> None:
+                       sizes: Optional[Callable] = None) -> bool:
         """Ask for the group's shares until the read back agrees with the ask.
 
         Each pass activates first, so the side it divides and the geometry it compares against are
         both the live ones.  A pass that agrees returns, which is what makes a repeated call --
         from the deferred pass or from a resize -- a no-op instead of another nudge.
+
+        Returns whether the read back agreed.  A pass whose answer did not change at all since the
+        last one is the layout saying the limit is not the number of passes but the room, so the
+        loop stops there rather than spending :data:`BALANCE_PASSES` on an immovable split.
         """
         if not self._window_alive():
-            return
-        try:
-            live = [panel for panel in panels if panel is not None]
-        except Exception:  # pragma: no cover - deleted dock
-            return
+            return False
+        live = self._competing(panels, orientation)
         if len(live) < 2:
-            return
+            return False
+        previous: Optional[List[int]] = None
         for _ in range(BALANCE_PASSES):
             self._activate_layout()
             side = self._group_side(live, orientation)
-            wanted = list(sizes(live, side)) if callable(sizes) else []
-            if len(wanted) != len(live):
-                wanted = [max(120, int(side / len(live)))] * len(live)
             try:
+                wanted = self._wanted_shares(live, side, orientation, sizes)
                 self._window.resizeDocks(live, wanted, orientation)
                 self._activate_layout()
                 if not self._window_alive():
-                    return
-                got = [(panel.width() if orientation == Qt.Horizontal
-                        else panel.height()) for panel in live]
+                    return False
+                got = self._extents(live, orientation)
             except Exception:  # pragma: no cover - deleted dock or odd signature
-                return
-            if all(abs(one - ask) <= BALANCE_SLACK_PX
-                   for one, ask in zip(got, wanted)):
-                return
+                return False
+            if len(got) == len(wanted) and all(abs(one - ask) <= BALANCE_SLACK_PX
+                                               for one, ask in zip(got, wanted)):
+                return True
+            if got == previous:
+                return False
+            previous = got
+        return False
 
     def _balance(self, panels: List[TabPanel], orientation: Qt.Orientation,
                  sizes: Optional[Callable] = None) -> None:
@@ -667,16 +787,20 @@ class DockManager(QObject):
         geometry to divide, and the record is what lets that later pass put the whole arrangement
         back in one order rather than nudging one pair at a time.  The record also lets
         :meth:`_rebalance` answer a resize, the other way the split goes stale.
+
+        What is recorded is the group's competing members, not the group as handed over: a chain
+        whose second panel the user put away is one panel wide, and there is nothing to divide.
         """
-        if len(panels) < 2:
+        live = self._competing(panels, orientation)
+        if len(live) < 2:
             return
-        target = (list(panels), orientation, sizes)
+        target = (live, orientation, sizes)
         if target not in self._balance_targets:
             self._balance_targets.append(target)
-        self._apply_balance(panels, orientation, sizes)
+        self._apply_balance(live, orientation, sizes)
         self._settle_balance.start()
 
-    def _rebalance(self) -> None:
+    def _rebalance(self) -> bool:
         """Put every recorded set of shares back, outermost group first.
 
         Qt redistributes a resized dock pair in proportion to the widths it happens to have, so
@@ -684,11 +808,33 @@ class DockManager(QObject):
         it was built with.  The heads are balanced last during a build, which makes them the
         outermost ask, so the record is replayed backwards: the frame takes its share of the
         window first and a nested group divides the column it is left with.
+
+        Groups that no longer have two docks holding room are dropped from the record on the way
+        through -- the panels were put away or unmounted since it was written, and a replay against
+        them was only ever rescued by :meth:`_apply_balance` giving up.  And because a replay is
+        the answer to a resize, the arrangement that ends up on screen is a different one from the
+        arrangement in the store, so a pass records whenever it moved anything or the window had
+        changed size since the last write; a balance that lived only until the window closed was not
+        a settled arrangement.  The second condition is the one that matters in practice: Qt
+        redistributes a resized pair by itself and sometimes lands on the ratio, the replay then has
+        nothing to move, and the store is left holding the widths of a window that no longer exists.
         """
         if not self._window_alive():
-            return
+            return False
+        self._balance_targets = [target for target in self._balance_targets
+                                 if len(self._competing(target[0], target[1])) >= 2]
+        moved = False
         for panels, orientation, sizes in reversed(self._balance_targets):
-            self._apply_balance(panels, orientation, sizes)
+            live = self._competing(panels, orientation)
+            before = self._extents(live, orientation)
+            self._apply_balance(live, orientation, sizes)
+            if self._extents(live, orientation) != before:
+                moved = True
+        stale = self._geometry_stale
+        self._geometry_stale = False
+        if moved or stale:
+            self.record_arrangement()
+        return moved or stale
 
     def eventFilter(self, obj, event):  # noqa: N802 - Qt naming
         """Re-ask the shares at the trailing edge of a window resize.
@@ -696,10 +842,13 @@ class DockManager(QObject):
         Qt redistributes a resized dock pair in proportion to the widths it happens to have, so a
         window taken 1280 -> 900 -> 1280 comes back an equal split rather than the arrangement it
         was built with.  The replay is debounced by :data:`SETTLE_MS`, so dragging an edge costs
-        one re-ask rather than one per pixel, and only the host window's own resize counts.
+        one re-ask rather than one per pixel, and only the host window's own resize counts.  The
+        resize also marks the archived geometry stale, which is what makes :meth:`_rebalance` write
+        the result back even when its own ask turned out to need no moving.
         """
         try:
             if obj is self._window and event.type() == QEvent.Resize:
+                self._geometry_stale = True
                 self._settle_balance.start()
         except Exception:  # pragma: no cover - deleted host window
             return False
@@ -711,8 +860,13 @@ class DockManager(QObject):
         The viewport is the thing being looked at, so it gets the larger share.  The panel
         column still respects :data:`MIN_COLUMN_W` as a floor so the outliner's row zones
         remain usable at narrow window sizes.
+
+        Every branch returns shares that divide ``side`` and nothing more: a floor invented here
+        (a minimum pixel width this function believes in) would be an ask past the room the group
+        has, and the dock's real minimum is applied where it can be measured --
+        :meth:`_fit_shares`, the one place that sees the widgets.
         """
-        equal = max(120, int(side / len(panels)))
+        equal = max(1, int(side / len(panels)))
         if len(panels) != 2:
             return [equal] * len(panels)
         frame = next((panel for panel in panels
@@ -731,18 +885,22 @@ class DockManager(QObject):
         return [wanted, column_w] if panels[0] is frame else [column_w, wanted]
 
     # ---- persistence ------------------------------------------------------
-    def _window_alive(self) -> bool:
-        """False once the host QMainWindow's C++ side is gone.
+    @staticmethod
+    def _alive(widget: Any) -> bool:
+        """False once a Qt object's C++ side is gone.
 
-        Qt can still deliver a queued signal to a dock after the window has been
-        destroyed, and touching it then raises RuntimeError from inside the
-        binding rather than returning.
+        Qt can still deliver a queued signal to a dock or a window after it has been destroyed,
+        and touching it then raises ``RuntimeError`` from inside the binding rather than returning.
         """
         try:
             from shiboken6 import isValid
-            return bool(isValid(self._window))
+            return bool(isValid(widget))
         except Exception:  # pragma: no cover - shiboken always ships with PySide6
             return True
+
+    def _window_alive(self) -> bool:
+        """False once the host QMainWindow's C++ side is gone."""
+        return self._alive(self._window)
 
     @staticmethod
     def _stored_ids(value: Any) -> List[str]:
@@ -798,8 +956,28 @@ class DockManager(QObject):
             self.set_persist_enabled(True)
         return len(hidden)
 
+    def record_arrangement(self) -> bool:
+        """Offer the current arrangement to the store; deferred until the store has been read.
+
+        Every write that an arrangement change brings with it goes through here -- the manager's
+        own, and the shell's reactions to it (a View menu rebuilt because a tab arrived is the same
+        churn wearing a different hat) -- so the rule "the archive is read before it is
+        overwritten" has one place to live.  :meth:`persist` is the unconditional write a caller
+        asks for by name: the session ending, or a test that wants something to read back.
+        """
+        if not self._persist_enabled:
+            return False
+        self.persist()
+        return True
+
     def persist(self) -> None:
-        if not self._persist_enabled or not self._window_alive():
+        """Write the arrangement to the store now, because the caller said so.
+
+        Not the route an arrangement change takes -- that is :meth:`record_arrangement`, which is deferred
+        until the store has been read.  This one is for the shell saving on close and for a test
+        that wants something to read back.
+        """
+        if not self._window_alive():
             return
         state = self._window.saveState()
         self._settings.setValue(_KEY_STATE, state)
@@ -818,6 +996,11 @@ class DockManager(QObject):
     def restore(self) -> bool:
         """Re-apply a persisted arrangement; safe to call with nothing stored.
 
+        This call is *the read*, and the manager's own writes are deferred until it has happened
+        (see :meth:`record_arrangement`): a window that wrote the fresh default first was reading its own
+        write back, which is how a panel the user put away came on screen, was recorded as shown,
+        and came back put-away-in-name-only on every launch after.
+
         An arrangement saved by an earlier :data:`LAYOUT_VERSION` is dropped rather than
         applied: it is a picture of geometry the product no longer opens with, and keeping it
         would hide the default the user is about to judge.  The mode is read first, because a
@@ -835,6 +1018,10 @@ class DockManager(QObject):
         if isinstance(mode, str) and mode in LAYOUT_MODES:
             self._mode = mode
         stored = self._settings.value(_KEY_VERSION, "")
+        # The archive has now been consulted, which is what the manager's own writes were waiting
+        # for; from here on a change to the arrangement is worth recording, whether or not this
+        # store turns out to be one the product still recognises.
+        self._persist_enabled = True
         if str(stored) != str(LAYOUT_VERSION):
             self._settings.remove(_KEY_STATE)
             self._settings.sync()
@@ -875,6 +1062,14 @@ class DockManager(QObject):
         self._settings.sync()
 
     def set_persist_enabled(self, enabled: bool) -> None:
+        """Open or close the gate on the manager's *own* writes (:meth:`record_arrangement`).
+
+        Off until :meth:`restore` has read the archive, so nothing a registration does at startup
+        can overwrite the arrangement this session has not looked at yet.  A shell that is not
+        going to read the store -- ``restore_layout=False``, or a throwaway window -- opens the
+        gate itself.  :meth:`persist` ignores this switch; pausing it around a batch of changes is
+        how :meth:`_restore_visibility` costs one write instead of one per panel.
+        """
         self._persist_enabled = bool(enabled)
 
     def snapshot(self) -> Dict[str, Any]:
