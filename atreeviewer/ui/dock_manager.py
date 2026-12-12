@@ -226,6 +226,9 @@ class DockManager(QObject):
         #: The share asks the current arrangement made, outermost last.  Replay is what keeps a
         #: window resize from leaving the docks on Qt's proportional guess (ruling 10.68).
         self._balance_targets: List[tuple] = []
+        #: Why the arrangement on screen is not the one the archive described; "" when it is.
+        #: A rebuild that goes unreported is a silent fallback, which ruling 10.71 forbids.
+        self._restore_note = ""
         #: Whether the window changed size since the arrangement was last written.  A resize makes
         #: the archived geometry stale even when the replay has nothing left to move, because Qt
         #: redistributes the pair itself and can land on the ratio by luck -- the store would then
@@ -272,6 +275,16 @@ class DockManager(QObject):
 
     def layout_mode(self) -> str:
         return self._mode
+
+    def restore_note(self) -> str:
+        """What the archive could not be trusted to describe, or ``""`` when it could.
+
+        :meth:`restore` keeps a stored mode and rebuilds an arrangement the stored geometry
+        cannot cover.  That is a substitution, and a substitution a caller cannot read is the
+        one 10.71 rules out -- the window would report the mode it was handed while showing a
+        different one.
+        """
+        return self._restore_note
 
     def is_hidden(self, tab_id: str) -> bool:
         """Whether the user asked for this panel to stay put away, as opposed to merely unraised.
@@ -1023,6 +1036,7 @@ class DockManager(QObject):
         the window with the panels in creation order and every closed panel shown again, so the
         arrangement the person left was the arrangement they did not get.
         """
+        self._restore_note = ""
         mode = self._settings.value(_KEY_MODE, self._mode)
         if isinstance(mode, str) and mode in LAYOUT_MODES:
             self._mode = mode
@@ -1053,8 +1067,24 @@ class DockManager(QObject):
         # After ``restoreState``, in both directions: the geometry it puts back can raise a dock
         # this session is supposed to open without, and an arrangement rebuilt from the saved
         # order is what makes that order mean something again rather than being a list on disk.
-        if self._restore_order(order):
+        named = [tab_id for tab_id in order if tab_id in self._panels]
+        uncovered = [tab_id for tab_id in self._order if tab_id not in named]
+        reordered = self._restore_order(order)
+        # A geometry archived for fewer panels than this window holds describes a smaller window.
+        # ``restoreState`` has no nesting recorded for the panels it never saw, so it puts them
+        # wherever its leftover state lands -- measured here as a vertical chain inside the right
+        # column while ``dock/layout_mode`` said ``tabs`` and the Layout menu ticked "Tabs".  The
+        # order is what the archive does speak to, so the arrangement is rebuilt from the mode,
+        # which is an instruction rather than a picture (ruling 10.42's class), and the widths the
+        # archive did name stay its own business.
+        if uncovered:
+            self._restore_note = (
+                "the archive described %d of %d panels this window has (%s were never named); "
+                "the arrangement was rebuilt from the %r mode"
+                % (len(named), len(self._order), ", ".join(uncovered), self._mode))
+        if reordered or uncovered:
             self.apply_layout_mode(self._mode, persist=False)
+        if reordered:
             self.order_changed.emit()
         if self._restore_visibility(visible, order):
             restored = True

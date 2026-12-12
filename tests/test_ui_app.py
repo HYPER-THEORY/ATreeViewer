@@ -1221,7 +1221,8 @@ class TestControllerSelection(unittest.TestCase):
         facade, error = app_module.build_controller(None, _STUB_PATH)
         self.assertEqual(error, "")
         self.assertIsInstance(facade, ControllerBridge)
-        window = app_module.make_window(facade, restore_layout=False)
+        window = app_module.make_window(facade, restore_layout=False,
+                                        settings=_fresh_settings())
         try:
             self.assertIs(window.controller, facade)
             self.assertNotIsInstance(window.controller, FakeController)
@@ -1877,7 +1878,8 @@ class TestRealAssetLaunch(unittest.TestCase):
         self.assertTrue(rows, (nodes, rows))
         broken = _TupleRepresentationSession(session, nodes, rows)
         reset_boundary_shape_note()
-        window = app_module.make_window(broken, restore_layout=False)
+        window = app_module.make_window(broken, restore_layout=False,
+                                        settings=_fresh_settings())
         try:
             self.assertGreaterEqual(len(nodes), 3, nodes)
             window.set_selected_nodes(nodes[:2])
@@ -4474,7 +4476,10 @@ def child_loaded_session(asset: str = "") -> int:
     if facade is None:
         print("no controller", error)
         return app_module.EXIT_NO_CONTROLLER
-    window = app_module.make_window(facade, 640, 480, restore_layout=False)
+    # The child writes what it archives, so it archives a scratch store: the product's own
+    # PerLeafLab/ATreeViewer keys are the arrangement the next person's launch reads back.
+    window = app_module.make_window(facade, 640, 480, restore_layout=False,
+                                    settings=_fresh_settings())
     tab = window.viewport_tab()
     print("viewport_tab", tab is not None)
     window.show()

@@ -1771,6 +1771,9 @@ class MainWindow(QMainWindow):
             # so a snapshot has to carry it (mode, phase, worker, timings, refusals).
             "load": self.load_state(),
             "layout": self.docks.layout_mode(),
+            # Which is not necessarily the arrangement the archive described: a restore that
+            # refused a partial geometry says so here rather than leaving the mode to imply it.
+            "layout_note": self.docks.restore_note(),
             "close_errors": self.docks.close_errors(),
             "status": self.status_messages(),
             "error": self._last_error,

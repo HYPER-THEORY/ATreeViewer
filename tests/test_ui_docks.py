@@ -896,6 +896,38 @@ class TestDockManager(unittest.TestCase):
                         "a panel the archive never named was hidden: {0}".format(
                             self._rects(fresh)))
 
+    def test_an_archive_of_a_smaller_window_does_not_chain_the_panels_it_never_saw(self):
+        """A geometry written for one panel cannot describe the arrangement of three.
+
+        ``restoreState`` has no nesting recorded for the panels an archive never mentions, so it
+        places them wherever its leftover state lands, and a mode is only a string until something
+        builds it.  Measured on a real launch against a store left by a session that held a
+        viewport alone: the window reported ``tabs`` -- ``layout_mode()`` answering ``tabs``, the
+        Layout menu ticking "Tabs" -- while the outliner and the material editor sat one above the
+        other in the right column, which is the split vertical arrangement nobody chose.  Startup
+        used to overwrite such a store before reading it, so this path only became reachable once
+        the archive began to be honoured.
+
+        The archive does speak to the order and to the widths of the panels it named, so only the
+        arrangement is rebuilt, from the mode -- and the rebuild says so, because an arrangement
+        silently substituted for the one a person left is 10.71's failure wearing geometry.
+        """
+        self._add(("A",))
+        _pump(8)
+        self.docks.persist()
+        self.assertEqual([str(one) for one in (self.settings.value("dock/order") or [])],
+                         ["A"], "the writing session archived panels it never had")
+        fresh = self._second_session(("A", "B", "C"))
+        self.assertTrue(fresh.restore())
+        _pump(12)
+        self.assertEqual(fresh.layout_mode(), "tabs", self._rects(fresh))
+        laid_out = [one for one in (panel.geometry().getRect() for panel in fresh.panels())
+                    if one[0] >= 0 and one[1] >= 0]
+        self.assertEqual(len(laid_out), 1,
+                         "a one-panel archive decided a three-panel arrangement: {0}".format(
+                             self._rects(fresh)))
+        self.assertIn("never named", fresh.restore_note(), self._rects(fresh))
+
     def test_an_old_archive_enters_the_migration_gate_on_a_real_startup(self):
         """The version check has to survive the order a startup actually runs in.
 

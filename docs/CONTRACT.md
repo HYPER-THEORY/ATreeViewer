@@ -6391,3 +6391,68 @@ this branch touched, not the file's whole history, so rulings back to 10.1 still
 have moved.  The durable fix is a tool check that resolves every `file.py:123` in the sections a commit
 edits and goes red when the named line holds neither the cited symbol nor a comment about it; that is a
 subject with its own number, and shipping it inside a behavior fix would have hidden this one.
+
+## 10.78 An archive that names part of the window does not decide the arrangement of the rest
+
+**The symptom.**  After the eight lists merged, a launched window opened with the Hierarchy Outliner
+stacked above the Material Editor inside the right column -- the `split_v` arrangement -- while
+`DockManager.layout_mode()` answered `tabs`, the Layout menu ticked "Tabs", and nobody had chosen a
+chain.  Measured at 1280x800 against the shipped asset: `viewport:1 (left, 0,36,806,742)`,
+`hierarchy:2 (right, 807,36,473,330)`, `material:3 (right, 807,367,473,411)`.  Two docks laid out in one
+column under a mode that claims one, which is the arrangement lying about itself that the version gate
+of 10.68 says it must not be -- reached through the branch that gate's comment does not cover.
+
+**How the merge made it reachable.**  Not by touching the arrangement code: `restore()` and the
+`apply_layout_mode` branch inside it are byte-identical to the ones this file was cut at
+(`cded43f`), and the line that decides whether a mode gets built sat at `dock_manager.py:1056` unchanged.
+What moved is when the archive is believed.  `9f4e2ed` and `4eb4ecf` closed the write-before-read gate,
+so a shell may not persist until `restore()` has read (`dock_manager.py:211-220`), and for the first time
+the geometry a window applies is the one the *previous writer* left instead of the one the same session
+had just stamped with its own defaults.  That is what 10.68 ruled, and it has a consequence nobody
+measured there: the previous writer is not always a window that held the panels this one holds.  The
+self test is such a writer.  Three startup cases built their shells with
+`make_window(..., restore_layout=False)` and no `settings=` (then `tests/test_ui_app.py:1224`, `:1880`,
+`:4477`), and one CLI smoke driver built `MainWindow(controller=controller)` the same way (then
+`tests/test_cli_end_to_end.py:4358`), so they wrote the product's own `PerLeafLab`/`ATreeViewer` keys --
+`_fresh_settings` exists precisely because the suite may not (`tests/test_ui_app.py:640`) -- and the last
+of them archived a window holding `viewport:1` alone.  An earlier build healed that silently, by
+overwriting the store on every launch; honouring the store turned the archive into the arrangement.
+
+**Why the mode never repaired it.**  `restore()` reads `dock/layout_mode` first, because a mode the user
+chose is an instruction and not a geometry, and then rebuilt from it only when the stored order differed
+from the live one.  An archive of `["viewport:1"]` against a window holding `viewport:1, hierarchy:2,
+material:3` reorders nothing -- the stored ids are the head of the live list -- so `_restore_order`
+returned False, `apply_layout_mode` never ran, and `QMainWindow.restoreState`, which had recorded a
+nesting for one dock, improvised for the other two.  The report and the picture then disagreed, and the
+report won every read the UI and the CLI have.
+
+**The ruling.**  A geometry archived for fewer panels than the window holds describes a smaller window,
+so it is not trusted with the arrangement: `restore()` applies the stored mode whenever the archive
+leaves a live panel unnamed, as well as when it reorders the ones it named.  What the archive does speak
+to stays its own -- the order, the hidden set, and the widths of the panels it named -- so a complete
+archive still costs no rebuild, `test_two_sessions_on_one_archive_agree_on_hidden_set_and_geometry`
+still reads its 520/700 back inside `BALANCE_SLACK_PX`, and a stored `grid` or `split_v` is still built
+on sight.  The substitution names itself: `DockManager.restore_note()` (`dock_manager.py:279`) carries
+the sentence, `MainWindow.snapshot()` publishes it as `layout_note` (`main_window.py:1776`), and an
+empty note means the archive was applied as written.  This is 10.71's rule -- a fallback has to say it
+was taken -- read at the one seam where a fallback had been made of geometry instead of a value.
+
+**The writers.**  Those four sites now pass a scratch store (`tests/test_ui_app.py:1225`, `:1882`,
+`:4482`, `tests/test_cli_end_to_end.py:4364`), so the suite cannot leave a window nobody opened in
+somebody's arrangement.  `TestProcessExitCodes` still writes the real keys and is left that way on
+purpose: it launches the product in a child through `run_gui`, the product owns that store, and what it
+archives is a complete self-consistent window.  Keeping a person's arrangement out of the test run
+entirely needs a `settings=` knob on `run_gui`, which `launch_once` already carries (app.py:549); that
+is a product surface decision with its own number, not a fix smuggled into this one.
+
+**The gate.**
+`test_an_archive_of_a_smaller_window_does_not_chain_the_panels_it_never_saw`
+(`tests/test_ui_docks.py:899`) archives a viewport-only window, restores it into a three-panel one, and
+asserts one laid-out rect per area group plus the note that says why.  It fails on the tree before this
+ruling with `3 != 1 : [('A', (0, 0, 1280, 722)), ('B', (0, 723, 1280, 38)), ('C', (0, 762, 1280, 38))]`
+-- the chain, caught as a chain rather than as a width nobody asked for.
+
+**Numbering note.**  10.78 is the next free number after the eight lists' 10.72-10.77, and it is not one
+of those lists: it arrived after the merge, from the field, against `main`.  Nothing in the eight
+reports named it, which is what a write-before-read gate that had been shipping for two phases was
+expected to do -- the archive was never wrong before, because nobody read it.

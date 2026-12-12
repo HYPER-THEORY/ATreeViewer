@@ -4321,6 +4321,7 @@ import time
 sys.path.insert(0, sys.argv[1])
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication
 from atreeviewer.cli.controller import HeadlessController
 from atreeviewer.ui import main_window as main_window_module
@@ -4355,7 +4356,12 @@ def report(state):
 app = QApplication.instance() or QApplication([sys.argv[0]])
 controller = HeadlessController()
 steps.append(["renderer_backend", controller.backends()["renderer"]])
-window = MainWindow(controller=controller)
+# A scratch store, not PerLeafLab/ATreeViewer: this child persists what its window looks
+# like, and that archive is the arrangement a real launch reads back on the next start.
+_settings = QSettings("ATreeViewerGuiSmoke", "run")
+_settings.clear()
+_settings.sync()
+window = MainWindow(controller=controller, settings=_settings)
 steps.append(["constructed", True])
 canvas = window.attach_viewport_canvas()
 steps.append(["canvas", type(canvas).__name__])

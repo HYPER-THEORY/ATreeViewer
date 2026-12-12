@@ -2367,5 +2367,59 @@ class _CountingRenderer(object):
         pass
 
 
+class TestDockStoreIsolation(unittest.TestCase):
+    """A window the suite builds may not archive itself into the store a person launches from.
+
+    Ruling 10.78.  Since 10.68 let :meth:`DockManager.restore` read the archive instead of
+    stamping its own defaults on the way in, whatever sits under ``PerLeafLab``/``ATreeViewer``
+    *is* the arrangement the next real launch applies -- and three startup cases and one smoke
+    driver were building shells without a ``settings=``, so the last of them left a
+    viewport-only window in a person's store and their next launch opened as a vertical chain
+    while ``layout_mode()`` said ``tabs``.
+
+    The scan reads the AST rather than the text so a call whose arguments sit on their own
+    lines still counts; :data:`BUILDERS` names only the constructors whose ``settings=`` picks
+    which store is written, because a bare ``QMainWindow()`` in a dock test has no
+    :class:`DockManager` behind it and cannot persist anything.  What this gate cannot see is a
+    child driver carried as a source string -- ``GUI_SMOKE_DRIVER`` in
+    ``test_cli_end_to_end.py`` is one, and it is the site that shipped the widest miss -- so
+    that call is scoped by hand and reviewed rather than pinned here.  Cost, measured: 0.34 s
+    to parse and walk the 15 ``test_*.py`` files against the 3 s CONTRACT.md 10.8 pays this
+    group.
+    """
+
+    #: Constructors whose ``settings=`` keyword decides which dock store the window writes.
+    BUILDERS = ("MainWindow", "make_window", "launch_once")
+
+    def test_every_window_the_suite_builds_is_given_a_scratch_store(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        offenders = []
+        for name in sorted(os.listdir(here)):
+            if not (name.startswith("test_") and name.endswith(".py")):
+                continue
+            path = os.path.join(here, name)
+            with open(path, "r", encoding="utf-8") as handle:
+                source = handle.read()
+            try:
+                tree = ast.parse(source)
+            except SyntaxError:  # pragma: no cover - a test file that will not import
+                continue
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                callee = getattr(func, "attr", None) or getattr(func, "id", None)
+                if callee not in self.BUILDERS:
+                    continue
+                segment = ast.get_source_segment(source, node) or ""
+                if "settings=" in segment:
+                    continue
+                offenders.append("%s:%d %s()" % (name, node.lineno, callee))
+        self.assertEqual(
+            offenders, [],
+            "these windows default to the product's own dock store, so the suite archives a "
+            "window nobody opened over the arrangement a person left: %s" % (offenders,))
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main(verbosity=2)
