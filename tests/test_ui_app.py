@@ -2051,6 +2051,59 @@ class TestRealAssetLaunch(unittest.TestCase):
         self.window = None
         self.assertEqual(broken.disposes, 1, broken.calls)
 
+    def test_a_representation_choice_survives_clicking_another_row(self):
+        """Ruling 10.70 on the path a user actually takes: two rows of the outliner.
+
+        The badge is what the row claims it draws and ``render_items`` is what the session
+        was told to draw.  Both were re-read from a map that selecting any other row had
+        just emptied, so a pick made from the context menu silently reverted the moment the
+        pointer moved -- the frame went back to the default LOD and the badge with it.
+        """
+        if not _has_asset():
+            self.skipTest("the shipped tier D asset is not on disk")
+        info = self.launch(["--load", _ASSET])
+        window = info["window"]
+        outline = window.hierarchy_tab()
+        view = outline.view
+        model = view.model
+        found = None
+        for candidate in range(40):
+            row = model.row_of_node(candidate)
+            if row < 0:
+                continue
+            reps = view.representations_of(row)
+            clusters = [int(rep.get("cluster", -1)) for rep in reps]
+            shown = [int(rep.get("cluster", -1)) for rep in reps if rep.get("selected")]
+            if len(set(clusters)) > 1 and shown:
+                found = (candidate, row, clusters, int(shown[0]))
+                break
+        self.assertIsNotNone(found, "no node in the first 40 offers a representation choice")
+        node, row, clusters, shown = found
+        target = [c for c in clusters if c != shown][0]
+        other = next(n for n in range(40) if n != node and model.row_of_node(n) >= 0)
+        outline.set_selected_nodes([node])
+        outline.draw_selection()
+        _pump(3)
+        reply = view.choose_representation(row, target)
+        _pump(3)
+        self.assertFalse(reply["refusal"], reply)
+        badge = model.badge(row)
+        drawn = {int(n): int(c) for n, c, _kind in outline.render_items()}
+        self.assertEqual(drawn.get(node), target,
+                         "the pick never reached the draw list: %r" % (drawn,))
+        self.assertEqual(model.representation_ref(row), target, badge)
+        outline.set_selected_nodes([other])
+        _pump(3)
+        self.assertEqual(model.badge(row), badge,
+                         "selecting row %d repainted row %d's badge: %r -> %r"
+                         % (other, node, badge, model.badge(row)))
+        self.assertEqual(model.representation_ref(row), target,
+                         "selecting row %d moved row %d back to another representation"
+                         % (other, node))
+        after = {int(n): int(c) for n, c, _kind in outline.render_items()}
+        self.assertEqual(after.get(node), target,
+                         "the frame disagrees with the badge after a click: %r" % (after,))
+
 
 # ---------------------------------------------------------------------------
 # CONTRACT.md section 5: the load runs on a worker thread

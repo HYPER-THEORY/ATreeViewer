@@ -218,8 +218,10 @@ REQUIREMENT_MAP: tuple = (
         "tests": (
             "SyntheticSessionTest.test_selection_and_representation_rules",
             "SyntheticSessionTest.test_pick_defaults_to_the_selected_node",
+            "RepresentationChoiceSurvivesSelectionTest.test_a_pick_survives_clicking_another_row",
+            "RepresentationChoiceSurvivesSelectionTest.test_dropping_a_row_from_the_selection_keeps_its_choice",
         ),
-        "basis": "INFERRED: contract section 10.1 decides where the picked representation lives",
+        "basis": "contract 10.70 says where a picked representation lives, and 10.1 the field shape it travels in",
     },
     {
         "req": "4.1",
@@ -3044,6 +3046,146 @@ class ControllerBehaviourTest(unittest.TestCase):
             "the door handed back upload order, so the panel mirrors the file",
         )
         self.assertEqual(block[-1, 0].tolist(), [30, 60, 240, 255])
+
+
+class RepresentationChoiceSurvivesSelectionTest(unittest.TestCase):
+    """Ruling 10.70: choosing a row never re-decides what another row draws.
+
+    The per node representation pick used to live inside ``Selection``, and every click on
+    a new row goes through ``add(node, replace=True)``, which emptied that whole map.  So a
+    user who picked a coarser LOD on one node and then clicked an unrelated row watched the
+    first node fall back to its default silently -- in the frame, in the ``representations``
+    answer and in the outliner badge, because all three read the one map the click erased.
+
+    These run on the real controller on purpose: the UI stand-in ``facade.FakeController``
+    already kept its picks in its own per node dict, so no fake in this repository could
+    have shown the leak, and a suite built on fakes passed straight over it.
+    """
+
+    def setUp(self):
+        # type: () -> None
+        from atreeviewer.cli.controller import HeadlessController
+
+        self.controller = HeadlessController(stub_renderer=True)
+        self.path = synthetic()
+        self.controller.load(self.path)
+
+    def tearDown(self):
+        # type: () -> None
+        self.controller.dispose()
+
+    def _choosable_pair(self):
+        # type: () -> tuple
+        """Two nodes that offer a representation other than the default, far apart in the list.
+
+        Far apart rather than adjacent so "unrelated node" is a fact about the tree the asset
+        reports instead of an assumption this case makes about it.
+        """
+        pair = [node for node in range(self.controller.node_count()) if self._other(node)]
+        self.assertGreater(len(pair), 1,
+                           "the fixture asset offers no choice to leak: %r" % (pair,))
+        return pair[0], pair[-1]
+
+    def _other(self, node):
+        # type: (int) -> dict
+        """A representation row whose cluster differs from what this node shows by default.
+
+        Asking for the default would let the leak hide: a pick that equals the fallback reads
+        the same whether or not the session kept it, and only the frame proves the difference.
+        """
+        default = self.controller.default_representation(node)
+        if default is None:
+            return None
+        wanted = int(default["cluster"])
+        for rep in self.controller.representations(node):
+            if int(rep["cluster"]) != wanted:
+                return rep
+        return None
+
+    def _answer(self, node):
+        # type: (int) -> dict
+        """Everything the session says about what this node shows, as one comparable value."""
+        frame = {int(item["node"]): int(item["cluster"])
+                 for item in self.controller.render_items()}
+        return {
+            "chosen": self.controller.chosen_cluster(node),
+            "row": self.controller.node_row(node).get("chosen"),
+            "selected": [int(rep["cluster"]) for rep in self.controller.representations(node)
+                         if rep.get("selected")],
+            "frame": frame.get(int(node)),
+        }
+
+    def test_a_pick_survives_clicking_another_row(self):
+        a, b = self._choosable_pair()
+        self.controller.set_selection([a])
+        self.controller.draw_nodes([a, b])
+        target = self._other(a)
+        reply = self.controller.choose(a, int(target["index"]))
+        self.assertEqual(int(reply["cluster"]), int(target["cluster"]), reply)
+        picked = self._answer(a)
+        self.assertEqual(picked["chosen"], int(target["cluster"]), picked)
+        self.assertEqual(picked["frame"], int(target["cluster"]),
+                         "the answer the session reports never reached the frame")
+        self.controller.set_selection([b])
+        self.assertEqual(self.controller.selected_nodes(), [b],
+                         "the click did not even move the selection, so it proved nothing")
+        self.assertEqual(
+            self._answer(a), picked,
+            "clicking row %d moved row %d's representation: %r -> %r"
+            % (b, a, picked, self._answer(a)),
+        )
+
+    def test_dropping_a_row_from_the_selection_keeps_its_choice(self):
+        a, b = self._choosable_pair()
+        self.controller.set_selection([a, b])
+        self.controller.draw_nodes([a, b])
+        target = self._other(a)
+        self.controller.choose(a, int(target["index"]))
+        picked = self._answer(a)
+        self.controller.unselect([a])
+        self.assertNotIn(a, self.controller.selected_nodes(), "the row was never dropped")
+        self.assertEqual(self._answer(a), picked,
+                         "unselecting row %d took its representation with it" % a)
+        self.controller.clear_selection()
+        self.assertEqual(self.controller.selected_nodes(), [], "the session kept a selection")
+        self.assertEqual(self._answer(a), picked,
+                         "clearing the selection took every row's representation with it")
+
+    def test_a_row_that_was_never_picked_still_answers_for_itself(self):
+        """The other direction of the same rule: one pick is not an asset wide vote."""
+        a, b = self._choosable_pair()
+        self.controller.set_selection([a, b])
+        self.controller.draw_nodes([a, b])
+        before = self._answer(b)
+        self.assertIsNone(before["row"], "the fixture node arrived with a pick already made")
+        self.assertEqual(before["chosen"], before["frame"],
+                         "the unpicked node was not on the frame at its default to begin with")
+        target = self._other(a)
+        self.controller.choose(a, int(target["index"]))
+        self.assertNotEqual(int(target["cluster"]), int(before["frame"]),
+                            "the pick asked for the cluster the other node already shows")
+        self.assertEqual(self._answer(b), before,
+                         "one node's pick moved another node's representation")
+
+    def test_a_new_asset_starts_without_inheriting_choices(self):
+        a, _b = self._choosable_pair()
+        self.controller.set_selection([a])
+        target = self._other(a)
+        self.controller.choose(a, int(target["index"]))
+        self.assertEqual(self.controller.chosen_cluster(a), int(target["cluster"]))
+        self.controller.load(self.path)
+        default = self.controller.default_representation(a)
+        self.assertIsNotNone(default, "the asset reports no default to fall back to")
+        self.assertEqual(self.controller.chosen_cluster(a), int(default["cluster"]),
+                         "a reload kept a cluster number from the load that made it")
+
+    def test_the_selection_holds_no_choice_for_a_click_to_erase(self):
+        """Structural half of 10.70: the answer lives where selecting cannot reach it."""
+        for name in ("pick", "set_pick", "forget", "_picks"):
+            self.assertFalse(
+                hasattr(self.controller.selection, name),
+                "Selection still carries %s, so replacing it drops representation state" % name,
+            )
 
 
 class MalformedContainerTest(CliSessionCase):

@@ -5318,3 +5318,102 @@ the alternative is a traceback in a Qt slot -- the window's `controller_error()`
 shape is untouched, so a delivered run's `stats` stays comparable with a recorded one.  And the `note` slot
 is still the viewport's idle line only -- what changed is how the count is obtained, not what the line says
 for any state that could already be reached.
+
+## 10.70 A representation pick belongs to the node, so selecting another row stops taking it back
+
+**What a person saw.**  Changing one node's representation changed what an unrelated node drew.
+Reproduced on the shipped tier D asset: ask node 0 for LOD 2 -- it offers clusters 20, 21, 22, so
+the ask is 22 -- then click any other row, and node 0 is back on 20.  Its frame, its
+``chosen_cluster``, the ``chosen`` key of its row and the tick in the pick menu moved together, and
+twelve picks spread over the tree went back to their defaults in the one click.
+
+**Where the choice lived.**  ``Selection`` held two unrelated things: the ordered node list and a
+``_picks`` map (controller.py:177, born together in ``42c15d3``).  Every selection change replaces,
+because ``select_nodes`` puts the first cleaned node in with ``add(node, replace=True)``
+(controller.py:1232) and that call emptied ``_picks`` whole; ``discard`` popped one entry and
+``clear_selection`` cleared the map the same way.  The outliner mirrors the current row onto the
+session whenever the row selection moves -- ``_on_selection_changed`` -> ``_push_to_session`` ->
+``setter(nodes)`` (hierarchy_outline.py:1350, 1382) -- so a click whose only job was to look at a
+different node erased the pick for all 291 of them.  Nothing could win it back, because the three
+doors that answer "what does this node show" all read the erased map: ``chosen_cluster``,
+``node_row["chosen"]`` and the ``selected`` flag ``representations`` marks, and ``render_items``
+resolves every drawn node through ``chosen_cluster``.  Section 3 already had the rule on the books:
+"LOD is fully manual: whatever representation the UI picked is drawn" (docs/CONTRACT.md:342).  A
+pick a click can erase is not a manual LOD; it is a default with extra steps.
+
+**Which change owns it.**  Three, none of them intending this.  ``42c15d3`` (2026-11-29) wrote
+``Selection`` with ``_picks`` inside it.  ``c6e5689`` (2026-11-30) made a selection change replace
+by clearing, which is what turned the shared container into a shared lifetime.  ``5ac60c9``
+(contract 10.35) replaced the graph tab with the outliner and started pushing the row selection into
+the session, which is what put the erasing call behind a mouse click.  No rule asked for the coupling:
+``pick`` was already refused without an asset (controller.py:261) precisely because it is a statement
+about a node, not about a cursor.
+
+**The fix.**  The choice is the controller's own ``Dict[int, int]`` (controller.py:296), written at
+one door -- ``_apply_choice`` (controller.py:1185) -- and read through ``_picked_cluster``
+(controller.py:1417) by the three reporting doors above.  It is reset where its meaning ends: a load,
+because a cluster number only means something inside one resource, and a teardown (controller.py:638,
+3756).  ``Selection`` is now an ordered set and nothing else; ``pick``, ``set_pick``, ``forget`` and
+``_picks`` are gone from it, ``forget`` having had no caller anywhere in the repository.  A node the
+user never selected keeps its own pick and reports it, which is what makes ``node_row["chosen"]`` a
+statement about the node rather than about the cursor.
+
+**What was measured.**  ``cache/rep_flap_probe.py`` reads every node's answer -- the cluster the draw
+list would paint, ``chosen_cluster``, the row's published pick, and the ``selected`` tick -- before and
+after each act, through ``app.build_controller()``, which is the door ``python -m atreeviewer`` opens on
+the tier D asset.  On HEAD: one pick moves 1 node (correct), the next click on an unrelated node moves
+node 0 back -- ``[22, 22, [22]] -> [20, None, [20]]`` -- and twelve picks followed by one click on a row
+nobody touched move **12 of 291**, every one of them a revert.  After the fix the same script reports
+1 / 0 / 0 / 0 / 0 and reads node 0 back as ``chosen 22, picked 22, selected [22]``.
+``cache/rep_probe.py``, written while this was still a mystery, is why the fix is where it is: a single
+``choose`` on the real asset already moved exactly ``[0]``, so the defect never lay in the pick, only in
+the erase.  ``cache/rep_leak_probe.py`` runs the same sequence against the generated asset with the
+frame in the diff.
+
+**Why no test saw it.**  ``facade.FakeController`` keeps its picks in its own per-node ``_chosen``
+dict (facade.py:1715, written at 2250), which ``set_selection`` never touches.  Every UI case in this
+repository has therefore been asserting a session that behaved correctly while the product did not --
+the stand-in was more faithful to section 3 than the controller was, which is the same asymmetry 10.69
+records for ``stats()``.  That is why both new cases run on the real controller.
+
+**The gate.**  ``tests/test_cli_end_to_end.py:RepresentationChoiceSurvivesSelectionTest`` -- five cases
+on a real ``HeadlessController``: a pick survives the click that selects another row (row answer, tick
+and frame together), ``unselect`` and ``clear_selection`` leave it alone, a node nobody picked keeps its
+own default, a reload does not inherit cluster numbers from the resource that made them, and ``Selection``
+exposes no representation state for a click to erase.  ``tests/test_ui_app.py`` adds the user's own path:
+launch on the shipped asset, select the row, draw it, choose a representation, then select a different
+row -- the badge, the model's ``representation_ref`` and the draw list must still agree.  Against HEAD's
+``controller.py`` (swapped in and restored by ``cache/prefix_run.py``) the CLI class returns **3 failures
+of 5** and the outliner case fails **``20 != 21``** on its last assertion: the row still claimed the pick
+while the frame had gone back to the default, which is exactly the disagreement a person reports as "an
+unrelated node changed".  Restoring only the erase -- ``self._picks = {}`` before the replacing ``add`` --
+reproduces the frame failure without putting ``_picks`` back in ``Selection``.  Two cases pass on both
+trees by design, because they pin the opposite overreach rather than the leak: one pick is not an asset
+wide vote, and a fresh asset is not the old one.
+
+**Tiers and pixels.**  ``tools/check_ascii.py`` and ``tools/check_py310.py`` clean (85 and 71 files).
+The delivered default run is 1044 pass / 0 fail / 0 error / 7 skip, where the 10.69 ruling recorded 1038;
+``--full`` is 1051 / 0 / 0 / 0 against 1045 -- six new cases, nothing retired.  ``tools/visual_acceptance.py
+--budget 600`` on a visible desktop: 60 shots, 0 failed, 0 blocked, 0 checks failed, archive 5 compared /
+0 drifted, exit 0.  No acceptance step chooses a representation, so every frame the gate holds is a
+default-pick frame, and this ruling changes what happens after a pick.
+
+One case in those runs is not steady, and it is not this ruling's:
+``test_core_format.HierarchyProjectionAssetTest.test_fifty_cache_hits_stay_below_one_build`` compares two
+sub-2 ms wall-clock samples with a bare ``assertLess`` -- "50 cache hits (0.001905 s) exceeded one build
+(0.001803 s)" -- so it flips when the machine is busy.  Looped twelve times on this tree it failed once, and
+twelve times on HEAD's controller it failed four: machine noise rather than a changed code path, recorded here
+so the next reader does not charge it to 10.70.  Tightening that gate -- an absolute ceiling, or a median over
+repeats -- is a debt this ruling does not take on.
+
+**Not claimed.**  Choosing still does not draw: ``_apply_choice`` adds the node to the *selection* and
+leaves ``_drawn`` to the row toggle, which is 10.42 and still asserted by
+``test_choosing_a_representation_never_draws_the_row``.  Picks never cascaded to children and this does
+not start.  A bare ``pick`` with no argument still pins the default explicitly rather than deleting the
+entry, so "the user chose the default" and "the user chose nothing" stay indistinguishable on the frame --
+they were before too, and narrowing that is a protocol question, not a leak.  Nothing here persists a pick
+across processes.  And one observation this ruling leaves where it found it: an offscreen acceptance run
+without ``--allow-offscreen`` refuses before it captures and still writes the product dock scope on the way
+out, so check 91 reports that refusal as ``new product keys ['dock/layout_mode', ...]`` against a scope it
+had measured at 0 keys; it is why the gate above was run on a desktop, and it is a tool defect with its own
+subject.

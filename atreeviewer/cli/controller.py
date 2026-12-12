@@ -175,41 +175,34 @@ def _as_list(value: Any) -> List[Any]:
 
 
 class Selection(object):
-    """Ordered set of node indices plus the per node representation choice."""
+    """Ordered set of node indices, and nothing else.
+
+    Ruling 10.70: this used to also hold the per node representation choice, so every
+    ``add(node, replace=True)`` -- which is what a click on another row does -- dropped
+    the choice for every other node in the session.  A pick now lives on the controller,
+    where changing who is selected cannot reach it.
+    """
 
     def __init__(self) -> None:
         self._nodes: List[int] = []
-        self._picks: Dict[int, int] = {}
 
     def nodes(self) -> List[int]:
         return list(self._nodes)
 
     def clear(self) -> None:
         self._nodes = []
-        self._picks = {}
 
     def add(self, node: int, replace: bool = False) -> None:
         if replace:
             self._nodes = []
-            self._picks = {}
         if node not in self._nodes:
             self._nodes.append(int(node))
 
     def discard(self, node: int) -> bool:
         if node in self._nodes:
             self._nodes.remove(int(node))
-            self._picks.pop(int(node), None)
             return True
         return False
-
-    def pick(self, node: int) -> Optional[int]:
-        return self._picks.get(int(node))
-
-    def set_pick(self, node: int, cluster: int) -> None:
-        self._picks[int(node)] = int(cluster)
-
-    def forget(self, node: int) -> None:
-        self.discard(node)
 
 
 class _ChannelSource(object):
@@ -295,6 +288,12 @@ class HeadlessController(object):
         #: decides what the viewport holds.  The ruling deletes the hidden deny list this
         #: used to be, together with the parent map its cascade walked.
         self._drawn: set = set()
+        #: Ruling 10.70: node -> the cluster the UI picked for it.  A choice about *what*
+        #: to draw, not about *what* is selected, so it lives here instead of inside
+        #: ``Selection``: re-selecting a row must not quietly change another row's
+        #: representation.  A node absent from this map falls back to
+        #: ``default_representation``, and only a new asset or a teardown resets it.
+        self._picks: Dict[int, int] = {}
         self._channel: str = self._default_channel()
         self._vertex_color_mode: str = "raw"
         self._voxel_backend: str = "hardware"
@@ -634,6 +633,9 @@ class HeadlessController(object):
         self._stats["last_load_ms"] = round(float(elapsed_ms), 3)
         self.selection.clear()
         self._drawn = set()
+        # A cluster number means something inside one resource, so a choice carried to
+        #: the next asset would be an answer about a node that never asked it.
+        self._picks = {}
         self._materials = table
         #: Row -> .T3D path, so the editor can say which file a row came from.  The
         #: material table itself holds no provenance: dev1's MaterialParams stores the
@@ -998,7 +1000,7 @@ class HeadlessController(object):
             # to len(representations), so this key is a list of rows, never a count.
             "representations": reps,
             "representation_count": len(reps),
-            "chosen": self.selection.pick(int(node)),
+            "chosen": self._picked_cluster(int(node)),
             # Ruling 10.42: the row's toggle reads this, and ``nodes`` carries it so a script
             # sees the draw set directly instead of re-deriving it from a deny list.
             "drawn": self.is_drawn(int(node)),
@@ -1021,7 +1023,7 @@ class HeadlessController(object):
         reps = list(resource.representations(int(node)))
         default = self.default_representation(int(node))
         default_cluster = None if default is None else int(default["cluster"])
-        chosen = self.selection.pick(int(node))
+        chosen = self._picked_cluster(int(node))
         out: List[Dict[str, Any]] = []
         for index, rep in enumerate(reps):
             item = self._representation_row(int(node), rep)
@@ -1129,7 +1131,7 @@ class HeadlessController(object):
             raise CommandError("node %d has no representation" % int(node))
         match: Optional[Dict[str, Any]] = None
         if ref is None:
-            stored = self.selection.pick(int(node))
+            stored = self._picked_cluster(int(node))
             for rep in reps:
                 if stored is not None and int(rep.get("cluster", -1)) == int(stored):
                     match = rep
@@ -1177,7 +1179,10 @@ class HeadlessController(object):
     def _apply_choice(self, node: int, match: Dict[str, Any]) -> Dict[str, Any]:
         cluster = int(match["cluster"])
         previous = self.chosen_cluster(node)
-        self.selection.set_pick(node, cluster)
+        # Ruling 10.70: the choice belongs to the node, not to the act of
+        # selecting it, so it is recorded outside Selection -- clicking another
+        # row cannot take this node's representation away.
+        self._picks[int(node)] = int(cluster)
         if node not in self.selection.nodes():
             self.selection.add(node)
         self.notify("pick", {"node": node, "cluster": cluster, "kind": match.get("kind")})
@@ -1409,9 +1414,17 @@ class HeadlessController(object):
             "nodes": self.node_count() if self.resource is not None else 0,
         }
 
+    def _picked_cluster(self, node: int) -> Optional[int]:
+        """The cluster the user picked for this node, or None while it has no pick.
+
+        Ruling 10.70: this answer outlives the selection it was made from, so the
+        rows the outliner reads stay the rows the user left behind.
+        """
+        return self._picks.get(int(node))
+
     def chosen_cluster(self, node: int) -> Optional[int]:
         self.require_resource()
-        pick = self.selection.pick(node)
+        pick = self._picked_cluster(node)
         if pick is not None:
             return int(pick)
         default = self.default_representation(int(node))
@@ -3740,6 +3753,7 @@ class HeadlessController(object):
         self._materials = None
         self._material_sources = {}
         self._drawn = set()
+        self._picks = {}
         self._depth_sphere = None
         self.resource = None
         self._listeners = []
