@@ -2155,7 +2155,7 @@ class HeadlessController(object):
         # The command door filters the text; this one guards the numbers, because the UI's
         # drag and wheel handlers call this method directly. ``_focus_camera`` has held its
         # own copy of this rule since 10.36 and the three movers never did, so a non-finite
-        # delta arrived through the CLI grammar alone (CONTRACT.md 10.72).
+        # delta arrived through the CLI grammar alone (CONTRACT.md 10.76).
         if not all(protocol.is_finite(value) for value in values):
             raise CommandError("camera %s needs finite numbers, got %s" % (action, values))
         try:
@@ -3989,7 +3989,7 @@ class HeadlessController(object):
             # camera adds them to itself: one accepted value leaves every later camera reply
             # -- stats included -- carrying a number the protocol has no form for, and only a
             # reload rebuilt the object, because ``fit`` reframes target and distance and
-            # leaves ``yaw`` alone (CONTRACT.md 10.72).
+            # leaves ``yaw`` alone (CONTRACT.md 10.76).
             return self.drive_camera(args[0], command.tail_floats(1))
         if name == "render":
             command.require(2)

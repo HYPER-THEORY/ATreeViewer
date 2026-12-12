@@ -133,7 +133,7 @@ CAMERA_LINES = (
 #: data verb line, because the thing missing is a box to frame, not a session to draw in.
 FIT_REFUSAL = "camera fit needs an asset to frame, run 'load <path>' first"
 
-#: The camera arguments ruling 10.72 refuses.  ``float()`` spells every one of these, the
+#: The camera arguments ruling 10.76 refuses.  ``float()`` spells every one of these, the
 #: orbit camera adds them to itself, and the envelope has no form for them, so accepting
 #: one used to mean the session answered ``NaN`` from then on: ``camera fit`` reframes
 #: target and distance and leaves ``yaw`` alone, so nothing but a reload rebuilt the object.
@@ -359,7 +359,7 @@ class EmptySessionPostureTest(unittest.TestCase):
         )
 
     def test_a_non_finite_camera_argument_refuses_and_changes_nothing(self):
-        """Ruling 10.72: an empty session cannot be poisoned through its own camera verb.
+        """Ruling 10.76: an empty session cannot be poisoned through its own camera verb.
 
         10.39 put ``camera`` outside ``REQUIRES_ASSET`` -- the sky is a world ray, so a drag
         has to answer with nothing loaded -- which handed a session with no asset four verbs
@@ -1018,7 +1018,7 @@ class EmptySessionWireTest(unittest.TestCase):
             harness.assert_undrawn(frame["pixels"], "the wire frame")
 
     def test_the_wire_refuses_a_non_finite_camera_argument_and_still_steers(self):
-        """Ruling 10.72 across the process boundary, on a session with nothing loaded.
+        """Ruling 10.76 across the process boundary, on a session with nothing loaded.
 
         A reply existing is already half the claim: every line of this conversation is decoded
         by ``harness.strict_reply_loads``, so a single ``NaN`` anywhere in the transcript ends
@@ -1035,7 +1035,7 @@ class EmptySessionWireTest(unittest.TestCase):
         moved = data_of(self.reply_for(CAMERA_RECOVERY_LINE), "camera")
         # ``camera orbit 12 -6`` reported revision 4 and the one legal move after eight
         # refusals reports 5, so the refusals between them did nothing at all -- which is the
-        # half of ruling 10.72 that a refusal has to be: no state, no count, no poison.
+        # half of ruling 10.76 that a refusal has to be: no state, no count, no poison.
         self.assertEqual(
             moved["revision"],
             before["revision"] + 1,
@@ -1077,7 +1077,7 @@ class EmptySessionWireTest(unittest.TestCase):
         stats = self.last_reply_for("stats")["data"]
         self.assertEqual(int(stats["renders"]), 3, "the session miscounted the frames it drew")
         # One error per refused line: the data verbs, ``camera fit`` with its own reason, and
-        # the non-finite arguments ruling 10.72 refuses.  The legal move that follows them is
+        # the non-finite arguments ruling 10.76 refuses.  The legal move that follows them is
         # not an error, so it is in none of these three counts.
         refused = len(DATA_LINES) + 1 + len(POISON_CAMERA_LINES)
         self.assertEqual(

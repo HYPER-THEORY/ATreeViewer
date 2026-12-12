@@ -6,7 +6,7 @@ Responsibilities:
   JSON envelope back, with a per command timeout and a total wall clock budget;
   a reply line is decoded strictly, so a bare ``NaN`` or ``Infinity`` is a harness
   error on every wire test and not a number that parses into a passing assertion
-  (contract 10.72);
+  (contract 10.76);
 * assert on envelopes without importing pytest (contract section 7 forbids it);
 * discover tests/test_*.py by file path, run them per suite and keep every
   item's duration;
@@ -1036,7 +1036,7 @@ def refuse_constant(name: str) -> Any:
     Contract section 6 promises one JSON object per line, which a bare ``NaN`` or
     ``Infinity`` breaks for every strict reader: Python's decoder spells them back as
     floats and never complains, so a session poisoned by a non-finite number used to
-    read as a passing conversation.  Ruling 10.72 makes this the only way the harness
+    read as a passing conversation.  Ruling 10.76 makes this the only way the harness
     decodes a reply line.
     """
     raise HarnessError("a reply may not carry %s; the envelope holds finite numbers only" % name)

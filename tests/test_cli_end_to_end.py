@@ -660,7 +660,7 @@ def _read(path: str) -> str:
 
 
 class NumberProtocolTest(unittest.TestCase):
-    """Ruling 10.72: what the wire may carry, and what the grammar may accept.
+    """Ruling 10.76: what the wire may carry, and what the grammar may accept.
 
     Section 6 promises "one JSON object per line", and ``float`` makes that a claim with two
     ends to it: Python's own serializer spells ``NaN`` and ``Infinity`` for a non-finite
@@ -688,7 +688,7 @@ class NumberProtocolTest(unittest.TestCase):
             self.assertIsNone(reply["data"]["eye"][0], "an unstatable number was written as a value")
             self.assertEqual(reply["data"]["kept"], 2.5, "the refusal dropped the numbers it could carry")
             # The mutation check, stated as a fact about the standard library rather than a
-            # skipped assertion: the default serializer really did write the line 10.72 forbids.
+            # skipped assertion: the default serializer really did write the line 10.76 forbids.
             naive = json.dumps({"data": payload}, ensure_ascii=True)
             self.assertIn("NaN" if math.isnan(value) else "Infinity", naive)
             self.assertRaises(harness.HarnessError, harness.strict_reply_loads, naive)
@@ -773,7 +773,7 @@ class NumberProtocolTest(unittest.TestCase):
         self.assertTrue(all(math.isfinite(v) for v in _floats(data)), "the camera never came back")
 
     def test_the_grammar_and_its_docs_state_the_rule(self):
-        """10.72's other half: the promise is published where a user reads it."""
+        """10.76's other half: the promise is published where a user reads it."""
         summary = protocol.help_text()
         self.assertIn(protocol.NUMBER_RULE, summary, "the grammar summary no longer states the number rule")
         self.assertTrue(summary.endswith(protocol.NUMBER_RULE), "the rule belongs at the end of the summary")
@@ -956,7 +956,7 @@ class GrammarErrorTest(CliSessionCase):
             ("camera twist 1 2", "expected fit|focus|orbit|pan|zoom"),
             ("camera orbit", "needs 2"),
             ("camera orbit a b", "must be numbers"),
-            # Ruling 10.72: the same door refuses the three words ``float`` can spell and
+            # Ruling 10.76: the same door refuses the three words ``float`` can spell and
             # JSON cannot carry. They are grammar errors, not dirty state.
             ("camera orbit nan 0", "must be finite"),
             ("camera pan 1 NAN", "must be finite"),
@@ -1019,7 +1019,7 @@ class GrammarErrorTest(CliSessionCase):
         self.assertIsNone(self.proc.returncode, "the child must still be running")
 
     def test_every_line_this_conversation_wrote_is_strict_json(self):
-        """Ruling 10.72 on the bytes, not on the dict a lenient parse produced.
+        """Ruling 10.76 on the bytes, not on the dict a lenient parse produced.
 
         The pooled child is the one the whole grammar conversation runs through, so this
         reads the refusals, the dirty state paths and the ok replies together: every line it
@@ -1383,7 +1383,7 @@ class NewVerbTest(CliSessionCase):
         self.assertIn("layer|all|none", usage["debug"])
         self.assertIn("clear_map", usage["material"])
         self.assertIn("timeout", usage["wait"])
-        # Ruling 10.72: the grammar says out loud that a number has to be finite.
+        # Ruling 10.76: the grammar says out loud that a number has to be finite.
         docs = dict((name, doc) for name, _usage, doc in protocol.COMMANDS)
         self.assertIn("finite", docs["camera"], "the camera line no longer names what it refuses")
         self.assertIn(protocol.NUMBER_RULE, protocol.help_text())

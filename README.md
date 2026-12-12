@@ -121,7 +121,7 @@ always carries a non empty `err`, diagnostics go to stderr and never into stdout
 
 The line is strict JSON, so it holds no `NaN` and no `Infinity`, and a number a
 command asks for has to be finite: `nan`, `inf`, `-inf` and `infinity` are refused
-at the argument rather than added to the session (contract 10.72). A non-finite
+at the argument rather than added to the session (contract 10.76). A non-finite
 value that reaches the envelope from somewhere else turns that reply into a
 failure naming the field that held it.
 

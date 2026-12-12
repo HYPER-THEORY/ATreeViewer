@@ -531,7 +531,7 @@ voxel_backend <hardware|compute>
 voxel_granularity <voxel|voxel_brick>
 debug <layer|all|none> <on|off>
 camera fit|focus <x0> <y0> <z0> <x1> <y1> <z1>|orbit <dx> <dy>|pan <dx> <dy>|zoom <delta>
-                           # the numbers are finite; nan, inf and -inf are refused (10.72)
+                           # the numbers are finite; nan, inf and -inf are refused (10.76)
 render <width> <height> [png_path]
 material list
 material <index> map <bc|normal> <path>
@@ -561,7 +561,7 @@ A number a command asks for is a finite number: `nan`, `inf`, `-inf` and
 `infinity` are refused at the argument, since the orbit camera adds what it is
 given and a value that enters session state leaves only when the session is
 rebuilt. A non-finite number that reaches the envelope from anywhere else is
-reported as a failure naming the field that held it (10.72).
+reported as a failure naming the field that held it (10.76).
 
 ## 7. Conventions
 
@@ -5520,7 +5520,7 @@ in progress `main` took dev1's corner card ruling as 10.67, dev5's dock split as
 status line reading as 10.69 and the representation pick as 10.70.  Nothing here depends on
 those four, and nothing in them depends on this one.
 
-## 10.72 A number JSON has no name for is refused at the argument, never written to the wire
+## 10.76 A number JSON has no name for is refused at the argument, never written to the wire
 
 **The report.**  The user handed over a three item batch, L6, holding `atreeviewer/cli/protocol.py`,
 the camera numeric arguments in the controller and the CLI protocol compliance tests as one
@@ -5677,7 +5677,7 @@ disagreement on L6-2 stays on record as the review wrote it (dev1 and dev4 P1, m
 README's camera table is missing the `focus` and `voxel_granularity` rows, which is dev4's
 surface and pre-dates this batch.
 
-**Numbering note.**  This section is 10.72, one past the merged 10.71 that the branch was cut at.
+**Numbering note.**  This section is 10.76, one past the merged 10.71 that the branch was cut at.
 It touches the same `protocol.py` the 10.71 round left alone and no code 10.71 changed, so it
 cannot disagree with it; it does correct one fact in the review that produced it, in **What came
 out** above -- `camera fit` does not clear a poisoned `yaw`.

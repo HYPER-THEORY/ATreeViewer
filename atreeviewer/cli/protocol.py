@@ -8,7 +8,7 @@ The tokenizer accepts double quoted arguments so Windows paths and material
 names with spaces survive, and an unquoted semicolon separates several commands
 on one input line, which makes one shot invocations readable.
 
-Two rules of section 6 that only ruling 10.72 puts in writing, because the code
+Two rules of section 6 that only ruling 10.76 puts in writing, because the code
 leaked on both of them:
 
 * A reply is **strict JSON**. ``NaN`` and ``Infinity`` are what Python's ``float``
