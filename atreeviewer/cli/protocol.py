@@ -61,7 +61,7 @@ COMMANDS: Tuple[Tuple[str, str, str], ...] = (
     ("representations", "<node>", "representations of one node, in stored order: voxel levels from LOD0 (finest), then the mesh appended after them"),
     ("select", "<node...>", "replace the selection, no argument clears it"),
     ("unselect", "<node...>", "remove nodes from the selection"),
-    ("pick", "[index-or-label] | <node> <index-or-label>", "choose the representation drawn: a lone argument is the representation of the selected node, a leading node picks on that node, a number is that node's representations row first and its representation index otherwise, no argument restores that node's default"),
+    ("pick", "[<slot>|slot:<slot>|rep:<id>|<label>] | <node> <the same>", "choose the representation drawn: a lone argument is the representation of the selected node and a leading node picks on that node; a bare number is a slot, which is that node's position in the representations reply, and it reads as a representation id only when no slot of the node reaches it; slot:<n> and rep:<id> state which of the two channels is meant, and a row handed back from representations whose slot and id name different rows is refused rather than resolved against whichever is checked first; an exact label, or a kind naming exactly one row, resolves before either number; no argument restores that node's default"),
     ("channel", "[name]", "read or set the visualization channel"),
     ("vertex_color", "<raw|semantic>", "how the vertex color channel is interpreted"),
     ("voxel_backend", "<hardware|compute>", "how voxel representations are drawn"),
@@ -158,22 +158,37 @@ ENVELOPE_KEYS = ("ok", "cmd", "data", "ms", "err")
 
 
 #: Every name a reply used to carry for the thing this build calls a representation,
-#: mapped to the name it carries now.  This is NAMING.md 2.B read back off the tree before
-#: the rename (``git show 4d19774:atreeviewer/cli/protocol.py`` and the same file's
-#: controller), and it is the same map ``tools/_apply_naming.py`` applies as ``KEYS``.  A
-#: ``None`` value is a key that left the contract with no successor rather than a key that
-#: was renamed: the value it carried has no column in a format 4 container (B07, B14) or no
-#: field in the fixed header (B15), whose size and per field offsets are dev6's single source
-#: (``atreeviewer.core.container.HEADER_SIZE`` and the derived ``HEADER_FIELD_OFFSETS``,
-#: cross-checked against ``DOCUMENTED_OFFSETS`` at import), so no reply in this build can
-#: answer it.  This module carries no offset of its own: it is the wire grammar, and a byte
-#: count written here would be a second table nobody checks against the first.
+#: mapped to the name it carries now.  This is NAMING.md 2.B read back off the tree before the
+#: rename, and the reading was re-measured rather than trusted: at ``4d19774`` these names are
+#: reply keys in ``atreeviewer/cli/controller.py`` (``cluster`` 19, ``part`` 9, ``voxel_cluster``
+#: 8), in ``atreeviewer/core/resource.py`` and in ``atreeviewer/cli/_fallback.py``, while that
+#: commit's ``protocol.py`` carries none of them as a key -- the grammar file has never been the
+#: side that wrote them.  ``tools/_apply_naming.py`` applied 8 of these 14 as ``KEYS`` (it was a
+#: source rewriter, so it handled only the names that appear in code); the other six --
+#: ``builder_version``, ``cluster_bounds``, ``cluster_count``, ``cluster_summary``,
+#: ``published_cluster``, ``voxel_cluster_indices`` -- are here because they did cross the wire as
+#: reply keys and the rewriter had no reason to touch them.  A ``None`` value is a key that left
+#: the contract with no successor rather than a key that was renamed: the value it carried has no
+#: column in a format 4 container (B07, B14) or no field in the fixed header (B15), whose size and
+#: per field offsets are dev6's single source (``atreeviewer.core.container.HEADER_SIZE`` and the
+#: derived ``HEADER_FIELD_OFFSETS``, cross-checked against ``DOCUMENTED_OFFSETS`` at import), so no
+#: reply in this build can answer it.  This module carries no offset of its own: it is the wire
+#: grammar, and a byte count written here would be a second table nobody checks against the first.
+#:
+#: Thirteen of the fourteen have been seen on a real reply stream: replaying a pre-rename
+#: session (the ``bf5df80^`` build on the archived format 3 asset, and on that build's own
+#: synthetic fixtures) through :func:`strict_loads` refused 10 of 24 replies and named 13 distinct
+#: retired keys, with no line that carries a retired key accepted and no clean line refused.
+#: ``cluster_count`` is the exception, and it stays a defensive entry rather than a measured one:
+#: at ``4d19774`` it was produced by ``atreeviewer/core/resource.py`` and the fallback reader, and
+#: neither capture reached the fallback path, so this build refuses a reply that carries it
+#: without claiming a transcript that showed one.
 #:
 #: Only names that could actually be *keys* of a reply belong here.  ``part_index`` and
-#: ``mesh_cluster_index`` were dtype field reads inside the controller and ``node_mesh_cluster``
-#: was an accessor name, so none of them ever crossed the wire as a key and refusing them
-#: would claim a migration that does not exist.  The hierarchy bundle keys B28
-#: (``rep_cluster``, ``clusters_own``, ``chosen_cluster``) and the geometry row key
+#: ``mesh_cluster_index`` were dtype field reads inside the controller (3 hits at ``4d19774``) and
+#: ``node_mesh_cluster`` was an accessor on the resource, so none of them ever crossed the wire as
+#: a key and refusing them would claim a migration that does not exist.  The hierarchy bundle keys
+#: B28 (``rep_cluster``, ``clusters_own``, ``chosen_cluster``) and the geometry row key
 #: ``cluster_space`` are the controller-to-UI seam rather than the wire, and
 #: ``atreeviewer.ui.facade`` refuses those.
 RETIRED_WIRE_KEYS: Dict[str, Optional[str]] = {
@@ -243,12 +258,13 @@ class CommandError(Exception):
 
 
 #: Retired nouns a person who learned the old field names types where a verb belongs, and the
-#: command line that answers the question instead.  The measured record matters here: the
-#: pre-rename grammar (``git show 4d19774:atreeviewer/cli/protocol.py``) lists the same 25 command
-#: names this build answers, and none of them was ever spelled with a retired word -- so this is
-#: not a rename table, it is a direction.  ``cluster 1`` used to be a plausible reading of "the
-#: rows of node 1"; the reply that only said "unknown command" left the caller to rediscover the
-#: verb, which is the half of a refusal the rename ruling is supposed to carry.
+#: command line that answers the question instead.  The measured record matters here, and it was
+#: re-read for this round: the pre-rename grammar (``git show 4d19774:atreeviewer/cli/protocol.py``)
+#: lists the same 25 command names this build answers -- the two sets are equal, and neither
+#: intersects this table -- so this is not a rename table, it is a direction.  ``cluster 1`` used to
+#: be a plausible reading of "the rows of node 1"; the reply that only said "unknown command" left
+#: the caller to rediscover the verb, which is the half of a refusal the rename ruling is supposed
+#: to carry.
 RETIRED_COMMAND_WORDS: Dict[str, Optional[str]] = {
     "cluster": "representations <node>",
     "clusters": "representations <node>",
@@ -278,6 +294,59 @@ def unknown_command_note(name: str) -> str:
                 "tree holds" % (name, retired))
     return "unknown command '%s'; %s, and the verb that reads it is '%s'" % (
         name, retired, replacement)
+
+
+#: The three boundaries of the :data:`COMMANDS` ``pick`` row, and the sentence each one answers.
+#: ``atreeviewer.cli.controller`` owns those sentences (rulings 10.83 and the two-channel door
+#: :func:`atreeviewer.cli.controller._explicit_reference` reached with ``c7add9a``); this table
+#: exists so the *grammar* file states, in the words a caller hears, what its own line promises,
+#: and so a change to one of the three can be caught by re-asking the session rather than by
+#: reading a diff.  It is not a second authority: nothing in the product builds a refusal from it,
+#: and :func:`pick_grammar_replay` below compares it against what a live session says.
+#:
+#: The literals are a measured capture, not a paraphrase: tier C of the shipped asset set
+#: (``Tree_Yoshino_Cherry_01_C.atree``, 637 representations, node 8 whose ladder is slots 0..6
+#: carrying ids ``1 2 3 4 5 6 0``), so id 1 and slot 1 are two rows and the conflict case is
+#: reachable without inventing a shape.  Each ``fragment`` is the tail of the sentence, because the
+#: head names the node and the door, which is the part a ruling may reword without changing what is
+#: refused.
+PICK_GRAMMAR_REPLAY: Tuple[Tuple[str, Any, str], ...] = (
+    # The id channel, asked past the end of the table: the reply states the asset's own count and
+    # the inclusive range, so the caller learns the bound and not merely the refusal.
+    ("rep_past_the_table", "rep:9999",
+     "names representation 9999, the loaded asset has 637 of them (0..636)"),
+    # The absent marker is not a row.  A structured array reads -1 as the last row of the table,
+    # which is the whole reason the door refuses the number instead of clamping it.
+    ("rep_absent_marker", "rep:-1",
+     "-1 is the absent marker, not a row of the table"),
+    # Both channels stated, disagreeing.  Only reachable through a mapping (the row
+    # ``representations`` hands out), never from the command line, so the ref is the dict.
+    ("slot_and_id_disagree", {"index": 1, "representation_index": 1},
+     "states slot 1 and representation 1, which are two different rows"),
+)
+
+
+def pick_grammar_replay(session: Any, node: int = 8) -> List[Tuple[str, str, bool]]:
+    """Ask ``session`` each :data:`PICK_GRAMMAR_REPLAY` question and report what it answered.
+
+    ``session`` is anything with ``choose(node, ref)`` -- the controller's
+    :class:`~atreeviewer.cli.controller.HeadlessController`, or a bridge over it -- because the
+    sentences belong to that door and this module must not rehearse them from its own copy.  Returns
+    ``(name, answer, refused)`` in table order; a caller that wants the pin asserts ``refused`` and
+    that the table's ``fragment`` is in ``answer``.  No import of the controller happens here, so the
+    CLI stays loadable on a machine with no render or model layer, which is the same constraint
+    :data:`CHANNELS` documents.
+    """
+    out: List[Tuple[str, str, bool]] = []
+    for name, ref, _fragment in PICK_GRAMMAR_REPLAY:
+        try:
+            result = session.choose(int(node), ref)
+        except Exception as exc:  # the refusal is the answer being looked for
+            out.append((name, "%s" % exc, True))
+            continue
+        out.append((name, "%s" % (result.get("representation_index") if isinstance(result, dict)
+                                  else result), False))
+    return out
 
 
 def is_finite(value: Any) -> bool:
