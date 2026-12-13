@@ -456,15 +456,15 @@ Rule C-note (Q5 accepted: **delete, do not rename**). A reader that accepts a se
 spelling is a compatibility shim, and the ruling "no backward compatibility" extends to
 names, so these tuples collapse to the single new key rather than becoming a tuple of two
 new spellings. Measured, the set is small and it is fully enumerated here -- the scanner
-found 3 hits on 2 lines, and the tree holds 38 `first_of`/`facade_value` mentions (facade
-20, `viewport_tab.py` 16, `main_window.py` 2, two of them the definitions), so this was a 2 line change:
+found 3 hits on 2 lines, and the tree holds 47 `first_of`/`facade_value` lines (facade
+24, `viewport_tab.py` 20, `main_window.py` 3, two of them the definitions), so this was a 2 line change:
 
-* landed at `atreeviewer/ui/facade.py:1071`, inside `representation_space` (`:1052-1070`):
+* landed at `atreeviewer/ui/facade.py:1071`, inside `representation_space` (`:1061-1079`):
   the tuple is `("space",)` alone, and a retired *value* is reported rather than translated
-  (`RETIRED_ROW_VALUES`, `:672-674`), so a row that says `part` answers `""` with one note.
-* the old `facade.py:2949` line is `:3232` and kept its shape: `_positive(first_of(row,`
+  (`RETIRED_ROW_VALUES`, `:681-683`), so a row that says `part` answers `""` with one note.
+* the old `facade.py:2949` line is `:3384` and kept its shape: `_positive(first_of(row,`
   ("mesh_representation",), None))` under the new key (B08).  The synthesised `part` key is
-  gone (B07) and its spelling now lives only in the refusal table, at `:662`.
+  gone (B07) and its spelling now lives only in the refusal table, at `:671` and `:682`.
 
 Out of scope for the same reason `("node", "id")`, `("leaf", "is_leaf")`,
 `("name", "material")` and `("debug_layers_offered", "debug_layers")` are out of scope:
@@ -1211,7 +1211,7 @@ and what it commits the next round to. Nothing below is still open unless it is 
 
 | # | ruling | lands at | consequence, measured |
 | --- | --- | --- | --- |
-| Q1 | The first space value is **`local`**; `assembly` is unchanged. The change came with a loud rejection of any other value in the same round. | 1.3 (P2, P2-reject), 2.A A09/A114/A115, 3.1, 3.2, 5 rule 1 | landed at `93b3663`: the silent default is gone -- `DRAW_SPACE_LANES` (`geometry.py:91-93`) holds two rows, `normalize_draw_space` (`:842-858`) raises `GeometryUploadError` on any other token, `draw_space_lane` (`:861-863`) is the only road to lane 21, and the row default at `:1352-1353` is `DRAW_SPACE_LOCAL`.  2 `rename-space-value` hits remain and both are inventories that must spell the retired word: `facade.py:682` and `fixtures/synth_atree.py:164` |
+| Q1 | The first space value is **`local`**; `assembly` is unchanged. The change came with a loud rejection of any other value in the same round. | 1.3 (P2, P2-reject), 2.A A09/A114/A115, 3.1, 3.2, 5 rule 1 | landed at `93b3663`: the silent default is gone -- `DRAW_SPACE_LANES` (`geometry.py:91-93`) holds two rows, `normalize_draw_space` (`:842-858`) raises `GeometryUploadError` on any other token, `draw_space_lane` (`:861-863`) is the only road to lane 21, and the row default at `:1352-1353` is `DRAW_SPACE_LOCAL`.  The `rename-space-value` class reports 0 residue here (`--lexicon` prints no `space-value` subkind); the two sites that still spell the retired token are refusal-table entries, classed `keep:refusal-table` by `--all`: `facade.py:682` and `fixtures/synth_atree.py:164` |
 | Q2 | **Full change, on-disk field names included** -- the online names move too. The document must state that the bytes stay positional and that FORMAT.md keeps the builder's names as the authority. Mappings: `clusters` -> `representations`, `voxel_cluster_indices` -> `voxel_representation_indices`, `mesh_cluster_index` -> `mesh_representation_index`. | 1.5 W8, 2.A A01/A02/A06/A07, 2.B B05, 2.C intro, 3.5 | 105 `rename-dtype-name` hits. No offset and no `ARRAY_ELEMENT_SIZES` number moves; those assertions keep their values and lose the retired words. Both readers move in the same commit (4. Coupling, A91b) |
 | Q3 | Accept the CSR cost, with a measurement paragraph on asset scale and build time. | 3.3, at "Q3 accepted, with the cost measured" | Table of tier / nodes / representations / pairs / CSR time / read time; the CSR pass is 0.34 % of asset A's read time, so the cost argument closes rather than being outvoted |
 | Q4 | Accept the owner-instance semantic change, written as a new contract rather than a rename. | 3.3 (NA-1..NA-5) | 5 assertions. `representation_owner_nodes` is indptr-derived, so both the list and the scalar ship. Ruling number in CONTRACT.md is still to be assigned (6.11) |
