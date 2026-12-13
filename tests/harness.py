@@ -4,9 +4,9 @@ Responsibilities:
 
 * drive the CLI across a real process boundary: spawn, send commands, read the
   JSON envelope back, with a per command timeout and a total wall clock budget;
-  a reply line is decoded strictly, so a bare ``NaN`` or ``Infinity`` is a harness
-  error on every wire test and not a number that parses into a passing assertion
-  (contract 10.76);
+  a reply line is decoded by ``atreeviewer.cli.protocol.strict_loads``, so a bare ``NaN`` or
+  ``Infinity``, and any field name this build retired, is a harness error on every wire test
+  rather than a value that parses into a passing assertion (contract 10.76);
 * assert on envelopes without importing pytest (contract section 7 forbids it);
 * discover tests/test_*.py by file path, run them per suite and keep every
   item's duration;
@@ -1030,21 +1030,40 @@ class ReplyError(HarnessError):
     pass
 
 
-def refuse_constant(name: str) -> Any:
-    """``json.loads`` hook for the names JSON never defined.
+#: The protocol's reply door, resolved once on first use.  ``atreeviewer.cli.protocol`` owns
+#: the strictness of a reply line (contract 10.76, ruling 10.77), so the harness calls it
+#: instead of carrying a second ``json.loads`` configuration that could drift from the reader
+#: the product uses.  Import is lazy on purpose: ``selftest.py`` loads this module before any
+#: suite runs, and a product import error has to stay a suite failure with a name rather than
+#: a harness that cannot start.
+_STRICT_LOADS = None
 
-    Contract section 6 promises one JSON object per line, which a bare ``NaN`` or
-    ``Infinity`` breaks for every strict reader: Python's decoder spells them back as
-    floats and never complains, so a session poisoned by a non-finite number used to
-    read as a passing conversation.  Ruling 10.76 makes this the only way the harness
-    decodes a reply line.
-    """
-    raise HarnessError("a reply may not carry %s; the envelope holds finite numbers only" % name)
+
+def _strict_loads() -> Any:
+    global _STRICT_LOADS
+    if _STRICT_LOADS is None:
+        from atreeviewer.cli import protocol as _protocol
+
+        _STRICT_LOADS = _protocol.strict_loads
+    return _STRICT_LOADS
 
 
 def strict_reply_loads(text: str) -> Dict[str, Any]:
-    """Decode one reply line the way ``JSON.parse`` would, refusing NaN and Infinity."""
-    return json.loads(text, parse_constant=refuse_constant)
+    """Decode one reply line through the product's own strict reader.
+
+    Two refusals ride that one door: the number names JSON never defined (``NaN``,
+    ``Infinity``, ``-Infinity``), which Python's decoder would otherwise hand back as floats,
+    and any field name this build retired, which is how a saved transcript from an older
+    build stops reading as an answer. ``atreeviewer/cli/protocol.py`` raises
+    ``AssertionError`` for both -- ``RetiredWireNameError`` derives from it -- while every
+    refusal this harness has ever made is a ``HarnessError``, so the type is translated and
+    the protocol's message is kept word for word. There is no local ``parse_constant`` hook
+    here any more, and adding one would restart the drift this delegation exists to end.
+    """
+    try:
+        return _strict_loads()(text)
+    except AssertionError as exc:
+        raise HarnessError(str(exc)) from exc
 
 
 class CliProcess(object):

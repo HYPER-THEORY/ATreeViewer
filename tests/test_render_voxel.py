@@ -1647,8 +1647,13 @@ class VoxelMaterialSplitTest(unittest.TestCase):
     ``core.model.Geometry`` documents ``element_material`` as one id per **brick** for a
     voxel representation, while the renderer draws one box per voxel. Before phase 6 the two
     sizes were compared and, when they disagreed, the whole representation was drawn as
-    material 0. On asset D that silently flattened 17804 of 198670 voxels (9.0 percent)
-    and on asset A 221460 of 1574331 (14.1 percent) into one colour.
+    material 0. The phase-6 note measured that flattening on 17804 voxels of tier D and
+    221460 of tier A; both figures belong to the containers shipped then, not the ones in
+    ``assets/yoshino_cherry_01`` now, whose voxel totals are 199227 and 1582185
+    (``cache/w3_numbers/constants.json`` keys ``D.voxels_from_rows`` and
+    ``A.voxels_from_rows``). They are kept as the reason this rule is pinned, not as a
+    number any case re-derives: what the cases below assert is the per-brick material
+    mapping itself, which does not depend on the bake.
     """
 
     def test_fake_voxel_fixture_declares_the_brick_layout(self):
@@ -1984,15 +1989,16 @@ class VoxelSpaceRuleTest(unittest.TestCase):
     """Contract section 4 and docs/FORMAT.md: local places, assembly never does.
 
     ``core.hierarchy.space_name`` raises for a representation no node references, and the comment
-    there says why: guessing draws the geometry in the wrong space.  Measured on the format
-    4 asset D, 145 of its 177 tree-referenced representations are assembly space and 32 answer
-    local (``py tools/_mip_scan.py``, which derives the split from the owner rule in
-    ``docs/FORMAT.md`` section 6; ``test_real_asset_spaces_follow_the_same_rule`` below
-    reads the same split back out of the product reader).  The archived v3 build of the
-    same tree read 147 assembly to 20 local of 167, which is the pair this docstring carried
-    before the reauthor.  Almost all of the geometry on screen depends on this rule being
-    read rather than assumed, which is why an unreadable space stays an error and never
-    becomes a default.
+    there says why: guessing draws the geometry in the wrong space.  Measured on the current
+    format 4 bake of asset D, all 145 assembly rows belong to interior nodes and 146 of the
+    165 rows are leaf owned, of which 20 answer local (``py tools/_mip_scan.py``, which
+    derives the split from the owner rule in ``docs/FORMAT.md`` section 6;
+    ``test_real_asset_spaces_follow_the_same_rule`` below reads the same split back out of
+    the product reader, and ``test_real_asset_refuses_a_node_outside_the_tree`` pins the row
+    and pick counts).  The archived v3 build of the same tree read 147 assembly to 20 local
+    of 167, which is the pair this docstring carried before the reauthor.  Almost all of the
+    geometry on screen depends on this rule being read rather than assumed, which is why an
+    unreadable space stays an error and never becomes a default.
     """
 
     class _Stub:
@@ -2136,31 +2142,68 @@ class VoxelSpaceRuleTest(unittest.TestCase):
         self.assertIn("no readable transform", str(caught.exception),
                       str(caught.exception))
         self.assertIn("node %d" % (count + 1000), str(caught.exception))
-        # The same call for a node the asset really has still answers -- by placing it or by
-        # refusing its space out loud, which is the branch the producer's vocabulary decides.
-        picked = None
+        # The second half of this case used to walk asset D for a representation whose
+        # space token fell outside ``DRAW_SPACE_LANES`` and pinned the refusal on it. That
+        # premise did not go stale with the re-bake, it went impossible with the format:
+        # v4 stores no space column at all, the answer is derived from who references the
+        # row (``core/model.py`` ``space_name`` -> local for a leaf owner, assembly for an
+        # interior owner, and it raises for a row no node reaches). No v4 container can
+        # answer a third token, so the honest assertion is the fact the scan proved --
+        # every row and every default pick of this bake lands inside the lane table --
+        # and the refusal branch is pinned separately, on the resource shape that can
+        # still produce it. The counts below are the bake's own:
+        # ``cache/w3_numbers/constants.json`` D has 165 representations (3 mesh + 162
+        # voxel), 145 internal nodes and 146 leaves, and the split is the ownership rule
+        # read out of the node table (re-derive with
+        # ``py -X utf8 cache/w3_tests/probe.py layout D``, or with ``py tools/_mip_scan.py``).
+        rows = int(resource.representation_count())
+        self.assertEqual(rows, 165, "asset %s row count moved without this case being told"
+                         % REAL_ASSET)
+        spread = {}
+        for row in range(rows):
+            token = str(resource.representation_space(row))
+            self.assertIn(token, DRAW_SPACE_LANES, "row %d answers %r" % (row, token))
+            spread[token] = spread.get(token, 0) + 1
+        self.assertEqual(
+            spread, {DRAW_SPACE_ASSEMBLY: 145, DRAW_SPACE_LOCAL: 20},
+            "asset %s rows by space: %s" % (REAL_ASSET, spread))
+        picks = {}
         for node in range(count):
             rep = resource.default_representation(node)
             if rep is None:
+                picks["none"] = picks.get("none", 0) + 1
                 continue
-            representation_index = int(rep.representation_index)
-            if str(resource.representation_space(representation_index)) not in DRAW_SPACE_LANES:
-                picked = (node, representation_index)
-                break
-        self.assertIsNotNone(
-            picked,
-            "asset %s answers only spaces this layer accepts, so there is nothing to pin"
-            % REAL_ASSET)
-        node, representation_index = picked
-        token = str(resource.representation_space(representation_index))
-        with self.assertRaises(GeometryUploadError) as refused:
-            transform_for(resource, node, representation_index)
-        text = str(refused.exception)
-        print("  real %s node %d representation %d: reader says %r -> %s"
-              % (REAL_ASSET, node, representation_index, token, text))
-        self.assertIn(repr(token), text, text)
-        self.assertIn("is not one of", text, text)
-        self.assertNotIn("\n", text)
+            token = str(resource.representation_space(int(rep.representation_index)))
+            self.assertIn(token, DRAW_SPACE_LANES,
+                          "node %d representation %d answers %r"
+                          % (node, int(rep.representation_index), token))
+            picks[token] = picks.get(token, 0) + 1
+        self.assertEqual(
+            picks, {DRAW_SPACE_ASSEMBLY: 145, DRAW_SPACE_LOCAL: 146},
+            "asset %s default picks by space: %s" % (REAL_ASSET, picks))
+        self.assertEqual(sum(picks.values()), count)
+
+    def test_a_space_outside_the_lane_table_has_no_transform_rule(self):
+        """The loud branch of the case above, on the only resource that can reach it.
+
+        ``transform_for`` consults the same table ``pack_draw_params`` writes into lane
+        21, so a token outside it -- a retired spelling, a truncated reply, a renamed
+        constant that missed one call site -- must raise rather than fall through to the
+        local branch, which is the fail-open half the docstring at
+        ``render/geometry.py:1452`` names. A shipped asset cannot hand one over (see the
+        case above), so the producer of the bad token is a stub.
+        """
+        shift = np.eye(4, dtype=np.float32)
+        shift[0, 3] = 4.0
+        for bad in ("part", "world", "assembl", "", None):
+            with self.assertRaises(GeometryUploadError) as caught:
+                transform_for(self._Stub(bad, shift), 7, 3)
+            text = str(caught.exception)
+            self.assertIn(repr(str(bad)), text, "space %r refused with %s" % (bad, text))
+            self.assertIn("is not one of", text, text)
+            self.assertIn(DRAW_SPACE_LOCAL, text, text)
+            self.assertIn(DRAW_SPACE_ASSEMBLY, text, text)
+            self.assertNotIn("\n", text)
 
     def test_real_asset_spaces_follow_the_same_rule(self):
         """Measured on asset D: assembly proxies get identity, local meshes do not.
