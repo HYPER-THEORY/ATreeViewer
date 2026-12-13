@@ -1,13 +1,25 @@
 """VRAM pressure driven through the real CLI (owner: dev4, phase 7 task 2).
 
 Requirement 4.2 hands the user a tree they can select all of at once, and asset A
-is the worst case the lab has: ``info`` reports 2361 nodes over 1237 clusters,
-1574331 voxels and 1916340 triangles, which is about 25.9 GB of device buffers if
-nothing is ever retired. Before dev2's byte budget landed, the CLI path grew the
-geometry cache until the driver refused new buffers, and the only thing that came
-back was a crash. This file is the end to end gate for that failure mode: it drives
-``python -m atreeviewer.cli --json-stdio`` with no reader or renderer override, so
-what it measures is what a user does to the shipped renderer.
+is the worst case the lab has: the container's counts word (docs/FORMAT.md 2, read
+independently by ``cli/_fallback.py``) says 2361 nodes over 1263 representation rows,
+2382467 voxels and 1916371 triangles. The retired sentence quoted the v3 container
+(1237 rows, 1574331 voxels, 1916340 triangles) with 25.9 GB of device buffers, and
+that gigabyte figure was measured rather than derived, so it does not survive the
+re-bake as a number. What the two containers do support is the direction and the
+scale of the change, straight off the counts word: the voxel side grows 1.5133x
+(2382467 voxels over 1574331, 442037 bricks over 299797) while the mesh side is
+untouched (1362151 positions both times, 1916371 triangles against 1916340: thirty
+one triangles in nineteen hundred thousand). Per element cost is then the only
+unknown, so the honest statement is the one this file makes: the format 4 worst case
+is strictly above the old 25.9 GB, and the exact total has to come back from the
+``stats`` counters once a load works again (dev3 owns that path) rather than from a
+hand-written guess here. No assertion below reads a gigabyte total; the guards all
+drive the byte budget the environment asks for. Before dev2's byte budget landed, the
+CLI path grew the geometry cache until the driver refused new buffers, and the only
+thing that came back was a crash. This file is the end to end gate for that failure
+mode: it drives ``python -m atreeviewer.cli --json-stdio`` with no reader or renderer
+override, so what it measures is what a user does to the shipped renderer.
 
 Three rules decide every assertion here:
 
@@ -64,8 +76,16 @@ GEOMETRY_METRICS = (
     "geometry_max_bytes",
 )
 
-#: 4 MiB over asset D: eight selected nodes decode to about 12 MB of buffers, so the
-#: budget is crossed inside one frame and eviction is not a theoretical branch.
+#: 4 MiB over asset D: eight selected nodes decode to well past one ceiling, which is
+#: what the case records and what the budget exists to make visible. Only the direction
+#: is re-derivable from the container: tier D's counts word (docs/FORMAT.md 2 and 5, read
+#: off the file by cache/tmp/dev5_t6_facts.py) gives 51149 bricks over 3464820 voxel
+#: attribute bytes for format 4 against 34897 and 2384040 for the retired bake, so the
+#: same eight selections now cover about 1.46x the voxel geometry they used to, and the
+#: ceiling is crossed sooner rather than later. The stale 12 MB note is not repeated as a
+#: number here, and no assertion in this file reads a byte estimate: they read the
+#: ``stats`` counters, which is the only honest way to restate the figure after dev3's
+#: load path works again.
 TIGHT_BUDGET_BYTES = 4 << 20
 
 FULL = os.environ.get("ATREEVIEWER_FULL", "") == "1"
@@ -226,8 +246,8 @@ class GeometryBudgetContractTest(unittest.TestCase):
 
 @unittest.skipIf(SKIP_ASSETS, "shipped assets are not read in this run (--quick)")
 class TightBudgetPressureTest(VramChildCase):
-    """Asset D under a 4 MiB budget: the same code path as the 25.9 GB case, paid for
-    in eight selections."""
+    """Asset D under a 4 MiB budget: the same code path as the asset A full selection
+    sweep the module docstring sizes, paid for in eight selections."""
 
     CACHE_BYTES = str(TIGHT_BUDGET_BYTES)
     ASSET = "D"
@@ -390,7 +410,8 @@ class FullSelectionEvictionTest(VramChildCase):
     This is the case phase 7 task 2 asks for: the budget is set below what selecting
     everything needs, so eviction is not a corner of the policy but the whole run. Tier D
     was chosen over tier A because it reaches the same code path for a quarter of the
-    wall clock (167 clusters over 291 nodes instead of 1237 over 2361) and the point here
+    wall clock (177 representation rows over 291 nodes instead of 1263 over 2361) and
+    the point here
     is the LRU under load, not the device memory ceiling, which
     ``FullSelectionPressureTest`` covers on tier A.
     """

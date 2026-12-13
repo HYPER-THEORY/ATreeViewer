@@ -42,6 +42,34 @@ from synth_atree import (  # noqa: E402
 OUT_DIR = os.path.join(ROOT, "cache", "selftest", "format")
 K_INVALID = 0xFFFFFFFF
 
+#: The two space tags the fixture writes. This suite deliberately never imports
+#: ``atreeviewer`` (the writer and the reader have to agree by construction, not by
+#: sharing a constant), so the tags are named once here. NAMING A09/Q1 may carry the
+#: value of the first to ``"representation"``, and the fixture moves with it under
+#: A114/A115; when that happens these two lines are the edit.
+SPACE_ASSEMBLY = "assembly"
+PART_SPACE = "part"
+
+# ---------------------------------------------------------------------------
+# v4 wire names (docs/NAMING.md A01, A02, A122)
+#
+# The retired cluster vocabulary is renamed this round by dev6, and the fixture
+# writer carries the same table (A123/A124), so this suite addresses the two renamed
+# arrays by payload slot and the one renamed PackedNode field by dtype position. The
+# payload order and the record layout are what docs/FORMAT.md defines; the identifiers
+# are not, and a test that has to be re-edited when a name improves proves nothing
+# about the bytes.
+# ---------------------------------------------------------------------------
+REPRESENTATION_ROWS = ARRAY_NAMES[4]     # A01: clusters -> representations
+VOXEL_ROW_ID_RUN = ARRAY_NAMES[3]        # A02: voxel_cluster_indices -> ..._representation_indices
+NODE_MESH_FIELD = synth_atree.NODE_DTYPE.names[9]   # A122: mesh_cluster_index -> ...
+
+
+def rep_rows(resource):
+    # type: (object) -> object
+    """The representation row table of a loaded resource, by payload array index."""
+    return getattr(resource, REPRESENTATION_ROWS)
+
 
 def path_for(name: str) -> str:
     os.makedirs(OUT_DIR, exist_ok=True)
@@ -69,8 +97,17 @@ class ContainerLayoutTest(unittest.TestCase):
         cls.info = read_back(cls.path)
 
     def test_element_sizes_match_the_contract_table(self):
-        self.assertEqual(ELEMENT_SIZES, (1, 56, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1))
+        # FORMAT 4 record widths (docs/FORMAT.md 4, cross read from the shipped
+        # files' array table): PackedInstance is 52 because the v3 u32 part_index
+        # ahead of the transform matrix is gone, PackedNode is 76 and PackedCluster
+        # is 64 as before, and the small arrays are the same byte counts. dev4's
+        # writer declares the same table (synth_atree.ELEMENT_SIZES), which is why
+        # this is checkable without the production reader at all.
+        self.assertEqual(ELEMENT_SIZES, (1, 52, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1))
         self.assertEqual(len(ARRAY_NAMES), 12)
+        self.assertEqual(HEADER_SIZE, 168)
+        self.assertEqual(FORMAT_VERSION, 4)
+        self.assertEqual(CONTAINER_VERSION, 2)
 
     def test_header_fields_sit_at_their_offsets(self):
         with open(self.path, "rb") as handle:
@@ -84,10 +121,22 @@ class ContainerLayoutTest(unittest.TestCase):
         payload_size, mask = struct.unpack_from("<QQ", header, 16)
         self.assertEqual(payload_size, self.manifest["payload_size"])
         self.assertEqual(mask, self.manifest["voxel_materials_mask"])
-        self.assertEqual(struct.unpack_from("<I", header, 132)[0], 4)
-        self.assertNotEqual(struct.unpack_from("<I", header, 136)[0], 0)
-        self.assertNotEqual(struct.unpack_from("<I", header, 140)[0], 0)
-        self.assertEqual(header[236:240], b"\x00\x00\x00\x00")
+        # Offsets from docs/FORMAT.md 2: the two 64 bit words at 16 and 24 pushed
+        # everything behind them down by 72 bytes, so the format 3 trio at 132/136/140
+        # is num_tex_coords/has_tangents/has_vertex_colors at 64/68/72 here. The
+        # synthetic asset is written with four UV sets, tangents and vertex colors.
+        self.assertEqual(struct.unpack_from("<I", header, 64)[0], 4)
+        self.assertNotEqual(struct.unpack_from("<I", header, 68)[0], 0)
+        self.assertNotEqual(struct.unpack_from("<I", header, 72)[0], 0)
+        # Format 3 closed the header with a pad word at 236. Format 4 has none: the
+        # twelve counts are the last field and they end exactly at HEADER_SIZE, which
+        # is the structural promise the pad slot used to stand in for.
+        self.assertEqual(120 + 4 * len(ARRAY_NAMES), HEADER_SIZE)
+        self.assertEqual(
+            struct.unpack_from("<I", header, HEADER_SIZE - 4)[0],
+            int(self.info["counts"][ARRAY_NAMES[11]]),
+            "the count table must be the last thing in a format 4 header",
+        )
 
     def test_array_table_is_self_consistent(self):
         counts = [int(self.info["counts"][name]) for name in ARRAY_NAMES]
@@ -95,7 +144,8 @@ class ContainerLayoutTest(unittest.TestCase):
         self.assertEqual(total, self.info["payload_size"])
         with open(self.path, "rb") as handle:
             header = handle.read(HEADER_SIZE)
-        table = struct.unpack_from("<12I", header, 188)
+        # FORMAT 2: the count table begins at byte 120 (it began at 188 of 240).
+        table = struct.unpack_from("<12I", header, 120)
         self.assertEqual(list(table), counts)
 
     def test_ranges_tile_the_payload_without_gaps(self):
@@ -131,7 +181,7 @@ class ContainerLayoutTest(unittest.TestCase):
     def test_strides_follow_the_attribute_rules(self):
         mesh_stride = 4 + 4 + 4 + 4 * self.info["num_tex_coords"]
         voxel_stride = 4 + 4 + 4 + 4 * self.info["num_tex_coords"]
-        clusters = self.manifest["arrays"]["clusters"]
+        clusters = self.manifest["arrays"][ARRAY_NAMES[4]]
         mesh = [row for row in clusters if int(row["flags"]) & 1 == 0]
         voxel = [row for row in clusters if int(row["flags"]) & 1]
         self.assertTrue(mesh and voxel)
@@ -339,11 +389,11 @@ class HierarchySemanticsTest(unittest.TestCase):
             self.assertEqual(int(row["child1"]) == K_INVALID, leaf)
             if leaf:
                 self.assertNotEqual(int(row["instance_index"]), K_INVALID)
-                self.assertNotEqual(int(row["mesh_cluster_index"]), K_INVALID)
+                self.assertNotEqual(int(row[NODE_MESH_FIELD]), K_INVALID)
                 self.assertEqual(int(row["mip_level"]), 0)
             else:
                 self.assertEqual(int(row["instance_index"]), K_INVALID)
-                self.assertEqual(int(row["mesh_cluster_index"]), K_INVALID)
+                self.assertEqual(int(row[NODE_MESH_FIELD]), K_INVALID)
                 self.assertGreaterEqual(int(row["mip_level"]), 1)
 
     def test_instances_carry_rotation_and_anisotropic_scale(self):
@@ -364,17 +414,60 @@ class HierarchySemanticsTest(unittest.TestCase):
         self.assertGreater(abs(first[0][2]), 1e-3, "the first instance must be rotated")
 
     def test_part_levels_get_coarser_and_proxies_are_assembly_space(self):
+        # type: () -> None
+        """Stored order is LOD0 first, and the space follows who references the row.
+
+        The v3 build of this test collected the file's voxel errors into a set and
+        compared it to its own sort, which is true whatever the file holds. The claim the
+        contract makes is per node: docs/FORMAT.md 4 says ``voxel_index_count`` rows are
+        "ordered fine to coarse: LOD0 is the finest", so the span read out of the payload
+        in stored order must be non decreasing in ``lod_error``, with equal steps legal
+        (decision E) and a descent corrupt. The space half comes from the fixture's own
+        bookkeeping: a row an internal node references is an assembly proxy, a row only
+        leaves reference is a part level.
+        """
+        rows = self.arrays[ARRAY_NAMES[4]]
+        ids = self.arrays[ARRAY_NAMES[3]]
+        nodes = self.arrays["nodes"]
         spaces = self.manifest["cluster_space"]
-        self.assertIn("assembly", spaces)
-        self.assertIn("part", spaces)
-        self.assertEqual(len(spaces), self.manifest["counts"]["clusters"])
-        errors = sorted({float(row["lod_error"]) for row in self.arrays["clusters"] if int(row["flags"]) & 1})
-        self.assertGreater(len(errors), 2, "the fixture must carry a multi level voxel chain")
-        self.assertEqual(errors, sorted(errors))
-        self.assertTrue(all(error > 0.0 for error in errors))
+        self.assertIn(SPACE_ASSEMBLY, spaces)
+        self.assertIn(PART_SPACE, spaces)
+        self.assertEqual(len(spaces), self.manifest["counts"][ARRAY_NAMES[4]])
+        chains = []
+        interior_rows, leaf_rows = set(), set()
+        for node in range(len(nodes)):
+            start = int(nodes[node]["voxel_index_offset"])
+            count = int(nodes[node]["voxel_index_count"])
+            self.assertGreater(count, 0, "node %d owns no level" % node)
+            span = [float(rows[int(ids[start + step])]["lod_error"]) for step in range(count)]
+            self.assertTrue(
+                all(low <= high for low, high in zip(span, span[1:])),
+                "node %d stores %s, which is not fine to coarse" % (node, span),
+            )
+            chains.append(span)
+            for step in range(count):
+                (leaf_rows if int(nodes[node]["child0"]) == K_INVALID else interior_rows).add(
+                    int(ids[start + step])
+                )
+        self.assertGreater(max(len(chain) for chain in chains), 1)
+        self.assertGreater(
+            len({error for chain in chains for error in chain}),
+            2,
+            "the fixture must carry a multi level voxel chain",
+        )
+        self.assertFalse(interior_rows & leaf_rows, "a row is both a proxy and a part level")
+        for row in interior_rows:
+            self.assertEqual(spaces[row], SPACE_ASSEMBLY, "row %d" % row)
+        for row in leaf_rows:
+            self.assertEqual(spaces[row], PART_SPACE, "row %d" % row)
+        for row in range(len(rows)):
+            if int(rows[row]["flags"]) & 1:
+                self.assertGreater(float(rows[row]["lod_error"]), 0.0, "row %d" % row)
+            else:
+                self.assertEqual(float(rows[row]["lod_error"]), 0.0, "row %d" % row)
 
     def test_one_mesh_cluster_per_part_and_decode_info_per_cluster(self):
-        clusters = self.arrays["clusters"]
+        clusters = self.arrays[ARRAY_NAMES[4]]
         mesh = [row for row in clusters if int(row["flags"]) & 1 == 0]
         self.assertEqual(len(mesh), 2, "the fixture has two parts")
         decode_indices = [int(row["decode_info_index"]) for row in clusters]
@@ -387,14 +480,14 @@ class HierarchySemanticsTest(unittest.TestCase):
         used = {int(row["material_index"]) for row in ranges}
         self.assertGreaterEqual(len(used), 3)
         self.assertTrue(all(int(row["num_elements"]) > 0 for row in ranges))
-        for cluster in self.arrays["clusters"]:
+        for cluster in self.arrays[ARRAY_NAMES[4]]:
             first = int(cluster["first_material_range"])
             owned = [int(row["first_element"]) for row in ranges[first : first + int(cluster["num_material_ranges"])]]
             self.assertEqual(owned, sorted(owned), "ranges of cluster %s are not ordered" % cluster["flags"])
 
     def test_voxel_materials_mask_covers_the_voxel_ranges(self):
         mask = int(self.manifest["voxel_materials_mask"])
-        clusters = self.arrays["clusters"]
+        clusters = self.arrays[ARRAY_NAMES[4]]
         ranges = self.arrays["material_ranges"]
         used = set()
         for index, row in enumerate(clusters):
@@ -421,7 +514,7 @@ class CrossReaderTest(unittest.TestCase):
 
         resource = _fallback.FallbackResource.load(self.path)
         self.assertEqual(resource.node_count(), len(self.manifest["arrays"]["nodes"]))
-        self.assertEqual(resource.counts["clusters"], len(self.manifest["arrays"]["clusters"]))
+        self.assertEqual(resource.counts[ARRAY_NAMES[4]], len(self.manifest["arrays"][ARRAY_NAMES[4]]))
         self.assertEqual(resource.material_names, self.manifest["material_names"])
         self.assertEqual(
             [int(v) for v in resource.bricks["vertex_offset"]],
@@ -436,7 +529,7 @@ class CrossReaderTest(unittest.TestCase):
         from atreeviewer.cli import _fallback
 
         resource = _fallback.FallbackResource.load(self.path)
-        mesh_cluster = next(index for index in range(len(resource.clusters)) if not resource.is_voxel_cluster(index))
+        mesh_cluster = next(index for index in range(len(rep_rows(resource))) if not resource.is_voxel_cluster(index))
         geo = resource.geometry(mesh_cluster)
         self.assertEqual(geo.kind, "mesh")
         self.assertEqual(int(geo.indices.max()), len(geo.positions) - 1, "mesh indices are local to the cluster")
