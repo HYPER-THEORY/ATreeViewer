@@ -178,6 +178,12 @@ DTYPE_FILES = frozenset(
 #: NAMING.md section 7 puts them out of scope and the leader can move that.
 FORENSIC_REPORTS = ("docs/v4_gaplist.md", "docs/order_impact.md")
 
+#: Round 3 scope line, from the leader: docs/review/** is reviewer1's tree this
+#: round, so a hit there is recorded and skipped, never rewritten. The files are
+#: evidence about the rename, not part of it, exactly like the two forensic reports,
+#: and gen_v4_truth.py in particular *generates* the truth table it is checking.
+REVIEW_PREFIXES = ("docs/review/",)
+
 #: Throwaway forensic probes. They read a retired layout on purpose.
 PROBE_PREFIXES = ("tools/_nv", "tools/_scan", "tools/_order_scan", "tools/_v4survey")
 
@@ -204,6 +210,7 @@ KIND_ENGLISH = "keep:english"
 KIND_BYTE = "keep:byte-authority"
 KIND_PROBE = "keep:forensic-probe"
 KIND_FORENSIC = "keep:forensic-report"
+KIND_REVIEW = "keep:review-record"
 KIND_SELF = "keep:naming-table"
 
 DISPOSITIONS = (
@@ -224,6 +231,7 @@ DISPOSITIONS = (
     KIND_BYTE,
     KIND_PROBE,
     KIND_FORENSIC,
+    KIND_REVIEW,
     KIND_SELF,
 )
 
@@ -350,6 +358,8 @@ def classify(
         return KIND_PROBE, "ad-hoc probe of a retired layout"
     if path.replace("\\", "/") in FORENSIC_REPORTS:
         return KIND_FORENSIC, "wave 1 evidence of the retired layout"
+    if any(path.replace("\\", "/").startswith(pre) for pre in REVIEW_PREFIXES):
+        return KIND_REVIEW, "reviewer1's tree this round, skipped by the scope line"
     if is_upstream(run):
         return KIND_UPSTREAM, "builder symbol, W2/W4 quotation"
     if term_of(run) is None:
@@ -394,14 +404,23 @@ def classify(
             if lower == "parts_lost_below":
                 return KIND_ARCHIVE_KEY, "Q8: rows_lost_below, no archive version field"
             return KIND_ARCHIVE_KEY, "manifest schema (C06)"
+        if doc_block:
+            # Round 3 correction. The hidden, compat and dtype patterns are about
+            # *statements*, and a docstring is prose: "indexed by node or cluster id"
+            # matched the ``in <name>`` shape of _hidden_context and was filed as a
+            # member read by name, which sent an identifier rename to a sentence that
+            # should read "representation". Docstrings are wording, so they now win
+            # over the code-shape patterns. The one exception is a fixture or a
+            # manifest writer, where a docstring can name a real record field.
+            if path in DTYPE_FILES and _dtype_context(context, run):
+                return KIND_DTYPE, "dtype field / array name; bytes stay positional (Q2)"
+            return KIND_DOCSTRING, "docstring wording"
         if _hidden_context(context):
             return KIND_HIDDEN, "member read by name; an AST rename misses it"
         if _compat_context(context, run):
             return KIND_COMPAT, "multi-key reader, collapse to one key (Q5)"
         if path in DTYPE_FILES and _dtype_context(context, run):
             return KIND_DTYPE, "dtype field / array name; bytes stay positional (Q2)"
-        if doc_block:
-            return KIND_DOCSTRING, "docstring wording"
         if _key_context(context):
             return KIND_JSON_KEY, "outward key (2.B)"
         if _looks_like_message(run, context):
@@ -862,7 +881,8 @@ def summarise(hits):
         "deletions (no rename)": [KIND_DELETE, KIND_COMPAT],
         "user visible text": [KIND_MESSAGE],
         "comments / docstrings / prose": [KIND_COMMENT, KIND_DOCSTRING, KIND_DOC_PROSE],
-        "kept by allowlist": [KIND_UPSTREAM, KIND_ENGLISH, KIND_BYTE, KIND_PROBE, KIND_FORENSIC, KIND_SELF],
+        "kept by allowlist": [KIND_UPSTREAM, KIND_ENGLISH, KIND_BYTE, KIND_PROBE, KIND_FORENSIC,
+                          KIND_REVIEW, KIND_SELF],
     }
     for label, members in groups.items():
         count = sum(kinds.get(member, 0) for member in members)
@@ -895,6 +915,7 @@ def _describe(kind):
         KIND_BYTE: "Q2",
         KIND_PROBE: "scratch",
         KIND_FORENSIC: "scope 7",
+        KIND_REVIEW: "scope 2",
         KIND_SELF: "W7",
     }.get(kind, "")
 
@@ -948,6 +969,10 @@ SELFCHECK_CASES = (
      False, False, False, True, KIND_DTYPE),
     ("docs/v4_gaplist.md", "cluster", "cluster count drift",
      False, False, False, True, KIND_FORENSIC),
+    ("docs/review/naming_risk.md", "cluster", "cluster count drift",
+     False, False, False, True, KIND_REVIEW),
+    ("docs/review/gen_v4_truth.py", "CLUSTER_STRIDE", "CLUSTER_STRIDE = 64",
+     False, False, False, False, KIND_REVIEW),
     ("tools/_v4survey.py", "clusters", "clusters = hdr['clusters']",
      True, False, False, False, KIND_PROBE),
     ("docs/NAMING.md", "cluster", "| A01 | clusters |",
