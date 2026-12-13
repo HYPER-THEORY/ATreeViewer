@@ -37,7 +37,18 @@ Run::
     py tools/_rename.py                    # summary + per-file table + couplings
     py tools/_rename.py --all              # every file:line:disposition
     py tools/_rename.py --category rename-json-key
-    py tools/_rename.py --gate             # exit 1 unless only keep:* remains
+    py tools/_rename.py --gate             # exit 1 unless every hit is explained
+    py tools/_rename.py --allowlist        # each tolerated row: owner, reason, expiry
+    py tools/_rename.py --project          # what the gate expects at the next merge
+    py tools/_rename.py --drop W-ANNOT-TESTS          # dry run of one row's deletion
+    py tools/_rename.py --drop W-ANNOT-TESTS --apply  # remove it from this file
+    py tools/_rename.py --selfcheck        # classifier cases + allowlist integrity
+
+A ``keep:*`` answer is not self-justifying: it has to be covered by a row of
+:data:`ALLOWLIST`, which states the owner and the reason.  The gate fails on an
+unexplained keep exactly as it fails on an action, and it fails on a row that
+tolerates nothing, so a deleted site retires its row instead of quietly widening
+what the tool will accept.
 """
 
 from __future__ import annotations
@@ -1001,6 +1012,430 @@ def scan_repository(root, only=None):
 # ---------------------------------------------------------------------------
 # reporting
 
+# ---------------------------------------------------------------------------
+# the whitelist, one explained row per tolerated spelling
+#
+# A ``keep:*`` disposition is a claim: *this* retired spelling may stay *here*,
+# for *this* reason, and *this* member owns the reason.  A claim nobody can point
+# at is not a gate but a blind spot, so every class the scanner can answer with
+# is declared below with its scopes, its owner and a sentence.  ``--gate`` then
+# refuses three things instead of one: an action hit (the original meaning), a
+# keep hit that no row explains, and a row that explains nothing any more.  The
+# last one is what makes the table deletable -- when a member deletes the site,
+# the row has to go with it, and the gate says so.
+#
+# Each row is bracketed by ``# >>> allow <rule>`` / ``# <<< allow <rule>`` so
+# ``--drop <rule>`` finds exactly the lines to remove and nothing else.
+
+#: Row fields, in order: (rule, scopes, kind, owner, reason, expires).  ``scopes``
+#: is a tuple of normalised path prefixes, and an empty tuple means every path.
+#: ``expires`` is either ``None`` -- the spelling stays forever -- or the label of
+#: the merge whose work removes the sites, which is what ``--project`` counts.
+#: The bracket comments are load-bearing: ``--drop`` finds a row by them and by
+#: nothing else, so a row without its bracket pair cannot be deleted by the tool.
+ALLOW_BEGIN = "# >>> allow "
+ALLOW_END = "# <<< allow "
+
+ALLOWLIST = (
+    # >>> allow W-BUILDER
+    (
+        "W-BUILDER",
+        (),
+        KIND_UPSTREAM,
+        "dev2",
+        "the builder's own spellings (PackedCluster, voxelClusterIndices, "
+        "clusterOrder, maxClusterBricks, part space as UE names it) quoted as the "
+        "byte authority; NAMING W2/W4 rules they are not ours to rename",
+        None,
+    ),
+    # <<< allow W-BUILDER
+    # >>> allow W-ENGLISH-CORE
+    (
+        "W-ENGLISH-CORE",
+        ("atreeviewer/",),
+        KIND_ENGLISH,
+        "dev1/dev3/dev7 by file",
+        "P4: a bare English part/parts (a text split's pieces, 'takes part in', "
+        "'a part of the ramp') is prose, not the retired register, and is never "
+        "renamed mechanically",
+        None,
+    ),
+    # <<< allow W-ENGLISH-CORE
+    # >>> allow W-ENGLISH-TESTS
+    (
+        "W-ENGLISH-TESTS",
+        ("tests/",),
+        KIND_ENGLISH,
+        "dev5",
+        "P4 in the suites: fixture and assertion prose that says 'part of the "
+        "file'. Rewording one of them is a test edit, not a rename",
+        None,
+    ),
+    # <<< allow W-ENGLISH-TESTS
+    # >>> allow W-ENGLISH-DOCS
+    (
+        "W-ENGLISH-DOCS",
+        ("docs/", "README.md"),
+        KIND_ENGLISH,
+        "dev8",
+        "P4 in the documents: English idiom, and the one product sentence NAMING "
+        "W5 allows about the retired space word",
+        None,
+    ),
+    # <<< allow W-ENGLISH-DOCS
+    # >>> allow W-ENGLISH-TOOLS
+    (
+        "W-ENGLISH-TOOLS",
+        ("tools/",),
+        KIND_ENGLISH,
+        "dev2",
+        "P4 in the development tools: acceptance and survey scripts split strings "
+        "into parts and say 'which part vanishes first'",
+        None,
+    ),
+    # <<< allow W-ENGLISH-TOOLS
+    # >>> allow W-BYTE-DOCS
+    (
+        "W-BYTE-DOCS",
+        ("docs/",),
+        KIND_BYTE,
+        "dev8",
+        "Q2: FORMAT.md and CONTRACT.md byte tables and layout sentences name the "
+        "fields the file itself carries; the retired spelling there is the record",
+        None,
+    ),
+    # <<< allow W-BYTE-DOCS
+    # >>> allow W-BYTE-CORE
+    (
+        "W-BYTE-CORE",
+        ("atreeviewer/",),
+        KIND_BYTE,
+        "dev6",
+        "Q2: reader and model comments that contrast the v4 field with the retired "
+        "v3 one (``part_index`` first, ``clusterIndex`` in the builder record). "
+        "Deleting the sentence would delete the reason the v4 field is where it is",
+        None,
+    ),
+    # <<< allow W-BYTE-CORE
+    # >>> allow W-BYTE-TESTS
+    (
+        "W-BYTE-TESTS",
+        ("tests/",),
+        KIND_BYTE,
+        "dev5",
+        "Q2 in the fixtures: backticked v3 record names that a synthetic writer "
+        "refuses to emit; the refusal is what the test asserts",
+        None,
+    ),
+    # <<< allow W-BYTE-TESTS
+    # >>> allow W-PROBE
+    (
+        "W-PROBE",
+        ("tools/", "docs/"),
+        KIND_PROBE,
+        "dev2",
+        "scope 7: the one-off probes (_v4survey, _mip_scan, _order_scan, _nvdata, "
+        "_scan) read the retired array keys on purpose to measure old bakes",
+        None,
+    ),
+    # <<< allow W-PROBE
+    # >>> allow W-FORENSIC
+    (
+        "W-FORENSIC",
+        ("docs/",),
+        KIND_FORENSIC,
+        "dev8/reviewers",
+        "scope 7: docs/order_impact.md and docs/v4_gaplist.md are measurement "
+        "records of the pre-rename state and stay verbatim",
+        None,
+    ),
+    # <<< allow W-FORENSIC
+    # >>> allow W-REVIEW
+    (
+        "W-REVIEW",
+        ("docs/review/",),
+        KIND_REVIEW,
+        "reviewers",
+        "scope 2: review records quote what the code said before the rename so the "
+        "diff they describe stays checkable",
+        None,
+    ),
+    # <<< allow W-REVIEW
+    # >>> allow W-NAMING-DOC
+    (
+        "W-NAMING-DOC",
+        ("docs/NAMING.md", "README.md"),
+        KIND_SELF,
+        "dev2",
+        "W7: the rename contract, its mapping tables and the README rows that cite "
+        "them -- the retired spelling is the subject of those sentences",
+        None,
+    ),
+    # <<< allow W-NAMING-DOC
+    # >>> allow W-NAMING-EXEC
+    (
+        "W-NAMING-EXEC",
+        ("tools/_rename.py",),
+        KIND_SELF,
+        "dev2",
+        "W7: this scanner names the words it hunts, including in its own "
+        "selfcheck cases and in the rows below",
+        None,
+    ),
+    # <<< allow W-NAMING-EXEC
+    # >>> allow W-NAMING-CONTRACT
+    (
+        "W-NAMING-CONTRACT",
+        ("docs/CONTRACT.md",),
+        KIND_SELF,
+        "dev8",
+        "W7 in the contract: the rulings that withdraw a retired spelling quote it to "
+        "say so (10.55's part), and the transcripts of a code line copy it verbatim. "
+        "Paraphrase either one and the ruling stops being checkable",
+        None,
+    ),
+    # <<< allow W-NAMING-CONTRACT
+    # >>> allow W-NAMING-TESTS
+    (
+        "W-NAMING-TESTS",
+        ("tests/",),
+        KIND_SELF,
+        "dev5",
+        "test comments that cite a NAMING row (B07/B14/B20, A66) to explain why a "
+        "retired name must NOT appear. The citation is dead weight once the pin it "
+        "explains is deleted, so the row is deleted with it",
+        "next merge: dev5's test-side old-name pins",
+    ),
+    # <<< allow W-NAMING-TESTS
+    # >>> allow W-EXECUTOR
+    (
+        "W-EXECUTOR",
+        ("tools/_apply_naming.py",),
+        KIND_EXECUTOR,
+        "dev2",
+        "the rewriter's mapping tables must spell the retired name to replace it",
+        None,
+    ),
+    # <<< allow W-EXECUTOR
+    # >>> allow W-ANNOT-SELF
+    (
+        "W-ANNOT-SELF",
+        ("docs/NAMING.md",),
+        KIND_ANNOTATED,
+        "dev2",
+        "the marker grammar itself: NAMING.md spells naming:keep-begin/-end to "
+        "document it, inside a region it also annotates",
+        None,
+    ),
+    # <<< allow W-ANNOT-SELF
+    # >>> allow W-ANNOT-DOCS
+    (
+        "W-ANNOT-DOCS",
+        ("docs/CONTRACT.md", "docs/FORMAT.md"),
+        KIND_ANNOTATED,
+        "dev8",
+        "author-witnessed naming:keep-begin/-end regions in CONTRACT.md and "
+        "FORMAT.md, listed in NAMING 9.7: quoted v3 transcripts and byte tables the "
+        "surrounding prose cannot cover",
+        None,
+    ),
+    # <<< allow W-ANNOT-DOCS
+    # >>> allow W-ANNOT-TESTS
+    (
+        "W-ANNOT-TESTS",
+        ("tests/",),
+        KIND_ANNOTATED,
+        "dev5",
+        "the three trailing ``# naming:keep`` markers added in round 3 "
+        "(test_render_channels.py, test_render_voxel.py, test_ui_app.py): a test "
+        "name or token that must keep the retired spelling to prove the refusal. "
+        "Deleted together with the pin, never on its own",
+        "next merge: dev5's test-side old-name pins",
+    ),
+    # <<< allow W-ANNOT-TESTS
+)
+
+#: Every disposition the scanner may answer with that is not an action.
+KEEP_KINDS = frozenset(kind for kind in DISPOSITIONS if kind not in ACTION_KINDS)
+
+
+def _allow_scoped(scopes, path):
+    # type: (Sequence[str], str) -> bool
+    if not scopes:
+        return True
+    return any(path.startswith(prefix) for prefix in scopes)
+
+
+def explain(hits):
+    # type: (Sequence[Hit]) -> Tuple[Dict[str, int], List[Hit], List[str]]
+    """Assign every keep hit to the row that tolerates it.
+
+    Returns ``(counts, unexplained, overlaps)``. Rows are read in table order and
+    the first match owns the hit, which is why the narrow scopes are listed before
+    the wide ones; a hit that two rows claim is reported as an overlap so the
+    ambiguity gets settled instead of surviving as a silent first-match win.
+    """
+    counts = {}  # type: Dict[str, int]
+    unexplained = []  # type: List[Hit]
+    overlaps = []  # type: List[str]
+    for hit in hits:
+        if hit.kind in ACTION_KINDS:
+            continue
+        path = normalise(hit.path)
+        matched = [row[0] for row in ALLOWLIST if row[2] == hit.kind
+                   and _allow_scoped(row[1], path)]
+        if not matched:
+            unexplained.append(hit)
+            continue
+        counts[matched[0]] = counts.get(matched[0], 0) + 1
+        if len(matched) > 1:
+            overlaps.append("%s (%s) also claimed by %s"
+                            % (matched[0], "%s:%d" % (path, hit.line),
+                               ", ".join(matched[1:])))
+    return counts, unexplained, overlaps
+
+
+def allowlist_lines(hits):
+    # type: (Sequence[Hit]) -> List[str]
+    """The report the acceptance rule asks for: tolerated words, reasons, owners."""
+    counts, unexplained, overlaps = explain(hits)
+    todo = [hit for hit in hits if hit.kind in ACTION_KINDS]
+    kept = len(hits) - len(todo)
+    out = [
+        "=" * 74,
+        "allowlist: %d tolerated hits in %d rows, %d todo" % (kept, len(ALLOWLIST), len(todo)),
+        "=" * 74,
+    ]
+    for (rule, scopes, kind, owner, reason, expires) in ALLOWLIST:
+        used = counts.get(rule, 0)
+        state = "%5d hits" % used if used else "STALE: nothing left to tolerate"
+        out.append("%-16s %s" % (rule, state))
+        out.append("        kind   %s" % kind)
+        out.append("        scope  %s" % (", ".join(scopes) if scopes else "every path"))
+        out.append("        owner  %s" % owner)
+        out.append("        why    %s" % " ".join(reason.split()))
+        out.append("        expiry %s" % (expires or "permanent"))
+    out.append("")
+    out.append("integrity")
+    out.append("  rows                            %d" % len(ALLOWLIST))
+    out.append("  rows used                       %d" % len(counts))
+    out.append("  rows stale (delete them)        %d" % (len(ALLOWLIST) - len(counts)))
+    out.append("  hits explained                  %d" % (kept - len(unexplained)))
+    out.append("  hits unexplained (add a row)    %d" % len(unexplained))
+    out.append("  double claims (narrow the rows) %d" % len(overlaps))
+    for line in overlaps[:20]:
+        out.append("    " + line)
+    for hit in unexplained[:20]:
+        out.append("    unexplained: %s:%d %s %r"
+                   % (normalise(hit.path), hit.line, hit.kind, hit.run))
+    return out
+
+
+def project_lines(hits, label):
+    # type: (Sequence[Hit], str) -> List[str]
+    """What the gate expects to see once the rows expiring at ``label`` go away.
+
+    Two futures, because a row can disappear two ways.  If the owner deletes the
+    site as well as the row, those hits simply stop existing and the actionable
+    count is unchanged.  If a row is deleted and its text stays, the very same
+    hits become work, so the report names them: that is the list a merge has to
+    settle before the row may go.
+    """
+    counts, _unexplained, _overlaps = explain(hits)
+    todo = [hit for hit in hits if hit.kind in ACTION_KINDS]
+    expiring = [row for row in ALLOWLIST if row[5] and label.lower() in row[5].lower()]
+    out = ["=" * 74, "projection for '%s'" % label, "=" * 74]
+    out.append("  actionable today                       %5d" % len(todo))
+    if not expiring:
+        out.append("  no row expires at this label")
+        return out
+    gone = 0
+    files = set()
+    for (rule, scopes, kind, owner, reason, expires) in expiring:
+        used = counts.get(rule, 0)
+        gone += used
+        sites = [hit for hit in hits
+                 if hit.kind == kind and _allow_scoped(scopes, normalise(hit.path))]
+        files.update(normalise(hit.path) for hit in sites)
+        out.append("  %-16s %5d hits, owner %s" % (rule, used, owner))
+        out.append("        expiry %s" % expires)
+    out.append("  sites that must be deleted with the rows %5d in %d files"
+               % (gone, len(files)))
+    out.append("  projected actionable if the sites go     %5d" % len(todo))
+    out.append("  projected actionable if only rows go     %5d" % (len(todo) + gone))
+    out.append("")
+    out.append("  files holding those sites")
+    for path in sorted(files):
+        out.append("    " + path)
+    return out
+
+
+def allow_span(text, rule):
+    # type: (str, str) -> Optional[Tuple[int, int]]
+    """The inclusive 0-based line span of one bracketed row in this file."""
+    lines = _split_lines(text)[0]
+    begin = None
+    end = None
+    for index, line in enumerate(lines):
+        if line.strip() == ALLOW_BEGIN + rule:
+            begin = index
+        elif line.strip() == ALLOW_END + rule:
+            end = index
+    if begin is None or end is None or end < begin:
+        return None
+    return begin, end
+
+
+def _split_lines(text):
+    # type: (str) -> Tuple[List[str], str]
+    newline = "\r\n" if "\r\n" in text else "\n"
+    return text.split(newline), newline
+
+
+def drop_rows(rules, apply_changes=False, target=None):
+    # type: (Sequence[str], bool, Optional[str]) -> Tuple[int, List[str]]
+    """Remove bracketed rows from this file.  Returns ``(changed, lines)``.
+
+    Refuses a rule it cannot bracket exactly once, and refuses to write anything
+    the interpreter will not compile, so a half deleted table is not survivable.
+    """
+    path = target or os.path.abspath(__file__)
+    with open(path, "r", encoding="utf-8", newline="") as handle:
+        text = handle.read()
+    lines, newline = _split_lines(text)
+    out = []  # type: List[str]
+    drops = []  # type: List[Tuple[int, int, str]]
+    for rule in rules:
+        span = allow_span(text, rule)
+        if span is None:
+            out.append("drop: no bracketed row '%s' in %s" % (rule, normalise(path)))
+            continue
+        if sum(1 for line in lines if line.strip() == ALLOW_BEGIN + rule) != 1:
+            out.append("drop: '%s' is bracketed more than once" % rule)
+            continue
+        drops.append((span[0], span[1], rule))
+    if not drops:
+        return 0, out
+    keep = [True] * len(lines)
+    for begin, end, rule in drops:
+        for index in range(begin, end + 1):
+            keep[index] = False
+        out.append("drop: removed %s (lines %d-%d)" % (rule, begin + 1, end + 1))
+    rebuilt = newline.join(line for flag, line in zip(keep, lines) if flag)
+    try:
+        compile(rebuilt, path, "exec")
+    except SyntaxError as exc:
+        return 0, ["drop: refused, the result does not compile: %s" % exc]
+    if not apply_changes:
+        out.append("drop: dry run, %d row(s); repeat with --apply to write"
+                   % len(drops))
+        return 0, out
+    with open(path, "w", encoding="utf-8", newline="") as handle:
+        handle.write(rebuilt)
+    out.append("drop: wrote %s" % normalise(path))
+    return len(drops), out
+
+
 def summarise(hits):
     # type: (List[Hit]) -> List[str]
     kinds = Counter(hit.kind for hit in hits)
@@ -1055,6 +1490,17 @@ def summarise(hits):
     for label, members in groups.items():
         count = sum(kinds.get(member, 0) for member in members)
         out.append("  %-28s %5d  %5.1f %%" % (label, count, 100.0 * count / max(total, 1)))
+
+    counts, unexplained, overlaps = explain(hits)
+    out.append("")
+    out.append("the split the acceptance rule asks for")
+    out.append("  allowlisted old words, each row with a reason and an owner %5d"
+               % (kept - len(unexplained)))
+    out.append("  kept but unexplained -- add a row to ALLOWLIST            %5d"
+               % len(unexplained))
+    out.append("  todo -- actionable                                        %5d" % actionable)
+    out.append("  rows used / rows in the table                             %d / %d"
+               % (len(counts), len(ALLOWLIST)))
 
     out.append("")
     out.append("top files (action hits / all hits)")
@@ -1185,6 +1631,59 @@ SELFCHECK_CASES = (
 )
 
 
+def allowlist_selfcheck():
+    # type: () -> List[str]
+    """Table integrity, decided without reading anything outside this file.
+
+    Checks that every row is well formed and bracketed, that no two rows share an
+    id, that every keep class the classifier can answer with is tolerated by some
+    row, and that no bracket in this file belongs to a row that was deleted.
+    """
+    problems = []  # type: List[str]
+    seen = set()
+    for row in ALLOWLIST:
+        rule, scopes, kind, owner, reason, _expires = row
+        if rule in seen:
+            problems.append("duplicate rule id %s" % rule)
+        seen.add(rule)
+        if kind not in KEEP_KINDS:
+            problems.append("%s tolerates %r, which is an action class" % (rule, kind))
+        if not str(owner).strip():
+            problems.append("%s has no owner" % rule)
+        if len(" ".join(str(reason).split())) < 40:
+            problems.append("%s has no sentence of a reason" % rule)
+        for prefix in scopes:
+            if prefix != prefix.strip() or "\\" in prefix:
+                problems.append("%s scope %r is not a clean path prefix" % (rule, prefix))
+    for kind in sorted(KEEP_KINDS - {row[2] for row in ALLOWLIST}):
+        problems.append("no row tolerates %s" % kind)
+    try:
+        with open(os.path.abspath(__file__), "r", encoding="utf-8", newline="") as handle:
+            text = handle.read()
+    except OSError as exc:
+        return ["cannot re-read this file to check the brackets: %s" % exc]
+    begins = set()
+    ends = set()
+    for line in _split_lines(text)[0]:
+        stripped = line.strip()
+        if stripped.startswith(ALLOW_BEGIN):
+            begins.add(stripped[len(ALLOW_BEGIN):])
+        elif stripped.startswith(ALLOW_END):
+            ends.add(stripped[len(ALLOW_END):])
+    for rule in sorted(begins - seen):
+        problems.append("bracket '%s' has no row" % rule)
+    for rule in sorted(ends - seen):
+        problems.append("end bracket '%s' has no row" % rule)
+    for rule in sorted(seen - begins):
+        problems.append("%s has no begin bracket" % rule)
+    for rule in sorted(seen - ends):
+        problems.append("%s has no end bracket" % rule)
+    for rule in sorted(seen):
+        if allow_span(text, rule) is None:
+            problems.append("%s bracket pair is unusable" % rule)
+    return problems
+
+
 def selfcheck():
     # type: () -> int
     """Re-run the classifier on the cases above. Exits 1 on any change of mind."""
@@ -1195,12 +1694,15 @@ def selfcheck():
                               doc_block, code_span, context)
         if got != want:
             failures.append("  %s %r -> %s, want %s" % (case_path, run, got, want))
+    for problem in allowlist_selfcheck():
+        failures.append("  allowlist: " + problem)
     if failures:
         sys.stdout.write("selfcheck FAILED (%d of %d)\n"
-                         % (len(failures), len(SELFCHECK_CASES)))
+                         % (len(failures), len(SELFCHECK_CASES) + 1))
         sys.stdout.write("\n".join(failures) + "\n")
         return 1
-    sys.stdout.write("selfcheck ok: %d classification cases\n" % len(SELFCHECK_CASES))
+    sys.stdout.write("selfcheck ok: %d classification cases, %d allowlist rows\n"
+                     % (len(SELFCHECK_CASES), len(ALLOWLIST)))
     return 0
 
 
@@ -1215,14 +1717,40 @@ def main(argv=None):
     parser.add_argument("--pairs", action="store_true", help="print only the coupling report")
     parser.add_argument("--selfcheck", action="store_true",
                         help="run the classifier cases and exit; reads no files")
+    parser.add_argument("--allowlist", action="store_true",
+                        help="print every tolerated row with its owner, reason and expiry")
+    parser.add_argument("--project", nargs="?", const="next merge", default=None,
+                        metavar="LABEL",
+                        help="project the actionable count once rows expiring at LABEL go")
+    parser.add_argument("--drop", action="append", default=None, metavar="RULE[,RULE]",
+                        help="delete allowlist rows; dry run unless --apply is given")
+    parser.add_argument("--apply", action="store_true",
+                        help="let --drop write this file")
     args = parser.parse_args(argv)
 
     if args.selfcheck:
         return selfcheck()
 
+    if args.drop:
+        rules = [rule.strip() for group in args.drop for rule in group.split(",") if rule.strip()]
+        _changed, messages = drop_rows(rules, apply_changes=args.apply)
+        sys.stdout.write("\n".join(messages) + "\n")
+        refused = [line for line in messages
+                   if "refused" in line or "no bracketed row" in line
+                   or "more than once" in line]
+        return 1 if refused or not rules else 0
+
     root = _scan.repo_root(args.root)
     hits, degraded = scan_repository(root, args.only)
     lines = []  # type: List[str]
+
+    if args.allowlist:
+        sys.stdout.write("\n".join(allowlist_lines(hits)) + "\n")
+        return 0
+
+    if args.project:
+        sys.stdout.write("\n".join(project_lines(hits, args.project)) + "\n")
+        return 0
 
     if degraded:
         lines.append("degraded scans (line-wise fallback, review by hand):")
@@ -1247,12 +1775,33 @@ def main(argv=None):
 
     if args.gate:
         remaining = [hit for hit in hits if hit.kind in ACTION_KINDS]
+        counts, unexplained, overlaps = explain(hits)
+        stale = [row[0] for row in ALLOWLIST if row[0] not in counts]
+        broken = allowlist_selfcheck()
         if remaining:
-            sys.stdout.write(
-                "gate: %d actionable hits remain\n" % len(remaining)
-            )
+            sys.stdout.write("gate: %d actionable hits remain\n" % len(remaining))
+        else:
+            sys.stdout.write("gate: no actionable hits remain\n")
+        if unexplained:
+            sys.stdout.write("gate: %d kept hits have no allowlist row\n" % len(unexplained))
+            for hit in unexplained[:10]:
+                sys.stdout.write("  %s:%d %s %r\n"
+                                 % (normalise(hit.path), hit.line, hit.kind, hit.run))
+        if stale:
+            sys.stdout.write("gate: %d allowlist rows tolerate nothing: %s\n"
+                             % (len(stale), ", ".join(stale)))
+            sys.stdout.write("      delete them: py tools/_rename.py --drop %s --apply\n"
+                             % ",".join(stale))
+        if overlaps:
+            sys.stdout.write("gate note: %d hits are claimed by two rows; the first "
+                             "one owns them, narrow a scope to settle it\n" % len(overlaps))
+        if broken:
+            for problem in broken:
+                sys.stdout.write("gate: allowlist is malformed: %s\n" % problem)
+        if remaining or unexplained or stale or broken:
             return 1
-        sys.stdout.write("gate: no actionable hits remain\n")
+        sys.stdout.write("gate: %d hits tolerated by %d explained rows, %d double claims\n"
+                         % (len(hits) - len(remaining), len(counts), len(overlaps)))
     return 0
 
 

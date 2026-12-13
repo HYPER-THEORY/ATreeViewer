@@ -30,6 +30,15 @@ grammar therefore resolves a representation by which end of the list it sits on:
 bare number an argument carries is the stored row's index within that node's list, and
 the coarsest and finest levels are answers the reader gives, never positions a caller
 guesses at.
+
+The rename ruling is the reason this module owns a *reader* at all. A reply line is the
+one session document the product can be handed back -- a captured transcript, a replay
+under :func:`parse_envelope` -- so :func:`strict_loads` refuses a reply that still
+spells a field with a retired word, on the same door that already refuses ``NaN``. The
+old name is never accepted with a new meaning attached: it is named, answered with the
+word that replaced it, and rejected. The same direction is given to a caller who types an
+old noun where a verb belongs, through :func:`unknown_command_note`. See
+:data:`RETIRED_WIRE_KEYS`.
 """
 
 from __future__ import annotations
@@ -148,8 +157,123 @@ DEFAULT_CHANNEL = "vertex_normal"
 ENVELOPE_KEYS = ("ok", "cmd", "data", "ms", "err")
 
 
+#: Every name a reply used to carry for the thing this build calls a representation,
+#: mapped to the name it carries now.  This is NAMING.md 2.B read back off the tree before
+#: the rename (``git show 4d19774:atreeviewer/cli/protocol.py`` and the same file's
+#: controller), and it is the same map ``tools/_apply_naming.py`` applies as ``KEYS``.  A
+#: ``None`` value is a key that left the contract with no successor rather than a key that
+#: was renamed: the value it carried has no column in a format 4 container (B07, B14) or no
+#: field in a 168 byte header (B15), so no reply in this build can answer it.
+#:
+#: Only names that could actually be *keys* of a reply belong here.  ``part_index`` and
+#: ``mesh_cluster_index`` were dtype field reads inside the controller and ``node_mesh_cluster``
+#: was an accessor name, so none of them ever crossed the wire as a key and refusing them
+#: would claim a migration that does not exist.  The hierarchy bundle keys B28
+#: (``rep_cluster``, ``clusters_own``, ``chosen_cluster``) and the geometry row key
+#: ``cluster_space`` are the controller-to-UI seam rather than the wire, and
+#: ``atreeviewer.ui.facade`` refuses those.
+RETIRED_WIRE_KEYS: Dict[str, Optional[str]] = {
+    "cluster": "representation_index",                  # B06
+    "clusters": "representations",                       # B05, B13
+    "voxel_clusters": "voxel_representations",           # B09, B13
+    "mesh_clusters": "mesh_representations",             # B13
+    "voxel_cluster_indices": "voxel_representation_indices",   # B05, A44
+    "mesh_cluster": "mesh_representation",               # B08
+    "cluster_count": "representation_count",             # NAMING 1.4 canonical register
+    "cluster_summary": "representation_summary",         # B16
+    "published_cluster": "published_representation",     # B16
+    "voxel_cluster": "voxel_representation",             # B19
+    "cluster_bounds": "representation_bounds",           # B03
+    "part": None,                                        # B07
+    "parts": None,                                       # B14
+    "builder_version": None,                             # B15
+}
+
+
+class RetiredWireNameError(AssertionError):
+    """A reply document names a field with a word this build retired.
+
+    It subclasses :class:`AssertionError` on purpose.  Every other refusal this module
+    raises on a reply line -- :func:`refuse_constant` for ``NaN``, every shape check in
+    :func:`parse_envelope` -- is an ``AssertionError``, so a caller that holds the reply
+    door keeps holding it, while a caller that cares *why* the line was refused can name
+    this type and read the old and new spellings out of the message.
+    """
+
+
+def retired_key_note(key: str) -> str:
+    """The one sentence that refuses a retired reply name and says what replaced it.
+
+    Kept apart from the raise so the protocol, the tests and any caller that wants to
+    quote the rule all say it the same way.
+    """
+    current = RETIRED_WIRE_KEYS.get(key)
+    if current is None:
+        return (
+            "a reply may not carry the retired key '%s'; the column or header field that "
+            "answered it is gone from a v4 container, so no reply in this build carries "
+            "that value under any name" % key
+        )
+    return (
+        "a reply may not carry the retired key '%s'; this build names it '%s' and reads "
+        "no other spelling" % (key, current)
+    )
+
+
+def refuse_retired_key(pairs: Sequence[Tuple[str, Any]]) -> Dict[str, Any]:
+    """``json.loads`` hook that rejects a session document written before the rename.
+
+    ``dict(pairs)`` is what the default hook does, so an accepted document is unchanged:
+    the door adds a refusal, not a translation.  Rewriting an old key into a new one here
+    would be the alias NAMING.md 5 rule 7 forbids, and it would let a stale transcript
+    read as an answer from the running build.
+    """
+    for key, _value in pairs:
+        if key in RETIRED_WIRE_KEYS:
+            raise RetiredWireNameError(retired_key_note(key))
+    return dict(pairs)
+
+
 class CommandError(Exception):
     """Raised for a malformed command line; reported through err, never a crash."""
+
+
+#: Retired nouns a person who learned the old field names types where a verb belongs, and the
+#: command line that answers the question instead.  The measured record matters here: the
+#: pre-rename grammar (``git show 4d19774:atreeviewer/cli/protocol.py``) lists the same 25 command
+#: names this build answers, and none of them was ever spelled with a retired word -- so this is
+#: not a rename table, it is a direction.  ``cluster 1`` used to be a plausible reading of "the
+#: rows of node 1"; the reply that only said "unknown command" left the caller to rediscover the
+#: verb, which is the half of a refusal the rename ruling is supposed to carry.
+RETIRED_COMMAND_WORDS: Dict[str, Optional[str]] = {
+    "cluster": "representations <node>",
+    "clusters": "representations <node>",
+    "mesh_cluster": "describe <node> <representation>",
+    "voxel_cluster": "representations <node>",
+    "voxel_clusters": "representations <node>",
+    "cluster_bounds": "debug representation_bounds on",
+    "part": None,
+    "parts": None,
+}
+
+
+def unknown_command_note(name: str) -> str:
+    """Refuse a word that is not a verb in this grammar, and say what is.
+
+    A name in :data:`RETIRED_COMMAND_WORDS` gets the retired spelling, its current field name and
+    the verb that reads it.  Anything else gets the plain sentence: pointing a typo at a verb the
+    caller never meant would send the reader somewhere arbitrary, which is worse than saying the
+    word is unknown.
+    """
+    if name not in RETIRED_COMMAND_WORDS:
+        return "unknown command '%s'" % name
+    retired = retired_key_note(name)
+    replacement = RETIRED_COMMAND_WORDS[name]
+    if replacement is None:
+        return ("unknown command '%s'; %s, and no verb answers it either: 'nodes' lists what the "
+                "tree holds" % (name, retired))
+    return "unknown command '%s'; %s, and the verb that reads it is '%s'" % (
+        name, retired, replacement)
 
 
 def is_finite(value: Any) -> bool:
@@ -304,7 +428,7 @@ def parse(text: str) -> List[Command]:
             continue
         name = tokens[0]
         if name not in COMMAND_NAMES:
-            raise CommandError("unknown command '%s'" % name)
+            raise CommandError(unknown_command_note(name))
         commands.append(Command(name, tokens[1:], chunk.strip()))
     return commands
 
@@ -389,12 +513,26 @@ def refuse_constant(name: str) -> Any:
 
 
 def strict_loads(line: str) -> Dict[str, Any]:
-    """Decode one reply line the way a strict reader would, NaN and Infinity included."""
-    return json.loads(line, parse_constant=refuse_constant)
+    """Decode one reply line the way a strict reader would.
+
+    Two refusals ride this one door: the two number names JSON never defined
+    (:func:`refuse_constant`) and every field name this build retired
+    (:func:`refuse_retired_key`).  A saved session or a transcript from an older build is
+    therefore a refusal that names the key it stumbled on, not a reply that quietly reads
+    as an answer with a retired field behind a new one.
+    """
+    return json.loads(line, parse_constant=refuse_constant,
+                      object_pairs_hook=refuse_retired_key)
 
 
 def parse_envelope(line: str) -> Dict[str, Any]:
-    """Decode and validate one reply line; used by the test harness."""
+    """Decode and validate one reply line; used by the test harness.
+
+    The retired-name refusal runs inside :func:`strict_loads`, so it fires before a single
+    envelope key is looked at: a document that spells its fields with retired words is not
+    a malformed reply to be diagnosed field by field, it is a reply from a build this
+    protocol no longer talks to.
+    """
     if "\n" in line or "\r" in line:
         raise AssertionError("reply is not a single line")
     reply = strict_loads(line)
@@ -431,7 +569,7 @@ def help_text(name: Optional[str] = None) -> str:
         for cmd, usage, doc in COMMANDS:
             if cmd == name:
                 return "%s %s - %s" % (cmd, usage, doc)
-        return "unknown command '%s'" % name
+        return unknown_command_note(name)
     return "\n".join(
         ["%-15s %s" % (cmd + " " + usage, doc) for cmd, usage, doc in COMMANDS] + [NUMBER_RULE]
     )

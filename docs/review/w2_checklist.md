@@ -282,6 +282,37 @@ suggested owner.
 | **M10** | `docs/review/gen_v4_truth.py` (a 37 KB generator with 29 coarsest/finest mentions, writes `v4_truth.md` + CSV) | an unassigned, untracked script that will become the team's ground truth; it currently derives ladders from stored order and will silently disagree with the post-ruling viewer | its author (reviewer 1) + dev5 for the adoption decision |
 | **M11** | v3 rejection behaviour: archived assets `assets/yoshino_cherry_01/2026.6.5/*.atree` are refused with `format version 3 is not supported, expected one of [4]` (verified for all four) | correct per the user ruling, but there is **no test** asserting the refusal message shape, and `docs/v4_gaplist.md` lists it as dev3-then-dev5 work in both orders | dev5, one test |
 
+### 6.1 round-3 re-grade of M1-M11 (against `33abbc1`, 2026-12-13)
+
+Statuses are the leader's three grades, written in ASCII because `tools/check_ascii.py`
+rejects any byte above 0x7F in a markdown file: resolved = yuan yi jie jue, still open = reng ran
+cun zai, transferred = yi zhuan yi. The table above is the round-2 statement of each blind spot
+and is left untouched as history; this is its grading. Evidence and full write-ups live in
+`docs/review/w3_gate.md` sections 1 and 2.
+
+| id | status | evidence at `33abbc1` | owner now |
+| --- | --- | --- | --- |
+| M1 | resolved (residue moved to W3-6) | 0 retired key literals left in `tools/visual_acceptance.py`; the unpack sites read `representation_index` (`:2973`, `:2996`, `:3105-3143`); `py -X utf8 tools/_rename.py --gate` answers "gate: no actionable hits remain". The 4 probes that still read the old words are `tools/_mip_scan.py:80`, `_order_scan.py:42,157,273`, `_v4survey.py:41,259,334`, `_nvab.py:186,199` -- unassigned in round 2 as well | dev7 closed it; dev2 owns the probe residue, dev8 the two `2026.6.5` command lines in `docs/v4_gaplist.md:14,355` |
+| M2 | still open, and worse than graded | the guard does not run at all: both cases error `AttributeError: 'dict' object has no attribute 'is_voxel'`, raised at `atreeviewer/core/model.py:61` through `atreeviewer/cli/controller.py:1289`/`:1293` (product-side, W3-2); `:1116` and `:1126` still freeze the retired coarse-first positions. The round-2 worry ("edited alone, the drift guard is deleted with no red signal") is now moot -- it is already silent, as an error nobody attributes to the seam | dev5 edits, dev1 fixes the product side, dev3 approves (the leader's M3 assignment does not cover this file) |
+| M3 | resolved | probes renamed to `AtreeResource.node_summary` / `representation_summary` / `default_representation` (`tests/selftest.py:264`) and the member exists (`atreeviewer/core/resource.py:903`); `:122`/`:276` literals read `representations` / `lod_error` | dev5 + dev2 (assignment stands, nothing left to do) |
+| M4 | resolved | 6 `cluster` hits in `atreeviewer/**/*.py`, none in `core/decode.py`; all 6 are upstream builder record names (`_fallback.py:89,96,195`, `container.py:889,898,945`) and exempt by NAMING section 7. Round-2's "must not enter a mechanical pass" held | dev8 (no wording left to fix) |
+| M5 | resolved for the rename, still open as a one-line wording gap | `viewport_tab.py:208` types `List[Tuple[int, int, str]]`, `:1239-1240` says only "the outliner's `(node, representation, kind)` triples"; slot 1 means `representation_index`, not list position, and that is pinned only in NAMING 3.5. Every consumer measured this round unpacks it correctly | dev3 (one docstring line at `viewport_tab.py:1239`) |
+| M6 | resolved | `grep -rn cluster_bounds atreeviewer tests tools --include=*.py` = 0; the user token is `representation_bounds` (`cli/protocol.py:93`). The 6 doc hits are the rename contract itself (`NAMING.md:358,390,492,736,1010`, `v4_gaplist.md:526`) | dev7 + dev3 (assignment stands) |
+| M7 | still open (tool-side, low) | the P4 classification rules and the `naming:keep-begin/end` markers landed (`tools/_rename.py:430-545`, `:646-658`), but no artifact lists the files inspected and deliberately left alone; `status_text.py`, `theme.py`, `app.py`, `_deps.py` pass today only because the rule set excludes them | dev2 |
+| M8 | still open (low, and narrower than graded) | the site is unchanged and is a blit z-order, not a ladder. Round-2's framing was wrong in one respect: `test_static_rules.py:1864-1879` budgets only `controller` `MEASURED_SITES`, so the stub's `argsort` was never counted -- correct behaviour, stated nowhere | dev6 (comment at the site), dev5 (one line in the budget docstring) |
+| M9 | still open | the pin block is still old, and round-2's own measurement is now stale too: current D is `nodes 291, instances 146, reps 165, voxel_representation_indices 920, bricks 34853, payload 8734432, mesh_positions 151558, triangles 213076` (the 177/1504/51149/288735 figures were the previous bake, overwritten today at 16:07:40). 4 of the 10 quick failures are this block (`test_core_format.py:795-821`, `:966-992`, `:2721-2742`, `test_cli_end_to_end.py:316-350` + `:2598-2613`). The round-2 condition "only after dev1+dev3 fix B0" is satisfied -- the numbers are reachable through the product today | dev5, regenerating from the bytes hashed in `w3_gate.md` section 0, with dev4 for `tests/fixtures/**` |
+| M10 | transferred | the generator is tracked (111645 B), was rerun today, and its output carries per-file sha256+mtime+size (`v4_truth.md:416`) plus a hard count equation. Round-2's "will silently disagree with the post-ruling viewer" is now a documented truth rather than a risk | reviewer1 as author; dev5 still owns the adoption decision |
+| M11 | still open | no fixture can produce the case (`tests/fixtures/synth_atree.py:1981-1983` refuses any format but 4), the two refusal tests use 2 and 1 with substring pins (`test_core_format.py:2666`, `test_cli_end_to_end.py:4073-4075`), and the sentence is duplicated in three places (`container.py:328`, `_fallback.py:671`, `docs/FORMAT.md:1383`) with zero assertions. Round-2's quoted message text is out of date: the shipped wording is `format version 3 is not supported, this build reads format 4` | dev4 (fixture) + dev5 (assertions); `w3_gate.md` section 4 is the paste-ready proposal |
+
+Two additions this grading forced, both new since round 2 and neither covered by any assignment:
+**W3-1** the fallback oracle sorts the ladder by descending `lod_error`
+(`atreeviewer/cli/_fallback.py:1241-1258`) while the shipped reader returns stored order
+(`atreeviewer/core/model.py:638-656`), `SAME_ORDER=False` measured on node 5 of D, and
+`FallbackParityTest` never compares order (`tests/test_cli_end_to_end.py:4366-4367`); and **W3-3**
+`controller.metrics()` (`:4040-4090`) does not publish `items`/`draws`/`vertices`/`indices`/
+`voxel_fallbacks`/`voxel_refused_ranges`, so the acceptance gate has no structural evidence lane.
+Both are in `docs/review/w3_gate.md` section 2 with owners.
+
 ## 7. Minimum verifiable command set (paste-ready after merge)
 
 Order matters: 7.1 is the build gate, 7.2-7.6 are the completeness gates, 7.7 is
@@ -335,6 +366,28 @@ py tools/visual_acceptance.py --only 02,03,04 --update-baseline   # only after t
 
 Every "today N" above was measured at `4d19774` by running that exact command, so
 a post-merge number that is not the target is a missed site, not a wording problem.
+
+### 7.1 the same commands re-measured at `33abbc1` (round 3)
+
+Run again verbatim after the merge; the target column is unchanged and every command
+below returned its target or is explained:
+
+| command | at `4d19774` | at `33abbc1` | target | reading |
+| --- | --- | --- | --- | --- |
+| 7.2a `instances["part_index"]` | 8 | **3** | 0 | not 0, and not harmless prose: the 3 hits are `tests/test_core_format.py`, whose mesh-sharing cases are 4 of the 10 quick failures -- see M9/W3-4 cause 1 |
+| 7.2b derived names | 19 | **16** | 0 | all 16 are inside the rename tools themselves (`tools/_rename.py`, `tools/_apply_naming.py`), which must keep them to do their job; **target for the product tree is met at 0** |
+| 7.2c bare `part_index` mentions | 18 | **30** | keep | grew because the historical prose was extended by this merge; still zero field reads outside those 3 test lines |
+| 7.3a retired key literals | 322 | **57** | 0 | split `atreeviewer=0 tests=2 tools=55`. The 2 test hits are `test_cli_end_to_end.py:4360-4361`, `assertNotIn("parts", ...)`, i.e. the guard asserting absence -- correct usage, keep. The 55 are `tools/_rename.py` 33 + `tools/_apply_naming.py` 15 (the rename tools must keep them) + **7 in the 4 legacy probes of W3-6**: `_v4survey.py` 2, `_order_scan.py` 2, `_nvab.py` 2, `_mip_scan.py` 1 |
+| 7.3b `cluster_bounds` in `.py` | 28 | **0** | 0 | met. The 6 doc hits are the rename contract itself (`NAMING.md` x5, `v4_gaplist.md:526`); `__pycache__/*.cpython-314.pyc` also matches and is stale byte-code, not source |
+| 7.4 positional ladder reads | 24 | **15** | justified | 2 `argsort(-` (`controller.py:3736` histogram top-8, `_stub_renderer.py:332` blit z-order = M8), the rest are first-element-of-a-sorted-array reads (`container.py:685,690,691`) or prose in `ui/facade.py:785,946,2435,3205` explaining why position is *not* used. One live exception: `_fallback.py:1247` is the stale justification behind W3-1 |
+| 7.5 `"(part|assembly)"` literals | 45 (31+68 across a wider set) | **45** (`atreeviewer=11 tests=15 tools=19`) | the two SPACE_ constants | unchanged, so the space vocabulary is **not** finished; `SPACE_(PART|REPRESENTATION|ASSEMBLY)` has 16 hits, i.e. the constants exist and are used, but the literals did not go away. Round 2 graded this P2 and the grading still stands |
+| 7.6 two readers agree on counts | True | **True** | True | header/array-table parity holds -- and it holds only for *counts*; W3-1 is the order divergence this probe cannot see |
+
+Two commands in the block above are **not runnable on this machine**, which round 2 should have
+flagged: `py -m pytest ...` (7.1 third line, 7.7 fourth line) fails with `No module named pytest`
+(`py -m pytest --version`, verified at `33abbc1`). The equivalents are
+`py tests/selftest.py --quick` and `py tests/selftest.py --suite core_format --suite cli_end_to_end
+--suite static_rules` (`--suite` matches module-name substrings, `tests/selftest.py --help`).
 
 Selftest tiers to require: the static tier (7.1), the CLI quick tier
 (`test_cli_empty_session.py` + `test_cli_end_to_end.py` quick subset), and the

@@ -72,6 +72,61 @@ _KEY_VISIBLE = "dock/visible"
 _KEY_ORDER = "dock/order"
 _KEY_VERSION = "dock/version"
 
+#: Words the naming ruling retired, and what this build says instead (NAMING.md 2.B, 2.C).
+#: The archive is a document, so it is readable on a machine that ran an older build, and a key
+#: spelled with a retired word is proof that whatever wrote it is not this reader.  Measured rather
+#: than assumed: ``git show 4d19774:atreeviewer/ui/dock_manager.py`` lists the same five keys with
+#: the same spellings, and the panel ids stored in :data:`_KEY_ORDER` are the kind prefixes
+#: ``viewport`` / ``hierarchy`` / ``material``, none of which the rename wave touched -- so this
+#: product never wrote a retired word here, no migration is owed, and none is offered.  A store
+#: that still carries one is foreign or hand-edited, and reading past the key it does not name
+#: would report an arrangement this manager never applied -- the substitution 10.71 rules out.
+RETIRED_STORE_TOKENS: Dict[str, Optional[str]] = {
+    "cluster": "representation",
+    "clusters": "representations",
+    "part": None,
+    "parts": None,
+}
+
+#: The prefix every key of this namespace shares.  Scoping the sweep to it keeps another product's
+#: key in the same QSettings root -- and the English words in it -- out of this reader's report.
+_KEY_PREFIX = "dock/"
+
+
+def retired_store_keys(keys: Sequence[str]) -> List[str]:
+    """Keys of this namespace that spell a word the naming ruling retired.
+
+    Whole tokens only, so ``dock/partial_layout`` is not reported as a claim about a part.  A note
+    that fires on an innocent key trains whoever reads it to ignore the note.
+    """
+    out: List[str] = []
+    for key in keys:
+        name = str(key or "")
+        if not name.startswith(_KEY_PREFIX):
+            continue
+        tokens = [tok for tok in re.split(r"[^a-z0-9]+", name.lower()) if tok]
+        if any(tok in RETIRED_STORE_TOKENS for tok in tokens):
+            out.append(name)
+    return sorted(out)
+
+
+def retired_token_note(names: Sequence[str]) -> str:
+    """One line naming each retired spelling and what replaces it, or where nothing does."""
+    parts = []
+    for name in names:
+        hits = []
+        for token in (tok for tok in re.split(r"[^a-z0-9]+", str(name).lower()) if tok):
+            if token not in RETIRED_STORE_TOKENS:
+                continue
+            current = RETIRED_STORE_TOKENS[token]
+            if current is None:
+                hits.append("'%s', which no v4 store answers" % token)
+            else:
+                hits.append("'%s', which this build spells '%s'" % (token, current))
+        parts.append("%s (%s)" % (name, "; ".join(sorted(hits))))
+    return ", ".join(parts)
+
+
 #: What the persisted arrangement in :data:`_KEY_STATE` describes.  Bump this when a shipped
 #: default changes the geometry a saved state was written against: a state from before the bump
 #: would put the user back on the arrangement they reported as wrong, and the new default could
@@ -1026,7 +1081,9 @@ class DockManager(QObject):
         An arrangement saved by an earlier :data:`LAYOUT_VERSION` is dropped rather than
         applied: it is a picture of geometry the product no longer opens with, and keeping it
         would hide the default the user is about to judge.  The mode is read first, because a
-        mode the user chose (grid, split) is an instruction, not a geometry.
+        mode the user chose (grid, split) is an instruction, not a geometry.  Both the drop and
+        the refusal to follow an unknown mode are reported through :meth:`restore_note`, because
+        an archive that was ignored silently is an arrangement that lies about its own history.
 
         Three things are persisted and all three are read back.  ``restoreState`` carries the
         geometry -- which dock is floating, how wide each half is -- and the tab *order* and the
@@ -1037,9 +1094,33 @@ class DockManager(QObject):
         arrangement the person left was the arrangement they did not get.
         """
         self._restore_note = ""
+        retired = retired_store_keys(self._settings.allKeys())
+        if retired:
+            # Nothing is read from a store this build cannot name, including its mode: the keys are
+            # one namespace, and honouring half of a document that spells a field with a retired
+            # word is how an archive ends up steering an arrangement nobody inspected.  The state
+            # goes, so the same unreadable key is not reported on every launch after this one; the
+            # offending key itself stays, because this manager does not delete keys it never wrote.
+            self._restore_note = (
+                "the layout store carries %s: a key spelled with a word this build retired, so the "
+                "archived arrangement was refused and the window opened on the %r default"
+                % (retired_token_note(retired), self._mode))
+            self._settings.remove(_KEY_STATE)
+            self._settings.sync()
+            self._persist_enabled = True
+            self.apply_layout_mode(self._mode, persist=False)
+            return False
         mode = self._settings.value(_KEY_MODE, self._mode)
         if isinstance(mode, str) and mode in LAYOUT_MODES:
             self._mode = mode
+        elif mode not in (self._mode, ""):
+            # A stored instruction this build has no way to follow.  Applied silently it would be a
+            # mode the menu does not tick and the window does not show; dropped silently it would be
+            # a choice the user made and cannot see the reason for losing.
+            self._restore_note = (
+                "the layout store asked for the mode %r, which this build does not have (%s); the "
+                "arrangement opens on %r instead"
+                % (str(mode), ", ".join(LAYOUT_MODES), self._mode))
         stored = self._settings.value(_KEY_VERSION, "")
         # The archive has now been consulted, which is what the manager's own writes were waiting
         # for; from here on a change to the arrangement is worth recording, whether or not this
@@ -1048,6 +1129,19 @@ class DockManager(QObject):
         if str(stored) != str(LAYOUT_VERSION):
             self._settings.remove(_KEY_STATE)
             self._settings.sync()
+            # The dropped geometry has to be *readable as dropped*: an unreported rebuild is the
+            # silent fallback 10.71 forbids, and this one is invisible twice over -- the arrangement
+            # on screen is a default, and nothing says the archive the user left is not it.
+            if stored == "":
+                self._restore_note = (
+                    "no layout version is stamped in the store, so its geometry could have been "
+                    "written against any default; it was not applied and the window opens on %r"
+                    % (self._mode,))
+            else:
+                self._restore_note = (
+                    "the archived arrangement was written for layout version %s, this build is %s; "
+                    "the geometry was dropped and the %r mode the store names was rebuilt from "
+                    "defaults" % (str(stored), str(LAYOUT_VERSION), self._mode))
             # The mode above is kept and has to be built: a window that reports "grid" while
             # showing the tabbed group it was assembled with would be the arrangement lying
             # about itself, which is the class of bug ruling 10.42 was written against.

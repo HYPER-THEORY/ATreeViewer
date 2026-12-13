@@ -241,6 +241,169 @@ def _rep_is_voxel(rep: Any) -> bool:
     return str(_rep_attr(rep, "kind") or "") == "voxel"
 
 
+class _LadderRow(object):
+    """One representation ladder entry wearing the attribute face dev1's helpers read.
+
+    Contract 9.1.1 makes ``RepresentationId`` an attribute-only record, and ruling D puts the
+    whole vocabulary of "which end is coarse" behind
+    :func:`atreeviewer.core.model.coarsest_voxel` and :func:`~atreeviewer.core.model.finest_voxel`.
+    Those two read ``rep.is_voxel`` and ``rep.lod_error``, and the CLI hands them rows of three
+    different shapes: the core reader's ``RepresentationId``, the bundled fallback reader's
+    ``dict``, and the boundary ``dict`` this controller produced for the UI out of a reply or an
+    archive. Handing over a mapping used to fail as ``AttributeError: 'dict' object has no
+    attribute 'is_voxel'`` from inside dev1's scan, which is neither typed nor localizable.
+    This class is that normalization: one adapter, built by the only door that reads a ladder
+    (:func:`_ladder_rows`), carrying ``source`` so the caller still returns the row it was given.
+    A row that already answers by attribute is returned untouched, so the core path pays nothing
+    and object identity survives a round trip.
+    """
+
+    __slots__ = ("is_voxel", "lod_error", "kind", "label", "representation_index", "node", "source")
+
+    def __init__(self, source: Any, kind: str, is_voxel: bool, lod_error: float,
+                 representation_index: Optional[int], node: Optional[int], label: str):
+        self.source = source
+        self.kind = kind
+        self.is_voxel = is_voxel
+        self.lod_error = lod_error
+        self.representation_index = representation_index
+        self.node = node
+        self.label = label
+
+    def __repr__(self) -> str:
+        return "_LadderRow(%r, %s, lod_error=%r)" % (
+            self.representation_index, self.kind, self.lod_error,
+        )
+
+
+def _ladder_row(rep: Any, position: int, node: Optional[int] = None) -> _LadderRow:
+    """One ladder entry as a :class:`_LadderRow`, refused when it states nothing readable.
+
+    ``node`` names the ladder in the message, because "entry 2 is a dict" is only actionable
+    once the reader knows which verb produced it. A row is readable when it says what kind it is
+    (``kind`` or a boolean ``is_voxel``) and, for a voxel row, what its error is. A voxel row
+    whose error cannot be read is refused rather than ranked: choosing an end of a ladder needs
+    a value, and the previous behaviour of keeping such a row as "the last resort" let an
+    unreadable row win a comparison it never entered.
+    """
+    source_node = _rep_attr(rep, "node")
+    kind_value = _rep_attr(rep, "kind")
+    flag = _rep_attr(rep, "is_voxel")
+    if kind_value is None and not isinstance(flag, bool):
+        raise CommandError(
+            "representation ladder entry %d%s states no kind: %r is neither a representation "
+            "record nor a mapping with a 'kind' or 'is_voxel' key"
+            % (position, "" if node is None else " of node %d" % int(node), rep)
+        )
+    kind = str(kind_value or ("voxel" if flag else "mesh"))
+    is_voxel = bool(flag) if isinstance(flag, bool) else kind == "voxel"
+    lod_error = _rep_lod_error(rep)
+    if is_voxel and lod_error is None:
+        raise CommandError(
+            "representation ladder entry %d%s is a voxel level without a lod_error: %r, so "
+            "neither end of its ladder can be named by value"
+            % (position, "" if node is None else " of node %d" % int(node), rep)
+        )
+    index_value = _rep_attr(rep, "representation_index")
+    label_value = _rep_attr(rep, "label")
+    return _LadderRow(
+        rep,
+        kind,
+        is_voxel,
+        0.0 if lod_error is None else float(lod_error),
+        None if index_value is None else int(index_value),
+        None if source_node is None else int(source_node),
+        "" if label_value is None else str(label_value),
+    )
+
+
+def _ladder_rows(reps: Sequence[Any], node: Optional[int] = None) -> List[_LadderRow]:
+    """Every entry of one ladder, normalized, each keeping the object it came from.
+
+    Normalization is what lets the model helpers stay the single authority: dev1 refuses a
+    mapping outright (``model.ladder_row_error``), so the CLI has to hand over representations
+    rather than its own row shape, and it has to do it identically on the standalone path where
+    dev1's module cannot be imported at all. A ``RepresentationId`` is wrapped too, because
+    :meth:`_LadderRow.source` is what carries the original back to the caller -- the frozen
+    record has no field for it, and a row that skipped the wrapper would answer the caller's
+    ``.source`` read with an ``AttributeError``.
+    """
+    return [
+        rep if isinstance(rep, _LadderRow) else _ladder_row(rep, position, node)
+        for position, rep in enumerate(reps)
+    ]
+
+
+def _representation_endpoint(reps: Sequence[Any], coarsest: bool, node: Optional[int] = None) -> Optional[Any]:
+    """The coarsest (``coarsest=True``) or finest voxel row of one ladder, as the caller gave it.
+
+    dev1's authority is used when it can be imported, the local scan when it cannot, and both
+    see the same normalized rows, so the two doors cannot disagree about a tie. The row is
+    returned in the shape it arrived in, because the callers put it back into a reply, into a
+    pick, or into ``render_items``.
+    """
+    rows = _ladder_rows(reps, node)
+    if not rows:
+        return None
+    module = _optional("model")
+    owner = getattr(module, "coarsest_voxel" if coarsest else "finest_voxel", None) if module is not None else None
+    if callable(owner):
+        picked = owner(rows)
+    else:
+        picked = _voxel_endpoint(rows, coarsest=coarsest)
+    return None if picked is None else picked.source
+
+
+def _checked_representation_index(value: Any, where: str, node: Optional[int] = None,
+                                 resource: Any = None) -> Optional[int]:
+    """A representation index this session may act on, refused when it could not name a row.
+
+    ``None`` is the documented "the node resolves to nothing" answer and is passed through, which
+    is what lets :meth:`render_items` skip such a row instead of inventing one. A number is only
+    usable when it lands inside the table: ``-1`` is both the value a row builder falls back to
+    for an index-less representation and the shape an unresolved index takes in an old reply or a
+    stale archive, and a structured array happily reads ``-1`` as the last row of the table. Both
+    shipped readers refuse it eventually, but they refuse it as ``AtreeFormatError: representation
+    index -1 out of range 0..164``, which names no node and no verb, so the check happens here,
+    where the node is known and the answer can be a :class:`CommandError`.
+
+    The upper bound is read from the resource when it states one, because a session must not claim
+    a row the loaded asset does not have; a reader that gives no count is trusted for the lower
+    bound only, which is the whole sentinel problem anyway.
+    """
+    if value is None:
+        return None
+    who = "" if node is None else " for node %d" % int(node)
+    try:
+        index = int(value)
+    except (TypeError, ValueError):
+        # A pick that is not a number at all is the same class of defect as a marker: it cannot
+        # address a row, and letting ValueError escape would reach the CLI reply as an untyped
+        # crash instead of a refusal that names the node.
+        raise CommandError(
+            "%s%s is %r, which is not a representation index this session can resolve"
+            % (where, who, value)
+        )
+    if index < 0:
+        raise CommandError(
+            "%s%s has no representation to draw: %d is the absent marker, not a row of the table"
+            % (where, who, index)
+        )
+    count: Optional[int] = None
+    stated = getattr(resource, "representation_count", None) if resource is not None else None
+    if callable(stated):
+        try:
+            count = int(stated())
+        except Exception:
+            count = None
+    if count is not None and index >= count:
+        raise CommandError(
+            "%s%s names representation %d, the loaded asset has %d of them (0..%d)"
+            % (where, who, index, count, count - 1)
+        )
+    return index
+
+
 def _voxel_endpoint(reps: Sequence[Any], coarsest: bool) -> Optional[Any]:
     """The coarsest or finest voxel row of one ladder, decided by ``lod_error`` value.
 
@@ -249,43 +412,45 @@ def _voxel_endpoint(reps: Sequence[Any], coarsest: bool) -> Optional[Any]:
     and degraded-reader paths.  Two rules of ruling D are visible in the arithmetic: the
     comparison is strict, so a tie keeps the row the ladder lists first -- the smaller LOD
     index, which is what v4's fine-to-coarse storage order makes the finest of the tied pair --
-    and nothing here reads an index off either end of the list.  A row whose error cannot be
-    read stays reachable as the last resort rather than being dropped, because the caller has to
-    draw *something* for a node that owns representations; the fact is that its error is
-    unknown, not that it is coarse.
+    and nothing here reads an index off either end of the list.
+
+    It takes the rows :func:`_ladder_rows` produced, so every candidate states a kind and a
+    readable error.  The branch that used to keep a row whose error could not be read as "the
+    last resort" is gone: an unrung row winning an end it never competed for is the same class of
+    silent wrong answer as a positional read, and :func:`_ladder_row` now refuses it where the
+    node is still known.
     """
-    candidates = [rep for rep in reps if _rep_is_voxel(rep)] or list(reps)
+    candidates = [row for row in reps if _rep_is_voxel(row)] or list(reps)
+    if not candidates:
+        return None
     best: Optional[Any] = None
     best_error: Optional[float] = None
-    for rep in candidates:
-        error = _rep_lod_error(rep)
+    for row in candidates:
+        error = _rep_lod_error(row)
         if error is None:
-            if best is None:
-                best = rep
-            continue
+            raise CommandError(
+                "representation ladder entry %s is a voxel level without a readable lod_error, "
+                "so %s end of the ladder cannot be named"
+                % (row.representation_index, "the coarsest" if coarsest else "the finest")
+            )
         if best_error is None or (error > best_error if coarsest else error < best_error):
-            best, best_error = rep, error
+            best, best_error = row, error
     return best
 
 
-def _coarsest_voxel(reps: Sequence[Any]) -> Optional[Any]:
-    """dev1's coarsest voxel level of one node's ladder, the only authority for the answer."""
-    reps = list(reps)
-    module = _optional("model")
-    owner = getattr(module, "coarsest_voxel", None) if module is not None else None
-    if callable(owner):
-        return owner(reps)
-    return _voxel_endpoint(reps, coarsest=True)
+def _coarsest_voxel(reps: Sequence[Any], node: Optional[int] = None) -> Optional[Any]:
+    """dev1's coarsest voxel level of one node's ladder, the only authority for the answer.
+
+    The rows are normalized on the way in and the chosen row comes back in the shape it arrived
+    in, so a fallback reader's ``dict`` and the core reader's ``RepresentationId`` get the same
+    answer from the same function.
+    """
+    return _representation_endpoint(reps, coarsest=True, node=node)
 
 
-def _finest_voxel(reps: Sequence[Any]) -> Optional[Any]:
+def _finest_voxel(reps: Sequence[Any], node: Optional[int] = None) -> Optional[Any]:
     """dev1's finest voxel level of one node's ladder, the only authority for the answer."""
-    reps = list(reps)
-    module = _optional("model")
-    owner = getattr(module, "finest_voxel", None) if module is not None else None
-    if callable(owner):
-        return owner(reps)
-    return _voxel_endpoint(reps, coarsest=False)
+    return _representation_endpoint(reps, coarsest=False, node=node)
 
 
 def _as_list(value: Any) -> List[Any]:
@@ -1226,8 +1391,21 @@ class HeadlessController(object):
         so dev1's frozen ``RepresentationId`` stays a core internal: the keys and
         their order match ``representations`` entries exactly.
         """
-        rep_index = _rep_attr(rep, "representation_index")
-        rep_index = int(rep_index) if rep_index is not None else -1
+        # Contract 10.1 freezes ``representation_index`` as a key every row carries, so a row
+        # that does not state one is not a row with a missing field: it is a row this session
+        # cannot address. Turning it into ``-1`` here was what let the absent marker travel
+        # onwards -- into a pick, into ``render_items``, and into a structured array, where ``-1``
+        # is the last table entry. Refusing it at the door keeps the reply shape intact and makes
+        # the failure name the node and the row that caused it.
+        stated_index = _rep_attr(rep, "representation_index")
+        if stated_index is None:
+            raise CommandError(
+                "node %d handed back a representation that states no representation_index: %r"
+                % (int(node), rep)
+            )
+        rep_index = _checked_representation_index(
+            stated_index, "node %d's representation list" % int(node), node, self.resource
+        )
         kind = str(_rep_attr(rep, "kind") or "")
         label = _rep_attr(rep, "label")
         owner = _rep_attr(rep, "node")
@@ -1286,11 +1464,11 @@ class HeadlessController(object):
         # tests/test_static_rules.py compares this branch against the owner's answer node by
         # node, so the copy cannot drift into a second opinion.
         if not bool(resource.is_leaf(index)):
-            picked = _coarsest_voxel(reps)
+            picked = _coarsest_voxel(reps, index)
         else:
             picked = next((rep for rep in reps if str(_rep_attr(rep, "kind")) == "mesh"), None)
             if picked is None:
-                picked = _finest_voxel(reps)
+                picked = _finest_voxel(reps, index)
         if picked is None:
             return None
         return self._representation_row(index, picked)
@@ -1319,7 +1497,7 @@ class HeadlessController(object):
             for rep in reps:
                 if rep.get("default"):
                     return rep
-            fallback = _finest_voxel(reps)
+            fallback = _finest_voxel(reps, int(node))
             if fallback is not None:
                 return fallback
         text = str(ref).strip()
@@ -1362,7 +1540,15 @@ class HeadlessController(object):
         return self._apply_choice(int(node), match)
 
     def _apply_choice(self, node: int, match: Dict[str, Any]) -> Dict[str, Any]:
-        rep_index = int(match["representation_index"])
+        # The pick is recorded for the life of the session, so an unusable index has to be
+        # refused here rather than downstream: every consumer of ``_picks`` -- ``render_items``,
+        # ``describe``, the outline -- assumes a recorded pick is drawable. ``choose`` reached this
+        # method only through ``_match_representation``, which reads the boundary rows, so the
+        # common failure is a row that states no index at all, and the marker it used to carry
+        # was -1.
+        rep_index = _checked_representation_index(
+            match["representation_index"], "the requested representation", node, self.resource
+        )
         previous = self.chosen_representation(node)
         # Ruling 10.70: the choice belongs to the node, not to the act of
         # selecting it, so it is recorded outside Selection -- clicking another
@@ -1397,9 +1583,20 @@ class HeadlessController(object):
         """
         if self.resource is None or index is None or int(index) < 0:
             return None
+        reader = getattr(self.resource, "representation_space", None)
+        if not callable(reader):
+            # A reader with no space authority at all (a stand-in, an older bundled
+            # reader) is not a refusal: :meth:`render_items` then asks the geometry row,
+            # and if neither answers the frame fails naming the space it got.
+            return None
         try:
-            return str(self.resource.representation_space(int(index)))
-        except Exception:
+            return str(reader(int(index)))
+        except Exception as exc:
+            # The owner refused to say. Nothing is guessed here -- the space is left
+            # unresolved, which makes the frame fail -- but the reason is kept, because
+            # without it the only trace of a raising reader is the generic
+            # "unknown representation space ''" naming no cause.
+            self.last_error = "representation_space: %s" % self._one_line(exc)
             return None
 
     def selected_nodes(self) -> List[int]:
@@ -1620,12 +1817,33 @@ class HeadlessController(object):
         return self._picks.get(int(node))
 
     def chosen_representation(self, node: int) -> Optional[int]:
+        """The one representation index this node will draw, or ``None`` when it resolves to nothing.
+
+        Both answers are read through the boundary row builder, so this never subscripts dev1's
+        frozen ``RepresentationId``: :meth:`default_representation` sends every row -- core record,
+        fallback mapping, or a dict that came back from an archive -- through
+        :meth:`_representation_row`, which reads by attribute name (contract 9.1.1) and hands back
+        a ``dict``. Reading the core dataclass here directly would be the ``TypeError`` this door
+        was reported for, so the row builder stays the only place a representation changes shape.
+
+        What the door adds is the range check. A pick is stored state that outlives the verb that
+        wrote it (ruling 10.70), and a default is a value derived from the file, so either can be
+        the absent marker on a session whose reader stated no index. Returning ``-1`` here would
+        send it to ``geometry()`` and ``representation_space()``, where a negative index is the
+        last row of the table on a bare array; the refusal therefore happens before any of those
+        calls and names the node.
+        """
         self.require_resource()
-        pick = self._picked_representation(node)
+        index = self._check_node(self.resource, node)
+        pick = self._picked_representation(index)
         if pick is not None:
-            return int(pick)
-        default = self.default_representation(int(node))
-        return None if default is None else int(default["representation_index"])
+            return _checked_representation_index(pick, "the recorded pick", index, self.resource)
+        default = self.default_representation(index)
+        if default is None:
+            return None
+        return _checked_representation_index(
+            default.get("representation_index"), "the default representation", index, self.resource
+        )
 
     def render_items(self) -> List[Dict[str, Any]]:
         """(node, representation_index, geometry, transform) for every node in the draw set.
@@ -1643,6 +1861,10 @@ class HeadlessController(object):
         for node in self.drawn_nodes():
             rep_index = self.chosen_representation(int(node))
             if rep_index is None:
+                # No pick and no default is the documented "this row resolves to nothing", so the
+                # node is left off the frame and the drawn count reports the difference. A number
+                # that cannot address a row is not the same case and does not come here:
+                # chosen_representation refuses it.
                 continue
             geometry = self.resource.geometry(int(rep_index))
             # The owner's answer about space is the authority; a geometry that carries the same
@@ -1663,9 +1885,19 @@ class HeadlessController(object):
                         np.float32,
                     )
                 except Exception as exc:
+                    # The transform authority refused this pair. Recording it and then building
+                    # the matrix by hand was the fail-open half of the frame path: the node's own
+                    # instance matrix is exactly what ``transform_for`` declines to apply (an
+                    # assembly space proxy would be transformed twice, and an unreadable space has
+                    # no rule at all), so substituting it drew the geometry where the refusal said
+                    # it must not go, and the frame still reported success. ``last_error`` keeps
+                    # the reason for the status line, and the command fails naming node,
+                    # representation and cause.
                     self.last_error = "transform_for: %s" % self._one_line(exc)
-                    if needs_node_transform:
-                        transform = np.asarray(self.resource.node_transform(int(node)), dtype=np.float32)
+                    raise CommandError(
+                        "the transform authority refused node %d representation %d: %s: %s"
+                        % (int(node), int(rep_index), type(exc).__name__, self._one_line(exc))
+                    )
             elif needs_node_transform:
                 transform = np.asarray(self.resource.node_transform(int(node)), dtype=np.float32)
             items.append(

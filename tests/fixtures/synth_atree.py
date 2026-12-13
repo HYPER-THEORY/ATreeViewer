@@ -103,9 +103,12 @@ Public entry points:
     write_default_asset(path, compress=False, faults=None) -> dict   # in synth_assets
     write_torture_asset(path, compress=False) -> dict   # in synth_assets
     write_tie_asset(path, end=..., swap=...) -> dict     # in synth_assets
-    write_shape_asset(path, internal_levels=..., only_leaf=...) -> dict
+    write_shape_asset(path, internal_levels=..., only_leaf=..., internal_tie=...) -> dict
+    write_bake_asset(path, parts=..., leaves=..., ladders=..., interleave=...) -> dict
     write_fault_asset(path, kind, ...) -> dict           # one knob at a time
     Faults(**knobs)                     # the knob set, passed to AtreeBuilder
+    node_table(...) / representation_table(...) / voxel_index_table(...)
+                            # bare v4 rows for a caller that assembles its own arrays
     read_back(path) -> dict             # independent minimal parser
     verify_written(path, manifest)      # raises AssertionError with ASCII text
 """
@@ -136,10 +139,34 @@ NORMAL_BITS = 8
 UV_BITS = 16
 MAX_UVS = 4
 
+#: The reader's own ceiling on the material name blob (``core.container`` calls a
+#: larger one "implausibly large"). The fixture repeats the number rather than import
+#: it, so a fault asset can be built against it even when the product is not on the
+#: path, and ``test_static_rules`` keeps the two spellings of the limit equal.
+MAX_MATERIAL_NAME_BLOB = 1 << 24
+
+#: How much of an LZ4 frame the ``compressed_flag_without_frame`` knob removes when the
+#: container really is framed. A frame ends with an end mark, so cutting any tail bytes leaves
+#: a stream that does not decode, which is the same answer the raw spelling gives for a
+#: different reason: the claim and the payload disagree.
+FRAME_TRUNCATE_BYTES = 8
+
+#: The only two space words a v4 caller may name. v4 stores no space byte at all: the
+#: reader derives it from which node class reaches a row (a leaf's rows are local, an
+#: internal node's own proxy is assembly), so these words live in the fixture and the
+#: tests, never in the container. A retired word therefore cannot be written into a
+#: file; it can only be a caller mistake, and the builder refuses it on the spot.
+SPACE_LOCAL = "local"
+SPACE_ASSEMBLY = "assembly"
+SPACE_TOKENS = (SPACE_LOCAL, SPACE_ASSEMBLY)
+#: Spellings the format used before or outside v4. Kept here so a test can assert the
+#: whole vocabulary at once, and so the builder's refusal can name what it rejected.
+RETIRED_SPACE_TOKENS = ("world", "part", "model", "root", "global", "local_space", "assembly_space")
+
 # The twelve payload arrays, in the order they are concatenated. docs/NAMING.md
-# A01/A02 retire the words at slots 3 and 4; nothing in this module looks an array
-# up by word, it uses the SLOT_* constants below, so the rename is this tuple and
-# the two spellings, not a hunt through the writer.
+# A01/A02 retired the words at slots 3 and 4, and the rename has landed: ARRAY_NAMES
+# below is the live spelling. Nothing in this module looks an array up by word, it uses
+# the SLOT_* constants, so a future rename again moves one tuple and no byte.
 SLOT_MATERIAL_NAMES = 0
 SLOT_INSTANCES = 1
 SLOT_NODES = 2
@@ -341,7 +368,7 @@ RECORD_DTYPES = {
 
 def dtype_of(name):
     # type: (str) -> np.dtype
-    """Record dtype of a named payload array, in either naming spelling."""
+    """Record dtype of a named payload array, by slot through ARRAY_NAMES."""
     return RECORD_DTYPES[array_slot(name)]
 
 
@@ -696,6 +723,12 @@ def chain_evidence(
 
         {"written", "requested", "lod_errors", "lod_numbers", "tie_groups",
          "finest_representation", "coarsest_representation", "monotonic", "direction"}
+
+    A tie group is ``{"lod_error", "positions", "representations", "lod_numbers",
+    "winner_representation", "winner_lod_number", "winner_by_representation_index",
+    "loser_representations", "requested_positions"}``: the winner is the row at the smallest
+    stored LOD number, and ``winner_by_representation_index`` is what a reader that ranks a
+    tie by representation index answers instead, so a test can require the two to differ.
     """
     entries = [int(v) for v in written]
     wanted = [int(v) for v in requested]
@@ -718,6 +751,10 @@ def chain_evidence(
                     # coarsest question, which is the whole content of the tie rule.
                     "winner_representation": entries[run[0]],
                     "winner_lod_number": run[0],
+                    # The rival answer, recorded so a test can demand that the two differ
+                    # rather than assume it: a reader that ranks a tie by representation
+                    # index answers this row, and on a swapped span it is the other row.
+                    "winner_by_representation_index": min(entries[p] for p in run),
                     "loser_representations": [entries[p] for p in run[1:]],
                     "requested_positions": {c: wanted.index(c) for c in entries[run[0] : run[-1] + 1]},
                 }
@@ -752,6 +789,109 @@ def chain_evidence(
 
 
 # -----------------------------------------------------------------------------
+# the same ladder facts, read off the bytes
+# -----------------------------------------------------------------------------
+
+
+def chain_facts(entries, error_of, is_voxel_of):
+    # type: (Sequence[int], object, object) -> Dict[str, object]
+    """chain_evidence for a chain that has already been written, whatever it names.
+
+    ``chain_evidence`` answers from the voxel specs, so it can only describe a chain of
+    voxel rows. A reference fault makes a span name a mesh row or a row past the table,
+    and the interesting question is exactly then: what order do the bytes state. The two
+    callables are the reader's own view of a row (its ``lod_error``, and whether the
+    flags lane says voxel), so the answer here is the answer a reader can reach.
+
+    A row that does not exist has no error, so it is reported in ``missing_entries`` and
+    skipped by the step rule rather than ranked: a gate that cannot read a value cannot
+    compare it either, and saying so is what makes the difference between "the ladder is
+    out of order" and "the row is not there" testable.
+    """
+    wanted = [int(v) for v in entries]
+    errors: List[Optional[float]] = []
+    kinds: List[Optional[str]] = []
+    for entry in wanted:
+        if error_of(entry) is None:
+            errors.append(None)
+            kinds.append(None)
+            continue
+        errors.append(float(error_of(entry)))
+        kinds.append("voxel" if is_voxel_of(entry) else "mesh")
+    groups: List[Dict[str, object]] = []
+    position = 0
+    while position < len(wanted):
+        if errors[position] is None:
+            position += 1
+            continue
+        run = [position]
+        while (
+            run[-1] + 1 < len(wanted)
+            and errors[run[-1] + 1] is not None
+            and errors[run[-1] + 1] == errors[position]
+        ):
+            run.append(run[-1] + 1)
+        if len(run) > 1:
+            groups.append(
+                {
+                    "lod_error": errors[position],
+                    "positions": list(run),
+                    "representations": [wanted[p] for p in run],
+                    "kinds": [kinds[p] for p in run],
+                    "winner_representation": wanted[run[0]],
+                    "winner_lod_number": run[0],
+                    # the rival answer of the byte side too, so a fault probe can demand
+                    # that the ruling and an index ranking are different rows
+                    "winner_by_representation_index": min(wanted[p] for p in run),
+                    "loser_representations": [wanted[p] for p in run[1:]],
+                }
+            )
+        position = run[-1] + 1
+    ranked = [(p, e) for p, e in enumerate(errors) if e is not None]
+    steps = []
+    for (pa, ea), (pb, eb) in zip(ranked, ranked[1:]):
+        steps.append({"from": pa, "to": pb, "from_error": ea, "to_error": eb, "falls": eb < ea})
+    decreasing = [s for s in steps if s["falls"]]
+    mesh_rows = [wanted[p] for p, k in enumerate(kinds) if k == "mesh"]
+    voxel_rows = [wanted[p] for p, k in enumerate(kinds) if k == "voxel"]
+    voxel_at = [(p, e) for p, e in ranked if kinds[p] == "voxel"]
+
+    def pick(candidates, least):
+        """The value rule, with the stored position breaking a tie, as 10.80 states it."""
+        if not candidates:
+            return None
+        key = (lambda pe: (pe[1], pe[0])) if least else (lambda pe: (-pe[1], pe[0]))
+        return wanted[min(candidates, key=key)[0]]
+
+    return {
+        "written": wanted,
+        "kinds": kinds,
+        "lod_errors": errors,
+        "tie_groups": groups,
+        "tied": bool(groups),
+        "steps": steps,
+        "monotonic": not decreasing,
+        "descending_pairs": [[s["from"], s["to"]] for s in decreasing],
+        # The two questions 10.79 and 10.81 separate, answered on the rows a node
+        # actually reaches: the ladder including the mesh row, and its voxel-only end.
+        "voxel_only": bool(voxel_rows) and not mesh_rows,
+        "mesh_rows": mesh_rows,
+        "missing_entries": [wanted[p] for p, k in enumerate(kinds) if k is None],
+        # by_value is the ruling, by_position is what "first row" and "last row" answer,
+        # and on a span whose mesh row was appended they are different rows. A test that
+        # asserts only one of the two cannot tell those readers apart.
+        "finest_voxel_by_value": pick(voxel_at, True),
+        "coarsest_voxel_by_value": pick(voxel_at, False),
+        "finest_by_position": wanted[0] if wanted else None,
+        "coarsest_by_position": wanted[-1] if wanted else None,
+        "ends_agree": (
+            pick(voxel_at, True) == (wanted[0] if wanted else None)
+            and pick(voxel_at, False) == (wanted[-1] if wanted else None)
+        ),
+    }
+
+
+# -----------------------------------------------------------------------------
 # fault knobs
 # -----------------------------------------------------------------------------
 
@@ -759,15 +899,54 @@ def chain_evidence(
 #: corrupt or legal. This is a statement about the reader's job, not about this
 #: writer: a "refuse" row is what a rejection gate must reject, and an "accept" row
 #: exists to prove a gate does not over-reject. FORMAT.md section 7 is the rule list
-#: these come from; the trailing-bytes and decreasing-ladder rows are the two the
-#: readers do not enforce yet (FORMAT.md 9, "7 trailing bytes: waiting on code").
+#: these come from. The trailing-bytes row was "waiting on code" when the knobs were
+#: first cut and is now enforced (``core.container.decompress_payload``), so every
+#: refuse row here has a gate to aim at; ``core.container.validate_tree`` stage 4 is
+#: the ladder gate and ``docs/CONTRACT.md`` 10.82 freezes its message fields.
 FAULT_EXPECTATIONS = {
     # header and file shape: corrupt
     "tail_bytes": "refuse",
     "unknown_flag_bits": "refuse",
     "descending_chain": "refuse",
+    # a flags lane that claims a frame the file does not hold: the decode gate fires
+    # before the byte count check, so this is a distinct refusal from tail_bytes
+    "compressed_flag_without_frame": "refuse",
+    # the same claim with a real frame under it: the stream starts as lz4 and never ends,
+    # so the reader fails inside the decode rather than on bytes it did not expect
+    "frame_truncated_payload": "refuse",
     # header shape the format tolerates: legal, must still read
     "mask_bits_above_num_materials": "accept",
+    # the name blob and the array table about it: three different reader gates, so
+    # three assets. FORMAT.md 7 lists all three.
+    "num_materials_past_blob": "refuse",
+    "counts_claim_past_payload": "refuse",
+    "name_blob_too_large": "refuse",
+    # node reference shape: corrupt at the row, whatever the rest of the file does
+    "mesh_index_out_of_range": "refuse",
+    "vci_span_past_array": "refuse",
+    "vci_entry_out_of_range": "refuse",
+    "vci_array_empty_but_claimed": "refuse",
+    # a row no node reaches: FORMAT.md 7 refuses it because no transform rule applies,
+    # and core.model.space_name is where that answer comes from, on request rather than
+    # at load. The asset is therefore loadable, which a test has to expect.
+    "unreferenced_representation": "refuse",
+    # one voxel row claimed by a leaf and by an internal node: two transforms, so the
+    # space is ambiguous and core.model refuses the file (docs/CONTRACT.md 10.86).
+    "space_claim_conflict": "refuse",
+    # a leaf that names no mesh is a shape the format allows (the lane is optional,
+    # K_INVALID is its absent marker) and that every selection rule branches on
+    "leaf_without_mesh": "accept",
+    # an empty span on a node: legal, and no shipped asset carries it on a leaf
+    "empty_vci_span": "accept",
+    # a span entry, or a mesh lane, that names a row of the other kind. FORMAT.md 7
+    # does not list either condition and 8.1 only states what the builder writes, so no
+    # ruling says refuse or accept: they are marked "unruled" and the measured answer
+    # is published in FAULT_NOTES so the lead can turn them into a rule. A mesh row
+    # dropped at the end of a span does get refused, by the ladder gate, because a mesh
+    # row's lod_error is 0.0, and that is a coincidence of the values rather than a
+    # kind check, which is what the two rows together are for.
+    "vci_names_mesh_row": "unruled",
+    "mesh_index_names_voxel_row": "unruled",
     # ladder shapes: legal (non-decreasing allows equal steps), must still read, and
     # the rank answer on them is positional
     "coarse_tie": "accept",
@@ -780,13 +959,178 @@ FAULT_EXPECTATIONS = {
     "internal_two_levels": "accept",
     "internal_no_levels": "accept",
     "single_instance_no_internal": "accept",
+    # the parity shape of 10.80: an internal node whose coarsest two levels tie, so
+    # the value rule and the "last row of the span" rule disagree on a branch node.
+    # Legal, and unmeasurable on shipped assets, which hold one level per internal node.
+    "internal_coarse_tie": "accept",
 }
 
 #: Knobs that live in Faults (bytes) versus knobs that live in the tree (shape).
-BYTE_FAULTS = ("tail_bytes", "unknown_flag_bits", "descending_chain", "mask_bits_above_num_materials")
+BYTE_FAULTS = (
+    "tail_bytes",
+    "unknown_flag_bits",
+    "descending_chain",
+    "mask_bits_above_num_materials",
+    "compressed_flag_without_frame",
+    "frame_truncated_payload",
+    "num_materials_past_blob",
+
+    "counts_claim_past_payload",
+    "name_blob_too_large",
+    "mesh_index_out_of_range",
+    "mesh_index_names_voxel_row",
+    "vci_span_past_array",
+    "vci_entry_out_of_range",
+    "vci_names_mesh_row",
+    "vci_array_empty_but_claimed",
+    "leaf_without_mesh",
+    "empty_vci_span",
+)
 SHAPE_FAULTS = tuple(k for k in FAULT_EXPECTATIONS if k not in BYTE_FAULTS)
 
+#: The refusal a reject row must produce, as the (layer, message fragment) pair the
+#: readers use today: "container" is ``core.container.read_container`` plus
+#: ``array_views``, "model" is ``core.model.HierarchyIndex``, which is where the span
+#: and space questions are actually answered. A test that only asserts "it raised"
+#: cannot tell a gate that fired from a crash on the way there, and docs/CONTRACT.md
+#: 10.82 freezes the fields of the ladder message, so the fixture states the same text
+#: from the byte side instead of letting each test re-quote it.
+#: ``(None, None)`` is an accepted shape, and "unruled" rows carry what was measured.
+REFUSAL_TEXTS = {
+    "tail_bytes": ("container", "trailing bytes past the array table"),
+    "unknown_flag_bits": ("container", "unknown container flag bits"),
+    "descending_chain": ("container", "is not stored fine to coarse"),
+    "compressed_flag_without_frame": ("container", "lz4 payload decode failed"),
+    "frame_truncated_payload": ("container", "lz4 payload decode failed"),
+    "num_materials_past_blob": ("container", "exceeds the"),
+    "counts_claim_past_payload": ("container", "does not match the array"),
+    "name_blob_too_large": ("container", "material name blob is implausibly large"),
+    "mesh_index_out_of_range": ("container", "references mesh representation"),
+    "vci_span_past_array": ("container", "is outside the voxel representation index array"),
+    "vci_entry_out_of_range": ("model", "references voxel representation"),
+    # A zero length index array is checked by validate_tree on the way in, so the span
+    # message is a container answer even though the array is empty, which is the same
+    # text vci_span_past_array uses; the rows differ in the bytes, not the gate.
+    "vci_array_empty_but_claimed": ("container", "is outside the voxel representation index array"),
+    "unreferenced_representation": ("model", "is not referenced by any node"),
+    "space_claim_conflict": ("model", "so its space is ambiguous"),
+    "vci_names_mesh_row": ("container", "is not stored fine to coarse"),
+    "mesh_index_names_voxel_row": (None, None),
+    "mask_bits_above_num_materials": (None, None),
+    "leaf_without_mesh": (None, None),
+    "empty_vci_span": (None, None),
+    "coarse_tie": (None, None),
+    "fine_tie": (None, None),
+    "both_ties": (None, None),
+    "tie_stable_order": (None, None),
+    "internal_two_levels": (None, None),
+    "internal_no_levels": (None, None),
+    "single_instance_no_internal": (None, None),
+    "internal_coarse_tie": (None, None),
+}
+
+#: One line per row on what the row is for, so a reader of a failing test lands on the
+#: ruling rather than guessing it from the knob name. Kept short and ASCII.
+FAULT_NOTES = {
+    "tail_bytes": "FORMAT.md 7, bytes after the twelve arrays; CONTRACT.md 10.88",
+    "unknown_flag_bits": "FORMAT.md 7, only kFlagCompressed exists; CONTRACT.md 10.88",
+    "descending_chain": "CONTRACT.md 10.82, message fields are frozen",
+    "mask_bits_above_num_materials": "FORMAT.md 7 says explicitly NOT refused",
+    "compressed_flag_without_frame": "an lz4 stream that fails to decode, FORMAT.md 7",
+    "frame_truncated_payload": "a real frame with its end mark dropped, FORMAT.md 7",
+    "num_materials_past_blob": "num_materials larger than the name blob, FORMAT.md 7",
+    "counts_claim_past_payload": "a payload shorter than payload_size, FORMAT.md 7",
+    "name_blob_too_large": "the reader's implausible-blob ceiling, container MAX_MATERIAL_NAME_BLOB",
+    "mesh_index_out_of_range": "mesh lane names a row past the representation table",
+    "mesh_index_names_voxel_row": "mesh lane names a voxel row: unruled, measured as accepted",
+    "vci_span_past_array": "a node whose voxel range runs outside the index array",
+    "vci_entry_out_of_range": "an index entry past the representation table",
+    "vci_names_mesh_row": "span entry names a mesh row: unruled, refused only by luck of the ladder",
+    "vci_array_empty_but_claimed": "an empty index array some node still claims a range from",
+    "leaf_without_mesh": "the mesh lane is K_INVALID on a leaf, legal and unshipped",
+    "empty_vci_span": "a node with voxel_index_count 0, legal and unshipped on a leaf",
+    "coarse_tie": "a repeated coarsest error, the shape every shipped asset carries",
+    "fine_tie": "a repeated finest error, legal and never measured in the shipped trees",
+    "both_ties": "both ends tied in one span",
+    "tie_stable_order": "tied pair listed the other way round: the stored order is the caller's",
+    "internal_two_levels": "an internal node with two proxies, the archived root shape",
+    "internal_no_levels": "an internal node with no proxy at all",
+    "single_instance_no_internal": "a one node tree: the root is the leaf",
+    "internal_coarse_tie": "CONTRACT.md 10.80 parity: a tied coarsest end on a branch node",
+    "unreferenced_representation": "FORMAT.md 7, refused on the space question, not at load",
+    "space_claim_conflict": "CONTRACT.md 10.86, one row claimed by a leaf and an internal node",
+}
+
+#: The three verdicts a row can carry. A test that only knows accept/refuse should
+#: skip "unruled" rows rather than assert them: they are the fixture reporting that the
+#: format has not decided, which is a question for the lead, not a gate for a reader.
+FAULT_VERDICTS = ("accept", "refuse", "unruled")
+
 CHAIN_ORDER_MODES = ("fine_to_coarse", "as_listed", "reversed")
+
+#: How the parts of an asset are laid out in the representation array. The shipped
+#: bake interleaves (see docs/review/v4_truth.md section 8: a part writes its mesh row,
+#: then its voxel levels fine to coarse, then the next part's mesh row), and that is
+#: the only reason a mesh row id is not the part id. "meshes_first" is the layout the
+#: old table builders produced by construction, and it is kept as a case because a
+#: reader that derives "is this a mesh row" from a row id has to be caught by the pair.
+INTERLEAVE_MODES = ("bake_interleaved", "meshes_first")
+
+
+def _check_space_token(space, kind):
+    # type: (object, str) -> str
+    """Refuse a space word v4 does not have, at the call that named it.
+
+    The container stores no space lane, so an illegal word cannot reach a file: it can
+    only be a caller that still speaks a retired vocabulary. Saying so here is what
+    makes the retired word branch testable at all, and the message names both the word
+    the caller used and the two the format has, which is the whole of 10.86's unknown
+    space rule from the writer side.
+    """
+    if space in SPACE_TOKENS:
+        return str(space)
+    if isinstance(space, bytes):
+        shown = space.decode("ascii", "replace")
+    else:
+        shown = str(space)
+    raise ValueError(
+        "unknown %s representation space %r: format 4 knows %s, and the retired words "
+        "%s have no byte in the container to store them in"
+        % (kind, shown, "/".join(SPACE_TOKENS), "/".join(RETIRED_SPACE_TOKENS))
+    )
+
+
+def _normalise_pairs(pairs, width, describes):
+    # type: (Optional[Sequence[Sequence[object]]], int, str) -> List[Tuple[object, ...]]
+    """List-of-tuples argument hygiene, so a fault target is checked at the call."""
+    if pairs is None:
+        return []
+    out = []
+    for entry in pairs:
+        row = tuple(entry)
+        if len(row) != width:
+            raise ValueError("%s, got %r" % (describes, entry))
+        out.append(row)
+    return out
+
+
+def _row_is_mesh(rows, index, total=None):
+    # type: (np.ndarray, int, Optional[int]) -> bool
+    """True when representation row ``index`` carries no voxel flag, bounds checked."""
+    bound = len(rows) if total is None else int(total)
+    return bool(
+        0 <= int(index) < bound
+        and not int(rows[int(index)]["flags"]) & REPRESENTATION_FLAG_VOXEL
+    )
+
+
+def _index_array_length(builder):
+    # type: ("AtreeBuilder") -> int
+    """How many words the voxel index array will hold for this tree."""
+    total = 0
+    for node in builder.nodes:
+        total += len(order_voxel_chain(node["voxel_representations"], builder.voxel_specs))
+    return total
 
 
 class Faults(object):
@@ -795,13 +1139,27 @@ class Faults(object):
     Every knob defaults to off, and knobs do not overlap: ``tail_bytes`` only ever
     touches bytes after the payload, ``unknown_flag_bits`` only the four flag bytes at
     header offset 12, ``mask_bits_above_num_materials`` only the eight mask bytes at
-    offset 24, and ``chain_order`` only the four bytes of one node's
-    ``voxel_index_offset`` plus the entries it appends to the index array. An honest
-    asset is a ``Faults()`` and is byte for byte what it was before knobs existed.
+    offset 24, ``chain_order`` only the four bytes of one node's
+    ``voxel_index_offset`` plus the entries it appends to the index array,
+    ``node_fields`` only the one lane of one node record it names, and
+    ``index_words`` only the one word of the index array it names. An honest asset is a
+    ``Faults()`` and is byte for byte what it was before knobs existed.
 
     Each knob records what it did in ``manifest["faults"]`` with a byte offset, so a
     reader test asserts on the file rather than on the intent.
     """
+
+    #: Node lanes a ``node_fields`` edit may move, with their struct format. Only u32
+    #: lanes are listed: a float lane would be a different kind of defect and the
+    #: bounds and LOD errors are the honest tree's own business.
+    EDITABLE_NODE_LANES = (
+        NODE_MESH_FIELD,
+        "voxel_index_offset",
+        "voxel_index_count",
+        "instance_index",
+        "child0",
+        "child1",
+    )
 
     def __init__(
         self,
@@ -810,6 +1168,13 @@ class Faults(object):
         mask_bits_above_num_materials: int = 0,
         chain_order: Optional[str] = None,
         chain_nodes: Optional[Sequence[int]] = None,
+        node_fields: Optional[Sequence[Sequence[object]]] = None,
+        index_words: Optional[Sequence[Sequence[int]]] = None,
+        compressed_flag_without_frame: bool = False,
+        frame_truncated_bytes: int = 0,
+        num_materials_extra: int = 0,
+        counts_extra_bytes: int = 0,
+        name_blob_claims_too_large: bool = False,
         kind: Optional[str] = None,
     ) -> None:
         if kind is not None and kind not in FAULT_EXPECTATIONS:
@@ -818,7 +1183,8 @@ class Faults(object):
             raise ValueError("tail_bytes must be 0..4096, got %d" % tail_bytes)
         if unknown_flag_bits & FLAG_COMPRESSED:
             raise ValueError(
-                "bit 0 of flags is compression, not an unknown bit; pass it with compress=True"
+                "bit 0 of flags is compression, not an unknown bit; pass it with "
+                "compressed_flag_without_frame or compress=True"
             )
         if unknown_flag_bits < 0 or unknown_flag_bits > 0xFFFFFFFF:
             raise ValueError("unknown_flag_bits must fit in the u32 flags field")
@@ -840,6 +1206,44 @@ class Faults(object):
         # whole asset is made wrong; a list is how one node carries the defect while
         # every other chain stays legal.
         self.chain_nodes = None if chain_nodes is None else [int(n) for n in chain_nodes]
+        # Reference faults: one lane of one node record, moved after the tree was
+        # packed. Each entry is (node index, lane name, value), so the same asset can
+        # carry a mesh lane that names nothing, a span that runs off the index array,
+        # or a leaf that names no mesh at all.
+        self.node_fields = _normalise_pairs(
+            node_fields, 3, "node_fields entries are (node, lane, value)"
+        )
+        for index, lane, _value in self.node_fields:
+            if lane not in self.EDITABLE_NODE_LANES:
+                raise ValueError(
+                    "node_fields cannot move lane %r, the editable u32 lanes are %s"
+                    % (lane, list(self.EDITABLE_NODE_LANES))
+                )
+        # One word of the voxel index array, moved: how a span comes to name a mesh
+        # row, or a row past the table, without changing the tree that was built.
+        self.index_words = _normalise_pairs(
+            index_words, 2, "index_words entries are (array position, value)"
+        )
+        # The flags lane claims an LZ4 frame the file does not hold. Distinct from
+        # compress=True (which writes a real frame) and from unknown_flag_bits (which
+        # sets a bit the format never defined), and it is the gate that has to answer.
+        self.compressed_flag_without_frame = bool(compressed_flag_without_frame)
+        # The framed spelling of the same claim: a real LZ4 frame with its end mark cut off,
+        # which is how "the flags lane says compressed" can be a lie in a container that does
+        # carry a frame. Only the builder knows which spelling applies, so it decides from
+        # ``compress`` and records the one it wrote.
+        if frame_truncated_bytes < 0 or frame_truncated_bytes > 4096:
+            raise ValueError("frame_truncated_bytes must be 0..4096")
+        self.frame_truncated_bytes = int(frame_truncated_bytes)
+        # Header claims versus the bytes under them. Both leave the payload alone, so
+        # what the reader trips on is the disagreement, not a truncated file.
+        if num_materials_extra < 0 or num_materials_extra > 4096:
+            raise ValueError("num_materials_extra must be 0..4096")
+        self.num_materials_extra = int(num_materials_extra)
+        if counts_extra_bytes < 0 or counts_extra_bytes > (1 << 20):
+            raise ValueError("counts_extra_bytes must be 0..1048576")
+        self.counts_extra_bytes = int(counts_extra_bytes)
+        self.name_blob_claims_too_large = bool(name_blob_claims_too_large)
         # Which FAULT_EXPECTATIONS row this knob set is asserting, so a manifest can
         # say "this file is the descending_chain case, expected refuse" instead of
         # making a test re-derive it from the knobs that happen to be on.
@@ -848,22 +1252,70 @@ class Faults(object):
     def __bool__(self) -> bool:
         return self.active() != {}
 
+    def breaks_fixture_reader(self) -> bool:
+        """True when the defect makes the fixture's own parser unusable.
+
+        Three knobs move the array table or the payload encoding, which is what
+        ``read_back`` reads its layout from. For those the self check compares the
+        header bytes against the claim instead of walking the arrays, and it says so
+        rather than reporting a clean file.
+        """
+        return bool(
+            self.counts_extra_bytes
+            or self.name_blob_claims_too_large
+            or self.compressed_flag_without_frame
+            or self.frame_truncated_bytes
+        )
+
     def expectation(self) -> str:
-        """refuse or accept for this knob set, straight from FAULT_EXPECTATIONS."""
+        """accept, refuse or unruled for this knob set, from FAULT_EXPECTATIONS."""
         if self.kind is not None:
             return FAULT_EXPECTATIONS[self.kind]
         active = self.active()
         if not active:
             return "accept"
-        for knob, outcome in (("tail_bytes", "refuse"), ("unknown_flag_bits", "refuse")):
-            if knob in active:
-                return outcome
+        for knob in ("tail_bytes", "unknown_flag_bits", "compressed_flag_without_frame",
+                     "frame_truncated_bytes",
+                     "num_materials_extra", "counts_extra_bytes", "name_blob_claims_too_large"):
+            if active.get(knob):
+                return "refuse"
         if active.get("chain_order") == "reversed":
             return "refuse"
+        # A reference fault is not one verdict: naming a row past the table is corrupt
+        # and naming no mesh at all is legal, so the caller names the row it means.
+        if active.get("node_fields") or active.get("index_words"):
+            raise ValueError(
+                "a reference fault has no verdict of its own; pass kind= so the manifest "
+                "states which FAULT_EXPECTATIONS row this file is"
+            )
         # "as_listed" is not a verdict on its own: whether writing the caller's order
         # verbatim is legal depends on that order, and chain_evidence says which.
         # mask_bits_above_num_materials is the one knob that is deliberately legal.
         return "accept"
+
+    def refusal(self) -> Tuple[Optional[str], Optional[str]]:
+        """(layer, message fragment) this knob set must produce, or (None, None).
+
+        Only meaningful for a refuse row; a caller that asks on an accept row gets the
+        table's own answer, which is (None, None).
+        """
+        kind = self.kind
+        if kind is None:
+            for knob, named in (
+                ("tail_bytes", "tail_bytes"),
+                ("unknown_flag_bits", "unknown_flag_bits"),
+                ("frame_truncated_bytes", "frame_truncated_payload"),
+                ("compressed_flag_without_frame", "compressed_flag_without_frame"),
+                ("num_materials_extra", "num_materials_past_blob"),
+                ("counts_extra_bytes", "counts_claim_past_payload"),
+                ("name_blob_claims_too_large", "name_blob_too_large"),
+            ):
+                if getattr(self, knob):
+                    kind = named
+                    break
+        if kind is None and self.chain_order == "reversed":
+            kind = "descending_chain"
+        return REFUSAL_TEXTS.get(kind, (None, None)) if kind else (None, None)
 
     def active(self) -> Dict[str, object]:
         """The knobs that are on, by name."""
@@ -877,6 +1329,22 @@ class Faults(object):
         if self.chain_order is not None and self.chain_order != "fine_to_coarse":
             out["chain_order"] = self.chain_order
             out["chain_nodes"] = list(self.chain_nodes) if self.chain_nodes is not None else "all"
+        if self.node_fields:
+            out["node_fields"] = [[int(n), str(l), int(v)] for n, l, v in self.node_fields]
+        if self.index_words:
+            out["index_words"] = [[int(p), int(v)] for p, v in self.index_words]
+        if self.compressed_flag_without_frame:
+            out["compressed_flag_without_frame"] = True
+        if self.frame_truncated_bytes:
+            # The framed spelling of the same claim: the flags lane says lz4 and the frame it
+            # names stops short, so the payload the header promises is not in the file.
+            out["frame_truncated_bytes"] = self.frame_truncated_bytes
+        if self.num_materials_extra:
+            out["num_materials_extra"] = self.num_materials_extra
+        if self.counts_extra_bytes:
+            out["counts_extra_bytes"] = self.counts_extra_bytes
+        if self.name_blob_claims_too_large:
+            out["name_blob_claims_too_large"] = True
         return out
 
     @classmethod
@@ -884,7 +1352,10 @@ class Faults(object):
         """The knob set behind one name of FAULT_EXPECTATIONS.
 
         Shape kinds (ties, internal level counts, the single instance tree) need no
-        byte knob: their tree already is the case, and synth_assets builds it.
+        byte knob: their tree already is the case, and synth_assets builds it. The
+        reference kinds need a tree to aim at, so they take ``node``/``row`` arguments
+        and resolve them against the asset that is being written, which is why the
+        resolution lives in ``resolve()`` rather than here.
         """
         if kind not in FAULT_EXPECTATIONS:
             raise ValueError(
@@ -898,7 +1369,120 @@ class Faults(object):
             return cls(chain_order="reversed", chain_nodes=kw.get("nodes"), kind=kind)
         if kind == "mask_bits_above_num_materials":
             return cls(mask_bits_above_num_materials=int(kw.get("count", 2)), kind=kind)
+        if kind == "compressed_flag_without_frame":
+            return cls(compressed_flag_without_frame=True, kind=kind)
+        if kind == "frame_truncated_payload":
+            return cls(frame_truncated_bytes=int(kw.get("count", FRAME_TRUNCATE_BYTES)), kind=kind)
+        if kind == "num_materials_past_blob":
+            return cls(num_materials_extra=int(kw.get("count", 40)), kind=kind)
+        if kind == "counts_claim_past_payload":
+            return cls(counts_extra_bytes=int(kw.get("count", 64)), kind=kind)
+        if kind == "name_blob_too_large":
+            return cls(name_blob_claims_too_large=True, kind=kind)
+        # The reference faults name a lane of a node or a word of the index array, and
+        # which node or word depends on the tree. A caller may pin them (node=, at=);
+        # otherwise resolve() picks from the built asset, so the same kind name works on
+        # the default tree and on the bake shaped one.
+        if kind in cls.REFERENCE_KINDS:
+            return cls(node_fields=kw.get("node_fields"), index_words=kw.get("index_words"), kind=kind)
         return cls()
+
+    #: Kinds whose defect is a reference in a node record or the index array.
+    REFERENCE_KINDS = (
+        "mesh_index_out_of_range",
+        "mesh_index_names_voxel_row",
+        "leaf_without_mesh",
+        "empty_vci_span",
+        "vci_span_past_array",
+        "vci_entry_out_of_range",
+        "vci_names_mesh_row",
+        "vci_array_empty_but_claimed",
+    )
+
+    def resolve(self, builder: "AtreeBuilder") -> "Faults":
+        """Fill in the target of a reference fault from the tree that was built.
+
+        Returns self, edited. A caller that already passed node_fields or index_words
+        gets them untouched: resolution only fills a gap, it never overrides an
+        explicit target, because an explicit target is the assertion.
+        """
+        if self.kind not in self.REFERENCE_KINDS:
+            return self
+        rep_count = len(builder.mesh_specs)
+        mesh_rows = [i for i, m in enumerate(builder.mesh_specs) if m is not None]
+        voxel_rows = [i for i, v in enumerate(builder.voxel_specs) if v is not None]
+        leaves = [
+            i for i, n in enumerate(builder.nodes)
+            if int(n["child0"]) == int(K_INVALID_INDEX)
+        ]
+        multi = [i for i in leaves if len(builder.nodes[i]["voxel_representations"]) >= 2]
+        wanted = self.kind
+        if wanted == "mesh_index_out_of_range":
+            node = int(self._first_node(builder, "node_fields", leaves))
+            if not self.node_fields:
+                self.node_fields = [(node, NODE_MESH_FIELD, rep_count + 7)]
+        elif wanted == "mesh_index_names_voxel_row":
+            node = int(self._first_node(builder, "node_fields", leaves))
+            if not self.node_fields:
+                if not voxel_rows:
+                    raise ValueError("%s needs a voxel row to name" % wanted)
+                self.node_fields = [(node, NODE_MESH_FIELD, voxel_rows[0])]
+        elif wanted == "leaf_without_mesh":
+            node = int(self._first_node(builder, "node_fields", leaves))
+            if not self.node_fields:
+                self.node_fields = [(node, NODE_MESH_FIELD, int(K_INVALID_INDEX))]
+        elif wanted == "empty_vci_span":
+            node = int(self._first_node(builder, "node_fields", multi or leaves))
+            if not self.node_fields:
+                self.node_fields = [
+                    (node, "voxel_index_offset", 0), (node, "voxel_index_count", 0)
+                ]
+        elif wanted == "vci_span_past_array":
+            node = int(self._first_node(builder, "node_fields", leaves))
+            if not self.node_fields:
+                total = len(builder.chain_of_node(node))
+                self.node_fields = [
+                    (node, "voxel_index_offset", _index_array_length(builder) + 3),
+                    (node, "voxel_index_count", max(total, 1)),
+                ]
+        elif wanted == "vci_entry_out_of_range":
+            node = int(self._first_node(builder, "node_fields", leaves))
+            if not self.index_words:
+                span = builder.chain_span(node)
+                if not span:
+                    raise ValueError("%s needs a node with a non empty span" % wanted)
+                self.index_words = [(span[0], int(K_INVALID_INDEX))]
+        elif wanted == "vci_names_mesh_row":
+            node = int(self._first_node(builder, "node_fields", multi or leaves))
+            if not self.index_words:
+                span = builder.chain_span(node)
+                if len(span) < 2:
+                    raise ValueError("%s needs a span of two entries to replace" % wanted)
+                if not mesh_rows:
+                    raise ValueError("%s needs a mesh row to name" % wanted)
+                # The last entry: a mesh row's error is 0.0, so this also puts the
+                # span's errors out of order, which is what makes the pair with
+                # mesh_index_names_voxel_row informative rather than decorative.
+                self.index_words = [(span[-1], mesh_rows[0])]
+        elif wanted == "vci_array_empty_but_claimed":
+            if not self.node_fields:
+                claimed = self._first_node(builder, "node_fields", range(len(builder.nodes)))
+                self.node_fields = [(int(claimed), "voxel_index_count", 1)]
+            if _index_array_length(builder) and not self.index_words:
+                raise ValueError(
+                    "vci_array_empty_but_claimed needs a tree with no voxel levels at "
+                    "all, so pass a builder whose nodes name none"
+                )
+        return self
+
+    @staticmethod
+    def _first_node(builder, already, candidates):
+        """The first candidate node not already targeted by an explicit edit."""
+        pinned = set(int(n) for n, _l, _v in getattr(builder.faults, already, ()) or ())
+        for index in candidates:
+            if int(index) not in pinned:
+                return int(index)
+        raise ValueError("no %s node is left for fault %r" % (already, builder.faults.kind))
 
 
 # -----------------------------------------------------------------------------
@@ -958,6 +1542,570 @@ def payload_offsets(counts: Sequence[int]) -> Tuple[Tuple[int, int], ...]:
 NODE_FIELD_BYTES = {name: int(NODE_DTYPE.fields[name][1]) for name in NODE_DTYPE.names}
 assert max(NODE_FIELD_BYTES.values()) + 4 == NODE_DTYPE.itemsize
 
+#: The same for a representation record: the lane a mesh row and a voxel row share, and
+#: the offset the ladder gate quotes when it refuses a step (docs/CONTRACT.md 10.82).
+REPRESENTATION_BYTES = {name: int(REPRESENTATION_DTYPE.fields[name][1]) for name in REPRESENTATION_DTYPE.names}
+assert REPRESENTATION_BYTES["lod_error"] == 4
+assert max(REPRESENTATION_BYTES.values()) + 4 == REPRESENTATION_DTYPE.itemsize
+
+
+#: The absent marker as a Python int, for callers that build their own rows. The numpy
+#: scalar above is what the writer stores; a table assembled by hand wants the int.
+INVALID = int(K_INVALID_INDEX)
+
+
+def node_record(**lanes):
+    # type: (**object) -> np.ndarray
+    """One PackedNode as a zero length 76 byte record, with the lanes the caller named.
+
+    Published so a test that wants to assemble a node table itself does not have to
+    repeat the lane names or the absent marker: every key is checked against NODE_DTYPE,
+    so a retired spelling fails here rather than becoming a silent zero. Defaults are the
+    format's own: a leaf (child0 absent), no instance, no mesh, an empty span.
+    """
+    unknown = [k for k in lanes if k not in NODE_FIELD_BYTES]
+    if unknown:
+        raise ValueError(
+            "unknown node lane(s) %s; a v4 node record has %s" % (sorted(unknown), sorted(NODE_FIELD_BYTES))
+        )
+    row = np.zeros(1, dtype=NODE_DTYPE)
+    row["child0"] = np.uint32(INVALID)
+    row["child1"] = np.uint32(INVALID)
+    row["instance_index"] = np.uint32(INVALID)
+    row[NODE_MESH_FIELD] = np.uint32(INVALID)
+    for lane, value in lanes.items():
+        if lane in ("bounds_min", "bounds_max"):
+            row[lane][0] = np.asarray(value, dtype=np.float32).reshape(3)
+        elif lane == "lod_sphere":
+            row[lane][0] = np.asarray(value, dtype=np.float32).reshape(4)
+        elif lane in ("lod_error", "parent_lod_error"):
+            row[lane] = np.float32(value)
+        elif lane in ("mip_level", "child0", "child1", "instance_index", NODE_MESH_FIELD,
+                      "voxel_index_offset", "voxel_index_count"):
+            row[lane] = np.uint32(int(value) & 0xFFFFFFFF)
+        else:
+            raise ValueError("node lane %r is not writable through node_record" % (lane,))
+    return row
+
+
+def representation_record(voxel=False, lod_error=0.0, **lanes):
+    # type: (bool, float, **object) -> np.ndarray
+    """One PackedCluster / representation row as a zero length 64 byte record.
+
+    ``voxel=True`` sets the flag lane that says so, which is the only thing in the record
+    that distinguishes a mesh row from a level row: the mesh lanes and the voxel lanes
+    share the record, so a caller that fills the wrong pair gets a row that reads and
+    draws as the other kind. Every key is checked against REPRESENTATION_DTYPE.
+    """
+    unknown = [k for k in lanes if k not in REPRESENTATION_BYTES]
+    if unknown:
+        raise ValueError(
+            "unknown representation lane(s) %s; a v4 row has %s"
+            % (sorted(unknown), sorted(REPRESENTATION_BYTES))
+        )
+    row = np.zeros(1, dtype=REPRESENTATION_DTYPE)
+    row["flags"] = np.uint32(REPRESENTATION_FLAG_VOXEL if voxel else 0)
+    row["lod_error"] = np.float32(lod_error)
+    for lane, value in lanes.items():
+        row[lane] = np.uint32(int(value) & 0xFFFFFFFF)
+    return row
+
+
+def voxel_row(lod_error, num_voxels=1, num_bricks=1, brick_offset=0, decode_info_index=0,
+              first_material_range=0, num_material_ranges=1, voxel_attribute_offset=0,
+              voxel_attribute_stride=20):
+    # type: (float, int, int, int, int, int, int, int, int) -> np.ndarray
+    """A representation row that reads as a voxel level, with the lanes a decoder needs.
+
+    The defaults are a row the reader can walk (one brick, one material range, a decode
+    info row of its own) without any payload behind them, which is what a table level
+    test wants; a caller that decodes geometry passes offsets into arrays it built.
+    """
+    if lod_error <= 0.0:
+        raise ValueError("a voxel row needs lod_error > 0, got %r" % (lod_error,))
+    return representation_record(
+        voxel=True,
+        lod_error=lod_error,
+        num_voxels=num_voxels,
+        num_bricks=num_bricks,
+        brick_offset=brick_offset,
+        decode_info_index=decode_info_index,
+        first_material_range=first_material_range,
+        num_material_ranges=num_material_ranges,
+        voxel_attribute_offset=voxel_attribute_offset,
+        voxel_attribute_stride=voxel_attribute_stride,
+    )
+
+
+def mesh_row(num_verts=3, num_tris=1, position_offset=0, index_offset=0, attribute_offset=0,
+             attribute_stride=20, decode_info_index=0, first_material_range=0,
+             num_material_ranges=1, lod_error=0.0):
+    # type: (int, int, int, int, int, int, int, int, int, float) -> np.ndarray
+    """A representation row that reads as a mesh: no voxel flag, triangle lanes set."""
+    return representation_record(
+        voxel=False,
+        lod_error=lod_error,
+        num_verts=num_verts,
+        num_tris=num_tris,
+        position_offset=position_offset,
+        index_offset=index_offset,
+        attribute_offset=attribute_offset,
+        attribute_stride=attribute_stride,
+        decode_info_index=decode_info_index,
+        first_material_range=first_material_range,
+        num_material_ranges=num_material_ranges,
+    )
+
+
+def decode_info_row(num_sets=0, base=0):
+    # type: (int, int) -> np.ndarray
+    """One PackedDecodeInfo: four uv bias/scale slots, filled from ``base`` onwards."""
+    row = np.zeros(1, dtype=DECODE_INFO_DTYPE)
+    for index in range(min(int(num_sets), MAX_UVS)):
+        row["uv_bias"][0][index][0] = np.float32(-1.0 - 0.25 * index)
+        row["uv_bias"][0][index][1] = np.float32(-2.0 - 0.25 * index)
+        row["uv_scale"][0][index][0] = np.float32(2.0 + 0.5 * index)
+        row["uv_scale"][0][index][1] = np.float32(3.0 + 0.5 * index)
+    return row
+
+
+#: The caller facing names of the two tables a reader walks, in v4 spelling only.
+#: A representation is one row or the other, which is why the union is the row
+#: vocabulary: ``voxel`` is every lane except the triangle lanes, ``mesh`` is every lane
+#: except the brick lanes, and ``shared`` is what both rows carry. The container has no
+#: kind lane; the flags lane and nothing else says which of the two a row is.
+REPRESENTATION_NAMES = {
+    "shared": [
+        "flags", "lod_error", "decode_info_index", "first_material_range",
+        "num_material_ranges",
+    ],
+    "voxel": [
+        "num_voxels", "num_bricks", "brick_offset", "voxel_offset", "xyz_bits",
+        "bbox_min", "bbox_size",
+    ],
+    "mesh": [
+        "num_verts", "position_offset", "num_tris", "index_offset",
+        "attribute_offset", "attribute_stride",
+    ],
+}
+#: Lanes that carry geometry rather than a number: a table written without the payload
+#: arrays can set them, but a payload offset is only honest inside a container.
+MESH_GEOMETRY_LANES = ("position_offset", "index_offset", "attribute_offset")
+VOXEL_GEOMETRY_LANES = ("brick_offset", "voxel_offset", "bbox_min", "bbox_size")
+
+#: The node columns a ladder test states per node. Everything else in a node record is
+#: geometry a table writer has no business inventing, and ``node_record`` fills it with
+#: the zeros a reader would see in an unused lane.
+NODE_TABLE_ROW_FIELDS = (
+    "child0", "child1", "instance_index", NODE_MESH_FIELD,
+    "voxel_index_offset", "voxel_index_count", "lod_error", "parent_lod_error", "mip_level",
+)
+REPRESENTATION_TABLE_ROW_FIELDS = ("lod_error", "num_voxels", "num_bricks", "num_verts", "num_tris")
+
+
+def representation_rows(kind, count, base_error=1.0, factor=2.0, tie=None, **lanes):
+    # type: (str, int, float, float, object, **object) -> List[np.ndarray]
+    """``count`` representation rows of one kind, errors listed in the stored order.
+
+    The order here is the order the table will hold, which is fine to coarse for an honest
+    ladder. ``tie`` is a pair of positions inside the run that end up sharing one
+    ``lod_error``: ``tie=(0, 1)`` ties the fine end, ``tie=(count-2, count-1)`` the coarse
+    end. The later position takes the earlier value, so the run stays otherwise strictly
+    increasing and the only ambiguity left in the table is which of the two rows an end of
+    a ladder picks.
+
+    A mesh run takes the same treatment: the format states 0.0 for a mesh row
+    (docs/FORMAT.md 8.1), and setting the lane to a value is exactly the unruled shape a
+    gate test needs, because the ladder gate reads the lane and nothing else.
+    """
+    if kind not in ("voxel", "mesh"):
+        raise ValueError("representation kind must be voxel or mesh, got %r" % (kind,))
+    count = int(count)
+    if count < 0:
+        raise ValueError("a representation run cannot be negative")
+    for lane in lanes:
+        if lane not in REPRESENTATION_BYTES:
+            raise ValueError(
+                "unknown representation lane %r, the writable v4 lanes are %s"
+                % (lane, sorted(REPRESENTATION_BYTES))
+            )
+    errors = [float(base_error) * (float(factor) ** step) for step in range(count)]
+    if tie is not None:
+        pair = [int(v) for v in tie]
+        if len(pair) != 2 or any(not 0 <= position < count for position in pair):
+            raise ValueError("tie must be two positions inside a run of %d, got %s" % (count, tie))
+        errors[max(pair)] = errors[min(pair)]
+    rows = []
+    for step in range(count):
+        if kind == "voxel":
+            rows.append(voxel_row(errors[step], **lanes))
+        else:
+            rows.append(mesh_row(**lanes))
+            rows[-1]["lod_error"] = np.float32(errors[step])
+    return rows
+
+
+def write_representation_table(rows, path=None):
+    # type: (Sequence[object], Optional[str]) -> str
+    """Stack representation records into a REPRESENTATION_DTYPE array and save it.
+
+    Rows may be records from ``voxel_row``/``mesh_row``/``representation_record`` or plain
+    dicts of lanes. An empty list is legal and returns an empty table, because a tree whose
+    spans name no row at all is one of the shapes a reader has to answer.
+    """
+    records = []
+    for row in rows:
+        if isinstance(row, dict):
+            for lane in row:
+                if lane not in REPRESENTATION_BYTES:
+                    raise ValueError(
+                        "unknown representation lane %r, the writable v4 lanes are %s"
+                        % (lane, sorted(REPRESENTATION_BYTES))
+                    )
+            rest = {k: v for k, v in row.items() if k not in ("flags", "lod_error")}
+            records.append(
+                representation_record(
+                    voxel=bool(int(row.get("flags", 0)) & REPRESENTATION_FLAG_VOXEL),
+                    lod_error=float(row.get("lod_error", 0.0) or 0.0),
+                    **rest
+                )
+            )
+        else:
+            records.append(np.asarray(row, dtype=REPRESENTATION_DTYPE))
+    table = (
+        np.concatenate(records).astype(REPRESENTATION_DTYPE)
+        if records
+        else np.zeros(0, dtype=REPRESENTATION_DTYPE)
+    )
+    return _write_np_table(table, "representations", path)
+
+
+def read_representation_table(path, count=None):
+    # type: (str, Optional[int]) -> List[Dict[str, object]]
+    """Representation rows as dicts: kind from the flags lane, values from the bytes.
+
+    ``lod_error`` comes back as a Python float and every other lane as an int, so a test can
+    compare a reader's answer to an expected row list without numpy in the assertion.
+    """
+    table = _read_np_table(path, REPRESENTATION_DTYPE)
+    if count is not None and int(count) != len(table):
+        raise ValueError("the file holds %d representations, the caller said %d" % (len(table), int(count)))
+    return representation_facts(table)
+
+
+def representation_facts(table):
+    # type: (object) -> List[Dict[str, object]]
+    """Every row of a representation table as the reader's own view of it."""
+    out = []
+    for row in table:
+        item = {name: int(row[name]) for name in REPRESENTATION_DTYPE.names}
+        item["lod_error"] = float(row["lod_error"])
+        item["kind"] = "voxel" if int(row["flags"]) & REPRESENTATION_FLAG_VOXEL else "mesh"
+        out.append(item)
+    return out
+
+
+def _table_path(name, path=None):
+    # type: (str, Optional[str]) -> str
+    if path is not None:
+        return path
+    root = os.path.join(os.environ.get("TEMP") or ".", "atree_dev4_tables")
+    if not os.path.isdir(root):
+        os.makedirs(root)
+    return os.path.join(root, name + ".npy")
+
+
+def _write_np_table(table, name, path=None):
+    # type: (np.ndarray, str, Optional[str]) -> str
+    target = _table_path(name, path)
+    np.save(target, table)
+    return target.replace("\\", "/")
+
+
+def _read_np_table(target, dtype):
+    # type: (str, np.dtype) -> np.ndarray
+    table = np.load(target if target.endswith(".npy") else target + ".npy")
+    if table.dtype != np.dtype(dtype):
+        raise ValueError("table dtype is %s, the v4 table is %s" % (table.dtype, np.dtype(dtype)))
+    return table
+
+
+def write_node_table(rows, path=None):
+    # type: (Sequence[object], Optional[str]) -> str
+    """Stack plain per node dicts into a real NODE_DTYPE array and save it.
+
+    A caller states only ``NODE_TABLE_ROW_FIELDS``; the geometry lanes come from
+    ``node_record``, which fills them with the zeros an unused lane holds in a real file. So
+    a ladder table can be written without any mesh, brick or instance geometry behind it,
+    and what ``read_node_table`` returns is still what a reader unpacks. A row may also be a
+    record already: a record is not rewritten into the live lane name, because it is the
+    bytes.
+    """
+    records = []
+    for row in rows:
+        if isinstance(row, dict):
+            unknown = set(row) - set(NODE_TABLE_ROW_FIELDS)
+            if unknown:
+                raise ValueError(
+                    "node table rows state %s, got %s" % (list(NODE_TABLE_ROW_FIELDS), sorted(unknown))
+                )
+            child0 = int(row.get("child0", K_INVALID_INDEX))
+            child1 = int(row.get("child1", K_INVALID_INDEX))
+            leaf = child0 == int(K_INVALID_INDEX)
+            records.append(
+                node_record(
+                    instance_index=row.get("instance_index", K_INVALID_INDEX),
+                    mesh_representation_index=row.get(NODE_MESH_FIELD, K_INVALID_INDEX),
+                    voxel_index_offset=int(row.get("voxel_index_offset", 0) or 0),
+                    voxel_index_count=int(row.get("voxel_index_count", 0) or 0),
+                    lod_error=float(row.get("lod_error", 0.0) or 0.0),
+                    parent_lod_error=float(row.get("parent_lod_error", 0.0) or 0.0),
+                    mip_level=int(row.get("mip_level", 0) or 0),
+                    child0=K_INVALID_INDEX if leaf else child0,
+                    child1=K_INVALID_INDEX if leaf else child1,
+                )
+            )
+        else:
+            records.append(np.asarray(row, dtype=NODE_DTYPE))
+    table = np.concatenate(records).astype(NODE_DTYPE) if records else np.zeros(0, dtype=NODE_DTYPE)
+    return _write_np_table(table, "nodes", path)
+
+
+def read_node_table(path, span_index=None, count=None):
+    # type: (str, Optional[Sequence[int]], Optional[int]) -> List[Dict[str, object]]
+    """Node rows as plain dicts, with the span cut out of ``span_index`` when given.
+
+    Returns one dict per row in ``NODE_TABLE_ROW_FIELDS`` plus ``leaf``. Pass
+    ``span_index``, the voxel_representation_indices array read back from the same asset, and
+    each row also carries ``voxel_representations``: the representation ids the span names,
+    in stored order, and ``span_reaches`` when the span runs past that array. A test then has
+    the span and the errors of the rows it names in one place, which is what a ladder
+    assertion needs.
+    """
+    table = _read_np_table(path, NODE_DTYPE)
+    if count is not None and int(count) != len(table):
+        raise ValueError("the file holds %d nodes, the caller said %d" % (len(table), int(count)))
+    words = None if span_index is None else [int(v) for v in np.asarray(span_index).reshape(-1)]
+    out = []
+    for row in table:
+        item = {name: int(row[name]) for name in NODE_TABLE_ROW_FIELDS}
+        item["lod_error"] = float(row["lod_error"])
+        item["parent_lod_error"] = float(row["parent_lod_error"])
+        item["leaf"] = item["child0"] == int(K_INVALID_INDEX)
+        if words is not None:
+            start = item["voxel_index_offset"]
+            length = item["voxel_index_count"]
+            item["voxel_representations"] = list(words[start:start + length])
+            item["span_reaches"] = start + length > len(words)
+        out.append(item)
+    return out
+
+
+def projection_node_table(manifest):
+    # type: (Dict[str, object]) -> List[Dict[str, object]]
+    """Node rows as plain dicts, in the layout the manifest describes.
+
+    The fixture columns a ladder test states as values (children, instance, mesh row, span,
+    the node's own error, parent error, mip level) are read out of ``arrays["nodes"]``, the
+    stacked record array that went into the file, so what comes back is what a reader
+    unpacks. The builder's intent (which representation ids the chain named, in which order
+    it was requested, and the tie groups of the written order) comes from ``manifest["nodes"]``.
+
+    This is the fixture's projection, not the product's: the projection a reader publishes is
+    ``core.model.HierarchyIndex``, and a test compares the two.
+    """
+    rows = manifest["arrays"]["nodes"]
+    out = []
+    for node in manifest["nodes"]:
+        index = int(node["index"])
+        row = rows[index]
+        out.append(
+            {
+                "index": index,
+                "leaf": bool(node["leaf"]),
+                "child0": int(row["child0"]),
+                "child1": int(row["child1"]),
+                "instance": int(row["instance_index"]),
+                "mesh_representation": int(row[NODE_MESH_FIELD]),
+                "voxel_index_offset": int(row["voxel_index_offset"]),
+                "voxel_index_count": int(row["voxel_index_count"]),
+                "lod_error": float(row["lod_error"]),
+                "parent_lod_error": float(row["parent_lod_error"]),
+                "mip_level": int(row["mip_level"]),
+                # The order the bytes carry, and the order the caller asked for. They differ
+                # exactly when the writer sorted, which is what an order test pins.
+                "voxel_representations": [int(v) for v in node["voxel_representations"]],
+                "requested_order": [int(v) for v in node["voxel_representations_requested"]],
+                "lod_errors": [None if v is None else float(v) for v in node["lod_errors"]],
+                "tie_groups": list(node["tie_groups"]),
+            }
+        )
+    return out
+
+
+def projection_representation_table(manifest):
+    # type: (Dict[str, object]) -> List[Dict[str, object]]
+    """Representation rows as plain dicts, mesh and voxel rows in stored array order.
+
+    Every lane comes from ``arrays["representations"]``, so a mesh row and a voxel row of the
+    same table are both present and both are described the way the container describes them:
+    ``kind`` is read from the flags lane, because v4 stores nothing else that says which of
+    the two a row is. ``users`` is derived from the node table the same way a reader derives
+    it, from the nodes that name the row, so it is an answer rather than a claim.
+    """
+    rows = manifest["arrays"]["representations"]
+    users: Dict[int, List[int]] = {}
+    for node in manifest["nodes"]:
+        index = int(node["index"])
+        mesh = node.get(NODE_MESH_FIELD, None)
+        if mesh is not None and int(mesh) != int(K_INVALID_INDEX):
+            users.setdefault(int(mesh), []).append(index)
+        for entry in node["voxel_representations"]:
+            users.setdefault(int(entry), []).append(index)
+    spaces = manifest["representation_space"]
+    out = []
+    for index in range(len(rows)):
+        row = rows[index]
+        item = {name: int(row[name]) for name in REPRESENTATION_DTYPE.names}
+        item["representation_index"] = index
+        item["lod_error"] = float(row["lod_error"])
+        item["kind"] = "voxel" if int(row["flags"]) & REPRESENTATION_FLAG_VOXEL else "mesh"
+        item["space"] = spaces[index] if index < len(spaces) else None
+        item["users"] = users.get(index, [])
+        out.append(item)
+    return out
+
+
+def manifest_ladder_facts(manifest):
+    # type: (Dict[str, object]) -> Dict[str, object]
+    """Per node: the span as stored, the reply list, and what each end of ladder rule answers.
+
+    A thin view over ``manifest["faults"]["chain_facts"]``, which the writer computed from the
+    arrays that went into the file. It adds nothing the bytes do not say; it puts the two
+    rival answers side by side so a test compares one assertion instead of reconstructing the
+    ranking: ``by_value`` is the ruling (smallest ``lod_error`` is finest, and the smallest
+    stored position of an equal run wins it), ``by_position`` is what "first row" and "last
+    row" answer, and on a span whose mesh row was appended they are different rows.
+    """
+    facts = []
+    for record in manifest["faults"]["chain_facts"]:
+        entries = record["written"]
+        mesh = record["mesh_row"]
+        reply = list(entries) + ([mesh] if mesh is not None else [])
+        facts.append(
+            {
+                "node": record["node"],
+                "leaf": record["leaf"],
+                "span": list(record["span"]),
+                "span_reaches": record["span_reaches"],
+                "written": list(entries),
+                "kinds": list(record["kinds"]),
+                "lod_errors": [None if v is None else float(v) for v in record["lod_errors"]],
+                "mesh_row": mesh,
+                "mesh_row_is_mesh": record["mesh_row_is_mesh"],
+                "missing_entries": list(record["missing_entries"]),
+                "reply_list": reply,
+                "reply_list_errors": [
+                    None if v is None else float(v) for v in record["reply_list_errors"]
+                ],
+                "reply_list_monotonic": record["reply_list_monotonic"],
+                "reply_list_descends_at": [list(v) for v in record["reply_list_descends_at"]],
+                "monotonic": record["monotonic"],
+                "descending_pairs": [list(v) for v in record["descending_pairs"]],
+                "tie_groups": list(record["tie_groups"]),
+                "by_value": [record["finest_voxel_by_value"], record["coarsest_voxel_by_value"]],
+                "by_position": [record["finest_by_position"], record["coarsest_by_position"]],
+                "last_reply_row": reply[-1] if reply else None,
+                "ends_agree": record["ends_agree"],
+            }
+        )
+    report = manifest["faults"]["order_report"]
+    return {
+        "nodes": facts,
+        "report": dict(report),
+        "spans_with_ties": [f["node"] for f in facts if f["tie_groups"]],
+        "reply_lists_that_fall": report["nodes_with_descending_reply_list"],
+        "spans_that_fall": report["nodes_with_descending_span"],
+    }
+
+
+def write_projection_tables(manifest=None, node_rows=None, representation_rows=None,
+                            span_index=None, out_dir=None):
+    # type: (Optional[Dict[str, object]], Optional[Sequence[object]], Optional[Sequence[object]], Optional[Sequence[int]], Optional[str]) -> Dict[str, object]
+    """Write the two projection tables a ladder test states, and index them.
+
+    Give it a ``manifest`` from any writer and it derives both tables from the arrays that
+    went into the file, which is the shortest way to ask "does the shape I just built
+    survive the projection". Or pass the rows yourself, which is how a test writes a ladder
+    table that no honest builder produces; a caller may also mix, so a manifest derived
+    representation table can be paired with node rows it invents.
+
+    ``span_index`` is the voxel_representation_indices array; pass it and each node row gains
+    ``voxel_representations``, so the returned ``nodes`` answer the span question without a
+    second read. Returns the paths, the rows, and the same rows re-read from disk, because a
+    projection helper that cannot show its bytes round tripped is only an intention.
+    """
+    if manifest is None and node_rows is None and representation_rows is None:
+        raise ValueError("pass a manifest, or node rows, or representation rows")
+    if out_dir is None:
+        out_dir = os.path.join(os.environ.get("TEMP") or ".", "atree_dev4_tables")
+    if not os.path.isdir(out_dir):
+        os.makedirs(out_dir)
+    node_target = os.path.join(out_dir, "nodes.npy")
+    representation_target = os.path.join(out_dir, "representations.npy")
+
+    nodes = projection_node_table(manifest) if manifest is not None else None
+    representations = (
+        projection_representation_table(manifest) if manifest is not None else None
+    )
+    if node_rows is not None:
+        nodes = [dict(row) for row in node_rows]
+    if representation_rows is not None:
+        representations = list(representation_rows)
+
+    # A caller that hand writes node rows states only the columns of the ladder question,
+    # so the geometry lanes have to be filled before the file can claim to be a PackedNode
+    # array. Rows derived from a manifest already carry them and are left alone.
+    saved_nodes = write_node_table(
+        node_rows if node_rows is not None else (manifest["arrays"]["nodes"] if manifest else []),
+        node_target,
+    )
+    if representation_rows is not None:
+        saved_representations = write_representation_table(representation_rows, representation_target)
+    else:
+        saved_representations = write_representation_table(
+            manifest["arrays"]["representations"] if manifest else [], representation_target
+        )
+    counts = None if manifest is None else {k: int(v) for k, v in manifest["counts"].items()}
+    return {
+        "node_table": saved_nodes.replace("\\", "/"),
+        "representation_table": saved_representations.replace("\\", "/"),
+        "nodes": nodes,
+        "representations": representations,
+        "counts": counts,
+        "span_index": None if span_index is None else [int(v) for v in np.asarray(span_index).reshape(-1)],
+        "read_nodes": read_node_table(saved_nodes, span_index=span_index),
+        "read_representations": read_representation_table(saved_representations),
+    }
+
+
+def read_projection_tables(paths):
+    # type: (Dict[str, str]) -> Dict[str, object]
+    """Re-read what ``write_projection_tables`` wrote, from the file names it returned.
+
+    Accepts either the mapping it publishes or the two paths as a tuple, so a test that kept
+    only the names still gets the rows.
+    """
+    if isinstance(paths, (tuple, list)):
+        node_path, representation_path = paths[0], paths[1]
+    else:
+        node_path = paths["node_table"]
+        representation_path = paths["representation_table"]
+    return {
+        "nodes": read_node_table(node_path),
+        "representations": read_representation_table(representation_path),
+    }
+
 
 class AtreeBuilder(object):
     """Accumulates the twelve payload arrays and writes a valid container."""
@@ -973,6 +2121,7 @@ class AtreeBuilder(object):
         ray_backup: float = 0.0,
         separable: int = 0,
         voxel_opacity: int = 0,
+        mesh_row_error: object = None,
         faults: Optional[Faults] = None,
     ) -> None:
         if not (0 <= num_tex_coords <= MAX_UVS):
@@ -1005,6 +2154,18 @@ class AtreeBuilder(object):
         # node index -> chain_evidence() of the written chain, filled by pack().
         self.chain_records: Dict[int, Dict[str, object]] = {}
         self._next_node_index = 0
+        # None keeps every mesh row at the 0.0 the format states. A float sets all of
+        # them; a dict maps representation index to value. Only an unruled shape needs
+        # this, so the default is the format's own answer.
+        self.mesh_row_error = mesh_row_error
+
+    def _mesh_row_error(self, representation_index):
+        # type: (int) -> float
+        if self.mesh_row_error is None:
+            return 0.0
+        if isinstance(self.mesh_row_error, dict):
+            return float(self.mesh_row_error.get(int(representation_index), 0.0))
+        return float(self.mesh_row_error)
 
     # -- table growth ---------------------------------------------------------
 
@@ -1016,13 +2177,15 @@ class AtreeBuilder(object):
         self.material_names.append(name)
         return len(self.material_names) - 1
 
-    def add_mesh_representation(self, spec: MeshSpec, space: str = "local") -> int:
+    def add_mesh_representation(self, spec: MeshSpec, space: str = SPACE_LOCAL) -> int:
+        _check_space_token(space, "mesh")
         self.mesh_specs.append(spec)
         self.voxel_specs.append(None)
         self.representation_space.append(space)
         return len(self.mesh_specs) - 1
 
-    def add_voxel_representation(self, spec: VoxelSpec, space: str = "local") -> int:
+    def add_voxel_representation(self, spec: VoxelSpec, space: str = SPACE_LOCAL) -> int:
+        _check_space_token(space, "voxel")
         self.mesh_specs.append(None)
         self.voxel_specs.append(spec)
         self.representation_space.append(space)
@@ -1043,7 +2206,7 @@ class AtreeBuilder(object):
         for level in levels:
             if not 0 <= level < len(self.voxel_specs) or self.voxel_specs[level] is None:
                 raise ValueError("group does not name a voxel representation: %d" % level)
-            if self.representation_space[level] != "local":
+            if self.representation_space[level] != SPACE_LOCAL:
                 raise ValueError("a local group holds local space levels only, %d is %s" % (level, self.representation_space[level]))
         self.groups.append({"mesh_representation": mesh, "voxel_representations": levels})
         return len(self.groups) - 1
@@ -1074,9 +2237,15 @@ class AtreeBuilder(object):
             NODE_MESH_FIELD: K_INVALID_INDEX,
             "voxel_representations": [],
         }
-        # One accepted spelling (NAMING.md A122). A caller that still names the retired
-# lane lands an unknown node key, which the record build refuses rather than
-# silently rewriting into the live one.
+        # One accepted spelling (NAMING.md A122 has landed). A caller that still names
+        # the retired lane lands an unknown node key, which the record build refuses
+        # rather than silently rewriting into the live one.
+        unknown = set(kwargs) - set(node)
+        if unknown:
+            raise ValueError(
+                "unknown node field(s) %s, a v4 node row has %s"
+                % (sorted(unknown), sorted(node))
+            )
         node.update(kwargs)
         index = len(self.nodes)
         node["index"] = index
@@ -1136,12 +2305,29 @@ class AtreeBuilder(object):
             return np.concatenate(points, axis=0)
         spec = self.voxel_specs[representation_index]
         centers = voxel_centers(spec)
-        if self.representation_space[representation_index] == "local":
+        if self.representation_space[representation_index] == SPACE_LOCAL:
             users = [n for n in self.nodes if representation_index in [int(c) for c in n["voxel_representations"]]]
             if users:
                 inst = self.instances[int(users[0]["instance_index"])]
                 return transform_points(inst["transform"], centers)
         return centers
+
+    def chain_span(self, node_index: int) -> List[int]:
+        """Positions in the voxel index array that this node's span occupies.
+
+        ``pack`` appends every node's chain to one array in node order, so the span of
+        a node is a run whose start is the total length of the earlier chains. The
+        length is the same whatever an order knob does to the entries, which is why
+        this is derivable before the file is written and why a reference fault can name
+        the word it means to move.
+        """
+        index = int(node_index)
+        if not 0 <= index < len(self.nodes):
+            raise ValueError("no node %d in a %d node tree" % (index, len(self.nodes)))
+        start = 0
+        for earlier in range(index):
+            start += len(order_voxel_chain(self.nodes[earlier]["voxel_representations"], self.voxel_specs))
+        return [start + step for step in range(len(order_voxel_chain(self.nodes[index]["voxel_representations"], self.voxel_specs)))]
 
     # -- serialization --------------------------------------------------------
 
@@ -1219,7 +2405,13 @@ class AtreeBuilder(object):
                     rr["material_index"] = np.uint32(material)
                     material_range_rows.append(rr)
                 row["flags"] = np.uint32(0)
-                row["lod_error"] = np.float32(0.0)
+                # 0.0 is what the format states for a mesh row (docs/FORMAT.md 8.1: a
+                # mesh is exact, so it is the finest representation and its error lane is
+                # zero). The override exists so a test can aim at the one gate that reads
+                # this lane: a mesh row dropped into a voxel span is refused by the ladder
+                # gate only because of this value, and with a value of its own the same
+                # file walks through, which is how the unruled row is demonstrably unruled.
+                row["lod_error"] = np.float32(self._mesh_row_error(representation_index))
                 row["num_verts"] = np.uint32(len(mesh.positions))
                 row["position_offset"] = np.uint32(global_vert)
                 row["num_tris"] = np.uint32(len(mesh.triangles))
@@ -1463,9 +2655,258 @@ class AtreeBuilder(object):
                 mask |= 1 << brick.material
         return mask
 
+    def _apply_reference_faults(self, arrays, offsets, compress):
+        # type: (Dict[str, object], Sequence[Tuple[int, int]], bool) -> Tuple[List[Dict[str, object]], List[Dict[str, object]]]
+        """Move one lane of one node record, or one word of the index array.
+
+        The edit is applied to the packed arrays, so it survives into the bytes whatever
+        the builder decided while packing, and it is read back out of the same array to
+        prove it landed. Each record carries the payload offset and, for a raw container,
+        the file offset, so a test asserts on a byte rather than on a field name.
+        """
+        faults = self.faults if isinstance(self.faults, Faults) else Faults()
+        nodes_base = offsets[SLOT_NODES][0]
+        chain_base = offsets[SLOT_VOXEL_REPRESENTATION_INDICES][0]
+        node_rows = arrays["nodes"]
+        chain_words = arrays["voxel_representation_indices"]
+        rep_count = len(arrays["representations"])
+        node_edits: List[Dict[str, object]] = []
+        for entry in faults.node_fields:
+            index, lane, value = int(entry[0]), str(entry[1]), int(entry[2])
+            if not 0 <= index < len(node_rows):
+                raise ValueError("node_fields names node %d of a %d node tree" % (index, len(node_rows)))
+            if lane not in NODE_FIELD_BYTES:
+                raise ValueError("node_fields cannot move lane %r" % (lane,))
+            clean = int(node_rows[index][lane])
+            node_rows[index][lane] = np.uint32(value & 0xFFFFFFFF)
+            if int(node_rows[index][lane]) != (value & 0xFFFFFFFF):
+                raise RuntimeError("node field edit did not land on node %d lane %s" % (index, lane))
+            if lane in self.nodes[index]:
+                # Keep the manifest's node view and the bytes telling the same story, so
+                # a caller that reads manifest["nodes"] sees the file it is about to hand
+                # a reader. A lane the tree never set is not restated here.
+                self.nodes[index][lane] = np.uint32(value & 0xFFFFFFFF)
+            lane_offset = HEADER_SIZE + nodes_base + index * NODE_DTYPE.itemsize + int(NODE_FIELD_BYTES[lane])
+            node_edits.append(
+                {
+                    "kind": "node_field",
+                    "fault": faults.kind,
+                    "node": index,
+                    "field": lane,
+                    "clean_value": clean,
+                    "written_value": int(node_rows[index][lane]),
+                    # Where in the node record, and where the record starts: both are
+                    # needed to read the lane back without recomputing the record layout.
+                    "node_record_offset": HEADER_SIZE + nodes_base + index * NODE_DTYPE.itemsize,
+                    "lane_offset_in_record": int(NODE_FIELD_BYTES[lane]),
+                    "width": 4,
+                    "payload_offset": nodes_base + index * NODE_DTYPE.itemsize + int(NODE_FIELD_BYTES[lane]),
+                    "file_offset": None if compress else lane_offset,
+                    "hex": struct.pack("<I", int(node_rows[index][lane])).hex(),
+                    "names_row_past_table": bool(
+                        lane == NODE_MESH_FIELD and value >= rep_count
+                    ) if lane == NODE_MESH_FIELD else None,
+                    "representation_count": rep_count,
+                    "index_array_length": int(len(chain_words)),
+                }
+            )
+        index_edits: List[Dict[str, object]] = []
+        for entry in faults.index_words:
+            position, value = int(entry[0]), int(entry[1])
+            if not 0 <= position < len(chain_words):
+                raise ValueError(
+                    "index_words names position %d of a %d word array" % (position, len(chain_words))
+                )
+            clean = int(chain_words[position])
+            chain_words[position] = np.uint32(value & 0xFFFFFFFF)
+            if int(chain_words[position]) != (value & 0xFFFFFFFF):
+                raise RuntimeError("index word edit did not land at %d" % position)
+            index_edits.append(
+                {
+                    "kind": "index_word",
+                    "fault": faults.kind,
+                    "position": position,
+                    "clean_value": clean,
+                    "written_value": int(chain_words[position]),
+                    "node": self._span_owner(position),
+                    "clean_is_mesh_row": _row_is_mesh(arrays["representations"], clean, rep_count),
+                    "written_is_mesh_row": _row_is_mesh(arrays["representations"], value, rep_count),
+                    "written_lod_error": (
+                        float(arrays["representations"][value]["lod_error"])
+                        if 0 <= value < rep_count else None
+                    ),
+                    "past_the_table": bool(value >= rep_count),
+                    "payload_offset": chain_base + position * 4,
+                    "file_offset": None if compress else HEADER_SIZE + chain_base + position * 4,
+                    "width": 4,
+                    "hex": struct.pack("<I", int(chain_words[position])).hex(),
+                    "representation_count": rep_count,
+                }
+            )
+        return node_edits, index_edits
+
+    def _span_owner(self, position):
+        # type: (int) -> Optional[int]
+        """Which node's span the given index array word belongs to, before any edit."""
+        cursor = 0
+        for index, node in enumerate(self.nodes):
+            length = len(order_voxel_chain(node["voxel_representations"], self.voxel_specs))
+            if cursor <= position < cursor + length:
+                return index
+            cursor += length
+        return None
+
+    def _apply_header_faults(self, header, counts, num_materials, compress):
+        # type: (bytearray, List[int], int, bool) -> Tuple[List[Dict[str, object]], int]
+        """Move the header's claims about the blob, and about compression.
+
+        Returns the byte edits and the num_materials the header now carries, so the
+        manifest states the bytes rather than the intention. The counts list is edited in
+        place and the two header fields are rewritten from it before any evidence is
+        captured, so every ``hex`` below is the byte the reader will find.
+        """
+        faults = self.faults
+        counts_offset = HEADER_FIELD_OFFSETS["counts"]
+        materials_offset = HEADER_FIELD_OFFSETS["num_materials"]
+        clean_counts = [int(c) for c in counts]
+        claimed_materials = int(num_materials)
+        moved: Dict[str, Dict[str, object]] = {}
+        if faults.counts_extra_bytes:
+            counts[0] = clean_counts[0] + faults.counts_extra_bytes
+            moved["counts_claim_past_payload"] = {
+                "field": "counts",
+                "clean_value": clean_counts[0],
+                "extra_bytes": faults.counts_extra_bytes,
+            }
+        if faults.name_blob_claims_too_large:
+            counts[0] = MAX_MATERIAL_NAME_BLOB + 1
+            moved["name_blob_too_large"] = {
+                "field": "counts",
+                "clean_value": clean_counts[0],
+                "limit": MAX_MATERIAL_NAME_BLOB,
+            }
+        if faults.num_materials_extra:
+            claimed_materials = int(num_materials) + faults.num_materials_extra
+            moved["num_materials_past_blob"] = {
+                "field": "num_materials",
+                "clean_value": int(num_materials),
+                "extra": faults.num_materials_extra,
+            }
+        write_header_field(header, "counts", *[int(c) for c in counts])
+        write_header_field(header, "num_materials", claimed_materials)
+        out: List[Dict[str, object]] = []
+        for kind, note in moved.items():
+            # The counts field is the whole twelve word table; the word that moved is the
+            # first of them, so the evidence points at four bytes there and at the full
+            # lane everywhere else.
+            at = counts_offset if note["field"] == "counts" else materials_offset
+            width = 4 if note["field"] == "counts" else struct.calcsize(HEADER_FIELD_FORMATS[note["field"]])
+            out.append(
+                {
+                    "kind": kind,
+                    "field": note["field"],
+                    "offset": at,
+                    "width": width,
+                    "clean_value": note["clean_value"],
+                    "written_value": (
+                        int(counts[0]) if note["field"] == "counts" else claimed_materials
+                    ),
+                    "blob_bytes": clean_counts[0],
+                    "extra_bytes": note.get("extra_bytes"),
+                    "extra_materials": note.get("extra"),
+                    "limit": note.get("limit"),
+                    "hex": bytes(header[at: at + width]).hex(),
+                }
+            )
+        if faults.compressed_flag_without_frame and not compress:
+            offset = HEADER_FIELD_OFFSETS["flags"]
+            clean = read_header_field(header, "flags")[0]
+            write_header_field(header, "flags", int(clean) | FLAG_COMPRESSED)
+            out.append(
+                {
+                    "kind": "compressed_flag_without_frame",
+                    "field": "flags",
+                    "offset": offset,
+                    "width": struct.calcsize(HEADER_FIELD_FORMATS["flags"]),
+                    "clean_value": int(clean),
+                    "written_value": read_header_field(header, "flags")[0],
+                    "bit": FLAG_COMPRESSED,
+                    "payload_is_a_frame": False,
+                    "hex": bytes(header[offset:][:4]).hex(),
+                }
+            )
+        return out, claimed_materials
+
+    def _chain_facts_from_arrays(self, arrays):
+        # type: (Dict[str, object]) -> List[Dict[str, object]]
+        """The ladder facts of every span, read off the arrays that go into the file.
+
+        Called after any reference fault, so what it reports is the order the container
+        will state rather than the order the tree intended. ``chain_facts`` takes the two
+        row questions a reader has, which is why this works for a span that names a mesh
+        row or a row that is not there.
+        """
+        rows = arrays["representations"]
+        total = len(rows)
+        words = arrays["voxel_representation_indices"]
+        nodes = arrays["nodes"]
+
+        def error_of(entry):
+            return None if not 0 <= int(entry) < total else float(rows[int(entry)]["lod_error"])
+
+        def voxel_of(entry):
+            return bool(0 <= int(entry) < total and int(rows[int(entry)]["flags"]) & REPRESENTATION_FLAG_VOXEL)
+
+        out = []
+        for index in range(len(nodes)):
+            start = int(nodes[index]["voxel_index_offset"])
+            count = int(nodes[index]["voxel_index_count"])
+            entries = [int(w) for w in words[max(start, 0): min(start + count, len(words))]] if count > 0 else []
+            facts = chain_facts(entries, error_of, voxel_of)
+            facts["node"] = index
+            facts["span"] = [start, count]
+            facts["span_reaches"] = bool(start + count > len(words))
+            facts["leaf"] = bool(int(nodes[index]["child0"]) == int(K_INVALID_INDEX))
+            mesh = int(nodes[index][NODE_MESH_FIELD])
+            facts["mesh_row"] = None if mesh == int(K_INVALID_INDEX) else mesh
+            facts["mesh_row_is_mesh"] = (
+                None if facts["mesh_row"] is None else not voxel_of(mesh)
+            )
+            # docs/CONTRACT.md 10.79: the reply list of a leaf is its voxel chain with the
+            # mesh row appended after every level. Neither end of that list is an end of
+            # the ladder, and this record is what a test compares a reader's list to.
+            reply = list(entries) + ([mesh] if facts["mesh_row"] is not None else [])
+            reply_errors = [error_of(e) for e in reply]
+            falls = [
+                [p, reply[p + 1]]
+                for p, (a, b) in enumerate(zip(reply_errors, reply_errors[1:]))
+                if a is not None and b is not None and b < a
+            ]
+            facts["reply_list"] = reply
+            facts["reply_list_errors"] = reply_errors
+            facts["reply_list_monotonic"] = not falls
+            facts["reply_list_descends_at"] = falls
+            out.append(facts)
+        return out
+
     def write(self, path: str, compress: bool = False) -> Dict[str, object]:
+        # A frame truncation knob needs a frame to truncate, so it implies compression whatever
+        # the caller asked for: the row is about the payload stopping short, and a caller who
+        # wanted the unframed spelling of the same claim uses compressed_flag_without_frame.
+        if int(getattr(self.faults, "frame_truncated_bytes", 0) or 0):
+            compress = True
+        # A reference fault needs the built tree to name its target, so it resolves
+        # here rather than at Faults construction: the same kind name has to work on
+        # the default asset and on the bake shaped one, where the leaf is a different
+        # node. Explicit targets win, so an assertion never gets a moved node id.
+        self.faults.resolve(self)
         arrays = self.pack()
-        counts = tuple(len(arrays[PACK_KEYS[slot]]) for slot in range(12))
+        # A list, not a tuple: a blob claim moves slot 0 after the header is written, and
+        # the array table the header carries has to be the same twelve numbers.
+        counts = [len(arrays[PACK_KEYS[slot]]) for slot in range(12)]
+        clean_counts = list(counts)
+        offsets = payload_offsets(counts)
+        node_edits, index_edits = self._apply_reference_faults(arrays, offsets, bool(compress))
         payload_bytes = bytearray()
         for slot in range(12):
             value = arrays[PACK_KEYS[slot]]
@@ -1530,6 +2971,48 @@ class AtreeBuilder(object):
         write_header_field(header, "mesh_sphere", *[float(v) for v in arrays["sphere"]])
         write_header_field(header, "num_materials", num_materials)
         write_header_field(header, "counts", *counts)
+        # The blob and compression claims move after the header is laid down, because the
+        # point of all four is a header that disagrees with the payload under it: payload_size
+        # and the bytes on disk stay the honest ones, and only the claim changes. The
+        # evidence is captured from the rewritten header, so it quotes the file.
+        header_edits, claimed_materials = self._apply_header_faults(
+            header, counts, num_materials, bool(compress)
+        )
+        # The framed spelling of the same lie. ``compressed_flag_without_frame`` is a claim
+        # about the payload, so on a container that really does hold a frame the only way to
+        # make the flags lane false is for the frame to stop short: same answer from a reader
+        # (the stream does not decode), different bytes, and both are recorded as evidence.
+        frame_cut = int(faults.frame_truncated_bytes or 0)
+        if faults.compressed_flag_without_frame and compress:
+            frame_cut = frame_cut or FRAME_TRUNCATE_BYTES
+        if frame_cut:
+            if len(written_payload) <= frame_cut:
+                raise RuntimeError(
+                    "the frame holds %d bytes, which is not enough to truncate by %d"
+                    % (len(written_payload), frame_cut)
+                )
+            dropped = written_payload[-frame_cut:]
+            written_payload = written_payload[:-frame_cut]
+            header_edits.append(
+                {
+                    "kind": "frame_truncated",
+                    "fault": faults.kind,
+                    "field": "payload_frame",
+                    "offset": HEADER_SIZE + len(written_payload),
+                    "width": frame_cut,
+                    # A frame has no per byte clean value worth quoting: the defect is the
+                    # missing end mark, so the evidence names the bytes that are not there.
+                    "clean_value": 0,
+                    "written_value": 0,
+                    "dropped_hex": dropped.hex(),
+                    "hex": "",
+                    "declared_payload_size": len(payload_bytes),
+                    "frame_bytes_on_disk": len(written_payload),
+                }
+            )
+        # The manifest states the bytes, so the two values a header fault moves are read
+        # back out of the header rather than restated from the intention.
+        flags = int(read_header_field(header, "flags")[0])
         if len(header) != HEADER_SIZE:
             raise RuntimeError("header is not %d bytes" % HEADER_SIZE)
 
@@ -1546,6 +3029,9 @@ class AtreeBuilder(object):
                 handle.write(tail)
 
         byte_edits: List[Dict[str, object]] = []
+        byte_edits.extend(header_edits)
+        byte_edits.extend(node_edits)
+        byte_edits.extend(index_edits)
         if faults.unknown_flag_bits:
             byte_edits.append(
                 {
@@ -1622,7 +3108,31 @@ class AtreeBuilder(object):
                 }
             )
 
+        # What the bytes say about order, per node, plus the asset wide summary a test
+        # wants when it is asking "does anything in this file make an end of the ladder
+        # ambiguous". Both are after any reference fault, so the summary is a statement
+        # about the file rather than about the intention.
+        facts = self._chain_facts_from_arrays(arrays)
+        span_descents = [f["node"] for f in facts if not f["monotonic"]]
+        reply_descents = [f["node"] for f in facts if not f["reply_list_monotonic"]]
+        order_report = {
+            "nodes_with_descending_span": span_descents,
+            "nodes_with_descending_reply_list": reply_descents,
+            "spans_naming_a_mesh_row": [f["node"] for f in facts if f["mesh_rows"]],
+            "spans_reaching_past_the_array": [f["node"] for f in facts if f["span_reaches"]],
+            "spans_naming_a_missing_row": [f["node"] for f in facts if f["missing_entries"]],
+            "leaves_without_a_mesh": [f["node"] for f in facts if f["leaf"] and f["mesh_row"] is None],
+            "empty_spans": [f["node"] for f in facts if f["span"][1] <= 0],
+            "ends_agree_on_every_span": all(f["ends_agree"] for f in facts),
+            "reply_list_ends_are_not_ladder_ends": bool(reply_descents),
+        }
+
         declared = faults.active()
+        if frame_cut:
+            # The cut is a property of the bytes on disk, whether the caller asked for it by name
+            # or got it as the framed spelling of the flags claim, so the declaration states what
+            # was actually done rather than what was asked.
+            declared["frame_truncated_bytes"] = int(frame_cut)
         fault_evidence = {
             "kind": faults.kind,
             "declared": declared,
@@ -1631,6 +3141,17 @@ class AtreeBuilder(object):
             "honest": not declared,
             "byte_edits": byte_edits,
             "chain_deviations": chain_deviations,
+            # The two reference fault families, split out so a test can find its node
+            # without walking every byte edit. Also in byte_edits, with the same offsets.
+            "node_field_edits": node_edits,
+            "index_word_edits": index_edits,
+            "header_claim_edits": header_edits,
+            "breaks_fixture_reader": faults.breaks_fixture_reader(),
+            # The clean array table, so a blob claim can be compared to what the payload
+            # actually holds without a second reader.
+            "clean_counts": dict(zip(ARRAY_NAMES, clean_counts)),
+            "num_materials_clean": int(num_materials),
+            "num_materials_claimed": int(claimed_materials),
             "compressed": bool(compress),
             "header_size": HEADER_SIZE,
             "declared_payload_size": len(payload_bytes),
@@ -1642,6 +3163,10 @@ class AtreeBuilder(object):
             "array_offsets": {
                 array_name(slot): [offsets[slot][0], offsets[slot][1]] for slot in range(12)
             },
+            # Per node, from the arrays that went into the file: kinds, errors, steps,
+            # tie groups, the reply list with the mesh row appended, and where it falls.
+            "chain_facts": facts,
+            "order_report": order_report,
             "offsets_are": (
                 "raw payload coordinates; the payload is LZ4 framed on disk"
                 if compress
@@ -1661,7 +3186,8 @@ class AtreeBuilder(object):
             # What the byte and chain knobs did to this file, with offsets. Empty
             # byte_edits and chain_deviations and honest=True is the honest case.
             "faults": fault_evidence,
-            "num_materials": len(self.material_names),
+            "num_materials": int(claimed_materials),
+            "num_materials_honest": int(num_materials),
             "material_names": list(self.material_names),
             "num_tex_coords": self.num_tex_coords,
             "has_tangents": self.has_tangents,
@@ -1931,7 +3457,7 @@ def assets_dir(explicit: Optional[str] = None) -> str:
 # -----------------------------------------------------------------------------
 
 
-def read_back(path: str, tail_hint: int = 0) -> Dict[str, object]:
+def read_back(path: str, tail_hint: int = 0, faults: Optional[Dict[str, object]] = None) -> Dict[str, object]:
     """Parse a container without numpy views of the contract dtypes.
 
     Returns the header, the array table and the payload split by byte range.
@@ -1945,7 +3471,16 @@ def read_back(path: str, tail_hint: int = 0) -> Dict[str, object]:
     verify the ``tail_bytes`` knob it just wrote. ``tail_hint`` is the byte count the
     manifest says the knob added; it is only needed for a compressed container,
     where the frame length is not derivable from payload_size.
+
+    ``faults`` is ``manifest["faults"]`` of a fault asset, and it is only about the three
+    knobs that make the header a lie about where the bytes are: a counts claim, a name blob
+    claim, and a compressed flag on an unframed payload. Each describes a file whose own
+    array table cannot be followed, so the layout is read from the clean table the writer
+    recorded and the claim is returned beside it for ``verify_written`` to compare. Without
+    that this parser refuses the very file it exists to prove the knob wrote.
     """
+    declared = dict((faults or {}).get("declared") or {})
+    clean_counts = dict((faults or {}).get("clean_counts") or {})
     with open(path, "rb") as handle:
         blob = handle.read()
     if len(blob) < HEADER_SIZE:
@@ -1982,52 +3517,88 @@ def read_back(path: str, tail_hint: int = 0) -> Dict[str, object]:
         raise AssertionError(
             "this writer only produces format %d, the file says %d" % (FORMAT_VERSION, format_version)
         )
-    expected_payload = sum(c * e for c, e in zip(counts, ELEMENT_SIZES))
+    # The array table as the file states it, and as the bytes require it. A counts claim or a
+    # name blob claim moves the first against the second, which is the defect; following the
+    # claim would stop this parser before it can read anything, so the layout comes from the
+    # clean table the writer recorded and the claim stays published for the check.
+    claimed_counts = [int(c) for c in counts]
+    layout_counts = claimed_counts
+    if declared.get("counts_extra_bytes") or declared.get("name_blob_claims_too_large"):
+        if not clean_counts:
+            raise AssertionError("a header claim knob is declared with no clean_counts evidence")
+        layout_counts = [int(clean_counts[name]) for name in ARRAY_NAMES]
+    expected_payload = sum(c * e for c, e in zip(layout_counts, ELEMENT_SIZES))
     if expected_payload != payload_size:
-        raise AssertionError("array table needs %d bytes, header says %d" % (expected_payload, payload_size))
+        raise AssertionError(
+            "array table needs %d bytes, header says %d%s"
+            % (expected_payload, payload_size, "" if layout_counts == claimed_counts
+               else " (the header claims %s, which is the declared defect)" % claimed_counts)
+        )
     on_disk = blob[HEADER_SIZE:]
     trailing = 0
     tail_window = on_disk
+    unreadable = None
+    if declared.get("frame_truncated_bytes"):
+        # The frame is short by the knob, so nothing after the header decodes and there is no
+        # array table to walk. The header still says what the file claims, and that claim plus
+        # the recorded cut is the whole of the defect, so the check reads the header and stops.
+        unreadable = "frame truncated by %d bytes" % int(declared["frame_truncated_bytes"])
     if tail_hint:
         tail_window = on_disk[: len(on_disk) - int(tail_hint)]
-    if flags & FLAG_COMPRESSED:
-        frame = _import_lz4_frame()
-        if frame is None:
-            raise AssertionError("lz4 is required to read a compressed container")
-        try:
-            raw = frame.decompress(tail_window)
-            trailing = int(tail_hint) if tail_hint else 0
-        except Exception:
-            # A frame reader should stop at the end mark; some builds raise on the
-            # bytes after it. Trim from the end until the frame reads cleanly, which
-            # is the tail a knob wrote, counted.
-            raw = None
-            for cut in range(1, min(len(on_disk), 4096) + 1):
-                try:
-                    raw = frame.decompress(on_disk[: len(on_disk) - cut])
-                except Exception:
-                    continue
-                trailing = cut
-                break
-            if raw is None:
-                raise AssertionError(
-                    "payload frame does not decompress, %d bytes after the header" % len(on_disk)
-                )
+    if unreadable is not None:
+        # Nothing after the header decodes: the frame is short by the knob, so there is no
+        # payload to hand back. The header claim, the recorded cut and the file size are the
+        # whole defect, and the array table above is arithmetic on counts, so it still says what
+        # the file promised.
+        raw = b""
+        names_count = 0
     else:
-        if len(on_disk) < payload_size:
-            raise AssertionError(
-                "only %d bytes after the header, header promises %d" % (len(on_disk), payload_size)
-            )
-        # Bytes past payload_size are the tail, not part of the payload.
-        trailing = len(on_disk) - payload_size
-        raw = on_disk[:payload_size]
-    if len(raw) != payload_size:
-        raise AssertionError("payload is %d bytes, header promises %d" % (len(raw), payload_size))
+        if flags & FLAG_COMPRESSED and not declared.get("compressed_flag_without_frame"):
+            frame = _import_lz4_frame()
+            if frame is None:
+                raise AssertionError("lz4 is required to read a compressed container")
+            try:
+                raw = frame.decompress(tail_window)
+                trailing = int(tail_hint) if tail_hint else 0
+            except Exception:
+                # A frame reader should stop at the end mark; some builds raise on the
+                # bytes after it. Trim from the end until the frame reads cleanly, which
+                # is the tail a knob wrote, counted.
+                raw = None
+                for cut in range(1, min(len(on_disk), 4096) + 1):
+                    try:
+                        raw = frame.decompress(on_disk[: len(on_disk) - cut])
+                    except Exception:
+                        continue
+                    trailing = cut
+                    break
+                if raw is None:
+                    raise AssertionError(
+                        "payload frame does not decompress, %d bytes after the header" % len(on_disk)
+                    )
+        else:
+            if len(on_disk) < payload_size:
+                raise AssertionError(
+                    "only %d bytes after the header, header promises %d" % (len(on_disk), payload_size)
+                )
+            # Bytes past payload_size are the tail, not part of the payload.
+            trailing = len(on_disk) - payload_size
+            raw = on_disk[:payload_size]
+        if len(raw) != payload_size:
+            raise AssertionError("payload is %d bytes, header promises %d" % (len(raw), payload_size))
+        # The name blob is sized by the clean count, so a header that claims more names than the
+        # blob holds is read at its real length and the claim is compared, not followed.
+        names_count = int(num_materials)
+        if declared.get("num_materials_extra"):
+            names_count = int((faults or {}).get("num_materials_clean", num_materials))
+    # The array table is arithmetic on the counts the header carries, so it is stated even when
+    # the bytes under it are not: a check of a truncated frame still has to be able to name the
+    # layout the file promised.
     ranges: Dict[str, Tuple[int, int]] = {}
     cursor = 0
     for slot in range(12):
-        ranges[array_name(slot)] = (cursor, int(counts[slot]) * int(ELEMENT_SIZES[slot]))
-        cursor += int(counts[slot]) * int(ELEMENT_SIZES[slot])
+        ranges[array_name(slot)] = (cursor, int(layout_counts[slot]) * int(ELEMENT_SIZES[slot]))
+        cursor += int(layout_counts[slot]) * int(ELEMENT_SIZES[slot])
     names_start, names_length = ranges[array_name(SLOT_MATERIAL_NAMES)]
     return {
         "magic": header[0:4].decode("ascii"),
@@ -2052,10 +3623,21 @@ def read_back(path: str, tail_hint: int = 0) -> Dict[str, object]:
         "bounds_max": bounds_max,
         "lod_sphere": sphere,
         "num_materials": num_materials,
-        "material_names": unpack_material_names(raw[names_start : names_start + names_length], num_materials),
+        "material_names": unpack_material_names(raw[names_start : names_start + names_length], names_count),
+        # What the blob on disk actually holds, as against what the header claims: the two
+        # differ exactly when the num_materials knob is on, and a check that compares the
+        # claim to the builder's list needs both numbers to say which one is the defect. None
+        # when nothing after the header decodes at all, because then the blob holds nothing
+        # a reader can count.
+        "num_materials_in_blob": (None if unreadable is not None else names_count),
+        "claimed_counts": dict(zip(ARRAY_NAMES, claimed_counts)),
         "counts": dict(zip(ARRAY_NAMES, [int(c) for c in counts])),
         "ranges": ranges,
         "payload": raw,
+        # Set when the frame itself is the defect: the file is short, so the payload the header
+        # promises is not there to walk. A check of array bytes has to skip, a check of the
+        # header claim and the recorded cut must not.
+        "payload_unreadable": unreadable,
         # Byte facts the product reader does not report: bytes the container never
         # claimed, and the flag bits the format never defined.
         "file_size": len(blob),
@@ -2066,6 +3648,20 @@ def read_back(path: str, tail_hint: int = 0) -> Dict[str, object]:
         "unknown_flag_bits": int(flags) & ~FLAG_COMPRESSED,
         "header_hex": bytes(header).hex(),
     }
+
+
+def span_targets_ok(node_field_edits, index_word_edits, declared):
+    # type: (Sequence[Dict[str, object]], Sequence[Dict[str, object]], Dict[str, object]) -> bool
+    """True when a declared reference knob has the evidence that says where it landed.
+
+    ``FAULT_EXPECTATIONS`` calls these rows refuse because a lane or a word of the tree says
+    something the table cannot answer. The knobs are ``node_fields`` and ``index_words``, so
+    the declaration is only usable if at least one edit came back: a layout change that made
+    the writer skip a knob would otherwise hand a rejection test a legal file.
+    """
+    if not declared.get("node_fields") and not declared.get("index_words"):
+        return True
+    return bool(node_field_edits or index_word_edits)
 
 
 def verify_written(path: str, manifest: Dict[str, object]) -> Dict[str, object]:
@@ -2084,7 +3680,7 @@ def verify_written(path: str, manifest: Dict[str, object]) -> Dict[str, object]:
     """
     faults = manifest.get("faults") or {}
     declared = dict(faults.get("declared") or {})
-    info = read_back(path, tail_hint=int(declared.get("tail_bytes", 0) or 0))
+    info = read_back(path, tail_hint=int(declared.get("tail_bytes", 0) or 0), faults=faults)
     problems: List[str] = []
     if info["flags"] != manifest["flags"]:
         problems.append("flags mismatch")
@@ -2096,10 +3692,31 @@ def verify_written(path: str, manifest: Dict[str, object]) -> Dict[str, object]:
         problems.append("payload_size mismatch")
     if info["counts"] != manifest["counts"]:
         problems.append("array counts mismatch: %s vs %s" % (info["counts"], manifest["counts"]))
-    if info["material_names"] != manifest["material_names"]:
-        problems.append("material names mismatch")
-    if info["num_materials"] != len(manifest["material_names"]):
-        problems.append("num_materials does not match the name blob")
+    # The header claim and the blob are different numbers when the num_materials knob is on, and
+    # the claim is the defect. Comparing the claim to the builder's list reports the knob as
+    # corruption of the fixture's own file, so the blob is what has to match the list and the
+    # claim is checked against the evidence below. A payload that never decodes holds no blob at
+    # all, so there is nothing to compare and the read is skipped rather than scored.
+    in_blob = info["num_materials_in_blob"]
+    if in_blob is None:
+        if info["material_names"]:
+            problems.append("an unreadable payload still unpacked %d names" % len(info["material_names"]))
+    else:
+        if info["material_names"] != manifest["material_names"]:
+            problems.append("material names mismatch")
+        if in_blob != len(manifest["material_names"]):
+            problems.append(
+                "the name blob holds %d names, the builder made %d" % (in_blob, len(manifest["material_names"]))
+            )
+    if int(info["num_materials"]) != int(manifest["num_materials"]):
+        problems.append(
+            "num_materials on disk is %d, the manifest says the header was set to %d"
+            % (int(info["num_materials"]), int(manifest["num_materials"]))
+        )
+    if int(info["file_size"]) != int(manifest["file_size"]):
+        problems.append(
+            "the file is %d bytes, the manifest recorded %d" % (int(info["file_size"]), int(manifest["file_size"]))
+        )
     if info["num_tex_coords"] != manifest["num_tex_coords"]:
         problems.append("num_tex_coords mismatch")
     if info["has_tangents"] != manifest["has_tangents"]:
@@ -2114,6 +3731,12 @@ def verify_written(path: str, manifest: Dict[str, object]) -> Dict[str, object]:
         problems.append("voxel attribute byte count is wrong")
 
     payload = info["payload"]
+    unreadable_payload = info.get("payload_unreadable")
+    if unreadable_payload is not None:
+        # A frame cut short by a knob leaves nothing to unpack: the checks below compare array
+        # bytes, and there are none. The header claim, the recorded cut and the file size are the
+        # defect, and they are checked above and at the tail of this function.
+        return _finish_verify(problems, info, manifest, faults, payload_skips=True)
 
     # Instances: 52 bytes of transform plus max_scale, and nothing else. v3 spent
     # the first four bytes on a source index; a record that still carries one moves
@@ -2156,6 +3779,24 @@ def verify_written(path: str, manifest: Dict[str, object]) -> Dict[str, object]:
     knob_verified = 0
     if chain_knob not in (None, "fine_to_coarse") and not knob_nodes:
         problems.append("chain knob %r is declared for no node at all" % chain_knob)
+    # A reference fault names the node it aims at, and the defect is on disk by construction:
+    # the span runs past the array, a word names a row that is not there or is a mesh row, the
+    # mesh lane names a voxel row, or the count says zero. Walking the tree as if none of that
+    # happened would report the knob as corruption of the fixture's own file, so the affected
+    # node is excused from the honest walk and checked from the other side below: the value the
+    # evidence records has to be the value the bytes hold, at the offset they claim. A knob that
+    # stopped firing then fails the check instead of producing a legal file that a rejection
+    # test reads as a passing reader.
+    node_field_edits = [e for e in (faults.get("node_field_edits") or []) if e.get("kind") == "node_field"]
+    index_word_edits = [e for e in (faults.get("index_word_edits") or []) if e.get("kind") == "index_word"]
+    edited_nodes = {int(e["node"]) for e in node_field_edits if e.get("node") is not None}
+    edited_nodes |= {int(e["node"]) for e in index_word_edits if e.get("node") is not None}
+    span_lane_edited = {
+        int(e["node"]) for e in node_field_edits
+        if e.get("node") is not None and e.get("field") in ("voxel_index_offset", "voxel_index_count")
+    }
+    if not span_targets_ok(node_field_edits, index_word_edits, declared):
+        problems.append("a reference knob is declared with no edit evidence: %s" % sorted(declared))
     for index in range(node_count):
         row = disk_nodes[index]
         offset = int(row["voxel_index_offset"])
@@ -2163,29 +3804,53 @@ def verify_written(path: str, manifest: Dict[str, object]) -> Dict[str, object]:
         knob_here = chain_knob in ("as_listed", "reversed") and count >= 2 and (
             knob_nodes in (None, "all") or index in [int(v) for v in (knob_nodes or [])]
         )
+        fault_here = index in edited_nodes
         if offset + count > len(disk_chain):
-            problems.append("node %d chain runs past the index array" % index)
+            if index not in span_lane_edited:
+                problems.append("node %d chain runs past the index array" % index)
             continue
         chain = [int(c) for c in disk_chain[offset : offset + count]]
-        if written and index < len(written) and chain != [int(c) for c in written[index]]:
+        if (
+            written
+            and index < len(written)
+            and chain != [int(c) for c in written[index]]
+            and not fault_here
+        ):
             problems.append("node %d chain on disk is not the chain the builder wrote" % index)
         errors = []
+        bad_word = False
         for representation in chain:
             if representation >= len(disk_representations):
-                problems.append("node %d chain names representation %d out of range" % (index, representation))
+                bad_word = True
+                if not fault_here:
+                    problems.append("node %d chain names representation %d out of range" % (index, representation))
                 errors = []
                 break
             if not int(disk_representations[representation]["flags"]) & REPRESENTATION_FLAG_VOXEL:
-                problems.append("node %d chain names the mesh representation %d as a voxel level" % (index, representation))
+                bad_word = True
+                if not fault_here:
+                    problems.append("node %d chain names the mesh representation %d as a voxel level" % (index, representation))
                 errors = []
                 break
             errors.append(float(disk_representations[representation]["lod_error"]))
+        if bad_word and not any(
+            int(e["node"]) == index for e in index_word_edits if e.get("node") is not None
+        ):
+            problems.append("node %d span names a row it cannot read with no evidence for it" % index)
         if errors and any(b < a for a, b in zip(errors, errors[1:])):
             descending = True
         else:
             descending = False
         if descending and not knob_here:
             problems.append("node %d voxel chain is not fine to coarse: %s" % (index, errors))
+        mesh = int(row[NODE_MESH_FIELD])
+        mesh_edit = any(
+            int(e["node"]) == index and e.get("field") == NODE_MESH_FIELD for e in node_field_edits
+        )
+        if mesh != int(K_INVALID_INDEX) and mesh >= len(disk_representations) and not mesh_edit:
+            problems.append("node %d mesh representation index %d is out of range" % (index, mesh))
+        if int(row["instance_index"]) != int(K_INVALID_INDEX) and int(row["instance_index"]) >= len(disk_instances):
+            problems.append("node %d instance index %d is out of range" % (index, int(row["instance_index"])))
         if knob_here:
             knob_verified += 1
             # The knob promised a chain that is not the honest order. Check that it
@@ -2201,11 +3866,28 @@ def verify_written(path: str, manifest: Dict[str, object]) -> Dict[str, object]:
                 problems.append("node %d order knob changed nothing" % index)
             if record is not None and record["direction"] == "descending" and not descending:
                 problems.append("node %d is labelled descending but reads as %s" % (index, errors))
-        mesh = int(row[NODE_MESH_FIELD])
-        if mesh != int(K_INVALID_INDEX) and mesh >= len(disk_representations):
-            problems.append("node %d mesh representation index %d is out of range" % (index, mesh))
-        if int(row["instance_index"]) != int(K_INVALID_INDEX) and int(row["instance_index"]) >= len(disk_instances):
-            problems.append("node %d instance index %d is out of range" % (index, int(row["instance_index"])))
+    # Every recorded edit has to be the byte on disk, at the offset the manifest gives.
+    for edit in node_field_edits:
+        at = int(edit["node"])
+        if at >= node_count:
+            problems.append("node field edit names node %d, the file has %d" % (at, node_count))
+            continue
+        hold = int(disk_nodes[at][edit["field"]])
+        if hold != int(edit["written_value"]):
+            problems.append(
+                "node %d lane %s reads %d on disk, the evidence says %d"
+                % (at, edit["field"], hold, int(edit["written_value"]))
+            )
+    for edit in index_word_edits:
+        at = int(edit["position"])
+        if at >= len(disk_chain):
+            problems.append("index word edit names position %d, the array holds %d" % (at, len(disk_chain)))
+            continue
+        hold = int(disk_chain[at])
+        if hold != int(edit["written_value"]):
+            problems.append(
+                "index word %d reads %d on disk, the evidence says %d" % (at, hold, int(edit["written_value"]))
+            )
     if chain_knob in ("as_listed", "reversed") and knob_verified == 0:
         problems.append("chain order knob %r fired on no node" % chain_knob)
     brick_start = info["ranges"]["bricks"][0]
@@ -2248,10 +3930,21 @@ def verify_written(path: str, manifest: Dict[str, object]) -> Dict[str, object]:
                         if not (low - 1e-5 <= value <= high + 1e-5):
                             problems.append("uv out of range for representation_index %d" % entry["representation_index"])
 
-    # Fault presence: every declared byte edit has to be in the file at the offset
-    # the manifest claims, and no undeclared one may be. A knob that stopped firing
-    # because the layout moved would otherwise hand a rejection test a legal file and
-    # let it report that the reader accepted a corrupt one.
+    _check_claims(problems, info, manifest, faults, declared)
+    if problems:
+        raise AssertionError("; ".join(problems[:6]))
+    return info
+
+
+def _check_claims(problems, info, manifest, faults, declared):
+    # type: (List[str], Dict[str, object], Dict[str, object], Dict[str, object], Dict[str, object]) -> None
+    """Fault presence: every declared byte edit has to be in the file at the offset the
+    manifest claims, and no undeclared one may be.
+
+    A knob that stopped firing because the layout moved would otherwise hand a rejection test a
+    legal file and let it report that the reader accepted a corrupt one. These are the checks
+    that need no payload, so they run for a truncated frame too.
+    """
     want_tail = int(declared.get("tail_bytes", 0) or 0)
     if int(info["trailing_bytes"]) != want_tail:
         problems.append(
@@ -2292,4 +3985,61 @@ def verify_written(path: str, manifest: Dict[str, object]) -> Dict[str, object]:
 
     if problems:
         raise AssertionError("; ".join(problems[:6]))
+    return info
+
+
+def _finish_verify(problems, info, manifest, faults, payload_skips):
+    # type: (List[str], Dict[str, object], Dict[str, object], Dict[str, object], bool) -> Dict[str, object]
+    """The header half of the verification, for a file whose payload does not decode.
+
+    A frame truncated by a knob cannot answer anything about array bytes, but it still has to
+    answer the three questions the knob is about: what the header promised, whether the cut is
+    recorded as an edit at a real offset, and whether the file on disk is short by exactly what
+    the evidence says. Those are the assertions a rejection test reads, so they run here and the
+    payload walk is skipped.
+    """
+    declared = dict(faults.get("declared") or {})
+    cut_bytes = int(declared.get("frame_truncated_bytes", 0) or 0)
+    if not cut_bytes:
+        problems.append("an unreadable payload with no frame_truncated_bytes declaration")
+    _check_claims(problems, info, manifest, faults, declared)
+    cut = [e for e in faults.get("byte_edits") or [] if e.get("kind") == "frame_truncated"]
+    if len(cut) != 1:
+        problems.append("frame_truncated_bytes has %d byte edit records, not 1" % len(cut))
+    else:
+        edit = cut[0]
+        if int(edit["width"]) != cut_bytes:
+            problems.append(
+                "frame cut evidence is %d bytes wide, the declaration says %d" % (int(edit["width"]), cut_bytes)
+            )
+        if len(str(edit["dropped_hex"])) // 2 != cut_bytes:
+            problems.append(
+                "frame cut evidence hex holds %d bytes, the declaration says %d"
+                % (len(str(edit["dropped_hex"])) // 2, cut_bytes)
+            )
+        # The file stops exactly where the evidence says the frame stops, which is the whole
+        # defect: a reader that trusts payload_size, or the compressed flag, runs off the end.
+        # The cut itself is measured against the frame on disk, not against a file that was
+        # never written, so the two numbers that have to agree are the offset and the size.
+        stop = HEADER_SIZE + int(edit["frame_bytes_on_disk"])
+        if int(info["file_size"]) != stop + int(declared.get("tail_bytes", 0) or 0):
+            problems.append(
+                "file is %d bytes, the evidence says the frame ends at %d"
+                % (int(info["file_size"]), stop)
+            )
+        if int(edit["offset"]) != stop:
+            problems.append(
+                "frame cut is recorded at offset %d, the frame on disk ends at %d"
+                % (int(edit["offset"]), stop)
+            )
+        if int(edit["declared_payload_size"]) != int(manifest["payload_size"]):
+            problems.append(
+                "the cut evidence says payload_size %d, the header carries %d"
+                % (int(edit["declared_payload_size"]), int(manifest["payload_size"]))
+            )
+    if int(info["flags"]) & FLAG_COMPRESSED != FLAG_COMPRESSED:
+        problems.append("a truncated frame is not spelled compressed")
+    if problems:
+        raise AssertionError("; ".join(problems[:6]))
+    info["payload_checks_skipped"] = "frame truncated by a knob"
     return info

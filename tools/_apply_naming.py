@@ -8,6 +8,13 @@ the same ``classify()`` decisions and the same allowlists, and rewrites the
 occurrences whose replacement the contract determines. It exists so the rename is
 one auditable rule set instead of a sed with a hundred exceptions.
 
+The allowlist reach is structural rather than a check it remembers to run: the
+rewrite loop skips every hit whose kind is not in ``_rename.ACTION_KINDS`` (the
+loop in ``rewrite``), and a site tolerated by a ``_rename.ALLOWLIST`` row is by
+construction a ``keep:*`` kind, so no explained hit can be edited even by a
+caller who forgets to run ``--gate`` first. Dropping an allowlist row is what
+moves a site back into reach, which is why ``_rename.py --drop`` exists.
+
 Three things are deliberate:
 
 * **Column-exact rewriting.** A replacement is keyed to the token span, never to

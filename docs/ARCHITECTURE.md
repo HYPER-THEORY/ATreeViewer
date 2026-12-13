@@ -39,11 +39,11 @@ path.
 sizes, the array table, lz4 framing, the strided attribute dtypes. It validates
 the header and hands back numpy views. It never interprets a bitfield.
 
-One version is read: `SUPPORTED_FORMAT_VERSIONS = (4,)` (`container.py:32`,
+One version is read: `SUPPORTED_FORMAT_VERSIONS = (4,)` (`container.py:37`,
 and the bundled reader keeps its own copy at `cli/_fallback.py:52`). Format
 3 is retired, not pending, so there is no compatibility branch, no downgrade
 path and nothing that turns an old asset into a new one; the refusal names
-both numbers (`container.py:295-306`) so a stale asset cannot be mistaken
+both numbers (`container.py:327-333`) so a stale asset cannot be mistaken
 for a truncated header. The header's shape is not the discriminator: the 168
 byte layout arrived in the builder at commit `b5a40087` while it still wrote
 `format_version` 3, which is why the version field is the gate and
@@ -124,13 +124,13 @@ each proxy once per instance of the group it summarizes.
 
 The two spellings are the rule, so they are pinned rather than defaulted:
 the values are `"local"` and `"assembly"` and anything else raises
-(`docs/CONTRACT.md` 10.86). Today the two halves of an upload disagree
-instead -- `render/geometry.py:885` maps any string that is not `"assembly"`
-onto the local lane, while `core/resource.py:733` treats any value that is
-not `local` as assembly space -- so a misspelled space would place vertices
-by one rule and report them by the other. Refusing is the sibling of
-`model.py:412-416`, which already declines to guess a space name for exactly
-that reason.
+(`docs/CONTRACT.md` 10.86). That is the code now: `render/geometry.py:91-93` is the lane
+table and `normalize_draw_space` (`:842-858`) refuses a token outside it with
+`draw space %r is not one of %s, so it has no lane 21 value and no transform rule`,
+while `core/resource.py:383-386` asks the node table for the owner's space instead of
+inferring a lane. Refusing is the sibling of `core/model.py:585-606`, which already
+declines to guess a space name for exactly that reason, so a misspelled space can no
+longer place vertices by one rule and report them by the other.
 
 ## 6. Error model
 
@@ -141,9 +141,9 @@ file* raises into this vocabulary, so the CLI envelope's `err` field can
 carry `str(exc)` verbatim without a newline breaking the JSON line protocol.
 
 The upload path is the exception, and it is documented here rather than
-discovered in a failure: `render/geometry.py:190` raises
-`GeometryUploadError(RuntimeError)`, which is not an `AtreeError`, for a
-record it cannot pack. The envelope still prints it, because the rule that
+discovered in a failure: `render/geometry.py:207` defines
+`GeometryUploadError(RuntimeError)`, raised for a record it cannot pack, and it is not
+an `AtreeError`, which is why the envelope still prints it, because the rule that
 matters for the protocol is single line ASCII, not the class name -- 10.86's
 space refusal is deliberately raised as that existing upload error rather
 than as a new core type, so a bad space string reads like every other
@@ -162,7 +162,7 @@ outside `_deps.py` may hardcode an absolute asset or dependency path.
 
 The asset scan is deliberately one directory deep: `find_assets` globs
 `ASSET_GLOB = "*.atree"` inside `assets/yoshino_cherry_01`
-(`core/resource.py:44`, `:933-940`), so the archived format 3 files under
+(`core/resource.py:46`, `:1003`), so the archived format 3 files under
 `2026.6.5/` never reach a test, a harness call or a pixel baseline. They are
 reference material for `docs/FORMAT.md`, and this build would refuse them on
 the version field anyway.
