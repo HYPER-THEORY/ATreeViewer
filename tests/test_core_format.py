@@ -326,9 +326,9 @@ def owner_nodes(res):
 
 # The node summary keys are viewer contract: adding a key is allowed, renaming or
 # dropping one breaks the UI inspector and the CLI describe output. This is the
-# format 4 set: ``part`` is deleted (NAMING B20, because v4 has no source index on
-# an instance and nothing else states it), and the two keys that named the retired
-# representation vocabulary take the new names.
+# format 4 set: the boundary refuses ``part`` outright (NAMING B20, because v4 has no
+# source index on an instance and nothing else states it), and the two keys that named the
+# retired representation vocabulary take the new names.
 NODE_SUMMARY_KEYS = {
     "node",
     "leaf",
@@ -1075,12 +1075,13 @@ class StructureTest(unittest.TestCase):
         # type: () -> None
         """Instancing in v4: one mesh row, many leaves, and the owner is the lowest leaf.
 
-        The v3 form of this test compared ``part_of_mesh_representation`` with
-        ``instances["part_index"]``. Both sides of that comparison are gone: the column
-        is not in the format 4 instance record and the method is deleted with no
-        replacement (NAMING 4.4). NAMING 3.3 replaces the question with three node-table
-        queries, so the expected values here are the CSR of the current bake, recomputed
-        from the node table alone by ``py -X utf8 cache/w3_tests/probe.py layout D`` (the
+        The v3 form of this test asked the reader a question format 4 cannot answer, and the
+        boundary refuses the vocabulary that asked it: ``part`` and ``parts`` are refusal
+        table entries with no replacement (NAMING B07/B14), the instance record carries no
+        source index column, and NAMING 4.4 deletes the lookup method outright. NAMING 3.3
+        replaces the question with three node-table queries, so the expected values here are the
+        CSR of the current bake, recomputed from the node table alone by
+        ``py -X utf8 cache/w3_tests/probe.py layout D`` (the
         same walk published as ``cache/w3_numbers/rows.json``): asset D's three mesh rows
         are 0, 7 and 14, referenced by 18, 27 and 101 leaves (146 in total), owned by
         nodes 11, 5 and 12, whose instances are 0, 26 and 138. The leaf side adds 17
@@ -1852,8 +1853,9 @@ class SummaryContractTest(unittest.TestCase):
             self.assertEqual(data["node"], node)
             self.assertEqual(data["leaf"], res.is_leaf(node))
             # B09/B20: the two keys that named the retired representation vocabulary are
-            # voxel_representations and mesh_representation, and ``part`` is gone because
-            # nothing in a format 4 container states it (docs/FORMAT.md 4).
+            # voxel_representations and mesh_representation, and nothing in a format 4
+            # container states a source identity, so the boundary refuses ``part`` outright
+            # (docs/FORMAT.md 4).
             self.assertEqual(data["voxel_representations"], facade(res, "node_voxel_representations")(node))
             self.assertEqual(data["voxel_levels"], len(data["voxel_representations"]))
             self.assertEqual(data["mesh_representation"], node_mesh_row(res, node))
