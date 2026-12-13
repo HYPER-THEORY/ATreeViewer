@@ -6,122 +6,279 @@ from, and kept in sync with, the builder sources:
     ARP/Source/AssemblyTree/Builder/AssemblyTreeResources.h
     ARP/Source/AssemblyTree/Builder/AssemblyTreeResources.cpp
     ARP/Source/AssemblyTree/Builder/AssemblyTreeDefinitions.h
+    ARP/Source/AssemblyTree/Builder/AssemblyTreeSettings.h
+    ARP/Source/AssemblyTree/Builder/ATreeBuilder.h
+    ARP/Source/AssemblyTree/Builder/ATreeBuilder.cpp
+    ARP/Source/AssemblyTree/Builder/AssemblyTree.cpp
+    ARP/Source/AssemblyTree/Builder/Representation.cpp
     ARP/Source/AssemblyTree/Builder/Encode/AssemblyTreeEncode.cpp
+    ARP/Source/AssemblyTree/Utils/SGGX.h
 
-Everything is little endian with no implicit padding. The builder pins each
-structure size with `static_assert`, and `container.py` pins the same sizes with
-module level asserts, so a silent layout change fails loudly at import time.
+The line numbers cited below are against that tree as it stood when the version 4
+sample assets were baked (2026-12-13). Everything is little endian with no
+implicit padding. The builder pins each structure size with `static_assert`, and
+`container.py` pins the same sizes with module level asserts, so a silent layout
+change fails loudly at import time.
+
+Two conventions hold for the whole document.
+
+*Version.* The bytes described here are container version 2 with format version 4
+(`AssemblyTreeDefinitions.h:78`). Format version 3 is retired: the viewer reads
+nothing else, carries no v3 decoder, and no compatibility switch exists. Where an
+older claim was v3 only, section 9 says so.
+
+*Names.* A node's drawable content is a **representation**: either one mesh
+representation or one voxel LOD representation. That is the viewer's word, and it
+is the word this document uses for everything the viewer sees. The records that
+carry those representations in the file keep the builder's names, because that is
+who wrote them: `PackedCluster` is the stored row, `voxelClusterIndices` is the
+stored index array, and `part` in this document only ever means the builder's
+source mesh concept, never a viewer object. `docs/NAMING.md` owns the viewer-side
+identifiers, JSON keys and archived keys; the places where this document would
+have to follow it are collected in appendix B.
 
 ## 1. File layout
 
-    offset 0        header                240 bytes, never compressed
-    offset 240      payload               payload_size bytes, lz4 frame or raw
+    offset 0        header                168 bytes, never compressed
+    offset 168      payload               payload_size bytes, lz4 frame or raw
 
 The payload is the twelve arrays of section 3 concatenated in table order. There
 is no index, no trailer and no second copy of anything: the header's element
 counts are the only description of where each array starts.
 
-`flags & 1` selects compression. When set, the payload bytes form one standard
-LZ4 frame (magic `04 22 4D 18`), decoded whole because the stream cannot seek.
-When clear, the payload follows verbatim.
+`flags & 1` selects compression (`AssemblyTreeResources.cpp:31`, applied at
+`:219` and `:288`). When set, the payload bytes form one standard LZ4 frame
+(magic `04 22 4D 18`, checked on all four shipped assets), decoded whole because
+the stream cannot seek (`:341-353`). When clear, the payload follows verbatim.
+No other flag bit is defined, and the shipped assets write only 0 or 1.
 
-## 2. Header (240 bytes)
+The header is written before the compressor sees anything, so a version gate
+never needs a decompression step:
+
+    fs.write((const char*)&header, sizeof(header));      // AssemblyTreeResources.cpp:286
+
+## 2. Header (168 bytes)
+
+`FileHeader` is declared at `AssemblyTreeResources.cpp:76-107` and pinned by
+`static_assert(sizeof(FileHeader) == 168)` at `:108`.
 
 | Offset | Size | Type | Field | Meaning |
 | --- | --- | --- | --- | --- |
-| 0 | 4 | char[4] | `magic` | `ATRE` |
-| 4 | 4 | u32 | `container_version` | layout of header plus arrays, currently 2 |
-| 8 | 4 | u32 | `format_version` | layout of the decoded content, currently 3 |
-| 12 | 4 | u32 | `flags` | bit 0: payload is an LZ4 frame |
-| 16 | 8 | u64 | `payload_size` | uncompressed byte size of all twelve arrays |
-| 24 | 8 | u64 | `voxel_materials_mask` | bit i set when material i owns voxels |
-| 32 | 64 | char[64] | `builder_version` | NUL terminated build identifier |
-| 96 | 4 | u32 | `num_rays` | builder setting |
-| 100 | 4 | f32 | `ray_backup` | builder setting |
-| 104 | 4 | u32 | `separable` | builder setting, boolean |
-| 108 | 4 | u32 | `voxel_ndf` | builder setting, boolean |
-| 112 | 4 | u32 | `opacity` | builder setting, boolean |
-| 116 | 4 | u32 | `max_cluster_bricks` | builder budget, not a format limit |
-| 120 | 4 | i32 | `normal_precision` | builder setting |
-| 124 | 4 | u32 | `normal_bits` | octahedral bits per axis, 8 for shipped assets |
-| 128 | 4 | u32 | `uv_bits` | UV quantization bits, 16 |
-| 132 | 4 | u32 | `num_tex_coords` | UV sets per vertex, 0..4 |
-| 136 | 4 | u32 | `has_tangents` | tangent field present in both streams |
-| 140 | 4 | u32 | `has_vertex_colors` | color field present in the mesh stream |
-| 144 | 12 | f32[3] | `mesh_bounds_min` | assembly space AABB |
-| 156 | 12 | f32[3] | `mesh_bounds_max` | assembly space AABB |
-| 168 | 16 | f32[4] | `mesh_sphere` | LOD sphere: center xyz, radius w |
-| 184 | 4 | u32 | `num_materials` | number of NUL terminated names in the blob |
-| 188 | 48 | u32[12] | `counts` | element count of each array, table order |
-| 236 | 4 | pad | -- | always zero, reserved |
+| 0 | 4 | char[4] | `magic` | `ATRE` (`:23`) |
+| 4 | 4 | u32 | `container_version` | layout of header plus arrays, currently 2 (`:28`) |
+| 8 | 4 | u32 | `format_version` | layout of the decoded content, currently 4 (`:322-328`, `AssemblyTreeDefinitions.h:78`) |
+| 12 | 4 | u32 | `flags` | bit 0: payload is an LZ4 frame (`:31`) |
+| 16 | 8 | u64 | `payload_size` | uncompressed byte size of all twelve arrays (`:82`) |
+| 24 | 8 | u64 | `voxel_materials_mask` | bit i set when material i owns voxels (`:83`, set at `Encode/AssemblyTreeEncode.cpp:772-773`) |
+| 32 | 4 | u32 | `num_rays` | builder setting (`:86`, `AssemblyTreeSettings.h:16`) |
+| 36 | 4 | f32 | `ray_backup` | builder setting (`:87`) |
+| 40 | 4 | u32 | `separable` | builder setting, boolean (`:88`) |
+| 44 | 4 | u32 | `voxel_ndf` | builder setting, boolean (`:89`); see section 5.1 |
+| 48 | 4 | u32 | `voxel_opacity` | builder setting, boolean (`:90`); see section 5.2 |
+| 52 | 4 | i32 | `normal_precision` | builder setting, signed; the default `-1` means "not asked for" (`:91`, `AssemblyTreeSettings.h:21`) |
+| 56 | 4 | u32 | `normal_bits` | octahedral bits per axis; the format stores 8 (`:94`, `AssemblyTreeDefinitions.h:25`) |
+| 60 | 4 | u32 | `uv_bits` | UV quantization bits; the format stores 16 (`:95`, `AssemblyTreeDefinitions.h:33`) |
+| 64 | 4 | u32 | `num_tex_coords` | UV sets per vertex and per voxel, 0..4 (`:96`, `AssemblyTreeDefinitions.h:36`) |
+| 68 | 4 | u32 | `has_tangents` | tangent field present in both streams (`:97`) |
+| 72 | 4 | u32 | `has_vertex_colors` | color field present in the mesh stream (`:98`) |
+| 76 | 12 | f32[3] | `mesh_bounds_min` | assembly space AABB (`:101`) |
+| 88 | 12 | f32[3] | `mesh_bounds_max` | assembly space AABB (`:102`) |
+| 100 | 16 | f32[4] | `mesh_sphere` | sphere around the box center: center xyz, radius w (`:103`) |
+| 116 | 4 | u32 | `num_materials` | number of NUL terminated names in the blob (`:105`) |
+| 120 | 48 | u32[12] | `counts` | element count of each array, table order (`:106`) |
 
-`payload_size` must equal `sum(counts[i] * element_size[i])`; the reader
-verifies it before touching the payload.
+`payload_size` must equal `sum(counts[i] * element_size[i])`; the builder
+computes it that way (`:257-260`), its reader asserts it (`:333-339`), and the
+viewer verifies it before touching the payload. Measured on all four shipped
+assets: 88,156,944 / 85,016,768 / 15,121,656 / 10,138,608 bytes, each equal to
+its array table.
+
+### 2.1 What the header no longer carries
+
+Three things are gone, and each of them was a header field in version 3:
+
+* `builder_version` (v3: `char[64]` at offset 32). Nothing in the current sources
+  writes or reads a build string. The v4 header puts `num_rays` at 32, so reading
+  a v3 asset with a v4 header decodes the ASCII `"ARP "` there and reports
+  `num_rays = 542134849`; that is why the version gate has to be the second thing
+  the reader looks at, not the last.
+* `max_cluster_bricks` (v3: offset 116). It was a builder budget, never a format
+  limit; nothing in the builder references it any more. The v4 header puts
+  `num_materials` at 116.
+* the 4 byte tail pad (v3: offset 236). `counts` now ends the struct at 168.
+
+Offset 16 (`payload_size`) and offset 24 (`voxel_materials_mask`) did not move,
+so the first 32 bytes of a v3 and a v4 file are laid out identically.
+
+### 2.2 Header fields the viewer must not over-read
+
+`num_rays` is the requested setting, not the number the voxelizer used: the
+builder rounds it up to a multiple of 16 and clamps it to 1024
+(`ATreeBuilder.cpp:60`, `AssemblyTreeDefinitions.h:64`), and the baker clamps the
+request to `1..1024` before that. `normal_precision` is likewise a request: the
+stored attribute encoding is fixed at `NormalBits` 8 regardless of it
+(`AssemblyTreeSettings.h:24-27`, `Encode/AssemblyTreeEncode.cpp:559`). A reader
+keys the attribute record off `normal_bits`, never off `normal_precision`.
+
+`mesh_bounds_min`/`mesh_bounds_max` are the root node's box: the builder assigns
+`resources.meshBounds = hierarchy.front().bounds`
+(`Encode/AssemblyTreeEncode.cpp:621`), and all four shipped assets agree with the
+root record bit for bit. `mesh_sphere` is *not* the root node's LOD sphere. Its
+center is the box center and its radius is grown over the instances' part-space
+spheres and the BVH nodes' own levels (`:622-650`), which in the shipped assets
+makes it smaller than the root's own sphere (asset A: 7.97517 against 10.57118,
+asset D: 1.82860 against 1.97796). A reader that needs a sphere around the whole
+tree takes the root node's `lod_sphere`; the header sphere is the builder's own
+bounding job and answers a different question.
+
+All four shipped assets carry: `container_version` 2, `format_version` 4, `flags`
+1, `num_rays` 64, `ray_backup` 0.0, `separable` 0, `voxel_ndf` 1,
+`voxel_opacity` 0, `normal_precision` -1, `normal_bits` 8, `uv_bits` 16,
+`num_tex_coords` 1, `has_tangents` 0, `has_vertex_colors` 0, `num_materials` 2,
+`voxel_materials_mask` 0x3, and 108 bytes of material names
+(`/Tree_Yoshino_Cherry_01_X/Materials/TwoSided_Material`,
+`/Tree_Yoshino_Cherry_01_X/Materials/Tileable_Material`).
 
 ## 3. Array table
 
-The element sizes are fixed by the format, the counts come from the header.
+The element sizes are fixed by the format, the counts come from the header. The
+table order is the write order (`AssemblyTreeResources.cpp:40-55`), the sizes are
+`kElementSizes` (`:59-72`), and the payload concatenation follows the same
+sequence (`:264-275`).
 
 | # | Name | Element size | Element |
 | --- | --- | --- | --- |
-| 0 | `material_names` | 1 | NUL terminated names, blob padded to 4 bytes |
-| 1 | `instances` | 56 | `PackedInstance` |
+| 0 | `material_names` | 1 | NUL terminated names, blob padded to 4 bytes (`:140-152`) |
+| 1 | `instances` | **52** | `PackedInstance` (was 56) |
 | 2 | `nodes` | 76 | `PackedNode` |
-| 3 | `voxel_cluster_indices` | 4 | u32 cluster index |
-| 4 | `clusters` | 64 | `PackedCluster` |
+| 3 | `voxel_cluster_indices` | 4 | u32 representation index |
+| 4 | `clusters` | 64 | `PackedCluster`, i.e. one row per representation |
 | 5 | `material_ranges` | 12 | `PackedMaterialRange` |
 | 6 | `decode_infos` | 64 | `PackedDecodeInfo` |
-| 7 | `mesh_positions` | 12 | f32 x, y, z |
-| 8 | `mesh_indices` | 4 | u32 vertex index, local to the cluster |
+| 7 | `mesh_positions` | 12 | f32 x, y, z (`:57`) |
+| 8 | `mesh_indices` | 4 | u32 vertex index, local to the representation |
 | 9 | `mesh_attributes` | 1 | bytes, see section 5 |
 | 10 | `bricks` | 20 | `PackedBrick` |
 | 11 | `voxel_attributes` | 1 | bytes, see section 5 |
 
+Each array is filled in a fixed order, so the same input produces the same bytes
+(`AssemblyTreeResources.h:158-167`): nodes in DFS preorder from the root; the
+representation rows part by part, each part's mesh then that part's voxel levels
+**fine to coarse**, then the BVH nodes' own levels in node order; the voxel index
+array in node order; and material ranges, decode infos, mesh streams, bricks and
+voxel attributes in representation order. Measured on the shipped assets: a node's
+`voxel_index_offset` is exactly the running prefix of the previous nodes' counts
+(all four, no exception), the indices inside a multi-level range are ascending on
+every one of them (1181 / 787 / 618 / 146 ranges), and no row index exceeds
+`counts[clusters]`.
+
 ## 4. Structures
 
-### PackedInstance (56 bytes)
+### PackedInstance (52 bytes)
+
+`AssemblyTreeResources.h:32-37`, pinned by
+`static_assert(sizeof(PackedInstance) == 52)`.
 
 | Offset | Type | Field | Meaning |
 | --- | --- | --- | --- |
-| 0 | u32 | `part_index` | part this placement refers to |
-| 4 | f32[3][4] | `transform` | rows 0..2 of the part-to-assembly matrix |
-| 52 | f32 | `max_scale` | largest axis scale of the transform |
+| 0 | f32[3][4] | `transform` | rows 0..2 of the part-to-assembly matrix |
+| 48 | f32 | `max_scale` | largest axis scale of the transform |
 
 The matrix acts on **column vectors**, so the translation lives in column 3:
-`p' = M @ p`, with the implicit last row `0 0 0 1`. `model.instance_matrix`
-lifts the three rows to a 4x4 and `model.matrix_for_row_vectors` produces the
+`p' = M @ p`, with the implicit last row `0 0 0 1`. `model.instance_matrix` lifts
+the three rows to a 4x4 and `model.matrix_for_row_vectors` produces the
 transposed form a row-vector shader wants.
 
-`max_scale` matters for LOD selection: a part space cluster's assembly space
-error is `cluster.lod_error * instance.max_scale`.
+**Version 3 stored `part_index` as a u32 at offset 0 and the record was 56 bytes.
+It is gone.** The builder's input still has a part index per assembly node
+(`ATreeBuilder.h:36-40`), but the encode step writes only the transform
+(`Encode/AssemblyTreeEncode.cpp:566-578`), so nothing in the file names a part.
+What survives is the grouping that identity produced, and it is recoverable: the
+leaves that place one source mesh share the same `mesh_cluster_index` *and* the
+same voxel range. Measured: asset A has 1181 leaves pointing at 7 distinct mesh
+rows, and for every one of those 7 the set of voxel ranges named by its leaves has
+exactly one element; asset D has 146 leaves, 3 mesh rows, one range each. Section
+6 and `docs/NAMING.md` carry the consequence for the ownership query.
+
+`max_scale` is the largest of the three column scale factors of the 3x3, i.e.
+`FMatrix44f::GetScaleVector().GetMax()` (`BuildMath.h:40-56`). Measured bit for
+bit against all 1181 instances of asset A and all 146 of asset D: the stored
+number equals the max column norm exactly, and equals the max *row* norm for only
+827 and 105 of them, so the column formula is the one to reproduce.
+
+`max_scale` matters for LOD selection: a part-space representation's
+assembly-space error is `representation.lod_error * instance.max_scale`
+(`AssemblyTreeResources.h:35`, applied at `Encode/AssemblyTreeEncode.cpp:383`).
+Verified on the shipped
+data: for every leaf, `node.lod_error` equals the coarsest error in its own voxel
+range times its instance's `max_scale` (1181 / 787 / 618 / 146 nodes, no
+violation).
 
 ### PackedNode (76 bytes)
+
+`AssemblyTreeResources.h:52-67`, pinned by
+`static_assert(sizeof(PackedNode) == 76)`. The size and every field offset are
+unchanged from version 3; what changed is the storage order the `:68`/`:72` pair
+describes and the builder's name for `:44`.
 
 | Offset | Type | Field | Meaning |
 | --- | --- | --- | --- |
 | 0 | f32[3] | `bounds_min` | subtree box, assembly space |
 | 12 | f32[3] | `bounds_max` | subtree box, assembly space |
-| 24 | f32[4] | `lod_sphere` | LOD sphere center xyz, radius w |
-| 40 | f32 | `lod_error` | error of the node's coarsest voxel level |
-| 44 | f32 | `parent_lod_error` | parent's finest error, `1e10` at the root |
-| 48 | u32 | `mip_level` | 0 at a leaf, `1 + max(children)` above |
+| 24 | f32[4] | `lod_sphere` | LOD sphere center xyz, radius w; contains the children's LOD spheres (`:56`) |
+| 40 | f32 | `lod_error` | error of the node's **coarsest** representation (`:57`) |
+| 44 | f32 | `parent_lod_error` | **finest** error of the parent's representations, `1e10` at the root (`:58`, `AssemblyTreeDefinitions.h:72`) |
+| 48 | u32 | `mip_level` | 0 at a leaf, `1 + max(children)` above (`:59`) |
 | 52 | u32 | `child0` | `0xFFFFFFFF` for a leaf |
 | 56 | u32 | `child1` | `0xFFFFFFFF` for a leaf or a single-child node |
-| 60 | u32 | `instance_index` | leaf only, else `0xFFFFFFFF` |
-| 64 | u32 | `mesh_cluster_index` | leaf only, else `0xFFFFFFFF` |
-| 68 | u32 | `voxel_index_offset` | first entry in `voxel_cluster_indices` |
-| 72 | u32 | `voxel_index_count` | how many, ordered coarse to fine |
+| 60 | u32 | `instance_index` | leaf only, else `0xFFFFFFFF` (`:62`) |
+| 64 | u32 | `mesh_cluster_index` | leaf only, else `0xFFFFFFFF` (`:63`) |
+| 68 | u32 | `voxel_index_offset` | first entry in `voxel_cluster_indices` (`:64`) |
+| 72 | u32 | `voxel_index_count` | how many, **ordered fine to coarse: LOD0 is the finest** (`:65`) |
 
 Node 0 is the root and the array is in DFS preorder, so a subtree occupies the
 contiguous range `[node, node + size)` and every child index is larger than its
-parent's index.
+parent's index (`Encode/AssemblyTreeEncode.cpp:358-407`). Measured on all four
+assets: no child index precedes its parent, and `mip_level` obeys the leaf rule
+without exception. A single-instance assembly has no internal nodes at all: its
+leaf is the root (`AssemblyTreeResources.h:46`, `UnitTest/UnitTests.cpp:766-770`).
 
-### PackedCluster (64 bytes)
+What moved since version 3, in the builder's own words:
+
+* `:68`/`:72` name a ladder stored from the **fine** end: `voxelIndexCount` is
+  "Number of voxel clusters, ordered fine to coarse: LOD0 is the finest" (`:65`),
+  where the same line at the pinned v3 revision read "ordered coarse to fine"
+  (`AssemblyTreeResources.h:65` at `b5a40087`). This is the one real data change
+  in this struct, and section 8.1 is the reader's side of it.
+* `:44` is a rename, not a redefinition. The v3 builder called it
+  `parentLODError`, "Error of the parent's finest level; RootParentLODError at the
+  root" (`AssemblyTreeResources.h:58` at `b5a40087`); the v4 builder calls it
+  `parentMinError`, "Finest error of the parent's representations" (`:58`). Same
+  value, same sentinel. Measured on the v4 assets: for every parent-child link,
+  the child's `:44` equals the *minimum* `lod_error` over the parent's own voxel
+  range (2360 / 1572 / 1234 / 290 links, no violation), and the root holds `1e10`.
+  The viewer's field name and summary key are a naming question for
+  `docs/NAMING.md` (appendix B); the value is not.
+* `:40` keeps its meaning -- the error of the node's coarsest representation,
+  `getMaxError` over the node's own levels times `max_scale` for a leaf
+  (`Encode/AssemblyTreeEncode.cpp:383`, `:397`, `:325-333`) -- and only the
+  comment's noun changed, "coarsest voxel level" (`:57` at `b5a40087`) to
+  "coarsest representation" (`:57`).
+
+### PackedCluster (64 bytes) -- one row per representation
+
+`AssemblyTreeResources.h:80-103`, pinned by
+`static_assert(sizeof(PackedCluster) == 64)`. Unchanged from version 3 in size
+and offsets; `flags` is 0 for a mesh representation and `ClusterFlagVoxel` 1 for
+a voxel one (`AssemblyTreeDefinitions.h:84-85`), and the payload of the other
+kind is zero. Measured: on assets A and D the mesh rows have all five voxel-only
+fields zero and the voxel rows have all six mesh-only fields zero, so `flags` is
+the only discriminator a reader needs.
 
 | Offset | Type | Field | Meaning |
 | --- | --- | --- | --- |
 | 0 | u32 | `flags` | 0 = mesh, 1 = voxel; the other payload is zero |
-| 4 | f32 | `lod_error` | voxel size for a voxel cluster, 0 for a mesh cluster; the container stores no second pitch, so a reader that names the field `voxel_size` is copying this number, not measuring another one |
+| 4 | f32 | `lod_error` | voxel size for a voxel representation, 0 for a mesh one (`:76-78`, `Representation.cpp:153`); the container stores no second pitch, so a reader that names the field `voxel_size` is copying this number, not measuring another one |
 | 8 | u32 | `decode_info_index` | index into `decode_infos` |
 | 12 | u32 | `first_material_range` | index into `material_ranges` |
 | 16 | u32 | `num_material_ranges` | count of them |
@@ -137,24 +294,40 @@ parent's index.
 | 56 | u32 | `voxel_attribute_offset` | voxel only, byte offset into `voxel_attributes` |
 | 60 | u32 | `voxel_attribute_stride` | voxel only, bytes per voxel |
 
-Mesh clusters tile `mesh_positions`: the clusters of one part are disjoint
-ranges and their union is the whole array, so the sum of `num_verts` over mesh
-clusters equals `counts[mesh_positions]`. One element is one vertex, a 12 byte
-`f32x3`, so no division by three belongs here; `position_offset` is a vertex
-index, not a byte offset.
+Mesh rows tile `mesh_positions`: the rows of one part are disjoint ranges and
+their union is the whole array, so the sum of `num_verts` over mesh rows equals
+`counts[mesh_positions]` (`Encode/AssemblyTreeEncode.cpp:706-708`). Measured on
+all four assets: the identity holds, `attribute_offset` is strictly increasing,
+and the mesh and voxel attribute streams are exactly
+`sum(num_verts * attribute_stride)` and `sum(num_voxels *
+voxel_attribute_stride)` bytes. One element is one vertex, a 12 byte `f32x3`, so
+no division by three belongs here; `position_offset` is a vertex index, not a
+byte offset.
+
+One row per representation, and one decode info per row: `decode_infos` is sized
+to the row count and `decode_info_index` is set to the row's own index
+(`Encode/AssemblyTreeEncode.cpp:683-694`). Measured: `counts[decode_infos] ==
+counts[clusters]` and the field is the identity on all four assets. A reader must
+still follow the field rather than assume it -- the indirection is what the
+format declares (`AssemblyTreeResources.h:84`), and a synthetic file is free to
+spell it out of order.
 
 ### PackedMaterialRange (12 bytes)
 
-`first_element` (u32) is relative to the cluster's first triangle, or first
-brick for a voxel cluster; `num_elements` (u32); `material_index` (u32) indexes
-the material table. The ranges of a cluster are contiguous and cover every
-element exactly once.
+`AssemblyTreeResources.h:106-112`. `first_element` (u32) is relative to the
+representation's first triangle, or first brick for a voxel one;
+`num_elements` (u32); `material_index` (u32) indexes the material table. The
+ranges of a representation are contiguous and cover every element exactly once
+(`Encode/AssemblyTreeEncode.cpp:158-168`, `:173-229`). Measured on all four
+assets: 2526 / 1738 / 1298 / 354 ranges tile without a gap.
 
 ### PackedDecodeInfo (64 bytes)
 
-`uv_scale` f32[4][2] then `uv_bias` f32[4][2], one pair of components per UV
-set. Sets at or beyond `num_tex_coords` are zero. Dequantization is
-`uv = bias + q * scale` with `q` the stored 16-bit value.
+`AssemblyTreeResources.h:116-121`. `uv_scale` f32[4][2] then `uv_bias` f32[4][2],
+one pair of components per UV set. Sets at or beyond `num_tex_coords` are zero.
+Dequantization is `uv = bias + q * scale` with `q` the stored 16-bit value
+(`AssemblyTreeResources.h:114-115`, `Encode/AssemblyTreeEncode.cpp:96-102`,
+`:288-292`).
 
 No component is negated and no origin is moved: the stored `v` keeps the origin of
 the tool the asset was exported from, so `v = 0` is the *bottom* of the image and
@@ -168,15 +341,20 @@ both the mesh and the voxel path. Flipping `v` here would flip every map twice.
 
 ### PackedBrick (20 bytes)
 
+`AssemblyTreeResources.h:132-138`, pinned by
+`static_assert(sizeof(PackedBrick) == 20)`. Unchanged from version 3.
+
 | Offset | Type | Field |
 | --- | --- | --- |
 | 0 | u32[2] | `voxel_mask` |
 | 8 | u32[2] | `position_and_max` |
 | 16 | u32 | `vertex_offset` |
 
-A brick is a 4x4x4 block of the cluster's voxel grid. The occupancy bit of voxel
-`(x, y, z)` inside the brick is `x | y << 2 | z << 4`, and the mask is stored
-bit reversed so the builder can count leading zeros:
+A brick is a 4x4x4 block of the representation's voxel grid. The occupancy bit of
+voxel `(x, y, z)` inside the brick is `x | y << 2 | z << 4`
+(`Representation.cpp:596-612`), and the mask is stored bit reversed so the builder
+can count leading zeros (`AssemblyTreeResources.h:126-127`,
+`AssemblyTreeResources.cpp:174-177`):
 
     mask64 = (reverse_bits_32(voxel_mask[0]) << 32) | reverse_bits_32(voxel_mask[1])
 
@@ -184,44 +362,59 @@ bit reversed so the builder can count leading zeros:
 bits 0..1, `block_max.y - 1` in bits 2..3, `block_max.z - 1` in bits 4..5, then
 the 19 bit signed origin `x` in bits 6..24 and the low 7 bits of `y` in bits
 25..31. `position_and_max[1]` holds bits 7..18 of `y` in bits 0..11 and `z` in
-bits 12..30. Each component is sign extended from 19 bits, so it spans
-`-262144..262143`.
+bits 12..30 (`AssemblyTreeResources.cpp:179-190`,
+`Encode/AssemblyTreeEncode.cpp:484-489`). Each component is sign extended from
+19 bits (`AssemblyTreeDefinitions.h:18`), so it spans `-262144..262143`, and the
+builder refuses a position that does not fit rather than truncating it
+(`Encode/AssemblyTreeEncode.cpp:470-478`).
 
 `vertex_offset` is the **global** index of the brick's first voxel in
-`voxel_attributes`, that is `cluster.voxel_attribute_offset / voxel_attribute_stride`
-for the cluster's first brick. Bricks inside a cluster are ordered by strictly
-increasing `vertex_offset`, and a brick's voxels occupy
-`[vertex_offset, vertex_offset + popcount(mask))` in ascending mask bit order.
-Consequently the per cluster voxel count equals the sum of the mask popcounts.
+`voxel_attributes`, that is `voxel_attribute_offset / voxel_attribute_stride` for
+the representation's first brick (`Encode/AssemblyTreeEncode.cpp:740-746`). Bricks
+inside a representation are ordered by strictly increasing `vertex_offset`, and a
+brick's voxels occupy `[vertex_offset, vertex_offset + popcount(mask))` in
+ascending mask bit order (`Representation.cpp:567-616`). Consequently the per
+representation voxel count equals the sum of the mask popcounts. Measured on all
+four assets: the first-brick identity, the strict increase, and the popcount sum
+hold for every voxel row (1256 / 862 / 646 / 174 rows), and no brick is empty or
+fully packed.
 
-The center of a voxel, in the space the cluster lives in, is
+The center of a voxel, in the space the representation lives in, is
 
     (brick_origin + brick_offset + (0.5, 0.5, 0.5)) * lod_error
 
-`decode.brick_fields` and `decode.unpack_brick` do all of this in one vectorized
-pass.
+(`AssemblyTreeResources.h:76-78`, `Representation.cpp:480`). `decode.brick_fields`
+and `decode.unpack_brick` do all of this in one vectorized pass.
 
 ## 5. Attribute streams
 
-Both streams are fixed stride records. `normal_bits` has to be 8 -- section 7 says what a
-reader does when it is not -- so each octahedral pair is two bytes followed by two padding
-bytes.
+Both streams are fixed stride records. `normal_bits` has to be 8 -- section 7 says
+what a reader does when it is not -- so each octahedral pair is two bytes followed
+by two padding bytes (`AssemblyTreeDefinitions.h:38-41`). The record layouts and
+the two stride formulas are unchanged in version 4
+(`AssemblyTreeResources.h:210-231`):
 
 Mesh record, `attribute_stride` bytes:
 
-    normal   u8[2]  octahedral x, y
-    tangent  u8[3]  only when has_tangents: octahedral x, y of tangentX, then
-                    0xFF when tangent.w >= 0 else 0x00 (byte 3 is padding)
+    normal   u8[2]  octahedral x, y        (bytes 2,3 padding)
+    tangent  u8[4]  only when has_tangents: octahedral x, y of tangentX, then
+                    0xFF when tangent.w >= 0 else 0x00, then padding
     color    u8[4]  only when has_vertex_colors: RGBA8
     uv0..n   u16[2] num_tex_coords pairs
 
 Voxel record, `voxel_attribute_stride` bytes: identical, except the color field
-is always present (the builder writes white when the source lacked colors).
+is always present (the builder writes white when the source lacked colors --
+`ATreeBuilder.cpp:51-54`, `Encode/AssemblyTreeEncode.cpp:760-767`).
 
     mesh_stride  = 4 + 4*has_tangents + 4*has_vertex_colors + 4*num_tex_coords
     voxel_stride = 4 + 4*has_tangents + 4                  + 4*num_tex_coords
 
-Octahedral decoding mirrors `octahedronDecode`:
+Measured on the shipped assets: `num_tex_coords` 1 with neither tangents nor
+vertex colors gives mesh stride 8 and voxel stride 12, and both streams are the
+product of that stride and the element count.
+
+Octahedral decoding mirrors `octahedronDecode` (`AssemblyTreeResources.cpp:196-209`,
+`AssemblyTreeDefinitions.h:24`):
 
     fx = x * (2 / (2^bits - 1)) - 1
     fy = y * (2 / (2^bits - 1)) - 1
@@ -232,11 +425,50 @@ Octahedral decoding mirrors `octahedronDecode`:
     n  = normalize(fx, fy, fz)
 
 `(0, 0)` decodes to -Z and the grid center decodes to +Z, which is what the
-builder's encoder produces for an axis aligned normal.
+builder's encoder produces for an axis aligned normal; a zero-length input normal
+is written as `(0, 0)` explicitly (`Encode/AssemblyTreeEncode.cpp:499-506`).
 
-Colors normalize by 255. The alpha channel of a voxel color carries the NDF
-anisotropy or the coverage, not opacity, so the viewer's own opacity comes from
+Colors normalize by 255 (`AssemblyTreeDefinitions.h:27-30`,
+`Encode/AssemblyTreeEncode.cpp:138-144`). The alpha channel of a voxel color
+carries the NDF anisotropy, not opacity, so the viewer's own opacity comes from
 the material editor instead.
+
+### 5.0 Which voxel color channel carries what
+
+Version 4 added one sentence to the voxel stream's documentation, and it changes
+what a reader may assume about a byte it used to ignore. `AssemblyTreeResources.h`
+describes the voxel record as "RGBA8 color (A is the NDF anisotropy, B the
+coverage when opacity is on)" (`:218-221`), and `AssemblyTreeDefinitions.h:27-29`
+says the alpha channel "carries the NDF anisotropy (or the coverage when opacity
+voxels are enabled)". The two statements do not agree: one puts the coverage in
+`b`, the other in `a`.
+
+What the sources actually do is narrower than both. The builder writes the color
+channel from the interpolated mesh color (`Encode/AssemblyTreeEncode.cpp:760-763`)
+and then overwrites only `color.a` when `voxel_ndf` is on
+(`Representation.cpp:489-497`). The coverage it computes from the ray samples
+(`Representation.cpp:363`) is used to thin the voxel set when `voxel_opacity` is
+*off* (`:385-412`) and never reaches a vertex attribute anywhere in the encode
+step. So no checked-in code path puts a coverage number into `color.b`.
+
+All four shipped assets have `voxel_opacity` 0, and `color.b` is 255 for every
+voxel sampled in them (the whole first cluster of A and D, and the first
+800000/800000/597029/288735 voxels of A/B/C/D respectively), which is what the
+white default produces when the source mesh has no vertex colors.
+
+Consequences for the reader, in order of safety:
+
+* `color.a` keeps its documented meaning whenever `voxel_ndf` is 1, and sections
+  5.1 to 5.3 stand on that.
+* With `voxel_opacity` 0, `color.b` is an ordinary color channel. That is the only
+  case the shipped assets and the tests exercise.
+* With `voxel_opacity` 1, `color.b` is *claimed* by the header comment to carry
+  coverage and is not produced by the current builder. A reader must not build a
+  rule on it yet. Appendix C asks the lead whether the viewer should (a) read `b`
+  as coverage only when `voxel_opacity` is 1, or (b) ignore `b` until the upstream
+  writer exists. The viewer's current `A_DATA_COVERAGE` name (section 5.2) already
+  reads the wrong byte for that setting, which is a second reason to keep this
+  open.
 
 ### 5.1 A voxel normal is an axis, not a direction
 
@@ -244,9 +476,16 @@ the material editor instead.
 each voxel's interpolated mesh normal with the principal axis of that voxel's
 normal distribution function: the area weighted second moment tensor of the
 normals inside the cell, reduced to its most isotropic eigen pair, and the
-leftover axis is what gets stored. See `Builder/Representation.cpp` 563-573
-(`voxelsToVertices`) and `Builder/SGGX.cpp` 141-173 (`fitIsotropic`). An axis has
-no agreed sign, and that changes what a reader may conclude from the bytes.
+leftover axis is what gets stored. See `Builder/Representation.cpp` 489-497 (the
+`voxelNDF` branch of the voxel writing loop) and `Utils/SGGX.h` 128-164
+(`fitIsotropic`), which picks the most nearly equal pair of scales into `alpha.x`,
+the leftover into `alpha.y`, and `alpha.y`'s eigenvector as the center. An axis
+has no agreed sign, and that changes what a reader may conclude from the bytes.
+
+(The version 3 text of this section cited `Builder/Representation.cpp` 563-573
+under the name `voxelsToVertices` and `Builder/SGGX.cpp` 141-173. Neither the
+function name nor the file exists in the current sources; the citations above are
+the version 4 locations of the same two decisions.)
 
 The **sign carries nothing**. An eigenvector is defined only up to sign, so the
 stored direction faces the surface or away from it according to the solver rather
@@ -268,7 +507,8 @@ large scale means they vary along it and a negligible one means they do not.
 `fitIsotropic` averages the most nearly equal of the three scales into `alpha.x`,
 keeps the leftover as `alpha.y` and its eigenvector as the axis, and the builder
 writes `1 - 0.5 * alpha.y / alpha.x` where `alpha.x` exceeds `alpha.y` and
-`0.5 * alpha.x / alpha.y` where it does not.
+`0.5 * alpha.x / alpha.y` where it does not (`Representation.cpp:496`,
+`SGGX.h:140-163`).
 
 * A byte below 0.5 is the leftover scale standing over a negligible pair. The
   cell holds a patch of one normal, the axis is that normal, and only the sign is
@@ -287,16 +527,26 @@ second group is about 0.45 of all voxels, and 0.129 is far under the 0.5 a rando
 direction would average, so those axes lie systematically *in* the surface plane
 rather than at random. A cell whose negligible pair is exactly zero reaches the
 second reading by another road: the ratio the builder compares is `0 / 0`, which
-is not a number and so never beats the running maximum, and the axis handed back
-is whichever eigenvector the solver returned for the degenerate eigenvalue.
-Nothing else in the record recovers a direction within that plane, and this
-viewer does not go looking for one outside it: `ndf_visible_normal()` in
-`render/shaders/common.wgsl` answers with the mean of the half of the ellipsoid
-the eye sees, which is a function of the axis and the byte alone. What that mean
-leaves unexplained is the distribution's own spread inside one cell, and the
-residual a voxel view of the normal channels keeps against a mesh view is a
-measurement of it, not of the rule. See `docs/CONTRACT.md` 10.57 to 10.59 for the
-taper and the transfer this replaced, and 10.66 for the reading that stands.
+is not a number and so never beats the running maximum (`SGGX.h:149-153`), and
+the axis handed back is whichever eigenvector the solver returned for the
+degenerate eigenvalue. Nothing else in the record recovers a direction within that
+plane, and this viewer does not go looking for one outside it:
+`ndf_visible_normal()` in `render/shaders/common.wgsl` answers with the mean of
+the half of the ellipsoid the eye sees, which is a function of the axis and the
+byte alone. What that mean leaves unexplained is the distribution's own spread
+inside one cell, and the residual a voxel view of the normal channels keeps
+against a mesh view is a measurement of it, not of the rule. See `docs/CONTRACT.md`
+10.57 to 10.59 for the taper and the transfer this replaced, and 10.66 for the
+reading that stands.
+
+Those dot-product figures were measured on the version 3 asset A. The v4 assets
+reproduce the *shape* of the byte: sampling the whole first voxel representation
+of asset A gives `color.a` from 1 to 255 with a mean of 110 over 221,829 voxels,
+the last one 92 to 163 with a mean of 129 over 425, and across the first 800,000
+voxels of the stream 0.574 of the bytes sit below the 0.5 switch and 0.426 above
+(it is 0.616/0.384 on C, 0.627/0.373 on D). The re-run of the agreement
+measurement against v4 mesh normals is a verification task, not a format change;
+section 9 marks it "still to be re-run".
 
 ### 5.2 The same byte means two different things in two streams
 
@@ -316,6 +566,11 @@ draw's lane is -- `A_DATA_COVERAGE` when the header's `voxel_ndf` is 0, `A_DATA_
 opacity still applies, because that is the channel the rule points at. See `docs/CONTRACT.md` 10.56
 and 10.63.
 
+Section 5.0 is the reason the coverage name in that list is only half a story in
+version 4: when `voxel_ndf` is 0 the header *also* says something about `color.b`,
+and the ruling above is about `color.a`. Nothing about `voxel_ndf` changed between
+versions, so the ruling stands as written for the byte it measured.
+
 ### 5.3 The anisotropy byte picks which normal a voxel carries
 
 The same byte that section 5.2 refuses as opacity answers a second question: whether the record's axis
@@ -334,8 +589,8 @@ residual whose length as a fraction of the area folded into it -- its coherence 
 byte is high. The stored axis of a degenerate voxel measures 87 to 90 degrees from that residual, which is
 what a direction lying in the plane of a surface whose average normal points elsewhere looks like, but the
 comparison is against noise. What is not noise is the mesh itself, and a leaf node points at it: offset 64
-of the node record gives the mesh cluster the voxels of that node were sampled from, so a reader that has
-both can ask the triangles which way the surface faces. Folded into the hemisphere of the nearest
+of the node record gives the mesh representation the voxels of that node were sampled from, so a reader
+that has both can ask the triangles which way the surface faces. Folded into the hemisphere of the nearest
 triangle, so the two faces of a leaf cannot cancel, that answer reaches 0.88 to 0.92 of the voxels of the
 shipped leaf and sits 10.8 degrees from the surface they lie in, against 22 for a plane fitted through the
 voxel neighbourhood at 0.24 coverage, 52 for a box face and 90 for the stored axis.
@@ -343,8 +598,8 @@ voxel neighbourhood at 0.24 coverage, 52 for a box face and 90 for the stored ax
 That second source is reachable, and a reader may use it. This viewer no longer does. A direction read
 off the mesh and written into the voxel draw makes the voxel channel's agreement with the mesh a
 restatement of the mesh's own answer, and it stops being a voxel view of the tree on any frame that did
-not load that cluster -- a distant leaf, a mesh the asset does not ship, a session under a memory budget.
-The facts above stand as a description of what the record leaves on the table, and
+not load that representation -- a distant leaf, a mesh the asset does not ship, a session under a memory
+budget. The facts above stand as a description of what the record leaves on the table, and
 `docs/CONTRACT.md` 10.66 records the withdrawal of the transfer that used them; `render/voxel.surface_planes`
 is gone with it.
 
@@ -357,59 +612,122 @@ eye rather than trusting the byte's. `docs/CONTRACT.md` 10.62 measured the two f
 10.61 the boundary an earlier trust lane was tested on, 10.59 the transfer it was tested with, 10.58 the
 plane rule that preceded it and 10.57 the box face rule before that.
 
-## 6. Spaces: part versus assembly
+Every number in this section is a version 3 asset measurement. Node offset 64 is
+the same field in version 4 and the NDF branch is the same code, so nothing here
+is *invalidated*; what is unverified is whether the v4 rebake moved the
+distributions. Section 9 lists the re-runs.
 
-This is the rule the renderer must never get wrong:
+## 6. Spaces: what a representation lives in
 
-* A **mesh cluster** is a whole part in part space. Draw it with the leaf's
+This is the rule the renderer must never get wrong, and version 4 did not change
+it (`AssemblyTreeResources.h:69-79`):
+
+* A **mesh representation** is a whole source mesh in its own space. Draw it with
+  the leaf's instance transform.
+* A **voxel representation referenced by a leaf node** is one of that same
+  mesh's LOD levels, so it is in the same space as the mesh and takes the same
   instance transform.
-* A **voxel cluster referenced by a leaf node** is one of the part's own LOD
-  levels, so it is part space as well and takes the same instance transform.
-* A **voxel cluster referenced by an internal node** is a BVH proxy that the
-  builder already merged in assembly space. Its transform is the identity;
+* A **voxel representation referenced by an internal node** is a BVH proxy that
+  the builder already merged in assembly space. Its transform is the identity;
   applying the instance matrix to it would double transform it.
+
+The shipped data shows the split directly. In asset A, 1181 leaves reference 76
+distinct voxel representations and 7 mesh representations, and every one of those
+76 is shared by more than one leaf -- up to 260 leaves at once -- with the leaves
+that share one carrying different instance transforms. A row that several
+differently placed leaves draw cannot be assembly space. The 1180 internal nodes
+reference 1180 distinct voxel representations, exactly one each, with no overlap
+with the leaf side; those are pre-merged assembly space proxies (and the builder
+says every internal node has two children and one level of its own,
+`Encode/AssemblyTreeEncode.cpp:339`). Assets B, C and D give the same picture:
+mesh rows are shared, internal rows have a single owner.
 
 `AtreeResource.cluster_space(cluster)` returns `"part"` or `"assembly"` and
 `AtreeResource.transformed_positions(node, cluster)` applies the rule for the
-caller. Node bounds, LOD spheres and `mesh_bounds_*` in the header are all
+caller. Both names carry retired vocabulary; the rule they implement does not
+depend on it. Node bounds, LOD spheres and `mesh_bounds_*` in the header are all
 assembly space.
 
-A mesh cluster is shared by every instance of its part, so several leaf nodes
-reference one cluster. `instance_of_cluster` and `part_of_mesh_cluster` report
-the lowest numbered owning leaf, purely so the answer is stable across loads.
+The mesh representation is shared by every leaf that places its source mesh, so
+several leaf nodes reference one row. `instance_of_cluster` and
+`part_of_mesh_cluster` reported the lowest numbered owning leaf, purely so the
+answer is stable across loads. **In version 4 there is no `part_index` to return,
+so `part_of_mesh_cluster` has nothing behind it**: the identity that used to be a
+number in the file is now the group of rows a leaf points at, and the only honest
+owner query is over the nodes. `docs/NAMING.md` fixes the replacement signatures;
+whatever they are, the derived facts the reader can offer are these, and all of
+them are measurable on the shipped assets:
+
+* the owning leaf set of a row, ordered, from the node records (the union of the
+  `voxel_index_offset` ranges and the leaf `mesh_cluster_index` values);
+* for a leaf, its instance, its mesh row, and its ordered voxel range -- the
+  triple that replaces a part index;
+* the grouping of leaves that share a mesh row and a voxel range, which is what
+  the retired `part_of_mesh_cluster` was really reporting.
 
 ## 7. Versions and rejection rules
 
 `container_version` describes the header and the array table, `format_version`
 describes the decoded content. They change independently. The reader accepts
-exactly container version 2 and format version 3 and raises
-`AtreeFormatError` naming the numbers otherwise, because anything else would
-produce plausible looking garbage.
+exactly container version 2 and format version 4 and raises `AtreeFormatError`
+naming both the number it read and the number it wanted, because anything else
+would produce plausible looking garbage.
 
-Other conditions that are rejected rather than guessed:
+The order of the gates matters, because the first 32 bytes of a v3 and a v4 file
+are laid out the same (section 2.1): a version 3 asset passes the magic test and
+the container test, so `format_version` at offset 8 is the gate that rejects it.
+Measured on the four files under `assets/yoshino_cherry_01/2026.6.5`: magic
+`ATRE`, `container_version` 2, `format_version` 3 -- the reader must stop there
+and say "format 3" rather than continue into a header whose offset 32 is a build
+string.
 
-* fewer than 240 bytes on disk,
-* a magic other than `ATRE`,
-* `num_tex_coords` outside 0..4,
-* `num_materials` larger than the material name blob,
-* a payload shorter than `payload_size`,
+Other conditions that are rejected rather than guessed. Each is still reachable on
+a v4 file; the builder's own checks are cited where they exist:
+
+* fewer than 168 bytes on disk (`AssemblyTreeResources.cpp:312`),
+* a magic other than `ATRE` (`:314`),
+* `num_tex_coords` outside 0..4 -- the writer clamps the request to `MaxUVs` 4
+  (`ATreeBuilder.cpp:29`), and the decode info only has four slots,
+* `num_materials` larger than the material name blob (`:163`),
+* a payload shorter than `payload_size` (`:359`),
+* payload bytes left after the twelve arrays have been read (`:401`). The builder
+  refuses them; the viewer slices `data[:payload_size]` and never looks past it, so
+  this one is a **waiting on code** item rather than a rule the reader enforces --
+  see the trailing-bytes row of section 9,
 * an LZ4 stream that fails to decode,
+* a `payload_size` that disagrees with the array table (`:333-339`),
 * a brick mask whose popcount disagrees with `num_voxels`,
-* a cluster whose first brick `vertex_offset` disagrees with
+* a representation whose first brick `vertex_offset` disagrees with
   `voxel_attribute_offset`,
-* non monotonic or out of range brick vertex offsets,
-* material ranges that do not tile the cluster's elements,
+* non monotonic or out of range brick vertex offsets, and a brick with an empty
+  mask -- the builder refuses one (`Encode/AssemblyTreeEncode.cpp:445`),
+* a brick origin outside the 19 bit lane, which the builder refuses at write time
+  and a reader must not silently sign extend (`:470-478`),
+* material ranges that do not tile the representation's elements, and a material
+  index at or above `MaxMaterials` 64 (`AssemblyTreeDefinitions.h:54-57`,
+  `Encode/AssemblyTreeEncode.cpp:188`),
 * `normal_bits` other than the 8 the attribute record stores, because a wider
   octahedral code would be read out of a two byte lane and come back as a
   plausible looking direction,
-* a voxel cluster whose `lod_error` is not a positive number, because that field
-  is the voxel edge: it scales the box extent, the cluster bounds and the LOD
-  rank, so a zero or a negative value is not a fine level but no size at all,
-* a node whose voxel range runs outside the voxel cluster index array, and an
-  empty index array that some node still claims a range from. Both are reported
-  rather than clipped, since a clipped range would print the node's
-  representation list as though the asset held only the levels that survived.
-* a cluster that no node references, since then no transform rule applies.
+* `uv_bits` other than the 16 the attribute record stores, for the same reason in
+  the other direction,
+* a voxel representation whose `lod_error` is not a positive number, because that
+  field is the voxel edge: it scales the box extent, the representation bounds and
+  the LOD rank, so a zero or a negative value is not a fine level but no size at
+  all,
+* a node whose voxel range runs outside the voxel index array, and an empty index
+  array that some node still claims a range from. Both are reported rather than
+  clipped, since a clipped range would print the node's representation list as
+  though the asset held only the levels that survived.
+* a representation that no node references, since then no transform rule applies
+  -- the builder refuses the mirror-image case, a representation no node owns
+  (`Encode/AssemblyTreeEncode.cpp:600`).
+
+Version 3's list also carried nothing about `builder_version` or
+`max_cluster_bricks`, because those were fields rather than rules; both simply
+disappear with the header (section 2.1). Two more v3-era sentences went out with
+them: the tail pad at offset 236 that had to be zero, and the budget that
+`max_cluster_bricks` recorded.
 
 The size disagreements name the unit, because both sides of the comparison are a
 byte count and a bare integer reads like an element count:
@@ -426,13 +744,15 @@ Every message is forced onto a single line of printable ASCII by
 envelope.
 
 The list above is enforced twice, by design. `cli/_fallback.py` is the header and
-payload reader a `--fallback-reader` session uses when the core import is unavailable,
-and it restates these conditions with the same numbers spelled out -- `normal_bits` 8,
-`uv_bits` 16, `num_tex_coords` 0..4, a positive `lod_error`, a strictly increasing
-`vertex_offset` with no brick of zero voxels -- rather than accepting a field and
-masking it down. A mirror that rejected less than the reader it mirrors would answer a
-query about a file the product calls corrupt, so the two are checked against each other
-by `tests/test_core_format.py` on the same fixture.
+payload reader a `--fallback-reader` session uses when the core import is
+unavailable, and it restates these conditions with the same numbers spelled out --
+`normal_bits` 8, `uv_bits` 16, `num_tex_coords` 0..4, a positive `lod_error`, a
+strictly increasing `vertex_offset` with no brick of zero voxels -- rather than
+accepting a field and masking it down. A mirror that rejected less than the reader
+it mirrors would answer a query about a file the product calls corrupt, so the two
+are checked against each other by `tests/test_core_format.py` on the same fixture.
+Both sides now have 168-byte and 52-byte constants in them, and the fixture that
+checks them has to be a v4 fixture (section 9, tests row).
 
 ## 8. What the reader guarantees
 
@@ -444,55 +764,112 @@ and the UI and CLI are expected to consume them instead of re-deriving them.
 `AtreeResource.representations(node)` returns `RepresentationId` records in the
 order the container stores them, and that order is meaningful:
 
-* voxel levels come first, strictly coarse to fine, that is in descending
-  `lod_error`, so the finest level is last. The stable sort in the reader keeps
-  the stored sequence, and the shipped assets and every synthetic tree built by
-  `tests/fixtures/synth_atree.py` agree with it.
+* voxel levels come first, in stored order, which version 4 defines as **fine to
+  coarse: entry 0 is LOD0, the finest level** (`AssemblyTreeResources.h:65`,
+  `ATreeBuilder.h:25`, `Encode/AssemblyTreeEncode.cpp:305`, `:582`). Version 3
+  stored the same range coarse to fine, so everything that read the ends of the
+  range reads the opposite end now.
+* the stored order is **non-decreasing in `lod_error`, not strictly so**.
+  Measured on the shipped assets: asset A has 1181 nodes with a range of more
+  than one level, 765 strictly increasing and 416 with at least one equal
+  neighbour (typically the two coarsest levels, e.g. `... 0.005820, 0.008521,
+  0.008521`), and none decreasing anywhere; B, C and D give 469/318, 354/264 and
+  119/27 in the same shape. Two levels can therefore share an error, so a rank
+  that a reader wants to print comes from the stored position, and the position
+  cannot be recovered by sorting on the error alone.
 * a leaf that owns a mesh gets that mesh appended after all of its voxel levels.
-  A mesh is exact, so it is the finest representation there is.
-* `lod_error` is the cluster's own value for a voxel and `0.0` for a mesh.
+  The mesh is not in the node's voxel range at all -- `PackedNode:64` names it and
+  the range is filled from the node's voxel levels only
+  (`Encode/AssemblyTreeEncode.cpp:670`, `:672-675`) -- so "appended" is a property
+  of the reader's list, not of the bytes. A mesh is exact, so it is the finest
+  representation there is -- and under the new order that puts it *after* the
+  coarsest voxel level rather than after the finest one, which is why the rule has
+  to be stated as "mesh last" and not derived from the errors. Measured: every leaf
+  of all four assets owns a mesh row (1181 / 787 / 618 / 146), so the meshless leaf
+  case below is defensive rather than exercised.
+* `lod_error` is the row's own value for a voxel and `0.0` for a mesh.
+
+The viewer side of this is **not yet correct on the v4 branch**:
+`HierarchyIndex.representations` still sorts by descending `lod_error`
+(`atreeviewer/core/model.py` 465-500) and `default_representation` still takes
+`reps[0]` for an internal node and `reps[-1]` for a meshless leaf
+(`atreeviewer/core/resource.py` 329-348, `model.py` 906-935). Under stored
+fine-to-coarse order the meshless-leaf answer is `reps[0]`. Section 9 marks these
+"waiting on code"; `docs/order_impact.md` is the impact analysis and the lead's
+ruling picks the wording.
 
 `AtreeResource.default_representation(node)` is the single answer to "what does
-this node show first": the coarsest voxel level for an internal node, the mesh
-for a leaf that owns one, otherwise the finest voxel level, and `None` only when
-the node has no geometry at all. The labels a UI shows for the pick list are the
-`label` field of those records, `"node %d voxel LOD %d (%.4f)"` with the rank in
-the coarse to fine order, or the mesh label with its triangle count.
+this node show first", stated in a way that does not depend on which end of an
+array is which: **the mesh for a leaf that owns one, otherwise the level with the
+smallest `lod_error`, and `None` only when the node has no geometry at all**.
+Version 4 makes that concrete rather than defensive: every internal node carries
+exactly one voxel level (measured: 1180 of 1180 in A, 786 of 786 in B, 617 of 617
+in C, 145 of 145 in D), so "coarsest proxy" and "the only proxy" are the same
+answer, and a leaf without a mesh shows LOD0, which is the first stored entry.
+
+The labels a UI shows for the pick list are the `label` field of those records,
+`"node %d voxel LOD %d (%.4f)"`, and the number in it is now the rank from the
+fine end: LOD0 is the level with the smallest error. `docs/order_impact.md`
+enumerates the places that print or compute from that rank.
 
 ### 8.2 JSON safe summaries
 
 `AtreeResource.node_summary(node)` and `AtreeResource.cluster_summary(rep)`
 return plain, JSON safe, pure ASCII dictionaries whose key names are stable
-contract. `cluster_summary` accepts a `RepresentationId` or a bare cluster index.
+contract. `cluster_summary` accepts a `RepresentationId` or a bare row index.
 `representation_dict(rep)` is the shared serialisation of one representation and
 is what `node_summary["default_representation"]` holds, so the two never drift.
 
-`node_summary` keys: `node`, `leaf`, `child0`, `child1`, `instance`, `part`,
-`mesh_cluster`, `voxel_clusters`, `voxel_levels`, `mip_level`, `lod_error`,
-`parent_lod_error`, `bounds`, `lod_sphere`, `representations`,
-`representation_labels`, `default_representation`, `space`. `representations` is
-a count; the pickable labels are the separate list. Absent indices are `None`,
-never a sentinel number.
-
+The key sets are unchanged as a contract between the reader and the UI/CLI; what
+changes under version 4 is which of them the file can still answer, and several
+of them are named with retired vocabulary. `node_summary` keys: `node`, `leaf`,
+`child0`, `child1`, `instance`, `part`, `mesh_cluster`, `voxel_clusters`,
+`voxel_levels`, `mip_level`, `lod_error`, `parent_lod_error`, `bounds`,
+`lod_sphere`, `representations`, `representation_labels`,
+`default_representation`, `space`. `representations` is a count; the pickable
+labels are the separate list. Absent indices are `None`, never a sentinel number.
 `cluster_summary` keys: `cluster`, `node`, `label`, `kind`, `space`, `lod_error`,
-`vertices`, `triangles`, `indices`, `voxels`, `bricks`, `attribute_stride`,
-`owner_node`, `owner_instance`, `materials`, `material_names`, `has_tangents`,
-`has_vertex_colors`, `has_colors`, `num_tex_coords`, `uv_scale`, `uv_bias`.
-`has_tangents`, `has_vertex_colors` and `num_tex_coords` are the header answers
-that the decoded `Geometry` obeys; `has_colors` is the per kind answer, since a
-voxel cluster always carries a color slot.
+`vertices`, `triangles`, `indices`, `voxels`, `bricks`, `elements`,
+`attribute_stride`, `owner_node`, `owner_instance`, `materials`,
+`material_runs`, `material_names`, `has_tangents`, `has_vertex_colors`,
+`has_colors`, `num_tex_coords`, `uv_scale`, `uv_bias`. (`elements` and
+`material_runs` were missing from the previous revision of this document; the
+reader gained them in commit `c0e5159`, which cross-checks both against the
+`material_ranges` rows the representation owns -- see `AtreeResource.cluster_summary`
+and `tests/test_material_columns.py`.)
 
-### 8.3 Brick arrays on a decoded voxel cluster
+Reading that list against version 4:
 
-`Geometry` carries `brick_counts` (`int32`, one entry per brick of the cluster,
-summing to `vertex_count`) and `voxel_brick_index` (`int64`, one entry per voxel,
-giving the index of the brick that owns it). Both are empty for a mesh cluster.
-They are the inverse of each other, so
+* `part` cannot be produced any more. The instance record no longer stores a part
+  index (section 4), so the value the key carried is gone from the file. It is
+  retired with the term, not re-derived; `docs/NAMING.md` says what replaces it.
+* `parent_lod_error` is unchanged in value: it has always carried the parent's
+  *finest* error (section 4, PackedNode offset 44), which is what the builder
+  renamed to `parentMinError`. What version 4 changes is the sentence a reader
+  writes around it -- the finest of the parent's *representations*, a set that now
+  includes the mesh row and is stored fine to coarse. Any text that calls it "the
+  parent's coarsest threshold" was wrong before and is wrong now.
+* `voxel_levels` is a count of representations, and its order is now fine to
+  coarse (section 8.1).
+* `has_tangents`, `has_vertex_colors` and `num_tex_coords` are the header answers
+  that the decoded `Geometry` obeys; `has_colors` is the per kind answer, since a
+  voxel representation always carries a color slot. Unchanged in v4, and the
+  formulas in section 5 are why.
+* `uv_scale` / `uv_bias` come from the decode info named by
+  `decode_info_index`, which the current writer sets to the row's own index
+  (section 4). A reader follows the field; it does not assume it.
+
+### 8.3 Brick arrays on a decoded voxel representation
+
+`Geometry` carries `brick_counts` (`int32`, one entry per brick of the
+representation, summing to `vertex_count`) and `voxel_brick_index` (`int64`, one
+entry per voxel, giving the index of the brick that owns it). Both are empty for a
+mesh representation. They are the inverse of each other, so
 
     np.repeat(np.arange(len(brick_counts)), brick_counts) == voxel_brick_index
 
-holds for every voxel cluster, and an occupancy mask that decodes to all 64 bits
-set is the only way a brick reaches `brick_counts == 64`.
+holds for every voxel representation, and an occupancy mask that decodes to all 64
+bits set is the only way a brick reaches `brick_counts == 64`.
 
 Two more columns come out of the same pass, and they describe the range a brick
 occupies rather than the 4x4x4 block it is packed into. `brick_origin` (`int32`,
@@ -503,8 +880,8 @@ occupies rather than the 4x4x4 block it is packed into. `brick_origin` (`int32`,
 
 per axis. `block_max` is stored as two bits plus one, so each component is
 `1..4`; a decoded zero is refused by `render/voxel._brick_rows` rather than
-widened to a guess, and a cluster that carries voxels but no brick rows is refused
-the same way instead of being drawn with an invented `4x4x4`.
+widened to a guess, and a representation that carries voxels but no brick rows is
+refused the same way instead of being drawn with an invented `4x4x4`.
 
 For the grid offset of a voxel owned by brick `b`, recoverable without a float
 tolerance as `np.rint(position / lod_error - 0.5) - brick_origin[b]`, the shipped
@@ -512,18 +889,26 @@ assets obey the tighter identity
 
     brick_extent[b] == max(offset) + 1   (per axis)
 
-on every brick: the builder writes the range the mask implies, so a brick starts at
-its lowest occupied cell and stops one past its highest. Ruling 10.67 counted this
-on 334,694 bricks of two assets and found no exception, but it is a measurement and
-not a reader guarantee -- a file whose `block_max` overshoots its mask still decodes,
-and the renderer draws the stored range as stored.
+on every brick: the builder writes the range the mask implies, so a brick starts
+at its lowest occupied cell and stops one past its highest. Ruling 10.67 counted
+this on 334,694 bricks of two version 3 assets and found no exception. The v4
+sources make that tighter than a measurement, not looser: `blockBounds` derives the
+extent from the mask with leading and trailing zero counts
+(`Encode/AssemblyTreeEncode.cpp:443-458`, applied at `:482` and packed at `:488`),
+and `voxelsToBricks` sets the origin to the lowest occupied cell of the material's
+share of the block (`Representation.cpp:593`). It is still not a *reader*
+guarantee: a file whose `block_max` overshoots its mask decodes, and the renderer
+draws the stored range as stored.
 
 Emptiness *inside* a range is normal. The mean brick box of asset D holds 28 cells
-for 5.7 occupied ones and no brick of either asset is fully packed, so the brick
-picture paints solid where the voxel picture paints a sparse few. Two bricks'
-ranges can also interlock, because origins need not sit on a lattice the extents
-respect (8% of D's origins are multiples of 4); the boxes then overlap in cells
-neither brick occupies.
+for 5.7 occupied ones and no brick of either asset is fully packed -- re-checked on
+the v4 assets, where no brick of A or D has an all-64 mask and none has an empty
+one -- so the brick picture paints solid where the voxel picture paints a sparse
+few. Two bricks' ranges can also interlock, because origins need not sit on a
+lattice the extents respect (8% of D's origins are multiples of 4); the boxes then
+overlap in cells neither brick occupies. Note that a 4x4x4 block split across two
+materials becomes two brick rows (`Representation.cpp:546-565`), so "brick" is a
+material-homogeneous run inside a block, not the block itself.
 
 ### 8.4 Double sided materials
 
@@ -534,3 +919,141 @@ on the way in, `None` meaning "nothing was said", and every parameter set that
 leaves a `MaterialTable` holds a real bool. An explicit bool, from the material
 editor or a preset, is never overwritten. Readers take
 `MaterialTable.double_sided(index)` and do not look at the name.
+
+Unchanged by version 4. The shipped assets' names still carry the hint:
+`.../Materials/TwoSided_Material` and `.../Materials/Tileable_Material`.
+
+## 9. Section status against version 4
+
+Legend. **holds** -- the bytes and the builder code still say this, and it was
+re-checked on the v4 assets or sources in this pass. **corrected** -- the old text
+was v3-specific and is rewritten here. **waiting on code** -- the format is
+settled, the viewer has not caught up, so the sentence describes the target and
+not the current `atreeviewer`. **open** -- needs a decision or upstream
+confirmation.
+
+| Section | Status | What moved |
+| --- | --- | --- |
+| 1 file layout | corrected | header 240 -> 168; compression and the twelve-array payload hold |
+| 2 header table | corrected | rebuilt at the v4 offsets, cited field by field to `AssemblyTreeResources.cpp:76-108` |
+| 2.1 removed fields | corrected | `builder_version`, `max_cluster_bricks`, tail pad |
+| 2.2 over-reading | holds | `num_rays`, `normal_precision` and the two spheres are settings/derived, cited to sources and measured |
+| 3 array table | corrected | instance 56 -> 52, other sizes hold; fill order restated with the fine-to-coarse clause |
+| 4 PackedInstance | corrected | `part_index` gone, 52 bytes, `max_scale` formula pinned by measurement |
+| 4 PackedNode | corrected | offsets and sizes hold; only the `:68`/`:72` storage order moved, `:44` is a builder rename |
+| 4 PackedCluster | holds | 64 bytes, flags discriminator, tile identities and the decode-info identity measured |
+| 4 PackedMaterialRange | holds | 12 bytes, tiling measured |
+| 4 PackedDecodeInfo | holds | GL row origin, contract 10.50 unchanged |
+| 4 PackedBrick | holds | bit layout measured on v4 bricks; 19-bit refusal cited |
+| 5 attribute streams | holds | record layout and both stride formulas measured (8 and 12 on the shipped assets) |
+| 5.0 coverage byte | **open** | the two header comments disagree, and no writer produces `color.b` coverage; see appendix C |
+| 5.1 axis, not direction | holds, citations corrected | the NDF branch moved to `Representation.cpp:489-497` and `SGGX.h:128-164`; the dot-product figures are v3 measurements, byte distribution re-checked on v4 |
+| 5.2 two meanings | holds | about `color.a`, which did not move; a pointer to 5.0 was added |
+| 5.3 which normal | holds | offset 64 is the same field; every number is a v3 measurement pending a re-run |
+| 6 spaces | corrected | rule holds and is now evidenced; the ownership paragraph rewritten for a file without a part index |
+| 7 versions | corrected | container 2 plus format 4 only; gate order explained; two v3 sentences dropped, `payload_size`/`uv_bits`/19-bit/empty-mask bullets made explicit |
+| 7 trailing bytes | **waiting on code** | the builder refuses payload past the array table (`AssemblyTreeResources.cpp:401`); both readers slice to `payload_size` and stay silent (`container.py:441`, `cli/_fallback.py:498`) |
+| 8.1 representation order | corrected, **waiting on code** | fine-to-coarse, non-decreasing with ties, mesh appended last; `model.py` and `resource.py` still sort the other way |
+| 8.2 summaries | corrected | `part` is unproducible, the vocabulary in the key list is retired, `elements`/`material_runs` documented at last |
+| 8.3 brick arrays | holds | the tight extent identity is now provable from sources; emptiness and interlock measurements kept |
+| 8.4 double sided | holds | unchanged, names still carry the hint |
+
+Tests and fixtures to rebuild around this document, since none of them is a
+`FORMAT.md` claim any more: `tests/fixtures/synth_atree.py` writes v3 bytes;
+`tests/test_core_format.py` asserts 240, 56, format 3 and `part_index` in several
+places; `tests/test_render_voxel.py` and `tests/test_render_channels.py` cite
+sections 5 and 5.1 by number, which is why those numbers did not move.
+
+## Appendix A. Version 3 to version 4 in one table
+
+| Item | Version 3 | Version 4 | Evidence |
+| --- | --- | --- | --- |
+| `magic` | `ATRE` | `ATRE` | `AssemblyTreeResources.cpp:23` |
+| `container_version` | 2 | 2 | `:28` |
+| `format_version` | 3 | **4** | `AssemblyTreeDefinitions.h:78` |
+| header length | 240 | **168** | `:108` |
+| `builder_version` | char[64] at 32 | **removed** | absent from the current sources |
+| `max_cluster_bricks` | u32 at 116 | **removed** | absent from the current sources |
+| tail pad | 4 bytes at 236 | **removed** | `counts` ends the struct |
+| instance element | 56 | **52** | `AssemblyTreeResources.h:37` |
+| `PackedInstance.part_index` | u32 at 0 | **removed** | `:32-36`, `Encode/AssemblyTreeEncode.cpp:566-578` |
+| node element | 76 | 76 | `:67` |
+| node `:44` name | `parentLODError` | `parentMinError`; the value and the `1e10` sentinel are unchanged | `:58` versus the same line at `b5a40087`, measured |
+| node voxel range order | coarse to fine | **fine to coarse**, LOD0 finest | `:65`, `ATreeBuilder.h:25`, measured |
+| cluster element | 64 | 64 | `:103` |
+| brick element | 20 | 20 | `:138` |
+| voxel color `b` | plain color | documented as coverage when `voxel_opacity` is 1 | `:218-221`, see section 5.0 |
+| array count and order | 12, table order | unchanged | `:40-55`, `:264-275` |
+
+The four shipped v4 assets, measured through the header and the payload
+decompression, with the array table agreeing with `payload_size` in every row:
+
+| Asset | File bytes | `payload_size` | instances | nodes | voxel indices | rows | bricks | voxels |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| A | 66,397,859 | 88,156,944 | 1,181 | 2,361 | 13,549 | 1,263 | 442,037 | 28,589,604 bytes / 12 = 2,382,467 |
+| B | 64,016,143 | 85,016,768 | 787 | 1,573 | 8,803 | 869 | 395,080 | 26,547,816 / 12 = 2,212,318 |
+| C | 11,518,886 | 15,121,656 | 618 | 1,235 | 6,511 | 649 | 105,922 | 7,164,348 / 12 = 597,029 |
+| D | 7,663,326 | 10,138,608 | 146 | 291 | 1,504 | 177 | 51,149 | 3,464,820 / 12 = 288,735 |
+
+## Appendix B. Alignment TODOs for docs/NAMING.md
+
+Every item below is a place where this document describes a viewer-facing name
+that `docs/NAMING.md` is expected to retire or rename. They are listed as
+questions, not decisions; nothing in this file should be read as pre-empting that
+contract.
+
+1. `AtreeResource.cluster_space`, `cluster_summary`, `representation_dict` and the
+   `cluster` key inside it -- the row a representation points at.
+2. `AtreeResource.instance_of_cluster`, `part_of_mesh_cluster`,
+   `node_mesh_cluster`, `node_voxel_clusters`, `cluster_count`,
+   `material_ids_of_cluster`, `_check_cluster`, `is_voxel_cluster` and the
+   `geometry(cluster)` entry point.
+3. Summary keys that name the retired vocabulary: `part`, `mesh_cluster`,
+   `voxel_clusters`, `cluster`, `owner_node`, `owner_instance`, `space`,
+   `kind` values `mesh` / `voxel`.
+4. `RepresentationId.rank` / `.level` and the `label` text `"node %d voxel LOD %d
+   (%.4f)"`, whose number now counts from the fine end.
+5. `CLUSTER_DTYPE`, `CLUSTER_FLAG_VOXEL`, `ARRAY_NAMES` entries
+   (`clusters`, `voxel_cluster_indices`), `KIND_MESH` / `KIND_VOXEL`, and the
+   `parent_lod_error` field name against the builder's `parentMinError`.
+6. The stored-record convention itself: this document keeps calling the on-disk
+   rows `PackedCluster` / `PackedInstance` and the source-mesh concept "part",
+   because those are the builder's words. If `docs/NAMING.md` wants a different
+   phrasing for "the record the builder wrote", this is the paragraph to change.
+
+## Appendix C. Open questions for the lead
+
+1. **Coverage byte.** `AssemblyTreeResources.h:218-221` puts coverage in `color.b`
+   when `voxel_opacity` is on, `AssemblyTreeDefinitions.h:27-29` puts it in the
+   alpha channel, and no code in the builder writes coverage into a color at all
+   (section 5.0). Should the viewer (a) ignore `b` everywhere, (b) read `b` as
+   coverage only when `voxel_opacity` is 1, or (c) refuse such a file as
+   "unrepresentable until upstream writes it"? The shipped assets all have
+   `voxel_opacity` 0, so any of the three is safe today; they differ the moment an
+   opacity bake exists.
+2. **Undefined header bits.** The builder writes `flags` as 0 or 1 and defines no
+   other bit. Should the reader reject a non-zero `flags & ~1`, and the same
+   question for `voxel_materials_mask` bits at or above `num_materials`? Neither
+   is in the current rule list, and the shipped assets exercise neither.
+3. **Trailing file bytes.** `Resources::deserialize` checks that the counts
+   consume the payload (`AssemblyTreeResources.cpp:401`) but never checks the file
+   length past it, so a file with junk after the payload is legal to the builder.
+   Should the viewer refuse it? This is a core/fallback parity question as much as
+   a format one.
+4. **Strictness of the LOD order.** The file promises non-decreasing `lod_error`
+   across a node's range, and 416 of asset A's 1181 multi-level nodes contain an
+   equal pair. Should the reader *reject* a decreasing step, or accept any order
+   and keep `representations()` in stored order without a claim about it? Rejecting
+   is the stronger contract and would make the tie-tolerant sort in
+   `model.py` verifiable; accepting is what the builder's comment literally
+   guarantees.
+5. **`decode_info_index` identity.** Measured to be the row index in all four
+   assets and unconditional in the writer. Should the reader rely on it (and then
+   reject anything else) or keep following the field? The recommendation in
+   section 4 is to follow the field and not to reject.
+6. **Where the reader-side citations live.** This document cites builder files by
+   path and line. Lines move; the sizes are pinned by `static_assert` and the
+   offsets by field order. If the lead wants a stronger anchor, the alternative is
+   to cite only structure names plus assert texts and drop line numbers, at the
+   cost of the "which branch decides this" traceability that rulings 10.57-10.67
+   relied on.
