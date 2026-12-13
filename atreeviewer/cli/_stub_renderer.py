@@ -1,9 +1,11 @@
-"""CPU placeholder renderer used before dev/2's wgpu path exists.
+"""CPU placeholder renderer for sessions that opt out of the wgpu path.
 
 Owner: dev4. The class mirrors the contract section 4 ViewerRenderer surface
 (set_items, set_camera, set_channel, set_materials, render, last_frame_ms,
-resize, dispose) and additionally exposes read_rgba(), which is what
-offscreen.py must return once it lands.
+resize, dispose) and additionally exposes read_rgba(), which is the second name
+``HeadlessController._read_frame`` accepts -- the GPU renderer answers with
+read_pixels(), so this alias is how a placeholder still gets its pixels
+downloaded.
 
 It splats projected vertices instead of rasterizing triangles: the point is not
 visual quality, it is that the whole CLI plumbing (selection, representation
@@ -11,6 +13,12 @@ choice, channel, camera matrices, pixel download, PNG write) runs and produces
 channel dependent pixels that tests can compare. Selecting it is explicit, via
 --stub-renderer or ATREEVIEWER_RENDERER=stub, so a real frame and a placeholder
 are never confused.
+
+It chooses no representation: the controller hands it one item per drawn node
+(``HeadlessController.render_items``), so which LOD a frame shows is the
+controller's and the resource's answer, never this file's. A placeholder frame
+therefore cannot hide a wrong level selection, and it cannot prove a right one
+either -- it only proves the plumbing reached pixels.
 """
 
 from __future__ import annotations
@@ -329,6 +337,12 @@ class StubRenderer(object):
         height, width = frame.shape[0], frame.shape[1]
         flat = np.zeros((height * width, 3), dtype=np.float32)
         flat[:] = frame[:, :, :3].reshape(-1, 3)
+        # Paint order along the scanline, highest raster index first, so when two
+        # 2x2 splats overlap the pixel belonging to the earlier coordinate keeps
+        # that splat's colour and the frame is reproducible. This is the only
+        # argsort in the placeholder and it is not an endpoint read: it orders
+        # screen pixels of one item, never the ``lod_error`` ladder, so the ruling
+        # that an LOD end is named by value does not reach it.
         order = np.argsort(-coords[:, 1] * width - coords[:, 0])
         for dx in (0, 1):
             for dy in (0, 1):

@@ -372,19 +372,14 @@ class ContainerHeader(object):
             int(c) * s for c, s in zip(self.counts, ARRAY_ELEMENT_SIZES)
         )
         if expected != self.payload_size:
-            # Both numbers carry the unit, and both header offsets are named: the two
-            # values are the promised payload size and the byte total the array table
-            # adds up to, and a reader that only sees bare integers cannot tell which
-            # field of the header lied (contract 9.5 asks the wording to name bytes).
+            # Contract 9.1.3 pins this sentence word for word, so nothing may be inserted
+            # between "the array table" and "which needs": the two header offsets that
+            # disagree are evidence, but they belong to ``DOCUMENTED_OFFSETS`` above and to
+            # docs/FORMAT.md 2, not to the message a caller has to match. Both numbers carry
+            # the unit, which is what contract 9.5 asks a size disagreement to name.
             raise AtreeFormatError(
-                "payload_size %d bytes at header offset %d does not match the array "
-                "table at offset %d, which needs %d bytes"
-                % (
-                    self.payload_size,
-                    HEADER_FIELD_OFFSETS["payload_size"],
-                    HEADER_FIELD_OFFSETS["counts"],
-                    expected,
-                )
+                "payload_size %d bytes does not match the array table, which needs "
+                "%d bytes" % (self.payload_size, expected)
             )
 
     def to_dict(self):
@@ -514,11 +509,11 @@ def read_container(path):
 
 def validate_tree(nodes, indices, representation_rows, instances, decode_infos, rep_byte_base=0):
     # type: (np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int) -> None
-    """Refuse a node table that is not one pre-order tree, and a bad LOD step.
+    """Refuse a node table that is not one pre-order tree, and a bad reference.
 
-    Five stages, in this order, and ``cli/_fallback.py::_check_hierarchy`` states the same
-    five with the same texts: a file that breaks two rules has to be reported by the same
-    rule by both readers or their cross check is measuring nothing.
+    Six stages, in this order, and ``cli/_fallback.py::_check_hierarchy`` states the same six
+    with the same texts: a file that breaks two rules has to be reported by the same rule by
+    both readers or their cross check is measuring nothing.
 
     1. child fields against leaf-ness. ``is_leaf`` is ``child0 == K_INVALID_INDEX``, the
        same test ``core.model.HierarchyIndex.leaf_mask`` uses, so a node that clears child0
@@ -539,23 +534,29 @@ def validate_tree(nodes, indices, representation_rows, instances, decode_infos, 
        expected (the shipped assets hold hundreds of ties and no decreasing step), and a
        fall is a span whose rows came from two different orders. The refusal names the byte
        the second value sits at, because "which of these two numbers is wrong" is the
-       question a caller cannot answer from two floats alone.
+       question a caller cannot answer from two floats alone. An entry that names a row past
+       the representation table is skipped here, since there is no row to read an error from;
+       stage 6 refuses that entry, so the skip cannot hide a bad reference.
 
-    5. the reference bounds the open path would otherwise answer lazily, in the oracle's order:
-       a representation naming a decode info row that does not exist (``core/resource.py``
-       states the same rule), then per node an instance id past the instance table and a mesh
-       representation id past the representation table. The last two are the checks production
-       did not have at all: ``core.model.HierarchyIndex`` only reads the owner columns of the
-       leaves it visits, so a row the display layer ignores stayed unreported, and a viewer
-       that stays silent about a contradiction the file itself states cannot be the reader the
-       migration is measured against.
+    5. a representation naming a decode info row that does not exist (``core/resource.py``
+       states the same rule). The oracle runs this scan before it touches a node row, so it
+       speaks before any stage 6 candidate.
 
-    The two rules that stay with ``core.model.HierarchyIndex`` are the voxel span entry bounds
-    and the shared claim, because answering them needs the leaf/internal walk that builds the
-    owner tables, which is the model layer's job; the oracle runs the same walk in
-    :meth:`_check_hierarchy`, and both readers skip an out of range representation id in stage 4
-    rather than read a row that does not exist, so the step rule never reports a value off the
-    wrong bytes.
+    6. the reference bounds and the space claim, merged into the oracle's single node walk. In
+       one row the oracle asks, in order: the instance id, the mesh id, the mesh's claim, then
+       for each entry of the node's voxel span the entry's bound and that entry's claim. Five
+       rules can answer there, and which one a caller hears depends on the row and the slot
+       inside the row, so the stage computes every candidate as a ``(node, slot)`` pair and lets
+       the smallest pair speak. The span entry bounds and the shared claim are the two this
+       reader used to leave to ``core.model.HierarchyIndex``, which answers them lazily while it
+       builds the owner tables; a viewer that stays silent about a contradiction the file itself
+       states cannot be the reader the migration is measured against, and the same is true of a
+       representation the file puts in local space and assembly space at once.
+
+       The last three checks are the places this reader is stricter than the display layer, which
+       only ever reads the owner columns of the leaves it visits, so a row it ignores stayed
+       unreported. ``HierarchyIndex`` keeps its own copies of these sentences because an
+       in-memory tree it is handed by ``tests/v4synth`` never went through this function.
     """
     node_total = int(nodes.shape[0])
     if node_total == 0:
@@ -668,39 +669,136 @@ def validate_tree(nodes, indices, representation_rows, instances, decode_infos, 
             previous_error = value
 
     # -- stage 5: the reference bounds, in the oracle's order ---------------------------
-    # Stages 1 to 4 walk rows because the answer depends on the previous row. This one is a
-    # table scan, so it is the numpy spelling: the first row of each column that lies, then
-    # the smallest node, ties going to the earlier rule exactly as the oracle's per row walk
-    # hands them out.
+    # Stages 1 to 4 walk rows because the answer depends on the previous row. The decode info
+    # rule is a table scan and the oracle runs it before it touches a node, so it speaks first.
     info_count = int(decode_infos.shape[0])
-    info_rows = np.flatnonzero(representation_rows["decode_info_index"] >= info_count)
     instance_total = int(instances.shape[0])
-    instance_rows = np.flatnonzero(
-        (nodes["instance_index"] != marker) & (nodes["instance_index"] >= instance_total)
-    )
-    mesh_rows = np.flatnonzero(
-        (nodes["mesh_representation_index"] != marker) & (nodes["mesh_representation_index"] >= rep_total)
-    )
+    info_rows = np.flatnonzero(representation_rows["decode_info_index"] >= info_count)
     if info_rows.size:
         index = int(info_rows[0])
         raise AtreeFormatError(
             "representation %d references decode info %d, past the decode info count %d"
             % (index, int(representation_rows[index]["decode_info_index"]), info_count)
         )
-    first_instance = int(instance_rows[0]) if instance_rows.size else node_total
-    first_mesh = int(mesh_rows[0]) if mesh_rows.size else node_total
-    if first_instance <= first_mesh and first_instance < node_total:
-        instance = int(nodes["instance_index"][first_instance])
-        raise AtreeFormatError(
+
+    # -- stage 6: everything the oracle's one node walk decides -------------------------
+    # After the decode info scan the oracle walks the node rows once, and inside a row it asks,
+    # in this order: the instance index, the mesh index, the mesh claim, then for each entry of
+    # the node's voxel span the entry bounds and then that entry's claim. Five rules can fire
+    # there, and which one a caller hears depends on the row *and* the slot inside the row, so
+    # each candidate is reduced to a ``(node, slot)`` pair and the smallest pair speaks. Ties go
+    # to the earlier slot, which is how the walk hands them out: a file whose node 3 names a
+    # span entry past the representation count and whose node 7 names a bad instance is reported
+    # by node 3, and the same file with the two rows swapped is reported by node 7.
+    #
+    # The streams below are built in ascending node order, and the span entry stream is the
+    # ragged node ranges flattened once, so the stage stays a table scan rather than a Python
+    # row loop over the tree.
+    leaf = nodes["child0"] == marker
+    instance_all = nodes["instance_index"]
+    mesh_all = nodes["mesh_representation_index"]
+    slots = []  # type: List[Tuple[int, int]]
+    sentences = []  # type: List[str]
+
+    def offer(node: int, slot: int, sentence: str) -> None:
+        slots.append((int(node), int(slot)))
+        sentences.append(sentence)
+
+    instance_rows = np.flatnonzero((instance_all != marker) & (instance_all >= instance_total))
+    if instance_rows.size:
+        first = int(instance_rows[0])
+        offer(
+            first,
+            0,
             "node %d references instance %d, past the instance count %d"
-            % (first_instance, instance, instance_total)
+            % (first, int(instance_all[first]), instance_total),
         )
-    if first_mesh < node_total:
-        mesh = int(nodes["mesh_representation_index"][first_mesh])
-        raise AtreeFormatError(
+
+    mesh_rows = np.flatnonzero((mesh_all != marker) & (mesh_all >= rep_total))
+    if mesh_rows.size:
+        first = int(mesh_rows[0])
+        offer(
+            first,
+            1,
             "node %d references mesh representation %d, past the representation count %d"
-            % (first_mesh, mesh, rep_total)
+            % (first, int(mesh_all[first]), rep_total),
         )
+
+    # Every span entry of every node, tagged with the node it belongs to and its position in
+    # that node's chain. Stage 3 already proved each range lands inside the index array, so the
+    # gather below cannot read past ``indices``; only the row each entry names is still unknown.
+    active = counts > 0
+    span_nodes = np.flatnonzero(active)
+    span_counts = counts[span_nodes]
+    # The run starts are built in int64 on purpose: ``counts`` is an unsigned column, and a
+    # concatenate that mixes it with a Python literal lands on float64, which then cannot index.
+    run_starts = np.concatenate(
+        (np.zeros(1, dtype=np.int64), np.cumsum(span_counts, dtype=np.int64)[:-1])
+    )
+    entry_nodes = np.repeat(span_nodes, span_counts)
+    entry_slots = (
+        np.arange(int(span_counts.sum()), dtype=np.int64) - np.repeat(run_starts, span_counts)
+    ) if span_nodes.size else np.zeros(0, dtype=np.int64)
+    entry_reps = (
+        indices[np.repeat(offsets[span_nodes], span_counts).astype(np.int64) + entry_slots]
+        if entry_nodes.size
+        else np.zeros(0, dtype=np.int64)
+    )
+
+    # An entry naming a row this file does not have cannot be claimed, so the bounds candidates
+    # are taken out of the claim stream: the walk raises on them before it reaches any claim.
+    bad_entries = np.flatnonzero(entry_reps >= rep_total)
+    claimed = np.ones(entry_reps.shape, dtype=bool)
+    if bad_entries.size:
+        first = int(bad_entries[0])
+        offer(
+            int(entry_nodes[first]),
+            3 + 2 * int(entry_slots[first]),
+            "node %d references voxel representation %d, past the representation count %d"
+            % (int(entry_nodes[first]), int(entry_reps[first]), rep_total),
+        )
+        claimed[bad_entries] = False
+    entry_nodes = entry_nodes[claimed]
+    entry_slots = entry_slots[claimed]
+    entry_reps = entry_reps[claimed]
+
+    # Claims: a leaf's mesh row and a leaf's voxel levels are local space, an internal node's
+    # voxel levels are assembly space. A representation reached under both labels has no space,
+    # and the oracle names the representation rather than the node, so the first claim of a
+    # representation fixes its label and the first later claim that disagrees is the answer.
+    mesh_nodes = np.flatnonzero(leaf & (mesh_all != marker) & (mesh_all < rep_total))
+    claim_nodes = np.concatenate((mesh_nodes, entry_nodes))
+    claim_reps = np.concatenate((mesh_all[mesh_nodes], entry_reps))
+    claim_slots = np.concatenate(
+        (np.full(mesh_nodes.shape, 2, dtype=np.int64), 3 + 2 * entry_slots)
+    )
+    claim_labels = np.concatenate(
+        (np.ones(mesh_nodes.shape, dtype=np.int8), np.where(leaf[entry_nodes], 1, 2).astype(np.int8))
+    )
+    if claim_reps.size:
+        order = np.lexsort((claim_slots, claim_nodes))
+        claim_nodes = claim_nodes[order]
+        claim_reps = claim_reps[order]
+        claim_slots = claim_slots[order]
+        claim_labels = claim_labels[order]
+        positions = np.arange(claim_reps.shape[0], dtype=np.int64)
+        first_claim = np.full(rep_total, claim_reps.shape[0], dtype=np.int64)
+        np.minimum.at(first_claim, claim_reps, positions)
+        opened = positions == first_claim[claim_reps]
+        label_of = np.zeros(rep_total, dtype=np.int8)
+        label_of[claim_reps[opened]] = claim_labels[opened]
+        disagree = np.flatnonzero(claim_labels != label_of[claim_reps])
+        if disagree.size:
+            first = int(disagree[0])
+            offer(
+                int(claim_nodes[first]),
+                int(claim_slots[first]),
+                "representation %d is claimed by both a leaf and an internal node, so its "
+                "space is ambiguous" % int(claim_reps[first]),
+            )
+
+    if slots:
+        raise AtreeFormatError(sentences[min(range(len(slots)), key=lambda i: slots[i])])
 
 
 def array_views(payload, header):

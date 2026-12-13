@@ -46,18 +46,50 @@ def is_invalid(index):
     return int(index) == int(K_INVALID_INDEX)
 
 
+def ladder_row_error(rep, position):
+    # type: (object, int) -> Optional[str]
+    """Why one ladder entry is unreadable, or ``None`` when it states both fields.
+
+    The endpoint helpers below read ``is_voxel`` and ``lod_error`` as attributes, because
+    contract 9.1.1 makes ``RepresentationId`` attribute-only and ruling D forbids reading an
+    end off the list. A ``dict`` (the CLI and UI boundary rows), a ``numpy.void`` (a raw
+    structured-array row) or a scalar therefore cannot answer, and the failure used to be
+    the bare ``AttributeError: 'dict' object has no attribute 'is_voxel'``, which named
+    neither the ladder it came from nor the owner that has to normalize it. Checking the two
+    fields here, rather than the concrete type, keeps the door open for a test double that
+    carries the same attributes; nothing else is accepted.
+    """
+    if rep is None:
+        return "entry %d of the ladder is None" % position
+    missing = [name for name in ("is_voxel", "lod_error") if not hasattr(rep, name)]
+    if not missing:
+        return None
+    return (
+        "entry %d of the representation ladder is %s, which states no %s; "
+        "finest_voxel/coarsest_voxel read a RepresentationId by attribute, so the caller "
+        "that holds mappings or raw table rows has to normalize them first "
+        "(atreeviewer/cli/controller.py does it in _ladder_rows)"
+        % (position, type(rep).__name__, " and ".join(missing))
+    )
+
+
 def _voxel_end_by_error(rep_ids, least):
     # type: (object, bool) -> Optional[RepresentationId]
     """One shared scan for both ends, so they cannot drift apart.
 
-    Mesh rows are skipped: their ``lod_error`` is ``0.0`` by definition, which would
-    make every ladder look like it bottomed out on the mesh. ``least`` picks the
-    smallest error, otherwise the greatest. A comparison is strict in both
+    Every entry is checked by :func:`ladder_row_error` before it is read, so a row that is
+    not an attribute-shaped representation is refused by name instead of failing somewhere
+    inside this loop. Mesh rows are skipped: their ``lod_error`` is ``0.0`` by definition,
+    which would make every ladder look like it bottomed out on the mesh. ``least`` picks
+    the smallest error, otherwise the greatest. A comparison is strict in both
     directions, so the *first* member of a tie group is kept, and the callers hand
     in the list in stored order, where the first member is the smallest LOD number.
     """
     picked = None  # type: Optional[RepresentationId]
-    for rep in rep_ids:
+    for position, rep in enumerate(rep_ids):
+        reason = ladder_row_error(rep, position)
+        if reason is not None:
+            raise TypeError(reason)
         if not rep.is_voxel:
             continue
         if picked is None:
@@ -87,7 +119,10 @@ def finest_voxel(rep_ids):
     of asset A repeat their coarsest ``lod_error`` (``docs/FORMAT.md`` 8.1).
 
     The argument is a representation list in the order
-    :meth:`HierarchyIndex.rep_ids` returns it, which is the container's order.
+    :meth:`HierarchyIndex.rep_ids` returns it, which is the container's order, and every
+    entry has to be an attribute-shaped representation: a mapping or a raw table row is
+    refused by :func:`ladder_row_error` as a ``TypeError`` naming the entry, because this
+    function is the value-naming authority, not a place where two row shapes are guessed at.
     """
     return _voxel_end_by_error(rep_ids, least=True)
 

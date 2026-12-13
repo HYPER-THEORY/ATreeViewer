@@ -635,18 +635,73 @@ REPRESENTATION_KEYS = ("node", "representation_index", "kind", "label", "lod_err
                        "is_voxel", "space")
 
 
-#: ``part_index`` column format 3 stored first in every instance record.  This is a *key
-#: name in another owner's reply*, not a space: the space vocabulary lives in
-#: :mod:`atreeviewer.render.geometry` as ``DRAW_SPACE_LANES``, which spells the local
+#: The names a row used to carry for what this seam calls ``representation_index``, and
+#: what each one is called now.  Read off the pre-rename tree (``git show
+#: 4d19774:atreeviewer/ui/facade.py`` keys ``cluster``, ``part``, ``mesh_cluster``,
+#: ``voxel_clusters``, ``chosen_cluster``, ``cluster_space``, and the bundle keys
+#: ``rep_cluster``/``clusters_own``) and the same map NAMING.md 2.B/2.C files as B06-B09,
+#: B27, B28.  A ``None`` value is a key the rename deleted rather than moved: format 4
+#: stores no owner column, so the row has no successor to be read under.
+#:
+#: The point is the refusal, not the map.  :func:`retired_row_keys` is how the boundary
+#: says "this controller answers the old spelling" out loud instead of reading the row as
+#: if the retired key were simply absent, which is the silent ``-1`` this lane used to
+#: produce; accepting the old spelling under the new name would be the alias NAMING.md 5
+#: rule 7 forbids.  The CLI refuses the same names on its own reply door in
+#: :mod:`atreeviewer.cli.protocol`, which is where the wire spelling lives; this table is
+#: the controller-to-UI half of that ruling, so the seam keeps its own copy of its own keys
+#: and neither layer has to know the other's list.
+RETIRED_ROW_KEYS: Dict[str, Optional[str]] = {
+    "cluster": "representation_index",          # B06, B27
+    "cluster_space": "space",                   # A09, the row's own space key
+    "mesh_cluster": "mesh_representation",      # B08
+    "voxel_clusters": "voxel_representations",  # B09
+    "chosen_cluster": "chosen",                 # B20, the node row's picked row
+    "rep_cluster": "rep_index",                 # B28, hierarchy bundle
+    "clusters_own": "reps_own",                 # B28, hierarchy bundle
+    "part": None,                               # B07
+    "parts": None,                              # B14
+}
 
 
+#: Retired *values*, keyed by the field that carries them.  The local token used to name an owner
+#: column, and format 4 has none, so the value moved with the column it described (the round-2
+#: ruling on the space spelling); ``assembly`` never moved, which is why it is absent.  A retired
+#: value decides which transform the renderer applies, so translating it at the seam would be the
+#: alias NAMING.md 5 rule 7 forbids *and* a transform the row never asked for.
+RETIRED_ROW_VALUES: Dict[str, Dict[str, str]] = {
+    "space": {"part": "local"},
+}
 
 
+def retired_row_keys(item: Any) -> List[Tuple[str, Optional[str]]]:
+    """``(retired, current)`` pairs for every retired name one row still carries.
+
+    The order is document order, so the first pair is the key a reader of the reply meets
+    first.  ``current`` is ``None`` for a key that has no successor, which the note below
+    words differently: an absent value can be reported as unstated, a retired name cannot
+    be read at all.
+    """
+    if not isinstance(item, dict):
+        return []
+    return [(key, RETIRED_ROW_KEYS[key]) for key in item if key in RETIRED_ROW_KEYS]
 
 
+def report_retired_row(row: Any, source: str, facade: Any = None) -> None:
+    """Record the boundary defect of a row that still speaks a retired name.
 
-
-
+    One note per retired spelling, deduplicated by :func:`boundary_shape_note`, so a sweep
+    over a whole asset blames the seam once rather than once per node.
+    """
+    for retired, current in retired_row_keys(row):
+        if current is None:
+            boundary_shape_note(
+                "NAMING 2.B: %s carries the retired key '%s', which no v4 reply answers"
+                % (source, retired), facade=facade)
+        else:
+            boundary_shape_note(
+                "NAMING 2.B: %s carries the retired key '%s'; this seam reads '%s' and "
+                "does not fall back" % (source, retired, current), facade=facade)
 
 
 #: Notes about CONTRACT 10.1 boundary violations one session has produced.  The
@@ -793,6 +848,7 @@ def default_representation(facade: Any, node: int) -> Optional[Dict[str, Any]]:
     """
     found = facade_value(facade, ("default_representation",), int(node))
     if isinstance(found, dict):
+        report_retired_row(found, "default_representation(%d)" % int(node), facade=facade)
         return dict(found)
     if found is not None:
         boundary_shape_note(
@@ -804,6 +860,7 @@ def default_representation(facade: Any, node: int) -> Optional[Dict[str, Any]]:
         return None
     for row in dict_rows:
         if row.get("default") or row.get("selected"):
+            report_retired_row(row, "representations(%d)" % int(node), facade=facade)
             return dict(row)
     boundary_shape_note(
         "CONTRACT 9.5: node %d answered no default, so the row stays unbadged"
@@ -967,6 +1024,14 @@ def representation_items(facade: Any, node: int) -> List[Dict[str, Any]]:
         boundary_shape_note(
             "CONTRACT 10.1: representations(%d) returned %d %s rows, not dicts"
             % (int(node), len(rows), type(rows[0]).__name__), facade=facade)
+    for row in out:
+        # A row that still names a field with a retired word is a different defect from a
+        # row that is missing one, and it is the one a stale build produces: report it here
+        # rather than letting the read below answer "absent".  One note per spelling is
+        # enough for a whole asset, so the loop stops at the first offending row.
+        if retired_row_keys(row):
+            report_retired_row(row, "representations(%d)" % int(node), facade=facade)
+            break
     default = default_representation(facade, node)
     if default and not any(_same_representation(row, default) for row in out):
         out.append(default)
@@ -985,10 +1050,24 @@ def missing_representation_keys(item: Any) -> List[str]:
 
 
 def representation_space(item: Any) -> str:
-    """The documented representation space of a representation row, "" when unknown."""
+    """The documented representation space of a representation row, "" when unknown.
+
+    "" answers two different questions and the note lane tells them apart: a row that says nothing
+    about its space is *unstated*, and a row that names a space this build retired is *refused*.
+    The second is not silently translated, because the value decides which transform the renderer
+    applies.
+    """
     if not isinstance(item, dict):
         return ""
-    return str(first_of(item, ("space",), "") or "")
+    value = str(first_of(item, ("space",), "") or "")
+    current = RETIRED_ROW_VALUES.get("space", {}).get(value)
+    if current is not None:
+        boundary_shape_note(
+            "NAMING 2.B: a representation row names the retired space '%s'; this build spells it "
+            "'%s', and this seam reports no space rather than substitute a transform"
+            % (value, current))
+        return ""
+    return value
 
 
 def _same_representation(left: Dict[str, Any], right: Dict[str, Any]) -> bool:
@@ -1315,6 +1394,7 @@ def _swept_default(target: Any, node: int,
     """
     found = facade_value(target, ("default_representation",), int(node))
     if isinstance(found, dict):
+        report_retired_row(found, "default_representation(%d)" % int(node), facade=target)
         return found
     if found is not None:
         boundary_shape_note(
@@ -1322,6 +1402,7 @@ def _swept_default(target: Any, node: int,
             % (int(node), type(found).__name__), facade=target)
     for rep in reps:
         if rep.get("default") or rep.get("selected"):
+            report_retired_row(rep, "the swept representation rows", facade=target)
             return rep
     return None
 
@@ -1350,6 +1431,12 @@ def _bundle_from_rows(facade: Any) -> Dict[str, Any]:
         except Exception:
             infos[node] = {}
     parent_of: Dict[int, int] = {}
+    for node, info in infos.items():
+        # Once per sweep, not once per node: the retired spelling is a property of the
+        # build on the other side of the seam, and naming it once is enough to say so.
+        if retired_row_keys(info):
+            report_retired_row(info, "node_info(%d)" % node, facade=target)
+            break
     for node, info in infos.items():
         for child in _child_ids(info):
             if child in infos:
@@ -2613,11 +2700,18 @@ class FakeController:
             # so the renderer picks the transform instead of guessing one from the node
             # index.  The retired spelling of the local token is gone: the value is now
             # ``local``, which is what ``render.geometry.pack_draw_params`` accepts.
-            space = "local"
+            space = ""
             for row in self.reps.get(node, []):
                 if int(row.get("representation_index", -1)) == representation_index:
                     kind = str(row.get("kind", "mesh"))
-                    space = str(row.get("space") or "local")
+                    # Read through the same helper a caller outside this module uses, and forward
+                    # what it answers with no default behind it: a row that names the retired space
+                    # reports "" and records the note, exactly as ``Controller.render_items`` refuses
+                    # an unrecognised token instead of leaving the identity transform in the item.
+                    # Every row this double builds carries a space (see ``_voxel_reps``), so an empty
+                    # answer here means a caller injected the row or the chosen index has no row.
+                    report_retired_row(row, "render_items(%d)" % node)
+                    space = representation_space(row)
                     break
             out.append({"node": int(node), "representation_index": int(representation_index), "kind": kind,
                         "space": space})

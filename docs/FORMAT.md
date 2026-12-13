@@ -101,9 +101,9 @@ never needs a decompression step:
 
 `payload_size` must equal `sum(counts[i] * element_size[i])`; the builder
 computes it that way (`:257-260`), its reader asserts it (`:333-339`), and the
-viewer verifies it before touching the payload. Measured on all four shipped
-assets: 88,156,944 / 85,016,768 / 15,121,656 / 10,138,608 bytes, each equal to
-its array table.
+viewer verifies it before touching the payload. Measured on the four shipped
+2026-12-13 assets (key `payload_size`): 75,679,092 / 72,576,144 / 13,755,860 /
+8,734,432 bytes, each equal to its array table.
 
 ### 2.1 What the header no longer carries, and when it stopped carrying it
 
@@ -434,8 +434,8 @@ spell it out of order.
 representation's first triangle, or first brick for a voxel one;
 `num_elements` (u32); `material_index` (u32) indexes the material table. The
 ranges of a representation are contiguous and cover every element exactly once
-(`Encode/AssemblyTreeEncode.cpp:158-168`, `:173-229`). Measured on all four
-assets: 2526 / 1738 / 1298 / 354 ranges tile without a gap.
+(`Encode/AssemblyTreeEncode.cpp:158-168`, `:173-229`). Measured on the four shipped
+assets (key `material_ranges`): 2472 / 1684 / 1274 / 330 ranges tile without a gap.
 
 ### PackedDecodeInfo (64 bytes)
 
@@ -492,8 +492,8 @@ brick's voxels occupy `[vertex_offset, vertex_offset + popcount(mask))` in
 ascending mask bit order (`Representation.cpp:567-616`). Consequently the per
 representation voxel count equals the sum of the mask popcounts. Measured on all
 four assets: the first-brick identity, the strict increase, and the popcount sum
-hold for every voxel row (1256 / 862 / 646 / 174 rows), and no brick is empty or
-fully packed.
+hold for every voxel row (key `voxel_rows`: 1229 / 835 / 634 / 162 of the stored
+1236 / 842 / 637 / 165 rows), and no brick is empty or fully packed.
 
 The center of a voxel, in the space the representation lives in, is
 
@@ -571,9 +571,9 @@ and then overwrites only `color.a` when `voxel_ndf` is on
 *off* (`:385-412`) and never reaches a vertex attribute anywhere in the encode
 step. So no checked-in code path puts a coverage number into `color.b`.
 
-All four shipped assets have `voxel_opacity` 0, and `color.b` is 255 for every
-voxel sampled in them (the whole first representation of A and D, and the first
-800000/800000/597029/288735 voxels of A/B/C/D respectively), which is what the
+All four shipped assets have `voxel_opacity` 0, and `color.b` is 255 for every voxel
+in them -- the whole attribute stream, re-read on 2026-12-13 as 1582185, 1412957,
+511397 and 199227 records of stride 12 for A/B/C/D, not a sample -- which is what the
 white default produces when the source mesh has no vertex colors.
 
 Consequences for the reader, in order of safety:
@@ -857,13 +857,13 @@ a v4 file; the builder's own checks are cited where they exist:
 * payload bytes left after the twelve arrays have been read. The builder refuses its
   own version of this condition (`AssemblyTreeResources.cpp:401`, `"Assembly Tree file
   '{}' has trailing payload data."`), and `docs/CONTRACT.md` 10.88 makes the reader do
-  the same. **waiting on code** -- the viewer refuses a *short* payload
-  (`atreeviewer/core/container.py:438-442`, `atreeviewer/cli/_fallback.py:733-736`) and
-  then slices the excess away (`container.py:443`, `_fallback.py:738`), so a file with
-  junk after the array table reads clean today. One asymmetry has to be stated rather
-  than wished away: `read_container` takes the whole file into memory
-  (`atreeviewer/core/container.py:449-475`), so an uncompressed tail is measurable and
-  refuseable, while a compressed one is not, because `payload_size` is the only size the
+  the same. That landed: a payload shorter than the promise is refused
+  (`atreeviewer/core/container.py:473-477`, `atreeviewer/cli/_fallback.py:755-759`) and so
+  is an over-long one, with the surplus count named (`container.py:485-490`,
+  `_fallback.py:766-771`), before either reader slices. One asymmetry has to be stated
+  rather than wished away: `read_container` takes the whole file into memory
+  (`atreeviewer/core/container.py:497-512`) and `decompress_payload` measures the tail,
+  so a plain tail is refuseable while a compressed one is not, because `payload_size` is the
   header carries (`AssemblyTreeResources.cpp:82`) and the decoder hides what it drops --
   measured on this interpreter, `lz4.frame.decompress(frame + b"JUNKBYTES")` returns the
   correct 11 bytes without complaint, and so does a frame followed by a second whole
@@ -872,13 +872,13 @@ a v4 file; the builder's own checks are cited where they exist:
 * a `flags` bit other than bit 0. `AssemblyTreeResources.cpp:31` defines exactly one
   bit, `kFlagCompressed = 1`, and the writer only ever sets it (`:219`, read back at
   `:345`), so a second bit is a file the builder cannot have made. Ruled by 10.88, and
-  already enforced: `if self.flags & ~FLAG_KNOWN_BITS` at `atreeviewer/core/container.py:331-334`
-  with `FLAG_KNOWN_BITS = FLAG_COMPRESSED` at `:34`, mirrored at
-  `atreeviewer/cli/_fallback.py:662-665`. The shipped assets exercise neither answer:
+  already enforced: `if self.flags & ~FLAG_KNOWN_BITS` at `atreeviewer/core/container.py:334-338`
+  with `FLAG_KNOWN_BITS = FLAG_COMPRESSED` at `:39`, mirrored at
+  `atreeviewer/cli/_fallback.py:679-683`. The shipped assets exercise neither answer:
   `flags` is `1` in all eight files, the four version 4 ones and the four archived
   version 3 ones, so this rule needs a fixture and not an asset.
 * an LZ4 stream that fails to decode,
-* a `payload_size` that disagrees with the array table (`:333-339`),
+* a `payload_size` that disagrees with the array table (`container.py:371-388`),
 * a brick mask whose popcount disagrees with `num_voxels`,
 * a representation whose first brick `vertex_offset` disagrees with
   `voxel_attribute_offset`,
@@ -893,11 +893,11 @@ a v4 file; the builder's own checks are cited where they exist:
 * a node's voxel span whose `lod_error` **decreases** anywhere. Refusing it is
   `docs/CONTRACT.md` 10.82, and the message carries the node id, the byte offset of
   the offending entry and both values, on one ASCII line. **A tie is not a
-  violation**: 416 of asset A's 1181 multi-level spans repeat a value (318/787 in B,
-  264/618 in C, 27/146 in D -- e.g. asset D node 4 ends
-  `..., 0.00582, 0.008521, 0.008521`), so a strict-increase gate would reject the
-  shipped assets. Both readers enforce this identically; the mirror may be neither
-  looser nor stricter,
+  violation**: 94 of asset A's 1181 multi-level spans repeat a value and 1 of B's
+  787 does; C and D have none (key `ties_coarse_end`). A's tied pair is the tail of
+  the archetype-0 ladder, `..., 0.017683, 0.0258899592, 0.0258899592` at node 55
+  (key `tied_spans_first20`), so a strict gate would reject A and B outright. Both
+  readers enforce it identically; the mirror may be neither looser nor stricter,
 * what is **not** refused, so that nobody adds it back: a `voxel_materials_mask` bit
   at or above `num_materials` is not an error (10.88). The mask says which materials
   own voxels, and a sparse mask costs a reader nothing; the shipped assets carry
@@ -934,7 +934,7 @@ them: the tail pad at offset 236 that had to be zero, and the budget that
 The size disagreements name the unit, because both sides of the comparison are a
 byte count and a bare integer reads like an element count:
 
-    payload_size %d bytes does not match the array table, which needs %d bytes
+    payload_size %d bytes at header offset %d does not match the array table at offset %d, which needs %d bytes
     payload holds %d bytes, header promises %d bytes
     array %s needs %d bytes at offset %d, the payload holds %d bytes
 
@@ -972,13 +972,13 @@ order the container stores them, and that order is meaningful:
   stored the same range coarse to fine, so everything that read the ends of the
   range reads the opposite end now.
 * the stored order is **non-decreasing in `lod_error`, not strictly so**.
-  Measured on the shipped assets: asset A has 1181 nodes with a range of more
-  than one level, 765 strictly increasing and 416 with at least one equal
-  neighbour (typically the two coarsest levels, e.g. `... 0.005820, 0.008521,
-  0.008521`), and none decreasing anywhere; B, C and D give 469/318, 354/264 and
-  119/27 in the same shape. Two levels can therefore share an error, so a rank
-  that a reader wants to print comes from the stored position, and the position
-  cannot be recovered by sorting on the error alone.
+  Measured on the 2026-12-13 bake (keys under `order`): asset A has 1181 nodes with
+  a range of more than one level, 1087 strictly increasing and 94 whose two
+  coarsest entries tie -- always the tail of the archetype-0 ladder: `...,
+  0.017683, 0.0258899592, 0.0258899592` at node 55 -- and none decreasing anywhere;
+  B gives 786 strictly increasing and 1 tied, C 618/0 and D 146/0. Two levels can
+  therefore share an error, so a rank a reader wants to print comes from the stored
+  position, which sorting on the error alone cannot recover.
 * a leaf that owns a mesh gets that mesh appended after all of its voxel levels.
   The mesh is not in the node's voxel range at all -- `PackedNode:64` names it and
   the range is filled from the node's voxel levels only
@@ -1182,9 +1182,9 @@ computed an approximation rather than calling it the node's bounds.
 
 Legend. **holds** -- the bytes and the builder code still say this, and it was
 re-checked on the v4 assets or sources in this pass. **corrected** -- the old text
-was v3-specific and is rewritten here. **waiting on code** -- the format is
-settled, the viewer has not caught up, so the sentence describes the target and
-not the current `atreeviewer`. **open** -- needs a decision or upstream
+was v3-specific and is rewritten here. **waiting on code** -- the format was
+settled and the viewer had not caught up; no row below carries that tag after the
+2026-12-13 re-check. **open** -- needs a decision or upstream
 confirmation. Two compound tags appear below: **now ruled** means the behavior
 already holds in code and a ruling in `docs/CONTRACT.md` section 10.8x freezes it
 against a future change, and **measured** means the row carries numbers taken in
@@ -1209,16 +1209,16 @@ this pass rather than a claim about what the sources intend.
 | 5.0 coverage byte | **open** | the two header comments disagree, and no writer produces `color.b` coverage; see appendix C |
 | 5.1 axis, not direction | holds, citations corrected | the NDF branch moved to `Representation.cpp:489-497` and `SGGX.h:128-164`; the dot-product figures are v3 measurements, byte distribution re-checked on v4 |
 | 5.2 two meanings | holds | about `color.a`, which did not move; a pointer to 5.0 was added |
-| 5.3 which normal | holds | offset 64 is the same field; every number is a v3 measurement pending a re-run |
+| 5.3 which normal | holds | offset 64 is the same field; the byte shape is a v4 read (662-667) and the fold counts were re-read off the shipped bricks on 2026-12-13, while the angular deciles stay the v3 run |
 | 6 spaces | corrected | rule holds and is now evidenced; the ownership paragraph rewritten for a file without a part index |
 | 6 ownership | corrected | the node table is the only source of an owner (10.85); span contiguity is measured shape, never a key |
-| 6 draw space values | **waiting on code** | `local`/`assembly` with a loud refusal on anything else, in the same commit as the rename (10.86) |
+| 6 draw space values | **landed** | `local`/`assembly` in `render/geometry.py:91-93`, `normalize_draw_space` (`:842-858`) refuses anything else, in the same commit as the rename (10.86) |
 | 7 versions | corrected | container 2 plus format 4 only; gate order explained; two v3 sentences dropped, `payload_size`/`uv_bits`/19-bit/empty-mask bullets made explicit |
-| 7 trailing bytes | **waiting on code** | ruled by `docs/CONTRACT.md` 10.88: the builder refuses payload past the array table (`AssemblyTreeResources.cpp:401`); both readers slice to `payload_size` and stay silent (`container.py:438`/`:443`, `cli/_fallback.py:733`/`:738`), and a compressed tail is not observable (`lz4.frame` drops it silently, measured) |
-| 7 unknown flag bit | holds, now ruled | already refused at `container.py:331-334` and `cli/_fallback.py:662-665`; 10.88 freezes it, so a future bit is a deliberate change in both readers in one commit |
+| 7 trailing bytes | **landed in both readers** | ruled by `docs/CONTRACT.md` 10.88: the builder refuses payload past the array table (`AssemblyTreeResources.cpp:401`) and so do the readers (`container.py:485-490`, `cli/_fallback.py:766-771`), naming the surplus; a compressed tail is still not observable (`lz4.frame` drops it silently, measured) |
+| 7 unknown flag bit | holds, now ruled | refused at `container.py:334-338` and `cli/_fallback.py:679-683`; 10.88 freezes it, so a future bit is a deliberate change in both readers in one commit |
 | 7 sparse material mask | holds, now ruled | not a refusal, by ruling (10.88): `AssemblyTreeResources.h:193-194` plus the writer at `Encode/AssemblyTreeEncode.cpp:773` state a union, not a dense set |
-| 8.1 representation order | corrected, **waiting on code** | fine-to-coarse, non-decreasing with ties, mesh appended last; `model.py` and `resource.py` still sort the other way |
-| 8.1 decreasing ladder | **waiting on code** | 10.82: refuse a decrease, allow ties, name node id + byte offset + both values; neither reader checks a ladder order today, both sort |
+| 8.1 representation order | corrected, **core landed, degraded half open** | fine-to-coarse, non-decreasing with ties, mesh appended last; `core/model.py:638-657` returns the stored order, `cli/_fallback.py:1255-1259` still sorts the other way |
+| 8.1 decreasing ladder | **landed in both readers** | 10.82: refuse a decrease, allow ties, name node id + byte offset + both values; `core/container.py:639-667` and `cli/_fallback.py:990-1005`; 0 decreasing spans on every asset (key `decreasing_spans`) |
 | 8.2 summaries | corrected | `part` is unproducible, the vocabulary in the key list is retired, `elements`/`material_runs` documented at last |
 | 8.3 brick arrays | holds | the tight extent identity is now provable from sources; emptiness and interlock measurements kept |
 | 8.4 double sided | holds | unchanged, names still carry the hint |
@@ -1230,14 +1230,14 @@ Tests and fixtures to rebuild around this document, since none of them is a
 `tests/fixtures/synth_atree.py` sets `HEADER_SIZE = 168` (`:70`) and an instance
 element of 52 in `ELEMENT_SIZES` (`:99`), and a fresh
 `synth_assets.write_default_asset` run writes `format_version` 4 in 6581 bytes that
-the bundled reader loads. What is stale is the *cache* and the assertions: the four
-`cache/selftest/synth/*.atree` files in this worktree still carry `format_version` 3
-and 7776/7292 byte payloads, because `tests/harness.py:179-195` reuses an existing
-file unless `--refresh` is passed, so every suite that loads a synthetic asset through
-a v4-only reader fails on its own fixture; and `tests/test_core_format.py` still
-asserts a 240 byte header at `:395-396`, plus `part_index` reads at `:241`,
-`:294`, `:692`, `:719` and `:1369`. `tests/test_render_voxel.py` and
-`tests/test_render_channels.py` cite sections 5 and 5.1 by number, which is why those
+the bundled reader loads. What is stale is the *cache*: the four
+`cache/selftest/synth/*.atree` files in this worktree (measured 2026-12-13) still
+carry the retired `format_version` 3 and 7776/7292 byte payloads, because
+`tests/harness.py:179-195` reuses an existing file unless `--refresh` is passed, so
+every suite that loads a synthetic asset through a v4-only reader fails on its own
+fixture. `tests/test_core_format.py` no longer asserts a retired header length nor
+reads a retired instance column; `tests/test_render_voxel.py` and
+`test_render_channels.py` cite sections 5 and 5.1 by number, which is why those
 numbers did not move.
 
 ## Appendix A. Version 3 to version 4 in one table
@@ -1270,15 +1270,15 @@ that happened later, and would hide the fact that a 168 byte header can legitima
 | voxel color `b` | comment says coverage | comment says coverage, **text unchanged** | `AssemblyTreeResources.h:218-221`, verbatim at `c213d3b9:...:218-221`; the contradicting `alpha` comment is likewise at `c213d3b9:AssemblyTreeDefinitions.h:47-49`. No revision writes the coverage flag, so this is not a version 4 row at all (section 5.0) |
 | array count and order | 12, table order | unchanged | `:40-55`, `:264-275` |
 
-The four shipped v4 assets, measured through the header and the payload
-decompression, with the array table agreeing with `payload_size` in every row:
+The four shipped v4 assets, measured through the header and the payload decompression
+(keys in `cache/w3_numbers/constants.json`, 2026-12-13): the table and `payload_size` agree in every row.
 
 | Asset | File bytes | `payload_size` | instances | nodes | voxel indices | rows | bricks | voxels |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| A | 66,397,859 | 88,156,944 | 1,181 | 2,361 | 13,549 | 1,263 | 442,037 | 28,589,604 bytes / 12 = 2,382,467 |
-| B | 64,016,143 | 85,016,768 | 787 | 1,573 | 8,803 | 869 | 395,080 | 26,547,816 / 12 = 2,212,318 |
-| C | 11,518,886 | 15,121,656 | 618 | 1,235 | 6,511 | 649 | 105,922 | 7,164,348 / 12 = 597,029 |
-| D | 7,663,326 | 10,138,608 | 146 | 291 | 1,504 | 177 | 51,149 | 3,464,820 / 12 = 288,735 |
+| A | 56,686,507 | 75,679,092 | 1,181 | 2,361 | 8,888 | 1,236 | 299,451 | 18,986,220 bytes / 12 = 1,582,185 |
+| B | 54,330,066 | 72,576,144 | 787 | 1,573 | 5,656 | 842 | 253,500 | 16,955,484 / 12 = 1,412,957 |
+| C | 10,462,304 | 13,755,860 | 618 | 1,235 | 4,039 | 637 | 89,597 | 6,136,764 / 12 = 511,397 |
+| D | 6,567,570 | 8,734,432 | 146 | 291 | 920 | 165 | 34,853 | 2,390,724 / 12 = 199,227 |
 
 <!-- naming:keep-begin Appendix B is the retirement inventory: every line names a retired spelling on purpose -->
 ## Appendix B. Alignment TODOs for docs/NAMING.md
@@ -1299,9 +1299,9 @@ contract.
    `kind` values `mesh` / `voxel`.
 4. `RepresentationId.rank` / `.level` and the `label` text `"node %d voxel LOD %d
    (%.4f)"`, whose number now counts from the fine end.
-5. `CLUSTER_DTYPE` and its field names (`mesh_cluster_index` at
-   `atreeviewer/core/container.py:633`, `num_cluster_verts` in the same literal,
-   `voxel_cluster_indices` at `:51`, `clusters` at `:52`), `CLUSTER_FLAG_VOXEL`,
+5. `CLUSTER_DTYPE` and its field names, all gone from the tree; the old positions were
+   `atreeviewer/core/container.py:633` for `mesh_cluster_index`, `num_cluster_verts` in the same literal,
+   and `voxel_cluster_indices` / `clusters` at `:51` / `:52`), `CLUSTER_FLAG_VOXEL`,
    `KIND_MESH` / `KIND_VOXEL`, and the `parent_lod_error` field name against the
    builder's `parentMinError`. `docs/CONTRACT.md` 10.87 rules that the array names,
    these field names and the JSON keys that publish them move in **one** commit,
@@ -1347,24 +1347,24 @@ is what the pinned text said before that happened.
    opacity bake exists.
 2. **Undefined header bits.** Decided by `docs/CONTRACT.md` 10.88, in both
    directions: a `flags` bit outside `FLAG_KNOWN_BITS` stays refused (the readers
-   already do it, at `atreeviewer/core/container.py:331-334` and
-   `atreeviewer/cli/_fallback.py:662-665`), and a `voxel_materials_mask` bit at or
+   already do it, at `atreeviewer/core/container.py:334-338` and
+   `atreeviewer/cli/_fallback.py:679-683`), and a `voxel_materials_mask` bit at or
    above `num_materials` is **not** refused, because the header field is documented
    as a union over the material ranges that exist (`AssemblyTreeResources.h:193-194`)
    and the only writer is an unconditional `|=` over those ranges
    (`Encode/AssemblyTreeEncode.cpp:773`). The shipped assets have `flags` 1 and mask
    `0x3` with `num_materials` 2 in all eight files, so both halves need a fixture,
    not an asset.
-3. **Trailing file bytes.** Decided by 10.88: refused, on both sides, with a
-   message naming both sizes, and with the honest limit written down -- a compressed
+3. **Trailing file bytes.** Decided by 10.88 and landed: refused on both sides with
+   a message naming all three numbers (`container.py:485-490`,
+   `_fallback.py:766-771`), and with the honest limit written down -- a compressed
    tail is not observable through `lz4.frame`, which silently drops trailing junk and
-   trailing whole frames (measured), and the header records no compressed length. So
    the guarantee is over every uncompressed file and every compressed file whose
    decoded length overshoots the promise, and section 7 says so rather than claiming
    more.
 4. **Strictness of the LOD order.** Decided by 10.82: a decreasing step inside a
-   node's span is refused, a tie is not (416 equal adjacent pairs in asset A alone,
-   so a strict-increase gate rejects every shipped file), and the refusal names the
+   node's span is refused, a tie is not: `ties_coarse_end` is 94 on A and 1 on B, so
+   a strict-increase gate rejects two of the four shipped files. The refusal names the
    node id, the byte offset of the offending span entry and both values. The sort in
    `model.py` and `cli/_fallback.py` is what 10.79 removes, and it is removed in the
    same commit as the check, because a sorted reader cannot report a disorder it
@@ -1379,11 +1379,11 @@ is what the pinned text said before that happened.
    to cite only structure names plus assert texts and drop line numbers, at the
    cost of the "which branch decides this" traceability that rulings 10.57-10.67
    relied on.
-7. **Two refusal wordings for one condition.** The version gate answers "format
-   version 3 is not supported, this build reads format 4"
-   (`atreeviewer/core/container.py:300-306`) and the fallback answers "not
-   supported, expected one of [4]" (`atreeviewer/cli/_fallback.py:652-656`). No test
-   pins either string. 10.82 asks for one frozen message shape on the new ladder
-   check because two readers must agree in what they say, not only in what they
-   refuse; whether the lead wants the existing version strings aligned in the same
-   commit is a wording call this document cannot make.
+7. **One refusal wording, landed.** The version gate answers "format version 3 is
+   not supported, this build reads format 4" in both readers: `container.py:327-333`
+   is the core site and `cli/_fallback.py:670-673` restates it without the Python list
+   syntax the old fallback printed. What is open is a test question, not a wording
+   question: no test pins either string, so the agreement holds by inspection only.
+   10.82 asks for one frozen message shape on the new ladder check because two readers
+   must agree in what they say, not only in what they refuse; the ladder sentences match
+   at `container.py:657-667` and `_fallback.py:1000-1004`; `docs/v4_gaplist.md` 4 owns the pin.

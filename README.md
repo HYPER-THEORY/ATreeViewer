@@ -59,13 +59,13 @@ did not measure, and every recorded number prints with the load witness pair of 
 ### Format and vocabulary scope
 
 Read this before the command tables and the captured replies below, because the rulings
-it lists are frozen and the code is still catching up on three of the five points.
+it lists are frozen and every one of the five points is landed code; the rest is in the gaplist.
 
 * **Format 4 only.** `SUPPORTED_FORMAT_VERSIONS = (4,)` in both readers
-  (`atreeviewer/core/container.py:32`, `atreeviewer/cli/_fallback.py:52`), and a file
-  that carries anything else is refused with the version named in the message
-  (`container.py:295-306`, `_fallback.py:652-656`). Format 3 is **retired, not pending**:
-  there is no downgrade path, no compatibility branch and no plan to read an old asset.
+  (`atreeviewer/core/container.py:37`, `atreeviewer/cli/_fallback.py:52`), so format 3 is
+  **retired, not pending**, and the refusal names both numbers: `format version 3 is not
+  supported, this build reads format 4` (`container.py:322-333`, `_fallback.py:666-673`).
+  There is no downgrade path, no compatibility branch and no plan to read an old asset.
   The header length is not a discriminator for this either: the 168 byte header
   landed in the builder at commit `b5a40087`, which still wrote `format_version` 3,
   so a file with the current header and the retired payload layout exists in
@@ -82,18 +82,18 @@ it lists are frozen and the code is still catching up on three of the five point
   so the list is not monotonic in `lod_error` and its last element is not its finest
   (`docs/CONTRACT.md` 10.79). Both ends are named by value through `finest_voxel` and
   `coarsest_voxel`, ties broken by the smallest LOD index, and a positional read of the
-  list is banned (10.80, 10.81). The sorting in `atreeviewer/core/model.py:480` and the
-  `reps[0]` / `reps[-1]` reads in `resource.py`, `controller.py` and `facade.py` are the
-  code that has not landed yet.
+  list is banned (10.80, 10.81). That is landed code: `core/model.py:642-648` returns the
+  stored order and forbids a sort, and the callers name both ends (`core/resource.py:357`,
+  `cli/controller.py:1289`, `ui/facade.py:2445`); only `cli/_fallback.py:1255` re-orders.
 * **`part` and `cluster` are retired as viewer nouns.** The viewer-facing word for a
   drawable thing is `representation`; the file's rows keep the builder's names, and
   `docs/FORMAT.md` section 3.1 is the mapping between the two (`docs/NAMING.md` owns the
   spellings, `docs/CONTRACT.md` 10.87 owns the bundling). The rename moves no bytes: the
   payload is located by the header's twelve counts and a fixed element-size table, never
   by a name.
-* **Draw space values become `local` and `assembly`.** An unrecognised space string is
-  refused rather than quietly treated as the other space (`docs/CONTRACT.md` 10.86), in
-  the same commit as the rename above.
+* **Draw space values are `local` and `assembly`.** `render/geometry.py:91-93` is the lane
+  table and `normalize_draw_space` (`:842-858`) refuses anything else rather than quietly
+  treating it as the other space, in the same commit as the rename above (10.86).
 
 Two consequences for the material below this list: the captured JSON replies and the
 command descriptions quoted from `atreeviewer/cli/protocol.py` were recorded before the
@@ -187,7 +187,7 @@ failure naming the field that held it.
 | `describe` | `[node] [representation]` | asset detail, node summary and representation summary |
 | `nodes` | `[limit]` | node list with children, instance and representation count |
 | `node` | `drawn \| draw <node...> [subtree] \| undraw <node...> [subtree] \| toggle <node...> [subtree] \| draw all \| draw none` | the draw set: the viewport holds exactly this list, it starts empty, and nothing cascades |
-| `representations` | `<node>` | representations of one node; the target is stored order, finest voxel first and mesh last (10.79), and this tree still answers coarse to fine -- see the note above |
+| `representations` | `<node>` | representations of one node in the order the container stores them -- finest voxel first, mesh last (10.79, `cli/controller.py:1184-1195`); `index` is a row's place in that list and what `pick <number>` resolves first |
 | `select` | `<node...>` | replace the selection, no argument clears it |
 | `unselect` | `<node...>` | remove nodes from the selection |
 | `pick` | `[index-or-label] \| <node> <index-or-label>` | choose the representation drawn: a lone argument is the representation of the selected node, a leading node picks on that node, no argument restores that node's default |
@@ -1527,7 +1527,7 @@ seven and 17.98 s of case time together [cache/tmp/p15_full.txt]):
 representation counts (134.3 ms);
 `TierSweepTest` loads all four tiers through the live CLI session, cross checks `info`
 against `nodes` and draws a 128 px frame on each (176.9 ms; measured loads 61.4, 61.1, 20.1
-and 12.4 ms for A, B, C and D over 1237, 843, 639 and 167 representations, coverage 0.04327,
+and 12.4 ms for A, B, C and D over the retired bake's 1237, 843, 639 and 167 representations, coverage 0.04327,
 0.03687, 0.05994 and 0.05652);
 `FullSelectionPressureTest` selects all 2361 nodes of tier A on the shipped 1 GiB cache
 budget, which today ends in a stated refusal at 1009.5 MiB live and 354
@@ -1887,7 +1887,7 @@ blocked assertions. What is left is outside files dev4 owns.
   inversion. The hardware and compute silhouettes agree, each of the six overlay layers
   changes the frame, and `render_to_target` reports measured coverage, so none of
   those verbs is grammar-only coverage any more.
-* Selecting every node of tier A (2361 nodes over 1237 representations) is still refused by the
+* Selecting every node of tier A (2361 nodes over 1236 representations) is still refused by the
   device, now as a stated error instead of a dead process: `select` of all 2361 nodes
   answers in 0.03 s, `render 256 256` answers
   `geometry upload failed for representation 42: GPUValidationError: ... Not enough
@@ -1923,9 +1923,9 @@ blocked assertions. What is left is outside files dev4 owns.
   the gradient (`FullSelectionEvictionTest`, 3.02 s). The churn control rotates 24 node windows
   over 12 frames under a 256 KiB ceiling, 288 uploads and 287 evictions and 911.5 MiB retired
   without a single refusal, the child exiting 0 (`EvictionChurnSurvivalTest`, 2.85 s). The
-  25.9 GB the suite header quotes for asset A (1574331 voxels and 1916340 triangles if nothing
-  were ever retired) is a sizing, not a printed counter, so this page quotes the eviction bytes
-  the run reports rather than restating it. Both are
+  25.9 GB the retired suite header quoted for asset A (1574331 voxels and 1916340 triangles if
+  nothing were ever retired; the shipped container reads 1582185 voxels and 1916371 triangles) is
+  a sizing, not a printed counter, so this page quotes the eviction bytes. Both are
   `--full` cases; the delivered default tier keeps `TightBudgetPressureTest`, which asserts
   the same three properties (nonzero `geometry_evictions` and `geometry_evicted_bytes`, a
   frame that really drew, and the gradient after the selection is cleared) over 8 nodes at a
