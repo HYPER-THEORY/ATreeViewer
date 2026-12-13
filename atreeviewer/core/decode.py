@@ -7,7 +7,11 @@ they just promote to length one arrays.
 
 The reference implementations are ``octahedronDecode`` and ``unpackBrick`` in
 ``ARP/Source/AssemblyTree/Builder/AssemblyTreeResources.cpp`` and the matching
-encoders in ``Encode/AssemblyTreeEncode.cpp``.
+encoders ``appendNormal``, ``appendTangent``, ``appendColor`` and ``appendUVs`` in
+``Encode/AssemblyTreeEncode.cpp``. The widths those encoders use --
+``BrickPositionBits``, ``NormalBits``, ``ColorBits``, ``UVBits``, ``MaxUVs`` and the
+four ``*Bytes`` record sizes -- are ``constexpr`` in
+``AssemblyTreeDefinitions.h``, which is what every bit count named below quotes.
 """
 
 from __future__ import annotations
@@ -26,8 +30,9 @@ BRICK_FLAT_BITS = 6
 _POS_MASK = np.uint32((1 << BRICK_POSITION_BITS) - 1)
 _POS_SIGN = np.int64(1 << (BRICK_POSITION_BITS - 1))
 _NORMAL_BITS_DEFAULT = 8
-# Two u8 lanes per normal in the attribute record, so 8 is the widest quantum the
-# stored pair can carry.
+# ``NormalBits = 8`` in ``AssemblyTreeDefinitions.h``, and ``NormalBytes = 4``:
+# the record holds the two octahedral coordinates in the first two u8 lanes and
+# two padding bytes, so 8 is the widest quantum the stored pair can carry.
 _NORMAL_BITS_MAX = 8
 
 _U16_MAX = 65535.0
@@ -43,7 +48,12 @@ def _as_1d(values, dtype):
 
 def bitreverse32(value):
     # type: (object) -> np.ndarray
-    """Reverse the bit order of each uint32, matching the builder's reverseBits32."""
+    """Reverse the bit order of each uint32, matching the builder's ``reverseBits``.
+
+    ``reverseBits`` is ``Utils/MonteCarlo.h``; ``unpackBrick`` calls it on both
+    ``voxelMask`` words and ``AssemblyTreeEncode.cpp`` calls it on both when
+    writing them, which is why the two halves need the same treatment here.
+    """
     x = _as_1d(value, np.uint32)
     x = ((x >> 1) & np.uint32(0x55555555)) | ((x & np.uint32(0x55555555)) << 1)
     x = ((x >> 2) & np.uint32(0x33333333)) | ((x & np.uint32(0x33333333)) << 2)
@@ -55,7 +65,12 @@ def bitreverse32(value):
 
 def brick_voxel_mask64(mask0, mask1):
     # type: (object, object) -> np.ndarray
-    """Rebuild the 64 bit occupancy mask: reverseBits32(m0) in the high half."""
+    """Rebuild the 64 bit occupancy mask from the two stored words.
+
+    ``PackedBrick`` states the layout: "voxelMask is the occupancy mask
+    bit-reversed: [0] holds bits 63..32 and [1] bits 31..0, each reversed". So the
+    reversed ``mask0`` is the *high* half, exactly as ``unpackBrick`` reassembles it.
+    """
     m0 = bitreverse32(mask0).astype(np.uint64)
     m1 = bitreverse32(mask1).astype(np.uint64)
     return (m0 << np.uint64(32)) | m1
@@ -63,6 +78,12 @@ def brick_voxel_mask64(mask0, mask1):
 
 def _sign_extend19(value):
     # type: (np.ndarray) -> np.ndarray
+    """Sign-extend a 19 bit field, the ``brick.position`` step of ``unpackBrick``.
+
+    The builder shifts left by ``32 - BrickPositionBits`` and arithmetically shifts
+    back; widening to int64 and subtracting the range gives the same 19 bit
+    signed value.
+    """
     wide = value.astype(np.int64)
     return np.where(wide >= _POS_SIGN, wide - (2 * _POS_SIGN), wide).astype(np.int32)
 
@@ -81,6 +102,12 @@ def brick_fields(mask0, mask1, pm0, pm1):
     if low.shape != high.shape:
         raise AtreeFormatError("brick position_and_max arrays must have equal length")
 
+    # ``PackedBrick`` in ``AssemblyTreeResources.h`` describes ``positionAndMax`` as
+    # "UE's PositionAndBrickMax: max x, y, z minus one in 2 bits each, then x, y, z
+    # in 19 bits each, signed", i.e. 2 + 19 * 3 = 59 used bits of the two words.
+    # The shifts below are that sentence, and they are ``unpackBrick``'s shifts
+    # value for value: ``low`` carries the three 2 bit maxima at 0..5 and x at 6..24,
+    # y straddles the words (low 25..31 then high 0..11) and z is high 12..30.
     block_max = np.empty(low.shape + (3,), dtype=np.int32)
     block_max[..., 0] = (low & np.uint32(3)).astype(np.int32) + 1
     block_max[..., 1] = ((low >> 2) & np.uint32(3)).astype(np.int32) + 1
@@ -113,8 +140,15 @@ def unpack_brick(mask0, mask1, pm0, pm1):
     ``voxel_offsets`` becomes the concatenation of every brick's offsets in
     brick order and ascending mask bit order, shape (K_total, 3). That flat form
     is exactly the order the voxels occupy in the voxel attribute stream, which
-    is why no per brick padding exists. Use :func:`brick_fields` when the per
-    brick counts and the owning brick of every voxel are also needed.
+    is why no per brick padding exists: ``PackedBrick`` says "the vertex offset is
+    the global index, in voxelAttributes, of the brick's first voxel; the voxels
+    follow in mask order", and the brick builder walks ``i`` from 0 to 63 with
+    ``x = i % 4``, ``y = i / 4 % 4``, ``z = i / 16``, setting bit ``i`` and appending
+    that voxel's attributes in the same loop (``Representation.cpp``). Bricks
+    themselves are stored by strictly increasing ``vertex_offset`` (FORMAT.md 4).
+    None of this orders representations: inside one node the ladder is named by
+    ``lod_error``, never by a place in an array. Use :func:`brick_fields` when the
+    per brick counts and the owning brick of every voxel are also needed.
     """
     origin, block_max, offsets, _brick_index, _counts, _mask = brick_fields(
         mask0, mask1, pm0, pm1
@@ -132,7 +166,11 @@ def unpack_brick(mask0, mask1, pm0, pm1):
 
 def occupancy_grid(mask64):
     # type: (object) -> np.ndarray
-    """(N, 64) bool grid of occupied voxels, bit order ``x | y << 2 | z << 4``."""
+    """(N, 64) bool grid of occupied voxels, bit order ``x | y << 2 | z << 4``.
+
+    That spelling is ``UnpackedBrick``'s own comment on ``voxelMask``: "Bit
+    (x | y << 2 | z << 4) set for each voxel", with the axes 0..3 of a 4x4x4 brick.
+    """
     masks = _as_1d(mask64, np.uint64)
     bits = np.arange(BRICK_GRID_BITS, dtype=np.uint64)
     return ((masks[:, None] >> bits[None, :]) & np.uint64(1)).astype(bool)
@@ -156,8 +194,11 @@ def brick_voxels(mask):
 
     ``voxel_offsets`` is (K_total, 3) uint8 with the offsets inside each brick,
     ordered by brick then by ascending mask bit, which is the storage order of
-    the voxel attribute stream. ``brick_index`` is (K_total,) int64 mapping each
-    voxel back to its brick.
+    the voxel attribute stream (see :func:`unpack_brick` for the builder sentence
+    this mirrors). ``brick_index`` is (K_total,) int64 mapping each voxel back to
+    its brick. Both arrays are one row per set bit of ``mask``, so a caller that
+    needs the coarsest or finest level of a node has to ask the resource: ordering
+    voxels within one representation says nothing about ordering representations.
     """
     occupied = occupancy_grid(mask)
     flat = np.flatnonzero(occupied.reshape(-1))
@@ -222,14 +263,25 @@ def octahedron_decode_xy(x, y, bits=_NORMAL_BITS_DEFAULT):
 
 def tangent_w_from_flag(flag):
     # type: (object) -> np.ndarray
-    """Sign of the bitangent: byte 0xFF means w >= 0, anything else w < 0."""
+    """Sign of the bitangent from the record's third byte.
+
+    ``appendTangent`` writes that byte as ``tangent.w < 0.0f ? 0u : 0xFFu``
+    (``AssemblyTreeDefinitions.h`` calls it "one byte holding the sign of
+    TangentY"), so 0xFF means ``w >= 0`` and anything else means ``w < 0``.
+    """
     raw = _as_1d(flag, np.uint8)
     return np.where(raw == np.uint8(0xFF), np.float32(1.0), np.float32(-1.0))
 
 
 def decode_tangents(tangent_bytes, bits=_NORMAL_BITS_DEFAULT):
     # type: (np.ndarray, int) -> np.ndarray
-    """(N, 4) float32 tangents from the (N, 3) uint8 tangent records."""
+    """(N, 4) float32 tangents from the (N, 3) uint8 tangent records.
+
+    ``TangentBytes`` is 4: two octahedral coordinates, the sign byte above and one
+    padding byte. The structured view built by
+    :func:`atreeviewer.core.container.attribute_dtype` names the first three of
+    those four bytes ``tangent``, which is what ``arr`` holds here.
+    """
     arr = np.asarray(tangent_bytes)
     if arr.ndim != 2 or arr.shape[1] < 3:
         raise AtreeFormatError("tangent records must be (N, 3) bytes")
@@ -242,7 +294,14 @@ def decode_tangents(tangent_bytes, bits=_NORMAL_BITS_DEFAULT):
 
 def rgba8_to_float32(color_bytes):
     # type: (np.ndarray) -> np.ndarray
-    """Normalize packed RGBA8 records to (N, 4) float32 in 0..1."""
+    """Normalize packed RGBA8 records to (N, 4) float32 in 0..1.
+
+    ``ColorBits`` is 8 "per channel regardless of the normal precision", and for a
+    voxel ``AssemblyTreeDefinitions.h`` states that "the alpha channel carries the
+    NDF anisotropy (or the coverage when opacity voxels are enabled)". This function
+    only normalizes the four bytes; what the fourth lane means is the caller's
+    question, and for a voxel it is not opacity by default.
+    """
     arr = np.asarray(color_bytes, dtype=np.uint8)
     if arr.ndim != 2 or arr.shape[1] != 4:
         raise AtreeFormatError("color records must be (N, 4) bytes")
@@ -284,10 +343,10 @@ def decode_attributes(
     )
     tangents = None
     if has_tangents and "tangent" in records.dtype.names:
-        # A tangent is always two bytes of a fixed three byte record, so its
-        # quantization is 8 bits whatever the header declares for the surface
-        # normal. Passing ``normal_bits`` here would rescale a field the builder
-        # never wrote at that width.
+        # ``appendTangent`` quantizes the pair with the format's own ``NormalBits``,
+        # so its width is a property of the record rather than of the ``normalBits``
+        # header field. Passing ``normal_bits`` here would rescale a field the
+        # builder never wrote at that width.
         tangents = decode_tangents(records["tangent"])
     colors = None
     if has_colors and "color" in records.dtype.names:
@@ -305,7 +364,14 @@ def decode_attributes(
 
 def voxel_centers(origin, brick_index, offsets, lod_error):
     # type: (np.ndarray, np.ndarray, np.ndarray, float) -> np.ndarray
-    """World positions of voxel centers: ``(brick_origin + offset + 0.5) * lod_error``."""
+    """Voxel centres: ``(brick_origin + offset + 0.5) * lod_error``.
+
+    These are coordinates in the representation's own space -- local for a leaf's
+    levels, assembly for a branch proxy (``core.model`` module docstring) -- so they
+    are the ``positions`` a ``Geometry`` carries, not world positions. The node
+    transform is what moves them, and ``+ 0.5`` is the cell centre because a stored
+    grid coordinate names the corner of a ``lod_error`` wide cell.
+    """
     base = origin[brick_index].astype(np.float32) + offsets.astype(np.float32)
     base += np.float32(0.5)
     return base * np.float32(lod_error)
