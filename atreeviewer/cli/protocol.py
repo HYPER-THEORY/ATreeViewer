@@ -21,6 +21,15 @@ leaked on both of them:
   ``inf`` and ``-inf`` out of thin air, and the orbit camera adds them to itself: an
   accepted one survives every later reply until the session is reloaded.
   :func:`finite_float` is the only door a command argument takes to a float.
+
+The ``representations`` description carries one more rule, the one the format change
+moved under it. An .atree file stores a node's voxel levels finest first (LOD0 is the
+finest) and appends the mesh after every voxel row, so the list is **not** monotonic in
+detail, and equal ``lod_error`` values are common on adjacent levels. Nothing in this
+grammar therefore resolves a representation by which end of the list it sits on: the
+bare number an argument carries is the stored row's index within that node's list, and
+the coarsest and finest levels are answers the reader gives, never positions a caller
+guesses at.
 """
 
 from __future__ import annotations
@@ -37,16 +46,16 @@ COMMANDS: Tuple[Tuple[str, str, str], ...] = (
     ("load_async", "<path>", "start a background parse, readiness is reported by info and wait"),
     ("wait", "[timeout_s]", "block until a pending async load finishes"),
     ("info", "", "container header and array table of the loaded asset"),
-    ("describe", "[node] [representation]", "asset detail, node summary and cluster summary"),
+    ("describe", "[node] [representation]", "asset detail, node summary and representation summary"),
     ("nodes", "[limit]", "node list with children, instance and representation count"),
     ("node", "drawn | draw <node...> [subtree] | undraw <node...> [subtree] | toggle <node...> [subtree] | draw all | draw none", "the draw set: what the viewport holds is exactly this list, it starts empty, and nothing cascades"),
-    ("representations", "<node>", "representations of one node, coarse voxel to mesh"),
+    ("representations", "<node>", "representations of one node, in stored order: voxel levels from LOD0 (finest), then the mesh appended after them"),
     ("select", "<node...>", "replace the selection, no argument clears it"),
     ("unselect", "<node...>", "remove nodes from the selection"),
-    ("pick", "[index-or-label] | <node> <index-or-label>", "choose the representation drawn: a lone argument is the representation of the selected node, a leading node picks on that node, no argument restores that node's default"),
+    ("pick", "[index-or-label] | <node> <index-or-label>", "choose the representation drawn: a lone argument is the representation of the selected node, a leading node picks on that node, a number is that node's representations row first and its representation index otherwise, no argument restores that node's default"),
     ("channel", "[name]", "read or set the visualization channel"),
     ("vertex_color", "<raw|semantic>", "how the vertex color channel is interpreted"),
-    ("voxel_backend", "<hardware|compute>", "how voxel clusters are drawn"),
+    ("voxel_backend", "<hardware|compute>", "how voxel representations are drawn"),
     ("voxel_granularity", "<voxel|voxel_brick>", "what a drawn voxel box stands for: one cell or one stored brick"),
     ("debug", "<layer|all|none> [on|off]", "toggle a debug overlay layer"),
     ("camera", "fit|focus <x0> <y0> <z0> <x1> <y1> <z1>|orbit <dx> <dy>|pan <dx> <dy>|zoom <delta>", "drive the orbit camera; focus frames one box, which is what the outliner's camera flight steps through, and a non-finite number is refused because the orbit adds what it is given"),
@@ -75,7 +84,13 @@ VOXEL_BACKENDS = ("hardware", "compute")
 #: range.  Mirrors ``atreeviewer.render.channels.VOXEL_GRANULARITY_NAMES``, which is where
 #: the renderer reads it from.
 VOXEL_GRANULARITIES = ("voxel", "voxel_brick")
-DEBUG_LAYERS = ("bvh_box", "lod_sphere", "cluster_bounds", "mip_label", "selection_hull", "voxel_grid_hint")
+#: The debug overlay layer ids the ``debug`` verb accepts.  ``representation_bounds`` is
+#: NAMING B03: the layer bounds one drawn representation, and the retired spelling named the
+#: storage row it used to be.  Mirrors ``atreeviewer.render.channels.debug_layers()`` and
+#: ``atreeviewer.render.debug_overlay.REPRESENTATION_BOUNDS`` (contract 3.5 of NAMING.md),
+#: which is where the overlay reads the key from; ``debug_layers_offered`` prefers that list
+#: and this tuple is the grammar for a session with no render layer.
+DEBUG_LAYERS = ("bvh_box", "lod_sphere", "representation_bounds", "mip_label", "selection_hull", "voxel_grid_hint")
 
 #: The visualization channels, in the order the picker lists them: the vertex
 #: attributes first, then what the material evaluates. Mirrors
@@ -265,19 +280,19 @@ def tokenize(text: str) -> List[str]:
 
 def split_lines(text: str) -> List[str]:
     """Split on unquoted semicolons so several commands fit on one input line."""
-    parts: List[str] = []
+    chunks: List[str] = []
     current: List[str] = []
     quoted = False
     for ch in text:
         if ch == '"':
             quoted = not quoted
         if ch == ";" and not quoted:
-            parts.append("".join(current))
+            chunks.append("".join(current))
             current = []
             continue
         current.append(ch)
-    parts.append("".join(current))
-    return [part for part in parts if part.strip()]
+    chunks.append("".join(current))
+    return [chunk for chunk in chunks if chunk.strip()]
 
 
 def parse(text: str) -> List[Command]:
