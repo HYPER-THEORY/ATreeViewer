@@ -2,10 +2,10 @@
 
     python tools/_nvdata.py [asset] [node]
 
-CPU only, no device. For every voxel of a node's finest voxel cluster it finds
-the nearest mesh vertex of the same node's mesh cluster and reports how the two
-directions agree -- raw, as an unsigned axis, and after the viewer's turn toward
-the eye.
+CPU only, no device. For every voxel representation of a node it finds
+the nearest mesh vertex of the same node's mesh representation and reports how
+the two directions agree -- raw, as an unsigned axis, and after the viewer's
+turn toward the eye.
 """
 
 from __future__ import annotations
@@ -62,8 +62,12 @@ def main() -> int:
     reps = res.representations(node)
     mesh = [r for r in reps if r.kind == "mesh"][0]
     voxels = [r for r in reps if r.kind == "voxel"]
-    print("asset", os.path.basename(asset), "node", node, "mesh cluster", mesh.cluster)
-    mgeo = res.geometry(int(mesh.cluster))
+    # The rename retired ``cluster``: a representation is named by its index on the
+    # node (model.py:112 RepresentationId), and ``AtreeResource.geometry`` takes exactly
+    # that index (resource.py:495).  Everything below reads ``representation_index``.
+    print("asset", os.path.basename(asset), "node", node, "mesh representation",
+          mesh.representation_index)
+    mgeo = res.geometry(int(mesh.representation_index))
     mpos = np.asarray(mgeo.positions, np.float64)
     mnrm = unit(np.asarray(mgeo.normals, np.float64))
     print("  mesh verts", mpos.shape, "normals", mnrm.shape)
@@ -71,14 +75,14 @@ def main() -> int:
     # camera direction the A/B tool frames the node with.
     view = unit(np.array([[0.65, 0.45, 0.62]]))[0]
     for rep in voxels:
-        vgeo = res.geometry(int(rep.cluster))
+        vgeo = res.geometry(int(rep.representation_index))
         vpos = np.asarray(vgeo.positions, np.float64)
         vnrm = unit(np.asarray(vgeo.normals, np.float64))
         aniso = np.asarray(vgeo.colors, np.float64)[:, 3] if vgeo.colors is not None else None
         idx = nearest(vpos, mpos)
         pair = np.einsum("ij,ij->i", vnrm, mnrm[idx])
-        print(" voxel cluster %d  lod %.5f  voxels %d" % (
-            rep.cluster, float(vgeo.voxel_size), vpos.shape[0]))
+        print(" voxel representation %d  lod %.5f  voxels %d" % (
+            rep.representation_index, float(vgeo.voxel_size), vpos.shape[0]))
         report("stored dot", pair)
         report("stored abs dot", np.abs(pair))
         turned = np.where(np.einsum("ij,j->i", vnrm, view) > 0, -pair, pair)
@@ -92,14 +96,14 @@ def main() -> int:
             if (~strong).any():
                 report("dot where aniso<=0.5", pair[~strong])
     asset_bytes = []
-    wanted = {int(r.cluster) for r in reps if r.kind == "voxel"}
-    for cluster in wanted:
-        colors = res.geometry(cluster).colors
+    wanted = {int(r.representation_index) for r in reps if r.kind == "voxel"}
+    for index in sorted(wanted):
+        colors = res.geometry(index).colors
         if colors is not None:
             asset_bytes.append(np.asarray(colors, np.float32)[:, 3])
     if asset_bytes:
         allb = np.concatenate(asset_bytes)
-        print("  every voxel of this node's voxel clusters: n=%d mean=%.3f" % (
+        print("  every voxel of this node's voxel representations: n=%d mean=%.3f" % (
             allb.size, float(allb.mean())))
         for cut in (0.10, 0.25, 0.50, 0.75, 0.85):
             print("   below %.2f %.3f   above %.2f %.3f" % (

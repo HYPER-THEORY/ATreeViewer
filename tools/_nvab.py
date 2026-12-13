@@ -180,10 +180,16 @@ def main() -> int:
                 node = int(n)
                 break
     reps = c.representations(node)
+    # The rename wave retired the vocabulary this script was written against: a representation row
+    # now carries ``representation_index``, ``kind``, ``lod_error`` and ``space`` (controller.py
+    # 1239-1247), and there is no cluster column at all.  Normalise once so the rest of the script
+    # keeps its short key instead of failing on the first print.
+    for one in reps:
+        one["index"] = int(one.get("representation_index", one.get("index", -1)))
     print("asset", os.path.basename(asset), "node", node)
     for r in reps:
-        print("  idx=%d %-6s cluster=%-5s space=%-9s lod=%s" % (
-            r["index"], r["kind"], r["cluster"], r["space"], r["lod_error"]))
+        print("  idx=%d %-6s space=%-9s lod=%s" % (
+            r["index"], r["kind"], r["space"], r["lod_error"]))
     mesh = [r for r in reps if r["kind"] == "mesh"]
     if not mesh:
         print("no mesh representation on this node")
@@ -196,7 +202,9 @@ def main() -> int:
                 row.get("normal_strength")))
     except Exception as exc:
         print("  materials unavailable:", exc)
-    bounds = res.assembly_bounds(node, int(mesh[0]["cluster"]))
+    # ``AtreeResource.assembly_bounds(node, representation_index)`` (core/resource.py 789): the second
+    # argument was a cluster id before the rename and is the representation row this script frames on.
+    bounds = res.assembly_bounds(node, int(mesh[0]["index"]))
     lo = np.asarray(bounds[0], np.float64)
     hi = np.asarray(bounds[1], np.float64)
     zoom = float(os.environ.get("NVAB_ZOOM", "1.0"))
