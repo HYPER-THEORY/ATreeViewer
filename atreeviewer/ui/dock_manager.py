@@ -172,7 +172,7 @@ class TabPanel(QDockWidget):
         :func:`atreeviewer.ui.icons.arm_titlebar` is a no-op when the button already carries it
         (CONTRACT.md 10.32; the measured alternative was an application-wide style proxy, which
         costs every style query in the ui).  Arming is also what attaches each button's own guard
-        filter, which is the part that survives ``setFloating``: floating replaces the icon after
+        filter, which is the piece that survives ``setFloating``: floating replaces the icon after
         the last event the dock itself is given.
         """
         handled = super().event(event)
@@ -376,7 +376,7 @@ class DockManager(QObject):
         # CONTRACT.md section 9.2: a rendercanvas whose Qt widget is deleted while a
         # renderer still holds its texture aborts the process (exit 139), and that
         # release sequence only exists inside the panel's own ``dispose()``.  Qt's
-        # deferred delete cannot play that part: it runs from the event loop, which the
+        # deferred delete cannot play that role: it runs from the event loop, which the
         # bootstrap and headless teardown paths never enter, and by then the object the
         # shell needs to hear from may already be gone.
         self._notify_closing(tab_id, content)

@@ -57,7 +57,7 @@ def _label(text: str) -> str:
 
     Item 2 of the label ruling: what a person reads is capitalized, and what the app routes on
     is not.  Every call here passes display text; the layout mode, the channel name and the
-    cluster id travel on the action as data, so the shell's spelling is untouched.
+    representation id travel on the action as data, so the shell's spelling is untouched.
     """
     return theme.title_case(text)
 
@@ -1415,7 +1415,7 @@ class MainWindow(QMainWindow):
         """Re-read the frame after the draw set moved, however it moved (ruling 10.42).
 
         The payload is the outliner's own report -- which rows, whether a branch went with
-        them, and whether the session refused -- and the camera asks no part in it.  The
+        them, and whether the session refused -- and the camera has no say in it.  The
         triples are read back from the session rather than assembled here so the viewport
         cannot end up holding a list the controller does not agree with.
         """

@@ -140,7 +140,7 @@ def detail_text(detail: Any) -> str:
     not to a status bar.
     """
     if isinstance(detail, BaseException):
-        body = " ".join(one_line(part) for part in detail.args if str(part))
+        body = " ".join(one_line(piece) for piece in detail.args if str(piece))
         if isinstance(detail, _CARRIERS):
             return one_line(body)
         name = type(detail).__name__

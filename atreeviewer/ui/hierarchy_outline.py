@@ -145,7 +145,7 @@ CAP_PRESETS = (64, MAX_SELECT_DEFAULT, 1024, 4096)
 #: The entry the representation chooser takes in the row's menu.  A submenu added without a
 #: title is an empty row in the parent, which reads as a broken menu rather than as a choice.
 #: Title Cased like every other label the user reads (item 2 of the label ruling); the value
-#: the shell and the tests route on is the cluster id, carried in ``QAction.setData``.
+#: the shell and the tests route on is the representation id, carried in ``QAction.setData``.
 REPRESENTATION_MENU_TITLE = "Representation"
 
 
@@ -154,7 +154,7 @@ def label(text: str) -> str:
 
     One call site per string and one rule in :func:`atreeviewer.ui.theme.title_case`, so the
     capitalization can change in a sentence rather than in forty menu entries.  Nothing here
-    renames a value: mip numbers, cluster ids, cap numbers and mode names are handed to the
+    renames a value: mip numbers, representation ids, cap numbers and mode names are handed to the
     wiring separately, which is why ``filter``/``locate`` stay lower case in the model.
     """
     return theme.title_case(text)
@@ -359,8 +359,8 @@ class HierarchyOutlineModel(QAbstractItemModel):
         """
         rows = self.rows
         kinds = list(bundle.get("rep_kind") or [])
-        clusters = [int(v) for v in (bundle.get("rep_cluster") or [])]
-        counts = [int(v) for v in (bundle.get("clusters_own") or [])]
+        representations = [int(v) for v in (bundle.get("rep_index") or [])]
+        counts = [int(v) for v in (bundle.get("reps_own") or [])]
         tris = [int(v) for v in (bundle.get("triangles_own") or [])]
         deep_tris = [int(v) for v in (bundle.get("triangles_subtree") or [])]
         vox = [int(v) for v in (bundle.get("voxels_own") or [])]
@@ -378,7 +378,7 @@ class HierarchyOutlineModel(QAbstractItemModel):
         for row in range(rows):
             node = self._node[row]
             kind = kinds[row] if row < len(kinds) and kinds[row] else None
-            cluster = clusters[row] if row < len(clusters) else -1
+            representation_index = representations[row] if row < len(representations) else -1
             own = counts[row] if row < len(counts) else None
             parent = self._parent[row]
             if parent < 0 or parent >= rows:
@@ -389,9 +389,9 @@ class HierarchyOutlineModel(QAbstractItemModel):
                 role = "branch"
             name = "#{0} {1}".format(node, role)
             if kind == "voxel":
-                badge = "vox {0}".format(cluster)
+                badge = "vox {0}".format(representation_index)
             elif kind == "mesh":
-                badge = "mesh {0}".format(cluster)
+                badge = "mesh {0}".format(representation_index)
             elif own:
                 badge = "{0} rep".format(own)
             elif own is None:
@@ -422,8 +422,8 @@ class HierarchyOutlineModel(QAbstractItemModel):
                 "parent {0}  children {1}  subtree {2} nodes".format(
                     self._node[self._parent[row]] if 0 <= self._parent[row] < rows else "-",
                     len(self._all_children[row]), self._size[row]),
-                "representation {0}  cluster {1}  {2} owned".format(
-                    kind or "unknown", cluster, _count_or_missing(own)),
+                "representation {0}  representation {1}  {2} owned".format(
+                    kind or "unknown", representation_index, _count_or_missing(own)),
                 "material {0}{1}".format(
                     names[material] if 0 <= material < len(names) else "not reported",
                     "  ({0} ranges)".format(mat_counts[row])
@@ -512,41 +512,41 @@ class HierarchyOutlineModel(QAbstractItemModel):
             return 0
         return int(self._size[row])
 
-    def set_row_representation(self, row: int, kind: Any, cluster: Any) -> bool:
+    def set_row_representation(self, row: int, kind: Any, representation_index: Any) -> bool:
         """Re-badge one row after the controller accepted a representation.
 
-        The bundle is a snapshot, so the chosen cluster has to be written back into it or
+        The bundle is a snapshot, so the chosen representation has to be written back into it or
         the row keeps claiming the old answer until the next full reload.  Rewriting the
         two list entries and emitting :attr:`dataChanged` is the whole update: no reset,
         because a reset would drop the user's expansion and scroll position for one badge.
 
         Nothing is written until the answer is known to be usable.  The kind used to land in the
-        bundle before the cluster was parsed, so a reply that carried a kind but no parsable
-        cluster returned ``False`` -- "the session did not take this" -- while leaving the row
-        claiming the new kind with the old cluster, which is a badge that describes no
-        representation the controller has.  A missing cluster now means "keep the one on the row",
+        bundle before the representation was parsed, so a reply that carried a kind but no parsable
+        representation returned ``False`` -- "the session did not take this" -- while leaving the row
+        claiming the new kind with the old representation, which is a badge that describes no
+        representation the controller has.  A missing representation now means "keep the one on the row",
         and the return value only reports what was actually applied.
         """
         if not 0 <= row < self.rows:
             return False
         kinds = self._bundle.get("rep_kind")
-        clusters = self._bundle.get("rep_cluster")
+        representations = self._bundle.get("rep_index")
         kinds = kinds if isinstance(kinds, list) and row < len(kinds) else None
-        clusters = clusters if isinstance(clusters, list) and row < len(clusters) else None
-        if kinds is None and clusters is None:
+        representations = representations if isinstance(representations, list) and row < len(representations) else None
+        if kinds is None and representations is None:
             return False
         value: Optional[int] = None
-        if clusters is not None:
+        if representations is not None:
             try:
-                value = int(cluster)
+                value = int(representation_index)
             except (TypeError, ValueError):
                 value = None
         if kind is None and value is None:
             return False
         if kinds is not None and kind:
             kinds[row] = str(kind)
-        if clusters is not None and value is not None:
-            clusters[row] = value
+        if representations is not None and value is not None:
+            representations[row] = value
         self._compose_text(self._bundle)
         index = self.index_for_row(row)
         if index.isValid():
@@ -861,13 +861,13 @@ class HierarchyOutlineModel(QAbstractItemModel):
         return ([float(v) for v in lo_all], [float(v) for v in hi_all])
 
     def representation_ref(self, row: int) -> Optional[int]:
-        """The cluster the session currently shows for this row, for the badge menu tick."""
+        """The representation the session currently shows for this row, for the badge menu tick."""
         if not 0 <= row < self.rows:
             return None
-        clusters = self._bundle.get("rep_cluster") or []
-        if row >= len(clusters):
+        representations = self._bundle.get("rep_index") or []
+        if row >= len(representations):
             return None
-        value = int(clusters[row])
+        value = int(representations[row])
         return value if value >= 0 else None
 
     # ------------------------------------------------------------------ Qt API
@@ -1866,21 +1866,21 @@ class HierarchyOutline(QTreeView):
         value, refusal = choose_representation(self._controller, node, ref)
         if not refusal:
             row_kind = None
-            row_cluster = ref
+            row_representation = ref
             if isinstance(value, dict):
                 row_kind = value.get("kind") or value.get("label")
-                row_cluster = value.get("cluster", ref)
+                row_representation = value.get("representation_index", ref)
             elif isinstance(ref, dict):
                 row_kind = ref.get("kind") or ref.get("label")
-                row_cluster = ref.get("cluster", ref)
-            self._model.set_row_representation(row, row_kind, row_cluster)
+                row_representation = ref.get("representation_index", ref)
+            self._model.set_row_representation(row, row_kind, row_representation)
             self.draw_changed.emit({"action": "representation", "node": node, "ref": ref,
-                                    "kind": row_kind, "cluster": row_cluster})
+                                    "kind": row_kind, "representation_index": row_representation})
         self.status_message.emit(
-            # The cluster the session answered with, not the argument: a bare default pick
+            # The representation the session answered with, not the argument: a bare default pick
             # arrives as ``None`` and prints the level it restored.
             refusal or "node {0}: representation {1}".format(
-                node, row_cluster if row_cluster is not None else "the default"))
+                node, row_representation if row_representation is not None else "the default"))
         return {"reply": value, "refusal": refusal, "node": node}
 
     def representations_of(self, row: int) -> List[Dict[str, Any]]:
@@ -2134,17 +2134,17 @@ class HierarchyOutline(QTreeView):
         # without relabelling and never counts positions itself.
         ordered = sorted(enumerate(rows), key=_ladder_sort_key)
         for _position, rep in ordered:
-            cluster = int(rep.get("cluster", -1)) if isinstance(rep, dict) else -1
-            label_text = str(rep.get("label") or "%s %s" % (rep.get("kind", "?"), cluster)) \
+            representation_index = int(rep.get("representation_index", -1)) if isinstance(rep, dict) else -1
+            label_text = str(rep.get("label") or "%s %s" % (rep.get("kind", "?"), representation_index)) \
                 if isinstance(rep, dict) else str(rep)
-            # The label is display text; the cluster id in ``setData`` is what the choice is
+            # The label is display text; the representation id in ``setData`` is what the choice is
             # routed on, so the underscored form the session reports can be read as a name.
             action = menu.addAction(theme.option_label(label_text))
-            action.setData(cluster)
+            action.setData(representation_index)
             action.setCheckable(True)
-            action.setChecked(cluster == current)
+            action.setChecked(representation_index == current)
             action.triggered.connect(
-                lambda _checked=False, ref=cluster, target=row:
+                lambda _checked=False, ref=representation_index, target=row:
                 self._on_choice(target, ref))
         if len(rows) > 1:
             default = menu.addAction(label("controller default"))

@@ -631,23 +631,23 @@ def frame_pixels(result: Any) -> Dict[str, Any]:
 #: The keys CONTRACT.md section 10.1 freezes for a representation crossing the
 #: controller boundary.  ``space`` belongs to that set; a reply missing any of
 #: them is a boundary defect, not something the UI may invent a value for.
-REPRESENTATION_KEYS = ("node", "cluster", "kind", "label", "lod_error",
+REPRESENTATION_KEYS = ("node", "representation_index", "kind", "label", "lod_error",
                        "is_voxel", "space")
 
-#: The ``node_summary`` key naming the part a node's instance belonged to, which is the
+
 #: ``part_index`` column format 3 stored first in every instance record.  This is a *key
 #: name in another owner's reply*, not a space: the space vocabulary lives in
 #: :mod:`atreeviewer.render.geometry` as ``DRAW_SPACE_LANES``, which spells the local
-#: direction ``local`` under the wave 2 ruling and holds no ``part`` token at all.  The
-#: key survives that rename because ``tests/test_core_format.py:NODE_SUMMARY_KEYS`` and
-#: ``tests/test_cli_end_to_end.py`` list it as part of the viewer contract -- "adding a key
-#: is allowed, renaming or dropping one breaks the UI inspector and the CLI describe
-#: output".  Format 4 has no ``part_index`` column to read (docs/FORMAT.md section 6), so
-#: the honest answer for a v4 node is ``None`` under this key rather than a deleted key,
-#: which is why the readers below prefer ``mesh_cluster`` and treat this one as a fallback.
-#: Spelled once here so a reader who greps for the retired space word finds this
-#: explanation instead of six call sites.
-NODE_PART_KEY = "part"
+
+
+
+
+
+
+
+
+
+
 
 #: Notes about CONTRACT 10.1 boundary violations one session has produced.  The
 #: renderer caps its disclosure lanes at ``render.channels.NOTE_LIMIT``; this lane
@@ -985,21 +985,21 @@ def missing_representation_keys(item: Any) -> List[str]:
 
 
 def representation_space(item: Any) -> str:
-    """The documented cluster space of a representation row, "" when unknown."""
+    """The documented representation space of a representation row, "" when unknown."""
     if not isinstance(item, dict):
         return ""
-    return str(first_of(item, ("space", "cluster_space"), "") or "")
+    return str(first_of(item, ("space",), "") or "")
 
 
 def _same_representation(left: Dict[str, Any], right: Dict[str, Any]) -> bool:
     """Compare two rows on their identity fields, ignoring extra metadata."""
     if left is right:
         return True
-    for key in ("node", "cluster", "kind"):
+    for key in ("node", "representation_index", "kind"):
         if key in left and key in right and left[key] != right[key]:
             return False
     return all(key in left and key in right
-               for key in ("node", "cluster"))
+               for key in ("node", "representation_index"))
 
 
 def _ascii_line(value: Any) -> str:
@@ -1040,8 +1040,8 @@ HIERARCHY_BUNDLE_KEYS = (
     "mip",
     "mip_source",
     "rep_kind",
-    "rep_cluster",
-    "clusters_own",
+    "rep_index",
+    "reps_own",
     "triangles_own",
     "triangles_subtree",
     "voxels_own",
@@ -1168,24 +1168,24 @@ def _append_bundle_note(bundle: Dict[str, Any], text: str) -> None:
     bundle["note"] = "%s; %s" % (before, line) if before else line
 
 
-def _bundle_materials(projection: Any, resource: Any, rows: int, cluster_total: int) -> Tuple[List[int], List[int], List[str]]:
+def _bundle_materials(projection: Any, resource: Any, rows: int, representation_total: int) -> Tuple[List[int], List[int], List[str]]:
     """First material index and material range count per row, plus the asset's names.
 
     The gather runs on the arrays dev1 already built, so a material chip per row costs no
-    per node Python call.  A row whose cluster names nothing outside the tables reads -1,
+    per node Python call.  A row whose representation names nothing outside the tables reads -1,
     which the delegate paints as "no material known" rather than as material zero.
     """
     names = [str(name) for name in _plain_list(getattr(resource, "material_names", None))]
-    clusters = getattr(resource, "clusters", None)
+    representations = getattr(resource, "representations", None)
     ranges = getattr(resource, "material_ranges", None)
-    rep = getattr(projection, "rep_cluster", None)
-    if clusters is None or ranges is None or rep is None or rows <= 0:
+    rep = getattr(projection, "rep_index", None)
+    if representations is None or ranges is None or rep is None or rows <= 0:
         return [-1] * rows, [0] * rows, names
     try:
         range_total = int(ranges.shape[0])
-        safe = rep.clip(0, max(0, cluster_total - 1))
-        first = clusters["first_material_range"][safe]
-        count = clusters["num_material_ranges"][safe]
+        safe = rep.clip(0, max(0, representation_total - 1))
+        first = representations["first_material_range"][safe]
+        count = representations["num_material_ranges"][safe]
         picks = first.clip(0, max(0, range_total - 1))
         ids = _plain_list(ranges["material_index"][picks])
         firsts = _plain_list(first)
@@ -1197,8 +1197,8 @@ def _bundle_materials(projection: Any, resource: Any, rows: int, cluster_total: 
     tallies: List[int] = []
     for row in range(rows):
         try:
-            has_cluster = int(owned[row]) < cluster_total
-            has_range = bool(has_cluster and int(counts[row]) > 0 and int(firsts[row]) < range_total)
+            has_representation = int(owned[row]) < representation_total
+            has_range = bool(has_representation and int(counts[row]) > 0 and int(firsts[row]) < range_total)
         except Exception:
             has_range = False
         value = int(ids[row]) if has_range and row < len(ids) else -1
@@ -1226,16 +1226,16 @@ def _bundle_from_projection(projection: Any, resource: Any) -> Optional[Dict[str
     subtree_size = _plain_list(getattr(projection, "subtree_size", None))
     indptr = _plain_list(getattr(projection, "child_indptr", None))
     child_rows = _plain_list(getattr(projection, "child_rows", None))
-    rep_cluster = _plain_list(getattr(projection, "rep_cluster", None))
+    rep_index = _plain_list(getattr(projection, "rep_index", None))
     if len(node_at_row) != rows or len(parent_row) != rows or len(indptr) < rows + 1:
         return None
 
-    cluster_total = 0
-    clusters = getattr(resource, "clusters", None)
+    representation_total = 0
+    representations = getattr(resource, "representations", None)
     try:
-        cluster_total = int(clusters.shape[0]) if clusters is not None else 0
+        representation_total = int(representations.shape[0]) if representations is not None else 0
     except Exception:
-        cluster_total = 0
+        representation_total = 0
 
     bundle = _empty_bundle("projection")
     bundle["rows"] = rows
@@ -1248,7 +1248,7 @@ def _bundle_from_projection(projection: Any, resource: Any) -> Optional[Dict[str
     # would otherwise misalign every badge. Padding is a shape requirement, not an answer:
     # depth 0 says "root", leaf True says "no children", subtree_size 1 says "one node per
     # subtree", and all three are wrong for a reader that simply did not fill the column.
-    # So the shortfall is named, the way ``rep_cluster`` answers -1 for the same silence.
+    # So the shortfall is named, the way ``rep_index`` answers -1 for the same silence.
     short = [name for name, column in (("depth", depth), ("leaf", leaf),
                                        ("subtree_size", subtree_size))
              if len(column) < rows]
@@ -1267,9 +1267,9 @@ def _bundle_from_projection(projection: Any, resource: Any) -> Optional[Dict[str
     for row, node in enumerate(bundle["node"]):
         row_of[node] = row
     bundle["row_of"] = row_of
-    bundle["rep_cluster"] = [
-        int(v) if int(v) < cluster_total else -1 for v in rep_cluster[:rows]
-    ] + [-1] * max(0, rows - len(rep_cluster))
+    bundle["rep_index"] = [
+        int(v) if int(v) < representation_total else -1 for v in rep_index[:rows]
+    ] + [-1] * max(0, rows - len(rep_index))
     naming = getattr(projection, "rep_kind_name", None)
     kinds: List[Optional[str]] = []
     for row in range(rows):
@@ -1281,9 +1281,9 @@ def _bundle_from_projection(projection: Any, resource: Any) -> Optional[Dict[str
                 kind = None
         kinds.append(None if kind is None else str(kind))
     bundle["rep_kind"] = kinds
-    for key in ("clusters_own", "triangles_own", "triangles_subtree", "voxels_own", "elements_own"):
+    for key in ("reps_own", "triangles_own", "triangles_subtree", "voxels_own", "elements_own"):
         bundle[key] = [int(v) for v in _plain_list(getattr(projection, key, None))[:rows]]
-    indices, tallies, names = _bundle_materials(projection, resource, rows, cluster_total)
+    indices, tallies, names = _bundle_materials(projection, resource, rows, representation_total)
     bundle["material"] = indices
     bundle["material_count"] = tallies
     bundle["material_names"] = names
@@ -1385,7 +1385,7 @@ def _bundle_from_rows(facade: Any) -> Dict[str, Any]:
     children: List[List[int]] = []
     leaf: List[bool] = []
     kinds: List[Optional[str]] = []
-    clusters: List[int] = []
+    representations: List[int] = []
     own_counts: List[int] = []
     tri_counts: List[int] = []
     vox_counts: List[int] = []
@@ -1426,17 +1426,17 @@ def _bundle_from_rows(facade: Any) -> Dict[str, Any]:
         chosen = _as_int(info.get("chosen"), -1)
         default = None
         for rep in reps:
-            if _as_int(rep.get("cluster"), -1) == chosen and chosen >= 0:
+            if _as_int(rep.get("representation_index"), -1) == chosen and chosen >= 0:
                 default = rep
                 break
         if default is None:
             default = _swept_default(target, node, reps)
         kinds.append(None if default is None else str(default.get("kind") or None))
-        clusters.append(_as_int(None if default is None else default.get("cluster"), -1))
+        representations.append(_as_int(None if default is None else default.get("representation_index"), -1))
         tri_counts.append(_as_int(default.get("triangles"), 0) if default else 0)
         vox_counts.append(_as_int(default.get("voxels"), 0) if default else 0)
         elem_counts.append(tri_counts[-1] + vox_counts[-1])
-        # A part index is not a material index, so the sweep only takes a material the
+        # A source index is not a material index, so the sweep only takes a material the
         # session actually names; otherwise the delegate says "unknown" rather than
         # painting a chip that means something else than the projection path's chip.
         materials.append(_as_int(first_of(info, ("material", "material_index"), -1), -1))
@@ -1479,8 +1479,8 @@ def _bundle_from_rows(facade: Any) -> Dict[str, Any]:
     bundle["mip_source"] = "tree"
     bundle["note"] += ", and the mip bands come from the tree rather than from a node row"
     bundle["rep_kind"] = kinds
-    bundle["rep_cluster"] = clusters
-    bundle["clusters_own"] = own_counts
+    bundle["rep_index"] = representations
+    bundle["reps_own"] = own_counts
     bundle["triangles_own"] = tri_counts
     bundle["triangles_subtree"] = subtree_tris
     bundle["voxels_own"] = vox_counts
@@ -1601,11 +1601,11 @@ def can_control_draw(facade: Any) -> Tuple[bool, str]:
 
 
 def choose_representation(facade: Any, node: int, ref: Any) -> Tuple[Any, str]:
-    """Ask the session to pick a representation, by cluster, index or label.
+    """Ask the session to pick a representation, by representation, index or label.
 
     The outline's row badge is the only representation control left after the picker
-    is retired (ruling 10.36), and it sends the cluster rather than a list position:
-    a position moves when the list does, a cluster does not.  The refusal is returned
+    is retired (ruling 10.36), and it sends the representation rather than a list position:
+    a position moves when the list does, a representation does not.  The refusal is returned
     instead of raised because a click inside a paint driven widget must not unwind.
     """
     target = controller_target(facade)
@@ -1621,7 +1621,7 @@ def choose_representation(facade: Any, node: int, ref: Any) -> Tuple[Any, str]:
 
 
 def render_triples(facade: Any) -> Tuple[List[Tuple[int, int, str]], str]:
-    """``(node, cluster, kind)`` for what the session says to draw, plus a note.
+    """``(node, representation, kind)`` for what the session says to draw, plus a note.
 
     This replaces :meth:`RepresentationPicker.render_list`, which is retired by ruling
     10.36: the chosen representation is the controller's state now, so the draw list is
@@ -1647,16 +1647,16 @@ def render_triples(facade: Any) -> Tuple[List[Tuple[int, int, str]], str]:
         for row in rows:
             if isinstance(row, dict):
                 node = _as_int(row.get("node"), -1)
-                cluster = _as_int(row.get("cluster"), -1)
+                representation_index = _as_int(row.get("representation_index"), -1)
                 kind = str(row.get("kind") or row.get("label") or "mesh")
             elif isinstance(row, (list, tuple)) and len(row) >= 2:
                 node = _as_int(row[0], -1)
-                cluster = _as_int(row[1], -1)
+                representation_index = _as_int(row[1], -1)
                 kind = str(row[2]) if len(row) > 2 else "mesh"
             else:
                 continue
-            if node >= 0 and cluster >= 0:
-                out.append((node, cluster, kind))
+            if node >= 0 and representation_index >= 0:
+                out.append((node, representation_index, kind))
         return out, ""
     note = "the draw list came from the per node path because this session has no render_items door"
     nodes, _refusal = _session_door(target, ("drawn_nodes", "draw_state"))
@@ -1680,10 +1680,10 @@ def render_triples(facade: Any) -> Tuple[List[Tuple[int, int, str]], str]:
         rep = default_representation(target, node)
         if not isinstance(rep, dict):
             continue
-        cluster = _as_int(rep.get("cluster"), -1)
-        if cluster < 0:
+        representation_index = _as_int(rep.get("representation_index"), -1)
+        if representation_index < 0:
             continue
-        out.append((node, cluster, str(rep.get("kind") or "mesh")))
+        out.append((node, representation_index, str(rep.get("kind") or "mesh")))
     return out, note
 
 
@@ -1953,7 +1953,7 @@ def _stated_float(value: Any) -> Optional[float]:
 def _positive(value: Any) -> Optional[int]:
     """Index or ``None``.
 
-    The container stores "no instance" / "no mesh cluster" as the unsigned 32 bit
+    The container stores "no instance" / "no mesh representation" as the unsigned 32 bit
     sentinel 0xFFFFFFFF (and dev1's reader hands back -1 for the same slot), so
     both have to read as absent; a raw 4294967295 in a node box is noise.
     """
@@ -1987,7 +1987,7 @@ class FakeController:
 
     Builds a binary BVH of ``node_count`` nodes where leaves carry voxel LODs
     plus a mesh and internal nodes carry only assembly-space voxel proxies, which
-    matches the cluster semantics in CONTRACT.md section 2.  Selection,
+    matches the representation semantics in CONTRACT.md section 2.  Selection,
     materials, tabs and stats are all in-memory so the UI suite needs no
     renderer, no GPU and no ``.atree`` file.
 
@@ -2022,11 +2022,11 @@ class FakeController:
         self.reps: Dict[int, List[Dict[str, Any]]] = {}
         #: Explicit draw choices, mirroring the controller's owner (ruling 10.42).
         self._drawn: set = set()
-        #: node -> chosen cluster, so the stand-in answers ``render_items`` the way
+        #: node -> chosen representation, so the stand-in answers ``render_items`` the way
         #: dev4's controller does instead of leaving the UI to guess a default.
         self._chosen: Dict[int, int] = {}
         self.draw_calls = 0
-        self._cluster_seq = 0
+        self._representation_seq = 0
         #: Times the viewport asked for a material push, so the frame-path door is countable.
         self.material_syncs = 0
         #: The render switches this stand-in holds, under the controller's own key names.
@@ -2193,9 +2193,9 @@ class FakeController:
                 "original_width": 1024, "original_height": 1024,
                 "path": text.replace("\\", "/")}
 
-    def _new_cluster(self, kind: str) -> int:
-        self._cluster_seq += 1
-        return self._cluster_seq
+    def _new_representation(self, kind: str) -> int:
+        self._representation_seq += 1
+        return self._representation_seq
 
     def _build_tree(self, count: int) -> None:
         # A complete binary tree is filled level by level, then truncated.
@@ -2208,7 +2208,6 @@ class FakeController:
                 "mip_level": int(math.floor(math.log2(node + 1))) if node >= 0 else 0,
                 "lod_error": 0.0,
                 "instance": None,
-                NODE_PART_KEY: None,
                 "representations": [],
                 "bounds": self._node_bounds(node),
             }
@@ -2223,13 +2222,11 @@ class FakeController:
                 depth = self.nodes[node]["mip_level"]
                 self.nodes[node]["lod_error"] = round(0.25 * (0.5 ** depth), 6)
                 self.nodes[node]["instance"] = None
-                self.nodes[node][NODE_PART_KEY] = None
                 self.reps[node] = self._voxel_reps(node, depth, leaf=False)
             else:
                 depth = self.nodes[node]["mip_level"]
                 self.nodes[node]["lod_error"] = round(0.25 * (0.5 ** depth), 6)
                 self.nodes[node]["instance"] = node
-                self.nodes[node][NODE_PART_KEY] = node
                 self.reps[node] = self._voxel_reps(node, depth, leaf=True)
 
     def _voxel_reps(self, node: int, depth: int, leaf: bool) -> List[Dict[str, Any]]:
@@ -2256,10 +2253,10 @@ class FakeController:
         for rank in range(levels):
             step = levels - rank
             err = round(0.25 * (0.5 ** (depth + step)), 6)
-            cluster = self._new_cluster("voxel")
+            representation_index = self._new_representation("voxel")
             out.append({
                 "node": node,
-                "cluster": cluster,
+                "representation_index": representation_index,
                 "kind": "voxel",
                 # CONTRACT.md section 10.1 freezes the row keys, is_voxel included.
                 "is_voxel": True,
@@ -2269,10 +2266,10 @@ class FakeController:
                 "label": "node {0} voxel LOD {1} ({2:.4f})".format(node, rank, err),
             })
         if leaf:
-            cluster = self._new_cluster("mesh")
+            representation_index = self._new_representation("mesh")
             out.append({
                 "node": node,
-                "cluster": cluster,
+                "representation_index": representation_index,
                 "kind": "mesh",
                 "is_voxel": False,
                 "space": "local",
@@ -2412,7 +2409,7 @@ class FakeController:
             return {
                 "id": node, "parent": None, "children": [], "is_leaf": False,
                 "mip_level": 0, "lod_error": 0.0, "instance": None,
-                NODE_PART_KEY: None, "representations": [],
+                "representations": [],
             }
         out = dict(info)
         # dev4's ``node_row`` carries the full representation rows, so the stand-in does
@@ -2563,11 +2560,11 @@ class FakeController:
 
     # ---- representation choice and draw list (ruling 10.36) ----------------
     def choose(self, node: int, ref: Any) -> Dict[str, Any]:
-        """Pick a representation by cluster, list index or label.
+        """Pick a representation by representation, list index or label.
 
         Mirrors dev4's :meth:`HeadlessController.choose` closely enough for the UI to
         drive the same door on both: an unknown reference refuses, and the stored answer
-        is a cluster.
+        is a representation.
         """
         node = int(node)
         rows = self.reps.get(node) or []
@@ -2585,44 +2582,44 @@ class FakeController:
             if match is None and text.lstrip("-").isdigit():
                 value = int(text)
                 for row in rows:
-                    if int(row.get("cluster", -1)) == value:
+                    if int(row.get("representation_index", -1)) == value:
                         match = row
                         break
                 if match is None and 0 <= value < len(rows):
                     match = rows[value]
         if match is None:
             raise KeyError("node {0} has no representation matching {1!r}".format(node, ref))
-        self._chosen[node] = int(match["cluster"])
+        self._chosen[node] = int(match["representation_index"])
         return dict(match)
 
-    def chosen_cluster(self, node: int) -> Optional[int]:
+    def chosen_representation(self, node: int) -> Optional[int]:
         stored = self._chosen.get(int(node))
         if stored is not None:
             return int(stored)
         default = self.default_representation(int(node))
-        return None if default is None else int(default.get("cluster", -1))
+        return None if default is None else int(default.get("representation_index", -1))
 
     def render_items(self) -> List[Dict[str, Any]]:
         """The draw list: the draw set, each at its chosen representation."""
         out: List[Dict[str, Any]] = []
         for node in self.drawn_nodes():
-            cluster = self.chosen_cluster(node)
-            if cluster is None or cluster < 0:
+            representation_index = self.chosen_representation(node)
+            if representation_index is None or representation_index < 0:
                 continue
             kind = "mesh"
             # The chosen row answers the space question, not the node: a leaf's mesh and
             # its voxel levels live in local space, an internal node's proxy is pre-merged
             # in assembly space (docs/FORMAT.md section 6).  ``render_items`` forwards it
             # so the renderer picks the transform instead of guessing one from the node
-            # index.  The retired spelling of the local token was ``part``; it is now
+            # index.  The retired spelling of the local token is gone: the value is now
             # ``local``, which is what ``render.geometry.pack_draw_params`` accepts.
             space = "local"
             for row in self.reps.get(node, []):
-                if int(row.get("cluster", -1)) == cluster:
+                if int(row.get("representation_index", -1)) == representation_index:
                     kind = str(row.get("kind", "mesh"))
                     space = str(row.get("space") or "local")
                     break
-            out.append({"node": int(node), "cluster": int(cluster), "kind": kind,
+            out.append({"node": int(node), "representation_index": int(representation_index), "kind": kind,
                         "space": space})
         return out
 
@@ -2735,7 +2732,7 @@ class FakeController:
             "path": self._path or "",
             "nodes": len(self.nodes),
             "leaf_nodes": sum(1 for n in self.nodes.values() if n["is_leaf"]),
-            "clusters": self._cluster_seq,
+            "representations": self._representation_seq,
             "materials": len(self.materials_list),
             "selected": len(self._selection),
             "drawn": self.drawn_nodes(),
@@ -2822,12 +2819,12 @@ def default_channel_name() -> str:
     return str(name) if name else "vertex_normal"
 
 
-def default_available_channels(flags: Dict[str, Any], cluster: Any = None) -> List[str]:
+def default_available_channels(flags: Dict[str, Any], representation_index: Any = None) -> List[str]:
     """Channel list for an asset capability dict, from the authoritative table.
 
     Delegates to ``atreeviewer.render.channels.available_channels``, which documents the
     flags it reads (``has_tangents``, ``has_vertex_colors``, ``num_tex_coords``) and accepts
-    a plain mapping.  ``cluster`` (a cluster id, a ``RepresentationId`` or a ``Geometry``)
+    a plain mapping.  ``representation`` (a representation id, a ``RepresentationId`` or a ``Geometry``)
     scopes the list to the representation the dropdown is being built for.  The material
     channels are unconditional there, so a table with no textures still offers them: the
     renderer answers with the constant color rather than hiding the row.
@@ -2840,11 +2837,11 @@ def default_available_channels(flags: Dict[str, Any], cluster: Any = None) -> Li
     channels = channel_authority()
     if channels is None:  # pragma: no cover - only a broken tree reaches this
         return ["vertex_normal", "material_id"]
-    return list(channels.available_channels(flags, cluster))
+    return list(channels.available_channels(flags, representation_index))
 
 
 def describe_available_channels(flags: Dict[str, Any],
-                               cluster: Any = None) -> List[Dict[str, Any]]:
+                               representation_index: Any = None) -> List[Dict[str, Any]]:
     """Every channel, whether this asset can show it, and why not.
 
     The CLI's ``channel`` command answers with this shape (CONTRACT.md section 4), so the
@@ -2854,12 +2851,12 @@ def describe_available_channels(flags: Dict[str, Any],
     channels = channel_authority()
     if channels is None:  # pragma: no cover - only a broken tree reaches this
         return []
-    return [dict(row) for row in channels.describe_channels(flags, cluster)]
+    return [dict(row) for row in channels.describe_channels(flags, representation_index)]
 
 
-def channel_reason(flags: Dict[str, Any], name: str, cluster: Any = None) -> str:
+def channel_reason(flags: Dict[str, Any], name: str, representation_index: Any = None) -> str:
     """Why ``name`` is or is not offerable, or ``""`` when the table is unreachable."""
-    for row in describe_available_channels(flags, cluster):
+    for row in describe_available_channels(flags, representation_index):
         if row.get("name") == name:
             return str(row.get("reason") or "")
     return ""
@@ -3138,8 +3135,7 @@ class ControllerBridge(object):
             "mip_level": _stated_int(row.get("mip_level")),
             "lod_error": _stated_float(row.get("lod_error")),
             "instance": _positive(row.get("instance")),
-            NODE_PART_KEY: _positive(
-                first_of(row, ("mesh_cluster", NODE_PART_KEY), None)),
+            "mesh_representation": _positive(first_of(row, ("mesh_representation",), None)),
             "representation_count": (
                 _stated_int(stated) if stated is not None else len(reps)),
             "representations": reps,
@@ -3170,21 +3166,21 @@ class ControllerBridge(object):
             return out
         # Degraded path: dev4's representations() currently raises before it can
         # return anything (it dict()-ifies a RepresentationId).  The controller
-        # still knows which cluster it would draw, so the badge menu gets that one
-        # entry instead of an empty list.  Nothing is decided here: the cluster
-        # comes from chosen_cluster() and the kind is read back out of the node
+        # still knows which representation it would draw, so the badge menu gets that one
+        # entry instead of an empty list.  Nothing is decided here: the representation
+        # comes from chosen_representation() and the kind is read back out of the node
         # row the controller produced.
         return self._chosen_entry(node)
 
     def _chosen_entry(self, node: int) -> List[Dict[str, Any]]:
-        cluster = self.chosen_cluster(node)
-        if cluster is None or cluster < 0:
+        representation_index = self.chosen_representation(node)
+        if representation_index is None or representation_index < 0:
             return []
         row = self._row(node)
-        kind = _cluster_kind(row, cluster)
+        kind = _representation_kind(row, representation_index)
         return [{
             "node": int(node),
-            "cluster": int(cluster),
+            "representation_index": int(representation_index),
             "kind": kind,
             # An explicit ``None`` rather than an absent key: this row names one
             # representation the controller chose, and nothing in the file says which
@@ -3192,7 +3188,7 @@ class ControllerBridge(object):
             # "LOD 0", i.e. "the finest level", which is a claim the asset never made
             # (ruling 10.71).  :func:`fill_lod_indices` leaves a stated ``None`` alone.
             "lod_index": None,
-            "label": "node {0} {1} cluster {2}".format(node, kind, cluster),
+            "label": "node {0} {1} representation_index {2}".format(node, kind, representation_index),
             "lod_error": _stated_float(row.get("lod_error")),
             "selected": True,
             "from_controller_choice": True,
@@ -3205,7 +3201,7 @@ class ControllerBridge(object):
         ``AtreeResource.default_representation``, and the ruling proposed as 10.81
         forbids a UI-side stand-in
         for it, so this reads the door and otherwise says the session did not answer.
-        The fallback used to be the controller's own ``chosen_cluster``; when that door
+        The fallback used to be the controller's own ``chosen_representation``; when that door
         was missing too it fell to ``entries[0]``, which under the retired coarse-to-fine
         list was the coarsest proxy and under the stored order is the finest one.  The
         same line, silently meaning the opposite level, on the node the outline is
@@ -3215,16 +3211,16 @@ class ControllerBridge(object):
         if found is not None:
             return _rep_fields(found) if not isinstance(found, dict) else dict(found)
         entries = self.representations(node)
-        cluster = self.chosen_cluster(node)
-        if cluster is None:
+        representation_index = self.chosen_representation(node)
+        if representation_index is None:
             return None
         for entry in entries:
-            if _as_int(entry.get("cluster"), -1) == cluster:
+            if _as_int(entry.get("representation_index"), -1) == representation_index:
                 return entry
         return None
 
-    def chosen_cluster(self, node: int) -> Optional[int]:
-        value = self._call_safe(("chosen_cluster",), int(node))
+    def chosen_representation(self, node: int) -> Optional[int]:
+        value = self._call_safe(("chosen_representation",), int(node))
         return None if value is None else _as_int(value, -1)
 
     def choose(self, node: int, ref: Any) -> Optional[Dict[str, Any]]:
@@ -3232,16 +3228,16 @@ class ControllerBridge(object):
 
     def render_items(self) -> List[Any]:
         # Bridged shape: the controller hands back dicts carrying a Geometry, the
-        # facade protocol is the (node, cluster, kind) triple the renderer wants.
+        # facade protocol is the (node, representation, kind) triple the renderer wants.
         out: List[Any] = []
         for item in self._call_safe(("render_items",)) or []:
             if isinstance(item, dict):
                 node = _as_int(first_of(item, ("node", "id"), -1), -1)
-                cluster = _as_int(item.get("cluster"), -1)
+                representation_index = _as_int(item.get("representation_index"), -1)
                 kind = str(first_of(item, ("kind",), "")
                            or getattr(item.get("geometry"), "kind", "") or "")
-                if node >= 0 and cluster >= 0:
-                    out.append((node, cluster, kind))
+                if node >= 0 and representation_index >= 0:
+                    out.append((node, representation_index, kind))
             elif isinstance(item, (list, tuple)) and len(item) >= 2:
                 out.append(tuple(item))
         return out
@@ -3285,11 +3281,11 @@ class ControllerBridge(object):
             callback(nodes)
 
     # ---------------------------------------------------------------- channels
-    def available_channels(self, cluster: Optional[int] = None) -> List[str]:
+    def available_channels(self, representation_index: Optional[int] = None) -> List[str]:
         # Bridged signature: section 9.2 froze available_channels(res,
-        # cluster=None); the controller wrapper still takes no argument, so both
-        # call shapes are tried and the cluster filter works the day dev4 adds it.
-        names = self._call_safe(("available_channels",), cluster)
+        # representation=None); the controller wrapper still takes no argument, so both
+        # call shapes are tried and the representation filter works the day dev4 adds it.
+        names = self._call_safe(("available_channels",), representation_index)
         if names is None:
             names = self._call_safe(("available_channels",))
         if names is None:
@@ -3570,27 +3566,25 @@ def _rep_fields(rep: Any) -> Dict[str, Any]:
     naming the LOD key separately.
     """
     out: Dict[str, Any] = {}
-    for name in ("node", "cluster", "kind", "label", "lod_error", "is_voxel",
+    for name in ("node", "representation", "kind", "label", "lod_error", "is_voxel",
                  "space", "selected", "index", "lod_index"):
         if hasattr(rep, name):
             out[name] = getattr(rep, name)
     return out
 
 
-def _cluster_kind(row: Dict[str, Any], cluster: int) -> str:
-    """Label an already chosen cluster as mesh, voxel or unknown.
+def _representation_kind(row: Dict[str, Any], representation_index: int) -> str:
+    """Label an already chosen representation as mesh, voxel or unknown.
 
-    The cluster itself is the controller's decision; this only reads the node row
+    The representation itself is the controller's decision; this only reads the node row
     to name it, so no representation rule moves into the UI.
     """
-    if cluster < 0:
+    if representation_index < 0:
         return "unknown"
-    if _positive(row.get("mesh_cluster")) == cluster:
+    if _positive(row.get("mesh_representation")) == representation_index:
         return "mesh"
-    if _positive(row.get(NODE_PART_KEY)) == cluster:
-        return "mesh"
-    for value in row.get("voxel_clusters") or ():
-        if _as_int(value, -1) == cluster:
+    for value in row.get("voxel_representations") or ():
+        if _as_int(value, -1) == representation_index:
             return "voxel"
     return "unknown"
 

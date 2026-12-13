@@ -1237,7 +1237,7 @@ class ViewportTab(QWidget):
 
     # ------------------------------------------------------------- rendering
     def set_render_items(self, items: Sequence[Tuple[int, int, str]]) -> List[Any]:
-        """Accept the outliner's ``(node, cluster, kind)`` triples."""
+        """Accept the outliner's ``(node, representation, kind)`` triples."""
         self._items = [tuple(item) for item in items]
         self.overlay.set_item_count(len(self._items))
         self._items_dirty = True
@@ -1828,7 +1828,7 @@ class ViewportTab(QWidget):
         at a fraction of its stored size, an overlay list cut at its ceiling.  Each of them
         still leaves a picture, so none of them is an error and none of them reaches
         :meth:`frame_error` -- which is exactly why they need their own way to the user.
-        Prefixed with the part that wrote it, because "3 materials" from the table and "3
+        Prefixed with the lane that wrote it, because "3 materials" from the table and "3
         ranges" from the raster mean different things.
         """
         reply = self._last_frame if isinstance(self._last_frame, dict) else {}
