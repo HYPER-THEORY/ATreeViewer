@@ -52,13 +52,13 @@ The four shipped trees are bakes: one mesh row and one voxel ladder per archetyp
 the archetype rows interleaved from row 0, and the assembly space proxies after the
 whole ladder block. Four calls state that shape:
 
-``write_bake_asset(path, parts, ladders, leaves, tie_end, tie_parts, tie_pairs, ...)``
-    a tree in that layout, with the knobs a bake reader needs: ``tie_parts`` names which
-    archetype carries the duplicated coarse end (one part in the shipped assets),
-    ``tie_pairs`` how many levels share it, ``ladder_errors`` the exact run a part walks,
+``write_bake_asset(path, archetypes, ladders, leaves, tie_end, tie_archetypes, tie_pairs, ...)``
+    a tree in that layout, with the knobs a bake reader needs: ``tie_archetypes`` names which
+    archetype carries the duplicated coarse end (one archetype in the shipped assets),
+    ``tie_pairs`` how many levels share it, ``ladder_errors`` the exact run an archetype walks,
     and ``interleave="bake_interleaved"`` the mesh row positions of the real files. The
     manifest answers with ``bake_case``: the counts, ``mesh_rows``, ``tied_nodes`` and
-    ``tied_parts``, ``tie_groups``, the span and reply list censuses, and
+    ``tied_archetypes``, ``tie_groups``, the span and reply list censuses, and
     ``reply_list_sample`` -- the reply list of one leaf as the reader states it.
 
 ``BAKE_EVIDENCE`` / ``bake_evidence_kwargs(tag)``
@@ -88,6 +88,7 @@ whole ladder block. Four calls state that shape:
 
 from __future__ import annotations
 
+import inspect
 import os
 import sys
 import tempfile
@@ -796,9 +797,9 @@ def write_shape_asset(
 # the shape the current bake actually writes
 #
 # docs/review/v4_truth.md section 8 states how the shipped representation array is
-# laid out, and it is not "all the meshes then all the levels": a part writes its mesh
-# row, then its voxel levels fine to coarse, then the next part's mesh row opens, and
-# the internal node proxies are appended after every part ladder. That makes the mesh
+# laid out, and it is not "all the meshes then all the levels": an archetype writes its mesh
+# row, then its voxel levels fine to coarse, then the next archetype's mesh row opens, and
+# the internal node proxies are appended after every archetype ladder. That makes the mesh
 # rows non contiguous (measured on asset A: rows 0, 10, 19, 28, 36, 43, 50), makes
 # ``mesh_index == span[0] - 1`` a build artefact rather than a format law, and makes a
 # leaf's reply list end on a row whose error is 0.0 while the span before it rose. None
@@ -810,7 +811,7 @@ def write_shape_asset(
 #: The four shipped assets, measured from their own bytes at 93b3663 by
 #: ``synth_atree.asset_layout``, which is the same census the bake plan reproduces. Part order
 #: here is mesh row order, because that is the order the bake lays the ladder block out in:
-#: ``mesh_rows[i]`` is part i's mesh row, ``ladders[i]`` how many voxel levels that part has,
+#: ``mesh_rows[i]`` is archetype i's mesh row, ``ladders[i]`` how many voxel levels that archetype has,
 #: ``leaves[i]`` how many leaf nodes draw it, and ``runs[i]`` which of ``BAKE_LADDER_RUNS`` its
 #: ``lod_error`` values are. The last four numbers are the counts the container carries, the row
 #: the assembly proxies start at, and the stage 6 census: no shipped bake reaches a representation
@@ -831,7 +832,7 @@ BAKE_EVIDENCE = {
         "instances": 1181,
         "voxel_rows": 1229,
         "internal_first_row": 56,
-        "tied_parts": [0],
+        "tied_archetypes": [0],
         "tied_nodes": 94,
         "rule_split_nodes": 94,
         "claim_conflicts": 0,
@@ -857,7 +858,7 @@ BAKE_EVIDENCE = {
         "instances": 787,
         "voxel_rows": 835,
         "internal_first_row": 56,
-        "tied_parts": [0],
+        "tied_archetypes": [0],
         "tied_nodes": 1,
         "rule_split_nodes": 1,
         "claim_conflicts": 0,
@@ -883,7 +884,7 @@ BAKE_EVIDENCE = {
         "instances": 618,
         "voxel_rows": 634,
         "internal_first_row": 20,
-        "tied_parts": [],
+        "tied_archetypes": [],
         "tied_nodes": 0,
         "rule_split_nodes": 0,
         "claim_conflicts": 0,
@@ -909,7 +910,7 @@ BAKE_EVIDENCE = {
         "instances": 146,
         "voxel_rows": 162,
         "internal_first_row": 20,
-        "tied_parts": [],
+        "tied_archetypes": [],
         "tied_nodes": 0,
         "rule_split_nodes": 0,
         "claim_conflicts": 0,
@@ -929,10 +930,10 @@ BAKE_EVIDENCE = {
 #: The seven distinct ``lod_error`` runs the four shipped assets share, in the order the mesh
 #: rows of asset A meet them. The values are what the container stores, read back as float32 and
 #: written here in the shortest form that round trips. The bake uses one run per archetype, so an
-#: asset with seven parts states all seven (A, B) and one with three states the last three (C, D).
+#: asset with seven archetypes states all seven (A, B) and one with three states the last three (C, D).
 #:
 #: Run 0 is the only run that ties: its coarsest value repeats, which is the whole 95 node tie
-#: census of docs/review/v4_truth.md 3 (A has 94 leaves on run 0, B has 1, C and D have no part on
+#: census of docs/review/v4_truth.md 3 (A has 94 leaves on run 0, B has 1, C and D have no archetype on
 #: it). A replica built from these numbers therefore reproduces the tie census without any tie
 #: knob, which is the difference between a fixture that forces a shape and one that states it.
 BAKE_LADDER_RUNS = (
@@ -954,20 +955,69 @@ def bake_evidence_kwargs(tag: str) -> Dict[str, object]:
     # type: (str) -> Dict[str, object]
     """The ``write_bake_asset`` call that reproduces a shipped asset's layout, offline.
 
-    A caller gets ``parts``, ``ladders``, ``leaves``, ``internal_levels``, ``interleave`` and the
-    per part ``ladder_errors``, all read out of ``BAKE_EVIDENCE`` and ``BAKE_LADDER_RUNS``. No tie
-    knob appears, because the tie lives in the values: part 0's run repeats its coarsest error, and
-    a bake that writes those values writes that tie on exactly the parts that carry the run.
+    A caller gets ``archetypes``, ``ladders``, ``leaves``, ``internal_levels``, ``interleave`` and the
+    per archetype ``ladder_errors``, all read out of ``BAKE_EVIDENCE`` and ``BAKE_LADDER_RUNS``. No tie
+    knob appears, because the tie lives in the values: archetype 0's run repeats its coarsest error, and
+    a bake that writes those values writes that tie on exactly the archetypes that carry the run.
     """
     evidence = BAKE_EVIDENCE[tag]
     return {
-        "parts": len(evidence["ladders"]),
+        "archetypes": len(evidence["ladders"]),
         "ladders": list(evidence["ladders"]),
         "leaves": list(evidence["leaves"]),
         "internal_levels": 1,
         "interleave": "bake_interleaved",
         "ladder_errors": [list(BAKE_LADDER_RUNS[i]) for i in evidence["runs"]],
     }
+
+
+#: The keywords the bake vocabulary retired, each mapped to the word that replaced it.
+#: ``write_bake_asset`` ends in ``**kw`` and read none of it, so a caller who still typed the old
+#: word got a knob that was silently dropped: ``write_bake_asset(path, parts=2)`` wrote the
+#: seven archetype default while the caller believed they had asked for two, and the manifest they
+#: then read contradicted the call that produced it. Commit 4f04dce deleted the writer's
+#: ``NAME_SPELLING`` switch with the ruling that a retired word kept alive in the writer is a
+#: compat branch, and a keyword that vanishes without effect is that branch in its quietest form.
+#: So the table works the way ``synth_atree.RETIRED_SPACE_TOKENS`` works for space words: the
+#: retired spelling is not accepted and not ignored, it reaches a sentence naming the live word.
+#: Only the keys are exempt from the gate -- renaming one deletes a refusal -- and the sentence
+#: below that names them is a claim the reader can check.
+RETIRED_BAKE_KWARGS = {
+    "parts": "archetypes",
+    "part": "archetype",
+    "part_rows": "archetype_rows",
+    "parts_asked": "archetypes_asked",
+    "errors_per_part": "errors_per_archetype",
+    "part_of_leaf": "archetype_of_leaf",
+    "part_of_mesh": "archetype_of_mesh",
+    "tie_parts": "tie_archetypes",
+    "tied_parts": "tied_archetypes",
+}
+
+
+def reject_bake_kwargs(writer, kw):
+    # type: (object, Dict[str, object]) -> None
+    """Refuse every keyword ``writer`` does not hold, and name the live word for a retired one.
+
+    ``_bake_builder`` states the rule this enforces across the file: an unexpected key is a
+    failure rather than a silently dropped argument. The live list comes off the signature rather
+    than being copied out of it, because a copied list is a second place to remember. A retired
+    spelling is reported apart from an ordinary typo because the caller needs the new word, not a
+    dump of every parameter they did not mistype.
+    """
+    if not kw:
+        return
+    retired = sorted(name for name in kw if name in RETIRED_BAKE_KWARGS)
+    if retired:
+        raise ValueError(
+            "%s no longer takes %s: the grouping word is retired and the knob is %s "
+            "(NAMING.md P3)" % (writer.__name__, retired,
+                                [RETIRED_BAKE_KWARGS[name] for name in retired]))
+    live = [name for name, param in inspect.signature(writer).parameters.items()
+            if param.kind is not inspect.Parameter.VAR_KEYWORD]
+    unknown = sorted(set(kw) - set(live))
+    if unknown:
+        raise ValueError("%s takes %s, got %s" % (writer.__name__, live, unknown))
 
 
 def _comparable(value):
@@ -1004,7 +1054,7 @@ def verify_bake_evidence(out_dir=None, assets_dir=None, write_replicas=True):
 
     ``replica``  ``write_bake_asset`` on ``bake_evidence_kwargs(tag)`` and the same census over
     the file it wrote. This is the half that proves the writer can state the bake's shape: the
-    counts, the mesh rows, the row the proxies start at, the parts that tie and the number of
+    counts, the mesh rows, the row the proxies start at, the archetypes that tie and the number of
     nodes that tie all have to come out as the shipped asset reports them, from the published
     numbers alone.
 
@@ -1056,17 +1106,17 @@ def verify_bake_evidence(out_dir=None, assets_dir=None, write_replicas=True):
             measured["mesh_rows"] = [measured["mesh_rows"][i] for i in order]
             measured["ladders"] = [measured["ladders"][i] for i in order]
             measured["leaves"] = [measured["leaves"][i] for i in order]
-            # The run each part uses, named by its index into ``BAKE_LADDER_RUNS``. The comparison
+            # The run each archetype uses, named by its index into ``BAKE_LADDER_RUNS``. The comparison
             # goes through float32 because that is the column the container stores: the published
             # run is a decimal that lands on the same 32 bit value, and the measured run is that
             # value read back.
             measured["runs"] = [
                 _ladder_run_index(real["archetypes"][i]["lod_errors"]) for i in order
             ]
-            # Which part carries a tie: the archetype index of a tied archetype is its position in
-            # the file's first leaf order, and the part index is where its mesh row sits once the
+            # Which archetype carries a tie: the archetype index of a tied archetype is its position in
+            # the file's first leaf order, and the archetype index is where its mesh row sits once the
             # mesh rows are ascending, which is the order ``ladders``/``leaves``/``runs`` use.
-            measured["tied_parts"] = sorted(
+            measured["tied_archetypes"] = sorted(
                 measured["mesh_rows"].index(real["archetypes"][index]["mesh_row"])
                 for index in real["tied_archetypes"]
             )
@@ -1097,7 +1147,7 @@ def verify_bake_evidence(out_dir=None, assets_dir=None, write_replicas=True):
                 "mesh_rows": mine["archetype_mesh_rows"],
                 "internal_first_row": mine["internal_first_row"],
                 "tied_nodes": mine["tied_nodes"],
-                "tied_parts": case["tied_parts"],
+                "tied_archetypes": case["tied_archetypes"],
                 "rule_split_nodes": mine["voxel_rule_split_nodes"],
                 "claim_conflicts": len(mine["claim_conflicts"]),
                 "span_entries_out_of_range": len(mine["span_entries_out_of_range"]),
@@ -1117,7 +1167,7 @@ def verify_bake_evidence(out_dir=None, assets_dir=None, write_replicas=True):
                 "mesh_rows": evidence["mesh_rows"],
                 "internal_first_row": evidence["internal_first_row"],
                 "tied_nodes": evidence["tied_nodes"],
-                "tied_parts": evidence["tied_parts"],
+                "tied_archetypes": evidence["tied_archetypes"],
                 "rule_split_nodes": evidence["rule_split_nodes"],
                 "claim_conflicts": 0,
                 "span_entries_out_of_range": 0,
@@ -1142,7 +1192,7 @@ LEAVES_PER_INSTANCE = 1
 
 
 def plan_bake_layout(
-    parts=7,
+    archetypes=7,
     ladders=None,
     leaves=None,
     internal_levels=1,
@@ -1154,18 +1204,18 @@ def plan_bake_layout(
     # type: (int, Optional[Sequence[int]], Optional[Sequence[int]], int, str, int, int, int) -> Dict[str, object]
     """Where every representation row of a bake shaped asset will sit, before writing it.
 
-    ``ladders[p]`` is the number of voxel levels part p has and ``leaves[p]`` the number
+    ``ladders[p]`` is the number of voxel levels archetype p has and ``leaves[p]`` the number
     of leaves that draw it; both default to asset A's measured tables (the leaf counts
     divided by ``scale``, so the file stays a few hundred rows while the layout stays
     A's). ``interleave`` picks the two layouts a reader has to survive:
 
-    ``"bake_interleaved"``  part by part: mesh row, its levels, next mesh row, then all
+    ``"bake_interleaved"``  archetype by archetype: mesh row, its levels, next mesh row, then all
                             the internal node proxies. ``mesh_index == span[0] - 1``
                             holds here and nowhere else, so a reader that relies on it
                             has to be shown the other case.
     ``"meshes_first"``      every mesh row first, then every ladder, then the proxies.
                             Same tree, same ladders, different row ids: the law above is
-                            false, and a mesh row id equals the part id.
+                            false, and a mesh row id equals the archetype id.
 
     ``shared_levels`` asks for rows that a leaf and an internal node both name, and
     ``orphan_rows`` for rows no node names at all. Each such row takes the id right after the
@@ -1174,7 +1224,7 @@ def plan_bake_layout(
     costs one extra index word for the leaf and one for the branch node; an orphan row costs no
     word, because nothing reaches it.
 
-    Returns the row ids, the per part ladder ranges, the proxy range, the counts, and
+    Returns the row ids, the per archetype ladder ranges, the proxy range, the counts, and
     which layout law holds. Nothing here reads a file: it is the plan the writer follows
     and the expectation the manifest is checked against.
     """
@@ -1188,13 +1238,13 @@ def plan_bake_layout(
     ladder_counts = [
         int(v) for v in (BAKE_EVIDENCE["A"]["ladders"] if measured_ladders else ladders)
     ]
-    if len(ladder_counts) < parts:
-        # Repeat the measured pattern for any extra part, so a caller that asks for more
-        # parts than the measurement covers still gets a distinct ladder per part.
-        ladder_counts = ladder_counts + [ladder_counts[index % len(ladder_counts)] for index in range(parts - len(ladder_counts))]
-    ladder_counts = ladder_counts[:parts]
+    if len(ladder_counts) < archetypes:
+        # Repeat the measured pattern for any extra archetype, so a caller that asks for more
+        # archetypes than the measurement covers still gets a distinct ladder per archetype.
+        ladder_counts = ladder_counts + [ladder_counts[index % len(ladder_counts)] for index in range(archetypes - len(ladder_counts))]
+    ladder_counts = ladder_counts[:archetypes]
     if any(count < 1 for count in ladder_counts):
-        raise ValueError("every part needs at least one voxel level, got %s" % (ladder_counts,))
+        raise ValueError("every archetype needs at least one voxel level, got %s" % (ladder_counts,))
     measured_leaves = leaves is None
     # ``scale`` shrinks the *measured* leaf counts of asset A into a file a test can write in
     # a second. A caller who states leaves by hand means those numbers, so they are never
@@ -1204,32 +1254,32 @@ def plan_bake_layout(
         max(LEAVES_PER_INSTANCE, int(round(int(v) / divisor)))
         for v in (BAKE_EVIDENCE["A"]["leaves"] if measured_leaves else leaves)
     ]
-    if len(leaf_counts) < parts:
-        leaf_counts = leaf_counts + [leaf_counts[index % len(leaf_counts)] for index in range(parts - len(leaf_counts))]
-    leaf_counts = leaf_counts[:parts]
+    if len(leaf_counts) < archetypes:
+        leaf_counts = leaf_counts + [leaf_counts[index % len(leaf_counts)] for index in range(archetypes - len(leaf_counts))]
+    leaf_counts = leaf_counts[:archetypes]
     total_leaves = sum(leaf_counts)
     if total_leaves < 2:
         raise ValueError(
             "a bake asset of %d leaves has no internal node, so there is no proxy to "
-            "place after the part ladders; pass leaves that sum to 2 or more" % total_leaves
+            "place after the archetype ladders; pass leaves that sum to 2 or more" % total_leaves
         )
 
     mesh_rows: List[int] = []
     ladder_rows: List[List[int]] = []
     cursor = 0
     if interleave == "bake_interleaved":
-        for part in range(parts):
+        for archetype in range(archetypes):
             mesh_rows.append(cursor)
             cursor += 1
-            ladder_rows.append(list(range(cursor, cursor + ladder_counts[part])))
-            cursor += ladder_counts[part]
+            ladder_rows.append(list(range(cursor, cursor + ladder_counts[archetype])))
+            cursor += ladder_counts[archetype]
     else:
-        mesh_rows = list(range(parts))
-        cursor = parts
-        for part in range(parts):
-            ladder_rows.append(list(range(cursor, cursor + ladder_counts[part])))
-            cursor += ladder_counts[part]
-    part_rows = cursor
+        mesh_rows = list(range(archetypes))
+        cursor = archetypes
+        for archetype in range(archetypes):
+            ladder_rows.append(list(range(cursor, cursor + ladder_counts[archetype])))
+            cursor += ladder_counts[archetype]
+    archetype_rows = cursor
     internal_nodes = max(total_leaves - 1, 0)
     shared_levels = int(shared_levels)
     orphan_rows_count = int(orphan_rows)
@@ -1238,7 +1288,7 @@ def plan_bake_layout(
     if shared_levels > 0 and internal_nodes < 1:
         raise ValueError("a shared row needs an internal node to share with")
     proxies = [
-        part_rows + internal * internal_levels + step
+        archetype_rows + internal * internal_levels + step
         for internal in range(internal_nodes)
         for step in range(internal_levels)
     ]
@@ -1247,16 +1297,16 @@ def plan_bake_layout(
     # a row of its own laid after the proxies, so no mesh row, no ladder and no other span moves
     # its id, and the row under test is not also the row a layout law is stated about. A claimed
     # row is named twice in the index array, once by the branch node and once by a leaf.
-    shared_base = part_rows + len(proxies)
+    shared_base = archetype_rows + len(proxies)
     shared = list(range(shared_base, shared_base + shared_levels)) if internal_nodes else []
     orphans = list(range(shared_base + len(shared), shared_base + len(shared) + orphan_rows_count))
     vci_words = (
-        sum(leaf_counts[p] * ladder_counts[p] for p in range(parts))
+        sum(leaf_counts[p] * ladder_counts[p] for p in range(archetypes))
         + len(proxies)
         + 2 * len(shared)
     )
     return {
-        "parts": parts,
+        "archetypes": archetypes,
         "ladders": ladder_counts,
         "leaves": leaf_counts,
         "internal_levels": int(internal_levels),
@@ -1266,19 +1316,19 @@ def plan_bake_layout(
         "proxy_rows": proxies,
         "shared_rows": shared,
         "orphan_rows": orphans,
-        "part_rows": part_rows,
+        "archetype_rows": archetype_rows,
         "nodes": total_leaves + internal_nodes,
         "leaves_total": total_leaves,
         "internal_nodes": internal_nodes,
-        "representations": part_rows + len(proxies) + len(shared) + len(orphans),
+        "representations": archetype_rows + len(proxies) + len(shared) + len(orphans),
         "voxel_representation_indices": vci_words,
         # The two things a reader must not assume, stated as the layout's own law: the bake
-        # writes ``[mesh row] + [ladder rows]`` per part, so the mesh row is the table row
+        # writes ``[mesh row] + [ladder rows]`` per archetype, so the mesh row is the table row
         # immediately before the span's first stored word. Under the bake layout that holds
-        # for every leaf, under meshes_first it is false as soon as two parts exist (the row
-        # before a ladder is the previous part's coarsest level), and with one part it is
+        # for every leaf, under meshes_first it is false as soon as two archetypes exist (the row
+        # before a ladder is the previous archetype's coarsest level), and with one archetype it is
         # true by accident. The format states neither, which is why both cases need an asset.
-        "expect_layout_law": (interleave == "bake_interleaved" or parts == 1),
+        "expect_layout_law": (interleave == "bake_interleaved" or archetypes == 1),
         # A tie or a reversed span moves the finest *value* away from the first stored word,
         # so the value form of the same sentence is a separate claim, and a knob can be what
         # separates them. The check publishes both; only the layout form is a plan promise.
@@ -1309,7 +1359,7 @@ def _emit_binary_tree(leaf_count, start, out):
 
 def write_bake_asset(
     path: str,
-    parts=7,
+    archetypes=7,
     ladders=None,
     leaves=None,
     internal_levels=1,
@@ -1318,7 +1368,7 @@ def write_bake_asset(
     tie_end=None,
     tie_pairs=2,
     tie_lod_order="created",
-    tie_parts=None,
+    tie_archetypes=None,
     mesh_row_error=None,
     ladder_errors=None,
     descending_nodes=None,
@@ -1336,13 +1386,13 @@ def write_bake_asset(
     tree has them:
 
     ``tie_end``  ``"coarse"``, ``"fine"`` or ``"both"``: repeats the coarsest, the finest
-                 or both ``lod_error`` values at the end of every part ladder, with
+                 or both ``lod_error`` values at the end of every archetype ladder, with
                  ``tie_pairs`` how many levels share the value.
-    ``tie_parts``  which part ladders the tie lands on, as indices into ``ladders``. ``None``
-                 is every part; the shipped bakes tie one part only (``synth_atree.asset_layout``
-                 measured A on part 0 and B on part 0, C and D on none), so naming the part is
+    ``tie_archetypes``  which archetype ladders the tie lands on, as indices into ``ladders``. ``None``
+                 is every archetype; the shipped bakes tie one archetype only (``synth_atree.asset_layout``
+                 measured A on archetype 0 and B on archetype 0, C and D on none), so naming the archetype is
                  what makes an isomorphic tie count come out as the real one rather than as the
-                 leaf total. A part index outside the plan is refused, and a part shorter than
+                 leaf total. An archetype index outside the plan is refused, and an archetype shorter than
                  the tie is refused too, because a silent no-op is the worst outcome a knob can
                  have.
     ``tie_lod_order``  ``"created"`` lists a tied pair in creation order, ``"swapped"``
@@ -1351,32 +1401,36 @@ def write_bake_asset(
                  picks: the pair is what separates a value ranking from a position
                  ranking on a bake shaped span.
     ``ladder_errors``  the ``lod_error`` of each level. One flat sequence is the same ladder for
-                 every part (the historical meaning); a sequence of sequences gives each part its
+                 every archetype (the historical meaning); a sequence of sequences gives each archetype its
                  own run, which is how a replica of a measured asset states its nine real values
-                 on part 0 and its five on the short part. Per part entries must match that
-                 part's level count.
+                 on archetype 0 and its five on the short archetype. Per archetype entries must match that
+                 archetype's level count.
     ``mesh_row_error``  the ``lod_error`` written into every mesh row. ``None`` is the
                  format's own answer, 0.0; a number makes the mesh row rankable, which is
                  how a test shows that a span containing a mesh row is refused by the
                  ladder gate for value reasons and not by any kind check.
     ``descending_nodes``  node ids whose span is stored in the caller's order rather than
                  sorted, which is what makes a reply list fall. The nodes have to hold two
-                 rows or more; a leaf gets a part ladder, a branch node needs
+                 rows or more; a leaf gets an archetype ladder, a branch node needs
                  ``internal_levels`` above 1.
     ``shared_levels``  how many rows a leaf and the root both name. Each is a row of its own,
                  laid after the proxies in assembly space and coarser than every row before it,
                  named once by the root chain and once by the lowest numbered leaf of the first
-                 part. A row a leaf and an internal node both reach has two transform rules, which
+                 archetype. A row a leaf and an internal node both reach has two transform rules, which
                  is the ambiguity docs/CONTRACT.md 10.86 refuses, and no shipped bake carries it.
     ``orphan_rows``  how many voxel rows to add that no node names, which docs/FORMAT.md 7
                  refuses because no transform rule applies. They land after the proxies, so
                  the layout law of every other row is untouched.
 
-    ``manifest["bake_case"]`` states the plan, the measured law that holds, every part's
+    ``manifest["bake_case"]`` states the plan, the measured law that holds, every archetype's
     mesh row, ladder and leaves, the proxy range, the tie groups and the spans whose
     reply list is not monotonic. The writer asserts all of it against the bytes it wrote
     before returning.
+
+    A keyword this signature does not hold is a raise, not a dropped argument, and a keyword on
+    ``RETIRED_BAKE_KWARGS`` says which word replaced it.
     """
+    reject_bake_kwargs(write_bake_asset, kw)
     if tie_end is not None and tie_end not in ("coarse", "fine"):
         raise ValueError(
             "tie_end must be coarse or fine, got %r; a bake asset ties one end per run, "
@@ -1389,61 +1443,61 @@ def write_bake_asset(
             "a tie needs at least two levels sharing a value, got %d; pass tie_end=None for a "
             "strictly increasing ladder" % tie_pairs
         )
-    parts_asked = int(parts)
-    if tie_parts is not None:
-        tie_parts = [int(v) for v in tie_parts]
-        if len(set(tie_parts)) != len(tie_parts):
-            raise ValueError("tie_parts names a part twice: %s" % (tie_parts,))
-        outside = [p for p in tie_parts if not 0 <= p < parts_asked]
+    archetypes_asked = int(archetypes)
+    if tie_archetypes is not None:
+        tie_archetypes = [int(v) for v in tie_archetypes]
+        if len(set(tie_archetypes)) != len(tie_archetypes):
+            raise ValueError("tie_archetypes names an archetype twice: %s" % (tie_archetypes,))
+        outside = [p for p in tie_archetypes if not 0 <= p < archetypes_asked]
         if outside:
             raise ValueError(
-                "tie_parts names %s, this bake has parts 0..%d" % (outside, parts_asked - 1)
+                "tie_archetypes names %s, this bake has archetypes 0..%d" % (outside, archetypes_asked - 1)
             )
         if tie_end is None:
             raise ValueError(
-                "tie_parts names parts to tie but tie_end is None, which ties nothing; "
-                "pass tie_end=\"coarse\" or drop tie_parts"
+                "tie_archetypes names archetypes to tie but tie_end is None, which ties nothing; "
+                "pass tie_end=\"coarse\" or drop tie_archetypes"
             )
         if ladders is not None:
-            too_short = [p for p in tie_parts if int(ladders[p]) < 2]
+            too_short = [p for p in tie_archetypes if int(ladders[p]) < 2]
             if too_short:
                 raise ValueError(
-                    "tie_parts %s name ladders shorter than two levels, where no tie can live"
+                    "tie_archetypes %s name ladders shorter than two levels, where no tie can live"
                     % too_short
                 )
 
-    def _bake_mesh_spec(part):
-        # One cube per part, with both materials used, so a part is distinguishable in the
+    def _bake_mesh_spec(archetype):
+        # One cube per archetype, with both materials used, so an archetype is distinguishable in the
         # material range table as well as by its row id.
         return MeshSpec(
-            CUBE_POSITIONS, CUBE_TRIANGLES, [part % 2] * 8 + [(part + 1) % 2] * 4
+            CUBE_POSITIONS, CUBE_TRIANGLES, [archetype % 2] * 8 + [(archetype + 1) % 2] * 4
         )
 
     plan = plan_bake_layout(
-        parts=parts, ladders=ladders, leaves=leaves, internal_levels=internal_levels,
+        archetypes=archetypes, ladders=ladders, leaves=leaves, internal_levels=internal_levels,
         interleave=interleave, scale=scale, shared_levels=shared_levels, orphan_rows=orphan_rows,
     )
-    # ``ladder_errors`` is either one run for every part or one run per part, told apart by the
-    # element type, so a caller can state nine real values for the tied part and five for a short
+    # ``ladder_errors`` is either one run for every archetype or one run per archetype, told apart by the
+    # element type, so a caller can state nine real values for the tied archetype and five for a short
     # one in the same call.
-    errors_per_part = None
+    errors_per_archetype = None
     if ladder_errors is not None:
         given = list(ladder_errors)
         if given and all(isinstance(v, (list, tuple)) for v in given):
-            if len(given) != plan["parts"]:
+            if len(given) != plan["archetypes"]:
                 raise ValueError(
-                    "ladder_errors holds %d per part runs, the plan has %d parts"
-                    % (len(given), plan["parts"])
+                    "ladder_errors holds %d per archetype runs, the plan has %d archetypes"
+                    % (len(given), plan["archetypes"])
                 )
-            errors_per_part = [[float(v) for v in run] for run in given]
+            errors_per_archetype = [[float(v) for v in run] for run in given]
             wrong = [
-                (part, len(errors_per_part[part]), plan["ladders"][part])
-                for part in range(plan["parts"])
-                if len(errors_per_part[part]) != plan["ladders"][part]
+                (archetype, len(errors_per_archetype[archetype]), plan["ladders"][archetype])
+                for archetype in range(plan["archetypes"])
+                if len(errors_per_archetype[archetype]) != plan["ladders"][archetype]
             ]
             if wrong:
                 raise ValueError(
-                    "ladder_errors runs must match their part level count, wrong at %s" % wrong
+                    "ladder_errors runs must match their archetype level count, wrong at %s" % wrong
                 )
         else:
             if len(given) != plan["ladders"][0]:
@@ -1451,8 +1505,8 @@ def write_bake_asset(
                     "ladder_errors holds %d values, the plan has %d levels"
                     % (len(given), plan["ladders"][0])
                 )
-            errors_per_part = [[float(v) for v in given] for _ in range(plan["parts"])]
-    # Internal node proxies: one row (or more) per branch node, after every part ladder,
+            errors_per_archetype = [[float(v) for v in given] for _ in range(plan["archetypes"])]
+    # Internal node proxies: one row (or more) per branch node, after every archetype ladder,
     # which is the second half of the bake layout law. The tree is walked before any row is
     # made, because which node carries a ladder and which carries a proxy is exactly what an
     # order knob has to aim at, and a knob on a one row span silently does nothing.
@@ -1476,7 +1530,7 @@ def write_bake_asset(
         if short:
             raise ValueError(
                 "nodes %s hold one span row, and an order knob needs two rows to order; aim at a "
-                "leaf, which carries a part ladder (the first leaves are %s), or raise internal_levels "
+                "leaf, which carries an archetype ladder (the first leaves are %s), or raise internal_levels "
                 "above 1 to give a branch node a ladder of its own"
                 % (short, sorted(i for i in range(plan["nodes"]) if i not in branch_indices)[:4])
             )
@@ -1502,28 +1556,28 @@ def write_bake_asset(
     mesh_rows_made: List[int] = []
     if plan["interleave"] == "meshes_first":
         # The contrast layout: every mesh row exists before any level does, so a mesh row
-        # id equals the part id and span[0] - 1 names the previous part's coarsest level.
-        for part in range(plan["parts"]):
+        # id equals the archetype id and span[0] - 1 names the previous archetype's coarsest level.
+        for archetype in range(plan["archetypes"]):
             mesh_rows_made.append(
-                builder.add_mesh_representation(_bake_mesh_spec(part), space=SPACE_LOCAL)
+                builder.add_mesh_representation(_bake_mesh_spec(archetype), space=SPACE_LOCAL)
             )
-    for part in range(plan["parts"]):
+    for archetype in range(plan["archetypes"]):
         if plan["interleave"] == "bake_interleaved":
             mesh_rows_made.append(
-                builder.add_mesh_representation(_bake_mesh_spec(part), space=SPACE_LOCAL)
+                builder.add_mesh_representation(_bake_mesh_spec(archetype), space=SPACE_LOCAL)
             )
-        if mesh_rows_made[part] != plan["mesh_rows"][part]:
+        if mesh_rows_made[archetype] != plan["mesh_rows"][archetype]:
             raise RuntimeError(
                 "mesh row %d landed at %d, the plan said %d"
-                % (part, mesh_rows_made[part], plan["mesh_rows"][part])
+                % (archetype, mesh_rows_made[archetype], plan["mesh_rows"][archetype])
             )
-        count = plan["ladders"][part]
-        ties_here = tie_end is not None and (tie_parts is None or part in tie_parts)
+        count = plan["ladders"][archetype]
+        ties_here = tie_end is not None and (tie_archetypes is None or archetype in tie_archetypes)
         pairs = min(tie_pairs, count)
         if ties_here and pairs < 2:
             raise RuntimeError("a ladder of %d levels cannot hold a tie of %d" % (count, pairs))
-        if errors_per_part is not None:
-            errors = list(errors_per_part[part])
+        if errors_per_archetype is not None:
+            errors = list(errors_per_archetype[archetype])
         else:
             errors = [0.125 * (2.0 ** step) for step in range(count)]
         if ties_here:
@@ -1535,13 +1589,13 @@ def write_bake_asset(
         for step, error in enumerate(errors):
             rows.append(
                 builder.add_voxel_representation(
-                    VoxelSpec(error, pattern_bricks(1 + (step % 2), 2, part + step)),
+                    VoxelSpec(error, pattern_bricks(1 + (step % 2), 2, archetype + step)),
                     space=SPACE_LOCAL,
                 )
             )
-        if rows != plan["ladder_rows"][part]:
+        if rows != plan["ladder_rows"][archetype]:
             raise RuntimeError(
-                "part %d ladder landed at %s, the plan said %s" % (part, rows, plan["ladder_rows"][part])
+                "archetype %d ladder landed at %s, the plan said %s" % (archetype, rows, plan["ladder_rows"][archetype])
             )
         # ``swapped`` lists the tied pair to the tree the other way round. The rows and
         # their representation ids do not change: the container's sort is stable, so the
@@ -1554,10 +1608,10 @@ def write_bake_asset(
                 rows = rows[: count - pairs] + list(reversed(rows[count - pairs:]))
             else:
                 rows = list(reversed(rows[:pairs])) + rows[pairs:]
-        builder.add_group(mesh_rows_made[part], list(rows))
+        builder.add_group(mesh_rows_made[archetype], list(rows))
         ladder_rows.append(rows)
 
-    # The proxy rows themselves: after every part ladder, which is the second half of the
+    # The proxy rows themselves: after every archetype ladder, which is the second half of the
     # bake layout law, and one per level of the branch node that will name them.
     proxy_rows: Dict[int, List[int]] = {}
     for step, (node_index, _child0, _child1) in enumerate(branch_order):
@@ -1575,7 +1629,7 @@ def write_bake_asset(
                 )
             )
         proxy_rows[node_index] = rows
-    first_proxy = plan["part_rows"]
+    first_proxy = plan["archetype_rows"]
     if proxy_rows and min(min(v) for v in proxy_rows.values()) != first_proxy:
         raise RuntimeError("proxies started at %d, the plan said %d" % (min(min(v) for v in proxy_rows.values()), first_proxy))
 
@@ -1629,7 +1683,7 @@ def write_bake_asset(
         orphan_made.append(got)
 
     # Leaves fill the tree in pre-order, each with its own instance, so the leaf count
-    # per part and the mesh row it names are both visible in the node table.
+    # per archetype and the mesh row it names are both visible in the node table.
     leaf_slots: List[int] = []
 
     def walk(count, start):
@@ -1644,37 +1698,37 @@ def write_bake_asset(
     walk(plan["leaves_total"], 0)
     if len(leaf_slots) != plan["leaves_total"]:
         raise RuntimeError("the pre-order walk found %d leaves, the plan said %d" % (len(leaf_slots), plan["leaves_total"]))
-    part_of_leaf: Dict[int, int] = {}
-    # Sweep the parts round robin over the pre-order leaf slots, so the leaves that draw
-    # one part are scattered through the node array rather than sitting in one run. A
-    # bake splits space, not part lists, and a reader that walked the nodes expecting
-    # "the part 0 leaves first" has to be shown this file.
+    archetype_of_leaf: Dict[int, int] = {}
+    # Sweep the archetypes round robin over the pre-order leaf slots, so the leaves that draw
+    # one archetype are scattered through the node array rather than sitting in one run. A
+    # bake splits space, not archetype lists, and a reader that walked the nodes expecting
+    # "the archetype 0 leaves first" has to be shown this file.
     sweep: List[int] = []
-    remaining = {part: count for part, count in enumerate(plan["leaves"])}
+    remaining = {archetype: count for archetype, count in enumerate(plan["leaves"])}
     while any(remaining.values()):
-        for part in list(remaining):
-            if remaining[part]:
-                sweep.append(part)
-                remaining[part] -= 1
+        for archetype in list(remaining):
+            if remaining[archetype]:
+                sweep.append(archetype)
+                remaining[archetype] -= 1
     if len(sweep) != plan["leaves_total"]:
         raise RuntimeError("the leaf sweep is %d wide, not %d" % (len(sweep), plan["leaves_total"]))
-    for slot, part in enumerate(sweep):
-        part_of_leaf[leaf_slots[slot]] = part
+    for slot, archetype in enumerate(sweep):
+        archetype_of_leaf[leaf_slots[slot]] = archetype
 
     # A shared row is a row a leaf and a branch node both name, so the plan needs a leaf to
     # carry it as well: the branch half went onto the root chain above, and the lowest numbered
-    # leaf of the first part takes the other half here. The double claim is then only about the
+    # leaf of the first archetype takes the other half here. The double claim is then only about the
     # two spaces a row can be reached through (docs/CONTRACT.md 10.86), with no mesh row, ladder
     # row or span position moved, which is what makes the row usable as a rejection sample.
     claim_leaf = None
     if shared_made:
         branch_set = {node for node, _, _ in branch_order}
         for index in range(plan["nodes"]):
-            if index not in branch_set and part_of_leaf.get(index) == 0:
+            if index not in branch_set and archetype_of_leaf.get(index) == 0:
                 claim_leaf = index
                 break
         if claim_leaf is None or claim_leaf == root:
-            raise RuntimeError("the claim needs a leaf of part 0 that is not a branch node")
+            raise RuntimeError("the claim needs a leaf of archetype 0 that is not a branch node")
 
     branch_children = {node: (child0, child1) for node, child0, child1 in branch_order}
     nodes: List[Dict[str, object]] = []
@@ -1696,16 +1750,16 @@ def write_bake_asset(
                 }
             )
         else:
-            part = part_of_leaf[index]
+            archetype = archetype_of_leaf[index]
             nodes.append(
                 {
                     "leaf": True,
                     "child0": None,
                     "child1": None,
                     "instance": None,
-                    "mesh": plan["mesh_rows"][part],
-                    "part": part,
-                    "chain": list(ladder_rows[part])
+                    "mesh": plan["mesh_rows"][archetype],
+                    "archetype": archetype,
+                    "chain": list(ladder_rows[archetype])
                     + (shared_made if index == claim_leaf else []),
                     "mip": 0,
                 }
@@ -1771,12 +1825,12 @@ def write_bake_asset(
     case = _check_bake_manifest(
         manifest, plan, tie_end=tie_end, tie_lod_order=tie_lod_order,
         mesh_row_error=mesh_row_error, expect_descending=descending_nodes,
-        tie_parts=tie_parts,
+        tie_archetypes=tie_archetypes,
     )
-    manifest["name"] = "bake_%s_%dparts%s%s%s" % (
-        interleave, plan["parts"],
+    manifest["name"] = "bake_%s_%darchetypes%s%s%s" % (
+        interleave, plan["archetypes"],
         "_tie_" + tie_end if tie_end else "",
-        ("_part" + "_".join(str(p) for p in tie_parts)) if tie_parts else "",
+        ("_archetype" + "_".join(str(p) for p in tie_archetypes)) if tie_archetypes else "",
         "_descended" if descending_nodes else "",
     )
     manifest["bake_case"] = case
@@ -1794,7 +1848,7 @@ def _subtree_height(index, branch_children):
 
 def _check_bake_manifest(
     manifest, plan, tie_end=None, tie_lod_order="created", mesh_row_error=None,
-    expect_descending=None, tie_parts=None,
+    expect_descending=None, tie_archetypes=None,
 ):
     # type: (Dict[str, object], Dict[str, object], Optional[str], str, object, Optional[Sequence[int]], Optional[Sequence[int]]) -> Dict[str, object]
     """Assert the file is the layout the plan promised, then publish what it found.
@@ -1814,23 +1868,23 @@ def _check_bake_manifest(
     mesh_ids = sorted({int(f["mesh_row"]) for f in leaves if f["mesh_row"] is not None})
     if mesh_ids != sorted(plan["mesh_rows"]):
         problems.append("leaf mesh rows %s, planned %s" % (mesh_ids, plan["mesh_rows"]))
-    if len(mesh_ids) != plan["parts"]:
-        problems.append("%d distinct mesh rows for %d parts" % (len(mesh_ids), plan["parts"]))
+    if len(mesh_ids) != plan["archetypes"]:
+        problems.append("%d distinct mesh rows for %d archetypes" % (len(mesh_ids), plan["archetypes"]))
     mesh_contiguous = mesh_ids == list(range(len(mesh_ids)))
-    # A single part makes both layout questions degenerate: one mesh row is id 0, which is
+    # A single archetype makes both layout questions degenerate: one mesh row is id 0, which is
     # contiguous under either interleave, and it is the row before the ladder either way. The
-    # contrast the two layouts exist to provide needs parts >= 2, so a one part asset publishes
+    # contrast the two layouts exist to provide needs archetypes >= 2, so a one archetype asset publishes
     # that it cannot distinguish them instead of failing or pretending.
-    laws_distinguishable = plan["parts"] >= 2
+    laws_distinguishable = plan["archetypes"] >= 2
     if mesh_contiguous != plan["law_mesh_rows_contiguous"] and laws_distinguishable:
         problems.append(
             "mesh rows contiguous=%s, the layout %s said %s"
             % (mesh_contiguous, plan["interleave"], plan["law_mesh_rows_contiguous"])
         )
     # The bake layout law, measured on the file: the row a leaf names as its mesh is the
-    # representation table row immediately before that part's ladder. "Immediately before the
+    # representation table row immediately before that archetype's ladder. "Immediately before the
     # ladder" is read as the row before the *lowest id* the span names, because the bake lays
-    # one part's rows out consecutively in the table; the container then sorts the span by
+    # one archetype's rows out consecutively in the table; the container then sorts the span by
     # error, so the first stored word is only the lowest id while nothing reorders the run.
     table_law = all(
         f["mesh_row"] is not None and f["written"]
@@ -1846,16 +1900,16 @@ def _check_bake_manifest(
     # word actually stored in the span. A swapped fine tie lists the tied pair the other way
     # round, and the container's sort is stable, so the first stored word becomes the second
     # row of the pair and the positional form fails while the table form holds. A reader that
-    # derives a part from "the row before my first word" is reading the positional form.
+    # derives an archetype from "the row before my first word" is reading the positional form.
     position_law = all(
         f["mesh_row"] is not None and f["written"] and f["mesh_row"] == int(f["written"][0]) - 1
         for f in leaves
     )
-    # ``meshes_first`` with one part satisfies the layout law by accident (there is no previous
-    # part), so the contrast asset is only a contrast from two parts up. A caller who asks for
-    # one part gets the accident published instead of a surprise.
+    # ``meshes_first`` with one archetype satisfies the layout law by accident (there is no previous
+    # archetype), so the contrast asset is only a contrast from two archetypes up. A caller who asks for
+    # one archetype gets the accident published instead of a surprise.
     law_by_accident = (
-        plan["interleave"] == "meshes_first" and plan["parts"] == 1 and table_law
+        plan["interleave"] == "meshes_first" and plan["archetypes"] == 1 and table_law
     )
     # The value form of the same sentence, published rather than promised: it holds exactly
     # while the finest row by ``lod_error`` is also the first stored row. A coarse tie keeps
@@ -1867,28 +1921,28 @@ def _check_bake_manifest(
         for f in leaves
     )
     # A branch node names its proxies and, when the caller asked for a claim conflict, a row of
-    # a part ladder too. The two are measured apart: the layout law is about the proxies sitting
+    # an archetype ladder too. The two are measured apart: the layout law is about the proxies sitting
     # after every ladder, and a shared row is by construction inside one, so folding them
     # together would report a working knob as a broken layout.
     planned_shared = [int(v) for v in plan["shared_rows"]]
     proxy_ids = sorted({int(r) for f in internals for r in f["written"]} - set(planned_shared))
     if proxy_ids != sorted(plan["proxy_rows"]):
         problems.append("internal node rows %s, planned %s" % (proxy_ids[:6], plan["proxy_rows"][:6]))
-    after_ladders = bool(proxy_ids) and min(proxy_ids) >= plan["part_rows"]
+    after_ladders = bool(proxy_ids) and min(proxy_ids) >= plan["archetype_rows"]
     if plan["proxy_rows"] and not after_ladders:
         problems.append(
-            "proxies start at %d, which is inside the part ladders ending at %d"
-            % (min(proxy_ids), plan["part_rows"] - 1)
+            "proxies start at %d, which is inside the archetype ladders ending at %d"
+            % (min(proxy_ids), plan["archetype_rows"] - 1)
         )
-    part_of_mesh = {int(row): i for i, row in enumerate(plan["mesh_rows"])}
+    archetype_of_mesh = {int(row): i for i, row in enumerate(plan["mesh_rows"])}
 
-    def _tied_parts_of(fact):
+    def _tied_archetypes_of(fact):
         # type: (Dict) -> Optional[int]
         row = fact["mesh_row"]
-        return part_of_mesh.get(int(row)) if row is not None else None
+        return archetype_of_mesh.get(int(row)) if row is not None else None
 
     tied = [f["node"] for f in facts if f["tied"]]
-    tied_parts = sorted({p for f in facts if f["tied"] for p in [_tied_parts_of(f)] if p is not None})
+    tied_archetypes = sorted({p for f in facts if f["tied"] for p in [_tied_archetypes_of(f)] if p is not None})
     nonmono = [f["node"] for f in facts if not f["monotonic"]]
     reply_monotonic = [
         f["node"] for f in facts if f["leaf"] and f["reply_list_monotonic"]
@@ -1905,7 +1959,7 @@ def _check_bake_manifest(
     # ``reply_lists_mesh_last_by_index`` asks the other question, the one a stored-order reader
     # answers: how many leaves carry a mesh row that indexes past every row of their own span, so
     # sorting the reply list by row puts the mesh row last. A fixture that allocates a mesh row
-    # before each part's ladder has it first everywhere, which is why both are censuses here and
+    # before each archetype's ladder has it first everywhere, which is why both are censuses here and
     # not assertions. ``tests/fixtures/synth_atree.asset_layout`` reports the same names for a
     # shipped asset, so a test can compare a fixture shape against the real one.
     reply_mesh_tail = [
@@ -1920,21 +1974,21 @@ def _check_bake_manifest(
     ]
     if tie_end is not None and not tied:
         problems.append("tie_end %r wrote no tie group" % tie_end)
-    # Which parts carry a tie is a layout fact, not an intention. The real bake puts a
+    # Which archetypes carry a tie is a layout fact, not an intention. The real bake puts a
     # duplicated coarse-end value on exactly one archetype, so a caller who says
-    # ``tie_parts=[0]`` must see tied spans only under part 0: the count of tied nodes then
-    # equals that part's leaf count, and every other part stays strictly ordered. Without this
-    # check a knob that ties everything and a knob that ties one part look identical in the log.
-    if tie_parts is not None:
-        want = sorted(int(p) for p in tie_parts)
-        if tied_parts != want:
+    # ``tie_archetypes=[0]`` must see tied spans only under archetype 0: the count of tied nodes then
+    # equals that archetype's leaf count, and every other archetype stays strictly ordered. Without this
+    # check a knob that ties everything and a knob that ties one archetype look identical in the log.
+    if tie_archetypes is not None:
+        want = sorted(int(p) for p in tie_archetypes)
+        if tied_archetypes != want:
             problems.append(
-                "tie groups landed on parts %s, the caller asked for %s" % (tied_parts, want)
+                "tie groups landed on archetypes %s, the caller asked for %s" % (tied_archetypes, want)
             )
         want_nodes = sum(int(plan["leaves"][p]) for p in want)
         if len(tied) != want_nodes:
             problems.append(
-                "%d nodes carry a tie group, the named parts have %d leaves between them"
+                "%d nodes carry a tie group, the named archetypes have %d leaves between them"
                 % (len(tied), want_nodes)
             )
     if set(nonmono) - set(expect_descending or ()):
@@ -1949,7 +2003,7 @@ def _check_bake_manifest(
     if mesh_row_error is None and not reply_nonmono:
         problems.append("no leaf reply list falls at the mesh row appended after its span")
     # The two claim shapes, measured from the node table rather than from the intention. A bake
-    # reuses a part ladder across the leaves of that part, so "named twice" is normal; what is
+    # reuses an archetype ladder across the leaves of that archetype, so "named twice" is normal; what is
     # not normal is a row a leaf and an internal node both reach, because the two place it under
     # different transforms. That split, not the count of users, is the conflict.
     leaf_of = {int(f["node"]) for f in leaves}
@@ -2000,7 +2054,7 @@ def _check_bake_manifest(
     sample = leaves[0] if leaves else None
     return {
         "interleave": plan["interleave"],
-        "parts": plan["parts"],
+        "archetypes": plan["archetypes"],
         "mesh_rows": mesh_ids,
         "mesh_rows_contiguous": mesh_contiguous,
         "ladder_ranges": [[r[0], r[-1]] for r in plan["ladder_rows"]],
@@ -2008,7 +2062,7 @@ def _check_bake_manifest(
         "leaves": plan["leaves"],
         "internal_levels": plan["internal_levels"],
         "proxy_rows": (
-            [plan["part_rows"], plan["part_rows"] + len(plan["proxy_rows"]) - 1]
+            [plan["archetype_rows"], plan["archetype_rows"] + len(plan["proxy_rows"]) - 1]
             if plan["proxy_rows"]
             else None
         ),
@@ -2034,8 +2088,8 @@ def _check_bake_manifest(
         "leaf_nodes": len(leaves),
         "internal_nodes": len(internals),
         "tied_nodes": tied,
-        "tie_parts": (sorted(int(p) for p in tie_parts) if tie_parts is not None else None),
-        "tied_parts": tied_parts,
+        "tie_archetypes": (sorted(int(p) for p in tie_archetypes) if tie_archetypes is not None else None),
+        "tied_archetypes": tied_archetypes,
         "tie_groups": groups,
         "tie_end": tie_end,
         "tie_lod_order": tie_lod_order,
@@ -2136,11 +2190,11 @@ def write_ladder_asset(
     # type: (Optional[str], Optional[Sequence[float]], int, object, Optional[str], int, str, Optional[Sequence[int]], bool) -> Dict[str, object]
     """The smallest tree that can state a ladder question, with the caller's error run.
 
-    Two parts, each with one mesh row and ``levels`` voxel levels drawn by two leaves, under
+    Two archetypes, each with one mesh row and ``levels`` voxel levels drawn by two leaves, under
     one internal node that carries the proxy row: the layout law of a bake (mesh row then
-    levels per part, proxies after every part ladder) in the fewest rows that still have an
+    levels per archetype, proxies after every archetype ladder) in the fewest rows that still have an
     internal node and two sibling ladders, because a rule about the coarse end of a ladder
-    needs a node that is not a leaf, and a single part satisfies the layout law by accident.
+    needs a node that is not a leaf, and a single archetype satisfies the layout law by accident.
 
     ``errors`` overrides the generated run position by position, which is how a test states
     the exact sequence it wants the reader to walk: a run that repeats, a run whose first
@@ -2175,13 +2229,13 @@ def write_ladder_asset(
             ladder = ladder[: levels - pairs] + [ladder[-1]] * pairs
         else:
             ladder = [ladder[0]] * pairs + ladder[pairs:]
-    # Two parts, both with the same ladder, so the layout laws are distinguishable (a mesh
-    # row of the second part is not the row before its ladder under the other interleave) and
+    # Two archetypes, both with the same ladder, so the layout laws are distinguishable (a mesh
+    # row of the second archetype is not the row before its ladder under the other interleave) and
     # a caller that names a node in ``descending_nodes`` always lands on a leaf span of the
     # stated length. One branch node above them carries the proxy row the bake puts last.
     manifest = write_bake_asset(
         path,
-        parts=2,
+        archetypes=2,
         ladders=[int(levels), int(levels)],
         leaves=[2, 2],
         internal_levels=1,
@@ -2222,14 +2276,14 @@ def write_orphan_asset(path: str, compress: bool = False, **kw):
 
     ``kw["count"]`` how many orphan rows to add (default 1). They are assembly space voxel
     rows coarser than every proxy, so the only thing that separates them from a proxy is that
-    no node names them. The rest of the file is a two part bake, which is what makes the row
+    no node names them. The rest of the file is a two archetype bake, which is what makes the row
     unreferenced rather than merely unused by one node: ``bake_case["orphan_rows"]`` is checked
     against the users the node table actually states.
     """
     extra = int(kw.pop("count", 1))
     if extra < 1:
         raise ValueError("an orphan asset needs at least one row, got %d" % extra)
-    kw.setdefault("parts", 2)
+    kw.setdefault("archetypes", 2)
     kw.setdefault("ladders", [3, 3])
     kw.setdefault("leaves", [2, 2])
     kw.setdefault("internal_levels", 1)
@@ -2269,14 +2323,14 @@ def write_claim_conflict_asset(path: str, compress: bool = False, **kw):
     ``kw["count"]`` how many rows to put in the double claim (default 1). Each is a row of its
     own, laid after every proxy in builder space ``assembly`` and coarser than every row made
     before it, so no mesh row, ladder row or span position moves and every span still reads fine
-    to coarse. The conflict is therefore the only defect in the file. One leaf of the first part
+    to coarse. The conflict is therefore the only defect in the file. One leaf of the first archetype
     and the root both name each row, and ``claim_case`` reports the users, kinds and spaces it
     measured from the tables rather than what the plan asked for.
     """
     extra = int(kw.pop("count", 1))
     if extra < 1:
         raise ValueError("a claim conflict needs at least one shared row, got %d" % extra)
-    kw.setdefault("parts", 2)
+    kw.setdefault("archetypes", 2)
     kw.setdefault("ladders", [3, 3])
     kw.setdefault("leaves", [2, 2])
     kw.setdefault("internal_levels", 1)
@@ -2326,6 +2380,7 @@ def write_empty_ladder_asset(path: str, compress: bool = False, faults=None, **k
     writer and not a fault: ``write_fault_asset("vci_array_empty_but_claimed")`` builds this
     tree and turns the one knob on.
     """
+    reject_bake_kwargs(write_empty_ladder_asset, kw)
     builder = AtreeBuilder(
         num_tex_coords=2, has_tangents=True, has_vertex_colors=False, faults=faults
     )
@@ -2410,7 +2465,7 @@ def bake_fault_ladder(
     chain_nodes=None,
     tie_lod_order="swapped",
     tie_pairs=2,
-    parts=7,
+    archetypes=7,
     internal_levels=1,
     scale=8,
     compress=False,
@@ -2437,7 +2492,7 @@ def bake_fault_ladder(
         chain_nodes = [int(v) for v in kw.pop("descending_nodes")]
     if chain_nodes is None:
         probe = write_bake_asset(
-            path, parts=parts, internal_levels=internal_levels, scale=scale,
+            path, archetypes=archetypes, internal_levels=internal_levels, scale=scale,
             tie_end=end, tie_pairs=tie_pairs, tie_lod_order=tie_lod_order, compress=compress,
             **kw
         )
@@ -2446,7 +2501,7 @@ def bake_fault_ladder(
             raise RuntimeError("no node carries a %s tie of %d rows" % (end, tie_pairs))
     manifest = write_bake_asset(
         path,
-        parts=parts,
+        archetypes=archetypes,
         internal_levels=internal_levels,
         scale=scale,
         tie_end=end,
@@ -2574,17 +2629,17 @@ SHAPE_ASSETS = {
         lambda path, compress: write_bake_asset(path, tie_end="fine", compress=compress),
         "a tie at the fine end, which no shipped bake carries",
     ),
-    "bake_tie_part0": (
+    "bake_tie_archetype0": (
         lambda path, compress: write_bake_asset(
-            path, parts=3, ladders=[4, 3, 5], leaves=[6, 7, 8],
-            tie_end="coarse", tie_parts=[0], compress=compress
+            path, archetypes=3, ladders=[4, 3, 5], leaves=[6, 7, 8],
+            tie_end="coarse", tie_archetypes=[0], compress=compress
         ),
-        "a coarse tie on one part only, which is how a shipped bake states it (A on part 0)",
+        "a coarse tie on one archetype only, which is how a shipped bake states it (A on archetype 0)",
     ),
     "bake_replica_A": (
         lambda path, compress: write_bake_asset(path, compress=compress, **bake_evidence_kwargs("A")),
-        "asset A's real archetype layout from BAKE_EVIDENCE alone: 7 parts, 56 ladder rows, "
-        "proxies from 56, 94 tied leaves on part 0 and none elsewhere, no shipped file needed",
+        "asset A's real archetype layout from BAKE_EVIDENCE alone: 7 archetypes, 56 ladder rows, "
+        "proxies from 56, 94 tied leaves on archetype 0 and none elsewhere, no shipped file needed",
     ),
     "bake_descending": (
         lambda path, compress: write_bake_asset(
@@ -2593,7 +2648,7 @@ SHAPE_ASSETS = {
         "a stored span that is not fine to coarse, on a branch node that carries two levels",
     ),
     "bake_fault_ladder": (
-        lambda path, compress: bake_fault_ladder(path, parts=2, scale=1, compress=compress),
+        lambda path, compress: bake_fault_ladder(path, archetypes=2, scale=1, compress=compress),
         "a tie node whose span also descends, so the end by value and the end by position differ",
     ),
     "bake_orphans": (
@@ -2665,7 +2720,7 @@ SHAPE_VERDICTS = {
     "bake_meshes_first": ("load", None, None),
     "bake_tie_coarse": ("load", None, None),
     "bake_tie_fine": ("load", None, None),
-    "bake_tie_part0": ("load", None, None),
+    "bake_tie_archetype0": ("load", None, None),
     "bake_replica_A": ("load", None, None),
     "bake_descending": ("refuse", "container", REFUSAL_TEXTS["descending_chain"][1]),
     "bake_fault_ladder": ("refuse", "container", REFUSAL_TEXTS["descending_chain"][1]),
@@ -2870,7 +2925,7 @@ def self_check(out_dir: Optional[str] = None, verbose: bool = True) -> Dict[str,
                 print("  bake  %-4s measured %s reply %s" % (tag, {
                     key: measured[key] for key in (
                         "nodes", "representations", "voxel_representation_indices", "instances",
-                        "internal_first_row", "runs", "tied_parts", "tied_nodes")},
+                        "internal_first_row", "runs", "tied_archetypes", "tied_nodes")},
                     {key: measured[key] for key in (
                         "reply_lists", "monotonic_reply_lists", "reply_lists_mesh_tail",
                         "reply_lists_mesh_last_by_index")}))

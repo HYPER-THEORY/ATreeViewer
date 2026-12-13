@@ -104,7 +104,7 @@ Public entry points:
     write_torture_asset(path, compress=False) -> dict   # in synth_assets
     write_tie_asset(path, end=..., swap=...) -> dict     # in synth_assets
     write_shape_asset(path, internal_levels=..., only_leaf=..., internal_tie=...) -> dict
-    write_bake_asset(path, parts=..., leaves=..., ladders=..., interleave=...) -> dict
+    write_bake_asset(path, archetypes=..., leaves=..., ladders=..., interleave=...) -> dict
     write_fault_asset(path, kind, ...) -> dict           # one knob at a time
     Faults(**knobs)                     # the knob set, passed to AtreeBuilder
     node_table(...) / representation_table(...) / voxel_index_table(...)
@@ -354,9 +354,11 @@ BRICK_DTYPE = np.dtype(
 )
 
 RECORD_DTYPES = {
-    # Keyed by payload slot, not by name: NAMING.md A01/A02 change two of the
-    # twelve words and no slot number, so the dtype table survives the rename
-    # untouched. dtype_of(name) accepts either spelling.
+    # Keyed by payload slot, not by name: NAMING.md A01/A02 changed two of the
+    # twelve words and no slot number, so the dtype table never moved. There is
+    # also one spelling to ask with: dtype_of("clusters") is refused by array_slot, which
+    # accepts only names the published table holds, so a caller that
+    # still speaks the retired word gets a sentence instead of another dtype.
     SLOT_INSTANCES: INSTANCE_DTYPE,
     SLOT_NODES: NODE_DTYPE,
     SLOT_REPRESENTATIONS: REPRESENTATION_DTYPE,
@@ -1084,10 +1086,10 @@ FAULT_VERDICTS = ("accept", "refuse", "unruled")
 
 CHAIN_ORDER_MODES = ("fine_to_coarse", "as_listed", "reversed")
 
-#: How the parts of an asset are laid out in the representation array. The shipped
-#: bake interleaves (see docs/review/v4_truth.md section 8: a part writes its mesh row,
-#: then its voxel levels fine to coarse, then the next part's mesh row), and that is
-#: the only reason a mesh row id is not the part id. "meshes_first" is the layout the
+#: How the archetypes of an asset are laid out in the representation array. The shipped
+#: bake interleaves (see docs/review/v4_truth.md section 8: an archetype writes its mesh row,
+#: then its voxel levels fine to coarse, then the next archetype's mesh row), and that is
+#: the only reason a mesh row id is not the archetype id. "meshes_first" is the layout the
 #: old table builders produced by construction, and it is kept as a case because a
 #: reader that derives "is this a mesh row" from a row id has to be caught by the pair.
 INTERLEAVE_MODES = ("bake_interleaved", "meshes_first")
