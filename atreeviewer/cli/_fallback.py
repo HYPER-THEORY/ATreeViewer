@@ -1025,7 +1025,7 @@ class FallbackResource(object):
         The first three of stage 5 are also ``core.container.validate_tree``'s, with the same
         texts in the same order: a container that states a contradiction is refused on open, not
         when a caller happens to ask about the row that lies. The span entry bounds and the
-        shared claim are the part the two readers settle differently by construction: production
+        shared claim are the point the two readers settle differently by construction: production
         answers them in ``core.model.HierarchyIndex``, which runs after ``array_views`` returned,
         because they need the leaf and internal walk that builds the owner tables. This oracle
         walks the rows in Python instead of reading them with numpy, so a disagreement about what
@@ -1040,17 +1040,17 @@ class FallbackResource(object):
         nodes = self.nodes
         self._check_tree_shape(nodes)
         self._check_voxel_spans(nodes)
-        representations = self.representation_rows
+        representation_rows = self.representation_rows
         rows = int(self.decode_infos.shape[0])
-        for index in range(int(representations.shape[0])):
-            info = int(representations[index]["decode_info_index"])
+        for index in range(int(representation_rows.shape[0])):
+            info = int(representation_rows[index]["decode_info_index"])
             if info >= rows:
                 raise AtreeFormatError(
                     "representation %d references decode info %d, past the decode info count %d"
                     % (index, info, rows)
                 )
         total_nodes = int(nodes.shape[0])
-        total_reps = int(representations.shape[0])
+        total_reps = int(representation_rows.shape[0])
         total_instances = int(self.instances.shape[0])
         table = self.voxel_representation_indices
         space: Dict[int, str] = {}
@@ -1092,9 +1092,9 @@ class FallbackResource(object):
                     if mesh not in space:
                         owner_instance[mesh] = instance if instance != INVALID_INDEX else -1
                     claim(mesh, "local", index)
-                # A mesh named by an internal node claims no space: part space is what a
+                # A mesh named by an internal node claims no space: local space is what a
                 # leaf owns, and production's leaf walk is the only writer of a mesh row's
-                # space and owning instance. Answering "part" here would state a space the
+                # space and owning instance. Answering the retired spelling here would state a space the
                 # file does not, so the representation keeps the unreferenced verdict and
                 # ``representation_space`` refuses it the same way ``space_name`` does.
             count = int(row["voxel_index_count"])
@@ -1208,7 +1208,7 @@ class FallbackResource(object):
 
         Format 4 removed ``part_index`` from ``PackedInstance``, so an owning placement is the
         only ownership the container still states: a voxel level belongs to its node's space,
-        not to a part, and the production answer is ``mesh_owner_instance``, which is set for
+        not to a source surface, and the production answer is ``mesh_owner_instance``, which is set for
         mesh representations alone. Matching that is the point; the old scan that also answered for a
         leaf's voxel representations was a second, different rule.
         """
@@ -1219,7 +1219,7 @@ class FallbackResource(object):
     def representation_owner_node(self, representation: int) -> Optional[int]:
         """The lowest numbered node that references ``representation``, or ``None``.
 
-        Production's ``cluster_owner_nodes``, which ``cluster_summary`` reports as
+        Production's ``representation_owner_node``, which ``representation_summary`` reports as
         ``owner_node``. A representation no node references has no owner and is refused by
         :meth:`representation_space` long before this is asked about it.
         """
@@ -1433,7 +1433,7 @@ class FallbackResource(object):
         # every later field on the wrong bytes, and the range checks below would then be
         # measuring a slice that means nothing. The old code wrote ``or`` here, which turned a
         # stored zero into the header's own number and made the disagreement invisible.
-        # ``core.resource._decode_mesh_cluster`` checks the stride first for the same reason.
+        # ``core.resource._decode_mesh_representation`` checks the stride first for the same reason.
         stride = int(row["attribute_stride"])
         want = self.mesh_attribute_stride
         if stride != want:
@@ -1497,7 +1497,7 @@ class FallbackResource(object):
     def _decode_voxels(self, representation: int, row: np.void) -> FallbackGeometry:
         brick_start = int(row["brick_offset"])
         brick_count = int(row["num_bricks"])
-        # The same refusals ``core.resource._decode_voxel_cluster`` makes before it trusts a
+        # The same refusals ``core.resource._decode_voxel_representation`` makes before it trusts a
         # brick: a range running past the array and a mask total disagreeing with the representation's
         # own voxel count. Clipping the slice instead would decode a representation with fewer bricks
         # than it claims, and the attribute stream would still be read at the claimed count.
@@ -1683,20 +1683,21 @@ class FallbackResource(object):
     # -- reporting ------------------------------------------------------------
 
     def summary(self) -> Dict[str, object]:
-        representations = self.representation_rows
-        flags = representations["flags"] if representations.shape[0] else np.zeros(0, dtype="<u4")
+        representation_rows = self.representation_rows
+        flags = representation_rows["flags"] if representation_rows.shape[0] else np.zeros(0, dtype="<u4")
         is_voxel = (flags & 1) != 0
-        voxel_reps = int(np.count_nonzero(is_voxel)) if representations.shape[0] else 0
-        mesh_reps = int(representations.shape[0]) - voxel_reps
-        voxels = int(sum(int(v) for v in representations["num_voxels"][is_voxel])) if representations.shape[0] else 0
+        voxel_reps = int(np.count_nonzero(is_voxel)) if representation_rows.shape[0] else 0
+        mesh_reps = int(representation_rows.shape[0]) - voxel_reps
+        voxels = int(sum(int(v) for v in representation_rows["num_voxels"][is_voxel])) if representation_rows.shape[0] else 0
         triangles = (
-            int(sum(int(v) for v in representations["num_tris"][~is_voxel])) if representations.shape[0] else 0
+            int(sum(int(v) for v in representation_rows["num_tris"][~is_voxel])) if representation_rows.shape[0] else 0
         )
         instances = self.instances
         leaf_nodes = int(sum(1 for i in range(self.node_count()) if self.is_leaf(i)))
-        # ``builder_version`` and ``parts`` are gone because format 4 deleted both fields: the
+        # ``builder_version`` and the instance source-surface column are gone because format 4
+        # deleted both fields: the
         # header no longer carries a builder version string, and ``PackedInstance`` no longer
-        # carries ``part_index``, so a part id list is no longer something a container states.
+        # carries ``part_index``, so a source-surface id list is no longer something a container states.
         # The oracle invents neither; ``core.resource.summary`` has to drop them too, and the
         # parity loops that read them belong to whoever migrates that key.
         return {
@@ -1726,7 +1727,7 @@ class FallbackResource(object):
             "lod_sphere": [float(v) for v in self.lod_sphere],
             "counts": {name: int(value) for name, value in dict(self.counts).items()},
             "nodes": self.node_count(),
-            "representations": int(representations.shape[0]),
+            "representations": int(representation_rows.shape[0]),
             "voxel_representations": voxel_reps,
             "mesh_representations": mesh_reps,
             "voxels": voxels,

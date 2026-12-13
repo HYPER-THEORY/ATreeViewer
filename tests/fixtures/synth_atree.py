@@ -13,16 +13,16 @@ It writes format version 4. The layout is reproduced field for field from
 Version 3 is not written and not read: the builder dropped it, so the fixture
 dropped it too. What that means for this module:
 
-* the header is 168 bytes and has no builder_version, no max_cluster_bricks and
+* the header is 168 bytes and has no ``builder_version``, no ``max_cluster_bricks`` and
   no tail padding. It is written from HEADER_FIELDS below, so the offsets the
   writer uses and the offsets read_back parses are the same table.
-* an instance record is a transform plus a max scale only. There is no part
+* an instance record is a transform plus a max scale only. There is no source
   index any more: which representations a placement draws comes from the leaf
   nodes that name the instance, so ``add_instance`` takes a transform and
   nothing else, and the group a mesh representation and its voxel levels belong
   to is keyed by the mesh representation index.
 * a node's voxel chain is ordered **fine to coarse**, LOD0 first (the voxel
-  cluster's lod_error is its voxel size, so that is non-decreasing lod_error).
+  representation's lod_error is its voxel size, so that is non-decreasing lod_error).
   ``pack`` emits the chain in that order however the caller listed it and says
   so in the manifest, because the file has no other way to express the order.
   The order is non-decreasing, **not** strictly increasing: shipped assets repeat
@@ -37,12 +37,12 @@ What the generator can express:
 
 * the 168 byte header with all twelve array counts;
 * any material table (>= 3 materials, NUL terminated blob padded to 4 bytes);
-* mesh clusters with tangents, vertex colors and up to four UV sets, so the
+* mesh representations with tangents, vertex colors and up to four UV sets, so the
   attribute stride formula 4 + 4*tangents + 4*colors + 4*uvs is exercised;
-* voxel clusters made of packed 4x4x4 bricks, including sparse masks, fully
+* voxel representations made of packed 4x4x4 bricks, including sparse masks, fully
   occupied masks, blockMax combinations from 1 to 4 and brick positions that
   cross the 19 bit sign boundary and the two word split of the Y component;
-* part space voxel level chains listed coarse to fine or fine to coarse, which
+* local space voxel level chains listed coarse to fine or fine to coarse, which
   are always written fine to coarse, and assembly space proxies owned by BVH
   internal nodes;
 * leaf instances with rotation plus anisotropic scale;
@@ -80,26 +80,23 @@ Usage, one file per row::
 Every knob composes with ``compress=True``, and a byte edit is recorded with the
 value before and after, so a test can assert on the file rather than on the intent.
 
-Naming switch
--------------
+Published array names
+---------------------
 
-docs/NAMING.md rows A01, A02, A122 and A123 retire the words "clusters" and
-"voxel_cluster_indices" for ``representations`` and ``voxel_representation_indices``,
-and the node field ``mesh_cluster_index`` for ``mesh_representation_index``. dev6
-lands the same rows in ``core/container.py`` and ``cli/_fallback.py``. Every
-internal reference in this module goes through the payload **slot numbers**
-(``SLOT_REPRESENTATIONS`` and friends), never through those words, so the rename is
-one line here: set ``NAME_SPELLING`` to ``"naming"``. Until dev6's rows are merged
-the fixture keeps the spelling the product reader uses, because a manifest count
-dict and a reader count dict are compared for equality by the parity tests and two
-spellings would make that test red for a reason that has nothing to do with bytes.
-
-Which published words the flip moves, and which it does not::
+docs/NAMING.md rows A01, A02, A122 and A123 are landed, so this fixture publishes
+one spelling only: slot 3 is ``voxel_representation_indices``, slot 4 is
+``representations``, and the node mesh lane is ``mesh_representation_index``. There
+is no switch and no second spelling, because a retired word kept alive in the
+writer is a compat branch, and round 3 retires the words with no transition. Every
+internal reference goes through the payload **slot numbers**
+(``SLOT_REPRESENTATIONS`` and friends), never through those words, so a name here is
+a label on a dict rather than an offset: the bytes are positional and renaming a
+word moves no field (NAMING.md 1.5 W8). What the published words cover::
 
     manifest["counts"], read_back()["counts"], read_back()["ranges"]  follow ARRAY_NAMES
     manifest["arrays"]           keeps this module's own keys (PACK_KEYS), always
-    manifest["nodes"][i]         carries both mesh lane spellings, same integer
-    the bytes                    identical either way (checked by cache/probe_faults_dev4.py)
+    manifest["nodes"][i]         one mesh lane key, in the A122 spelling
+    the bytes                    unaffected by any of it
 
 Public entry points:
 
@@ -134,7 +131,7 @@ POSITION_MASK = (1 << BRICK_POSITION_BITS) - 1
 SIGN_SHIFT = 32 - BRICK_POSITION_BITS
 K_INVALID_INDEX = np.uint32(0xFFFFFFFF)
 K_ROOT_PARENT_LOD_ERROR = np.float32(1e10)
-CLUSTER_FLAG_VOXEL = 1
+REPRESENTATION_FLAG_VOXEL = 1
 NORMAL_BITS = 8
 UV_BITS = 16
 MAX_UVS = 4
@@ -156,23 +153,10 @@ SLOT_MESH_ATTRIBUTES = 9
 SLOT_BRICKS = 10
 SLOT_VOXEL_ATTRIBUTES = 11
 
-#: Slots 3 and 4 in the words the format uses today (NAMING.md rows A01, A02).
-RETIRED_ARRAY_NAMES = (
-    "material_names",
-    "instances",
-    "nodes",
-    "voxel_cluster_indices",
-    "clusters",
-    "material_ranges",
-    "decode_infos",
-    "mesh_positions",
-    "mesh_indices",
-    "mesh_attributes",
-    "bricks",
-    "voxel_attributes",
-)
-#: The same slots after the rename dev6 lands this wave.
-NAMING_ARRAY_NAMES = (
+#: The twelve slots in the words the format uses (NAMING.md rows A01, A02). The
+#: order is the payload order; a word here is a dict label, so renaming one moves
+#: no byte and no offset.
+ARRAY_NAMES = (
     "material_names",
     "instances",
     "nodes",
@@ -186,33 +170,25 @@ NAMING_ARRAY_NAMES = (
     "bricks",
     "voxel_attributes",
 )
-#: Which spelling this fixture publishes in manifests and read_back dicts. Flip to
-#: "naming" in the same integration that lands A01/A02 in core/container.py and
-#: cli/_fallback.py: a manifest count dict and a reader count dict are compared for
-#: equality by the parity tests, and two different word sets would make that red for
-#: a reason that has nothing to do with the bytes.
-NAME_SPELLING = "retired"
-ARRAY_NAMES = NAMING_ARRAY_NAMES if NAME_SPELLING == "naming" else RETIRED_ARRAY_NAMES
-#: PackedNode's mesh lane, NAMING.md row A122.
-NODE_MESH_FIELD = "mesh_representation_index" if NAME_SPELLING == "naming" else "mesh_cluster_index"
+#: PackedNode's mesh lane, NAMING.md row A122. The label moves; offset 60 does not.
+NODE_MESH_FIELD = "mesh_representation_index"
 
-# Both spellings resolve to one slot, so a test written against either word works
-# before and after the rename lands.
+# The slot map is derived from the tuple, so a published name and its payload slot
+# cannot drift apart.
 ARRAY_NAME_SLOTS = {}
-for _slot, _naming, _retired in zip(range(12), NAMING_ARRAY_NAMES, RETIRED_ARRAY_NAMES):
-    ARRAY_NAME_SLOTS[_naming] = _slot
-    ARRAY_NAME_SLOTS[_retired] = _slot
-del _slot, _naming, _retired
+for _slot, _name in enumerate(ARRAY_NAMES):
+    ARRAY_NAME_SLOTS[_name] = _slot
+del _slot, _name
 
 
 def array_slot(name):
     # type: (str) -> int
-    """Payload slot of an array named in either spelling."""
+    """Payload slot of an array named as the format names it."""
     try:
         return ARRAY_NAME_SLOTS[name]
     except KeyError:
         raise KeyError(
-            "unknown array name %r, the table is %s" % (name, list(NAMING_ARRAY_NAMES))
+            "unknown array name %r, the table is %s" % (name, list(ARRAY_NAMES))
         )
 
 
@@ -284,7 +260,7 @@ def _header_extent():
 assert _header_extent() == HEADER_SIZE, "the header table must cover exactly 168 bytes"
 
 # PackedInstance: rows 0-2 of the placement matrix plus its largest axis scale.
-# The v3 part_index lane is gone from the format, so nothing here names it.
+# The v3 ``part_index`` lane is gone from the format, so nothing here names it.
 INSTANCE_DTYPE = np.dtype(
     [
         ("transform", "<f4", (3, 4)),
@@ -310,13 +286,13 @@ NODE_DTYPE = np.dtype(
         # mesh representation this leaf draws, K_INVALID_INDEX for an internal node.
         (NODE_MESH_FIELD, "<u4"),
         # The chain at voxel_index_offset runs fine to coarse in v4: LOD0 first,
-        # so the lod_error of the named clusters never decreases. Equal errors are
+        # so the lod_error of the named representations never decreases. Equal errors are
         # legal and only ever measured at the coarse end of a shipped ladder.
         ("voxel_index_offset", "<u4"),
         ("voxel_index_count", "<u4"),
     ],
 )
-CLUSTER_DTYPE = np.dtype(
+REPRESENTATION_DTYPE = np.dtype(
     [
         ("flags", "<u4"),
         ("lod_error", "<f4"),
@@ -356,7 +332,7 @@ RECORD_DTYPES = {
     # untouched. dtype_of(name) accepts either spelling.
     SLOT_INSTANCES: INSTANCE_DTYPE,
     SLOT_NODES: NODE_DTYPE,
-    SLOT_REPRESENTATIONS: CLUSTER_DTYPE,
+    SLOT_REPRESENTATIONS: REPRESENTATION_DTYPE,
     SLOT_MATERIAL_RANGES: MATERIAL_RANGE_DTYPE,
     SLOT_DECODE_INFOS: DECODE_INFO_DTYPE,
     SLOT_BRICKS: BRICK_DTYPE,
@@ -621,7 +597,7 @@ class BrickSpec(object):
 class MeshSpec(object):
     """The geometry of one mesh representation.
 
-    v3 callers named the part this mesh belonged to. v4 has no such field on the
+    v3 callers named the source mesh a representation came from. v4 has no such
     record or on the instance, so ownership is stated where the format states it:
     by the leaf nodes that name this mesh representation, which is what
     ``AtreeBuilder.representations_of_instance`` reads back out of the node array.
@@ -643,11 +619,11 @@ class MeshSpec(object):
 class VoxelSpec(object):
     def __init__(self, lod_error: float, bricks: Sequence[BrickSpec]) -> None:
         if lod_error <= 0.0:
-            raise ValueError("a voxel cluster needs lod_error > 0")
+            raise ValueError("a voxel representation needs lod_error > 0")
         self.lod_error = float(lod_error)
         self.bricks = list(bricks)
         if not self.bricks:
-            raise ValueError("a voxel cluster needs at least one brick")
+            raise ValueError("a voxel representation needs at least one brick")
 
 
 # -----------------------------------------------------------------------------
@@ -656,9 +632,9 @@ class VoxelSpec(object):
 
 
 def chain_lod_errors(chain: Sequence[int], voxel_specs: Sequence[Optional[VoxelSpec]]) -> List[float]:
-    """The lod_error of every cluster in a node chain, in the order given.
+    """The lod_error of every representation in a node chain, in the order given.
 
-    Raises when the chain is not a chain of distinct voxel clusters, which is the
+    Raises when the chain is not a chain of distinct voxel representations, which is the
     one thing the reader cannot recover: it would pick an LOD band that is not
     ordered by error.
     """
@@ -667,10 +643,10 @@ def chain_lod_errors(chain: Sequence[int], voxel_specs: Sequence[Optional[VoxelS
     for entry in chain:
         index = int(entry)
         if index in seen:
-            raise ValueError("a node names voxel cluster %d twice" % index)
+            raise ValueError("a node names voxel representation %d twice" % index)
         seen.add(index)
         if not 0 <= index < len(voxel_specs) or voxel_specs[index] is None:
-            raise ValueError("voxel chain entry %d is not a voxel cluster" % index)
+            raise ValueError("voxel chain entry %d is not a voxel representation" % index)
         errors.append(float(voxel_specs[index].lod_error))
     return errors
 
@@ -678,13 +654,13 @@ def chain_lod_errors(chain: Sequence[int], voxel_specs: Sequence[Optional[VoxelS
 def order_voxel_chain(
     chain: Sequence[int], voxel_specs: Sequence[Optional[VoxelSpec]]
 ) -> List[int]:
-    """A node's voxel clusters as v4 stores them: fine to coarse, LOD0 first.
+    """A node's voxel representations as v4 stores them: fine to coarse, LOD0 first.
 
-    A voxel cluster's lod_error is its voxel size, so fine to coarse is
+    A voxel representation's lod_error is its voxel size, so fine to coarse is
     non-decreasing lod_error. PackedNode::voxelIndexCount says the stored order is
     that one and the container has nothing else to say it with, so the writer
     fixes the order rather than trusting the caller's: the fixtures were written
-    against v3, where a part's levels ran coarse to fine, and the bytes must not
+    against v3, where one source mesh's levels ran coarse to fine, and the bytes must not
     carry that order any more. Equal errors keep the caller's relative order.
     """
     entries = [int(v) for v in chain]
@@ -705,26 +681,26 @@ def chain_evidence(
 
     ``written`` is the order the bytes carry, ``requested`` the order the caller
     listed. The chain's LOD numbers are positions in ``written``, so they are a
-    property of the file, not of the errors: two clusters can share a lod_error and
+    property of the file, not of the errors: two representations can share a lod_error and
     the format still calls the earlier stored one LOD n and the later one LOD n+1.
 
     The tie rule this documents (docs/order_impact.md section 5, and the same
     sentences FORMAT.md 8.1 is moving to) is: the coarsest of a set is the member
     with the greatest lod_error and the finest the member with the least, and on a
     tie the answer is the member with the **smallest LOD number**, i.e. the earliest
-    stored entry of the tie group. ``finest_cluster`` and ``coarsest_cluster`` are
+    stored entry of the tie group. ``finest_representation`` and ``coarsest_representation`` are
     that answer computed against the written order, so a test compares its reader to
     the fixture rather than re-deriving the rule a third time.
 
     Returns::
 
         {"written", "requested", "lod_errors", "lod_numbers", "tie_groups",
-         "finest_cluster", "coarsest_cluster", "monotonic", "direction"}
+         "finest_representation", "coarsest_representation", "monotonic", "direction"}
     """
     entries = [int(v) for v in written]
     wanted = [int(v) for v in requested]
     errors = [float(voxel_specs[i].lod_error) for i in entries] if entries else []
-    ranks = {cluster: position for position, cluster in enumerate(entries)}
+    ranks = {representation_index: position for position, representation_index in enumerate(entries)}
     groups: List[Dict[str, object]] = []
     position = 0
     while position < len(entries):
@@ -736,13 +712,13 @@ def chain_evidence(
                 {
                     "lod_error": errors[position],
                     "positions": list(run),
-                    "clusters": [entries[p] for p in run],
+                    "representations": [entries[p] for p in run],
                     "lod_numbers": list(run),
                     # smallest LOD number of the group wins both the finest and the
                     # coarsest question, which is the whole content of the tie rule.
-                    "winner_cluster": entries[run[0]],
+                    "winner_representation": entries[run[0]],
                     "winner_lod_number": run[0],
-                    "loser_clusters": [entries[p] for p in run[1:]],
+                    "loser_representations": [entries[p] for p in run[1:]],
                     "requested_positions": {c: wanted.index(c) for c in entries[run[0] : run[-1] + 1]},
                 }
             )
@@ -768,8 +744,8 @@ def chain_evidence(
         "lod_numbers": {int(c): int(p) for c, p in ranks.items()},
         "tie_groups": groups,
         "tied": bool(groups),
-        "finest_cluster": None if finest is None else entries[finest],
-        "coarsest_cluster": None if coarsest is None else entries[coarsest],
+        "finest_representation": None if finest is None else entries[finest],
+        "coarsest_representation": None if coarsest is None else entries[coarsest],
         "monotonic": not decreasing,
         "direction": direction,
     }
@@ -938,8 +914,8 @@ PACK_KEYS = (
     "material_blob",           # SLOT_MATERIAL_NAMES
     "instances",               # SLOT_INSTANCES
     "nodes",                   # SLOT_NODES
-    "voxel_cluster_indices",   # SLOT_VOXEL_REPRESENTATION_INDICES
-    "clusters",                # SLOT_REPRESENTATIONS
+    "voxel_representation_indices",   # SLOT_VOXEL_REPRESENTATION_INDICES
+    "representations",                # SLOT_REPRESENTATIONS
     "material_ranges",
     "decode_infos",
     "mesh_positions",
@@ -1016,14 +992,14 @@ class AtreeBuilder(object):
 
         self.material_names: List[str] = []
         self.instances: List[Dict[str, object]] = []
-        # Groups of representations that came from one source part, keyed by the
+        # Groups of representations that came from one source mesh, keyed by the
         # mesh representation index. The name follows dev2's NAMING.md later; the
         # container stores none of it.
         self.groups: List[Dict[str, object]] = []
         self.nodes: List[Dict[str, object]] = []
         self.mesh_specs: List[Optional[MeshSpec]] = []
         self.voxel_specs: List[Optional[VoxelSpec]] = []
-        self.cluster_space: List[str] = []
+        self.representation_space: List[str] = []
         # node index -> the chain as pack() wrote it, filled by pack().
         self.written_chains: Dict[int, List[int]] = {}
         # node index -> chain_evidence() of the written chain, filled by pack().
@@ -1040,43 +1016,43 @@ class AtreeBuilder(object):
         self.material_names.append(name)
         return len(self.material_names) - 1
 
-    def add_mesh_cluster(self, spec: MeshSpec, space: str = "part") -> int:
+    def add_mesh_representation(self, spec: MeshSpec, space: str = "local") -> int:
         self.mesh_specs.append(spec)
         self.voxel_specs.append(None)
-        self.cluster_space.append(space)
+        self.representation_space.append(space)
         return len(self.mesh_specs) - 1
 
-    def add_voxel_cluster(self, spec: VoxelSpec, space: str = "part") -> int:
+    def add_voxel_representation(self, spec: VoxelSpec, space: str = "local") -> int:
         self.mesh_specs.append(None)
         self.voxel_specs.append(spec)
-        self.cluster_space.append(space)
+        self.representation_space.append(space)
         return len(self.mesh_specs) - 1
 
-    def add_part(self, mesh_cluster: int, voxel_clusters: Sequence[int]) -> int:
-        """Record that a mesh representation and these voxel levels are one source part.
+    def add_group(self, mesh_representation: int, voxel_representations: Sequence[int]) -> int:
+        """Record that a mesh representation and these voxel levels came from one source mesh.
 
-        Nothing is written for it: v4 has no part table, and an instance no
+        Nothing is written for it: v4 has no source-mesh table, and an instance no
         longer names one. The group is bookkeeping for the fixture and the
         manifest, and it is checked instead of trusted, because the only place
         the format states this belonging is the leaf nodes themselves.
         """
-        mesh = int(mesh_cluster)
-        levels = [int(v) for v in voxel_clusters]
+        mesh = int(mesh_representation)
+        levels = [int(v) for v in voxel_representations]
         if not 0 <= mesh < len(self.mesh_specs) or self.mesh_specs[mesh] is None:
-            raise ValueError("group does not name a mesh cluster: %d" % mesh)
+            raise ValueError("group does not name a mesh representation: %d" % mesh)
         for level in levels:
             if not 0 <= level < len(self.voxel_specs) or self.voxel_specs[level] is None:
-                raise ValueError("group does not name a voxel cluster: %d" % level)
-            if self.cluster_space[level] != "part":
-                raise ValueError("a part group holds part space levels only, %d is %s" % (level, self.cluster_space[level]))
-        self.groups.append({"mesh_cluster": mesh, "voxel_clusters": levels})
+                raise ValueError("group does not name a voxel representation: %d" % level)
+            if self.representation_space[level] != "local":
+                raise ValueError("a local group holds local space levels only, %d is %s" % (level, self.representation_space[level]))
+        self.groups.append({"mesh_representation": mesh, "voxel_representations": levels})
         return len(self.groups) - 1
 
     def add_instance(self, transform: Sequence[Sequence[float]]) -> int:
-        """One placement of the source part: matrix rows plus the largest axis scale."""
+        """One placement of the source mesh: matrix rows plus the largest axis scale."""
         if isinstance(transform, (int, np.integer)):
             raise ValueError(
-                "a v4 instance holds only a transform; the v3 part index argument is gone "
+                "a v4 instance holds only a transform; the v3 source index argument is gone "
                 "and ownership comes from the leaf nodes, so call add_instance(matrix)"
             )
         matrix = np.asarray(transform, dtype=np.float32).reshape(3, 4)
@@ -1096,20 +1072,11 @@ class AtreeBuilder(object):
             "child1": K_INVALID_INDEX,
             "instance_index": K_INVALID_INDEX,
             NODE_MESH_FIELD: K_INVALID_INDEX,
-            "voxel_clusters": [],
+            "voxel_representations": [],
         }
-        # Both NAMING spellings of the mesh lane are accepted so the rename stays one
-        # line in this module: A122 says the field is mesh_representation_index, and a
-        # caller that has not been updated yet still means the same u32.
-        for retired, canonical in (("mesh_cluster_index", "mesh_representation_index"),):
-            if retired in kwargs and canonical not in kwargs:
-                kwargs[canonical] = kwargs.pop(retired)
-            elif retired in kwargs:
-                raise ValueError("add_node takes %s or %s, not both" % (retired, canonical))
-        kwargs = {
-            ({"mesh_representation_index": NODE_MESH_FIELD}.get(key, key)): value
-            for key, value in kwargs.items()
-        }
+        # One accepted spelling (NAMING.md A122). A caller that still names the retired
+# lane lands an unknown node key, which the record build refuses rather than
+# silently rewriting into the live one.
         node.update(kwargs)
         index = len(self.nodes)
         node["index"] = index
@@ -1127,7 +1094,7 @@ class AtreeBuilder(object):
     def representations_of_instance(self, instance: int) -> Dict[str, object]:
         """What a placement draws, read back the way a reader has to.
 
-        v3 asked the instance which part it was. v4 has no such field, so the
+        v3 asked the instance which source mesh it came from. v4 has no such field, so
         answer comes from the leaf nodes: their mesh representation index and the
         voxel chain they name.
         """
@@ -1139,27 +1106,27 @@ class AtreeBuilder(object):
             mesh = int(node[NODE_MESH_FIELD])
             if mesh != int(K_INVALID_INDEX) and mesh not in meshes:
                 meshes.append(mesh)
-            for level in [int(c) for c in node["voxel_clusters"]]:
+            for level in [int(c) for c in node["voxel_representations"]]:
                 if level not in levels:
                     levels.append(level)
-        return {"nodes": users, "mesh_clusters": meshes, "voxel_clusters": levels}
+        return {"nodes": users, "mesh_representations": meshes, "voxel_representations": levels}
 
     def chain_of_node(self, node_index: int) -> List[int]:
-        """The node's voxel clusters in the order v4 stores them: fine to coarse.
+        """The node's voxel representations in the order v4 stores them: fine to coarse.
 
         ``pack`` writes exactly this list at the node's voxel_index_offset, so a
         test that wants the on disk order asks for it here instead of assuming the
         order it passed to add_node.
         """
         return order_voxel_chain(
-            self.nodes[int(node_index)]["voxel_clusters"], self.voxel_specs
+            self.nodes[int(node_index)]["voxel_representations"], self.voxel_specs
         )
 
-    def world_positions(self, cluster: int) -> np.ndarray:
-        """Cluster points expressed in assembly space."""
-        mesh = self.mesh_specs[cluster]
+    def world_positions(self, representation_index: int) -> np.ndarray:
+        """Representation points expressed in assembly space."""
+        mesh = self.mesh_specs[representation_index]
         if mesh is not None:
-            users = [n for n in self.nodes if int(n[NODE_MESH_FIELD]) == int(cluster)]
+            users = [n for n in self.nodes if int(n[NODE_MESH_FIELD]) == int(representation_index)]
             points = []
             for node in users:
                 inst = self.instances[int(node["instance_index"])]
@@ -1167,10 +1134,10 @@ class AtreeBuilder(object):
             if not points:
                 points = [mesh.positions.copy()]
             return np.concatenate(points, axis=0)
-        spec = self.voxel_specs[cluster]
+        spec = self.voxel_specs[representation_index]
         centers = voxel_centers(spec)
-        if self.cluster_space[cluster] == "part":
-            users = [n for n in self.nodes if cluster in [int(c) for c in n["voxel_clusters"]]]
+        if self.representation_space[representation_index] == "local":
+            users = [n for n in self.nodes if representation_index in [int(c) for c in n["voxel_representations"]]]
             if users:
                 inst = self.instances[int(users[0]["instance_index"])]
                 return transform_points(inst["transform"], centers)
@@ -1218,8 +1185,8 @@ class AtreeBuilder(object):
             instance_rows.append(row)
         arrays.instances = _stack(instance_rows, INSTANCE_DTYPE)
 
-        # Clusters, decode infos and material ranges are written in cluster order.
-        cluster_rows = []
+        # Representations, decode infos and material ranges are written in representation order.
+        representation_rows = []
         decode_rows = []
         material_range_rows = []
         mesh_positions = []
@@ -1234,13 +1201,13 @@ class AtreeBuilder(object):
         global_voxel = 0
         global_vert = 0
 
-        for cluster_index, (mesh, voxels) in enumerate(zip(self.mesh_specs, self.voxel_specs)):
-            row = np.zeros(1, dtype=CLUSTER_DTYPE)
+        for representation_index, (mesh, voxels) in enumerate(zip(self.mesh_specs, self.voxel_specs)):
+            row = np.zeros(1, dtype=REPRESENTATION_DTYPE)
             decode = np.zeros(1, dtype=DECODE_INFO_DTYPE)
-            bias, scale = _decode_info_for(cluster_index, self.num_tex_coords)
+            bias, scale = _decode_info_for(representation_index, self.num_tex_coords)
             decode["uv_bias"][0] = bias
             decode["uv_scale"][0] = scale
-            row["decode_info_index"] = np.uint32(cluster_index)
+            row["decode_info_index"] = np.uint32(representation_index)
 
             first_range = len(material_range_rows)
             if mesh is not None:
@@ -1260,11 +1227,11 @@ class AtreeBuilder(object):
                 row["attribute_offset"] = np.uint32(len(mesh_attributes))
                 row["attribute_stride"] = np.uint32(mesh_stride)
                 mesh_positions.append(mesh.positions)
-                # Indices are stored local to the cluster, as the builder does.
+                # Indices are stored local to the representation, as the builder does.
                 mesh_indices.append(np.asarray(mesh.triangles, dtype=np.uint32).reshape(-1))
                 for vert_index in range(len(mesh.positions)):
                     chunk = self._encode_vertex_attributes(
-                        mesh.positions[vert_index], cluster_index, vert_index, bias, scale, kind="mesh"
+                        mesh.positions[vert_index], representation_index, vert_index, bias, scale, kind="mesh"
                     )
                     if len(chunk) != mesh_stride:
                         raise RuntimeError("mesh attribute record is %d bytes, stride is %d" % (len(chunk), mesh_stride))
@@ -1272,7 +1239,7 @@ class AtreeBuilder(object):
                     if vert_index == 0:
                         expected["attributes"].append(
                             {
-                                "cluster": cluster_index,
+                                "representation_index": representation_index,
                                 "kind": "mesh",
                                 "stride": mesh_stride,
                                 "index": int(global_vert),
@@ -1282,7 +1249,7 @@ class AtreeBuilder(object):
                         )
                 expected["uvs"].append(
                     {
-                        "cluster": cluster_index,
+                        "representation_index": representation_index,
                         "kind": "mesh",
                         "bias": bias.tolist(),
                         "scale": scale.tolist(),
@@ -1297,7 +1264,7 @@ class AtreeBuilder(object):
                     rr["num_elements"] = np.uint32(count)
                     rr["material_index"] = np.uint32(material)
                     material_range_rows.append(rr)
-                row["flags"] = np.uint32(CLUSTER_FLAG_VOXEL)
+                row["flags"] = np.uint32(REPRESENTATION_FLAG_VOXEL)
                 row["lod_error"] = np.float32(voxels.lod_error)
                 row["brick_offset"] = np.uint32(len(bricks))
                 row["num_bricks"] = np.uint32(len(voxels.bricks))
@@ -1318,7 +1285,7 @@ class AtreeBuilder(object):
                     bricks.append(brow)
                     expected["bricks"].append(
                         {
-                            "cluster": cluster_index,
+                            "representation_index": representation_index,
                             "brick_offset": int(row["brick_offset"][0]) + brick_index,
                             "words": words,
                             "position": brick.position,
@@ -1327,7 +1294,7 @@ class AtreeBuilder(object):
                             "vertex_offset": vertex_offset,
                             "offsets": list(brick.ordered_offsets),
                             "lod_error": float(voxels.lod_error),
-                            "space": self.cluster_space[cluster_index],
+                            "space": self.representation_space[representation_index],
                         }
                     )
                 for brick_index, brick in enumerate(voxels.bricks):
@@ -1342,7 +1309,7 @@ class AtreeBuilder(object):
                             dtype=np.float32,
                         )
                         chunk = self._encode_vertex_attributes(
-                            center, cluster_index, base + slot, bias, scale, kind="voxel"
+                            center, representation_index, base + slot, bias, scale, kind="voxel"
                         )
                         if len(chunk) != voxel_stride:
                             raise RuntimeError(
@@ -1352,7 +1319,7 @@ class AtreeBuilder(object):
                         if brick_index == 0 and slot == 0:
                             expected["attributes"].append(
                                 {
-                                    "cluster": cluster_index,
+                                    "representation_index": representation_index,
                                     "kind": "voxel",
                                     "stride": voxel_stride,
                                     "index": base,
@@ -1363,7 +1330,7 @@ class AtreeBuilder(object):
                             )
                 expected["uvs"].append(
                     {
-                        "cluster": cluster_index,
+                        "representation_index": representation_index,
                         "kind": "voxel",
                         "bias": bias.tolist(),
                         "scale": scale.tolist(),
@@ -1374,9 +1341,9 @@ class AtreeBuilder(object):
             row["first_material_range"] = np.uint32(first_range)
             row["num_material_ranges"] = np.uint32(len(ranges))
             decode_rows.append(decode)
-            cluster_rows.append(row)
+            representation_rows.append(row)
 
-        arrays.clusters = _stack(cluster_rows, CLUSTER_DTYPE)
+        arrays.representations = _stack(representation_rows, REPRESENTATION_DTYPE)
         arrays.decode_infos = _stack(decode_rows, DECODE_INFO_DTYPE)
         arrays.material_ranges = _stack(material_range_rows, MATERIAL_RANGE_DTYPE)
         arrays.bricks = _stack(bricks, BRICK_DTYPE)
@@ -1389,7 +1356,7 @@ class AtreeBuilder(object):
         arrays.mesh_attributes = np.frombuffer(bytes(mesh_attributes), dtype=np.uint8)
         arrays.voxel_attributes = np.frombuffer(bytes(voxel_attributes), dtype=np.uint8)
 
-        # Nodes last: their voxel index list needs the final cluster indices.
+        # Nodes last: their voxel index list needs the final representation indices.
         # The chain is written fine to coarse whatever the caller listed, which is
         # the whole of the v4 LOD ordering contract for a node. A chain knob can
         # override that for the nodes it names, and only for those: the honest order
@@ -1410,7 +1377,7 @@ class AtreeBuilder(object):
             row["child1"] = np.uint32(node["child1"])
             row["instance_index"] = np.uint32(node["instance_index"])
             row[NODE_MESH_FIELD] = np.uint32(node[NODE_MESH_FIELD])
-            requested = [int(c) for c in node["voxel_clusters"]]
+            requested = [int(c) for c in node["voxel_representations"]]
             honest = order_voxel_chain(requested, self.voxel_specs)
             chain = self._chain_to_write(node_index, requested, honest)
             chains[node_index] = chain
@@ -1423,7 +1390,7 @@ class AtreeBuilder(object):
             voxel_index_list.extend(chain)
             node_rows.append(row)
         arrays.nodes = _stack(node_rows, NODE_DTYPE)
-        arrays.voxel_cluster_indices = np.asarray(voxel_index_list, dtype=np.uint32)
+        arrays.voxel_representation_indices = np.asarray(voxel_index_list, dtype=np.uint32)
         self.written_chains = chains
         self.chain_records = records
         expected["chains"] = chains
@@ -1440,18 +1407,18 @@ class AtreeBuilder(object):
     def _encode_vertex_attributes(
         self,
         position: np.ndarray,
-        cluster_index: int,
+        representation_index: int,
         record_index: int,
         bias: np.ndarray,
         scale: np.ndarray,
         kind: str = "mesh",
     ) -> bytes:
         out = bytearray()
-        normal = _unit_vector(record_index + 7 * cluster_index, 11)
+        normal = _unit_vector(record_index + 7 * representation_index, 11)
         nx, ny = octahedron_encode(normal)
         out.extend([nx, ny, 0, 0])
         if self.has_tangents:
-            tangent = _unit_vector(record_index + 13 * cluster_index, 23)
+            tangent = _unit_vector(record_index + 13 * representation_index, 23)
             tx, ty = octahedron_encode(tangent)
             sign = int(record_index % 2 == 0)
             out.extend([tx, ty, 0xFF if sign else 0x00, 0])
@@ -1469,15 +1436,15 @@ class AtreeBuilder(object):
                 )
         for uv_index in range(self.num_tex_coords):
             for comp in range(2):
-                value = _mix(record_index * 8 + uv_index * 2 + comp, 53 + cluster_index)
+                value = _mix(record_index * 8 + uv_index * 2 + comp, 53 + representation_index)
                 q = quantize_uv(value, float(bias[uv_index][comp]), float(scale[uv_index][comp]))
                 out.extend([q & 0xFF, (q >> 8) & 0xFF])
         return bytes(out)
 
     def _bounds(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         points = []
-        for cluster_index in range(len(self.mesh_specs)):
-            points.append(self.world_positions(cluster_index))
+        for representation_index in range(len(self.mesh_specs)):
+            points.append(self.world_positions(representation_index))
         all_points = np.concatenate(points, axis=0).astype(np.float64)
         minimum = all_points.min(axis=0).astype(np.float32)
         maximum = all_points.max(axis=0).astype(np.float32)
@@ -1539,7 +1506,7 @@ class AtreeBuilder(object):
         header = bytearray(b"\x00" * HEADER_SIZE)
         # Every offset comes from HEADER_FIELDS, the same table read_back unpacks,
         # so the writer and the checker cannot drift from each other. The v3
-        # builder_version lane and max_cluster_bricks are gone from the format:
+        # ``builder_version`` lane and ``max_cluster_bricks`` are gone from the format:
         # there is nowhere in 168 bytes to put them.
         write_header_field(header, "magic", MAGIC)
         write_header_field(header, "container_version", CONTAINER_VERSION)
@@ -1715,19 +1682,19 @@ class AtreeBuilder(object):
             "bricks": arrays["expected"]["bricks"],
             "attributes": arrays["expected"]["attributes"],
             "decode_infos": arrays["expected"]["uvs"],
-            "cluster_space": list(self.cluster_space),
-            # Grouped by the mesh representation index: v4 stores no part table,
+            "representation_space": list(self.representation_space),
+            # Grouped by the mesh representation index: v4 stores no source-mesh table,
             # so this is the fixture's own note about which representations came
-            # from one source part.
+            # from one source mesh.
             "groups": [
-                {"mesh_cluster": int(g["mesh_cluster"]), "voxel_clusters": [int(c) for c in g["voxel_clusters"]]}
+                {"mesh_representation": int(g["mesh_representation"]), "voxel_representations": [int(c) for c in g["voxel_representations"]]}
                 for g in self.groups
             ],
             # The order the bytes carry: fine to coarse, LOD0 first, unless a chain
             # knob said otherwise (manifest["faults"] says when).
             "node_voxel_chains": [self.written_chains[i] for i in range(len(self.nodes))],
             # Per node: the written order, the requested order, the errors, the LOD
-            # number each cluster got, and the tie groups with the entry the smallest
+            # number each representation got, and the tie groups with the entry the smallest
             # LOD number picks. See chain_evidence.
             "chain_evidence": [self.chain_records[i] for i in range(len(self.nodes))],
             # The same thing flattened for the cases that only want the ranking:
@@ -1738,13 +1705,10 @@ class AtreeBuilder(object):
                     "index": int(i),
                     "leaf": bool(int(n["child0"]) == int(K_INVALID_INDEX)),
                     "instance_index": int(n["instance_index"]),
-                    # Both spellings of the mesh lane, so the fixture's published
-                    # vocabulary follows NAMING A122 without stranding a caller that
-                    # reads the retired word. The values are the same integer.
-                    "mesh_cluster_index": int(n[NODE_MESH_FIELD]),
+                    # One key, in the A122 spelling.
                     "mesh_representation_index": int(n[NODE_MESH_FIELD]),
-                    "voxel_clusters": list(self.written_chains[i]),
-                    "voxel_clusters_requested": [int(c) for c in n["voxel_clusters"]],
+                    "voxel_representations": list(self.written_chains[i]),
+                    "voxel_representations_requested": [int(c) for c in n["voxel_representations"]],
                     "lod_errors": list(self.chain_records[i]["lod_errors"]),
                     "tie_groups": list(self.chain_records[i]["tie_groups"]),
                 }
@@ -1762,8 +1726,8 @@ class _EmptyArrays(object):
         self.material_blob = b""
         self.instances = np.zeros(0, dtype=INSTANCE_DTYPE)
         self.nodes = np.zeros(0, dtype=NODE_DTYPE)
-        self.voxel_cluster_indices = np.zeros(0, dtype=np.uint32)
-        self.clusters = np.zeros(0, dtype=CLUSTER_DTYPE)
+        self.voxel_representation_indices = np.zeros(0, dtype=np.uint32)
+        self.representations = np.zeros(0, dtype=REPRESENTATION_DTYPE)
         self.material_ranges = np.zeros(0, dtype=MATERIAL_RANGE_DTYPE)
         self.decode_infos = np.zeros(0, dtype=DECODE_INFO_DTYPE)
         self.mesh_positions = np.zeros((0, 3), dtype=np.float32)
@@ -1782,8 +1746,8 @@ class _EmptyArrays(object):
             "material_blob": self.material_blob,
             "instances": self.instances,
             "nodes": self.nodes,
-            "voxel_cluster_indices": self.voxel_cluster_indices,
-            "clusters": self.clusters,
+            "voxel_representation_indices": self.voxel_representation_indices,
+            "representations": self.representations,
             "material_ranges": self.material_ranges,
             "decode_infos": self.decode_infos,
             "mesh_positions": self.mesh_positions,
@@ -1854,11 +1818,11 @@ def _runs_from_elements(values: Sequence[int]) -> List[Tuple[int, int, int]]:
     return runs
 
 
-def _decode_info_for(cluster_index: int, num_tex_coords: int) -> Tuple[np.ndarray, np.ndarray]:
+def _decode_info_for(representation_index: int, num_tex_coords: int) -> Tuple[np.ndarray, np.ndarray]:
     bias = np.zeros((MAX_UVS, 2), dtype=np.float32)
     scale = np.zeros((MAX_UVS, 2), dtype=np.float32)
     for uv in range(num_tex_coords):
-        base = np.float32(0.02 * uv + 0.01 * (cluster_index % 5))
+        base = np.float32(0.02 * uv + 0.01 * (representation_index % 5))
         span = np.float32(1.0 - 0.1 * uv)
         bias[uv][0] = base
         bias[uv][1] = base + np.float32(0.05)
@@ -2152,7 +2116,7 @@ def verify_written(path: str, manifest: Dict[str, object]) -> Dict[str, object]:
     payload = info["payload"]
 
     # Instances: 52 bytes of transform plus max_scale, and nothing else. v3 spent
-    # the first four bytes on a part index; a record that still carries one moves
+    # the first four bytes on a source index; a record that still carries one moves
     # every float below, which the comparison catches lane by lane.
     inst_start, inst_bytes = array_range(info, SLOT_INSTANCES)
     if inst_bytes != array_count(info["counts"], SLOT_INSTANCES) * INSTANCE_DTYPE.itemsize:
@@ -2177,8 +2141,8 @@ def verify_written(path: str, manifest: Dict[str, object]) -> Dict[str, object]:
     disk_nodes = np.frombuffer(
         payload, dtype=NODE_DTYPE, count=node_count, offset=array_range(info, SLOT_NODES)[0]
     )
-    disk_clusters = np.frombuffer(
-        payload, dtype=CLUSTER_DTYPE, count=array_count(info["counts"], SLOT_REPRESENTATIONS),
+    disk_representations = np.frombuffer(
+        payload, dtype=REPRESENTATION_DTYPE, count=array_count(info["counts"], SLOT_REPRESENTATIONS),
         offset=array_range(info, SLOT_REPRESENTATIONS)[0],
     )
     disk_chain = np.frombuffer(
@@ -2206,16 +2170,16 @@ def verify_written(path: str, manifest: Dict[str, object]) -> Dict[str, object]:
         if written and index < len(written) and chain != [int(c) for c in written[index]]:
             problems.append("node %d chain on disk is not the chain the builder wrote" % index)
         errors = []
-        for cluster in chain:
-            if cluster >= len(disk_clusters):
-                problems.append("node %d chain names cluster %d out of range" % (index, cluster))
+        for representation in chain:
+            if representation >= len(disk_representations):
+                problems.append("node %d chain names representation %d out of range" % (index, representation))
                 errors = []
                 break
-            if not int(disk_clusters[cluster]["flags"]) & CLUSTER_FLAG_VOXEL:
-                problems.append("node %d chain names the mesh cluster %d as a voxel level" % (index, cluster))
+            if not int(disk_representations[representation]["flags"]) & REPRESENTATION_FLAG_VOXEL:
+                problems.append("node %d chain names the mesh representation %d as a voxel level" % (index, representation))
                 errors = []
                 break
-            errors.append(float(disk_clusters[cluster]["lod_error"]))
+            errors.append(float(disk_representations[representation]["lod_error"]))
         if errors and any(b < a for a, b in zip(errors, errors[1:])):
             descending = True
         else:
@@ -2238,7 +2202,7 @@ def verify_written(path: str, manifest: Dict[str, object]) -> Dict[str, object]:
             if record is not None and record["direction"] == "descending" and not descending:
                 problems.append("node %d is labelled descending but reads as %s" % (index, errors))
         mesh = int(row[NODE_MESH_FIELD])
-        if mesh != int(K_INVALID_INDEX) and mesh >= len(disk_clusters):
+        if mesh != int(K_INVALID_INDEX) and mesh >= len(disk_representations):
             problems.append("node %d mesh representation index %d is out of range" % (index, mesh))
         if int(row["instance_index"]) != int(K_INVALID_INDEX) and int(row["instance_index"]) >= len(disk_instances):
             problems.append("node %d instance index %d is out of range" % (index, int(row["instance_index"])))
@@ -2265,11 +2229,11 @@ def verify_written(path: str, manifest: Dict[str, object]) -> Dict[str, object]:
         start = base + int(entry["index"]) * int(entry["stride"])
         chunk = payload[start : start + int(entry["stride"])]
         if chunk != bytes(entry["bytes"]):
-            problems.append("%s attribute bytes differ for cluster %d" % (entry["kind"], entry["cluster"]))
-        # UV words must live inside bias + q * scale for the cluster decode info.
+            problems.append("%s attribute bytes differ for representation_index %d" % (entry["kind"], entry["representation_index"]))
+        # UV words must live inside bias + q * scale for the representation decode info.
         uv_sets = int(info["num_tex_coords"])
         if uv_sets:
-            decode = [d for d in manifest["decode_infos"] if d["cluster"] == entry["cluster"]]
+            decode = [d for d in manifest["decode_infos"] if d["representation_index"] == entry["representation_index"]]
             if decode:
                 bias = decode[0]["bias"]
                 scale = decode[0]["scale"]
@@ -2282,7 +2246,7 @@ def verify_written(path: str, manifest: Dict[str, object]) -> Dict[str, object]:
                         high = low + 65535.0 * float(scale[uv_index][comp])
                         value = low + q * float(scale[uv_index][comp])
                         if not (low - 1e-5 <= value <= high + 1e-5):
-                            problems.append("uv out of range for cluster %d" % entry["cluster"])
+                            problems.append("uv out of range for representation_index %d" % entry["representation_index"])
 
     # Fault presence: every declared byte edit has to be in the file at the offset
     # the manifest claims, and no undeclared one may be. A knob that stopped firing

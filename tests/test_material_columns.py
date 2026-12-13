@@ -5,24 +5,24 @@ Owner: dev1 (core layer). Run directly::
     python tests/test_material_columns.py
 
 Contract 10.12 says ``core.model.Geometry.element_material`` is one id per triangle
-for a mesh cluster and one id per 4x4x4 brick for a voxel cluster, while the voxel
+for a mesh representation and one id per 4x4x4 brick for a voxel representation, while the voxel
 path draws one box per occupied voxel, so a consumer must expand the column --
 ``np.repeat(element_material, brick_counts)`` or an index through
 ``voxel_brick_index`` -- and must raise when neither mapping is usable. dev2 landed
 that expansion in ``render.geometry.element_ranges``. This file is the reader side
-of the same rule, for both shipped assets and every cluster in them:
+of the same rule, for both shipped assets and every representation in them:
 
 * the runs ``element_ranges`` returns tile the index stream the renderer uploads,
   with no gap and no empty run;
-* the column rebuilt from those runs equals the core column for a mesh cluster
+* the column rebuilt from those runs equals the core column for a mesh representation
   (per triangle, ``per_element == 3``) and equals the per voxel expansion of the
-  core column for a voxel cluster (``per_element == INDICES_PER_VOXEL``);
+  core column for a voxel representation (``per_element == INDICES_PER_VOXEL``);
 * the two expansions of the voxel column, ``brick_counts`` and
   ``voxel_brick_index``, agree element for element with each other;
-* ``cluster_summary["elements"]`` names the granularity of the stored column, so a
-  voxel cluster reports bricks there and the box count in ``voxels``.
+* ``representation_summary["elements"]`` names the granularity of the stored column, so a
+  voxel representation reports bricks there and the box count in ``voxels``.
 
-A disagreement is reported with the cluster index, both sizes and the first
+A disagreement is reported with the representation index, both sizes and the first
 element that differs, because the failure mode this pins -- a per brick id drawn as
 if it were per voxel -- is otherwise invisible in a rendered frame.
 
@@ -106,9 +106,9 @@ def draw_shape(geo):
     # type: (Geometry) -> tuple
     """``(index_count, per_element)`` for the geometry the renderer would upload.
 
-    A voxel cluster carries no index buffer: ``render.voxel.voxel_boxes`` emits
+    A voxel representation carries no index buffer: ``render.voxel.voxel_boxes`` emits
     ``INDICES_PER_VOXEL`` indices per occupied voxel, so the expanded count is
-    ``vertex_count * INDICES_PER_VOXEL`` and one element is one box. A mesh cluster
+    ``vertex_count * INDICES_PER_VOXEL`` and one element is one box. A mesh representation
     draws its own index stream, three indices per triangle.
     """
     if geo.kind == "voxel":
@@ -123,7 +123,7 @@ def column_from_ranges(ranges, elements, per_element):
     """Material id per drawn element, rebuilt from ``element_ranges`` output.
 
     ``element_ranges`` reports its runs in index units, so both offsets divide back
-    to elements. A gap, an overlap or an empty run on a non-empty cluster is itself
+    to elements. A gap, an overlap or an empty run on a non-empty representation is itself
     the silent form of the 10.12 defect, so this raises instead of tolerating it.
     """
     column = np.zeros(int(elements), dtype=np.uint32)
@@ -136,7 +136,7 @@ def column_from_ranges(ranges, elements, per_element):
                 "runs do not tile the stream: expected offset %d, got %d" % (cursor, first)
             )
         if count <= 0 and elements:
-            raise AssertionError("empty run at offset %d of a cluster with elements" % first)
+            raise AssertionError("empty run at offset %d of a representation with elements" % first)
         column[first // per_element : (first + count) // per_element] = int(
             row.material_index
         )
@@ -148,7 +148,7 @@ def column_from_ranges(ranges, elements, per_element):
     return column
 
 
-def report_mismatch(key, cluster, kind, drawn, want):
+def report_mismatch(key, representation_index, kind, drawn, want):
     # type: (str, int, str, np.ndarray, np.ndarray) -> str
     """The loud message: sizes from every source plus the first disagreeing element."""
     if drawn.size == want.size:
@@ -160,20 +160,20 @@ def report_mismatch(key, cluster, kind, drawn, want):
     else:
         detail = "length mismatch: renderer %d, core column %d" % (drawn.size, want.size)
     return (
-        "asset %s cluster %d (%s): element_ranges disagrees with the core material "
-        "column, the contract 10.12 collapse is back. %s" % (key, cluster, kind, detail)
+        "asset %s representation %d (%s): element_ranges disagrees with the core material "
+        "column, the contract 10.12 collapse is back. %s" % (key, representation_index, kind, detail)
     )
 
 
 @unittest.skipUnless(resources_ready(), "the shipped assets are not present")
 class ElementRangesColumnTest(unittest.TestCase):
-    """Every cluster of both shipped assets, three columns compared."""
+    """Every representation of both shipped assets, three columns compared."""
 
     def cross_check(self, key):
         # type: (str) -> dict
         res = resource(key)
         stats = {
-            "clusters": 0,
+            "representations": 0,
             "mesh": 0,
             "voxel": 0,
             "boxes": 0,
@@ -181,10 +181,10 @@ class ElementRangesColumnTest(unittest.TestCase):
             "runs": 0,
             "multi_material": 0,
         }
-        for cluster in range(res.cluster_count()):
+        for representation in range(res.representation_count()):
             started = time.perf_counter()
-            geo = res.geometry(cluster)
-            summary = res.cluster_summary(cluster)
+            geo = res.geometry(representation)
+            summary = res.representation_summary(representation)
             _stage(key, "core decode and summary", time.perf_counter() - started)
             index_count, per_element = draw_shape(geo)
             elements = index_count // per_element
@@ -192,64 +192,64 @@ class ElementRangesColumnTest(unittest.TestCase):
             started = time.perf_counter()
             ranges = render_geometry.element_ranges(geo, index_count)
             _stage(key, "element_ranges", time.perf_counter() - started)
-            stats["clusters"] += 1
+            stats["representations"] += 1
             stats["runs"] += len(ranges)
-            self.assertEqual(stored.size, summary["elements"], cluster)
+            self.assertEqual(stored.size, summary["elements"], representation)
             if geo.kind == "voxel":
                 stats["voxel"] += 1
                 stats["boxes"] += elements
                 stats["bricks"] += int(stored.size)
                 # Stored granularity is a brick, drawn granularity is a box, and the
                 # two must stay distinguishable or the check below proves nothing.
-                self.assertEqual(stored.size, summary["bricks"], cluster)
-                self.assertEqual(stored.size, geo.brick_count, cluster)
-                self.assertEqual(elements, summary["voxels"], cluster)
-                self.assertGreaterEqual(elements, int(stored.size), cluster)
+                self.assertEqual(stored.size, summary["bricks"], representation)
+                self.assertEqual(stored.size, geo.brick_count, representation)
+                self.assertEqual(elements, summary["voxels"], representation)
+                self.assertGreaterEqual(elements, int(stored.size), representation)
                 counts = np.asarray(geo.brick_counts, dtype=np.int64).reshape(-1)
                 rows = np.asarray(geo.voxel_brick_index, dtype=np.int64).reshape(-1)
-                self.assertEqual(counts.size, int(stored.size), cluster)
-                self.assertEqual(int(counts.sum()), elements, cluster)
-                self.assertEqual(rows.size, elements, cluster)
+                self.assertEqual(counts.size, int(stored.size), representation)
+                self.assertEqual(int(counts.sum()), elements, representation)
+                self.assertEqual(rows.size, elements, representation)
                 started = time.perf_counter()
                 by_counts = np.repeat(stored, counts)
                 by_index = stored[rows]
                 self.assertTrue(
                     np.array_equal(by_counts, by_index),
-                    "asset %s cluster %d: np.repeat(brick_counts) and "
+                    "asset %s representation %d: np.repeat(brick_counts) and "
                     "voxel_brick_index disagree, the container describes its bricks "
-                    "in two incompatible ways" % (key, cluster),
+                    "in two incompatible ways" % (key, representation),
                 )
                 _stage(key, "core expand and compare", time.perf_counter() - started)
                 want = by_counts
             else:
                 stats["mesh"] += 1
-                self.assertEqual(stored.size, summary["triangles"], cluster)
-                self.assertEqual(elements, summary["triangles"], cluster)
-                self.assertEqual(index_count, int(stored.size) * 3, cluster)
-                self.assertEqual(int(geo.brick_count), 0, cluster)
+                self.assertEqual(stored.size, summary["triangles"], representation)
+                self.assertEqual(elements, summary["triangles"], representation)
+                self.assertEqual(index_count, int(stored.size) * 3, representation)
+                self.assertEqual(int(geo.brick_count), 0, representation)
                 started = time.perf_counter()
                 want = stored
             started = time.perf_counter()
             drawn = column_from_ranges(ranges, elements, per_element)
             _stage(key, "core expand and compare", time.perf_counter() - started)
-            self.assertEqual(int(drawn.size), elements, cluster)
+            self.assertEqual(int(drawn.size), elements, representation)
             if not np.array_equal(drawn, want):
                 # Built only on failure: the message walks the column, and the
                 # happy path must not pay for it 1237 times.
-                self.fail(report_mismatch(key, cluster, geo.kind, drawn, want))
+                self.fail(report_mismatch(key, representation, geo.kind, drawn, want))
             if elements:
                 self.assertEqual(
                     [int(m) for m in np.unique(drawn)],
                     summary["materials"],
-                    "asset %s cluster %d: the drawn ids are not the ids the summary "
-                    "lists" % (key, cluster),
+                    "asset %s representation %d: the drawn ids are not the ids the summary "
+                    "lists" % (key, representation),
                 )
                 stats["multi_material"] += 1 if len(ranges) > 1 else 0
-        self.assertGreater(stats["clusters"], 1, key)
-        self.assertGreater(stats["mesh"], 0, "%s has no mesh cluster to compare" % key)
-        self.assertGreater(stats["voxel"], 0, "%s has no voxel cluster to compare" % key)
+        self.assertGreater(stats["representations"], 1, key)
+        self.assertGreater(stats["mesh"], 0, "%s has no mesh representation_index to compare" % key)
+        self.assertGreater(stats["voxel"], 0, "%s has no voxel representation_index to compare" % key)
         self.assertGreater(
-            stats["multi_material"], 0, "%s never splits a cluster by material" % key
+            stats["multi_material"], 0, "%s never splits a representation_index by material" % key
         )
         return stats
 
@@ -257,29 +257,29 @@ class ElementRangesColumnTest(unittest.TestCase):
         # type: () -> None
         """``draw_shape`` must be the real stream, not a restatement of the constant.
 
-        The smallest cluster of each kind is expanded through the same
+        The smallest representation of each kind is expanded through the same
         ``build_vertex_block`` the upload uses, so the index count this file feeds
         ``element_ranges`` is the one the GPU would receive.
         """
         for key in ("A", "D"):
             res = resource(key)
-            flags = np.asarray(res.hierarchy.cluster_is_voxel).astype(bool)
+            flags = np.asarray(res.hierarchy.representation_is_voxel).astype(bool)
             voxel_rows = np.flatnonzero(flags)
             mesh_rows = np.flatnonzero(~flags)
             self.assertTrue(voxel_rows.size and mesh_rows.size, key)
-            small_vox = int(voxel_rows[int(np.argmin(res.clusters["num_voxels"][voxel_rows]))])
-            small_mesh = int(mesh_rows[int(np.argmin(res.clusters["num_tris"][mesh_rows]))])
-            for cluster in (small_vox, small_mesh):
-                geo = res.geometry(cluster)
+            small_vox = int(voxel_rows[int(np.argmin(res.representation_rows["num_voxels"][voxel_rows]))])
+            small_mesh = int(mesh_rows[int(np.argmin(res.representation_rows["num_tris"][mesh_rows]))])
+            for representation in (small_vox, small_mesh):
+                geo = res.geometry(representation)
                 _block, indices, _meta = render_geometry.build_vertex_block(geo)
                 index_count, per_element = draw_shape(geo)
                 self.assertEqual(
                     int(indices.size),
                     index_count,
-                    "asset %s cluster %d (%s): the renderer uploads %d indices, the "
-                    "check assumed %d" % (key, cluster, geo.kind, int(indices.size), index_count),
+                    "asset %s representation %d (%s): the renderer uploads %d indices, the "
+                    "check assumed %d" % (key, representation, geo.kind, int(indices.size), index_count),
                 )
-                self.assertEqual(int(index_count) % per_element, 0, cluster)
+                self.assertEqual(int(index_count) % per_element, 0, representation)
 
     def test_asset_A_columns_agree(self):
         # type: () -> None
@@ -297,19 +297,19 @@ class ColorStreamPresenceTest(unittest.TestCase):
 
     Three shader rules key off this one flag: the opacity gate, the blue lane of
     the semantic vertex-colour mode, and the reading of the voxel normal byte. The
-    upload raised it from ``any(rgb != 0)`` instead, so a part whose colour is
-    legitimately black -- or a part coloured pure white by the author but with the
+    upload raised it from ``any(rgb != 0)`` instead, so a representation whose colour is
+    legitimately black -- or a representation coloured pure white by the author but with the
     anisotropy byte only in alpha -- lost all three and rendered exactly like a
-    part with no colour stream at all. Alpha is a real lane of the stream, so
+    representation with no colour stream at all. Alpha is a real lane of the stream, so
     presence is the only question the flag was ever entitled to answer.
     """
 
     def mesh(self, colors):
         # type: (object) -> Geometry
         return Geometry(
-            cluster=11,
+            representation_index=11,
             kind="mesh",
-            space="part",
+            space="local",
             lod_error=0.0,
             positions=np.zeros((4, 3), dtype=np.float32),
             indices=np.asarray([0, 1, 2, 0, 2, 3], dtype=np.uint32),
@@ -328,7 +328,7 @@ class ColorStreamPresenceTest(unittest.TestCase):
         )
         self.assertTrue(
             meta["has_color"],
-            "a cluster whose colour is black was handed to the shaders as though it "
+            "a representation whose colour is black was handed to the shaders as though it "
             "had no colour stream, so its alpha lane stopped gating opacity",
         )
 
@@ -355,9 +355,9 @@ class CollapseGuardTest(unittest.TestCase):
     def voxel(self, material, counts=None, rows=None, voxels=None):
         # type: (list, object, object, int) -> Geometry
         geo = Geometry(
-            cluster=7,
+            representation_index=7,
             kind="voxel",
-            space="part",
+            space="local",
             lod_error=0.1,
             positions=np.zeros((int(voxels or 0), 3), dtype=np.float32),
             element_material=np.asarray(material, dtype=np.uint32),
@@ -401,9 +401,9 @@ class CollapseGuardTest(unittest.TestCase):
     def test_a_mesh_column_of_the_wrong_length_raises(self):
         # type: () -> None
         geo = Geometry(
-            cluster=8,
+            representation_index=8,
             kind="mesh",
-            space="part",
+            space="local",
             lod_error=0.0,
             positions=np.zeros((9, 3), dtype=np.float32),
             indices=np.arange(9, dtype=np.uint32),

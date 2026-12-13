@@ -1305,7 +1305,7 @@ class _UnstatedRowsController(object):
         2: {"node": 2, "mip_level": "coarse", "lod_error": "", "children": []},
     }
     #: Node 2 is the one the degraded path can reach: the listing door is broken, but the
-    #: controller still knows which cluster it would draw.
+    #: controller still knows which representation it would draw.
     chosen = {2: 7}
 
     def nodes(self, limit=None):
@@ -1320,7 +1320,7 @@ class _UnstatedRowsController(object):
     def representations(self, node):
         raise RuntimeError("this controller cannot list representations")
 
-    def chosen_cluster(self, node):
+    def chosen_representation(self, node):
         return self.chosen.get(int(node))
 
 
@@ -1344,12 +1344,12 @@ class TestBridgeUnstatedFields(unittest.TestCase):
         self.assertEqual(stated["lod_error"], 0.25, stated)
 
     def test_the_representation_count_is_counted_not_assumed(self):
-        # No representation door and no chosen cluster, so the honest answer is zero --
+        # No representation door and no chosen representation, so the honest answer is zero --
         # and it is zero because the list was empty, not because a default was written.
         info = self.bridge.node_info(0)
         self.assertEqual(info["representations"], [], info)
         self.assertEqual(info["representation_count"], 0, info)
-        # The same field on a node the controller does have a cluster for: the row never
+        # The same field on a node the controller does have a representation for: the row never
         # states a count, so it is counted off the representations the bridge returned.
         self.assertEqual(self.bridge.node_info(2)["representation_count"], 1, info)
 
@@ -1358,7 +1358,7 @@ class TestBridgeUnstatedFields(unittest.TestCase):
         self.assertEqual(self.bridge.representations(0), [])
         entries = self.bridge.representations(2)
         self.assertEqual(len(entries), 1, entries)
-        self.assertEqual(entries[0]["cluster"], 7, entries)
+        self.assertEqual(entries[0]["representation_index"], 7, entries)
         self.assertIsNone(entries[0]["lod_error"], entries)
 
 
@@ -1608,7 +1608,7 @@ class TestBootstrapTeardown(unittest.TestCase):
         self.window = None
         self.facade = None
 
-    def test_shutdown_is_idempotent_and_tolerates_missing_parts(self):
+    def test_shutdown_is_idempotent_and_tolerates_missing_parts(self):  # naming:keep
         info = self.launch([])
         app_module.shutdown(self.window, self.facade)
         app_module.shutdown(self.window, self.facade)
@@ -1750,17 +1750,17 @@ class TestRealAssetLaunch(unittest.TestCase):
                 rep, dict,
                 "the facade handed %r to the outliner, which calls .get on it"
                 % type(rep).__name__)
-            chosen.append((node, int(rep.get("cluster", -1)),
+            chosen.append((node, int(rep.get("representation_index", -1)),
                            str(rep.get("kind", ""))))
         self.assertGreaterEqual(len(chosen), 2, chosen)
-        pairs = [(node, cluster) for node, cluster, _ in chosen]
+        pairs = [(node, representation_index) for node, representation_index, _ in chosen]
         distinct = [index for index in range(1, len(pairs))
                     if pairs[index] != pairs[index - 1]]
         picked = [chosen[0][0]]
         for index in distinct[:1]:
             picked.append(chosen[index][0])
         if len(picked) < 2:
-            picked = [node for node, _cluster, _kind in chosen[:2]]
+            picked = [node for node, _representation, _kind in chosen[:2]]
         window.set_selected_nodes(picked)
         # Ruling 10.42 keeps selecting and drawing apart, so the accumulation this case is
         # about has to be asked for; the frame the next lines read is the drawn set.
@@ -1769,13 +1769,13 @@ class TestRealAssetLaunch(unittest.TestCase):
         items = window.viewport_tab().render_items()
         self.assertEqual([int(item[0]) for item in items], picked, items)
         self.assertTrue(all(len(item) == 3 for item in items), items)
-        # Independent representations, not one pair repeated: the (node, cluster)
+        # Independent representations, not one pair repeated: the (node, representation)
         # triples are exactly what the boundary dicts said for those nodes.
-        expected = [(node, cluster) for node, cluster in pairs if node in picked]
+        expected = [(node, representation_index) for node, representation_index in pairs if node in picked]
         self.assertEqual([(int(item[0]), int(item[1])) for item in items],
                          expected, items)
         self.assertEqual([str(item[2]) for item in items],
-                         [kind for node, _cluster, kind in chosen if node in picked],
+                         [kind for node, _representation, kind in chosen if node in picked],
                          items)
         # Loudness branch, derived from what the boundary actually returned above.
         note = boundary_shape_note()
@@ -1793,7 +1793,7 @@ class TestRealAssetLaunch(unittest.TestCase):
                             % (detail, window.status_messages()))
             # And the UI never fabricated the missing data: a row without a space
             # reports no space, it does not guess one.
-            for node, _cluster, _kind in chosen:
+            for node, _representation, _kind in chosen:
                 rep = default_representation(window.controller, node)
                 if "space" in missing_representation_keys(rep):
                     self.assertEqual(representation_space(rep), "", rep)
@@ -1890,7 +1890,7 @@ class TestRealAssetLaunch(unittest.TestCase):
             self.assertFalse(window.is_disposed())
             # A tuple cannot corrupt the draw list, because the UI no longer assembles it
             # from representation replies: the drawn nodes still reach the frame, with the
-            # cluster the controller chose for them rather than one the UI worked out.
+            # representation the controller chose for them rather than one the UI worked out.
             drawn = window.viewport_tab().render_items()
             self.assertEqual(sorted(int(item[0]) for item in drawn),
                              sorted(nodes[:2]), drawn)
@@ -1908,7 +1908,7 @@ class TestRealAssetLaunch(unittest.TestCase):
             self.assertIn("CONTRACT 10.1", note, window.snapshot().get("boundary"))
             self.assertIn("tuple", note, note)
             # No fabricated representation: the row reports that nothing came back, and the
-            # one entry it has is disabled instead of a guessed cluster.
+            # one entry it has is disabled instead of a guessed representation.
             entries = menu.actions()
             self.assertEqual([a.text() for a in entries],
                              ["node %d: no representation reported" % asked], entries)
@@ -2335,14 +2335,14 @@ class TestRealAssetLaunch(unittest.TestCase):
             if row < 0:
                 continue
             reps = view.representations_of(row)
-            clusters = [int(rep.get("cluster", -1)) for rep in reps]
-            shown = [int(rep.get("cluster", -1)) for rep in reps if rep.get("selected")]
-            if len(set(clusters)) > 1 and shown:
-                found = (candidate, row, clusters, int(shown[0]))
+            representations = [int(rep.get("representation_index", -1)) for rep in reps]
+            shown = [int(rep.get("representation_index", -1)) for rep in reps if rep.get("selected")]
+            if len(set(representations)) > 1 and shown:
+                found = (candidate, row, representations, int(shown[0]))
                 break
         self.assertIsNotNone(found, "no node in the first 40 offers a representation choice")
-        node, row, clusters, shown = found
-        target = [c for c in clusters if c != shown][0]
+        node, row, representations, shown = found
+        target = [c for c in representations if c != shown][0]
         other = next(n for n in range(40) if n != node and model.row_of_node(n) >= 0)
         outline.set_selected_nodes([node])
         outline.draw_selection()
@@ -2390,22 +2390,22 @@ class TestRealAssetLaunch(unittest.TestCase):
             row = model.row_of_node(candidate)
             if row < 0:
                 continue
-            clusters = [int(rep.get("cluster", -1)) for rep in view.representations_of(row)]
-            if len(set(clusters)) < 2:
+            representations = [int(rep.get("representation_index", -1)) for rep in view.representations_of(row)]
+            if len(set(representations)) < 2:
                 continue
             rows = view.representations_of(row)
-            default = [int(r["cluster"]) for r in rows if r.get("default")]
+            default = [int(r["representation_index"]) for r in rows if r.get("default")]
             if default:
                 found = (candidate, row, int(default[0]))
                 break
         self.assertIsNotNone(found, "no node in the first 40 states a default it can return to")
         node, row, default = found
-        others = [int(rep.get("cluster", -1)) for rep in view.representations_of(row)
-                  if int(rep.get("cluster", -1)) != default]
+        others = [int(rep.get("representation_index", -1)) for rep in view.representations_of(row)
+                  if int(rep.get("representation_index", -1)) != default]
         outline.set_selected_nodes([node])
         outline.draw_selection()
         _pump(3)
-        self.assertTrue(others, "node %d has one cluster only" % node)
+        self.assertTrue(others, "node %d has one representation only" % node)
         moved = view.choose_representation(row, others[0])
         _pump(3)
         self.assertFalse(moved["refusal"], moved)
@@ -2417,7 +2417,7 @@ class TestRealAssetLaunch(unittest.TestCase):
         entry[0].trigger()
         _pump(3)
         self.assertEqual(model.representation_ref(row), default,
-                         "the default entry left node %d on cluster %s"
+                         "the default entry left node %d on representation %s"
                          % (node, model.representation_ref(row)))
         drawn = {int(n): int(c) for n, c, _kind in outline.render_items()}
         self.assertEqual(drawn.get(node), default,
@@ -2810,7 +2810,7 @@ class TestAsyncLoad(unittest.TestCase):
         reps: list = []
         if view is not None and focused >= 0:
             badge = view.model.badge(focused)
-            reps = [[str(rep.get("kind") or ""), int(rep.get("cluster", -1))]
+            reps = [[str(rep.get("kind") or ""), int(rep.get("representation_index", -1))]
                     for rep in view.representations_of(focused)]
         draw = [] if outline is None else outline.render_items()
         menu = window.render_menu_state()
@@ -5086,13 +5086,13 @@ class TestBoundaryNoteLane(unittest.TestCase):
             subtree_size = np.array([3, 1, 1], np.int32)
             child_indptr = np.array([0, 2, 2, 2], np.int32)
             child_rows = np.array([1, 2], np.int32)
-            rep_cluster = np.array([0, 0, 0], np.int32)
+            rep_index = np.array([0, 0, 0], np.int32)
 
             def rep_kind_name(self, row):
                 return "mesh"
 
         class _NoBoundsResource(object):
-            clusters = None
+            representations = None
             material_names = []
             material_ranges = None
             #: A node table with rows and neither bounds column nor a mip column.

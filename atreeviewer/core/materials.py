@@ -182,7 +182,7 @@ PARAM_SPECS = (
        "Color of the light that passes through the leaf and lights it from behind, "
        "masked by the blue channel of the normal map."),
     _f("roughness_leaves_strength", "Roughness Leaves Strength", 1.0, 0.0, 10.0, 0.01, _LEAVES,
-       "Weight of the leaf part of the roughness source, taken from the red channel "
+       "Weight of the leaf term of the roughness source, taken from the red channel "
        "of the base color map because the foliage has no separate roughness texture."),
     _f("roughness_seeds_strength", "Roughness Seeds Strength", 1.0, 0.0, 10.0, 0.01, _LEAVES,
        "Weight of the seed term of the same roughness source, so seeds can be made "
@@ -275,7 +275,7 @@ def _clean_param(spec, value):
     if spec.kind == COLOR:
         raw = value
         if isinstance(raw, str):
-            raw = [part for part in raw.replace(",", " ").split()]
+            raw = [entry for entry in raw.replace(",", " ").split()]
         flat = [float(v) for v in np.asarray(raw, dtype=np.float32).reshape(-1)]
         fallback = [float(v) for v in spec.default]
         flat = (flat + fallback)[:3]
@@ -675,7 +675,7 @@ class MaterialParams(object):
             #
             # The two shapes treat an unrecognised name differently, and the shapes
             # are why: a flat preset's top level is the *material*, so a key the
-            # reader has no field for is an ordinary part of the file and is passed
+            # reader has no field for is an ordinary stretch of the file and is passed
             # over. A nested ``params`` object is nothing but the parameter list, so
             # a name in it that is not a parameter is the file claiming a slider the
             # viewer has never heard of, and the constructor refuses it.

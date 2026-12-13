@@ -3133,7 +3133,7 @@ class HeadlessController(object):
             # The renderer records a silent substitution, a declined voxel range or a
             # truncated table in its own note lists, and until now those lists had no
             # reader outside tests. Contract 9.5: they are surfaced by source, so an
-            # empty list means "that part answered for itself" rather than "nobody asked".
+            # empty list means "that lane answered for itself" rather than "nobody asked".
             "renderer_notes": self._renderer_notes(renderer),
         }
         if pixels is not None:
@@ -3166,12 +3166,12 @@ class HeadlessController(object):
         declined, a texture it downscaled or a overlay it truncated as a *note* rather
         than an error, because each of them still leaves a frame on screen.  That is only
         honest while somebody reads the note, and nothing outside the render tests did.
-        Keyed by the part that wrote it so a reader can attribute the sentence; ``None``
+        Keyed by the lane that wrote it so a reader can attribute the sentence; ``None``
         when the active renderer exposes no statistics at all (contract 9.5 - an absent
         reporter is not an empty one).
 
-        A lane is ``None`` for the same reason and keeps it: contract 10.71 says a part
-        that does not exist must not be reported as a part that answered and found nothing,
+        A lane is ``None`` for the same reason and keeps it: contract 10.71 says a lane
+        that does not exist must not be reported as a lane that answered and found nothing,
         and coercing the miss to ``[]`` here is what made ``voxel_compute: []`` on a session
         that never selected the compute backend read as a clean lane.
         """

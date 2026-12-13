@@ -11,7 +11,7 @@
 //
 // Binding ABI (must match atreeviewer/render/voxel_compute.py):
 //   @group(0) @binding(0)  uniform   FrameUniform
-//   @group(1) @binding(0)  storage   DrawParams     the cluster range being drawn
+//   @group(1) @binding(0)  storage   DrawParams     the representation range being drawn
 //   @group(2) @binding(0)  sampler   MapSampler     material maps, same group as
 //   @group(2) @binding(1)  texture   BaseColorMap   the fragment stages use, which
 //   @group(2) @binding(2)  texture   NormalMap      is why materials_gpu declares
@@ -32,7 +32,7 @@
 //     project the eight corners with proj*view*transform, keeping the screen
 //     bounding box and the nearest clip depth. Bail when the box is behind the
 //     camera or off screen: this is the cheap reject that keeps an off screen
-//     cluster at a handful of instructions per voxel. Every lane of the group builds
+//     representation at a handful of instructions per voxel. Every lane of the group builds
 //     its own record, so the setup is wide (64 lanes busy) and the pixel walk below is
 //     wide too, with nothing staged through workgroup memory between them.
 //   2 The group then walks the rectangles one voxel at a time, four pixels by
@@ -77,13 +77,13 @@
 //     which WGSL calls undefined rather than merely unspecified.
 
 struct Voxel {
-    center: vec4<f32>,   // xyz cluster space centre, w box edge length
+    center: vec4<f32>,   // xyz representation space centre, w box edge length
     normal: vec4<f32>,   // xyz the stored axis, w unused
     tangent: vec4<f32>,  // xyzw, zero when the asset carries no tangent
     color: vec4<f32>,    // rgba exactly as stored by the decoder
     uv01: vec4<f32>,     // uv0.xy, uv1.xy
     uv23: vec4<f32>,     // uv2.xy, uv3.xy
-    // xyz half extent of this box along each cluster axis, w unused. The scalar in
+    // xyz half extent of this box along each representation axis, w unused. The scalar in
     // center.w cannot carry a brick: block_max is stored per axis, so a brick holding a
     // 2x2x1 slab of cells reaches two voxels in x, two in y and one in z. For a voxel
     // unit the three components are center.w halved, which is the number the slab test
@@ -126,7 +126,7 @@ struct Screen {
 const VOXELS_PER_BOX: u32 = 8u;
 
 @group(0) @binding(0) var<uniform> Frame: FrameUniform;
-// One dispatch covers every voxel of one texture set, so the per cluster records
+// One dispatch covers every voxel of one texture set, so the per representation records
 // arrive as arrays indexed by the job rather than as one bound record each.
 @group(1) @binding(0) var<storage, read> Params: array<DrawParams>;
 @group(1) @binding(1) var<storage, read> Mats: array<Material>;
@@ -194,7 +194,7 @@ fn slab_axis(o: f32, inv: f32, ext: f32, t0: ptr<function, f32>,
 
 /// Entry distance of a view space ray against the box spanned by three (possibly
 /// scaled) axes, or -1 when it misses. ``origin`` is the camera position measured
-/// from the box centre in cluster axis units, already projected onto the axes, so
+/// from the box centre in representation axis units, already projected onto the axes, so
 /// the only per ray work is three dots and three reciprocals.
 fn slab_hit(origin: vec3<f32>, dir: vec3<f32>, ax0: vec3<f32>, ax1: vec3<f32>,
             ax2: vec3<f32>, ext: vec3<f32>) -> f32 {
@@ -259,7 +259,7 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     let proj = Frame.proj;
     var rec: Rec;
     rec.flags = vec4<u32>(0u, 0u, 1u, 0u);
-    // The tail of the padded record array and the clusters the frustum test dropped
+    // The tail of the padded record array and the representations the frustum test dropped
     // this frame both resolve to a job the cpu marked invisible, so the voxel record
     // is not even read for them.
     let job = JobOf[index];
@@ -297,14 +297,14 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     }
 
     // Everything is done in view space: the eye is the origin and the primary axis
-    // is -z, so a ray through a pixel needs no rotation multiply at all. The cluster
+    // is -z, so a ray through a pixel needs no rotation multiply at all. The representation
     // matrix and the basis it implies are the same for every voxel of the dispatch,
     // so one lane builds them per workgroup and this reads them back.
     let mv = view * draw.transform;
     let center = v.center.xyz;
     let box_view = (mv * vec4<f32>(center, 1.0)).xyz;
-    // The box is axis aligned in cluster space, so it is spanned by the columns of
-    // the cluster matrix. Normalising those and scaling the extents by their
+    // The box is axis aligned in representation space, so it is spanned by the columns of
+    // the representation matrix. Normalising those and scaling the extents by their
     // lengths keeps the slab test exact for a rotation with any per axis scale, and
     // it needs no matrix inverse: this wgpu build ships no inverse builtin.
     let ax0 = mv[0].xyz;
@@ -397,7 +397,7 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     // turned away by its own bound, and the cell holds a depth with no colour, which the
     // resolve draws as nothing. cache/probe_band.py counts exactly those pixels: 1 ulp and every
     // owner of the 2x2x2 and 4x4x2 fixtures, 3334963 owners at worst 2 ulps across the voxel
-    // clusters of assets A to D seen down an axis, and none at all at the camera the viewer fits
+    // representations of assets A to D seen down an axis, and none at all at the camera the viewer fits
     // -- measured on an NVIDIA GeForce RTX 4060 Laptop GPU.
     //
     // 256 ulps of the tightest spacing a depth in [0, 1] can have, so at least 256 ulps
@@ -466,7 +466,7 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
     // The direction shade_fragment() lights along, before the eye turn it applies to an
     // axis. An axis is an axis here too: the lobe mean it paints is taken inside
     // shade_fragment() from ndf_view above, the same call and the same arithmetic the
-    // hardware fragment stage makes, so a voxel of a cluster disagrees between the two
+    // hardware fragment stage makes, so a voxel of a representation disagrees between the two
     // backends only by the angular size of the box it covers.
     let lit = nref;
     let nview = nview0 * lit;
@@ -495,9 +495,9 @@ fn setup_voxel(index: u32, tan_x: f32, tan_y: f32) -> Rec {
         // ray with ``1 - (py + 0.5) * 2 / height``, rows counting downward. Written the
         // x way, the y term is the negation of the value the pixels actually take, so
         // the bracket sits off by twice gy times that midpoint. It vanished on the
-        // centred fixtures, which is how it survived: on a shipped cluster it misread
+        // centred fixtures, which is how it survived: on a shipped representation it misread
         // the side of every footprint above or below the horizon, and the two backends
-        // then painted antipodal normals on the same leaf. Measured on asset D cluster 1
+        // then painted antipodal normals on the same leaf. Measured on asset D representation 1
         // at its fit camera: 6.6% of covered pixels, every one of them a sign flip.
         let mid_x = f32(x0 + x1 + 1) * ScreenInfo.inv_size.x - 1.0;
         let mid_y = 1.0 - f32(y0 + y1 + 1) * ScreenInfo.inv_size.y;

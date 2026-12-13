@@ -120,7 +120,7 @@ DEFAULT_CHANNEL = VERTEX_NORMAL
 FALLBACK_CHANNELS = (VERTEX_NORMAL, BASE_COLOR)
 
 #: The channels no representation can fail to answer: one is a vertex attribute
-#: every bake writes, the other is the cluster itself. ``available_channels`` keeps
+#: every bake writes, the other is the representation itself. ``available_channels`` keeps
 #: both whatever the maps, tangents or uv sets say, and ``cli/protocol.py`` restates
 #: the same pair for a session that has no render layer to ask.
 UNCONDITIONAL_CHANNELS = (VERTEX_NORMAL, MATERIAL_ID)
@@ -445,15 +445,15 @@ def _material_table_of(resource):
     return None
 
 
-def _used_materials(resource, cluster):
-    """Material indices one cluster references, or ``None`` when unknown."""
-    if cluster is None or resource is None:
+def _used_materials(resource, representation_index):
+    """Material indices one representation references, or ``None`` when unknown."""
+    if representation_index is None or resource is None:
         return None
-    getter = getattr(resource, "material_ids_of_cluster", None)
+    getter = getattr(resource, "material_ids_of_representation", None)
     if not callable(getter):
         return None
     try:
-        ids = list(getter(int(cluster)))
+        ids = list(getter(int(representation_index)))
     except Exception:
         return None
     if not ids:
@@ -461,12 +461,12 @@ def _used_materials(resource, cluster):
     return set(int(value) for value in ids)
 
 
-def map_presence(resource, cluster=None):
+def map_presence(resource, representation_index=None):
     """Return ``(has_base_color_map, has_normal_map, known)``.
 
     ``known`` is False when no table is reachable, in which case the caller
-    keeps both channels. When a table exists only the materials the cluster
-    actually uses are considered, so an asset whose selected part has no texture
+    keeps both channels. When a table exists only the materials the representation
+    actually uses are considered, so an asset whose selected representation has no texture
     does not offer a channel that would paint flat white.
     """
     table = _material_table_of(resource)
@@ -479,7 +479,7 @@ def map_presence(resource, cluster=None):
             nm = any(bool(resource.get(key)) for key in _NM_KEYS)
             return bc, nm, True
         return False, False, False
-    wanted = _used_materials(resource, cluster)
+    wanted = _used_materials(resource, representation_index)
     bc = False
     nm = False
     for row in material_entries(table):
@@ -488,7 +488,7 @@ def map_presence(resource, cluster=None):
         bc = bc or bool(row["base_color_map_path"])
         nm = nm or bool(row["normal_map_path"])
     if wanted is not None and not bc and not nm:
-        # The filter can be wrong when a cluster carries no material ranges;
+        # The filter can be wrong when a representation carries no material ranges;
         # fall back to the whole table before deciding to hide a channel.
         for row in material_entries(table):
             bc = bc or bool(row["base_color_map_path"])
@@ -496,36 +496,36 @@ def map_presence(resource, cluster=None):
     return bc, nm, True
 
 
-def cluster_is_voxel(resource, cluster):
-    """True/False for a cluster id, or ``None`` when the kind is unknowable.
+def representation_is_voxel(resource, representation_index):
+    """True/False for a representation id, or ``None`` when the kind is unknowable.
 
-    Accepts what the callers actually hand over: an int cluster id, a
+    Accepts what the callers actually hand over: an int representation id, a
     ``core.model.RepresentationId`` (read by attribute, never unpacked, contract
     9.1) or an already decoded ``Geometry``.
     """
-    if cluster is None:
+    if representation_index is None:
         return None
-    kind = getattr(cluster, "kind", None)
+    kind = getattr(representation_index, "kind", None)
     if isinstance(kind, str) and kind:
         return kind == "voxel"
-    is_voxel = getattr(cluster, "is_voxel", None)
+    is_voxel = getattr(representation_index, "is_voxel", None)
     if isinstance(is_voxel, bool):
         return is_voxel
     if resource is None or isinstance(resource, dict):
         return None
     try:
-        index = int(getattr(cluster, "cluster", cluster))
+        index = int(getattr(representation_index, "representation_index", representation_index))
     except (TypeError, ValueError):
         return None
-    probe = getattr(resource, "is_voxel_cluster", None)
+    probe = getattr(resource, "is_voxel_representation", None)
     if callable(probe):
         try:
             return bool(probe(index))
         except Exception:
             pass
-    clusters = getattr(resource, "clusters", None)
+    representations = getattr(resource, "representations", None)
     try:
-        flags = clusters["flags"]
+        flags = representations["flags"]
         if index < 0 or index >= int(flags.shape[0]):
             return None
         return (int(flags[index]) & 1) != 0
@@ -533,7 +533,7 @@ def cluster_is_voxel(resource, cluster):
         return None
 
 
-def _vertex_capability_reason(resource, cluster, name) -> str:
+def _vertex_capability_reason(resource, representation_index, name) -> str:
     """Why a *vertex* channel is not offered, or ``""`` when it is.
 
     Only the attribute channels have a reason to be missing: a material channel is a
@@ -544,11 +544,11 @@ def _vertex_capability_reason(resource, cluster, name) -> str:
     has_tangents = bool(flags.get("has_tangents", False))
     has_vertex_colors = bool(flags.get("has_vertex_colors", False))
     num_tex_coords = int(flags.get("num_tex_coords", 0) or 0)
-    voxel = cluster_is_voxel(resource, cluster)
+    voxel = representation_is_voxel(resource, representation_index)
     if name == VERTEX_TANGENT and not has_tangents:
         return "asset stream carries no tangents"
     if name == VERTEX_COLOR:
-        # A voxel cluster's color slot exists by construction; only a mesh cluster
+        # A voxel representation's color slot exists by construction; only a mesh representation
         # is gated on the header flag (contract 9.3).
         if voxel is not True and not has_vertex_colors:
             return "asset stream carries no vertex colors"
@@ -559,7 +559,7 @@ def _vertex_capability_reason(resource, cluster, name) -> str:
     return ""
 
 
-def available_channels(resource, cluster=None) -> list:
+def available_channels(resource, representation_index=None) -> list:
     """Return the channels a given asset can actually show (contract 9.2).
 
     ``resource`` needs only three attributes, so it can be an
@@ -570,16 +570,16 @@ def available_channels(resource, cluster=None) -> list:
     * ``has_vertex_colors`` (bool)
     * ``num_tex_coords`` (int, 0..4)
 
-    ``cluster`` selects the representation the list is computed for and may be a
-    cluster id, a ``RepresentationId`` or a ``Geometry``. The rules are:
+    ``representation`` selects the representation the list is computed for and may be a
+    representation id, a ``RepresentationId`` or a ``Geometry``. The rules are:
 
     * ``vertex_normal`` is always present, every representation carries decoded
       normals, and it is the channel a viewport starts on.
     * ``vertex_tangent`` needs ``has_tangents``.
-    * ``vertex_color`` is present for every **voxel** cluster because the voxel
+    * ``vertex_color`` is present for every **voxel** representation because the voxel
       builder always writes the color slot, even when the mesh attribute stream
-      has none (contract 9.3). A **mesh** cluster needs ``has_vertex_colors``.
-      Without a cluster argument the header flag decides.
+      has none (contract 9.3). A **mesh** representation needs ``has_vertex_colors``.
+      Without a representation argument the header flag decides.
     * ``uvN`` needs ``num_tex_coords > N``.
     * ``material_id`` is always present: every representation resolves to at least
       one material row, so the channel has something to colour.
@@ -593,21 +593,21 @@ def available_channels(resource, cluster=None) -> list:
     """
     out = []
     for name in ALL_CHANNELS:
-        if name in VERTEX_CHANNELS and _vertex_capability_reason(resource, cluster, name):
+        if name in VERTEX_CHANNELS and _vertex_capability_reason(resource, representation_index, name):
             continue
         out.append(name)
     return out
 
 
-def describe_channels(resource, cluster=None) -> list:
+def describe_channels(resource, representation_index=None) -> list:
     """Return a list of ``{"name", "code", "available", "reason", "label", "group"}`` dicts.
 
     Used by the CLI ``channel`` command so it can explain why an unavailable
     channel is unavailable instead of silently hiding it, and by the UI to build the
     two grouped sections of the dropdown.
     """
-    have = set(available_channels(resource, cluster))
-    voxel = cluster_is_voxel(resource, cluster)
+    have = set(available_channels(resource, representation_index))
+    voxel = representation_is_voxel(resource, representation_index)
     rows = []
     for name in ALL_CHANNELS:
         if name in have:
@@ -615,7 +615,7 @@ def describe_channels(resource, cluster=None) -> list:
         elif name in MATERIAL_CHANNELS:
             reason = ""
         else:
-            reason = _vertex_capability_reason(resource, cluster, name) or "unavailable"
+            reason = _vertex_capability_reason(resource, representation_index, name) or "unavailable"
         rows.append(
             {
                 "name": name,
@@ -624,7 +624,7 @@ def describe_channels(resource, cluster=None) -> list:
                 "code": CHANNEL_CODE[name],
                 "available": name in have,
                 "reason": reason,
-                "voxel_cluster": bool(voxel) if voxel is not None else None,
+                "voxel_representation": bool(voxel) if voxel is not None else None,
             }
         )
     return rows
@@ -644,7 +644,7 @@ COLOR_MODES = ("raw", "semantic")
 DEBUG_LAYER_NAMES = (
     "bvh_box",
     "lod_sphere",
-    "cluster_bounds",
+    "representation_bounds",
     "mip_label",
     "selection_hull",
     "voxel_grid_hint",
@@ -656,7 +656,7 @@ DEBUG_LAYER_NAMES = (
 #: ``render/voxel_compute.py`` and is only listed once that module imports.
 VOXEL_BACKEND_NAMES = ("hardware", "compute")
 
-#: What one drawn box stands for, in a voxel cluster.  ``voxel`` inflates every
+#: What one drawn box stands for, in a voxel representation.  ``voxel`` inflates every
 #: occupied cell, which is the picture the format's finest record can make.
 #: ``voxel_brick`` inflates one ``PackedBrick`` per box, at the brick's own stored
 #: range ``origin .. origin + block_max``, so the user sees the unit the builder
@@ -697,7 +697,7 @@ def is_voxel_granularity(name) -> bool:
 
 
 def voxel_granularities() -> list:
-    """Return the box granularities a voxel cluster can be drawn at.
+    """Return the box granularities a voxel representation can be drawn at.
 
     Both are always offered: ``voxel_brick`` needs nothing the decoder does not
     already unpack -- ``brick_fields`` answers ``origin`` and ``block_max`` for every

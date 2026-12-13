@@ -140,7 +140,7 @@ def detail_text(detail: Any) -> str:
     not to a status bar.
     """
     if isinstance(detail, BaseException):
-        body = " ".join(one_line(part) for part in detail.args if str(part))
+        body = " ".join(one_line(piece) for piece in detail.args if str(piece))
         if isinstance(detail, _CARRIERS):
             return one_line(body)
         name = type(detail).__name__
@@ -218,20 +218,20 @@ def image_saved(path: Any, width: Any = 0, height: Any = 0,
     assumed.  ``bytes_written`` is the file on disk, which is what proves the write
     finished rather than that a buffer was handed to Qt.
     """
-    parts: List[str] = [IMAGE_SAVED]
+    fields: List[str] = [IMAGE_SAVED]
     place = one_line(path)
     if place:
-        parts.append(place)
+        fields.append(place)
     if int(width or 0) > 0 and int(height or 0) > 0:
-        parts.append("{0}x{1} px".format(int(width), int(height)))
+        fields.append("{0}x{1} px".format(int(width), int(height)))
     if int(bytes_written or 0) > 0:
         # Bytes below one KiB, one decimal above. Flooring at ``max(1, n // 1024)`` printed a
         # 300 byte stub and a 1500 byte image alike as "1 KB", which is the wrong direction
         # for a number this line exists to be trusted by.
         total = int(bytes_written)
-        parts.append("{0} B".format(total) if total < 1024
+        fields.append("{0} B".format(total) if total < 1024
                      else "{0:.1f} KB".format(total / 1024.0))
-    return " | ".join(parts)
+    return " | ".join(fields)
 
 
 def image_refused(detail: Any = None) -> str:
@@ -279,7 +279,7 @@ def session_line(name: Optional[str] = "", nodes: Any = 0, tabs: Any = 0,
     duplication: ``no asset loaded | ... | use File > Load atree`` reads as one statement,
     the same line twice reads as a bug.
     """
-    parts = [one_line(name) or NO_ASSET,
+    fields = [one_line(name) or NO_ASSET,
              # ``None`` and ``0`` are different facts: an asset with no nodes is empty, a
              # session that never answered the question is unknown. Printed as one number
              # the line claims the viewer counted something.
@@ -290,8 +290,8 @@ def session_line(name: Optional[str] = "", nodes: Any = 0, tabs: Any = 0,
     if extra.lower().startswith(NO_ASSET):
         extra = extra[len(NO_ASSET):].lstrip(" -:|")
     if extra:
-        parts.append(extra)
-    return " | ".join(parts)
+        fields.append(extra)
+    return " | ".join(fields)
 
 
 def fallback_strings() -> Dict[str, str]:

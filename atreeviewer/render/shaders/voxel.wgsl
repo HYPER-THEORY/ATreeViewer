@@ -1,11 +1,11 @@
-// Voxel pass: the box expanded cluster produced by render/voxel.py.
+// Voxel pass: the box expanded representation produced by render/voxel.py.
 //
 // Prefixed by common.wgsl at load time (see renderer._read_shader).
 //
 // Why this is a separate module instead of a second entry point in mesh.wgsl:
 // the plan is to replace the CPU box expansion in render/voxel.py with a
 // Nanite-style software voxel rasterizer. That replacement changes ONLY how a
-// cluster's coverage and its per-texel normal/color/UV are produced. Keeping a
+// representation's coverage and its per-texel normal/color/UV are produced. Keeping a
 // dedicated module and a dedicated pipeline is the seam: the rasterizer will
 // write an RGBA picking/attribute texture and this fragment stage becomes a
 // resolve, while Draw.lod_error and Draw.space already live in the same
@@ -15,7 +15,7 @@
 // Today the vertex buffer is CPU expanded, so the layout is identical to the
 // mesh pass, including the eight 16 byte vec4 slots described in mesh.wgsl,
 // and the shading is delegated to shade_fragment() in common.wgsl. That
-// guarantees one voxel cluster and one mesh cluster look the same in every
+// guarantees one voxel representation and one mesh representation look the same in every
 // channel, which is the property the contract asks to be verifiable.
 
 @group(0) @binding(0) var<uniform> Frame: FrameUniform;
@@ -39,8 +39,8 @@ struct VoxelVertex {
 @vertex
 fn vs_main(in: VoxelVertex) -> Varyings {
     var out: Varyings;
-    // A cluster whose lod_error is 0 was expanded into zero area boxes and will
-    // not be visible. That is a data error: core/resource.py refuses the cluster
+    // A representation whose lod_error is 0 was expanded into zero area boxes and will
+    // not be visible. That is a data error: core/resource.py refuses the representation
     // before a draw exists for it, and it is deliberately not patched here, because
     // silently inflating voxels would hide it behind a blob of an invented volume.
     // The compute raster rejects the same voxel instead of flooring its extent, so an
@@ -72,7 +72,7 @@ fn fs_main(in: Varyings) -> @location(0) vec4<f32> {
     let nm = textureSampleLevel(NormalMap, MapSampler, in.uv0, level);
     let eye = Frame.eye.xyz;
     let view_dir = normalize(in.world - eye);
-    // Which normal a voxel of this cluster is lit by is decided by its own
+    // Which normal a voxel of this representation is lit by is decided by its own
     // anisotropy byte, in shade_fragment(): the byte is the aspect of the normal
     // distribution around the stored axis, and the channel shows the mean of the half
     // of that distribution the eye sees. Below the builder's own branch the axis is

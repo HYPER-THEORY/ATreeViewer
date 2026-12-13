@@ -175,7 +175,7 @@ keys the attribute record off `normal_bits`, never off `normal_precision`.
 `resources.meshBounds = hierarchy.front().bounds`
 (`Encode/AssemblyTreeEncode.cpp:621`), and all four shipped assets agree with the
 root record bit for bit. `mesh_sphere` is *not* the root node's LOD sphere. Its
-center is the box center and its radius is grown over the instances' part-space
+center is the box center and its radius is grown over the instances' local-space
 spheres and the BVH nodes' own levels (`:622-650`), which in the shipped assets
 makes it smaller than the root's own sphere (asset A: 7.97517 against 10.57118,
 asset D: 1.82860 against 1.97796). A reader that needs a sphere around the whole
@@ -202,8 +202,8 @@ sequence (`:264-275`).
 | 0 | `material_names` | 1 | NUL terminated names, blob padded to 4 bytes (`:140-152`) |
 | 1 | `instances` | **52** | `PackedInstance` (was 56) |
 | 2 | `nodes` | 76 | `PackedNode` |
-| 3 | `voxel_cluster_indices` | 4 | u32 representation index |
-| 4 | `clusters` | 64 | `PackedCluster`, i.e. one row per representation |
+| 3 | `voxel_representation_indices` | 4 | u32 representation index |
+| 4 | `representations` | 64 | `PackedCluster`, i.e. one row per representation |
 | 5 | `material_ranges` | 12 | `PackedMaterialRange` |
 | 6 | `decode_infos` | 64 | `PackedDecodeInfo` |
 | 7 | `mesh_positions` | 12 | f32 x, y, z (`:57`) |
@@ -214,19 +214,19 @@ sequence (`:264-275`).
 
 Each array is filled in a fixed order, so the same input produces the same bytes
 (`AssemblyTreeResources.h:158-167`): nodes in DFS preorder from the root; the
-representation rows part by part, each part's mesh then that part's voxel levels
+representation rows one source mesh at a time, each mesh row then that mesh's levels
 **fine to coarse**, then the BVH nodes' own levels in node order; the voxel index
 array in node order; and material ranges, decode infos, mesh streams, bricks and
 voxel attributes in representation order. Measured on the shipped assets: a node's
 `voxel_index_offset` is exactly the running prefix of the previous nodes' counts
 (all four, no exception), the indices inside a multi-level range are ascending on
 every one of them (1181 / 787 / 618 / 146 ranges), and no row index exceeds
-`counts[clusters]`.
+`counts[representations]`.
 
 ### 3.1 Viewer names, disk names
 
-The viewer is renaming `part` and `cluster` away (decision recorded in
-`docs/CONTRACT.md` 10.87, spellings owned by `docs/NAMING.md`), and the rename reaches
+The viewer renamed `part` and `cluster` away (decision recorded in
+`docs/CONTRACT.md` 10.87, spellings owned by `docs/NAMING.md`), and the rename reached
 `ARRAY_NAMES` and the dtype field names. **No byte moves.** The payload is located by
 position: `array_views` walks the twelve arrays in header order and multiplies
 `counts[i]` by the pinned element size, so a viewer-side identifier cannot change what
@@ -236,7 +236,7 @@ wherever it is quoting a byte, and this table is the bridge.
 
 | Byte it describes | Builder's name (authoritative for the bytes) | Viewer name after the rename | NAMING.md row |
 | --- | --- | --- | --- |
-| array 4, the row per representation | `clusters`, `PackedCluster` | `representations`, `REPRESENTATION_DTYPE` | A01, A03 |
+| array 4, the row per representation | `clusters`, `PackedCluster` | array label `representations`, dtype `REPRESENTATION_DTYPE`, reader attribute `representation_rows` | A01, A03, A43/A14 |
 | array 3, the index stream a node's span reads | `voxelClusterIndices` / `voxel_cluster_indices` | `voxel_representation_indices` | A02 |
 | `PackedNode.meshClusterIndex`, node offset 64 | `mesh_cluster_index` | `mesh_representation_index` | A122 |
 | the flag bit that separates a mesh row from a voxel row, row offset 0 | `ClusterFlagVoxel` | `REPRESENTATION_FLAG_VOXEL` | A04 |
@@ -245,7 +245,7 @@ wherever it is quoting a byte, and this table is the bridge.
 
 Two notes for whoever lands the rename:
 
-* `container.py:633`'s dtype field `mesh_cluster_index` needs the row that A122 writes
+* `container.py:633`'s dtype field `mesh_representation_index` needs the row that A122 writes
   for `synth_atree.NODE_DTYPE`, because the reader's dtype table and the fixture's are
   two separate string literals that have to agree; NAMING.md currently names only the
   fixture side.
@@ -276,7 +276,7 @@ It is gone.** The builder's input still has a part index per assembly node
 (`ATreeBuilder.h:36-40`), but the encode step writes only the transform
 (`Encode/AssemblyTreeEncode.cpp:566-578`), so nothing in the file names a part.
 What survives is the grouping that identity produced, and it is recoverable: the
-leaves that place one source mesh share the same `mesh_cluster_index` *and* the
+leaves that place one source mesh share the same `mesh_representation_index` *and* the
 same voxel range. Measured: asset A has 1181 leaves pointing at 7 distinct mesh
 rows, and for every one of those 7 the set of voxel ranges named by its leaves has
 exactly one element; asset D has 146 leaves, 3 mesh rows, one range each. Section
@@ -288,7 +288,7 @@ bit against all 1181 instances of asset A and all 146 of asset D: the stored
 number equals the max column norm exactly, and equals the max *row* norm for only
 827 and 105 of them, so the column formula is the one to reproduce.
 
-`max_scale` matters for LOD selection: a part-space representation's
+`max_scale` matters for LOD selection: a local-space representation's
 assembly-space error is `representation.lod_error * instance.max_scale`
 (`AssemblyTreeResources.h:35`, applied at `Encode/AssemblyTreeEncode.cpp:383`).
 Verified on the shipped
@@ -316,8 +316,8 @@ builder's name for `:44`.
 | 52 | u32 | `child0` | `0xFFFFFFFF` for a leaf |
 | 56 | u32 | `child1` | `0xFFFFFFFF` for a leaf or a single-child node |
 | 60 | u32 | `instance_index` | leaf only, else `0xFFFFFFFF` (`:62`) |
-| 64 | u32 | `mesh_cluster_index` | leaf only, else `0xFFFFFFFF` (`:63`) |
-| 68 | u32 | `voxel_index_offset` | first entry in `voxel_cluster_indices` (`:64`) |
+| 64 | u32 | `mesh_representation_index` | leaf only, else `0xFFFFFFFF` (`:63`) |
+| 68 | u32 | `voxel_index_offset` | first entry in `voxel_representation_indices` (`:64`) |
 | 72 | u32 | `voxel_index_count` | how many, **ordered fine to coarse: LOD0 is the finest** (`:65`) |
 
 Node 0 is the root and the array is in DFS preorder, so a subtree occupies the
@@ -332,7 +332,7 @@ single instance assembly is a leaf.").
 What moved since version 3, in the builder's own words:
 
 * `:68`/`:72` name a ladder stored from the **fine** end: `voxelIndexCount` is
-  "Number of voxel clusters, ordered fine to coarse: LOD0 is the finest" (`:65`),
+  "Number of voxel representations, ordered fine to coarse: LOD0 is the finest" (`:65`),
   where the same line at the pinned v3 revision read "ordered coarse to fine"
   (`AssemblyTreeResources.h:65` at `b5a40087`). This is the one real data change
   in this struct, and section 8.1 is the reader's side of it.
@@ -423,7 +423,7 @@ byte offset.
 One row per representation, and one decode info per row: `decode_infos` is sized
 to the row count and `decode_info_index` is set to the row's own index
 (`Encode/AssemblyTreeEncode.cpp:683-694`). Measured: `counts[decode_infos] ==
-counts[clusters]` and the field is the identity on all four assets. A reader must
+counts[representations]` and the field is the identity on all four assets. A reader must
 still follow the field rather than assume it -- the indirection is what the
 format declares (`AssemblyTreeResources.h:84`), and a synthetic file is free to
 spell it out of order.
@@ -572,7 +572,7 @@ and then overwrites only `color.a` when `voxel_ndf` is on
 step. So no checked-in code path puts a coverage number into `color.b`.
 
 All four shipped assets have `voxel_opacity` 0, and `color.b` is 255 for every
-voxel sampled in them (the whole first cluster of A and D, and the first
+voxel sampled in them (the whole first representation of A and D, and the first
 800000/800000/597029/288735 voxels of A/B/C/D respectively), which is what the
 white default produces when the source mesh has no vertex colors.
 
@@ -670,7 +670,7 @@ section 9 marks it "still to be re-run".
 
 ### 5.2 The same byte means two different things in two streams
 
-A mesh color is RGBA8 and its alpha is opacity, so `alpha_clip` fades a part out. A voxel color reuses
+A mesh color is RGBA8 and its alpha is opacity, so `alpha_clip` fades a mesh out. A voxel color reuses
 that byte for the NDF anisotropy, and the two uses are not merely unrelated, they are inverted: the
 low end of the scale is the *trustworthy* case. Measured on asset A against the mesh normals the voxels
 were built from, restricted to the voxels within 2.5 voxel widths of a mesh vertex -- the shell a camera
@@ -762,24 +762,24 @@ says every internal node has two children and one level of its own,
 `Encode/AssemblyTreeEncode.cpp:339`). Assets B, C and D give the same picture:
 mesh rows are shared, internal rows have a single owner.
 
-`AtreeResource.cluster_space(cluster)` returns `"part"` or `"assembly"` and
-`AtreeResource.transformed_positions(node, cluster)` applies the rule for the
-caller. Both names carry retired vocabulary; the rule they implement does not
-depend on it. Node bounds, LOD spheres and `mesh_bounds_*` in the header are all
-assembly space.
+`AtreeResource.representation_space(representation_index)` returns `"local"` or `"assembly"`
+and `AtreeResource.transformed_positions(node, representation_index)` applies the rule for
+the caller. The rule does not depend on the words: node bounds, LOD spheres and
+`mesh_bounds_*` in the header are all assembly space.
 
-The two string values are frozen by `docs/CONTRACT.md` 10.86: the part-space answer
-becomes `"local"`, assembly space stays `"assembly"`, and an unrecognised value is a
-loud failure rather than a silent fallback to the identity transform. **waiting on
-code** -- `atreeviewer/core/model.py:25` still defines `SPACE_PART = "part"`,
-`pack_draw_params` still defaults to `space: str = "part"`
-(`atreeviewer/render/geometry.py:829`), and `:885` still packs lane 21 as
-`1 if str(space) == "assembly" else 0`, which turns a typo into "part space" without
-saying so. The rename and that refusal ship in the same commit, and the WGSL lane keeps
-its 0/1 meaning: the words are viewer-side, the byte is not.
+The two string values are frozen by `docs/CONTRACT.md` 10.86: the local-space answer
+is `"local"`, assembly space stays `"assembly"`, and an unrecognised value is a loud
+failure rather than a silent fallback to the identity transform. **landed** --
+`atreeviewer/core/model.py:26` defines `SPACE_LOCAL = "local"`,
+`pack_draw_params` defaults to `space: str = DRAW_SPACE_LOCAL`
+(`atreeviewer/render/geometry.py:870`), and lane 21 is packed through
+`draw_space_lane` (`:861`, called at `:931`), which sends any other token to
+`normalize_draw_space` (`:842`) and raises `GeometryUploadError` there. The retired
+spelling has no alias in `DRAW_SPACE_LANES`, so a caller still handing it over fails on
+the spot. The WGSL lane keeps its 0/1 meaning: the words are viewer-side, the byte is not.
 
 The mesh representation is shared by every leaf that places its source mesh, so
-several leaf nodes reference one row. `instance_of_cluster` and
+several leaf nodes reference one row. `representation_owner_instance` and
 `part_of_mesh_cluster` reported the lowest numbered owning leaf, purely so the
 answer is stable across loads. **In version 4 there is no `part_index` to return,
 so `part_of_mesh_cluster` has nothing behind it**: the identity that used to be a
@@ -789,7 +789,7 @@ whatever they are, the derived facts the reader can offer are these, and all of
 them are measurable on the shipped assets:
 
 * the owning leaf set of a row, ordered, from the node records (the union of the
-  `voxel_index_offset` ranges and the leaf `mesh_cluster_index` values);
+  `voxel_index_offset` ranges and the leaf `mesh_representation_index` values);
 * for a leaf, its instance, its mesh row, and its ordered voxel range -- the
   triple that replaces a part index;
 * the grouping of leaves that share a mesh row and a voxel range, which is what
@@ -797,11 +797,11 @@ them are measurable on the shipped assets:
 
 **The one route that is closed.** Ownership is read from the node table and from
 nothing else (`docs/CONTRACT.md` 10.85). A span's length, its position in
-`voxel_cluster_indices`, and the order of the rows are not evidence of an owner. On
+`voxel_representation_indices`, and the order of the rows are not evidence of an owner. On
 today's data they look like evidence and are not: every leaf span is a contiguous
 ascending run (asset A has 1181 multi-level spans but only 7 distinct index tuples,
 `(52..61)` repeated 260 times being one of them), and the builder's own fill rule
-promises only "voxel cluster indices in node order"
+promises only "voxel representation indices in node order"
 (`AssemblyTreeResources.h:164`). A reader that groups by contiguity is
 therefore correct on all four shipped assets and unrecoverable when the builder
 orders a span any other way -- and a row can legitimately be referenced by a leaf
@@ -809,7 +809,7 @@ and by an internal node's neighbours in the same file, which no run length can s
 
 The same rule reads back through the instances: each of the 1181 instances of A is
 named by exactly one leaf, none is unreferenced and none twice, and the number of
-distinct mesh rows equals the part count (7 for A and B, 3 for C and D) -- so "which
+distinct mesh rows equals the source-mesh count (7 for A and B, 3 for C and D) -- so "which
 mesh does this instance place" is answerable, but only by way of the leaf node.
 Nothing in the file answers it from the instance record alone.
 
@@ -903,7 +903,7 @@ a v4 file; the builder's own checks are cited where they exist:
   own voxels, and a sparse mask costs a reader nothing; the shipped assets carry
   `0x3` with `num_materials` 2, so the case is unexercised rather than absent. A
   reader that rejected it would be inventing a density requirement the builder never
-  states. The comment calls it "Materials used by voxel clusters,
+  states. The comment calls it "Materials used by voxel representations,
   FResources::VoxelMaterialsMask." (`AssemblyTreeResources.h:193-194`), and the only
   writer is an unconditional OR over the ranges this node's voxels actually reference
   (`Encode/AssemblyTreeEncode.cpp:773`: `resources.voxelMaterialsMask |= 1ull <<
@@ -991,14 +991,17 @@ order the container stores them, and that order is meaningful:
   case below is defensive rather than exercised.
 * `lod_error` is the row's own value for a voxel and `0.0` for a mesh.
 
-The viewer side of this is **not yet correct on the v4 branch**:
-`HierarchyIndex.representations` still sorts by descending `lod_error`
-(`atreeviewer/core/model.py` 465-500) and `default_representation` still takes
-`reps[0]` for an internal node and `reps[-1]` for a meshless leaf
-(`atreeviewer/core/resource.py` 329-348, `model.py` 906-935). Under stored
-fine-to-coarse order the meshless-leaf answer is `reps[0]`. Section 9 marks these
-"waiting on code"; `docs/order_impact.md` is the impact analysis and the lead's
-ruling picks the wording.
+The viewer side of this **has landed**, which is why the paragraph above is written in
+the past tense rather than as an open item: `HierarchyIndex` keeps the stored order in
+`representation_rows` (`atreeviewer/core/model.py` 335, `:756`) without re-sorting it by
+`lod_error`, and `AtreeResource.default_representation` (`atreeviewer/core/resource.py`
+326) states its answer on values -- the mesh of a leaf that owns one, otherwise the
+`lod_error` end reached through `finest_voxel` / `coarsest_voxel` -- so neither end of a
+node's list is ever indexed. `docs/CONTRACT.md` 10.79/10.80/10.81 are the rulings that
+require it, `docs/ARCHITECTURE.md` 2 says where the rule lives, and `docs/order_impact.md`
+is the impact analysis the wording came from. Round 3 changed names only: it re-read the
+two call sites to confirm they are the value-stated ones, and it did not re-measure the
+per-asset outcomes quoted above, which stay dev5's and dev6's numbers.
 
 `AtreeResource.default_representation(node)` is the single answer to "what does
 this node show first", and per `docs/CONTRACT.md` 10.79/10.80 it is stated on values
@@ -1027,28 +1030,28 @@ enumerates the places that print or compute from that rank.
 
 ### 8.2 JSON safe summaries
 
-`AtreeResource.node_summary(node)` and `AtreeResource.cluster_summary(rep)`
+`AtreeResource.node_summary(node)` and `AtreeResource.representation_summary(rep)`
 return plain, JSON safe, pure ASCII dictionaries whose key names are stable
-contract. `cluster_summary` accepts a `RepresentationId` or a bare row index.
+contract. `representation_summary` accepts a `RepresentationId` or a bare row index.
 `representation_dict(rep)` is the shared serialisation of one representation and
 is what `node_summary["default_representation"]` holds, so the two never drift.
 
 The key sets are unchanged as a contract between the reader and the UI/CLI; what
-changes under version 4 is which of them the file can still answer, and several
-of them are named with retired vocabulary. `node_summary` keys: `node`, `leaf`,
-`child0`, `child1`, `instance`, `part`, `mesh_cluster`, `voxel_clusters`,
+changes under version 4 is which of them the file can still answer, and the names moved
+with the rename. `node_summary` keys: `node`, `leaf`,
+`child0`, `child1`, `instance`, `mesh_representation`, `voxel_representations`,
 `voxel_levels`, `mip_level`, `lod_error`, `parent_lod_error`, `bounds`,
 `lod_sphere`, `representations`, `representation_labels`,
 `default_representation`, `space`. `representations` is a count; the pickable
 labels are the separate list. Absent indices are `None`, never a sentinel number.
-`cluster_summary` keys: `cluster`, `node`, `label`, `kind`, `space`, `lod_error`,
+`representation_summary` keys: `representation_index`, `node`, `label`, `kind`, `space`, `lod_error`,
 `vertices`, `triangles`, `indices`, `voxels`, `bricks`, `elements`,
 `attribute_stride`, `owner_node`, `owner_instance`, `materials`,
 `material_runs`, `material_names`, `has_tangents`, `has_vertex_colors`,
 `has_colors`, `num_tex_coords`, `uv_scale`, `uv_bias`. (`elements` and
 `material_runs` were missing from the previous revision of this document; the
 reader gained them in commit `c0e5159`, which cross-checks both against the
-`material_ranges` rows the representation owns -- see `AtreeResource.cluster_summary`
+`material_ranges` rows the representation owns -- see `AtreeResource.representation_summary`
 and `tests/test_material_columns.py`.)
 
 Reading that list against version 4:
@@ -1277,6 +1280,7 @@ decompression, with the array table agreeing with `payload_size` in every row:
 | C | 11,518,886 | 15,121,656 | 618 | 1,235 | 6,511 | 649 | 105,922 | 7,164,348 / 12 = 597,029 |
 | D | 7,663,326 | 10,138,608 | 146 | 291 | 1,504 | 177 | 51,149 | 3,464,820 / 12 = 288,735 |
 
+<!-- naming:keep-begin Appendix B is the retirement inventory: every line names a retired spelling on purpose -->
 ## Appendix B. Alignment TODOs for docs/NAMING.md
 
 Every item below is a place where this document describes a viewer-facing name
@@ -1316,6 +1320,20 @@ contract.
    here -- the row and the map move in dev4's commit, or the rename ships with a
    red suite. Until it moves, `voxel clusters` in that row means the stored rows
    this document is describing, not a viewer noun that is being retired.
+
+Round 3 landed them. `docs/NAMING.md` 1.4 and 2 answered every item above, and the
+execution pass moved the identifiers in the product, the fixtures and the suites in
+one branch, so the list now reads as a record rather than a question: item 1 is
+A57/A59/A16 (`representation_space`, `representation_summary`, `representation_dict`
+and the `representation_index` key inside them), item 2 is A49..A61 plus the seam E
+deletion of the source-index query, item 3 is B05..B20, item 5 is A01..A04 and the
+`container.py` dtype literal, and item 6 is unchanged on purpose: the builder's words
+stay the builder's, which is W4/W5. Item 7 moved with this branch too, because the
+README row, the map data in `tests/test_cli_end_to_end.py` and the
+`docs/CONTRACT.md` API sketch are renamed in the same commits -- the sentence above
+is what the pinned text said before that happened.
+
+<!-- naming:keep-end -->
 
 ## Appendix C. Open questions for the lead
 

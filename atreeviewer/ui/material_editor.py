@@ -309,7 +309,7 @@ class _PathLabel(QLabel):
     not tell which map was assigned (state 09 of ``tools/visual_acceptance.py`` measured 785 px
     of text in that row).  The file name is the identifying half, so that is what stays on
     screen and the exact string moves to the tooltip.  If even the name is too long it loses
-    characters from the head, because the tail of a texture name is the part that differs.
+    characters from the head, because the tail of a texture name is the piece that differs.
 
     The fit is re-run on every resize, which is what lets the row shrink instead of pushing its
     doors and its way back out from under the scrollbar.  ``sizeHint`` is asked of the widget

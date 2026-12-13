@@ -2,7 +2,7 @@
 
 Viewer and tooling for baked Assembly Tree `.atree` assets: a 146 instance cherry
 tree stored as a binary hierarchy whose nodes carry **representations** -- voxel LOD
-levels and triangle meshes, which the file itself calls clusters -- decoded with numpy
+levels and triangle meshes, which the builder calls clusters -- decoded with numpy
 and drawn through wgpu.
 
 This repository is built by four parallel worktrees against
@@ -184,7 +184,7 @@ failure naming the field that held it.
 | `load_async` | `<path>` | start a background parse, readiness is reported by info and wait |
 | `wait` | `[timeout_s]` | block until a pending async load finishes |
 | `info` |  | container header and array table of the loaded asset |
-| `describe` | `[node] [representation]` | asset detail, node summary and cluster summary |
+| `describe` | `[node] [representation]` | asset detail, node summary and representation summary |
 | `nodes` | `[limit]` | node list with children, instance and representation count |
 | `node` | `drawn \| draw <node...> [subtree] \| undraw <node...> [subtree] \| toggle <node...> [subtree] \| draw all \| draw none` | the draw set: the viewport holds exactly this list, it starts empty, and nothing cascades |
 | `representations` | `<node>` | representations of one node; the target is stored order, finest voxel first and mesh last (10.79), and this tree still answers coarse to fine -- see the note above |
@@ -193,7 +193,7 @@ failure naming the field that held it.
 | `pick` | `[index-or-label] \| <node> <index-or-label>` | choose the representation drawn: a lone argument is the representation of the selected node, a leading node picks on that node, no argument restores that node's default |
 | `channel` | `[name]` | read or set the visualization channel |
 | `vertex_color` | `<raw\|semantic>` | how the vertex color channel is interpreted |
-| `voxel_backend` | `<hardware\|compute>` | how voxel clusters are drawn |
+| `voxel_backend` | `<hardware\|compute>` | how voxel representations are drawn |
 | `debug` | `<layer\|all\|none> [on\|off]` | toggle a debug overlay layer |
 | `camera` | `fit\|orbit <dx> <dy>\|pan <dx> <dy>\|zoom <delta>` | drive the orbit camera |
 | `render` | `<width> <height> [png_path]` | draw one frame offscreen and measure the pixels; answers with nothing loaded, and the frame is the background gradient |
@@ -277,11 +277,11 @@ an overlay with no source draws nothing). `material list` adds `table_class`, so
 refusal always says which object was probed.
 
 `default_representation` answers with exactly the seven keys contract 10.1 freezes,
-`node, cluster, kind, label, lod_error, is_voxel, space`, and `pick` reports those
+`node, representation_index, kind, label, lod_error, is_voxel, space`, and `pick` reports those
 plus `changed` and `selected`. They are plain dicts on every path: dev1's
 `RepresentationId` never crosses the controller boundary, because both the JSON
 protocol and the UI consume dicts. `describe` forwards `node_summary` and
-`cluster_summary` from `AtreeResource`, so the reporting fields follow dev1's key
+`representation_summary` from `AtreeResource`, so the reporting fields follow dev1's key
 set instead of a remembered list.
 
 `render` measures the frame it drew: the reply carries the RGBA block statistics
@@ -368,19 +368,19 @@ A complete session, with the real replies from this checkout (data truncated):
 ```
 $ python -m atreeviewer.cli --json-stdio
 load cache/selftest/synth/default_lz4.atree
-{"ok": true, "cmd": "load", "data": {"backend": "core", "channels": ["vertex_normal", ...], "nodes": 5, "clusters": 9, ...}, "ms": 8.99, "err": ""}
+{"ok": true, "cmd": "load", "data": {"backend": "core", "format_version": 4, "path": "cache/selftest/synth/default_lz4.atree", "nodes": 5, "representations": 9, "mesh_representations": 2, "voxel_representations": 7, "instances": 3, "leaf_nodes": 3, "materials": ["MAT_BARK_A", ...], "channels": ["vertex_normal", ...], "load_ms": 6.44}, "ms": 13.02, "err": ""}
 select 0 1
 {"ok": true, "cmd": "select", "data": {"added": [0, 1], "count": 2, "selected": [0, 1]}, "ms": 0.02, "err": ""}
 node draw 0 1
 {"ok": true, "cmd": "node", "data": {"action": "draw", "changed": [0, 1], "changed_count": 2, "drawn": [0, 1], "drawn_count": 2, "nodes": 5, "selected": [0, 1], "subtree": false}, "ms": 0.02, "err": ""}
 describe 0
-{"ok": true, "cmd": "describe", "data": {"cluster": 7, "cluster_summary": {"kind": "voxel", "lod_error": 1.0, "voxels": 67, ...}, "node_summary": {"node": 0, "voxel_levels": 1, "representation_labels": [...], "default_representation": {"node": 0, "cluster": 7, "kind": "voxel", "label": "node 0 voxel LOD 0 (1.0000)", "lod_error": 1.0, "is_voxel": true}, "space": "assembly", ...}, ...}, "ms": 0.22, "err": ""}
+{"ok": true, "cmd": "describe", "data": {"target": "node", "node": 0, "representation": 7, "published_representation": 7, "requested": null, "node_summary": {"node": 0, "leaf": false, "voxel_levels": 1, "representations": 1, "voxel_representations": [7], "mesh_representation": null, "representation_labels": [...], "default_representation": {"node": 0, "representation_index": 7, "kind": "voxel", "label": "node 0 voxel LOD 0 (1.0000)", "lod_error": 1.0, "is_voxel": true}, "space": "assembly", ...}, "representation_summary": {"representation_index": 7, "kind": "voxel", "space": "assembly", "owner_node": 0, "voxels": 67, "bricks": 2, "elements": 2, "materials": [0, 1], ...}, "state": {"channel": "vertex_normal", "debug_layers": {"representation_bounds": false, ...}, ...}, ...}, "ms": 0.28, "err": ""}
 pick
-{"ok": true, "cmd": "pick", "data": {"changed": false, "cluster": 8, "kind": "voxel", "label": "node 1 voxel LOD 0 (0.8000)", "lod_error": 0.8, "node": 1, "selected": [0, 1], "space": "assembly"}, "ms": 0.06, "err": ""}
+{"ok": true, "cmd": "pick", "data": {"changed": false, "representation_index": 8, "kind": "voxel", "label": "node 1 voxel LOD 0 (0.8000)", "lod_error": 0.8, "node": 1, "selected": [0, 1], "space": "assembly"}, "ms": 0.08, "err": ""}
 channel
-{"ok": true, "cmd": "channel", "data": {"all": ["vertex_normal", ...], "available": ["vertex_normal", ...], "catalog": [{"available": true, "code": 0, "group": "vertex", "label": "Normal", "name": "vertex_normal", "reason": "", "voxel_cluster": null, ...}], "channel": "vertex_normal", "debug_layers": ["bvh_box", ...], "exclusive": true, "vertex_color_modes": ["raw", "semantic"], "voxel_backends": ["hardware", "compute"]}, "ms": 0.78, "err": ""}
+{"ok": true, "cmd": "channel", "data": {"all": ["vertex_normal", ...], "available": ["vertex_normal", ...], "catalog": [{"available": true, "code": 0, "group": "vertex", "label": "Normal", "name": "vertex_normal", "reason": "", "voxel_representation": null}, ...], "channel": "vertex_normal", "debug_layers": ["bvh_box", "lod_sphere", "representation_bounds", "mip_label", "selection_hull", "voxel_grid_hint"], "exclusive": true, "vertex_color_modes": ["raw", "semantic"], "voxel_backends": ["hardware", "compute"], "voxel_granularities": ["voxel", "voxel_brick"]}, "ms": 5.81, "err": ""}
 render 48 48 frame.png
-{"ok": true, "cmd": "render", "data": {"backend": "wgpu", "channel": "vertex_normal", "gpu_ms": 77.518, "ms": 77.54, "pixels": {"coverage": 0.10981, "signature": "09417ea9b60a3262", ...}, "renderer": "ViewerRenderer", "voxel_backend": "hardware", ...}, "ms": 2128.04, "err": ""}
+{"ok": true, "cmd": "render", "data": {"backend": "wgpu", "channel": "vertex_normal", "items": 2, "gpu_ms": 88.68, "ms": 1375.8, "pixels": {"coverage": 0.10981, "signature": "e5f9138c31c19fdb", ...}, "renderer": "ViewerRenderer", "voxel_backend": "hardware", ...}, "ms": 1400.29, "err": ""}
 vertex_color semantic
 {"ok": true, "cmd": "vertex_color", "data": {"applied": true, "pending": false, "renderer": "ViewerRenderer", "semantic_encoding": "rgb*(0.6,0.6,0.15), blue=stored alpha", "vertex_color": "semantic"}, "ms": 0.24, "err": ""}
 voxel_backend compute
@@ -388,7 +388,7 @@ voxel_backend compute
 debug all on
 {"ok": true, "cmd": "debug", "data": {"applied": true, "enabled": true, "layers": {"bvh_box": {"applied": true, ...}, ...}, "pending": false, "renderer": "ViewerRenderer", "state": {"bvh_box": true, ...}, "target": "all", "wired": {"selection": true, "source": true}}, "ms": 0.09, "err": ""}
 stats
-{"ok": true, "cmd": "stats", "data": {"backends": {"camera": "atreeviewer.core.camera", "channels": "atreeviewer.render.channels", "materials": "core", "renderer": "wgpu", "resource": "core", ...}, "metrics": {"frames": 1, "last_frame_ms": 77.518, "voxel_backend": "compute", ...}, ...}, "ms": 0.12, "err": ""}
+{"ok": true, "cmd": "stats", "data": {"backends": {"camera": "atreeviewer.core.camera", "channels": "atreeviewer.render.channels", "materials": "core", "renderer": "wgpu", "resource": "core", ...}, "metrics": {"frames": 1, "last_frame_ms": 88.679, "voxel_backend": "compute", ...}, ...}, "ms": 0.25, "err": ""}
 quit
 {"ok": true, "cmd": "quit", "data": {"bye": true}, "ms": 0.0, "err": ""}
 ```
@@ -429,7 +429,7 @@ number against the API that answers it.
 |-----|------------------------------|-----------|--------------------|-----------------------|--------------------------|--------|
 | 1 | the tool is an application window with docks that opens with no asset loaded | `tab` `layout` `stats` `render` | `test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope`, `test_cli_empty_session.EmptySessionWireTest.test_the_wire_refuses_data_verbs_and_answers_frame_verbs`, `test_cli_empty_session.EmptySessionFrameTest.test_the_png_is_the_gradient_row_by_row`, `GuiLinkageTest.test_offscreen_window_starts_loads_and_closes` | delivered | `01_empty_window` `01_empty_viewport` | proven |
 | 2 | the .atree container is read from disk: header, array table, lz4 framing, and a rejected file states why | `load` `info` `nodes` | `RealAssetTest.test_container_truth_table`, `test_cli_empty_session.EmptySessionWireTest.test_the_wire_answers_state_verbs_and_keeps_the_envelope`, `MalformedContainerTest.test_bad_magic`, `FallbackParityTest.test_the_fallback_never_replaces_the_default_reader` | delivered | `02_loaded_window` `02_viewport_after_load` | proven |
-| 3.1 | geometry is a node tree whose leaves carry representations, mesh clusters and voxel clusters, in the stored order | `nodes` `representations` `describe` | `RealAssetTest.test_hierarchy_semantics`, `RealAssetTest.test_representations_follow_the_stored_order`, `RealAssetTest.test_drawn_real_nodes_render`, `SyntheticSessionTest.test_full_chain` | delivered | `02_hierarchy_outliner` | proven |
+| 3.1 | geometry is a node tree whose leaves carry representations, mesh representations and voxel representations, in the stored order | `nodes` `representations` `describe` | `RealAssetTest.test_hierarchy_semantics`, `RealAssetTest.test_representations_follow_the_stored_order`, `RealAssetTest.test_drawn_real_nodes_render`, `SyntheticSessionTest.test_full_chain` | delivered | `02_hierarchy_outliner` | proven |
 | 3.2 | exactly one representation per node is chosen for drawing, and the choice can be changed and cleared | `pick` `select` `unselect` | `SyntheticSessionTest.test_selection_and_representation_rules`, `SyntheticSessionTest.test_pick_defaults_to_the_selected_node`, `RepresentationChoiceSurvivesSelectionTest.test_a_pick_survives_clicking_another_row`, `RepresentationChoiceSurvivesSelectionTest.test_dropping_a_row_from_the_selection_keeps_its_choice` | delivered | `04_representation_list` `04_representation_switched` | proven |
 | 4.1 | the hierarchy is browsable outside the GUI: counts, bounds, instances and per node detail | `nodes` `describe` `info` | `RealAssetTest.test_hierarchy_semantics`, `SyntheticSessionTest.test_full_chain`, `PristineSessionTest.test_describe_reports_null_for_an_unmeasured_metric` | delivered | `02_hierarchy_outliner` `02b_outline_row_text` | proven |
 | 4.2 | drawing is an explicit set the session answers for, and a frame that overflows device memory is stated and survived, not crashed | `select` `node` `render` `stats` | `RealAssetTest.test_drawn_real_nodes_render`, `NodeDrawSetTest.test_nothing_is_drawn_until_the_frame_is_asked_for`, `test_cli_vram_pressure.TightBudgetPressureTest.test_crossing_the_budget_evicts_and_reports_it`, `test_cli_vram_pressure.TightBudgetPressureTest.test_the_session_still_answers_after_the_pressure`, `test_cli_vram_pressure.FullSelectionPressureTest.test_selecting_every_node_states_its_limit_and_the_session_recovers`, `test_cli_vram_pressure.FullSelectionEvictionTest.test_every_node_of_the_asset_evicts_and_the_scene_still_clears_to_the_gradient`, `test_cli_vram_pressure.EvictionChurnSurvivalTest.test_rotating_selections_under_a_256_kib_ceiling_keep_the_child_alive` | delivered + full (3 cited cases run in --full only) | `03_selection_empty_frame` `03_selection_single_viewport` `03_outline_drawn` | proven |
@@ -518,7 +518,7 @@ that it did not re-grade the archive, and its changes reach the pixels the five 
 outliner badge, the material editor's two sided label and the status line print `rep ?` or
 `not reported` where they used to print a count nobody had taken (`02_hierarchy_outliner.png`,
 `09_material_editor.png`), and `has_color` is now raised from the presence of the colour stream
-rather than from `any(rgb != 0)`, which changes the opacity gate of a part whose colour legitimately
+rather than from `any(rgb != 0)`, which changes the opacity gate of a representation whose colour legitimately
 stores black. Until the same visible-desktop run is repeated, an all-green archive means "these bytes
 matched a tree one ruling older than this one", and the sentence above is history rather than a
 result.
@@ -545,7 +545,7 @@ load_async cache/selftest/synth/default_lz4.atree
 stats
 {"ok": true, "cmd": "stats", "data": {"loaded": "", "pending_load": {"error": "", "path": "cache/selftest/synth/default_lz4.atree", "running": true, "state": "running"}, ...}, "ms": 0.07, "err": ""}
 wait 2
-{"ok": true, "cmd": "wait", "data": {"backend": "core", "pending": false, "state": "ready", "waited_ms": 8.3, "nodes": 5, "clusters": 9, "channels": ["vertex_normal", "vertex_tangent", "vertex_color", "uv0", "uv1", "uv2", "uv3", "material_id", "base_color", "world_normal", "roughness", "metallic", "specular", "subsurface_color"], ...}, "ms": 8.35, "err": ""}
+{"ok": true, "cmd": "wait", "data": {"backend": "core", "pending": false, "state": "ready", "waited_ms": 8.11, "format_version": 4, "nodes": 5, "representations": 9, "mesh_representations": 2, "voxel_representations": 7, "channels": ["vertex_normal", "vertex_tangent", "vertex_color", "uv0", "uv1", "uv2", "uv3", "material_id", "base_color", "world_normal", "roughness", "metallic", "specular", "subsurface_color"], ...}, "ms": 8.35, "err": ""}
 stats
 {"ok": true, "cmd": "stats", "data": {"loaded": "C:/.../default_lz4.atree", "pending_load": null, ...}, "ms": 0.07, "err": ""}
 ```
@@ -664,7 +664,7 @@ frame.
 
 Included in that number:
 
-- `render_items()`: the visible set for the current selection, its cluster and geometry lookups and the
+- `render_items()`: the visible set for the current selection, its representation and geometry lookups and the
   transform each item carries;
 - the renderer resize and target attach/detach bookkeeping, and `set_camera`;
 - `renderer.render()` itself, still broken out on its own as `submit_ms` (this controller's wall clock
@@ -1524,10 +1524,10 @@ its own per-case lines print -- the seconds below are the 62.95 s `--full` run t
 0 fail / 0 error / 0 skip, exit 0, which prints 0.13 / 0.18 / 10.35 / 3.09 / 2.97 / 1.26 / 0.00 s for the
 seven and 17.98 s of case time together [cache/tmp/p15_full.txt]):
 `test_other_tiers_load` decodes A, B and C in process and compares instance, node and
-cluster counts (134.3 ms);
+representation counts (134.3 ms);
 `TierSweepTest` loads all four tiers through the live CLI session, cross checks `info`
 against `nodes` and draws a 128 px frame on each (176.9 ms; measured loads 61.4, 61.1, 20.1
-and 12.4 ms for A, B, C and D over 1237, 843, 639 and 167 clusters, coverage 0.04327,
+and 12.4 ms for A, B, C and D over 1237, 843, 639 and 167 representations, coverage 0.04327,
 0.03687, 0.05994 and 0.05652);
 `FullSelectionPressureTest` selects all 2361 nodes of tier A on the shipped 1 GiB cache
 budget, which today ends in a stated refusal at 1009.5 MiB live and 354
@@ -1602,13 +1602,13 @@ python tools/check_py310.py
 `tests/fixtures/synth_atree.py` is a byte exact writer for the format described
 in contract section 2, `tests/fixtures/synth_assets.py` builds the ready made
 cases. The generator covers what the shipped assets do not: three materials,
-tangents, vertex colors, four UV sets, a multi level part voxel chain, assembly
+tangents, vertex colors, four UV sets, a multi level local space voxel chain, assembly
 space BVH proxies, anisotropic and non unit instance transforms, multi segment
 material ranges, non trivial uv bias and scale, brick masks that cross the 19 bit
 sign boundary and all 64 blockMax combinations. Output is a few kilobytes and
 every file is read back and verified by the writer itself.
 
-| asset | bytes | instances | nodes | clusters | bricks | voxels | verts | tris | ranges | materials | uv sets | tangents | colors |
+| asset | bytes | instances | nodes | representations | bricks | voxels | verts | tris | ranges | materials | uv sets | tangents | colors |
 |-------|-------|-----------|-------|----------|--------|--------|-------|------|--------|-----------|---------|----------|--------|
 | `default_raw` | 8016 | 3 | 5 | 9 | 15 | 171 | 12 | 16 | 20 | 3 | 4 | yes | yes |
 | `default_lz4` | 6654 | 3 | 5 | 9 | 15 | 171 | 12 | 16 | 20 | 3 | 4 | yes | yes |
@@ -1624,7 +1624,7 @@ backend either way. It duplicates dev1's `ARRAY_NAMES` and element sizes on purp
 and `tests/test_cli_end_to_end.FallbackParityTest` compares the two readers on a real
 container down to the values, not the shapes: every element of all twelve arrays, the
 brick origin, blockMax, count, occupancy mask and voxel offsets of sampled bricks, the
-decoded material name blob, and one voxel cluster decoded into positions, indices,
+decoded material name blob, and one voxel representation decoded into positions, indices,
 per brick materials, sizes and lod error (normals and colours within one stored byte).
 
 ## Repository rules that tests enforce
@@ -1887,10 +1887,10 @@ blocked assertions. What is left is outside files dev4 owns.
   inversion. The hardware and compute silhouettes agree, each of the six overlay layers
   changes the frame, and `render_to_target` reports measured coverage, so none of
   those verbs is grammar-only coverage any more.
-* Selecting every node of tier A (2361 nodes over 1237 clusters) is still refused by the
+* Selecting every node of tier A (2361 nodes over 1237 representations) is still refused by the
   device, now as a stated error instead of a dead process: `select` of all 2361 nodes
   answers in 0.03 s, `render 256 256` answers
-  `geometry upload failed for cluster 42: GPUValidationError: ... Not enough
+  `geometry upload failed for representation 42: GPUValidationError: ... Not enough
   memory left.` after 9.08 s, `stats` shows the shipped 1 GiB budget engaged (354 evictions
   at the refusal, 1009.5 MiB live against the 1024 MiB budget), and the same run prints the
   frame the session draws after the refusal at 0.05232 coverage over 421 uploads with the
@@ -1931,6 +1931,6 @@ blocked assertions. What is left is outside files dev4 owns.
   frame that really drew, and the gradient after the selection is cleared) over 8 nodes at a
   4 MiB ceiling. The remaining bound is
   dev2's: the cache cannot retire the entry the current frame is drawing, so a single
-  cluster larger than the ceiling stays resident until the frame ends, which the same run
+  representation larger than the ceiling stays resident until the frame ends, which the same run
   printed as `1 entries / 4.2 MiB live` against a 2 MiB ceiling.
 

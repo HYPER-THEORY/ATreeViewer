@@ -81,138 +81,119 @@ EXIT_GUI_MISSING = 3
 # ---------------------------------------------------------------------------
 # v4 wire seam (docs/NAMING.md sections 2 and 3, rows A01, A02, A122, B05..B13, B20)
 #
-# dev6 retires the last of the cluster vocabulary while this suite is being rebuilt,
+# dev6 retires the last of the representation vocabulary while this suite is being rebuilt,
 # and the CLI is the surface that vocabulary is published on, so every key the suite
 # freezes is written with the name the ruling gives it. A reply is a dict, so a key
 # has no positional fallback the way ``ARRAY_NAMES`` and ``NODE_DTYPE.names`` have:
 # the retired spellings are translated on read instead.
 #
-# The translation cannot hide a wrong value. ``normalise_keys`` maps a retired name
-# onto its successor and leaves anything else alone, so a reply that still carries
-# ``part`` (B07 deletes it) or a row that reports the wrong row index fails here
-# rather than quietly matching an old expectation. tests/test_core_format.py carries
-# the same seam for the in-process reader; it is repeated rather than imported here
+# The keys are frozen here rather than spelled at each assertion because the CLI answers
+# with a dict, and a dict key has no positional fallback the way ``ARRAY_NAMES`` and
+# ``NODE_DTYPE.names`` have. Round 3 retired the old spellings with no compatibility
+# reader, so nothing is translated any more: ``normalise_keys`` reports the reply's own
+# keys and the freezes below compare them directly. A reply that still carries a retired
+# key (B07 deletes the summary space key, B14 and B15 drop two more) is red rather than
+# quietly renamed into matching an old expectation. tests/test_core_format.py froze the
+# same names for the in-process reader; the tables are repeated rather than imported here
 # because this module must stay importable across the process boundary.
 # ---------------------------------------------------------------------------
 from atreeviewer.core import container as C  # noqa: E402
 from atreeviewer.core import model as MODEL  # noqa: E402
 
 #: Payload array slot 4 is the representation row table and slot 3 the flat run of
-#: per-node voxel row ids (docs/FORMAT.md 2). The names are dev6's to change (A01,
-#: A02); the slots are the container's and are fixed by the format.
-REPRESENTATION_ROWS = C.ARRAY_NAMES[4]
+#: per-node voxel row ids (docs/FORMAT.md 2). The slots are the container's and are fixed
+#: by the format; the reader publishes the tables under its own attribute names, and A43
+#: makes them differ: slot 4 is labelled ``representations``, which is the ``representations
+#: (node)`` method, while the rows themselves are ``representation_rows``.
+REPRESENTATION_ROWS = "representation_rows"
 VOXEL_ROW_ID_RUN = C.ARRAY_NAMES[3]
 #: PackedNode field 9 is the node's single mesh row (docs/FORMAT.md 4). A122 renames
 #: the field, so it is addressed by position.
 NODE_MESH_FIELD = C.NODE_DTYPE.names[9]
 #: Slot 1 of the twelve word counts table at ``C.DOCUMENTED_OFFSETS["counts"]`` is the
 #: instance array (docs/FORMAT.md 2). Corruption probes aim at a slot by number for the
-#: same reason: the name is dev6's to change, the slot is the container's.
+#: same reason: the name is the reader's to choose, the slot is the container's.
 INSTANCE_COUNT_SLOT = 1
 #: B06: the row key inside every representation-shaped reply row and notification.
 KEY_ROW = "representation_index"
-#: The retired spellings a reply may still carry, mapped onto the name the format 4
-#: boundary freezes. Keys deleted outright (B14 ``parts``, B15 ``builder_version``,
-#: B07 ``part``) have no entry, so they survive normalisation and fail the freeze.
-KEY_RENAMES = {
-    "cluster": KEY_ROW,                                       # B06, B17, B18
-    "clusters": "representations",                            # B05, B13, B20
-    "voxel_clusters": "voxel_representations",                # B13, B20
-    "mesh_clusters": "mesh_representations",                  # B13
-    "mesh_cluster": "mesh_representation",                    # B08, B20
-    "cluster_summary": "representation_summary",              # B16
-    "published_cluster": "published_representation",          # B16, A82
-    "voxel_cluster_indices": "voxel_representation_indices",  # B05
-}
-#: ``AtreeResource`` queries as ``{new: legacy}`` (NAMING 3.1). The retired spellings
-#: are "removed with no replacement", so the fallback is the transition seam only.
-FACADE_METHODS = {
-    "representation_count": "cluster_count",
-    "representation": "cluster",
-    "is_voxel_representation": "is_voxel_cluster",
-    "representation_space": "cluster_space",
-    "material_ids_of_representation": "material_ids_of_cluster",
-    "node_mesh_representation": "node_mesh_cluster",
-    "node_voxel_representations": "node_voxel_clusters",
-    "representation_summary": "cluster_summary",
-}
-#: ``HeadlessController`` queries, as ``{new: legacy}`` (A78, A82). Kept apart from the
-#: resource table because the same retired word names a member on both objects.
-CONTROLLER_METHODS = {
-    "chosen_representation": "chosen_cluster",
-}
+#: The reply keys the format 4 boundary freezes (NAMING B05..B20). Keys deleted
+#: outright (B14 ``parts``, B15 ``builder_version``, B07 the summary space key) have
+#: no entry, so a reply that still carries one fails the freeze instead of matching.
+WIRE_KEYS = (
+    KEY_ROW,                          # B06, B17, B18
+    "representations",                # B05, B13, B20
+    "voxel_representations",          # B13, B20
+    "mesh_representations",           # B13
+    "mesh_representation",            # B08, B20
+    "representation_summary",         # B16
+    "published_representation",       # B16, A82
+    "voxel_representation_indices",   # B05
+)
+#: ``AtreeResource`` queries (NAMING 3.1) and ``HeadlessController`` queries (A78,
+#: A82), kept apart because the same word names a member on both objects.
+FACADE_METHODS = (
+    "representation_count",
+    "representation",
+    "is_voxel_representation",
+    "representation_space",
+    "material_ids_of_representation",
+    "node_mesh_representation",
+    "node_voxel_representations",
+    "representation_summary",
+)
+CONTROLLER_METHODS = ("chosen_representation",)
 
 
 def ctl_facade(controller, new_name):
     # type: (object, str) -> object
-    """One controller query by its format 4 name, else the retired spelling (A78)."""
+    """One controller query by its format 4 name (A78); no retired spelling is read."""
     bound = getattr(controller, new_name, None)
-    if bound is not None:
-        return bound
-    legacy = CONTROLLER_METHODS.get(new_name)
-    if legacy is not None:
-        bound = getattr(controller, legacy, None)
-        if bound is not None:
-            return bound
-    raise AssertionError("HeadlessController has no %s (NAMING.md 3.1)" % new_name)
+    if bound is None:
+        raise AssertionError("HeadlessController has no %s (NAMING.md 3.1)" % new_name)
+    return bound
 
 
 def normalise_keys(data):
     # type: (dict) -> list
-    """The reply's own keys, with any retired spelling translated to its successor."""
-    return [KEY_RENAMES.get(key, key) for key in data]
+    """The reply's own keys. Round 3 froze them, so this translates nothing."""
+    return list(data)
 
 
 def wire_value(data, new_key, what):
     # type: (dict, str, str) -> object
-    """One reply value by its format 4 key, reading the retired spelling if needed.
+    """One reply value by its format 4 key, refused when the key is absent.
 
     Named ``wire_value`` rather than the shorter ``reply_value`` because this module
-    already owns a reply_value that digs through the ``data`` envelope; the asserted
-    value is identical either way, so this seam cannot make a wrong count look right --
-    it only keeps the suite running across the dev6 rename.
+    already owns a reply_value that digs through the ``data`` envelope.
     """
-    if new_key in data:
-        return data[new_key]
-    for legacy, current in KEY_RENAMES.items():
-        if current == new_key and legacy in data:
-            return data[legacy]
-    raise AssertionError("%s has no %s key: %r" % (what, new_key, sorted(data)))
+    if new_key not in data:
+        raise AssertionError("%s has no %s key: %r" % (what, new_key, sorted(data)))
+    return data[new_key]
 
 
 def facade(res, new_name):
     # type: (object, str) -> object
-    """One resource query by its format 4 name, else the retired spelling (NAMING 3.1)."""
+    """One resource query by its format 4 name (NAMING 3.1); no retired spelling."""
     bound = getattr(res, new_name, None)
-    if bound is not None:
-        return bound
-    legacy = FACADE_METHODS.get(new_name)
-    if legacy is not None:
-        bound = getattr(res, legacy, None)
-        if bound is not None:
-            return bound
-    raise AssertionError("AtreeResource has no %s (NAMING.md 3.1)" % new_name)
+    if bound is None:
+        raise AssertionError("AtreeResource has no %s (NAMING.md 3.1)" % new_name)
+    return bound
 
 
 def attr_name(cls, new_name):
     # type: (type, str) -> str
-    """Which spelling of a renamed member this class carries, for name string probes.
+    """The spelling of a renamed member, for name string probes.
 
-    A member gap is reported by name (``harness.member_gap``), so a test that lists what
-    a module owes has to spell the member the way the module does today. The tables
-    prefer the format 4 name, so a build that has landed the rename is probed by it and
-    only a transitional one is asked for the retired spelling; if neither exists the new
-    name is reported, which is the honest gap.
+    A member gap is reported by name (``harness.member_gap``), so a test that lists
+    what a module owes spells the member the way the contract does. Round 3 retired
+    the alternate spellings, so an absent member is the honest gap under this name.
     """
-    for name in (new_name, FACADE_METHODS.get(new_name), CONTROLLER_METHODS.get(new_name)):
-        if name is not None and hasattr(cls, name):
-            return name
     return new_name
 
 
 def rep_rows(res):
     # type: (object) -> object
-    """The representation row table of a resource, by payload array index."""
+    """The representation row table of a resource, by its reader attribute name."""
     return getattr(res, REPRESENTATION_ROWS)
 
 
@@ -233,7 +214,7 @@ def row_of(obj):
     """The row a ``RepresentationId`` or a decoded ``Geometry`` names (A11, A12)."""
     value = getattr(obj, "representation_index", None)
     if value is None:
-        value = obj.cluster
+        value = obj.representation_index
     return int(value)
 
 
@@ -241,24 +222,24 @@ def node_mesh_row(res, node):
     # type: (object, int) -> object
     """The mesh row a node names straight off its record, or None for the sentinel.
 
-    Read from the record rather than ``node_mesh_cluster`` because B20 deletes the
+    Read from the record rather than ``node_mesh_representation`` because B20 deletes the
     key that query's name came from while docs/FORMAT.md 4 fixes the field order.
     """
     value = int(res.nodes[int(node)][NODE_MESH_FIELD])
     return None if value == int(C.K_INVALID_INDEX) else value
 
 
-#: A09 may carry the part space value to ``"representation"`` and the ruling (Q1) is
-#: still open, while A10 leaves the assembly value alone, so both are read from the
-#: module that owns them. The assertions are about which space a row is in.
-PART_SPACE = next(getattr(MODEL, _n) for _n in ("SPACE_LOCAL", "SPACE_REPRESENTATION", "SPACE_PART") if hasattr(MODEL, _n))
+#: Q1 settled the local space value on ``"local"`` and A10 left the assembly value
+#: alone, so both are read from the module that owns them. The assertions are about
+#: which space a row is in; a file that writes the retired tag is a broken fixture.
+LOCAL_SPACE = MODEL.SPACE_LOCAL
 ASSEMBLY_SPACE = MODEL.SPACE_ASSEMBLY
 
 #: dev1 froze ``AtreeResource.node_summary`` at these keys on the merged tree (contract
 #: 10.4).  The CLI composes the same row itself whenever a member is missing, so the
 #: shape is a boundary promise between the reader, the CLI envelope and the inspector.
-#: Written with the format 4 spellings: docs/NAMING.md B08 renames ``mesh_cluster``,
-#: B09 renames ``voxel_clusters`` and B07/B20 delete ``part``, because the source mesh
+#: Written with the format 4 spellings: docs/NAMING.md B08 renames ``mesh_representation``,
+#: B09 renames ``voxel_representations`` and B07/B20 delete ``part``, because the source mesh
 #: identity is reconstructed from the reference sets instead (section 3.3). The freeze
 #: compares ``normalise_keys`` output, so it is red until dev6 lands all three rows and
 #: green without touching this tuple again.
@@ -285,13 +266,13 @@ NODE_SUMMARY_KEYS = (
 #: The representation row contract 10.1 fixes for the CLI/UI boundary: dev1's
 #: ``representation_dict`` keys, plus the ``space`` the CLI adds so a pick can be
 #: labelled without reaching back into a RepresentationId. B06 renames the row key and
-#: B27 freezes the seven-tuple, so ``cluster`` is no longer one of the names.
+#: B27 freezes the seven-tuple, so ``representation`` is no longer one of the names.
 CORE_REPRESENTATION_ROW_KEYS = ("node", KEY_ROW, "kind", "label", "lod_error", "is_voxel")
 REPRESENTATION_ROW_KEYS = CORE_REPRESENTATION_ROW_KEYS + ("space",)
 
 #: The facade names contract 10.2 measured as missing on HeadlessController.  The UI
 #: probes them through ``facade_call``, so a miss is silent: the menu simply stays empty.
-#: They are written with the format 4 spelling (NAMING A66/A73 rename ``cluster_summary``),
+#: They are written with the format 4 spelling (NAMING A66/A73 rename ``representation_summary``),
 #: which is the name the UI has to call once dev6 lands; until then the probe below
 #: reports it as missing, and that is the debt rather than a hidden relaxation.
 CONTROLLER_FACADE_NAMES = (
@@ -416,7 +397,7 @@ REQUIREMENT_MAP: tuple = (
     },
     {
         "req": "3.1",
-        "statement": "geometry is a node tree whose leaves carry representations, mesh clusters and voxel clusters, in the stored order",
+        "statement": "geometry is a node tree whose leaves carry representations, mesh representations and voxel representations, in the stored order",
         "commands": ("nodes", "representations", "describe"),
         "tests": (
             "RealAssetTest.test_hierarchy_semantics",
@@ -1350,7 +1331,7 @@ class SyntheticSessionTest(CliSessionCase):
             for field in ("node", KEY_ROW, "kind", "label", "index", "lod_error"):
                 self.assertIn(field, normalise_keys(rep), "representation lost %s" % field)
         errors = [rep["lod_error"] for rep in reps if rep["kind"] == "voxel"]
-        # v4 stores a part's levels fine to coarse (docs/FORMAT.md 3, and the fixture's
+        # v4 stores a source mesh's levels fine to coarse (docs/FORMAT.md 3, and the fixture's
         # own line 24). cache/tmp dump of the generated bytes: node 2 carries
         # 0.125, 0.25, 0.5 in stored order, so the ladder is non-decreasing.
         self.assertEqual(errors, [0.125, 0.25, 0.5], "voxel levels must be listed fine to coarse")
@@ -1361,7 +1342,7 @@ class SyntheticSessionTest(CliSessionCase):
         by_label = self.ok('pick 2 "%s"' % reps[-1]["label"], "pick by label")
         self.assertEqual(row_id(by_label), row_id(reps[-1]))
         self.assertEqual(by_label["kind"], "mesh")
-        ambiguous = self.ok("pick 2 3", "index beats cluster")
+        ambiguous = self.ok("pick 2 3", "index beats representation")
         self.assertEqual(row_id(ambiguous), row_id(reps[3]))
         self.assertNotEqual(row_id(ambiguous), 3)
         unknown = harness.assert_failed(self.send("pick 2 77"), "does not belong", "pick")
@@ -1467,7 +1448,13 @@ class SyntheticSessionTest(CliSessionCase):
         self.assertEqual(wire_value(held, "published_representation", "reply"), row_id(fourth[0]), held)
         self.assertIsNone(held["requested"], "a describe that named no level reported one anyway")
         asked = self.ok("describe 4 1", "describing another level reports it without choosing it")
-        self.assertEqual(row_id(asked), row_id(fourth[1]), asked)
+        # ``row_id`` reads a rep-shaped row, which is what ``pick`` and ``representations``
+        # answer with. A ``describe`` report is not one: its row number is the bare
+        # ``representation`` key (controller.describe_node, NAMING B16/Q7), so the same
+        # value is read by that name here and through the summary below.
+        self.assertEqual(wire_value(asked, "representation", "describe reply"), row_id(fourth[1]), asked)
+        self.assertEqual(row_id(asked["representation_summary"]), row_id(fourth[1]),
+                         "the describe summary names a different row than the report")
         self.assertEqual(wire_value(asked, "published_representation", "reply"), row_id(fourth[0]), asked)
         self.assertEqual(asked["requested"], row_id(fourth[1]), asked)
         unchanged = self.ok("pick 4 0", "the report left the row where it found it")
@@ -2539,7 +2526,7 @@ class PixelEvidenceTest(unittest.TestCase):
         """The device total is read off dev2's ``byte_size``, not rebuilt from a stride.
 
         ``vertex_bytes`` used to be the whole account, and it was ``vertex_count * 128``: a
-        number the CLI invented.  A voxel cluster also creates the record buffer the compute
+        number the CLI invented.  A voxel representation also creates the record buffer the compute
         backend reads -- ``voxel_count * VOXEL_RECORD_SIZE`` -- so the published total left the
         device's own tally short by every voxel in the frame.  This draws one voxel representation
         on a session of its own, so the geometry cache it reads back holds exactly that frame.
@@ -2638,7 +2625,7 @@ class RealAssetTest(unittest.TestCase):
         The numbers are the ones cache/tmp/dev5_t6_facts.json records for the shipped
         bytes: 291 node rows, 146 of them leaves (``child0`` is the invalid index), and
         177 representation rows of which the three with ``flags == 0`` are the meshes.
-        ``part_of_mesh_cluster`` is deleted with no replacement (docs/NAMING.md row 69),
+        ``part_of_mesh_representation`` is deleted with no replacement (docs/NAMING.md row 69),
         so the source mesh identity is asserted the way section 3.3 reconstructs it: from
         the nodes that reference the row.
         """
@@ -2665,7 +2652,7 @@ class RealAssetTest(unittest.TestCase):
         self.assertEqual(len(voxel_rows), ASSET_D["representations"] - 3)
         for row in mesh_rows:
             self.assertEqual(float(rows[row]["lod_error"]), 0.0, "a mesh row carries no LOD error")
-            self.assertEqual(facade(resource, "representation_space")(row), PART_SPACE, "row %d" % row)
+            self.assertEqual(facade(resource, "representation_space")(row), LOCAL_SPACE, "row %d" % row)
         # ownership, recomputed from the node table alone (NAMING 3.3): row 0 is
         # referenced by 18 leaf nodes whose smallest index is 11, row 11 by 27 with
         # smallest index 4, row 22 by 101 with smallest index 12.
@@ -2855,9 +2842,9 @@ class RealAssetTest(unittest.TestCase):
         self.assertEqual(int(inside.sum()), translation.shape[0], "instances escaped the root bounds")
         linear = block[:, :3, :3]
         norms = np.linalg.norm(linear, axis=1)
-        self.assertTrue(np.all(norms > 0.01), "a zero scale column makes the part invisible")
+        self.assertTrue(np.all(norms > 0.01), "a zero scale column makes the geometry invisible")
         max_scale = np.asarray(resource.instances["max_scale"], dtype=np.float64)
-        self.assertTrue(np.all(norms.max(axis=1) <= max_scale + 1e-4), "max_scale must bound the linear part")
+        self.assertTrue(np.all(norms.max(axis=1) <= max_scale + 1e-4), "max_scale must bound the linear block")
         self.assertTrue(np.all(np.abs(np.linalg.det(linear)) > 1e-6), "a mirroring or degenerate basis cannot render")
 
     @unittest.skipIf(SKIP_ASSETS, "shipped assets are not read")
@@ -3055,13 +3042,13 @@ class ControllerBehaviourTest(unittest.TestCase):
         for wanted in ("loaded", "selection", "pick", "channel", "camera", "tabs", "layout", "rendered"):
             self.assertIn(wanted, kinds, "the GUI needs a %s notification" % wanted)
 
-    def test_a_cluster_question_is_not_answered_with_the_asset_wide_list(self):
-        """Contract 9.2 makes ``vertex_color`` a promise about one cluster, not the container.
+    def test_a_representation_question_is_not_answered_with_the_asset_wide_list(self):
+        """Contract 9.2 makes ``vertex_color`` a promise about one representation, not the container.
 
-        When the channel authority refuses the cluster argument, the CLI has to narrow its own
+        When the channel authority refuses the representation argument, the CLI has to narrow its own
         answer to what every representation can feed and say the filter was dropped.  Reading
         the header flags instead answers "this asset can feed it" where the caller asked "this
-        cluster can", which is the difference between a picker that greys a row and one that
+        representation can", which is the difference between a picker that greys a row and one that
         paints a black frame.
         """
         from atreeviewer.render import channels as channels_module
@@ -3069,26 +3056,26 @@ class ControllerBehaviourTest(unittest.TestCase):
         self.controller.load(self.path)
         original = channels_module.available_channels
 
-        def refuses_the_cluster_argument(source):
+        def refuses_the_representation_argument(source):
             return list(original(source))
 
-        channels_module.available_channels = refuses_the_cluster_argument
+        channels_module.available_channels = refuses_the_representation_argument
         try:
             asset_wide = self.controller.available_channels()
             for name in ("uv3", "vertex_tangent", "vertex_color"):
                 self.assertIn(name, asset_wide, "the fixture stopped offering %s" % name)
-            cluster = int(ctl_facade(self.controller, "chosen_representation")(2))
-            self.assertGreaterEqual(cluster, 0, "no representation to ask about")
-            one_cluster = self.controller.available_channels(cluster=cluster)
-            self.assertTrue(one_cluster, "a narrowed answer is still an answer")
-            self.assertTrue(set(one_cluster).issubset(set(asset_wide)), one_cluster)
+            representation_index = int(ctl_facade(self.controller, "chosen_representation")(2))
+            self.assertGreaterEqual(representation_index, 0, "no representation to ask about")
+            one_representation = self.controller.available_channels(representation_index=representation_index)
+            self.assertTrue(one_representation, "a narrowed answer is still an answer")
+            self.assertTrue(set(one_representation).issubset(set(asset_wide)), one_representation)
             for name in ("uv3", "vertex_tangent", "vertex_color"):
                 self.assertNotIn(
-                    name, one_cluster,
-                    "the cluster question was answered with the header flag for %s" % name,
+                    name, one_representation,
+                    "the representation question was answered with the header flag for %s" % name,
                 )
             for name in ("vertex_normal", "base_color"):
-                self.assertIn(name, one_cluster, "every representation feeds %s" % name)
+                self.assertIn(name, one_representation, "every representation feeds %s" % name)
             self.assertIn(
                 "needs atreeviewer.render.channels", self.controller.last_error,
                 "the dropped filter was not recorded: %s" % self.controller.last_error,
@@ -3164,7 +3151,7 @@ class ControllerBehaviourTest(unittest.TestCase):
     def test_a_material_table_that_cannot_be_built_is_an_error(self):
         """Contract section 5: a broken table is an error, a missing texture file is a degradation.
 
-        Silently dropping the table leaves every cluster at material_index -1, which draws
+        Silently dropping the table leaves every representation at material_index -1, which draws
         a constant colour while ``load`` answers ok.  The user has to see the failure, and
         the reply has to say what broke.
         """
@@ -3388,7 +3375,7 @@ class ControllerBehaviourTest(unittest.TestCase):
         coverage = harness.assert_geometry_drawn(pixels, 0.002, "the frame twenty notches past a focus")
         self.assertLess(coverage, near, "zooming out shrinks the model, it does not drop it")
 
-    def test_render_items_use_part_transforms_only_for_part_space(self):
+    def test_render_items_use_local_transforms_only_for_local_space(self):
         import numpy as np
 
         self.controller.load(self.path)
@@ -3398,13 +3385,13 @@ class ControllerBehaviourTest(unittest.TestCase):
         items = self.controller.render_items()
         self.assertEqual(len(items), 2)
         for item in items:
-            if item["space"] == PART_SPACE:
+            if item["space"] == LOCAL_SPACE:
                 self.assertFalse(np.allclose(item["transform"], np.eye(4)))
             else:
                 self.assertTrue(np.allclose(item["transform"], np.eye(4)))
 
-    def test_mesh_indices_and_positions_are_cluster_local(self):
-        """Contract 9.3: index_offset/position_offset index into the cluster stream."""
+    def test_mesh_indices_and_positions_are_representation_local(self):
+        """Contract 9.3: index_offset/position_offset index into the representation stream."""
         import numpy as np
 
         self.controller.load(self.path)
@@ -3415,8 +3402,8 @@ class ControllerBehaviourTest(unittest.TestCase):
         indices = np.asarray(geo.indices)
         self.assertEqual(positions.shape[1], 3)
         self.assertGreater(indices.size, 0)
-        self.assertLess(int(indices.max()), len(positions), "indices must address this cluster only")
-        self.assertEqual(int(indices.min()), 0, "a cluster local stream starts at zero")
+        self.assertLess(int(indices.max()), len(positions), "indices must address this representation only")
+        self.assertEqual(int(indices.min()), 0, "a representation local stream starts at zero")
 
     def test_voxel_geometry_centres_match_the_brick_formula(self):
         import numpy as np
@@ -3518,11 +3505,11 @@ class ControllerBehaviourTest(unittest.TestCase):
             "the CLI row adds exactly the space key to dev1's row",
         )
         json.dumps(summary, sort_keys=True)
-        cluster = wire_value(described, "representation_summary", "reply")
-        self.assertIsInstance(cluster, dict, "node 2 has a chosen cluster, so the summary must be there")
-        self.assertEqual(sorted(cluster), sorted(facade(self.controller, "representation_summary")(
+        representation_index = wire_value(described, "representation_summary", "reply")
+        self.assertIsInstance(representation_index, dict, "node 2 has a chosen representation, so the summary must be there")
+        self.assertEqual(sorted(representation_index), sorted(facade(self.controller, "representation_summary")(
             wire_value(described, "representation", "describe reply"))))
-        json.dumps(cluster, sort_keys=True)
+        json.dumps(representation_index, sort_keys=True)
         # node_row stays the CLI's own compact row: it is a different question than
         # dev1's summary, so the two are only required to agree where they overlap.
         row = self.controller.node_row(2)
@@ -3823,7 +3810,7 @@ class RepresentationChoiceSurvivesSelectionTest(unittest.TestCase):
 
     def _other(self, node):
         # type: (int) -> dict
-        """A representation row whose cluster differs from what this node shows by default.
+        """A representation row whose representation differs from what this node shows by default.
 
         Asking for the default would let the leak hide: a pick that equals the fallback reads
         the same whether or not the session kept it, and only the frame proves the difference.
@@ -3898,7 +3885,7 @@ class RepresentationChoiceSurvivesSelectionTest(unittest.TestCase):
         target = self._other(a)
         self.controller.choose(a, int(target["index"]))
         self.assertNotEqual(row_id(target), int(before["frame"]),
-                            "the pick asked for the cluster the other node already shows")
+                            "the pick asked for the representation the other node already shows")
         self.assertEqual(self._answer(b), before,
                          "one node's pick moved another node's representation")
 
@@ -3912,7 +3899,7 @@ class RepresentationChoiceSurvivesSelectionTest(unittest.TestCase):
         default = self.controller.default_representation(a)
         self.assertIsNotNone(default, "the asset reports no default to fall back to")
         self.assertEqual(ctl_facade(self.controller, "chosen_representation")(a), row_id(default),
-                         "a reload kept a cluster number from the load that made it")
+                         "a reload kept a representation number from the load that made it")
 
     def test_the_selection_holds_no_choice_for_a_click_to_erase(self):
         """Structural half of 10.70: the answer lives where selecting cannot reach it."""
@@ -3956,7 +3943,7 @@ class RepresentationChoicePublicationTest(unittest.TestCase):
 
     def _other(self, node):
         # type: (int) -> dict
-        """A representation row of ``node`` whose cluster differs from its default, or None."""
+        """A representation row of ``node`` whose representation differs from its default, or None."""
         default = self.controller.default_representation(node)
         if default is None:
             return None
@@ -4363,15 +4350,15 @@ class FallbackParityTest(unittest.TestCase):
         self.assertEqual(len(core.bricks), len(fallback.bricks))
         # B13 renames the three row-count keys and B14 deletes ``parts`` outright, so the
         # two readers are compared on the format 4 shape. The mesh count replaces the
-        # retired part count, and tier D's three source meshes are the flags==0 rows of
+        # retired source count, and tier D's three source meshes are the flags==0 rows of
         # the row table (docs/FORMAT.md 5, cache/tmp/dev5_t6_facts.json).
         for key in ("nodes", "representations", "voxel_representations", "mesh_representations", "leaf_nodes", "internal_nodes"):
             self.assertEqual(core_summary[key], fallback_summary[key], "summary field %s" % key)
         for key in ("voxels", "triangles", "bricks", "instances"):
             self.assertEqual(core_summary[key], fallback_summary[key], "derived count %s" % key)
         self.assertEqual(core_summary["mesh_representations"], 3, "tier D ships three source meshes")
-        self.assertNotIn("parts", core_summary, "B14 deletes the part count, it does not rename it")
-        self.assertNotIn("parts", fallback_summary, "B14 deletes the part count, it does not rename it")
+        self.assertNotIn("parts", core_summary, "B14 deletes the source count, it does not rename it")
+        self.assertNotIn("parts", fallback_summary, "B14 deletes the source count, it does not rename it")
         self.assertNotIn("builder_version", core_summary, "B15 deletes it with the v3 header field")
         self.assertEqual(core_summary["counts"], fallback_summary["counts"], "the array table must agree")
         self.assertEqual(list(core.bounds_min), list(fallback.bounds_min))
@@ -4389,7 +4376,7 @@ class FallbackParityTest(unittest.TestCase):
         numpy code. Matching array names, shapes and dtypes would let a completely
         different decode pass unnoticed, so every element of all twelve arrays is compared,
         the packed brick words are decoded by both implementations, the material name blob
-        is decoded by both, and one voxel cluster is decoded into vertices, colours, sizes
+        is decoded by both, and one voxel representation is decoded into vertices, colours, sizes
         and per brick materials by both.
         """
         import numpy as np
@@ -4478,30 +4465,30 @@ class FallbackParityTest(unittest.TestCase):
                 [tuple(int(v) for v in cell) for cell in info["offsets"]],
                 "brick %d voxel offsets" % index,
             )
-        voxel_cluster = next(i for i in range(facade(oracle, "representation_count")()) if facade(oracle, "is_voxel_representation")(i))
-        self.assertTrue(facade(reader, "is_voxel_representation")(voxel_cluster), "both readers must agree the cluster is voxels")
-        left = reader.geometry(voxel_cluster)
-        right = oracle.geometry(voxel_cluster)
+        voxel_representation = next(i for i in range(facade(oracle, "representation_count")()) if facade(oracle, "is_voxel_representation")(i))
+        self.assertTrue(facade(reader, "is_voxel_representation")(voxel_representation), "both readers must agree the representation is voxels")
+        left = reader.geometry(voxel_representation)
+        right = oracle.geometry(voxel_representation)
         # dev1 exposes vertex_count as a field and the oracle as a method, so the count is
         # read from the positions both of them have to carry.
         self.assertEqual(len(np.asarray(left.positions)), len(np.asarray(right.positions)), "different voxel counts")
-        self.assertGreater(len(np.asarray(left.positions)), 8, "the reference asset must offer a real voxel cluster")
+        self.assertGreater(len(np.asarray(left.positions)), 8, "the reference asset must offer a real voxel representation")
         for field in ("positions", "indices", "element_material"):
             a = np.asarray(getattr(left, field))
             b = np.asarray(getattr(right, field))
-            self.assertEqual(a.shape, b.shape, "%s shape on cluster %d" % (field, voxel_cluster))
-            self.assertTrue(np.array_equal(a, b), "%s values on cluster %d differ" % (field, voxel_cluster))
+            self.assertEqual(a.shape, b.shape, "%s shape on representation %d" % (field, voxel_representation))
+            self.assertTrue(np.array_equal(a, b), "%s values on representation %d differ" % (field, voxel_representation))
         self.assertEqual(
             int(left.element_material.size),
-            int(rep_rows(reader)["num_bricks"][voxel_cluster]),
+            int(rep_rows(reader)["num_bricks"][voxel_representation]),
             "contract 3 keeps element_material per brick, the reader is the authority",
         )
         self.assertEqual(
             int(right.element_material.size),
-            int(rep_rows(oracle)["num_bricks"][voxel_cluster]),
+            int(rep_rows(oracle)["num_bricks"][voxel_representation]),
             "the oracle has to keep element_material per brick too",
         )
-        self.assertEqual(float(left.voxel_size), float(right.voxel_size), "the voxel size is the cluster lod error")
+        self.assertEqual(float(left.voxel_size), float(right.voxel_size), "the voxel size is the representation lod error")
         self.assertEqual(float(left.lod_error), float(right.lod_error))
         for field in ("normals", "colors"):
             a = np.asarray(getattr(left, field), np.float64)

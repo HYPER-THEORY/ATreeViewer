@@ -240,7 +240,7 @@ core/model.py:
 | A11 | `RepresentationId.cluster` (field) | `RepresentationId.representation_index` |
 | A12 | `Geometry.cluster` (field) | `Geometry.representation_index` |
 | A13 | `Geometry.space` values | follow A09; field name unchanged |
-| A14 | `HierarchyIndex.clusters` | `HierarchyIndex.representations` |
+| A14 | `HierarchyIndex.clusters` | landed as `HierarchyIndex.representation_rows`, not `.representations` -- that name is the per-node id list (`A26`) and the payload's own array label for slot 4, so the row table needed its own noun. Section 9.3 |
 | A15 | `HierarchyIndex.cluster_count` | `HierarchyIndex.representation_count` |
 | A16 | `HierarchyIndex.voxel_cluster_indices` | `voxel_representation_indices` |
 | A17 | `HierarchyIndex.cluster_is_voxel` | `representation_is_voxel` |
@@ -274,7 +274,7 @@ core/resource.py:
 
 | id | old | new |
 | --- | --- | --- |
-| A43 | `AtreeResource.clusters` | `.representations` |
+| A43 | `AtreeResource.clusters` | `.representation_rows` -- landed as this name, not `.representations`: `representations(node)` is the per-node id list (A26) and `representations` is also the shipped array label of slot 4, so the table needs its own noun (9.3) |
 | A44 | `AtreeResource.voxel_cluster_indices` | `.voxel_representation_indices` |
 | A45 | `cluster_count()` | `representation_count()` |
 | A46 | `node_mesh_cluster(node)` | `node_mesh_representation(node)` |
@@ -348,7 +348,7 @@ render layer:
 | A92 | `RenderItem.cluster` | `RenderItem.representation_index` |
 | A93 | `_Draw.cluster` (renderer) | `_Draw.representation_index` |
 | A94 | `FakeGeometry.cluster` | `FakeGeometry.representation_index` |
-| A95 | `pack_draw_params(..., cluster=-1)` | `(..., rep_index=-1)`; still lane 29 (section 4 WGSL note) |
+| A95 | `pack_draw_params(..., cluster=-1)` | `(..., representation_index=-1)`; still lane 29 (section 4 WGSL note). Shipped canonical, not the short form this row planned -- 9.4 |
 | A96 | `cube_geometry(cluster=...)`, `brick_voxel_geometry(cluster=...)`, `mesh_geometry(cluster=...)` in `render/_fake.py` | `representation_index=` keyword; `DEFAULT_*` table `"cluster"` column name -> `"representation_index"` |
 | A97 | `channels.cluster_is_voxel(resource, cluster)` | `representation_is_voxel(resource, index)` |
 | A98 | `channels.map_presence(resource, cluster=None)`, `describe_channels`, `_vertex_capability_reason`, `available_channels`, `_used_materials` | `representation_index` parameter |
@@ -548,12 +548,15 @@ Removed with no replacement: `part_of_mesh_cluster`, `instance_of_cluster`,
 `cluster`, `cluster_space`, `cluster_count`, `cluster_summary`, `is_voxel_cluster`,
 `material_ids_of_cluster`, `node_mesh_cluster`, `node_voxel_clusters`,
 `_part_ids`, `builder_version`, and the public attributes `clusters` and
-`voxel_cluster_indices` (they become `representations` and
-`voxel_representation_indices`).
+`voxel_cluster_indices` (the row table becomes `representation_rows`, which is 9.3, and
+the index stream becomes `voxel_representation_indices`).
 
 `AtreeResource.representations` stays the *node* form and `representation(index)`
 the *row* form. The pair reads unambiguously because one takes a node and one takes
-an index, and it is the reason the short register in 1.4 exists.
+an index, and it is the reason the short register in 1.4 exists. The ndarray itself is
+`representation_rows`, not `representations`, for the third reason 9.3 records: the
+payload already calls slot 4 `representations`, and a reader attribute that is a method
+name on the same object is the ambiguity this contract is supposed to remove.
 
 ### 3.2 `atreeviewer.core.model`
 
@@ -993,7 +996,9 @@ Widest single names, one commit each wherever they appear, by files touched: `cl
 ## 5. Mechanical rules for the rename
 
 These exist because the failure mode of a 3000-line rename is a silent partial pass.
-Every count below is `py -X utf8 tools/_rename.py` at `4d19774`.
+Every count below is `py -X utf8 tools/_rename.py` at `4d19774`. Section 9 carries the
+same recipes as re-measured on the round 3 delivery, including the two exclusions the
+delivery had to add and why each one is allowed.
 
 1. **Longest first, and never bare words.** Rewrite compound identifiers before any
    prefix is shortened: `part_of_mesh_cluster`, `instance_of_cluster`,
@@ -1037,7 +1042,29 @@ Every count below is `py -X utf8 tools/_rename.py` at `4d19774`.
    exclusion is short and stays short; if it grows, the new exclusions have to be
    justified one by one rather than added to the pattern.
 
-   G2 -- no retired part identifier survives:
+   As run on the delivery (`66e79e3`), and this is the form the next round should use:
+
+   ```
+   grep -rniIE 'cluster' atreeviewer tests tools \
+     --exclude='_rename.py' --exclude='_apply_naming.py' --exclude='_v4survey.py' \
+     --exclude='_order_scan.py' --exclude='_nvdata.py' --exclude='_nvab.py' \
+     --exclude='_mip_scan.py' \
+     | grep -vE 'common\.wgsl:623|test_ui_app\.py:2672' \
+     | grep -viE 'Packed[A-Za-z]*|AssemblyTree|clusterOrder|clusterIndex|meshCluster' \
+     | grep -viE '`[^`]*cluster[^`]*`'
+   ```
+
+   returns nothing. Four additions, each one a class rather than a wish (9.7 counts them):
+   the executor and the five `tools/_` probes are the section 7 forensics, which report the
+   retired spellings as their subject and are refused by the tool itself; `Packed[A-Za-z]*`,
+   `clusterIndex` and `meshCluster` are builder struct and column names the byte tables
+   quote; the last filter is the W3 convention, a retired spelling inside backticks is a
+   quotation and not a use. Measured stage by stage on the delivered tree: 133 lines with
+   only the round 2 `--exclude='_rename.py'`, 76 with the executor out too, 14 with the
+   section 7 probes out, 0 after the two added classes. The 62 probe lines are why the
+   recipe names files rather than raising a count threshold.
+
+   G2 -- no retired part identifier survives as a name:
 
    ```
    grep -rnIE '(^|[^A-Za-z0-9_])(part_index|add_part|mesh_owner_part|owner_part|_part_ids|part_of_mesh_cluster|instance_of_cluster|SPACE_PART)([^A-Za-z0-9_]|$)' \
@@ -1045,6 +1072,24 @@ Every count below is `py -X utf8 tools/_rename.py` at `4d19774`.
    ```
 
    returns nothing.
+
+   As run on the delivery it needs one filter, and the reason is Q2 rather than convenience:
+
+   ```
+   grep -rnIE '(^|[^A-Za-z0-9_])(part_index|add_part|mesh_owner_part|owner_part|_part_ids|part_of_mesh_cluster|instance_of_cluster|SPACE_PART)([^A-Za-z0-9_]|$)' \
+     atreeviewer tests tools \
+     --exclude='_rename.py' --exclude='_apply_naming.py' --exclude='_v4survey.py' \
+     --exclude='_order_scan.py' --exclude='_nvdata.py' --exclude='_nvab.py' \
+     --exclude='_mip_scan.py' \
+     | grep -viE '`[^`]*part'
+   ```
+
+   returns nothing. Before the backtick filter it is 21 lines, and every one of them spells
+   the column the builder's `PackedInstance` used to store, as the stored column is spelled
+   -- the byte authority the round 3 brief protects ("the C++ record and the format tables
+   keep their spelling"). `SPACE_PART` needs no allowance at all: seam F deleted the
+   constant, and the single surviving W5 mention at `model.py:26` is a comment that says the
+   builder calls the space that, which is not the constant name.
 
    G3 -- docs carry the retired word only in an allowed form: every remaining
    `Cluster` under `docs/` outside this file is inside a backticked builder symbol or a
@@ -1057,6 +1102,34 @@ Every count below is `py -X utf8 tools/_rename.py` at `4d19774`.
 
    returns nothing, and FORMAT.md's single W5 acknowledgement is the only `part space`
    left in the tree.
+
+   That form predates the retirement inventory and cannot be satisfied by it: a section
+   whose whole subject is "these are the spellings that went away" has to write them. The
+   delivered gate therefore separates quotation from use by the backticks, not by count:
+
+   ```
+   grep -rniIE '[A-Za-z_]*[Cc]luster[A-Za-z_]*' README.md docs/ARCHITECTURE.md \
+     docs/FORMAT.md docs/CONTRACT.md | grep -viE '`[^`]*cluster[^`]*`'
+   ```
+
+   returns 7 lines on the delivery (56 with the backticked ones included), and they are
+   listed one by one in 9.7: two unbackticked `PackedCluster` table rows, one
+   `cluster element` size row, the quoted requirement-matrix sentence, the frozen
+   format-3 header dump line `offset 116 u32 max_cluster_bricks`, the README builder
+   attribution, and one line of the marked decision-log region. The filter is
+   case-insensitive on purpose: an uppercase builder constant inside backticks is still a
+   quotation, and a case-sensitive filter would report `CLUSTER_DTYPE` as residue.
+
+   The same question for the part identifiers:
+
+   ```
+   grep -rniIE '(^|[^A-Za-z0-9_])(part_index|part_of_mesh[a-z_]*|node_part|NODE_PART_KEY|SPACE_PART|mesh_owner_part|owner_part|_part_ids)([^A-Za-z0-9_]|$)' \
+     README.md docs/ARCHITECTURE.md docs/FORMAT.md docs/CONTRACT.md \
+     | grep -viE '`[^`]*part'
+   ```
+
+   returns nothing, so no unquoted retired identifier is left in the documentation, and
+   FORMAT.md's single W5 acknowledgement is still the only `part space` in the tree.
 
    G4 -- the scanner agrees, which is the gate that did not exist in round 1:
 
@@ -1071,7 +1144,36 @@ Every count below is `py -X utf8 tools/_rename.py` at `4d19774`.
    Baselines, measured on `4d19774` before any rename, so the gates are known to detect
    something: **G1 2406 lines, G2 47 lines, G3 257 lines, G4 3443 action hits in 49
    files.** Round 1 quoted 2263 / 55 / 264 on `c04c55f`; the differences are the merge
-   of the v4 byte work, not a measurement change.
+   of the v4 byte work, not a measurement change. On the round 3 delivery the same four
+   recipes read **G1 0 (76 with the probes included), G2 0 (21), G3 8 unquoted of 56, G4
+   2039 hits with 0 actions in 60 files** -- 9.6 has the run.
+
+   G5 -- a quotation that carries a retired spelling on purpose is marked, so that the
+   next reader is told rather than left to guess, and so the scanner can prove the
+   remaining count is deliberate:
+
+   ```
+   py -X utf8 tools/_rename.py --all --category keep:annotated | grep ':keep:annotated'
+   grep -rn 'naming:keep' README.md docs tests atreeviewer tools --include='*.py' \
+     --include='*.md' | grep -v '_rename.py'
+   ```
+
+   The first prints the annotated hits with their reason, the second the markers that
+   created them; the two lists have to agree apart from the marker sentences of this file.
+   The scanner grew two annotation forms in round 3, because a decision log and a
+   retirement inventory both have to write the dead spellings to say anything, and no
+   grep pattern can tell such a paragraph from an unfinished rename: a line ending in
+   `# naming:keep` (or the `<!-- naming:keep ... -->` form in markdown) is
+   `keep:annotated`, and `naming:keep-begin` / `naming:keep-end` mark a region. The class
+   is stated as locations, not as a count, because mentioning the marker in this file adds
+   to it exactly as W7 says of the table class. On the delivery it is seven places: three
+   test names that assert a retired spelling is *absent*, which renaming would silently
+   delete (`tests/test_render_channels.py:2711`, `tests/test_render_voxel.py:2379`,
+   `tests/test_ui_app.py:1611`), and two doc regions -- `docs/CONTRACT.md` 6762..6925, the
+   rulings 10.85-10.87 decision log, 45 hits, and `docs/FORMAT.md` 1283..1336, Appendix B's
+   retirement inventory, 29 hits. A new region has to name its reason on the begin line,
+   and the marker line counts as annotated too, so an unmarked block cannot hide inside a
+   marked one.
 
    Then `py tests/selftest.py` passes inside the delivered tier's guard, and
    `py -X utf8 tools/check_ascii.py` stays green throughout.
@@ -1209,3 +1311,223 @@ nothing there pre-empt these rulings. Here is the answer to each, in its numberi
    `cluster row` and any new noun for it. So Appendix B6 has exactly one paragraph to
    change: the one that says a viewer sentence about the stored row should read as the
    builder's record, and that sentence is now `the representation row`.
+
+--------------------------------------------------------------------------------
+
+## 9. Round 3 execution record
+
+Delivered on `dev/2-rename`, branched from main at `94a32a1`, pushed nowhere and merged
+by nobody. This section is the record of the run section 5 planned: what landed in which
+commit, where the delivery and the plan differ, what the gates measure now, and which
+residue is on purpose. Every number here was printed by the command beside it on the
+delivered tree, not carried over from section 4.
+
+### 9.1 The chain as it landed
+
+| rule 6 | hash | subject | measured on that commit's own diff |
+| --- | --- | --- | --- |
+| 1 | `320f8ca` / `94a32a1`, already on main | `fix(load)`: the two reads of the retired field | nothing left to remove; the chain started at commit 2 |
+| -- | `edd8c84` | `chore(tools)`: the executor, plus round 3 scope in the gate | new file, 30 selfcheck cases, no product file touched |
+| 2 + 3 | `a5f0951` | `refactor(core)`: the representation surface and the reader words | 449 hits in six files, 397 applied from the tables, 29 kept |
+| 2 | `4f04dce` | `refactor(fixtures)`: the writer vocabulary, `NAME_SPELLING` deleted | 260 hits (169 + 91), 239 mechanical, 20 by hand, 2 kept; 8 of 8 emitted assets sha256-equal to HEAD |
+| 4 | `9de9729` | `refactor(cli)`: disclosure wording and the space-value copy | 8 hits, 5 gone, 3 kept |
+| 5 | `70636a6` | `refactor(ui)`: outline vocabulary, `NODE_PART_KEY` deleted (seam E) | 254 hits, 214 gone, 40 kept |
+| 6 | `cea2ec8` | `refactor(render)`: the debug layer (seam B), the packer keyword, shader prose | 350 hits, 333 gone, 17 kept; 32 `pack_draw_params` lanes unmoved |
+| 7 | `a27be5a` | `refactor(product)`: the last prose hits and the locals spelled `parts` | `atreeviewer/` 120 hits / 5 actionable -> 97 / 0 |
+| 7 | `66e79e3` | `test(v4)`: assertions, test names, manifest keys | `tests/` 1308 / 1139 -> 127 / 0, 16 files, 1214 insertions 1239 deletions |
+| 7 | (this commit) | `docs+tools`: prose, README transcripts, the scanner and the acceptance tool | `docs/` 1753 / 102 -> 0 actionable, `tools/` 317 / 12 -> 0, README 30 / 7 -> 9 / 0 |
+
+Gross hit counts for a directory drift by a few hits whenever this file is edited, because
+the scanner counts its own rows (W7). The actionable column does not drift, which is the
+column the acceptance asks about.
+
+### 9.2 Where the delivery departs from the plan, and why
+
+1. **Rule 6 commit 1 was already on main.** Nothing in round 3 could be described as
+   "removal before rename", so the first delivery commit is the surface rename.
+2. **Commits 2 and 3 merged into `a5f0951`.** `ARRAY_NAMES` slot 4, the instance and node
+   dtype labels, and the `HierarchyIndex.__slots__` strings are one rename seen from three
+   files; split, the intermediate commit cannot build a projection, which is worse than the
+   risk the merge created. The anti-pattern rule 6 names -- `container.py` and
+   `_fallback.py` in different commits -- did not happen: both are in `a5f0951`.
+3. **The fixture landed after the reader** (`4f04dce` after `a5f0951`), which is the reverse
+   of the planned order. Consequence stated plainly: an intermediate checkout of `a5f0951`
+   is not a green test tree. Round 3 never claimed otherwise; rule 6's own argument is that
+   commit 7 carries the measurement, so each earlier commit was verified by the checks that
+   can run inside it (gate, `compileall`, `check_ascii`, import sweep, and for `4f04dce` the
+   sha256 identity of every emitted asset). Full-suite evidence exists for the delivery head
+   only.
+4. **Commit 7 became three commits** -- product prose, tests, then docs and tools -- rather
+   than the two (7a, 7b) rule 6 allowed. The product half turned out to hold the last five
+   actionable hits of `atreeviewer/`; folding them into a 1139-hit test commit would have
+   left a commit whose message could not state what it changed.
+5. **`delete-symbol` sites were renamed, not deleted.** The gate filed six grouping locals
+   as "derived instead" (`renderer.py` 1325/1340/1341, `status_text.py` 282,
+   `check_py310.py` 96/99, `visual_acceptance.py` 659). Deleting them means restructuring
+   the loop that builds the value, which is a behaviour change, and round 3's brief forbids
+   one. They are now `key_items`, `fields`, `names` and `needle`. The deletions the plan did
+   require happened as deletions: `NODE_PART_KEY` and its ten-line rationale, the
+   `NAME_SPELLING` switch, the `mesh`/`part` chance in `_representation_kind`, and the
+   `space`/`cluster_space` alias pair in `representation_space`.
+
+### 9.3 The row table is `representation_rows`, not `representations`
+
+A43 and A14 both planned `.representations` for the ndarray of stored rows. That is three
+meanings on one attribute name: `representations(node)` is the per-node id list, which
+`AtreeResource` already had, `representations` is the payload label of slot 4, and the
+attribute would be a table. The delivered names are
+
+```
+AtreeResource.representation_rows        resource.py:117  = views["representations"]
+HierarchyIndex.representation_rows       model.py:352, in __slots__ at :335
+AtreeResource.representations(node)      resource.py:313  the node form, unchanged
+AtreeResource.representation(index)      the row form, unchanged
+```
+
+The payload label and the attribute are deliberately different spellings for different
+things: the tuple in `container.py` is the file's name for the array, the attribute is the
+reader's name for the table built from it. A43, A14 and section 3.1 now say this.
+
+### 9.4 How the two registers actually landed
+
+Section 1.4 makes the canonical register mandatory for public methods, parameters, dtype
+fields, JSON keys, CLI tokens and WGSL fields, and allows the short register for
+function-locals and projection columns. Applied literally, that is what shipped, which
+changes four rows that had proposed a short form:
+
+| row | proposed | shipped | why |
+| --- | --- | --- | --- |
+| A95 | `pack_draw_params(..., rep_index=-1)` | `representation_index: int = -1`, `geometry.py:878` | a public keyword argument is canonical by 1.4; one vocabulary across controller -> facade -> packer -> shader |
+| A113 | `rep_index: i32` in `common.wgsl` | `representation_index: i32,  // lane 29`, `common.wgsl:84` | a struct field is canonical by 1.4; the lane number and order are untouched |
+| A104 | `_representation_kind(row, rep_index)` | `_representation_kind(row, representation_index)`, `facade.py:3576` | same rule; the call site at `:3180` passes the canonical name |
+| A119 | `world_positions(rep_index)` | `world_positions(representation_index)`, `fixtures/synth_atree.py:1125` | a method parameter is canonical by 1.4 |
+| A105 / B28 | bundle keys `rep_index`, `reps_own` | as proposed, `facade.py:1029` | these are projection columns, which 1.4 puts in the short register, and the row is also where `rep_kind` lives |
+| D15 | shader comments and the `common.wgsl` field list | as proposed | comment text only; no lane, binding or buffer size moved |
+
+`representation_rows` (9.3) is the one name the mechanical pass did not produce: the tables
+map `clusters` to `representations`, and the executor's mapping for that pair was replaced
+by hand in `a5f0951`. The executor still carries `"clusters": "representations"` for the
+bundle columns, which is where the short form belongs.
+
+### 9.5 Scanner and executor changes made during the run
+
+Each line is a classification rule the delivery added or corrected, and the `--selfcheck`
+case that pins it (42 cases now, from the 28 round 2 ended with).
+
+1. Docstrings win over the code-shape patterns: `` `indexed by node or cluster id` `` in a
+   docstring is wording, not a member read by name. Fixed in `edd8c84`; the dtype tables are
+   the single exception.
+2. `docs/review/**` is another member's tree, so a hit there is recorded as
+   `keep:review-record` and never rewritten (574 hits, the largest class in the tree).
+3. Coupling groups are matched by glob, not by suffix, so `tests/fixtures/**` and the
+   `.wgsl` files appear in the report instead of being silently skipped.
+4. A name bound from `.split()` / `.strip()` / `join()` is `keep:english`, not a symbol:
+   `for part in member.split(".")` is an idiom (P4), pinned at selfcheck case
+   `atreeviewer/_deps.py`.
+5. A retired spelling in a string that is a *key* is `rename-json-key` or
+   `rename-archive-key`; a retired spelling in a sentence is prose. The key branch needed a
+   shape guard, because "the `clusters` array" is a byte name and `"there are no clusters"`
+   is wording.
+6. A backticked builder name is `keep:byte-authority` anywhere, including a comment
+   (`atreeviewer/core/container.py` case) and a markdown heading, and a sentence that says
+   *the builder calls it X* is `keep:upstream-name` -- which is the class that carries the
+   one allowed W5 mention (`model.py:26`, pinned by case at `:1164`).
+7. `naming:keep` on a line, or `naming:keep-begin` / `-end` around a block, is
+   `keep:annotated`: a retirement inventory and a decision log have to write the dead
+   spellings. G5 is the gate that reads them.
+8. `tools/_apply_naming.py` is `keep:executor-map`: its whole body is a list of old
+   spellings mapped to new ones, and the executor asks `classify` for every site so the two
+   can never disagree about a class.
+9. A path-looking span (`cache/probe_cluster.py`) is a forensic filename, not a name to
+   rename; a use-before-store site is reported rather than renamed, because inventing a
+   binding is how a rename produces an `AttributeError` three layers away.
+10. G5-style prose guard: "the part 10.55 withdraws" is a ruling citation, and both
+    spellings on one line are intentional in the retirement tables (case at `:1154`).
+
+### 9.6 The gates re-measured on the delivery
+
+```
+G1 0 lines           (133 with only round 2's exclude, 76 with the executor out, 14 in scope)
+G2 0 lines           (21 before the quotation filter, all 21 naming the stored column)
+G3 7 lines           (56 including backticked quotations), 0 unquoted part identifiers
+G4 exit 0, 0 actionable hits, in 60 files
+G5 6 marked locations: 45 region hits in CONTRACT, 29 in FORMAT, three test names, and this
+   file's own mentions of the marker form
+```
+
+G4's gross hit total is the one number in this section that is not stable: it was 2039
+before this section was written and 2099 after, because every retired spelling quoted here
+is a counted hit and W7 excludes this file from the action totals rather than from the
+count. The actionable column is the invariant, and it is 0 in every run recorded above.
+
+and the two checks the delivery report as its own:
+
+```
+py -X utf8 tools/check_ascii.py                 98 files clean
+py tests/selftest.py --quick --refresh --budget 900
+   TOTAL 1128 pass, 10 fail, 4 error, 13 skip in 45.93s of the 900s budget,
+   1165 cases against the 1123 baseline, no coverage-0.00000 failure left
+```
+
+The coverage class of failure disappeared the way section 4 predicted it would: the
+`--refresh` manifest no longer pairs a renamed case with a stale module name, so the
+instrumented runs are counted rather than skipped.
+
+### 9.7 Residue allowlist
+
+Scanner hits per root, on the delivered tree, with `docs/NAMING.md` held out because its
+own rows are a moving number (521 at this writing, and every sentence added here grows it):
+
+| class | README | product | tests | tools | docs | review | reason |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `keep:upstream-name` | 2 | 43 | 28 | 0 | 140 | 0 | builder struct, column and record names the format contract quotes, plus the one W5 space mention |
+| `keep:english` | 4 | 39 | 77 | 3 | 26 | 0 | P4: ordinary English ("part of the picture", "clustering at one edge") |
+| `keep:forensic-report` | 0 | 0 | 0 | 0 | 174 | 0 | `docs/v4_gaplist.md` and `docs/order_impact.md`, section 7 |
+| `keep:byte-authority` | 0 | 15 | 10 | 0 | 26 | 0 | Q2: the bytes and the offsets do not change, so the lines that state them keep the stored spelling |
+| `keep:annotated` | 0 | 0 | 3 | 0 | 74 | 0 | the `naming:keep` markers, G5: 45 in CONTRACT, 29 in FORMAT, three test names |
+| `keep:naming-table` | 3 | 0 | 9 | 145 | 3 | 0 | rows whose subject is a retired spelling, in the suites and in the tools |
+| `keep:forensic-probe` | 0 | 0 | 0 | 76 | 1 | 0 | the `tools/_` survey scripts, section 7 |
+| `keep:executor-map` | 0 | 0 | 0 | 103 | 0 | 0 | `tools/_apply_naming.py`, whose body is old-spelling to new-spelling pairs |
+| `keep:review-record` | 0 | 0 | 0 | 0 | 0 | 574 | `docs/review/**`, another member's tree, recorded and never rewritten |
+| **total** | **9** | **97** | **127** | **327** | **444** | **574** | 2099 hits over 60 files, 0 of them actionable |
+
+The seven documentation lines G3 leaves, in order of appearance and each with the rule that
+allows it:
+
+| line | content | allowed by |
+| --- | --- | --- |
+| `README.md:5` | "which the builder calls clusters" | W2, the attribution form |
+| `docs/FORMAT.md:384` | `### PackedCluster (64 bytes) -- one row per representation` | Q2, struct name in a heading |
+| `docs/FORMAT.md:1204` | table row `4 PackedCluster \| holds \| 64 bytes ...` | Q2, same |
+| `docs/FORMAT.md:1268` | size row `cluster element` | Q2, the element the array stores |
+| `docs/FORMAT.md:1316` | quoted requirement-matrix sentence | inside the marked Appendix B region, G5 |
+| `docs/CONTRACT.md:89` | `offset 116 u32 max_cluster_bricks` | frozen format-3 header dump, section 7 |
+| `docs/CONTRACT.md:6806` | quotes "the part of a cluster" as the stale name | inside the marked ruling region 6762..6925, G5 |
+
+Nothing else in `atreeviewer/`, `tests/`, `tools/visual_acceptance.py` or the shipped
+documentation carries a retired spelling outside those classes.
+
+### 9.8 Handover
+
+* **Wire truth for dev5 and dev6.** `load` answers `format_version`, `nodes`,
+  `representations`, `mesh_representations`, `voxel_representations`, `instances`,
+  `leaf_nodes`, `materials`; `describe` answers `target`, `representation`,
+  `published_representation`, `node_summary`, `representation_summary`; `pick` answers
+  `representation_index`, `kind`, `label`, `lod_error`, `node`, `selected`, `space`. The old
+  `clusters`, `cluster`, `cluster_summary`, `voxel_cluster` and `part` keys are gone: an
+  attribute sweep of `AtreeResource` and `FallbackResource` over the synthetic asset finds
+  no stale name on either object, `container.ARRAY_NAMES == _fallback.ARRAY_NAMES` is the
+  cross-validation the plan asked for, and no alias was left behind (rule 7).
+* **Assertions that now need real numbers, not names.** Eight cases still compare against
+  pre-rename measurements and are listed in the delivery report with expected and actual
+  values. They are numeric-truth work, which round 3's brief excluded, and two of them
+  (`ErrorWordingTest`) compare frozen `docs/CONTRACT.md` sentences against the message a
+  refusal now prints, which is dev5's ruling text, not a name.
+* **`docs/CONTRACT.md` section 2 still states container 2, format 3, a 240 byte header and
+  56 byte instances** while rows 3 and 4 of the same table carry the v4 array names. That is
+  a documentation-truth edit, it is outside this round's scope list, and it should not be
+  inferred from the naming pass.
+* **The recorded default-tier manifest** still names cases by their pre-rename functions, so
+  cases that only run in the default tier are attributed to old names until someone re-runs
+  that tier with `--refresh`.
+* Not done, by instruction rather than by omission: no push, no merge, no commit on main.

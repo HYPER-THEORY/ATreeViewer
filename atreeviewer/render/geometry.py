@@ -75,7 +75,7 @@ COLOR_A_OPACITY = 0
 COLOR_A_COVERAGE = 1
 COLOR_A_ANISOTROPY = 2
 #: The space tokens a draw may name, and the ``DrawParams.space`` lane 21 value each
-#: one owns.  ``local`` is the retired ``part`` spelling renamed by the wave 2 ruling;
+#: one owns.  ``local`` is the retired source-space word, renamed by the wave 2 ruling;
 #: ``docs/NAMING.md`` Q1 is the question that asked for it and the file is still a
 #: proposal, so this constant, not that document, is what the code follows.
 #: ``assembly`` is unchanged.
@@ -219,9 +219,9 @@ class ElementRange:
 
 @dataclass
 class GpuGeometry:
-    """Buffers for one decoded cluster plus the per range material split."""
+    """Buffers for one decoded representation plus the per range material split."""
 
-    cluster: int
+    representation_index: int
     kind: str
     space: str
     lod_error: float
@@ -242,11 +242,11 @@ class GpuGeometry:
     #: the same object. See ``GeometryCache.upload``.
     owner: Optional[Any] = None
     #: Storage buffer of the ``(U, 28)`` float32 voxel records used by the compute
-    #: backend, ``None`` for a mesh cluster. It is the same per unit data the box
+    #: backend, ``None`` for a mesh representation. It is the same per unit data the box
     #: expansion repeats over eight corners, which is why both backends shade a
     #: covered pixel identically.
     voxel_buffer: Optional[Any] = None
-    #: How many boxes the cluster became: occupied cells at ``voxel`` granularity,
+    #: How many boxes the representation became: occupied cells at ``voxel`` granularity,
     #: stored bricks at ``voxel_brick``. The compute path indexes one record per box, so
     #: the name says which buffer it counts rather than what a box stands for.
     voxel_count: int = 0
@@ -263,12 +263,12 @@ class GpuGeometry:
     #: ``(2, 3)`` local space hull of the boxes this entry actually draws, read back off
     #: the packed records rather than re-derived from the source geometry.
     #:
-    #: ``bounds`` is the cluster's own stored box, which is the same pair of corners in
+    #: ``bounds`` is the representation's own stored box, which is the same pair of corners in
     #: either unit, and a brick is wider than half a cell: its half range is
     #: ``brick_extent * voxel_size / 2`` per axis, so at brick granularity the drawn hull
     #: reaches further than the stored box on any axis whose brick is not a single cell.
-    #: Frustum culling needs the hull, not the stored box, or it drops a cluster whose
-    #: boxes are on screen. Zeroed for a mesh cluster, which has no unit and no records.
+    #: Frustum culling needs the hull, not the stored box, or it drops a representation whose
+    #: boxes are on screen. Zeroed for a mesh representation, which has no unit and no records.
     box_bounds: Optional[np.ndarray] = None
     #: The asset's ``voxel_ndf`` header field, copied off the decoded record so a
     #: draw can say which payload its colour A lane carries. 0 for a mesh, whose
@@ -304,7 +304,7 @@ class GpuGeometry:
             # mapped raises ``RuntimeError("Can only unmap a buffer if its currently
             # mapped.")``, ``unmap()`` or ``map_sync()`` after ``destroy()`` raises
             # ``GPUValidationError``, and there is no ``destroyed`` attribute to test
-            # first. So a teardown that raises part way through this loop leaves
+            # first. So a teardown that raises half way through this loop leaves
             # ``vertex_buffer`` pointing at a destroyed buffer while the entry still
             # reads as uploaded, and the next frame that names it in a submit aborts
             # the process inside ``wgpuQueueSubmit`` -- the uncatchable panic above.
@@ -324,7 +324,7 @@ class RenderItem:
 
     geo: GpuGeometry
     node: int
-    cluster: int
+    representation_index: int
 
 
 # ---------------------------------------------------------------------------
@@ -346,7 +346,7 @@ def _zeros(geo: Any, name: str, count: int, width: int) -> np.ndarray:
         return np.zeros((count, width), np.float32)
     if array.shape[0] != count:
         raise GeometryUploadError(
-            "attribute %r has %d rows but the cluster has %d vertices"
+            "attribute %r has %d rows but the representation has %d vertices"
             % (name, int(array.shape[0]), count)
         )
     array = array.reshape(count, -1)
@@ -383,11 +383,11 @@ def _declared(geo: Any, name: str, count: int) -> bool:
 
 
 def _uv_rows(array: np.ndarray, count: int, index: int, kind: str) -> None:
-    """Reject a uv set that does not line up with the cluster's vertices.
+    """Reject a uv set that does not line up with the representation's vertices.
 
     Every other attribute mismatch in this module raises ``GeometryUploadError``;
     a ``reshape`` here would raise a bare ``ValueError`` instead, and a caller that
-    catches the upload error to degrade one cluster would die on it.
+    catches the upload error to degrade one representation would die on it.
     """
     if int(array.size) == 0 or count == 0:
         return
@@ -402,7 +402,7 @@ def _uv_rows(array: np.ndarray, count: int, index: int, kind: str) -> None:
         return
     if int(array.shape[0]) != count:
         raise GeometryUploadError(
-            "uv set %d has %d rows but the cluster has %d %s"
+            "uv set %d has %d rows but the representation has %d %s"
             % (index, int(array.shape[0]), count, kind)
         )
 
@@ -525,7 +525,7 @@ def pack_voxel_records(geo: Any, unit: str = "voxel"
     hardware path repeats over the brick's corners, so the two backends agree at brick
     granularity for the same reason they agree at cell granularity.
 
-    ``(zeros, 0.0)`` is returned for a mesh cluster; callers must not upload it.
+    ``(zeros, 0.0)`` is returned for a mesh representation; callers must not upload it.
     """
     from . import voxel as voxel_module
 
@@ -563,7 +563,7 @@ def _unit_attributes(geo: Any, voxels: int, units: int, unit: str
     ``voxel_units`` answers one box per row of ``brick_origin`` while ``reduce_to_bricks``
     groups by ``brick_counts``, so a ``Geometry`` whose two tables disagree in row count
     would otherwise reach the record block as a bare numpy broadcast error. Naming the
-    cluster here is what keeps the failure attributable.
+    representation here is what keeps the failure attributable.
     """
     normals = _zeros(geo, "normals", voxels, 3)
     tangents = _zeros(geo, "tangents", voxels, 4)
@@ -576,21 +576,21 @@ def _unit_attributes(geo: Any, voxels: int, units: int, unit: str
 
     reduce = voxel_module.reduce_to_bricks
     starts, counts = voxel_module.brick_runs(geo)
-    cluster = getattr(geo, "cluster", -1)
+    representation_index = getattr(geo, "representation_index", -1)
     if int(counts.shape[0]) != int(units):
         raise GeometryUploadError(
-            "cluster %s counts %d bricks, its brick tables became %d boxes"
-            % (cluster, int(counts.shape[0]), int(units))
+            "representation %s counts %d bricks, its brick tables became %d boxes"
+            % (representation_index, int(counts.shape[0]), int(units))
         )
     if int(counts.sum()) != int(voxels):
         raise GeometryUploadError(
-            "cluster %s brick_counts sum to %d for %d occupied voxels"
-            % (cluster, int(counts.sum()), int(voxels))
+            "representation %s brick_counts sum to %d for %d occupied voxels"
+            % (representation_index, int(counts.sum()), int(voxels))
         )
     if counts.size and int(counts.min()) <= 0:
         raise GeometryUploadError(
-            "cluster %s stores a brick with no occupied voxel, which FORMAT.md 4 forbids "
-            "and a box cannot paint" % cluster
+            "representation %s stores a brick with no occupied voxel, which FORMAT.md 4 forbids "
+            "and a box cannot paint" % representation_index
         )
     # A tangent is an axis *and* the chirality of the frame that axis belongs to, and only
     # the axis has a mean. Folding all four columns treats the +-1 handedness lane as a
@@ -648,10 +648,10 @@ def build_vertex_block(geo: Any, unit: str = "voxel"
 
     ``vertex_block`` is the interleaved ``(V, 32)`` float32 buffer described at
     the top of this module and ``indices`` is ``(I,)`` uint32 into it. For a mesh
-    cluster ``V`` is the cluster vertex count; for a voxel cluster it is eight
+    representation ``V`` is the representation vertex count; for a voxel representation it is eight
     times the unit count, because the boxes were expanded on the CPU. ``unit``
     picks what a box stands for -- an occupied cell, or one stored brick -- so a
-    cluster of five cells in two bricks is ``80`` vertices at ``voxel`` and ``16`` at
+    representation of five cells in two bricks is ``80`` vertices at ``voxel`` and ``16`` at
     ``voxel_brick``. ``meta`` records ``has_tangent`` / ``has_color`` and any
     degradation notes.
     """
@@ -690,8 +690,8 @@ def build_vertex_block(geo: Any, unit: str = "voxel"
     indices = indices.astype(np.uint32, copy=False)
     if indices.size and int(indices.max()) >= positions.shape[0]:
         raise GeometryUploadError(
-            "index %d out of range for %d vertices in cluster %s"
-            % (int(indices.max()), positions.shape[0], getattr(geo, "cluster", -1))
+            "index %d out of range for %d vertices in representation %s"
+            % (int(indices.max()), positions.shape[0], getattr(geo, "representation_index", -1))
         )
 
     block = pack_vertices(positions, normals, tangents, colors, uv_sets)
@@ -718,16 +718,16 @@ def _voxel_element_material(
     * ``brick_counts``: one occupancy count per brick in stored order, expanded
       with ``np.repeat``.
 
-    Both were measured element for element against every voxel cluster of the two
-    reference assets (1230 clusters, 1574331 voxels in A; 164 clusters, 198670
+    Both were measured element for element against every voxel representation of the two
+    reference assets (1230 representations, 1574331 voxels in A; 164 representations, 198670
     voxels in D) and they agree everywhere.
 
-    A cluster that carries neither is a shape this layer may not guess through:
-    falling back to material 0 would paint the whole cluster in one colour and
+    A representation that carries neither is a shape this layer may not guess through:
+    falling back to material 0 would paint the whole representation in one colour and
     take away the per material control contract 5.1 and 5.2 promise, so it raises
     and the caller reports the reason instead.
     """
-    cluster = getattr(geo, "cluster", -1)
+    representation_index = getattr(geo, "representation_index", -1)
     index = getattr(geo, "voxel_brick_index", None)
     if index is not None:
         rows = np.asarray(index, np.int64).reshape(-1)
@@ -744,11 +744,11 @@ def _voxel_element_material(
         ):
             return np.repeat(per_brick, occupancy)
     raise GeometryUploadError(
-        "cluster %s: voxel element_material has %d ids for %d expanded boxes and "
+        "representation %s: voxel element_material has %d ids for %d expanded boxes and "
         "neither voxel_brick_index (%s rows) nor brick_counts (%s rows, sum %s) "
         "maps them to voxels"
         % (
-            cluster,
+            representation_index,
             int(per_brick.size),
             int(elements),
             _rows_of(getattr(geo, "voxel_brick_index", None)),
@@ -778,13 +778,13 @@ def _sum_of(value: Any) -> str:
 def element_ranges(geo: Any, index_count: int) -> List[ElementRange]:
     """Derive contiguous ``(first_element, count, material)`` runs.
 
-    Mesh clusters carry one material id per triangle, so an element is three
-    indices. Voxel clusters carry one id per box after expansion, so an element is
+    Mesh representations carry one material id per triangle, so an element is three
+    indices. Voxel representations carry one id per box after expansion, so an element is
     ``voxel.INDICES_PER_VOXEL`` indices; a per brick column is expanded by
     ``_voxel_element_material`` first. An empty ``element_material`` is the one
-    honest "no material split" case: the asset declared nothing, so the cluster is
+    honest "no material split" case: the asset declared nothing, so the representation is
     one run of material 0. Any other size disagreement raises rather than drawing
-    the cluster in a single colour.
+    the representation in a single colour.
     """
     material_ids = np.asarray(
         getattr(geo, "element_material", np.zeros((0,), np.uint32)), dtype=np.uint32
@@ -803,10 +803,10 @@ def element_ranges(geo: Any, index_count: int) -> List[ElementRange]:
         material_ids = _voxel_element_material(geo, material_ids, elements)
     if int(material_ids.size) != elements:
         raise GeometryUploadError(
-            "cluster %s: element_material has %d ids for %d %s elements, so the "
+            "representation %s: element_material has %d ids for %d %s elements, so the "
             "material split cannot be derived"
             % (
-                getattr(geo, "cluster", -1),
+                getattr(geo, "representation_index", -1),
                 int(material_ids.size),
                 int(elements),
                 "voxel" if is_voxel else "triangle",
@@ -845,7 +845,7 @@ def normalize_draw_space(space: object) -> str:
     Case and surrounding space are tolerated because a token that arrives from a
     reply, a fixture or a hand written table row has been through string handling
     already; an unknown *word* is not a spelling problem and is not forgiven.  The
-    retired ``part`` spelling is deliberately absent: the naming contract retires it
+    retired source-space spelling is deliberately absent: the naming contract retires it
     with no alias, so a caller still handing it over is a bug this raises on rather
     than a compatibility the renderer quietly keeps.
     """
@@ -875,7 +875,7 @@ def pack_draw_params(
     vertex_count: int = 0,
     index_count: int = 0,
     node: int = -1,
-    cluster: int = -1,
+    representation_index: int = -1,
     axis_normal: int = 0,
     color_a_data: int = 0,
 ) -> np.ndarray:
@@ -898,7 +898,7 @@ def pack_draw_params(
     unknown token raises here rather than landing on lane 0.
 
     ``axis_normal`` marks a draw whose vertex attribute is an axis rather than a
-    direction, which the viewer sets for every voxel cluster: under the builder's
+    direction, which the viewer sets for every voxel representation: under the builder's
     ``voxel_ndf`` setting the stored normal is the principal axis of the voxel's
     normal distribution function, and the sign of an eigenvector carries no
     surface orientation. See ``docs/FORMAT.md`` section 5.
@@ -936,7 +936,7 @@ def pack_draw_params(
     view[26] = int(vertex_count) & 0xFFFFFFFF
     view[27] = int(index_count) & 0xFFFFFFFF
     view[28] = np.int32(node).astype(np.uint32)
-    view[29] = np.int32(cluster).astype(np.uint32)
+    view[29] = np.int32(representation_index).astype(np.uint32)
     view[30] = int(axis_normal) & 1
     view[31] = int(color_a_data) & 0xFFFFFFFF
     return block
@@ -1007,9 +1007,9 @@ def _flatten_params(params: Optional[Mapping[str, object]]) -> Dict[str, float]:
         key = str(name).strip()
         if isinstance(value, (tuple, list, np.ndarray)):
             parts = list(value)[:3]
-            for position, part in enumerate(parts):
+            for position, component in enumerate(parts):
                 try:
-                    flat["%s.%d" % (key, position)] = float(part)
+                    flat["%s.%d" % (key, position)] = float(component)
                 except (TypeError, ValueError):
                     continue
             continue
@@ -1086,10 +1086,10 @@ def _owner(geo: Any) -> Any:
 
 
 class GeometryCache:
-    """Turns decoded ``Geometry`` objects into GPU buffers, once per cluster.
+    """Turns decoded ``Geometry`` objects into GPU buffers, once per representation.
 
-    Keyed on the geometry identity and the transform bytes so the same cluster
-    shown at two part transforms produces two independent ``GpuGeometry``
+    Keyed on the geometry identity and the transform bytes so the same representation
+    shown at two instance transforms produces two independent ``GpuGeometry``
     objects. Uploads are deduplicated while the same object is still referenced
     by the active item list. Every entry also keeps a weak reference to its
     source, because ``id()`` alone is not a stable key: CPython hands the same
@@ -1099,7 +1099,7 @@ class GeometryCache:
     The byte budget bounds how much device memory that identity map may hold.
     An asset's representation set is far larger than any usable selection
     history: measured on the biggest tree in the test corpus (2361 nodes, 1237
-    clusters), one uploaded node averages 10.5 MiB of buffers, a 256 node
+    representations), one uploaded node averages 10.5 MiB of buffers, a 256 node
     selection already costs 2.1 GiB, and an unbounded cache was still holding
     6.5 GiB after 638 of those 2361 nodes when the device started refusing new
     buffers with ``GPUValidationError: Not enough memory left``. Extrapolated
@@ -1233,11 +1233,11 @@ class GeometryCache:
         The key holds ``id(geo)``, which CPython recycles once an object dies,
         so a hit is only accepted when the stored owner still resolves to this
         exact object. Without that check a short lived geometry would inherit
-        the buffers of an unrelated cluster that happened to use the same id.
+        the buffers of an unrelated representation that happened to use the same id.
 
         The key holds the drawn unit as well, and that is what lets the HUD's
         granularity row work with no invalidate call anywhere: the two units of one
-        cluster are two different buffer sets -- different vertex counts, different
+        representation are two different buffer sets -- different vertex counts, different
         records -- served from one geometry object, so one entry per
         (geometry, transform, unit) is the honest shape of the cache. Switching back is
         then a hit rather than a second expansion, which is what the LRU is for.
@@ -1279,7 +1279,7 @@ class GeometryCache:
         vertex_buffer = None
         if block.shape[0]:
             vertex_buffer = device.create_buffer(
-                label="atree-verts-%s" % getattr(geo, "cluster", -1),
+                label="atree-verts-%s" % getattr(geo, "representation_index", -1),
                 size=max(4, int(block.nbytes)),
                 usage=wgpu_buffer_usage("VERTEX", "COPY_DST"),
             )
@@ -1288,7 +1288,7 @@ class GeometryCache:
         index_buffer = None
         if indices.size:
             index_buffer = device.create_buffer(
-                label="atree-index-%s" % getattr(geo, "cluster", -1),
+                label="atree-index-%s" % getattr(geo, "representation_index", -1),
                 size=max(4, int(indices.nbytes)),
                 usage=wgpu_buffer_usage("INDEX", "COPY_DST"),
             )
@@ -1318,7 +1318,7 @@ class GeometryCache:
                 if bool(np.isfinite(hull).all()):
                     box_bounds = hull.astype(np.float32)
                 voxel_buffer = device.create_buffer(
-                    label="atree-voxels-%s" % getattr(geo, "cluster", -1),
+                    label="atree-voxels-%s" % getattr(geo, "representation_index", -1),
                     size=max(16, int(records.nbytes)),
                     # COPY_SRC because the compute backend copies these records into the
                     # per texture set block its single dispatch reads.
@@ -1329,7 +1329,7 @@ class GeometryCache:
                     self._stats.get("voxel_bytes", 0) + int(records.nbytes)
                 )
         # A geometry whose material split cannot be derived raises here. It is not
-        # degraded to material 0: that would paint a whole cluster in one colour and
+        # degraded to material 0: that would paint a whole representation in one colour and
         # the caller would never hear about it.
         ranges = element_ranges(geo, int(indices.size))
 
@@ -1344,7 +1344,7 @@ class GeometryCache:
         if voxel_buffer is not None:
             byte_size += max(16, int(records.nbytes))
         entry = GpuGeometry(
-            cluster=int(getattr(geo, "cluster", -1)),
+            representation_index=int(getattr(geo, "representation_index", -1)),
             kind=str(getattr(geo, "kind", "mesh")),
             space=normalize_draw_space(
                 getattr(geo, "space", DRAW_SPACE_LOCAL)),
@@ -1439,7 +1439,7 @@ def _one_line(value: Any) -> str:
     return text.encode("ascii", "backslashreplace").decode("ascii")
 
 
-def transform_for(resource: Any, node: int, cluster: int) -> np.ndarray:
+def transform_for(resource: Any, node: int, representation_index: int) -> np.ndarray:
     """Resolve the 4x4 model matrix a draw needs for one representation.
 
     ``local`` space representations are placed by their node transform. ``assembly``
@@ -1455,9 +1455,9 @@ def transform_for(resource: Any, node: int, cluster: int) -> np.ndarray:
     one call site -- drew the geometry under a transform it was never meant to
     inherit, and nothing said so.
 
-    A cluster whose space cannot be read is an error, not a ``local`` guess:
+    A representation whose space cannot be read is an error, not a ``local`` guess:
     ``core.hierarchy.space_name`` raises precisely because no transform rule
-    applies to a cluster no node references, and the guess that used to live here
+    applies to a representation no node references, and the guess that used to live here
     drew the geometry under the instance matrix it was never meant to inherit.
     The call site reports ``last_error`` and keeps the identity, so the failure is
     loud where it can be seen and never silently misplaced on screen.
@@ -1470,13 +1470,13 @@ def transform_for(resource: Any, node: int, cluster: int) -> np.ndarray:
     representation that belongs there.
     """
     try:
-        space = str(resource.cluster_space(cluster))
+        space = str(resource.representation_space(representation_index))
     except GeometryUploadError:
         raise
     except Exception as exc:
         raise GeometryUploadError(
-            "cluster %d has no readable space (%s), so no transform rule applies"
-            % (int(cluster), _one_line(exc))
+            "representation %d has no readable space (%s), so no transform rule applies"
+            % (int(representation_index), _one_line(exc))
         ) from exc
     token = normalize_draw_space(space)
     if token == DRAW_SPACE_ASSEMBLY:

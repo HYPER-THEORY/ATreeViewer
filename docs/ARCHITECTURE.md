@@ -61,7 +61,7 @@ node carries, which space a representation lives in, and the `Geometry` and
 how much the walk may assume. An owner comes from the node table only --
 `voxelIndexOffset` and `voxelIndexCount`, `instanceIndex` and
 `meshClusterIndex` -- never from the shape of the index array, because a
-ladder that 260 leaves share describes a part, not a node
+ladder that 260 leaves share describes a source mesh, not a node
 (`docs/CONTRACT.md` 10.85). A node's list is the stored order, finest voxel
 first with the mesh appended last, so neither end of it carries a meaning
 (`docs/CONTRACT.md` 10.79). And the two ends of a ladder are read by
@@ -71,7 +71,7 @@ selected at all (`docs/CONTRACT.md` 10.80, 10.81).
 
 `resource.py` is the facade. It loads, keeps the payload buffer alive so the
 views stay valid, builds the `HierarchyIndex` once, and caches one decoded
-`Geometry` per cluster.
+`Geometry` per representation.
 
 Two helpers exist because the file format cannot answer their questions:
 `materials.py` holds the texture and alpha clip state the material editor edits,
@@ -84,7 +84,7 @@ and pure python so they are testable without a window and reusable from the CLI.
       -> container.read_container      header parse, validate, lz4 decode
       -> container.array_views         twelve zero copy numpy views
       -> container.split_material_names
-      -> model.HierarchyIndex          one vectorized pass over nodes and clusters
+      -> model.HierarchyIndex          one vectorized pass over nodes and representations
 
 Measured on the shipped assets: 0.011 s for the D file (8.7 MB payload) and
 0.07 s for the A file. Nothing copies element data during load, so the cost is
@@ -92,20 +92,20 @@ one decompression plus a few million numpy operations.
 
 ## 4. Decode path
 
-    AtreeResource.geometry(cluster)
+    AtreeResource.geometry(representation_index)
       -> flags decide mesh or voxel
       -> positions and indices sliced from mesh_positions / mesh_indices
       -> container.attribute_dtype builds the strided record view of the
          attribute stream, decode.decode_attributes splits it into channels
       -> brick fields expand to voxel centers and per voxel brick index
-      -> result is cached per cluster
+      -> result is cached per representation
 
-Decoding is lazy per cluster, which is what the interactive viewer needs:
-selecting a node costs one cluster, not the file. The cache returns the same
+Decoding is lazy per representation, which is what the interactive viewer needs:
+selecting a node costs one representation, not the file. The cache returns the same
 object for repeated calls, so `render.GeometryCache` can key its GPU buffers by
-identity. Measured: 0.066 s to decode all 164 voxel clusters of D (198670
-voxels), 0.145 s for all 7 mesh clusters of A (1.9 M triangles), 0.53 s for
-A's 1230 voxel clusters (1.57 M voxels).
+identity. Measured: 0.066 s to decode all 164 voxel representations of D (198670
+voxels), 0.145 s for all 7 mesh representations of A (1.9 M triangles), 0.53 s for
+A's 1230 voxel representations (1.57 M voxels).
 
 The payload stays alive inside the resource, so a `Geometry` outlives nothing it
 depends on; but its `positions` and `indices` are copies, so a caller may keep
@@ -117,7 +117,7 @@ them after the resource is dropped.
 important rule in the viewer, described in `docs/FORMAT.md` section 6: local
 space for a leaf's mesh and the voxel levels of the instance it belongs to,
 assembly space for an internal node's proxy voxels.
-`transformed_positions(node, cluster)` applies it, and the renderer draws
+`transformed_positions(node, representation_index)` applies it, and the renderer draws
 exactly those positions with the identity model matrix, or uploads
 `node_transform(node)` only for local space rows. Getting this wrong renders
 each proxy once per instance of the group it summarizes.
@@ -126,8 +126,8 @@ The two spellings are the rule, so they are pinned rather than defaulted:
 the values are `"local"` and `"assembly"` and anything else raises
 (`docs/CONTRACT.md` 10.86). Today the two halves of an upload disagree
 instead -- `render/geometry.py:885` maps any string that is not `"assembly"`
-onto the part lane, while `core/resource.py:733` treats any value that is
-not `part` as assembly space -- so a misspelled space would place vertices
+onto the local lane, while `core/resource.py:733` treats any value that is
+not `local` as assembly space -- so a misspelled space would place vertices
 by one rule and report them by the other. Refusing is the sibling of
 `model.py:412-416`, which already declines to guess a space name for exactly
 that reason.

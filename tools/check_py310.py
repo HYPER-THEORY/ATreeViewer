@@ -93,17 +93,17 @@ FUTURE_IMPORT = "from __future__ import annotations"
 
 
 def _dotted(node: ast.AST) -> Optional[str]:
-    parts: List[str] = []
+    names: List[str] = []
     current: Optional[ast.AST] = node
     while isinstance(current, ast.Attribute):
-        parts.append(current.attr)
+        names.append(current.attr)
         current = current.value
     if isinstance(current, ast.Name):
-        parts.append(current.id)
+        names.append(current.id)
     else:
         return None
-    parts.reverse()
-    return ".".join(parts)
+    names.reverse()
+    return ".".join(names)
 
 
 def _has_future_import(tree: ast.Module) -> bool:

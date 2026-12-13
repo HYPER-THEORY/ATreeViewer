@@ -121,9 +121,9 @@ def setUpModule():
     # aspect matched plane so it fills the frame when viewed down -Z
     aspect = float(WIDTH) / float(HEIGHT)
     half_y = 1.0
-    plane = _fake.uv_plane_geometry(cluster=10, half_x=half_y * aspect, half_y=half_y)
-    cube = _fake.cube_geometry(cluster=11, half=0.7)
-    voxels = _fake.brick_voxel_geometry(cluster=12, lod_error=0.12)
+    plane = _fake.uv_plane_geometry(representation_index=10, half_x=half_y * aspect, half_y=half_y)
+    cube = _fake.cube_geometry(representation_index=11, half=0.7)
+    voxels = _fake.brick_voxel_geometry(representation_index=12, lod_error=0.12)
     _STATE["plane"] = plane
     _STATE["cube"] = cube
     _STATE["voxels"] = voxels
@@ -149,13 +149,13 @@ def setUpModule():
         }
     ]
     _STATE["plane_item"] = RenderItem(
-        geo=renderer.geometry_cache.upload(plane, ident), node=10, cluster=10
+        geo=renderer.geometry_cache.upload(plane, ident), node=10, representation_index=10
     )
     _STATE["cube_item"] = RenderItem(
-        geo=renderer.geometry_cache.upload(cube, ident), node=11, cluster=11
+        geo=renderer.geometry_cache.upload(cube, ident), node=11, representation_index=11
     )
     _STATE["voxel_item"] = RenderItem(
-        geo=renderer.geometry_cache.upload(voxels, ident), node=12, cluster=12
+        geo=renderer.geometry_cache.upload(voxels, ident), node=12, representation_index=12
     )
     _STATE["plane_camera"] = _plane_camera(half_y, aspect)
     _STATE["cube_camera"] = camera_util.fit_view(cube.bounds, aspect)[:3]
@@ -486,12 +486,12 @@ class RenderChannelTest(unittest.TestCase):
         )[:3]
         left = RenderItem(
             geo=renderer.geometry_cache.upload(geo, np.eye(4, dtype=np.float32)),
-            node=31, cluster=geo.cluster,
+            node=31, representation_index=geo.representation_index,
         )
         moved = RenderItem(
             geo=renderer.geometry_cache.upload(
                 geo, camera_util.translate([1.6, 0.0, 0.0])),
-            node=31, cluster=geo.cluster,
+            node=31, representation_index=geo.representation_index,
         )
         frames = {}
         for label, item in (("left", left), ("moved", moved)):
@@ -594,11 +594,11 @@ class RenderChannelTest(unittest.TestCase):
         # channel instead of always reading uv0. The shared cube carries one set
         # only, so build a four set cube for this assertion.
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
-        multi = _fake.cube_geometry(cluster=16, half=0.7, with_uv=4)
+        multi = _fake.cube_geometry(representation_index=16, half=0.7, with_uv=4)
         self.assertEqual(len(multi.uv_sets), 4)
         item = RenderItem(
             geo=_STATE["renderer"].geometry_cache.upload(multi, ident),
-            node=16, cluster=16,
+            node=16, representation_index=16,
         )
         camera = camera_util.fit_view(multi.bounds, float(WIDTH) / float(HEIGHT))[:3]
         cube = {}
@@ -641,11 +641,11 @@ class RenderChannelTest(unittest.TestCase):
         # "an unanswered stream is painted as missing", holds the reason the answer
         # is the flag colour.
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
-        bare = _fake.cube_geometry(cluster=21, half=0.7, with_tangents=False)
+        bare = _fake.cube_geometry(representation_index=21, half=0.7, with_tangents=False)
         self.assertIsNone(bare.tangents)
         item = RenderItem(
             geo=_STATE["renderer"].geometry_cache.upload(bare, ident),
-            node=21, cluster=21,
+            node=21, representation_index=21,
         )
         fallback = render_plane(
             "vertex_tangent", background=False, items=[item],
@@ -666,10 +666,10 @@ class RenderChannelTest(unittest.TestCase):
         self.assertEqual(flat_centre.tolist(), [255, 255, 255])
 
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
-        ramp = _fake.uv_plane_geometry(cluster=13, color_ramp=True,
+        ramp = _fake.uv_plane_geometry(representation_index=13, color_ramp=True,
                                        half_x=WIDTH / HEIGHT, half_y=1.0)
         item = RenderItem(
-            geo=_STATE["renderer"].geometry_cache.upload(ramp, ident), node=13, cluster=13
+            geo=_STATE["renderer"].geometry_cache.upload(ramp, ident), node=13, representation_index=13
         )
         graded = render_plane("vertex_color", background=False, items=[item])
         left = graded[HEIGHT // 2, 8, :3].astype(np.int16)
@@ -757,11 +757,11 @@ class RenderChannelTest(unittest.TestCase):
         aspect = float(WIDTH) / float(HEIGHT)
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
         tiled = _fake.uv_plane_geometry(
-            cluster=23, half_x=1.0 * aspect, half_y=1.0, uv_scale=2.0
+            representation_index=23, half_x=1.0 * aspect, half_y=1.0, uv_scale=2.0
         )
         item = RenderItem(
             geo=_STATE["renderer"].geometry_cache.upload(tiled, ident),
-            node=23, cluster=23,
+            node=23, representation_index=23,
         )
         pixels = render_plane(channels.UV0, background=False, items=[item])
         covered = pixels[..., 3] > 0
@@ -824,13 +824,13 @@ class RenderChannelTest(unittest.TestCase):
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
         keep = []
 
-        def item(geo, cluster):
+        def item(geo, representation_index):
             return RenderItem(
                 geo=_STATE["renderer"].geometry_cache.upload(geo, ident),
-                node=cluster, cluster=cluster,
+                node=representation_index, representation_index=representation_index,
             )
 
-        broken = _fake.uv_plane_geometry(cluster=24, half_x=aspect, half_y=1.0)
+        broken = _fake.uv_plane_geometry(representation_index=24, half_x=aspect, half_y=1.0)
         broken.normals[:] = 0.0
         keep.append(broken)
         for name in ("vertex_normal", "world_normal"):
@@ -842,7 +842,7 @@ class RenderChannelTest(unittest.TestCase):
                 "lighting substitutes rather than the missing stream"
                 % (name, centre.tolist()),
             )
-        lit = _fake.uv_plane_geometry(cluster=25, half_x=aspect, half_y=1.0)
+        lit = _fake.uv_plane_geometry(representation_index=25, half_x=aspect, half_y=1.0)
         keep.append(lit)
         for name in ("vertex_normal", "world_normal"):
             pixels = render_plane(name, background=False, items=[item(lit, 25)])
@@ -853,7 +853,7 @@ class RenderChannelTest(unittest.TestCase):
                 % (name, centre.tolist()),
             )
 
-        bare = _fake.cube_geometry(cluster=26, half=0.7, with_colors=False)
+        bare = _fake.cube_geometry(representation_index=26, half=0.7, with_colors=False)
         self.assertIsNone(bare.colors)
         keep.append(bare)
         bare_camera = camera_util.fit_view(bare.bounds, aspect)[:3]
@@ -866,7 +866,7 @@ class RenderChannelTest(unittest.TestCase):
             "vertex_color painted %s for a draw with no colour stream; black would "
             "read the same as an asset that really stored (0,0,0)" % (centre.tolist(),),
         )
-        coloured = _fake.cube_geometry(cluster=27, half=0.7)
+        coloured = _fake.cube_geometry(representation_index=27, half=0.7)
         keep.append(coloured)
         pixels = render_plane(
             "vertex_color", background=False, items=[item(coloured, 27)],
@@ -878,7 +878,7 @@ class RenderChannelTest(unittest.TestCase):
             "vertex_color paints the placeholder for coloured geometry too",
         )
 
-        unframed = _fake.cube_geometry(cluster=28, half=0.7, with_tangents=False)
+        unframed = _fake.cube_geometry(representation_index=28, half=0.7, with_tangents=False)
         self.assertIsNone(unframed.tangents)
         keep.append(unframed)
         pixels = render_plane(
@@ -892,7 +892,7 @@ class RenderChannelTest(unittest.TestCase):
             "the zero vector the vertex stage pads with, which an asset that really "
             "stored zero tangents also paints" % (centre.tolist(),),
         )
-        framed = _fake.cube_geometry(cluster=29, half=0.7)
+        framed = _fake.cube_geometry(representation_index=29, half=0.7)
         keep.append(framed)
         pixels = render_plane(
             "vertex_tangent", background=False, items=[item(framed, 29)],
@@ -979,7 +979,7 @@ class RenderChannelTest(unittest.TestCase):
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
         item = RenderItem(
             geo=_STATE["renderer"].geometry_cache.upload(ramp, ident),
-            node=14, cluster=14,
+            node=14, representation_index=14,
         )
         counts = []
         for clip in (0.1, 0.333, 0.9):
@@ -1095,11 +1095,11 @@ class RenderChannelTest(unittest.TestCase):
         covered pixel: an asset with a fully transparent diffuse texture still has to
         show its silhouette when the user is checking normals or uv sets.
         """
-        ramp = _alpha_ramp_geometry(cluster=15)
+        ramp = _alpha_ramp_geometry(representation_index=15)
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
         item = RenderItem(
             geo=_STATE["renderer"].geometry_cache.upload(ramp, ident),
-            node=15, cluster=15,
+            node=15, representation_index=15,
         )
         # The row stays silent so the frame threshold is the one doing the clipping:
         # phase 6 made ``0.0`` a legal declared value, and a declared 0.0 would ask
@@ -1148,10 +1148,10 @@ class RenderChannelTest(unittest.TestCase):
         ``vertex_normal`` must be bit identical because it never reads one.
         """
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
-        plain = _fake.uv_plane_geometry(cluster=16)
+        plain = _fake.uv_plane_geometry(representation_index=16)
         item = RenderItem(
             geo=_STATE["renderer"].geometry_cache.upload(plain, ident),
-            node=16, cluster=16,
+            node=16, representation_index=16,
         )
         path = _write_base_color_map(_STATE.get("tmpdir"))
         mapped = _fake.material_table(count=1, base_color_map_path=path,
@@ -1316,7 +1316,7 @@ class RenderChannelTest(unittest.TestCase):
         layers = channels.debug_layers()
         self.assertEqual(
             layers,
-            ["bvh_box", "lod_sphere", "cluster_bounds", "mip_label",
+            ["bvh_box", "lod_sphere", "representation_bounds", "mip_label",
              "selection_hull", "voxel_grid_hint"],
             "the overlay layer names are public API",
         )
@@ -1371,7 +1371,7 @@ class RenderChannelTest(unittest.TestCase):
     def test_voxel_box_expansion(self):
         """Counts and centres must follow the contract brick formula."""
         bricks = [((0, 0, 0), [(0, 0, 0), (1, 0, 0)]), ((0, 2, 0), [(0, 0, 0)])]
-        geo = _fake.brick_voxel_geometry(cluster=99, lod_error=0.25, bricks=bricks)
+        geo = _fake.brick_voxel_geometry(representation_index=99, lod_error=0.25, bricks=bricks)
         positions, indices = voxel_boxes(geo)
         voxel_count = sum(len(offsets) for _origin, offsets in bricks)
         self.assertEqual(positions.shape, (voxel_count * VERTS_PER_VOXEL, 3))
@@ -1398,8 +1398,8 @@ class RenderChannelTest(unittest.TestCase):
             extent = block.max(axis=0) - block.min(axis=0)
             self.assertLess(float(np.max(np.abs(extent - 0.25))), 1.0e-5)
 
-    def test_voxel_cluster_renders_and_matches_mesh(self):
-        """A voxel cluster must draw with the same channel semantics.
+    def test_voxel_representation_renders_and_matches_mesh(self):
+        """A voxel representation must draw with the same channel semantics.
 
         The background is switched off so ``alpha > 0`` really means "this texel
         was written by the geometry". With the gradient enabled every empty
@@ -1407,23 +1407,23 @@ class RenderChannelTest(unittest.TestCase):
         """
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
         # A solid 2x2x2 block reads better than DEFAULT_BRICKS here: the shared
-        # fake cluster is deliberately sparse, so a coverage fraction would have
+        # fake representation is deliberately sparse, so a coverage fraction would have
         # to be tuned to the spread of the brick origins instead of the pipeline.
         offsets = [
             (x, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)
         ]
         dense = _fake.brick_voxel_geometry(
-            cluster=22, lod_error=0.12, bricks=[((0, 0, 0), offsets)]
+            representation_index=22, lod_error=0.12, bricks=[((0, 0, 0), offsets)]
         )
         # A byte of 0 states a needle: the distribution has no width, so the visible
-        # mean of its half is the stored axis and the whole cluster has to come back
+        # mean of its half is the stored axis and the whole representation has to come back
         # as one colour. That is what makes the count below a test of the attributes
         # surviving box expansion rather than of the camera.
         dense.colors[:, 3] = np.float32(0.0)
         self.assertEqual(dense.positions.shape[0], 8)
         item = RenderItem(
             geo=_STATE["renderer"].geometry_cache.upload(dense, ident),
-            node=22, cluster=22,
+            node=22, representation_index=22,
         )
         scene = [item]
         camera = camera_util.fit_view(dense.bounds, WIDTH / HEIGHT)[:3]
@@ -1432,7 +1432,7 @@ class RenderChannelTest(unittest.TestCase):
         painted = pixels[..., 3] > 0
         self.assertGreater(
             int(painted.sum()), WIDTH * HEIGHT * 0.25,
-            "the fitted voxel cluster covered only %d pixels" % int(painted.sum()),
+            "the fitted voxel representation covered only %d pixels" % int(painted.sum()),
         )
         self.assertLess(
             int(painted.sum()), WIDTH * HEIGHT,
@@ -1449,18 +1449,18 @@ class RenderChannelTest(unittest.TestCase):
         )
         self.assertTrue(all(abs(int(v) - 128) <= 1 for v in values[0][:2]))
         self.assertEqual(int(values[0][2]), 255)
-        # The same cluster with the fixture's byte of 0.25 says the lobe has width, and
+        # The same representation with the fixture's byte of 0.25 says the lobe has width, and
         # from contract 10.58 the channels read that: the painted direction is the mean of
         # the visible half, which leans off the axis toward the eye. A solid block is a
         # wide cone of eye directions, so the lean is measured as how much of the answer is
         # still the axis rather than as a colour bound: median share 0.948 against 1.000 for
         # a needle, and the spread of the picture is what the attribute survived into.
         wide = _fake.brick_voxel_geometry(
-            cluster=23, lod_error=0.12, bricks=[((0, 0, 0), offsets)]
+            representation_index=23, lod_error=0.12, bricks=[((0, 0, 0), offsets)]
         )
         wide_frame = self._render_scene(
             [RenderItem(geo=_STATE["renderer"].geometry_cache.upload(
-                wide, ident), node=23, cluster=23)],
+                wide, ident), node=23, representation_index=23)],
             camera, channel="vertex_normal", background=False)
         wide_mask = wide_frame[..., 3] > 0
         wide_values = np.unique(wide_frame[wide_mask][:, :3], axis=0)
@@ -1481,22 +1481,22 @@ class RenderChannelTest(unittest.TestCase):
             "the lean of a 0.25 byte crossed past the plane through the axis: min %.3f"
             % float(share.min()),
         )
-        # The shared sparse cluster from setUpModule must draw too, because the
+        # The shared sparse representation from setUpModule must draw too, because the
         # scene shots depend on it.
         sparse = self._render_scene([_STATE["voxel_item"]], _STATE["voxel_camera"],
                                     channel="vertex_normal", background=False)
         self.assertGreater(
             int(np.count_nonzero(sparse[..., 3] > 0)), 1000,
-            "the sparse DEFAULT_BRICKS cluster did not draw",
+            "the sparse DEFAULT_BRICKS representation did not draw",
         )
-        # The same cluster drawn in another channel must own the same pixels,
+        # The same representation drawn in another channel must own the same pixels,
         # otherwise box expansion is only partially wired into the pipeline.
         for channel in ("base_color", "vertex_color", "uv0"):
             other = self._render_scene(scene, camera, channel=channel,
                                        background=False)
             self.assertEqual(
                 int(np.count_nonzero(other[..., 3] > 0)), int(painted.sum()),
-                "channel %s changed the covered pixel count of the voxel cluster"
+                "channel %s changed the covered pixel count of the voxel representation"
                 % channel,
             )
 
@@ -1507,7 +1507,7 @@ class RenderChannelTest(unittest.TestCase):
         small = [_STATE["cube_item"]]
         large = [_STATE["cube_item"], _STATE["voxel_item"]] * 24
         self.assertGreater(_time_frames(renderer, small, 5), 0.0)
-        # A single cluster of the same size as the small scene: same draw count,
+        # A single representation of the same size as the small scene: same draw count,
         # so the first number is a real duration and not a stub.
         small_ms = _median_frame_ms(renderer, small)
         large_ms = _median_frame_ms(renderer, large)
@@ -1627,13 +1627,13 @@ class RenderChannelTest(unittest.TestCase):
         """
         cache = _STATE["renderer"].geometry_cache
         ident = np.eye(4, dtype=np.float32)
-        victim = _fake.cube_geometry(cluster=41, half=0.5)
+        victim = _fake.cube_geometry(representation_index=41, half=0.5)
         entry = cache.upload(victim, ident)
-        self.assertEqual(entry.cluster, 41)
+        self.assertEqual(entry.representation_index, 41)
         key = cache.key_for(victim, ident)
         self.assertIn(key, cache._entries, "the upload did not register a key")
 
-        heir = _fake.cube_geometry(cluster=42, half=0.25)
+        heir = _fake.cube_geometry(representation_index=42, half=0.25)
         heir_key = cache.key_for(heir, ident)
         # Running another render module first in the same process really does put a
         # dead geometry under this address, so clear it before reading the counters.
@@ -1646,7 +1646,7 @@ class RenderChannelTest(unittest.TestCase):
         finally:
             cache.release(heir)
         self.assertIsNot(again, entry, "the cache served the dead geometry buffers")
-        self.assertEqual(again.cluster, 42)
+        self.assertEqual(again.representation_index, 42)
         self.assertEqual(again.vertex_count, heir.positions.shape[0])
         self.assertLess(
             float(again.bounds[1][0]), float(entry.bounds[1][0]),
@@ -1674,18 +1674,18 @@ class RenderChannelTest(unittest.TestCase):
         the dead one's buffers, and the honest way to retire the old entry is the way
         ``_evict`` already retires one: drop the cache reference.  Calling ``release()``
         there destroyed the buffers of an entry a live item list still held, which both
-        dropped clusters from a frame and risks the uncatchable submit panic the method
+        dropped representations from a frame and risks the uncatchable submit panic the method
         docstring warns about.  The phase 7 measurement hit exactly this with three
         renderers on one device, which is why the surviving holder's buffers are asserted
         here instead of the failure being argued about.
         """
         cache = _STATE["renderer"].geometry_cache
         ident = np.eye(4, dtype=np.float32)
-        holder = _fake.cube_geometry(cluster=43, half=0.5)
+        holder = _fake.cube_geometry(representation_index=43, half=0.5)
         entry = cache.upload(holder, ident)
         buffers = (entry.vertex_buffer, entry.index_buffer, entry.voxel_buffer)
         self.assertIsNotNone(entry.vertex_buffer)
-        heir = _fake.cube_geometry(cluster=44, half=0.25)
+        heir = _fake.cube_geometry(representation_index=44, half=0.25)
         heir_key = cache.key_for(heir, ident)
         _retire_key(cache, heir_key)
         cache._entries[heir_key] = entry
@@ -1717,17 +1717,17 @@ class RenderChannelTest(unittest.TestCase):
         in this layer: wgpu aborts the process inside ``wgpuQueueSubmit`` with a Rust
         panic and no Python exception, which is how this case presented when the phase 7
         measurement hit it.  The record is now dropped, and contract 10.3 still wants the
-        lost clusters named rather than vanished, so the frame carries a runtime note.
+        lost representations named rather than vanished, so the frame carries a runtime note.
         """
         renderer = ViewerRenderer(_STATE["device"], "rgba8unorm", 96, 72)
         self.addCleanup(renderer.dispose)
         renderer.set_materials(_STATE["default_materials"])
         renderer.set_channel("vertex_normal")
-        geometry = _fake.cube_geometry(cluster=51, half=0.7)
+        geometry = _fake.cube_geometry(representation_index=51, half=0.7)
         renderer.set_camera(*camera_util.fit_view(geometry.bounds, 96.0 / 72.0)[:3])
         ident = np.eye(4, dtype=np.float32)
         entry = renderer.geometry_cache.upload(geometry, ident)
-        renderer.set_items([RenderItem(geo=entry, node=1, cluster=51)])
+        renderer.set_items([RenderItem(geo=entry, node=1, representation_index=51)])
         renderer.render()
         self.assertEqual(renderer.stats()["draws"], 1)
         plain = renderer.read_pixels()
@@ -1744,7 +1744,7 @@ class RenderChannelTest(unittest.TestCase):
             any("no buffers" in note for note in notes),
             "a frame that dropped its only geometry reported nothing: %s" % notes,
         )
-        # Only the background is left, so the cluster's pixels are gone as well -- the
+        # Only the background is left, so the representation's pixels are gone as well -- the
         # note describes a real loss rather than a bookkeeping complaint.
         self.assertFalse(np.array_equal(plain[..., :3], pixels[..., :3]))
 
@@ -1838,7 +1838,7 @@ class RenderChannelTest(unittest.TestCase):
     def test_the_adapter_selection_says_how_it_was_made(self):
         """``describe()["selection"]`` is the record of why this GPU answers.
 
-        A machine with an integrated and a discrete part can end up on either, and the
+        A machine with an integrated and a discrete adapter can end up on either, and the
         route decides what the numbers mean: a backend filter, the runtime's own pick,
         a discrete scan, catalog order, or an override from the environment. The path
         was being thrown away before, so ``stats`` showed an adapter with no story,
@@ -2088,7 +2088,7 @@ class RenderChannelTest(unittest.TestCase):
         """Produce the acceptance images and assert what each one proves.
 
         The scene is ``_fake.fake_scene()``: a mesh cube translated to -X and a
-        voxel cluster standing at the origin, so one frame contains both
+        voxel representation standing at the origin, so one frame contains both
         representations the contract requires. Four images are written into the
         gitignored ``cache/shots`` directory; the assertions below are the ones
         quoted in the handoff, and each is tied to a contract rule rather than
@@ -2102,7 +2102,7 @@ class RenderChannelTest(unittest.TestCase):
             RenderItem(
                 geo=renderer.geometry_cache.upload(geo, matrix),
                 node=index + 1,
-                cluster=geo.cluster,
+                representation_index=geo.representation_index,
             )
             for index, (geo, matrix) in enumerate(zip(geos, transforms))
         ]
@@ -2121,7 +2121,7 @@ class RenderChannelTest(unittest.TestCase):
         cube_mask = solo["cube"][..., 3] > 0
         voxel_mask = solo["voxels"][..., 3] > 0
         self.assertGreater(int(cube_mask.sum()), 4000, "the cube drew almost nothing")
-        self.assertGreater(int(voxel_mask.sum()), 300, "the voxel cluster drew nothing")
+        self.assertGreater(int(voxel_mask.sum()), 300, "the voxel representation drew nothing")
 
         written = []
         frames = {}
@@ -2183,7 +2183,7 @@ class RenderChannelTest(unittest.TestCase):
         self.assertGreater(int(red_uv.sum()), 400, "uv0 drew no red tinted texels")
         self.assertLess(
             int(np.count_nonzero(red_uv & ~cube_mask)), int(red_uv.sum()) * 0.02,
-            "uv0 leaked onto the voxel cluster, which has a single zeroed uv set",
+            "uv0 leaked onto the voxel representation, which has a single zeroed uv set",
         )
         # 3. base_color is the material constant, on both representations. The scene
         #    table is a plain ``_fake`` row, so it carries no parameter overrides and
@@ -2211,7 +2211,7 @@ class RenderChannelTest(unittest.TestCase):
         )
         self.assertEqual(
             int(voxel_colors.shape[0]), 1,
-            "the voxel cluster should be one flat color, got %s" % voxel_colors.tolist(),
+            "the voxel representation should be one flat color, got %s" % voxel_colors.tolist(),
         )
         self.assertEqual(voxel_colors[0].tolist(), [255, 255, 255])
         self.assertNotEqual(
@@ -2455,7 +2455,7 @@ class GeometryCacheBudgetTest(unittest.TestCase):
     the (geometry, transform) key space is the whole tree, and no budget means no
     ceiling.
 
-    The bound is in bytes rather than entries because one voxel cluster here costs
+    The bound is in bytes rather than entries because one voxel representation here costs
     267 MiB while one small mesh costs kilobytes; an entry count would let a single
     selection empty the device. And eviction retires without destroying, which is
     the other half of the audit: a buffer that a submitted command still reads
@@ -2630,7 +2630,7 @@ class GeometryCacheBudgetTest(unittest.TestCase):
         # Releasing a retired entry finds no key, so it destroys nothing either.
         cache.release(geo, ident)
         self.assertIsNotNone(kept.vertex_buffer)
-        item = RenderItem(geo=kept, node=11, cluster=11)
+        item = RenderItem(geo=kept, node=11, representation_index=11)
         pixels = render_plane(
             "vertex_normal", background=False, items=[item], camera=_STATE["cube_camera"]
         )
@@ -2652,7 +2652,7 @@ class GeometryCacheBudgetTest(unittest.TestCase):
         self.assertGreater(entry.byte_size, cache.max_bytes)
         self.assertEqual(cache.stats()["evicted"], 0)
         self.assertEqual(cache.live_bytes, entry.byte_size)
-        item = RenderItem(geo=entry, node=12, cluster=12)
+        item = RenderItem(geo=entry, node=12, representation_index=12)
         pixels = render_plane(
             "vertex_normal", background=False, items=[item],
             camera=_STATE["voxel_camera"],
@@ -2708,7 +2708,7 @@ class BufferReleaseSwallowTest(unittest.TestCase):
         usage = int(wgpu.BufferUsage.COPY_DST) | int(wgpu.BufferUsage.MAP_READ)
         return _STATE["device"].create_buffer(label=label, size=64, usage=usage)
 
-    def test_a_release_that_raises_part_way_still_clears_the_entry(self):
+    def test_a_release_that_raises_part_way_still_clears_the_entry(self):  # naming:keep
         """The guard is per buffer, and that is the whole point of it."""
 
         class AngryBuffer:
@@ -2875,7 +2875,7 @@ class DrawParamsCapacityTest(unittest.TestCase):
                 RenderItem(
                     geo=cache.upload(_STATE["cube"], shift),
                     node=11 + step,
-                    cluster=11,
+                    representation_index=11,
                 )
             )
         return items
@@ -3202,12 +3202,12 @@ class MaterialReadingTest(unittest.TestCase):
         """A back facing quad is culled unless the material says two sided."""
         renderer = _STATE["renderer"]
         aspect = float(WIDTH) / float(HEIGHT)
-        plane = _fake.uv_plane_geometry(cluster=10, half_x=aspect, half_y=1.0)
+        plane = _fake.uv_plane_geometry(representation_index=10, half_x=aspect, half_y=1.0)
         # A half turn about X: the normal points away from the camera and the screen
         # winding reverses, so every triangle of the quad is a back face.
         flip = np.diag([1.0, -1.0, -1.0, 1.0]).astype(np.float32)
         item = RenderItem(
-            geo=renderer.geometry_cache.upload(plane, flip), node=10, cluster=10
+            geo=renderer.geometry_cache.upload(plane, flip), node=10, representation_index=10
         )
         front = render_plane("vertex_normal", background=False)
         single = render_plane(
@@ -3239,7 +3239,7 @@ class MaterialReadingTest(unittest.TestCase):
         the same leaf drawn as a mesh, which is the report this case gates.
 
         The mesh rows are the control, not decoration: ``vertex_normal`` is the one
-        channel that has to keep showing the stored attribute for a part, because a
+        channel that has to keep showing the stored attribute for a row, because a
         bad bake and a double sided material are different facts and that channel is
         how a person tells them apart. So the voxel answer must not depend on the
         material flag, and the mesh answer must not be dragged along with it.
@@ -3250,10 +3250,10 @@ class MaterialReadingTest(unittest.TestCase):
 
         # Front facing winding carrying an attribute that points away from the eye:
         # the bad bake shape, so nothing here depends on culling to be visible.
-        baked = _fake.uv_plane_geometry(cluster=10, half_x=aspect, half_y=1.0)
+        baked = _fake.uv_plane_geometry(representation_index=10, half_x=aspect, half_y=1.0)
         baked.normals[:, 2] = -1.0
         mesh_item = RenderItem(
-            geo=renderer.geometry_cache.upload(baked, ident), node=10, cluster=10
+            geo=renderer.geometry_cache.upload(baked, ident), node=10, representation_index=10
         )
 
         # brick_voxel_geometry authors +Z, which already faces this camera; -Z is the
@@ -3263,11 +3263,11 @@ class MaterialReadingTest(unittest.TestCase):
         # then the direction the surface presents is the mean of that lobe's visible
         # half, which leans off the axis toward the eye. A byte of 0 is the needle,
         # where that mean is the axis itself and only the turned lane may move.
-        away = _fake.brick_voxel_geometry(cluster=12, lod_error=0.12)
+        away = _fake.brick_voxel_geometry(representation_index=12, lod_error=0.12)
         away.normals[:, 2] = -1.0
         away.colors[:, 3] = np.float32(0.0)
         voxel_item = RenderItem(
-            geo=renderer.geometry_cache.upload(away, ident), node=12, cluster=12
+            geo=renderer.geometry_cache.upload(away, ident), node=12, representation_index=12
         )
 
         def blue(item, camera, two_sided):
@@ -3307,10 +3307,10 @@ class MaterialReadingTest(unittest.TestCase):
     def test_renderer_two_sided_default_reaches_a_silent_material(self):
         renderer = _STATE["renderer"]
         aspect = float(WIDTH) / float(HEIGHT)
-        plane = _fake.uv_plane_geometry(cluster=10, half_x=aspect, half_y=1.0)
+        plane = _fake.uv_plane_geometry(representation_index=10, half_x=aspect, half_y=1.0)
         flip = np.diag([1.0, -1.0, -1.0, 1.0]).astype(np.float32)
         item = RenderItem(
-            geo=renderer.geometry_cache.upload(plane, flip), node=10, cluster=10
+            geo=renderer.geometry_cache.upload(plane, flip), node=10, representation_index=10
         )
         silent = [{"alpha_clip": DEFAULT_ALPHA_CLIP}]
         try:
@@ -3345,8 +3345,8 @@ class VoxelNormalByteTest(unittest.TestCase):
     honoured neither sentence. It multiplied the byte into alpha, so the alpha clip
     threw away the voxels whose distribution happened to be tight -- the ordinary
     flat leaf -- and it painted the axes that are tangents as though they were
-    normals. Either way the voxel representation of a part stopped matching the mesh
-    representation of that same part in the two normal channels, which is the report
+    normals. Either way the voxel representation of a source mesh stopped matching the mesh
+    representation of that same source mesh in the two normal channels, which is the report
     this class gates.
 
     The three cases are one per decision, and each keeps a control on the other
@@ -3370,7 +3370,7 @@ class VoxelNormalByteTest(unittest.TestCase):
         # case's unrelated object.
         self._geometries = []
 
-    def _voxel(self, byte, cluster, away_share=0, axis=(0.0, 0.0, 1.0)):
+    def _voxel(self, byte, representation_index, away_share=0, axis=(0.0, 0.0, 1.0)):
         """A voxel fixture whose colour alpha is ``byte`` on every voxel.
 
         The rgb stays white so nothing in the frame has to depend on a lit colour;
@@ -3382,7 +3382,7 @@ class VoxelNormalByteTest(unittest.TestCase):
         lobe depends on how that lobe lies against the camera: an axis across the frame
         has a perpendicular to offer the eye and an axis pointing at the eye does not.
         """
-        geo = _fake.brick_voxel_geometry(cluster=cluster, lod_error=0.12)
+        geo = _fake.brick_voxel_geometry(representation_index=representation_index, lod_error=0.12)
         geo.colors[:, 3] = np.float32(byte)
         geo.normals[:] = np.asarray(axis, np.float32)[None, :]
         count = int(geo.normals.shape[0] * away_share)
@@ -3391,10 +3391,10 @@ class VoxelNormalByteTest(unittest.TestCase):
         self._geometries.append(geo)
         return geo
 
-    def _mesh(self, sign, cluster, byte=None):
+    def _mesh(self, sign, representation_index, byte=None):
         """A plane whose stored normal is ``sign`` along Z, optionally coloured."""
         aspect = float(WIDTH) / float(HEIGHT)
-        geo = _fake.uv_plane_geometry(cluster=cluster, half_x=aspect, half_y=1.0)
+        geo = _fake.uv_plane_geometry(representation_index=representation_index, half_x=aspect, half_y=1.0)
         geo.normals[:, 2] = np.float32(sign)
         if byte is not None:
             geo.colors = np.ones((geo.vertex_count, 4), np.float32)
@@ -3407,8 +3407,8 @@ class VoxelNormalByteTest(unittest.TestCase):
         item = RenderItem(
             geo=_STATE["renderer"].geometry_cache.upload(
                 geo, self.IDENT if matrix is None else matrix),
-            node=int(geo.cluster),
-            cluster=int(geo.cluster),
+            node=int(geo.representation_index),
+            representation_index=int(geo.representation_index),
         )
         return render_plane(
             channel,
@@ -3545,7 +3545,7 @@ class VoxelNormalByteTest(unittest.TestCase):
 
         ``SGGX.h`` ``FitIsotropic`` (195-202) collapses the area weighted tensor to its
         most isotropic eigen pair with scale X and keeps the leftover axis with scale Y,
-        and ``Builder/Cluster.cpp`` 2152-2164 writes the byte from that pair as
+        and ``Builder/Representation.cpp`` 2152-2164 writes the byte from that pair as
         ``0.5 * X / Y`` or ``1 - 0.5 * Y / X``. Both branches invert to one number,
         t = Y / X, so the record carries an ellipsoid with second moment
         Sigma = X^2 (I + (t^2 - 1) A A^T) and nothing else. The mean of the half of that
@@ -3563,7 +3563,7 @@ class VoxelNormalByteTest(unittest.TestCase):
         ``saturate((a - 0.5) * 2)``, a weight fitted to how a branch should look rather
         than read off the record, and that stood 81 degrees off the sampled mean at
         t = 1. The fit only ever governed a band the assets barely contain: on the finest
-        voxel cluster of the woody node 1981 of asset A 0.47 of the voxels are below
+        voxel representation of the woody node 1981 of asset A 0.47 of the voxels are below
         0.1 and 0.31 above 0.9, with 0.03 in between 0.2 and 0.5.
         """
         camera = _STATE["voxel_camera"]
@@ -3579,7 +3579,7 @@ class VoxelNormalByteTest(unittest.TestCase):
             return n / float(np.linalg.norm(n))
 
         on_axis = []
-        for byte, cluster in ((0.0, 55), (0.25, 56), (0.5, 57), (0.75, 58),
+        for byte, representation_index in ((0.0, 55), (0.25, 56), (0.5, 57), (0.75, 58),
                               (0.9, 51), (1.0, 61)):
             ref = expect(byte)
             # How much of the answer is still the stored axis. That is the reading of
@@ -3589,7 +3589,7 @@ class VoxelNormalByteTest(unittest.TestCase):
             share = abs(float(np.dot(ref, axis)))
             for channel in ("vertex_normal", "world_normal"):
                 painted, mask = self._directions(
-                    self._frame(channel, self._voxel(byte, cluster, axis=axis), camera))
+                    self._frame(channel, self._voxel(byte, representation_index, axis=axis), camera))
                 self.assertGreater(
                     int(mask.sum()), 2000,
                     "%s byte %.2f: nothing was drawn" % (channel, byte))
@@ -3699,13 +3699,13 @@ class VoxelNormalByteTest(unittest.TestCase):
         reads its axes in a different frame from the mesh flow.  That was checked against
         the builder, against UE, and against the shipped asset, and the error is not there
         -- see 10.59 for the measurements.  What survives the check is the claim this case
-        pins, which is the half of it a gate can hold: two directions stored in one cluster
+        pins, which is the half of it a gate can hold: two directions stored in one representation
         space and drawn under one non identity matrix have to reach one world direction.
 
         Why the two spaces are one rule rather than two.  A leaf ladder is built in a ray
-        tracing scene whose only instance is the part at the identity
+        tracing scene whose only instance is the source mesh at the identity
         (``ATreeBuilder.cpp`` 79-88, and the mesh scene of the same file at 46), so its
-        axes are part space and the part branch of ``transform_for`` places them
+        axes are local space and the local branch of ``transform_for`` places them
         (``render/geometry.py`` 1129-1130).  A BVH proxy is built from instances that do
         carry the node transform (``AssemblyTree.cpp`` 245-246 and 312, with the identity
         ``getTransform`` returns for a plain node child at 358-362), and its normals reach
@@ -3717,7 +3717,7 @@ class VoxelNormalByteTest(unittest.TestCase):
         way into a brick and there is no half applied turn to look for.  UE is the same in
         that respect: its octahedral coder stores the normal unrotated
         (``NaniteEncodeGeometryData.cpp`` 786 with 128-166), the assembly instance reaches the
-        normal where the hit is collected and with the scale taken out (``Cluster.cpp``
+        normal where the hit is collected and with the scale taken out (``Representation.cpp``
         1891-1897, ``Transform.GetMatrixWithoutScale().TransformVector``), and the draw turns
         the decoded vector by ``LocalToWorldNoScale`` (``NaniteVertexFactory.ush`` 723 and 767,
         792) -- a matrix on a decoded float3, never on an encoded pair.  All three of this
@@ -3740,7 +3740,7 @@ class VoxelNormalByteTest(unittest.TestCase):
         # The pose has to be able to tell the readings apart or it proves nothing, so the
         # wrong ones are named before the renderer is asked.
         for label, alt in (
-            ("the axis left in cluster space", stored),
+            ("the axis left in representation space", stored),
             ("the axis turned the other way", rot.T @ stored),
             ("the axis exchanged with another edge of the box",
              rot @ np.array([1.0, 0.0, 0.0])),
@@ -3783,7 +3783,7 @@ class VoxelNormalByteTest(unittest.TestCase):
                 means[(label, channel)] = painted.mean(axis=0)
 
         # The claim, stated between the two representations rather than against a number:
-        # one branch, one cluster space, one matrix, one painted direction.
+        # one branch, one representation space, one matrix, one painted direction.
         for channel in ("vertex_normal", "world_normal"):
             a = means[("voxel", channel)]
             b = means[("mesh", channel)]
@@ -3845,8 +3845,8 @@ class FirstFrameStateTest(unittest.TestCase):
         renderer.set_materials(_STATE["scene_materials"])
         renderer.set_items(
             [
-                RenderItem(geo=cache.upload(_STATE["cube"], ident), node=11, cluster=11),
-                RenderItem(geo=cache.upload(_STATE["voxels"], ident), node=12, cluster=12),
+                RenderItem(geo=cache.upload(_STATE["cube"], ident), node=11, representation_index=11),
+                RenderItem(geo=cache.upload(_STATE["voxels"], ident), node=12, representation_index=12),
             ]
         )
 
@@ -4705,7 +4705,7 @@ class PresentedFrameGateTest(unittest.TestCase):
 
     @classmethod
     def _upload(cls, offset):
-        """``ITEMS`` distinct cube uploads as (geo, node, cluster) triples."""
+        """``ITEMS`` distinct cube uploads as (geo, node, representation) triples."""
         triples = []
         for index in range(cls.ITEMS):
             matrix = np.eye(4, dtype=np.float32)
@@ -4723,8 +4723,8 @@ class PresentedFrameGateTest(unittest.TestCase):
         identity, so every case here goes through this.
         """
         return [
-            RenderItem(geo=geo, node=node, cluster=cluster)
-            for geo, node, cluster in triples
+            RenderItem(geo=geo, node=node, representation_index=representation_index)
+            for geo, node, representation_index in triples
         ]
 
     def _presented_frame(self, triples=None):
@@ -5427,10 +5427,10 @@ def python_executable():
     return sys.executable
 
 
-def _alpha_ramp_geometry(cluster=14):
+def _alpha_ramp_geometry(representation_index=14):
     """A quad whose interpolated vertex alpha sweeps 0..1 across the screen."""
     aspect = float(WIDTH) / float(HEIGHT)
-    geo = _fake.uv_plane_geometry(cluster=cluster, half_x=aspect, half_y=1.0)
+    geo = _fake.uv_plane_geometry(representation_index=representation_index, half_x=aspect, half_y=1.0)
     geo.colors = np.array(
         [[1, 1, 1, 0.0], [1, 1, 1, 1.0], [1, 1, 1, 1.0], [1, 1, 1, 0.0]], np.float32
     )
@@ -5552,7 +5552,7 @@ def _write_large_tga(_unused=None):
 class DrawStateCallTest(unittest.TestCase):
     """The frame loop binds changed state only, and still draws every material run.
 
-    Contract 10.12 makes a cluster one draw record per material run, and the phase 7
+    Contract 10.12 makes a representation one draw record per material run, and the phase 7
     measurement put the cost of that at 5 to 9 microseconds of CPU per extra draw on this
     machine -- nearly all of it repeated ``render_pass`` calls that cannot have changed any
     state.  Binding only what changed is what the elision buys.  A timing assertion cannot
@@ -5606,9 +5606,9 @@ class DrawStateCallTest(unittest.TestCase):
         return calls, self.renderer._encode_draws(_Pass(), resolve)
 
     def test_runs_of_one_geometry_repeat_no_state_call(self):
-        voxels = _fake.brick_voxel_geometry(cluster=61, lod_error=0.25)
+        voxels = _fake.brick_voxel_geometry(representation_index=61, lod_error=0.25)
         entry = self.renderer.geometry_cache.upload(voxels, self.ident)
-        self.renderer.set_items([RenderItem(geo=entry, node=61, cluster=61)])
+        self.renderer.set_items([RenderItem(geo=entry, node=61, representation_index=61)])
         self.assertGreater(
             len(entry.ranges), 1, "the fixture has no material split to measure"
         )
@@ -5657,9 +5657,9 @@ class DrawStateCallTest(unittest.TestCase):
         background was drawn would leave every geometry draw reading whatever group the
         previous command left in slot 0, which is a wrong camera rather than a crash.
         """
-        voxels = _fake.brick_voxel_geometry(cluster=64, lod_error=0.25)
+        voxels = _fake.brick_voxel_geometry(representation_index=64, lod_error=0.25)
         entry = self.renderer.geometry_cache.upload(voxels, self.ident)
-        self.renderer.set_items([RenderItem(geo=entry, node=64, cluster=64)])
+        self.renderer.set_items([RenderItem(geo=entry, node=64, representation_index=64)])
         self.renderer.set_background_enabled(False)
         calls, skipped = self._encode()
         self.assertEqual(skipped, 0)
@@ -5673,16 +5673,16 @@ class DrawStateCallTest(unittest.TestCase):
 
     def test_a_record_without_buffers_is_skipped_and_said(self):
         """``_encode_draws`` drops unusable records instead of naming them to wgpu."""
-        voxels = _fake.brick_voxel_geometry(cluster=62, lod_error=0.25)
+        voxels = _fake.brick_voxel_geometry(representation_index=62, lod_error=0.25)
         entry = self.renderer.geometry_cache.upload(voxels, self.ident)
-        self.renderer.set_items([RenderItem(geo=entry, node=62, cluster=62)])
+        self.renderer.set_items([RenderItem(geo=entry, node=62, representation_index=62)])
         calls, skipped = self._encode()
         self.assertEqual(skipped, 0)
         self.assertIn("draw", [call[0] for call in calls])
         # The caller released the geometry, so every record built from it now names
         # buffers that no longer exist.  wgpu aborts the process when a submitted command
         # names a destroyed buffer -- no Python exception -- so the frame has to skip
-        # them and say so, rather than draw a scene that quietly lost a cluster.
+        # them and say so, rather than draw a scene that quietly lost a representation.
         self.renderer.geometry_cache.release(voxels, self.ident)
         self.assertIsNone(entry.vertex_buffer, "release must null the buffers")
         calls, skipped = self._encode()
@@ -5693,9 +5693,9 @@ class DrawStateCallTest(unittest.TestCase):
 
     def test_resolving_skips_voxel_records(self):
         """The elided loop must not lose the voxel/mesh resolve split either."""
-        voxels = _fake.brick_voxel_geometry(cluster=63, lod_error=0.25)
+        voxels = _fake.brick_voxel_geometry(representation_index=63, lod_error=0.25)
         entry = self.renderer.geometry_cache.upload(voxels, self.ident)
-        self.renderer.set_items([RenderItem(geo=entry, node=63, cluster=63)])
+        self.renderer.set_items([RenderItem(geo=entry, node=63, representation_index=63)])
         total = len(self.renderer._draws)
         self.assertGreater(total, 1)
         calls, skipped = self._encode(resolve=True)

@@ -272,7 +272,7 @@ def decode_attributes(
 
     ``records`` is a structured view produced by
     :func:`atreeviewer.core.container.attribute_dtype`; ``uv_scale`` and
-    ``uv_bias`` are the (4, 2) halves of the cluster decode info.
+    ``uv_bias`` are the (4, 2) halves of the representation decode info.
     Returns ``(normals, tangents, colors, uv_sets)``.
     """
     if "normal" not in records.dtype.names:
@@ -313,16 +313,16 @@ def voxel_centers(origin, brick_index, offsets, lod_error):
 
 def element_material_from_ranges(ranges, element_count, num_materials=None):
     # type: (np.ndarray, int, Optional[int]) -> np.ndarray
-    """Expand per cluster material ranges into one uint32 id per element.
+    """Expand per representation material ranges into one uint32 id per element.
 
     ``ranges`` is the slice of the material_range array that belongs to one
-    cluster; ``first_element`` and ``num_elements`` are relative to that
-    cluster's first triangle or brick. A cluster with no ranges yields all
+    representation; ``first_element`` and ``num_elements`` are relative to that
+    representation's first triangle or brick. A representation with no ranges yields all
     zeros, otherwise the ranges must tile the element count exactly.
 
     ``num_materials`` is the size of the material table. When it is given, an id
     outside it is refused: such a run has no name and no parameters, and letting it
-    through loses the entry in ``cluster_summary`` and misaligns the material editor
+    through loses the entry in ``representation_summary`` and misaligns the material editor
     instead of reporting the contradiction.
     """
     total = int(element_count)

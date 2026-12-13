@@ -1,7 +1,7 @@
-"""Voxel cluster to triangle boxes expansion.
+"""Voxel representation to triangle boxes expansion.
 
 This module is the deliberate abstraction boundary between "voxels" and the
-rasterizer. Today a voxel cluster becomes a normal indexed triangle mesh: one
+rasterizer. Today a voxel representation becomes a normal indexed triangle mesh: one
 axis aligned box per *unit*, drawn through the standard pipeline. ``hardware`` and
 ``compute`` are the two rasterizers -- the CPU box expansion here and the screen
 cell software rasterizer in ``render/voxel_compute.py`` -- and a *unit* is the other
@@ -21,7 +21,7 @@ expects; only what one box stands for changes. ``VOXEL_BOX_MODE`` is the single
 switch for a different producer.
 
 A voxel unit is one occupied cell: ``atreeviewer.core.decode`` computes its center as
-``(brick_position + voxel_xyz + 0.5) * cluster.lod_error`` and hands the result to
+``(brick_position + voxel_xyz + 0.5) * representation.lod_error`` and hands the result to
 ``Geometry.positions``, so this module inflates centers into boxes of side
 ``Geometry.voxel_size`` and never touches bricks.
 
@@ -30,7 +30,7 @@ A brick unit is one ``PackedBrick`` at the range the file gives it:
 ``Geometry.brick_extent``. The box is therefore not cubic -- a brick holding a
 2x2x1 slab of cells draws that slab's box -- and it is drawn at the stored range
 without being shrunk to the cells, so a cell the brick does not occupy inside that
-range stays part of the picture the user asked for. On the shipped assets the stored
+range stays inside the picture the user asked for. On the shipped assets the stored
 origin is already the lowest occupied cell (ruling 10.67 measured no leading gap), so
 what a brick adds over its cells is the interior emptiness, not a border. The two
 arrays come out of ``decode.brick_fields``, the same call that made ``positions``,
@@ -126,10 +126,10 @@ def unit_count(geo: Any, unit: str = UNIT_VOXEL) -> int:
 
 
 def _brick_rows(geo: Any):
-    """``(origin, extent, pitch)`` for a voxel cluster, as float32 friendly arrays.
+    """``(origin, extent, pitch)`` for a voxel representation, as float32 friendly arrays.
 
     ``origin`` and ``extent`` are rows of ``Geometry.brick_origin`` and
-    ``Geometry.brick_extent``, in voxel index units. A cluster that carries voxels but
+    ``Geometry.brick_extent``, in voxel index units. A representation that carries voxels but
     no brick rows is a shape this layer may not guess through: inventing an extent of
     ``4x4x4`` would draw bricks the asset never stored, and collapsing to cells would
     answer a brick ask with the other picture, so it raises and the caller reports why.
@@ -139,9 +139,9 @@ def _brick_rows(geo: Any):
     extent = getattr(geo, "brick_extent", None)
     if origin is None or extent is None:
         raise ValueError(
-            "cluster %s carries no brick_origin/brick_extent, so it cannot be drawn "
-            "as bricks (core.model.Geometry documents both for voxel clusters)"
-            % getattr(geo, "cluster", -1)
+            "representation %s carries no brick_origin/brick_extent, so it cannot be drawn "
+            "as bricks (core.model.Geometry documents both for voxel representations)"
+            % getattr(geo, "representation_index", -1)
         )
     origin = np.asarray(origin, np.float32).reshape(-1, 3)
     extent = np.asarray(extent, np.float32).reshape(-1, 3)
@@ -150,19 +150,19 @@ def _brick_rows(geo: Any):
         cells = int(positions.reshape(-1, 3).shape[0])
         if cells:
             raise ValueError(
-                "cluster %s carries %d voxels but no brick rows, so it cannot be drawn "
-                "as bricks (core.model.Geometry documents both for voxel clusters)"
-                % (getattr(geo, "cluster", -1), cells)
+                "representation %s carries %d voxels but no brick rows, so it cannot be drawn "
+                "as bricks (core.model.Geometry documents both for voxel representations)"
+                % (getattr(geo, "representation_index", -1), cells)
             )
     if origin.shape != extent.shape:
         raise ValueError(
-            "cluster %s has %d brick origins for %d brick extents"
-            % (getattr(geo, "cluster", -1), int(origin.shape[0]), int(extent.shape[0]))
+            "representation %s has %d brick origins for %d brick extents"
+            % (getattr(geo, "representation_index", -1), int(origin.shape[0]), int(extent.shape[0]))
         )
     if origin.shape[0] and float(extent.min()) <= 0.0:
         raise ValueError(
-            "cluster %s stores a brick with an empty extent, so its box has no area"
-            % getattr(geo, "cluster", -1)
+            "representation %s stores a brick with an empty extent, so its box has no area"
+            % getattr(geo, "representation_index", -1)
         )
     return origin, extent, size
 
@@ -170,7 +170,7 @@ def _brick_rows(geo: Any):
 def voxel_units(geo: Any, unit: str = UNIT_VOXEL):
     """Return ``(centers, extents)``: ``(U, 3)`` float32 boxes for ``U`` units.
 
-    ``extents`` are half extents along the cluster's own axes, which is the form both
+    ``extents`` are half extents along the representation's own axes, which is the form both
     backends want -- the hardware path offsets corners by them, the compute path ships
     them in a record lane -- and the form a brick's stored range has, since
     ``block_max`` is per axis. For ``voxel`` the three components of one row are equal,
@@ -226,9 +226,9 @@ def _center_size(geo: Any) -> Tuple[np.ndarray, float]:
     if size <= 0.0:
         size = float(getattr(geo, "lod_error", 0.0) or 0.0)
     if size <= 0.0:
-        # A voxel cluster without a positive edge length has no box to draw: its
+        # A voxel representation without a positive edge length has no box to draw: its
         # centers were already multiplied by that length, so every voxel sits on the
-        # same point. ``core.resource`` refuses such a cluster, and inventing a size
+        # same point. ``core.resource`` refuses such a representation, and inventing a size
         # here would turn a data error into a visible blob of the wrong volume, which
         # is what ``shaders/voxel.wgsl`` says this path must not do.
         size = 0.0
@@ -260,7 +260,7 @@ def voxel_boxes(geo: Any, unit: str = UNIT_VOXEL) -> Tuple[np.ndarray, np.ndarra
         )
     if n > (1 << 29):  # 8 * n must stay inside uint32
         raise MemoryError(
-            "voxel cluster with %d %s boxes exceeds uint32 index range"
+            "voxel representation with %d %s boxes exceeds uint32 index range"
             % (n, normalize_unit(unit))
         )
 
@@ -282,11 +282,11 @@ def voxel_aabb(geo: Any, unit: str = UNIT_VOXEL) -> Tuple[np.ndarray, np.ndarray
     """Return ``(min, max)`` float32 corners of the expanded boxes.
 
     A brick box reaches further than the cells inside it, so the two units answer
-    different boxes for the same cluster and the caller picks the one it drew.
+    different boxes for the same representation and the caller picks the one it drew.
 
     Culling does not use this: ``renderer.voxel_cull_bounds`` inflates
-    ``Geometry.bounds`` by the half voxel in local space, which keeps the cluster
-    transform out of the question. This is the whole cluster's hull in the space
+    ``Geometry.bounds`` by the half voxel in local space, which keeps the representation
+    transform out of the question. This is the whole representation's hull in the space
     ``Geometry.positions`` is already in, for a caller that needs the expanded box
     rather than the center point cloud.
     """
@@ -308,7 +308,7 @@ def brick_runs(geo: Any) -> Tuple[np.ndarray, np.ndarray]:
     stored brick order and ``brick_counts`` is one occupancy count per brick -- so a
     grouped reduction over ``starts`` is the whole mapping, and FORMAT.md 4 records it
     as the reason no per brick padding exists. Returns two empty int64 rows when the
-    cluster carries no brick counts.
+    representation carries no brick counts.
     """
     counts = getattr(geo, "brick_counts", None)
     if counts is None:
@@ -344,13 +344,13 @@ def reduce_to_bricks(geo: Any, values: Any, direction: bool = False) -> np.ndarr
     starts, counts = brick_runs(geo)
     if starts.size == 0:
         raise ValueError(
-            "cluster %s has %d voxel rows but no brick_counts to group them by"
-            % (getattr(geo, "cluster", -1), int(rows.shape[0]))
+            "representation %s has %d voxel rows but no brick_counts to group them by"
+            % (getattr(geo, "representation_index", -1), int(rows.shape[0]))
         )
     if int(counts.sum()) != int(rows.shape[0]):
         raise ValueError(
-            "cluster %s brick_counts sum to %d for %d voxel rows"
-            % (getattr(geo, "cluster", -1), int(counts.sum()), int(rows.shape[0]))
+            "representation %s brick_counts sum to %d for %d voxel rows"
+            % (getattr(geo, "representation_index", -1), int(counts.sum()), int(rows.shape[0]))
         )
     if int(counts.min(initial=1)) <= 0:
         # FORMAT.md 4 stores no empty brick: a mask with no set bit would make the
@@ -358,8 +358,8 @@ def reduce_to_bricks(geo: Any, values: Any, direction: bool = False) -> np.ndarr
         # of zeros here means the arrays disagree, and grouping by it would put a box
         # on the screen whose attributes belong to no cell at all.
         raise ValueError(
-            "cluster %s stores a brick with no occupied voxel, so its averaged "
-            "attributes would describe an empty range" % getattr(geo, "cluster", -1)
+            "representation %s stores a brick with no occupied voxel, so its averaged "
+            "attributes would describe an empty range" % getattr(geo, "representation_index", -1)
         )
     safe = counts.astype(np.float32)[:, None]
     if not direction:

@@ -532,12 +532,12 @@ def resolve_member(dotted: str, member: str):
         except TypeError:
             return None, "length"
     walked = ""
-    for part in member.split(".") if member else ():
-        walked = "%s.%s" % (walked, part) if walked else part
+    for piece in member.split(".") if member else ():
+        walked = "%s.%s" % (walked, piece) if walked else piece
         target = found
-        found = getattr(target, part, None)
+        found = getattr(target, piece, None)
         if found is None and dataclasses.is_dataclass(target):
-            if part in getattr(target, "__dataclass_fields__", {}):
+            if piece in getattr(target, "__dataclass_fields__", {}):
                 return True, None
         if found is None:
             return None, walked
