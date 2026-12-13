@@ -161,19 +161,22 @@ EXIT_CAPTURE_FAILED = 6
 #: ceiling re-read the half-built selection and mirrored it to the session once per row.
 #: Announcing it once (10.55) brings the same pass to 46-47.5 s, so the number goes back to
 #: 55.0: 12.5 s inside the ceiling, and 7.5 s above the worst sample this tree gives.
-#: Those four samples are the previous bake and a shorter step list.  Re-measured on this
-#: build as two separate four tier desktop sittings of the current asset set, one run per
-#: asset, ``py -X utf8 tools/visual_acceptance.py --asset <file> --budget 240 --out
-#: cache/w3_va3/<tier>`` and the same command into ``cache/w3_va4/<tier>``, read out of
-#: ``budget.used_s`` of each manifest (``py -X utf8 cache/w3_table.py cache/w3_va4``): 58.45 /
-#: 53.68 / 55.54 / 50.31 s in the first set and 47.12 / 46.97 / 46.22 / 45.16 s in the second.
-#: The spread of the same eight runs is 13.3 s, so the honest statement is that this tool runs
-#: 45-58 s on this machine: the default is inside that band, not above it, and a sitting that
-#: measures the run rather than being measured by it wants ``--budget``.  That is a ruling
-#: question about 10.55, not a number to edit here.  What moved the cost is the wide frame: its
-#: bounded draw set catches up in 0.51-2.46 s, where the unbounded request this replaced stalled
-#: 75.25 s on tier A (``cache/w3_va/A/visual_acceptance.json``, the same command without
-#: ``--budget 240``).
+#: Those four samples are the previous bake and a shorter step list.  Re-measured as four
+#: independent four tier desktop sittings of the current asset set, one run per asset,
+#: ``py -X utf8 tools/visual_acceptance.py --asset <file> --budget 240 --out <dir>``, read out of
+#: ``budget.used_s`` of each manifest (``py -X utf8 cache/w3_table.py <dir>``).  On this branch
+#: before the merge (``cache/w3_va3``, ``cache/w3_va4``): 58.45 / 53.68 / 55.54 / 50.31 s and
+#: 47.12 / 46.97 / 46.22 / 45.16 s.  After main at 93b3663 merged (``cache/w3_va6``,
+#: ``cache/w3_va7``): 60.60 / 63.51 / 61.93 / 61.54 s and 66.07 / 59.38 / 63.01 / 61.16 s.  On the
+#: merged tree the tool therefore runs 59-66 s and the default sits 4-11 s *under* every tier, so a
+#: sitting that means to measure the product has to be started with ``--budget``, and one left on
+#: the default can end in ``EXIT_BUDGET`` for a reason that is not the product.  That is a ruling
+#: question about 10.55 and the 60 s envelope quoted above, not a number to edit here.  What moved
+#: the cost is the wide frame both times: its bounded draw set catches up in 0.51-2.46 s before the
+#: merge and 0.93-2.88 s after it
+#: (``full_frame.compute_probe.wide_frame.catch_up.catch_up_ms``), where the unbounded request this
+#: replaced stalled 75.25 s on tier A (``cache/w3_va/A/visual_acceptance.json``, the same command
+#: without ``--budget 240``).
 DEFAULT_BUDGET_S = 55.0
 #: No single wait may eat more than this, however much budget is left.
 STEP_CAP_S = 12.0
@@ -182,23 +185,33 @@ STEP_CAP_S = 12.0
 LOAD_WAIT_MS = 8000.0
 #: The idle-stop evidence: two samples this far apart with nothing touched between them.
 IDLE_SAMPLE_MS = 450.0
-#: What a frame costs on this build, measured rather than remembered, over the two desktop
-#: sittings named under :data:`DEFAULT_BUDGET_S`.  A steady frame of the roots-only set is
-#: 0.307-0.491 ms (``full_frame.draw_table.renderer_last_frame_ms``) and the HUD prints
-#: 0.83-1.24 ms for it; the compute frame of the 96 node wide set is 3.608-8.621 ms
-#: (``full_frame.compute_probe.wide_frame.draw_table.renderer_last_frame_ms``); and the first
-#: frame a session presents -- device and pipeline init inside it -- runs 81.07-87.39 ms, which
-#: is the number a wait on a state change actually has to survive.  That last one is read out of
-#: ``pixel_baseline.shots[].masked.text``, the HUD line the compare itself sets aside, and it is
-#: not universal: the tier A run of the second sitting printed 1.39 ms there, because its device
-#: was already warm by the time the empty viewport was photographed.  1.5 s is therefore about
-#: seventeen cold frames or three hundred warm ones; the "three frames" this note counted from
-#: "about 25 ms" described no frame this build produces.
+#: What a frame costs on this build, measured rather than remembered, over the four desktop
+#: sittings named under :data:`DEFAULT_BUDGET_S`.  Before the merge (``cache/w3_va4``) a steady
+#: frame of the roots-only set was 0.307-0.364 ms (``full_frame.draw_table.renderer_last_frame_ms``)
+#: with the HUD printing 0.924-0.998 ms (``full_frame.frame_time.median_ms`` of six samples), and the
+#: compute frame of the 96 node wide set 3.608-4.243 ms.  After it (``cache/w3_va6`` and
+#: ``cache/w3_va7``) the same three read 0.444-0.610 ms, 1.223-1.655 ms and 5.786-13.116 ms, which
+#: is the merged tree's own cost and another reason the budget note above is a ruling question.  The
+#: number a wait on a state change actually has to survive is the first frame a session presents --
+#: device and pipeline init inside it -- and it is bimodal rather than one value: the empty viewport
+#: HUD line reads 81.07-87.39 ms before the merge and 112.99-145.39 ms after it when nothing had
+#: presented yet, and 0.95-1.39 ms on the tiers whose device was already warm by the time that shot
+#: ran.  It is read out of ``pixel_baseline.shots[].masked.text``, the HUD line the compare itself
+#: sets aside.  1.5 s is therefore about ten of the cold frames or two thousand of the warm ones;
+#: the "three frames" this note counted from "about 25 ms" described no frame this build produces.
 FRAME_WAIT_MS = 1500.0
 #: How long a re-grab waits before it photographs, so the pump has had a tick to change something
 #: if it is going to.  The pair is taken with no state touched in between, so this is patience
 #: about a repaint, not about a load: :data:`FRAME_WAIT_MS` is the door for a state change.
 REGRAB_SETTLE_MS = 350.0
+#: How long an opened popup has to stay on screen before this tool believes it.  The number was
+#: the settle every menu grab already paid; what changed is that the menu now has to still be
+#: visible at the end of it.  On the merged tree, tier A, the View menu reached visible on its
+#: first attempt and read hidden 280 ms later (``menus_open`` of ``cache/w3_va6/A``), while File,
+#: Render and Channel held on attempt 1 in the same step of the same run -- a desktop dismissal
+#: that lands in the settle, not a product refusal, and the reason the wait is inside the retry
+#: loop of :meth:`Capture.open_menu` rather than after it.
+MENU_HOLD_MS = 280.0
 #: How many nodes to look at while hunting a multi representation node.
 REP_SCAN_LIMIT = 400
 #: Slack allowed between a popup's top left and the row zone it was opened at.  Qt clamps a
@@ -344,7 +357,15 @@ BASELINE_WITHDRAWN = {
                              "cache/w3_drift_map.py prints the bands).  git log dates the archive to "
                              "0b2dc9c (contract 10.68), and seven commits touched the outliner after "
                              "it, of which 70636a6 and a27be5a are the vocabulary rename HEAD merged "
-                             "at 33abbc1.  Rebuilding archives is out of this round's scope, so the "
+                             "at 33abbc1.  The asset moved under it too, and that is the part a run "
+                             "can prove without a hash: the green sitting the archive was cut from "
+                             "(cache/visual_acceptance/visual_acceptance.json, generated "
+                             "2026-12-12T09:49:22Z, compared 5, failed 0) names "
+                             "Tree_Yoshino_Cherry_01_D.atree at 6 561 763 bytes, while the file on "
+                             "disk is 6 567 570 and every manifest since writes that number into "
+                             "asset.bytes.  An archive of a 6 561 763 byte asset is not a "
+                             "requirement on a 6 567 570 byte one.  Rebuilding archives is out of "
+                             "this round's scope, so the "
                              "shot is still taken, still measured against the archive into "
                              "pixel_baseline.drift_measured, and the picture is gated instead by the "
                              "row proof of step 02 (:meth:`Capture._outline_row_proof`), the bundle "
@@ -3251,16 +3272,20 @@ class Capture:
                       type(view).__name__ if view is not None else "",
                       summary["outline_rows"], summary["bundle_rows"]))
         # ``_bundle_from_rows`` is the fallback that sweeps ``node_info`` one node at a time.
-        # Both paths were re-timed on the current bake, one process, best of three reads each --
-        # ``py -X utf8 cache/w3_sweep_probe.py`` -- and the rows are the container's own counts
-        # (``cache/w3_numbers/constants.json``): the sweep costs 160.81 ms on tier A's 2 361 rows,
-        # 108.83 on B's 1 573, 84.07 on C's 1 235 and 17.58 on D's 291, which is 33 to 47 times the
-        # projection read of the same tree (3.42 / 2.54 / 2.30 / 0.53 ms).  Per row the sweep is
-        # 60-68 us, and that is the cost ruling 10.36 deleted the graph over.  This step's own
-        # single cold read is slower than the warm best-of-three (14.48 / 8.95 / 7.97 / 1.93 ms in
-        # the second sitting, 14.34 / 11.19 / 8.63 / 2.93 ms in the first, ``load.bundle_read_ms``
-        # of ``cache/w3_va4/<tier>/visual_acceptance.json`` and the same key of
-        # ``cache/w3_va3/<tier>/``), so the two are quoted separately rather than merged into one
+        # Both paths were timed in one process, best of three reads each -- ``py -X utf8
+        # cache/w3_sweep_probe.py`` -- with the rows taken from the container's own counts
+        # (``cache/w3_numbers/constants.json``).  Before this branch merged main the sweep cost
+        # 160.81 ms on tier A's 2 361 rows, 108.83 on B's 1 573, 84.07 on C's 1 235 and 17.58 on D's
+        # 291, which was 33 to 47 times the projection read of the same tree (3.42 / 2.54 / 2.30 /
+        # 0.53 ms).  On the merged tree the same probe reads 242.39 / 186.01 / 111.84 / 24.50 ms
+        # against a projection read of 3.96 / 5.23 / 2.34 / 0.48 ms -- 36 to 61 times, and 84-118 us
+        # per row instead of 60-68 (``cache/w3_sweep_probe_merged.txt``).  So the fallback this step
+        # refuses is not getting cheaper, and the ratio ruling 10.36 deleted the graph over is now
+        # about half again worse than the day it was measured here.  This step's own single cold read
+        # is slower still than the warm best-of-three (14.48 / 8.95 / 7.97 / 1.93 ms in the
+        # pre-merge sitting and 30.00 / 11.18 / 10.09 / 2.60 ms in the merged one, tiers A-D,
+        # ``load.bundle_read_ms`` of ``cache/w3_va4/<tier>/visual_acceptance.json`` and the same key
+        # of ``cache/w3_va7/<tier>/``), so the two are quoted separately rather than merged into one
         # number.  The wave 2 note also carried
         # "332 ms once scene building was wrapped around it (phase 15)": that path is not in this
         # build's step list, so the figure is withdrawn here instead of being handed down
@@ -3271,8 +3296,8 @@ class Capture:
                    and not summary["bundle_note"]
                    and summary["bundle_rows"] == summary["outline_rows"],
                    "source %r, note %r: %d rows read in %.2f ms into %d model rows.  The "
-                   "node-by-node sweep this replaces costs 17.6-160.8 ms on the four current "
-                   "assets (60-68 us per row against 0.5-3.4 ms for this read, "
+                   "node-by-node sweep this replaces costs 24.5-242.4 ms on the four current "
+                   "assets (84-118 us per row against 0.5-5.2 ms for this read, "
                    "cache/w3_sweep_probe.py; CONTRACT.md 10.32, 10.36), and falling back to it "
                    "is only acceptable with a note saying so"
                    % (summary["bundle_source"], summary["bundle_note"],
@@ -5410,11 +5435,19 @@ class Capture:
             # one already dismissed by the previous menu's teardown, and the run called that an
             # ungrabbable menu.  Waiting for the state itself costs nothing when it is already true.
             if self.wait_for(lambda: bool(menu.isVisible()), 400.0):
-                break
+                # Appearing is half of it.  The dismissal the previous attempt waited out can also
+                # arrive *after* the visible answer, which is how tier A of the merged tree came to
+                # record View on attempt 1 and then photograph nothing: the state has to survive
+                # :data:`MENU_HOLD_MS`, because that is the interval the record and the grab read it
+                # across.  When it does not survive, the popup is asked again, and the attempt count
+                # says so.
+                self.settle(MENU_HOLD_MS)
+                if bool(menu.isVisible()):
+                    return used
             # Let whatever closed it finish closing before asking the same door again, or the retry
             # is dismissed by the same teardown that dismissed this attempt.
             self.close_menu(menu)
-        self.settle(280.0)
+        self.settle(MENU_HOLD_MS)
         return used
 
     def close_menu(self, menu) -> None:
