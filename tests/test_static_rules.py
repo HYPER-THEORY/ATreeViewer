@@ -42,6 +42,7 @@ reply line depends on.
 from __future__ import annotations
 
 import ast
+import itertools
 import os
 import re
 import sys
@@ -446,6 +447,34 @@ def _frame_universe():
     return literals, families, _string_constants(TOOL)
 
 
+def _covering_families(frame, families):
+    # type: (str, set) -> list
+    """Every family whose stem prefixes ``frame``, the strongest witness first.
+
+    One family is degenerate by construction: ``visual_acceptance.py:1552`` builds a shot id
+    from a variable alone (``"%s_regrab"``), so its stem is the empty string and it prefixes
+    every frame name in the tree. Ranking it last is what makes it usable at all, because a
+    witness that covers everything testifies to nothing. Longest real stem first, so a narrow
+    family cannot be masked by a broad one that also happens to prefix the frame.
+
+    The order is total, which is the property the matrix test depends on: before this helper
+    existed the candidates came out of a set in hash-seed order, so the same unchanged tree
+    passed or failed depending on the interpreter's seed. Two distinct prefixes of one string
+    have different lengths, so the real families can never tie, and the set holds one copy of
+    the stemless entry. The name text is in the key anyway, so a future grammar that breaks
+    the prefix argument still gets one answer. The case that names this helper in
+    ``RequirementMatrixTest`` below pins all of it.
+    """
+    matched = [family for family in families if frame.startswith(family[:-1])]
+    return sorted(matched, key=lambda family: (len(family) == 1, -len(family), family))
+
+
+def _witnessing_families(frame, families):
+    # type: (str, set) -> list
+    """``_covering_families`` without the stemless family, which cannot witness a citation."""
+    return [family for family in _covering_families(frame, families) if len(family) > 1]
+
+
 def _short_id(test_id: str) -> str:
     """Keep the module on a cross file citation, drop it on a local one."""
     parts = test_id.split(".")
@@ -751,37 +780,85 @@ class RequirementMatrixTest(unittest.TestCase):
                         "row %s cites the family %s, which the tool does not build" % (requirement, frame),
                     )
                     continue
-                known = frame in self.literal_frames or any(frame == family[:-1] or frame.startswith(family[:-1]) for family in self.frame_families)
+                matched = _witnessing_families(frame, self.frame_families)
+                known = frame in self.literal_frames or bool(matched)
                 self.assertTrue(
                     known,
                     "row %s cites %s, which tools/visual_acceptance.py never writes (literals: %s)"
                     % (requirement, frame, ", ".join(sorted(self.literal_frames)[:3])),
                 )
-                matched = [family for family in self.frame_families if frame.startswith(family[:-1])]
                 if matched and frame not in self.literal_frames:
-                    # A family whose stem is empty comes from a shot whose id is built
-                    # entirely from a variable (visual_acceptance.py:1552, "%s_regrab"), so it
-                    # starts every frame and carries no stem to test. Ranking longest stem
-                    # first makes the choice deterministic: iterating the set itself let the
-                    # hash seed pick the degenerate family, and the same assertion then passed
-                    # or failed between runs of an unchanged tree.
-                    matched.sort(key=lambda family: (len(family) == 1, -len(family)))
+                    # The strongest witness is the one that has to explain the citation. The
+                    # stemless family -- a shot id built entirely from a variable
+                    # (visual_acceptance.py:1552, "%s_regrab") -- prefixes every frame and is
+                    # dropped by the helper for exactly that reason; before it was dropped, an
+                    # unknown frame still counted as known here, and before the ranking was a
+                    # total order the set's hash-seed order decided which family answered, so
+                    # this assertion passed at one seed and failed at the next on an unchanged
+                    # tree. The case below pins the ranking itself.
                     stem = matched[0][:-1]
-                    self.assertTrue(
-                        frame.startswith(stem),
-                        "row %s cites %s, which no frame family stem covers" % (requirement, frame),
-                    )
-                    self.assertTrue(
-                        stem or len(matched) > 1,
-                        "row %s cites %s only through a stemless family, which states nothing"
-                        % (requirement, frame),
-                    )
                     suffix = frame[len(stem) :]
                     self.assertTrue(
                         suffix in self.tool_strings or suffix in protocol.CHANNELS or suffix in protocol.LAYOUTS,
                         "row %s cites %s, whose family suffix %r the tool never offers"
                         % (requirement, frame, suffix),
                     )
+
+    def test_the_family_that_covers_a_cited_frame_does_not_depend_on_order(self):
+        """The determinism guarantee the citation gate needs to be worth anything.
+
+        Three separate things, because the defect this round fixed was silent:
+
+        * the ranking is a function of the candidate set, not of the order it was traversed
+          in, so no hash seed can move the answer,
+        * the stemless family never wins where a real stem covers the frame, which is the half
+          that made the old ``known`` test vacuous: an empty stem prefixes everything, so a
+          frame the tool never wrote still looked known,
+        * a frame nothing real covers has no witness at all, so the row is reported instead of
+          passing.
+        """
+        frames = sorted(
+            {frame for group in REQUIREMENT_FRAMES.values() for frame in group if frame != "gap"})
+        self.assertTrue(frames, "no cited frame left to rank against")
+        tied = []
+        for frame in frames:
+            candidates = _covering_families(frame, self.frame_families)
+            if len(candidates) < 2:
+                continue
+            tied.append(frame)
+            for order in itertools.permutations(candidates):
+                self.assertEqual(
+                    candidates[0],
+                    _covering_families(frame, set(order))[0],
+                    "the covering family for %r moved with traversal order" % frame,
+                )
+        print("cited frames with more than one covering family: %d of %d (%s)"
+              % (len(tied), len(frames), ", ".join(tied[:3]) or "none"))
+
+        stemless = {"*", "aa_*", "ab_*"}
+        self.assertEqual(_covering_families("aa_regrab", stemless), ["aa_*", "*"],
+                         "the degenerate family outranked the real stem that names the frame")
+        self.assertEqual(_covering_families("aa_aa_regrab", {"*", "aa_*", "aa_aa_*"}),
+                         ["aa_aa_*", "aa_*", "*"],
+                         "a family is not ranked by the length of its stem, longest first")
+
+        self.assertEqual(_witnessing_families("aa_regrab", stemless), ["aa_*"],
+                         "the stemless family still counted as a witness, so a citation to a "
+                         "frame the tool never writes looks covered")
+        self.assertEqual(_witnessing_families("no_family_starts_this", stemless), [],
+                         "an uncovered frame found a witness anyway")
+        # the reason the ranking is total: a family is a stem plus one star, so the families
+        # that cover one frame are distinct prefixes of it and distinct prefixes have distinct
+        # lengths. If that grammar ever changes, this is the assertion that says so.
+        for frame in frames:
+            candidates = _covering_families(frame, self.frame_families)
+            lengths = [len(family) for family in candidates]
+            self.assertEqual(len(lengths), len(set(lengths)),
+                             "two families covering %r are equally strong witnesses: %s"
+                             % (frame, candidates))
+        narrow = {"*", "a*", "ab*"}
+        self.assertEqual(_covering_families("abc", narrow)[:1], ["ab*"],
+                         "a broad family masked the narrow one that names the frame")
 
     def test_no_gap_row_disowns_a_frame_the_tool_actually_writes(self):
         """The debug row is frameless because the tool never toggles an overlay.
