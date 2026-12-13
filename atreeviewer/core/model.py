@@ -84,6 +84,17 @@ def _voxel_end_by_error(rep_ids, least):
     the smallest error, otherwise the greatest. A comparison is strict in both
     directions, so the *first* member of a tie group is kept, and the callers hand
     in the list in stored order, where the first member is the smallest LOD number.
+
+    That is the ruling, and it is one rule for both ends rather than one per end: an
+    equal-error ladder answers the *same* entry whether it is asked for its coarsest or its
+    finest level. Reading the last entry on the way down (which is what naming the finest
+    "the last of the list" would do) would answer a different representation on a tied
+    ladder, and a tied ladder is ordinary data, not a corner: 94 of tier A's 1181
+    multi-level nodes and 1 of tier B's 787 repeat their coarsest error, always as the tail
+    of the ladder, while no tier repeats its finest error (``docs/FORMAT.md`` 8.1 for the
+    stored order, ``docs/order_impact.md`` 50 for the measured keys ``ties_coarse_end`` and
+    ``ties_fine_end``).  One rule therefore costs nothing at the fine end and is the only
+    answer at the coarse one.
     """
     picked = None  # type: Optional[RepresentationId]
     for position, rep in enumerate(rep_ids):
@@ -115,8 +126,13 @@ def finest_voxel(rep_ids):
 
     On a tie at either end the member with the smallest LOD number wins, i.e. the
     earliest stored entry of the tie group, because that is the entry the container
-    lists first. The tie is real, not hypothetical: 416 of the 1181 multi level nodes
-    of asset A repeat their coarsest ``lod_error`` (``docs/FORMAT.md`` 8.1).
+    lists first; the two ends share the rule, so a ladder whose voxel errors are all
+    equal has one answer, not two. The tie is real, not hypothetical: 94 of the 1181
+    multi level nodes of tier A and 1 of the 787 of tier B repeat their coarsest
+    ``lod_error`` (``docs/FORMAT.md`` 8.1, and the fixture's own tie control
+    ``tests/fixtures/synth_assets.py:write_tie_asset``, which is also written with the
+    tied pair listed the other way round to prove the answer comes from the stored order
+    and not from ranking representation indices).
 
     The argument is a representation list in the order
     :meth:`HierarchyIndex.rep_ids` returns it, which is the container's order, and every
@@ -1130,10 +1146,11 @@ class HierarchyProjection(object):
         stored list means anything. The scan walks the span in stored order and compares
         strictly on both sides, which makes the *earliest* member of a tie group win,
         the same tie-break :func:`finest_voxel` and :func:`coarsest_voxel` apply to a
-        representation list: the smallest LOD number. The two are then provably the same
-        entry for every node, including a ladder whose coarsest value repeats, which is
-        416 of the 1181 multi level nodes of asset A. The scan runs once per LOD level
-        (13 on tier A), never once per node.
+        representation list: the smallest LOD number, one rule for both ends. The two are
+        then provably the same entry for every node, including a ladder whose coarsest
+        value repeats, which is 94 of the 1181 multi level nodes of tier A and 1 of the
+        787 of tier B (measured on the shipped bytes; tier C and tier D have none). The
+        scan runs once per LOD level (13 on tier A), never once per node.
         """
         coarse = np.full(count, K_INVALID_INDEX, dtype=np.uint32)
         fine = np.full(count, K_INVALID_INDEX, dtype=np.uint32)
