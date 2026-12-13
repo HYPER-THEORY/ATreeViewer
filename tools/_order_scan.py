@@ -157,12 +157,19 @@ def scan(path: Path, show: int, layout: str = "v4"):
     clusters = np.frombuffer(arrays["clusters"], dtype=CLUSTER_DTYPE)
     vci = np.frombuffer(arrays["voxel_cluster_indices"], dtype="<u4")
     print("=" * 78)
+    # Reviewer1 R7: this probe keeps the builder's pre-rename column names in its own
+    # dtype and array tables, on purpose, so the same code can read an archived v3 asset
+    # and show that the stored direction flipped. Everything it *prints* now uses the
+    # live viewer names, so a pasted line cannot be mistaken for current vocabulary:
+    # ``representations`` and ``voxel_representation_indices`` (NAMING A01/A02), with the
+    # offsets and element sizes being the v4 ones.
+    print("  NOTE printed names are v4; the probe's own tables keep the builder spelling")
     print("%s  [%s] format_version=%d flags=0x%x"
           % (info["name"], info["layout"], info["format_version"], info["flags"]))
     print("  payload_size header=%d  computed=%d  actual=%d  %s"
           % (info["payload_size"], info["expected"], payload_len(info),
              "OK" if info["payload_size"] == info["expected"] else "MISMATCH"))
-    print("  nodes=%d clusters=%d voxel_cluster_indices=%d"
+    print("  nodes=%d representations=%d voxel_representation_indices=%d"
           % (nodes.size, clusters.size, vci.size))
 
     leaf = (nodes["child0"] == 0xFFFFFFFF)
@@ -181,7 +188,7 @@ def scan(path: Path, show: int, layout: str = "v4"):
             continue
         offset = int(nodes["voxel_index_offset"][node])
         if offset + count > vci.size:
-            errors.append("node %d range [%d, %d) outside voxel_cluster_indices (%d)"
+            errors.append("node %d range [%d, %d) outside voxel_representation_indices (%d)"
                           % (node, offset, offset + count, vci.size))
             continue
         ids = vci[offset:offset + count]
@@ -212,7 +219,7 @@ def scan(path: Path, show: int, layout: str = "v4"):
     if errors:
         print("  RANGE ERRORS: %d, first: %s" % (len(errors), errors[0]))
     for node, count, ids, seq, kind in first_examples:
-        print("  node %d (%s, %d levels, clusters %s):" % (node, kind, count, ids))
+        print("  node %d (%s, %d levels, representation ids %s):" % (node, kind, count, ids))
         print("      lod_error by stored position: %s"
               % ", ".join("%.6f" % v for v in seq))
     # The node's own lod_error field is documented as "error of the node's

@@ -122,7 +122,14 @@ def scan(path: Path) -> None:
 
     voxel_rows = int(np.count_nonzero((clusters["flags"] & FLAG_VOXEL) != 0))
     print("=" * 78)
-    print("%s  fmt=%d  nodes=%d  clusters=%d  vci=%d"
+    # Reviewer1 R7, same note as tools/_order_scan.py: this probe keeps the builder's
+    # pre-rename column names in its own dtype and array tables on purpose, so the same
+    # code can read an archived v3 asset too. Everything it *prints* now uses the live
+    # viewer names, so a pasted line cannot be mistaken for current vocabulary:
+    # ``representations`` and ``voxel_representation_indices`` (NAMING A01/A02), with the
+    # offsets and element sizes being the v4 ones.
+    print("  NOTE printed names are v4; the probe's own tables keep the builder spelling")
+    print("%s  fmt=%d  nodes=%d  representations=%d  voxel_representation_indices=%d"
           % (info["name"], info["format_version"], nodes.size, clusters.size, vci.size))
     print("  mip_level stated : max %d, distinct %d, value counts %s"
           % (int(stated.max()), len(set(stated.tolist())),

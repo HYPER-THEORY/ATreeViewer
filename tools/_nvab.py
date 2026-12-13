@@ -5,6 +5,11 @@
 Not a gate; a measurement. Prints the mean foreground RGB of every
 representation of one node for vertex_normal and world_normal, and the angle
 between the mesh answer and each voxel answer.
+
+Round 3 repair (reviewer1 R3): the rows this probe prints come from
+:meth:`HeadlessController.representations`, whose key is ``representation_index``
+since the rename. Reading the retired key raised ``KeyError`` and the file measured
+nothing, so it is listed with the current spelling here as well.
 """
 
 from __future__ import annotations
@@ -182,8 +187,8 @@ def main() -> int:
     reps = c.representations(node)
     print("asset", os.path.basename(asset), "node", node)
     for r in reps:
-        print("  idx=%d %-6s cluster=%-5s space=%-9s lod=%s" % (
-            r["index"], r["kind"], r["cluster"], r["space"], r["lod_error"]))
+        print("  idx=%d %-6s rep=%-5s space=%-9s lod=%s" % (
+            r["index"], r["kind"], r["representation_index"], r["space"], r["lod_error"]))
     mesh = [r for r in reps if r["kind"] == "mesh"]
     if not mesh:
         print("no mesh representation on this node")
@@ -196,7 +201,7 @@ def main() -> int:
                 row.get("normal_strength")))
     except Exception as exc:
         print("  materials unavailable:", exc)
-    bounds = res.assembly_bounds(node, int(mesh[0]["cluster"]))
+    bounds = res.assembly_bounds(node, int(mesh[0]["representation_index"]))
     lo = np.asarray(bounds[0], np.float64)
     hi = np.asarray(bounds[1], np.float64)
     zoom = float(os.environ.get("NVAB_ZOOM", "1.0"))
