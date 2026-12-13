@@ -2,16 +2,17 @@
 
     python tools/_nvdata.py [asset] [node]
 
-CPU only, no device. For every voxel of every voxel level of a node it finds the
-nearest mesh vertex of the same node's mesh representation and reports how the two
-directions agree -- raw, as an unsigned axis, and after the viewer's turn toward
-the eye.
+CPU only, no device. For every voxel of every voxel representation of a node it
+finds the nearest mesh vertex of the same node's mesh representation and reports
+how the two directions agree -- raw, as an unsigned axis, and after the viewer's
+turn toward the eye.
 
 Round 3 repair (reviewer1 R3): this probe reads the *current* v4 API, not a retired
 layout, so the rename pass had to move its attribute reads with the dataclass. The
-field is ``RepresentationId.representation_index``; leaving the old ``.cluster`` here
-made the file raise ``AttributeError`` instead of measuring anything, which is how a
+field is ``RepresentationId.representation_index``; leaving the old name here made
+the file raise ``AttributeError`` instead of measuring anything, which is how a
 wrong conclusion gets recorded as a number.
+
 """
 
 from __future__ import annotations
@@ -68,6 +69,9 @@ def main() -> int:
     reps = res.representations(node)
     mesh = [r for r in reps if r.kind == "mesh"][0]
     voxels = [r for r in reps if r.kind == "voxel"]
+    # A representation is named by its table row (model.py RepresentationId), and
+    # ``AtreeResource.geometry`` takes exactly that row (resource.py:495), so every
+    # read below goes through ``representation_index``.
     print("asset", os.path.basename(asset), "node", node,
           "mesh representation", mesh.representation_index)
     mgeo = res.geometry(int(mesh.representation_index))
@@ -100,13 +104,13 @@ def main() -> int:
                 report("dot where aniso<=0.5", pair[~strong])
     asset_bytes = []
     wanted = {int(r.representation_index) for r in reps if r.kind == "voxel"}
-    for rep_index in wanted:
+    for rep_index in sorted(wanted):
         colors = res.geometry(rep_index).colors
         if colors is not None:
             asset_bytes.append(np.asarray(colors, np.float32)[:, 3])
     if asset_bytes:
         allb = np.concatenate(asset_bytes)
-        print("  every voxel of this node's voxel levels: n=%d mean=%.3f" % (
+        print("  every voxel of this node's voxel representations: n=%d mean=%.3f" % (
             allb.size, float(allb.mean())))
         for cut in (0.10, 0.25, 0.50, 0.75, 0.85):
             print("   below %.2f %.3f   above %.2f %.3f" % (
