@@ -3,8 +3,8 @@
 The resource owns the uncompressed payload buffer and exposes every array as a
 numpy view over it, so loading costs one lz4 decompression and no per element
 work. Geometry decoding is deferred to :meth:`AtreeResource.geometry`, which
-caches one :class:`Geometry` per cluster; clusters are shared between sibling
-nodes of the same part, so the cache is what keeps repeated selection cheap.
+caches one :class:`Geometry` per cluster; a cluster is shared by every leaf that
+references it, so the cache is what keeps repeated selection cheap.
 """
 
 from __future__ import annotations
@@ -34,6 +34,8 @@ from .model import (
     HierarchyIndex,
     HierarchyProjection,
     RepresentationId,
+    coarsest_voxel,
+    finest_voxel,
     identity_matrix,
     instance_matrix,
     is_invalid,
@@ -170,11 +172,6 @@ class AtreeResource(object):
     def container_version(self):
         # type: () -> int
         return int(self._header.container_version)
-
-    @property
-    def builder_version(self):
-        # type: () -> str
-        return self._header.builder_version
 
     @property
     def flags(self):
@@ -335,17 +332,37 @@ class AtreeResource(object):
         a branch is only ever approximated by proxies; a leaf that owns a mesh
         gets the mesh, because the mesh is exact; any other node gets its finest
         voxel level. ``None`` only when the node carries no geometry at all.
+
+        The shipped version 4 assets give every internal node exactly one voxel level,
+        so a branch's coarsest answer is its only level there. No branch of this method
+        depends on that: the rule is stated by value, so an internal node that carries a
+        ladder -- which one generation of the builder did produce, see
+        ``docs/order_impact.md`` 7 -- gets the coarsest member of it, and the root is not
+        special in either direction.
+
+        The ends are named by ``lod_error`` through :func:`~atreeviewer.core.model.finest_voxel`
+        and :func:`~atreeviewer.core.model.coarsest_voxel`, never by a list position.
+        Version 4 stores a span fine to coarse and appends the mesh last, so the first
+        entry is the coarsest answer only by accident and the last entry is the mesh;
+        reading an end of the list is the failure the two helpers exist to make
+        impossible, and it is why the batch twin
+        :meth:`HierarchyProjection._build_representatives` scans the same values with the
+        same tie-break instead of indexing either end.
         """
         index = self._check_node(node)
         reps = self.hierarchy.representations(index)
         if not reps:
             return None
         if not bool(self.hierarchy.leaf_mask[index]):
-            return reps[0]
+            coarse = coarsest_voxel(reps)
+            if coarse is not None:
+                return coarse
+            # An internal node that carries no voxel level has nothing to approximate
+            # with, so it falls through to the mesh branch instead of inventing an end.
         for rep in reps:
             if rep.kind == KIND_MESH:
                 return rep
-        return reps[-1]
+        return finest_voxel(reps)
 
     def _check_cluster(self, cluster):
         # type: (int) -> int
@@ -368,15 +385,50 @@ class AtreeResource(object):
         """``"part"`` or ``"assembly"``; see ``docs/FORMAT.md`` for the rule."""
         return self.hierarchy.space_name(self._check_cluster(cluster))
 
-    def instance_of_cluster(self, cluster):
+    def representation_nodes(self, cluster):
+        # type: (int) -> List[int]
+        """Every node that references this representation, ascending node id.
+
+        A mesh representation and a leaf's voxel representations are shared by every
+        leaf that draws that source surface, so this list normally has one entry per
+        instance of it. An internal node's own voxel proxy is referenced once. Empty
+        when the tree never reaches the row, which is a file the reader still loads but
+        reports through :meth:`representation_owner_node` as ``None``.
+
+        This is the only ownership evidence version 4 leaves. ``PackedInstance`` no
+        longer stores a part id, so "which source mesh is this?" is answered by the node
+        records, and nothing else: neither the run structure of the cluster table nor
+        the array order separates a part's levels from the neighbouring BVH proxies
+        (asset C's last voxel run is 626 wide for exactly that reason).
+        """
+        return self.hierarchy.representation_nodes(self._check_cluster(cluster))
+
+    def representation_owner_node(self, cluster):
         # type: (int) -> Optional[int]
-        owner = int(self.hierarchy.mesh_owner_instance[self._check_cluster(cluster)])
+        """``min(representation_nodes(cluster))``, ``None`` when the row is unreferenced.
+
+        Lowest, not first seen, so the answer is stable across loads and across a
+        reordered payload. This is what the retired ``part_of_mesh_cluster`` caller
+        actually wanted: one stable node id for a representation shared by several
+        leaves.
+        """
+        owner = int(self.hierarchy.representation_owner_node[self._check_cluster(cluster)])
         return None if owner < 0 else owner
 
-    def part_of_mesh_cluster(self, cluster):
+    def representation_owner_instance(self, cluster):
         # type: (int) -> Optional[int]
-        part = int(self.hierarchy.mesh_owner_part[self._check_cluster(cluster)])
-        return None if part < 0 else part
+        """The instance row of :meth:`representation_owner_node`, ``None`` without one.
+
+        ``instance_of_cluster`` filled this for mesh representations only, because the
+        instance was reached through the retired part column of the instance record.
+        Here the owner is a node
+        in every case, so the answer is uniform: an internal node's voxel proxy has no
+        instance and returns ``None``, which is the correct statement about an assembly
+        space proxy rather than a gap, and a leaf's voxel row now answers with that leaf's
+        instance where the old method said ``None``.
+        """
+        owner = int(self.hierarchy.representation_owner_instance[self._check_cluster(cluster)])
+        return None if owner < 0 else owner
 
     def is_voxel_cluster(self, cluster):
         # type: (int) -> bool
@@ -744,7 +796,18 @@ class AtreeResource(object):
     # ------------------------------------------------------------------
     def summary(self):
         # type: () -> Dict[str, object]
-        """JSON friendly description of the file, used by the CLI ``info``."""
+        """JSON friendly description of the file, used by the CLI ``info``.
+
+        Two keys the version 3 reader carried are deleted rather than re-expressed.
+        ``builder_version`` had no v4 source at all: the 168 byte header dropped the
+        build string, nothing in the builder writes or reads one, and the slot it used
+        to hold now carries ``num_rays``, so the only way to answer it would be to print
+        a number as a version stamp. ``parts`` named a column of ``PackedInstance`` that
+        version 4 removed; a caller that wants "how many distinct source surfaces does
+        this asset instance" reads ``mesh_clusters``, which the mesh/voxel split already
+        computes, and a caller that wants which nodes reach one row reads
+        :meth:`representation_nodes`.
+        """
         voxels = (
             int(self.clusters["num_voxels"].astype(np.int64).sum())
             if self.cluster_count()
@@ -757,7 +820,6 @@ class AtreeResource(object):
             "path": self.path,
             "container_version": self.container_version,
             "format_version": self.format_version,
-            "builder_version": self.builder_version,
             "flags": self.flags,
             "compressed": self.compressed,
             "payload_size": self.payload_size,
@@ -783,7 +845,6 @@ class AtreeResource(object):
             "triangles": tris,
             "voxels": voxels,
             "bricks": int(self.bricks.shape[0]),
-            "parts": self._part_ids(),
         }
 
     def node_summary(self, node):
@@ -792,28 +853,35 @@ class AtreeResource(object):
 
         The key names are viewer contract and never change. ``representations``
         is the number of drawable representations of the node (their pickable
-        labels, coarse to fine with the mesh last, under
+        labels, in the order the container stores the node's voxel span -- LOD 0
+        is the finest level -- with the mesh last, under
         ``representation_labels``), and ``default_representation`` is the plain
         dict form of :meth:`default_representation`, ``None`` for a node without
-        geometry. ``child0``, ``child1``, ``instance``, ``part`` and
-        ``mesh_cluster`` are ``None`` when the container marks them absent.
+        geometry. ``child0``, ``child1``, ``instance`` and ``mesh_cluster`` are
+        ``None`` when the container marks them absent. ``part`` is deleted, not
+        re-expressed: version 4 removed the instance column that carried it, and
+        the node-derived replacement is :meth:`representation_owner_node`.
+
+        ``lod_error`` and ``parent_lod_error`` stay two keys with two meanings: the first
+        is the error of this node's **coarsest** representation, the second is the
+        **finest** error of its parent's representations (``1e10`` at the root). On the
+        shipped version 4 assets a child's ``parent_lod_error`` equals its parent's
+        ``lod_error`` on all 2360 / 1572 / 1234 / 290 links, because every internal node
+        carries exactly one voxel level there, so the finest and the coarsest of that
+        ladder are the same row. That is a property of this build of the baker, not a
+        definition: neither key is derived from the other and neither is an alias for it.
         """
         index = self._check_node(node)
         rec = self.nodes[index]
         voxels = self.hierarchy.node_voxel_clusters(index)
         reps = self.hierarchy.representations(index)
         default = self.default_representation(index)
-        instance = self.node_instance(index)
-        part = None
-        if instance is not None:
-            part = int(self.instances["part_index"][instance])
         return {
             "node": index,
             "leaf": bool(self.hierarchy.leaf_mask[index]),
             "child0": _optional_index(rec["child0"]),
             "child1": _optional_index(rec["child1"]),
-            "instance": instance,
-            "part": part,
+            "instance": self.node_instance(index),
             "mesh_cluster": self.node_mesh_cluster(index),
             "voxel_clusters": voxels,
             "voxel_levels": len(voxels),
@@ -853,6 +921,13 @@ class AtreeResource(object):
         ``material_ranges`` entries of the cluster and can exceed ``len(materials)``
         when one material is assigned in several runs; ``materials`` stays the
         deduplicated id list the material editor needs.
+
+        ``owner_node`` and ``owner_instance`` are read from the node table, through
+        :meth:`representation_owner_node` and :meth:`representation_owner_instance`, so
+        they answer for a voxel row exactly as they answer for a mesh row: the lowest
+        numbered node that references it, and that node's instance when it has one. An
+        internal node's proxy therefore reports its own node id and no instance, and a
+        row the tree never reaches reports ``None`` for both.
         """
         if isinstance(rep, RepresentationId):
             cluster = int(rep.cluster)
@@ -867,8 +942,8 @@ class AtreeResource(object):
         voxel = bool(self.hierarchy.cluster_is_voxel[cluster])
         ranges = self._material_ranges_of(cluster)
         materials = sorted(set(int(row["material_index"]) for row in ranges))
-        owner = int(self.hierarchy.cluster_owner_nodes[cluster])
-        instance = int(self.hierarchy.mesh_owner_instance[cluster])
+        owner = int(self.hierarchy.representation_owner_node[cluster])
+        instance = int(self.hierarchy.representation_owner_instance[cluster])
         info = self.decode_info(cluster)
         uv_sets = max(0, min(int(DECODE_UV_SETS), self.num_tex_coords))
         triangles = int(rec["num_tris"])
@@ -903,12 +978,6 @@ class AtreeResource(object):
             "uv_scale": [[float(v) for v in info["uv_scale"][i]] for i in range(uv_sets)],
             "uv_bias": [[float(v) for v in info["uv_bias"][i]] for i in range(uv_sets)],
         }
-
-    def _part_ids(self):
-        # type: () -> List[int]
-        if self.instances.shape[0] == 0:
-            return []
-        return sorted(set(int(p) for p in self.instances["part_index"]))
 
     def to_json(self, indent=None):
         # type: (Optional[int]) -> str
