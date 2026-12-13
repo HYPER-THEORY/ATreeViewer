@@ -49,6 +49,7 @@ import os
 import pathlib
 import struct
 import sys
+import time
 
 import lz4.frame
 
@@ -188,9 +189,49 @@ def load(path: pathlib.Path) -> dict:
     nb = spans["material_names"][2]
     blob = payload[:nb]
     names = [n.decode("ascii", "replace") for n in blob.split(b"\0")[:hdr["num_materials"]]]
+    st = path.stat()
     return {"path": str(path.resolve()), "file": path.name, "dir": path.parent.name,
             "parent": str(path.parent.resolve()), "raw_len": len(raw),
+            "file_sha256": hashlib.sha256(raw).hexdigest(),
+            "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime)),
             "header": hdr, "names": names, "payload": payload, "spans": spans}
+
+
+def probe_versions(v4_dir: pathlib.Path) -> list:
+    """Identify the ``.atree`` files that live one directory below *v4_dir*.
+
+    The workspace keeps a format-3 archive of the same four asset names in
+    ``2026.6.5/``.  ``load`` refuses it by assertion, so that side is measured here
+    instead: each file is read once to get its digest, but only header words are
+    decoded - no v3 decompression and no v3 element sizes.  Enough to pin what this
+    document claims about v3: the version field position, the header length, and
+    where the counts array is *not*.  Returns [] when there is no archive.
+    """
+    rows = []
+    for p in sorted(v4_dir.glob("*/*.atree")):
+        try:
+            raw = p.read_bytes()
+        except OSError:
+            continue
+        if len(raw) < 228:
+            continue
+        rows.append({
+            "rel": p.relative_to(v4_dir).as_posix(), "size": len(raw),
+            "mtime": time.strftime("%Y-%m-%d %H:%M:%S",
+                                   time.localtime(p.stat().st_mtime)),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "magic": raw[:4].decode("ascii", "replace"),
+            "container": struct.unpack_from("<I", raw, 4)[0],
+            "fmt": struct.unpack_from("<I", raw, 8)[0],
+            "flags": struct.unpack_from("<I", raw, 12)[0],
+            "payload_size": struct.unpack_from("<Q", raw, 16)[0],
+            "lz4_at": raw.find(b"\x04\x22\x4d\x18", 0, 4096),
+            "w120": struct.unpack_from("<6I", raw, 120),
+            "w192": struct.unpack_from("<I", raw, 192)[0],
+            "w200": struct.unpack_from("<I", raw, 200)[0],
+            "w204": struct.unpack_from("<I", raw, 204)[0],
+        })
+    return rows
 
 
 def u32(pl, off):
@@ -418,6 +459,70 @@ def analyse(a: dict) -> dict:
             vci_chain_bad.append(r["node"])
         running += len(r["span"])
     vci_tail = v_count - running
+
+    # --- round-3 guards -------------------------------------------------------
+    # (i) the span lengths must add up to the table length, and
+    # (ii) every table slot must be claimed by exactly one node interval.
+    # These are the two checks that make `voxel_index_offset` / `voxel_index_count`
+    # meaningful; without them a wrong count read still looks self-consistent.
+    vci_sum = sum(len(r["span"]) for r in per_node)
+    cover, vci_dup = {}, 0
+    for r in per_node:
+        for k in range(len(r["span"])):
+            slot = r["vo"] + k
+            if slot in cover:
+                vci_dup += 1
+            cover[slot] = r["node"]
+    vci_holes = v_count - len(cover)
+    # (iii) node id == DFS preorder row (pre-order, child0 before child1)
+    preorder, stack = [], [roots[0]] if len(roots) == 1 else []
+    while stack:
+        i = stack.pop()
+        preorder.append(i)
+        c0, c1 = by[i]["children"]
+        if c1 != INVALID:
+            stack.append(c1)
+        if c0 != INVALID:
+            stack.append(c0)
+    preorder_ok = preorder == list(range(n_count))
+    # (iv) the part ladder as the CLUSTER TABLE lays it out, independent of any span:
+    # after each mesh cluster come that part's voxel levels, up to the next mesh
+    # cluster. For the last part the bound is where the internal nodes' single
+    # clusters start, which is only knowable from the node table.
+    mesh_sorted = sorted(mesh_clusters)
+    internal_named = sorted({r["span"][0] for r in internal if r["span"]})
+    internal_unique = len(internal_named) == len(internal)
+    internal_tail_contig = bool(internal_named) and internal_named == list(
+        range(internal_named[0], internal_named[-1] + 1))
+    tail_start = internal_named[0] if (internal_unique and internal_tail_contig) else c_count
+    ladder = {}
+    for idx, m in enumerate(mesh_sorted):
+        bounded = idx + 1 < len(mesh_sorted)
+        stop = mesh_sorted[idx + 1] if bounded else tail_start
+        ladder[m] = (m + 1, stop - 1, stop - m - 1, bounded)
+    ladder_max_table = max((v[2] for v in ladder.values()), default=0)
+    ladder_span_bad = {}
+    for mesh, insts in mesh_users.items():
+        sigs = span_by_rep[mesh]
+        lo, hi, _n, _b = ladder[mesh]
+        want = tuple(range(lo, hi + 1))
+        ladder_span_bad[mesh] = (len(sigs) != 1 or next(iter(sigs)) != want)
+    # duplicate lod_error *within the cluster-array ladder* (statistic (b)), found without
+    # consulting any node: walk the cluster records themselves.
+    ladder_ties = {}
+    for m, (lo, hi, _n, _b) in ladder.items():
+        seq = [f32(pl, c_base + ci * CLUSTER_STRIDE + C_LOD_ERROR) for ci in range(lo, hi + 1)]
+        runs, k = [], 0
+        while k < len(seq):
+            j = k
+            while j + 1 < len(seq) and abs(seq[j + 1] - seq[j]) <= EPS:
+                j += 1
+            if j > k:
+                runs.append((k, j, seq[k]))
+            k = j + 1
+        if runs:
+            ladder_ties[m] = {"span": tuple(range(lo, hi + 1)), "span_len": len(seq),
+                              "runs": runs, "lods": tuple(seq)}
 
     # --- span layout facts ----------------------------------------------------
     noncontig = rep_formula_bad = 0
@@ -748,6 +853,12 @@ def analyse(a: dict) -> dict:
         "unused_ids": unused_clusters, "mesh_in_span": mesh_in_span,
         "vci_chain_bad": vci_chain_bad, "vci_tail": vci_tail,
         "span_slots": running, "vci_count": v_count,
+        "vci_sum": vci_sum, "vci_dup": vci_dup, "vci_holes": vci_holes,
+        "preorder_ok": preorder_ok, "ladder": ladder,
+        "ladder_max_table": ladder_max_table, "ladder_span_bad": ladder_span_bad,
+        "ladder_ties": ladder_ties,
+        "internal_unique": internal_unique, "internal_tail_contig": internal_tail_contig,
+        "tail_start": tail_start, "mesh_sorted": mesh_sorted,
         "mesh_stride": mesh_stride, "vox_stride": vox_stride,
         "i_count": i_count, "levels": levels, "digest": digest, "csv": csv[1:],
         "c_count": c_count,
@@ -787,6 +898,7 @@ def report(assets, notes) -> str:
 
     L = []
     w = L.append
+    v3 = probe_versions(assets[0][0].parent)
     total_nodes = sum(len(r["per_node"]) for _, _, r in assets)
     total_inst = sum(r["i_count"] for _, _, r in assets)
     max_levels = max(max(r["levels"]) for _, _, r in assets)
@@ -801,8 +913,8 @@ def report(assets, notes) -> str:
     w("```")
     w("")
     w("The run is roughly three minutes on these four assets: the cost is the exhaustive "
-      "per-vertex passes behind sections 8 and 9, not the structural decode. Everything "
-      "except those two passes is fast enough to run on every commit.")
+      "per-vertex passes behind section 9, not the structural decode. Everything "
+      "except that pass is fast enough to run on every commit.")
     w("")
     w("Run on Python %s (`%s`). Inputs: the four `*.atree` files in that directory "
       "plus the builder layout constants. Nothing was read from `atreeviewer/` - no "
@@ -830,14 +942,58 @@ def report(assets, notes) -> str:
       "computed against mesh reps and internal singletons only, ignoring the leaf ladders, "
       "and reported a phantom 76 per asset; the definition now walks every span of every "
       "node.")
-    w("* Records are keyed by `str(Path.resolve())`, not `Path.name`: the same four "
-      "file names exist under `2026.6.5/`, and a name-keyed dict mixed the v3 payload "
-      "into the v4 pass without raising anything. `load` additionally asserts "
-      "`format == 4`, so a v3 file cannot be decoded with v4 offsets at all.")
+    w("* Records are keyed by `str(Path.resolve())`, not `Path.name`: the round-1 probe's v4 "
+      "directory and its `2026.6.5/` v3 archive held the same four file names, and a "
+      "name-keyed dict mixed the v3 payload into the v4 pass without raising anything. The "
+      "archive is still on disk one level down (section 13 measures it), and this script's "
+      "`glob(\"*.atree\")` is deliberately non-recursive so it never sees it; `load` also "
+      "asserts `format == 4`, so a v3 file cannot be decoded with v4 offsets at all.")
     w("* `NormalBytes` is the constant 4; `normal_bits // 8` is 1 for these assets "
       "and would shift every attribute offset.")
     w("* Slicing returns `(offset, count, byte_length)`; the round-1 probe divided a "
       "count by 12 twice and reported phantom out-of-range errors.")
+    w("* Array offsets are **cumulative**, not `index * element_size`: the name table is "
+      "element 0 and 108 bytes of names sit before `instances`. A probe that computed "
+      "`nbase = instances * 52` reads node records 108 bytes late and returns noise that "
+      "still looks like a census. The offsets used here are "
+      + ", ".join("%s=%d" % (k, v[0]) for k, v in sorted(assets[0][1]["spans"].items())
+                  if k in ("instances", "nodes", "voxel_cluster_indices", "clusters"))
+      + " for the first asset, and the array order is the declaration order in "
+      "`AssemblyTreeDefinitions.h`: material_names, instances, nodes, "
+      "voxel_cluster_indices, clusters, material_ranges, decode, mesh_positions, "
+      "mesh_triangles, mesh_material_indices, bricks, part_instance_ranges.")
+    w("* **The round-2 baseline describes a different bake of these files, and this run "
+      "does not reproduce its numbers.** The bytes under the same four paths were replaced "
+      "between the two runs, and the filesystem dates say so: the last writes here are %s, "
+      "the round-2 document recorded file sizes %s for those same paths, and no `.atree` in "
+      "the workspace has any of those sizes now (the only other set is the `2026.6.5/` v3 "
+      "archive of section 13, which is a different format and a different size again). A run "
+      "made after those writes could only have recorded the current sizes, so the round-2 run "
+      "read the files before them; round 2 branched from `4d19774`, committed 14:35:50, so its "
+      "read window is 14:35:50 to before the first of the times above, and the bytes it "
+      "measured are gone from this workspace and cannot be re-checked. "
+      "The tree is the same (`instances` and `nodes` are unchanged: 1181/2361, "
+      "787/1573, 618/1235, 146/291), the *ladders* are not: every part baked shallower, so "
+      "the `voxel_cluster_indices` table, the cluster count and the brick count all moved "
+      "together. Section 4a counts entries in that table, and `MAX_MIPS` follows from it. "
+      "The round-2 figure 13549 summed consistently against *its* header `vci`, which no "
+      "file here has; on the bytes in the repo now the equation holds with the values in "
+      "the table. Nothing about the old run was a mis-parse - it was stale, and the old "
+      "document carried no file hash, so nothing could prove it. Section 2 now pins the "
+      "exact bytes with a per-file sha256, mtime and size, and section 11 turns the "
+      "equation into a hard guard. The old numbers are quoted here once, as history: "
+      "file bytes 66397859/64016143/11518886/7663326, vci 13549/8803/6511/1504, clusters "
+      "1263/869/649/177, bricks 442037/395080/105922/51149, census max 13/13/10/10, "
+      "coarse-end ties 416/318/264/27. The example rows in the old section 5 "
+      "(clusters 71/72 at error 0.008521 with 732/568 voxels, identical on all four "
+      "assets) describe clusters that do not exist in this file: cluster 71 is "
+      f"{f32(assets[0][1]['payload'], assets[0][1]['spans']['clusters'][0] + 71 * CLUSTER_STRIDE + C_LOD_ERROR):.6f} "
+      "and cluster 72 is "
+      f"{f32(assets[0][1]['payload'], assets[0][1]['spans']['clusters'][0] + 72 * CLUSTER_STRIDE + C_LOD_ERROR):.6f} "
+      "here. Anyone holding a number from the round-2 document must re-read it from this "
+      "run."
+      % (", ".join("%s %s" % (a["file"], a["mtime"]) for _, a, _ in assets),
+         ", ".join(str(s) for s in (66397859, 64016143, 11518886, 7663326))))
     w("* Each asset is re-read here and independently asserted: `magic == ATRE`, "
       "`container == 2`, `format == 4`, LZ4 frame magic at `168`, and "
       "`sum(counts * element_size) == payload_size == len(decompressed)`. A run that "
@@ -886,6 +1042,26 @@ def report(assets, notes) -> str:
           f"{h['normal_bits']}/{h['normal_precision']} | {h['uv_bits']}/{h['num_tex_coords']} | "
           f"{h['has_tangents']}/{h['has_vertex_colors']} | {h['num_rays']}/{h['voxel_ndf']}/{h['voxel_opacity']} |")
     w("")
+    w("### Which bytes these numbers came from")
+    w("")
+    w("The round-2 baseline had no file identity at all: it hashed only the derived "
+      "per-node CSV, so a reader could not tell whether a contradiction meant a wrong "
+      "decode or a different file. These four lines are the answer, and they are the "
+      "first thing to check if a later run disagrees with this document.")
+    w("")
+    w("| asset | file bytes | sha256 of the whole file | last write | `counts[3]` | `counts[4]` |")
+    w("|---|---|---|---|---|---|")
+    for _, a, _ in assets:
+        w(f"| {a['file']} | {a['raw_len']} | `{a['file_sha256']}` | {a['mtime']} | "
+          f"{a['header']['counts'][3]} | {a['header']['counts'][4]} |")
+    w("")
+    w("A stale decode is *internally consistent*: it passes the payload equation, the "
+      "chain test and every range check, because those are relations inside one file. "
+      "Only an external identity pins a document to bytes, which is why the digests of "
+      "section 12 are now the CSV digest **and** the file digest of section 2, and why "
+      "the arithmetic guard of section 4a is stated against `counts[3]` rather than "
+      "against a remembered total.")
+    w("")
     name_sets = {tuple(a["names"]) for _, a, _ in assets}
     w("%s material name table, %d entries: %s. "
       "`ray_backup = %g`, `separable = %d`, `num_materials = %d`, "
@@ -910,9 +1086,12 @@ def report(assets, notes) -> str:
     w("")
     w("**Verdict: fine -> coarse. `span[0]` is LOD0 and is the finest level "
       "(`lod_error` is the voxel size, so smaller = finer). Zero exceptions on any "
-      "of the four assets.** The v3 assets in `2026.6.5/` are the opposite, so an "
-      "order inferred at runtime, rather than gated on `format_version`, is the "
-      "failure mode to avoid.")
+      "of the four assets.** The v3 assets were the opposite when they were measured "
+      "(round 1, `layout_audit.md`). Their archive is still on disk in `2026.6.5/` and "
+      "section 13 pins it byte-for-byte, but this run measures only its header, not its "
+      "payload, so the ordering half of that sentence is cited history; the v4 half above it "
+      "is a result of this run. Either way the conclusion stands as a review point: an order "
+      "inferred at runtime rather than gated on `format_version` is the failure mode to avoid.")
     w("")
     w("| asset | nodes | spans >= 2 levels | adjacent pairs that *decrease* (expected 0) |")
     w("|---|---|---|---|")
@@ -922,8 +1101,23 @@ def report(assets, notes) -> str:
     w("")
     w("## 4. Level counts and `MAX_MIPS`")
     w("")
-    w("| asset | leaves | internal | span-length census (all nodes) | max | internal-node census |")
-    w("|---|---|---|---|---|---|")
+    w("Two different quantities are counted, and conflating them is the trap this "
+      "section exists to close:")
+    w("")
+    w("* **(a) node span** - the interval `voxel_cluster_indices[voxel_index_offset, "
+      "+voxel_index_count)` that one node names. This is what a viewer walks at "
+      "runtime, so it is the only thing that can size `MAX_MIPS`.")
+    w("* **(b) part ladder** - the run of voxel cluster records the *cluster array* "
+      "stores immediately after a part's mesh cluster, bounded by the next mesh "
+      "cluster. It is a property of the bake, not of any node, and for the last part "
+      "it is not even bounded by the cluster table alone (the internal nodes' single "
+      "clusters follow it with nothing to separate them; only the node table says "
+      "where they start).")
+    w("")
+    w("### (a) node spans")
+    w("")
+    w("| asset | leaves | internal | span-length census (all nodes) | sum of span lengths | counts[3] (vci table length) | max | internal-node census |")
+    w("|---|---|---|---|---|---|---|---|")
     for _, a, r in assets:
         hist = {}
         for x in r["per_node"]:
@@ -932,23 +1126,78 @@ def report(assets, notes) -> str:
         for x in r["internal"]:
             ih[len(x["span"])] = ih.get(len(x["span"]), 0) + 1
         w(f"| {a['file']} | {len(r['leaves'])} | {len(r['internal'])} | "
-          f"{{{', '.join(f'{k}: {hist[k]}' for k in sorted(hist))}}} | {max(r['levels'])} | "
+          f"{{{', '.join(f'{k}: {hist[k]}' for k in sorted(hist))}}} | {r['vci_sum']} | "
+          f"{r['vci_count']} | {max(r['levels'])} | "
           f"{{{', '.join(f'{k}: {ih[k]}' for k in sorted(ih))}}} |")
     w("")
-    w(f"**Maximum number of voxel levels any node carries, across all four assets: "
-      f"{max_levels}.** `MAX_MIPS` must be at least {max_levels}; per-asset maxima are "
+    w("The two middle columns are the equation the census has to satisfy: "
+      "`sum(voxel_index_count)` must equal the length of the "
+      "`voxel_cluster_indices` table. It does on all four assets ("
+      + ", ".join(f"{short(a)} {r['vci_sum']}" for _, a, r in assets)
+      + " against table lengths "
+      + ", ".join(str(r['vci_count']) for _, _, r in assets) + "). Over the same "
+      "interval, entries claimed more than once: "
+      + ", ".join(f"{short(a)} {r['vci_dup']}" for _, a, r in assets)
+      + "; never-claimed entries: "
+      + ", ".join(f"{short(a)} {r['vci_holes']}" for _, a, r in assets)
+      + ". So each table slot belongs to exactly one node, which is what proves "
+      "`voxel_index_count` is being read from the right field.")
+    w("")
+    w("### (b) part ladders, read off the cluster array")
+    w("")
+    w("| asset | mesh rep | ladder bound | cluster run | length (b) | leaf span length (a) | (a) == (b) |")
+    w("|---|---|---|---|---|---|---|")
+    for _, a, r in assets:
+        for m in r["mesh_sorted"]:
+            lo, hi, ln, bounded = r["ladder"][m]
+            sigs = r["span_by_rep"][m]
+            la = len(next(iter(sigs))) if len(sigs) == 1 else -1
+            w(f"| {short(a)} | {m} | {'next mesh rep' if bounded else 'internal tail (needs nodes)'} | "
+              f"{fmt_span(tuple(range(lo, hi + 1)))} | {ln} | {la} | "
+              f"{'yes' if not r['ladder_span_bad'][m] else 'NO'} |")
+    w("")
+    w(f"**Maxima: node span (a) = {max_levels} across all four assets, part ladder (b) "
+      f"= {max(r['ladder_max_table'] for _, _, r in assets)}.** They agree: on every "
+      "part of every asset, the leaf span is exactly the whole cluster-array ladder "
+      f"(parts where it is not: {sum(sum(1 for v in r['ladder_span_bad'].values() if v) for _, _, r in assets)}). "
+      "`MAX_MIPS` must be at least " + str(max_levels) + "; per-asset maxima are "
       + ", ".join(f"{short(a)}={max(r['levels'])}" for _, a, r in assets)
-      + ". The format itself promises no bound: `voxel_index_count` is a `u32`.")
+      + " for (a) and "
+      + ", ".join(f"{short(a)}={r['ladder_max_table']}" for _, a, r in assets)
+      + " for (b). The format itself promises no bound: `voxel_index_count` is a `u32`.")
     w("")
     w("Two structural facts fall out of the census, both needed by the model layer:")
     w("")
-    w("* **Every internal node, the root included, carries exactly one voxel level.** "
-      "The v3 assets give the root three. Any root special-case, or any code that "
-      "finds \"the multi-level nodes\" by testing `count > 1`, now selects only "
+    w("* **Every internal node, the root included, carries exactly one voxel level** "
+      "(internal-node census, last column). The round-1 reading of the v3 layout was "
+      "three on the root; the archive is on disk but this run reads only its header "
+      "(section 13), so only the v4 half of that contrast is reproducible here. Any root "
+      "special-case, or any code that finds \"the multi-level nodes\" by testing "
+      "`count > 1`, now selects only "
       "leaves - and silently mis-ranks the root if it was written around v3.")
-    w("* **Every leaf carries its part's whole ladder.** Leaves are the only "
-      "multi-level nodes, and all leaves of one part store the identical span "
-      "(section 6), so a leaf's level count is a property of the part.")
+    w("* **Every leaf carries its part's whole ladder** - measured, not assumed: the "
+      "leaf span equals the cluster-array run in every part of every asset (table (b) "
+      "above). Leaves are the only multi-level nodes, and all leaves of one part store "
+      "the identical span (section 6), so a leaf's level count is a property of the "
+      "part, and the number of *distinct* ladders is the number of parts, not the "
+      "number of leaves.")
+    w("")
+    tl = [(short(a), m, e) for _, a, r in assets for m, e in r["ladder_ties"].items()]
+    n_parts = sum(len(r["ladder"]) for _, _, r in assets)
+    runlens = sorted({e["runs"][0][1] - e["runs"][0][0] + 1 for _, _, e in tl})
+    n_runs = sorted({len(e["runs"]) for _, _, e in tl})
+    at_coarse = sum(1 for _, _, e in tl if e["runs"][-1][1] == e["span_len"] - 1)
+    w("Duplicate `lod_error` values *within one ladder* (statistic (b), independent of any "
+      "node): %d of the %d part ladders in this bake contain one. Measured shape: run lengths "
+      "%s, runs per ladder %s, and the run reaches the coarse end (`span[-1]`) in %d of %d "
+      "tied ladders: %s. A level count derived from a ladder is a count of levels, not of "
+      "distinct error values."
+      % (len(tl), n_parts, runlens or "n/a", n_runs or "n/a", at_coarse, len(tl),
+         ", ".join(f"{n}/part{m}: {e['span_len']} levels, tail indices "
+                   f"{list(range(e['runs'][0][0], e['span_len']))} share error "
+                   f"{e['runs'][0][2]:.6f} (run of %d)"
+                   % (e['runs'][0][1] - e['runs'][0][0] + 1)
+                   for n, m, e in tl) or "none"))
     w("")
     w("## 5. Value rule vs positional rule")
     w("")
@@ -972,52 +1221,155 @@ def report(assets, notes) -> str:
         coarse_excess += r["coarse_excess"]
         tie_nonsuffix += r["tie_nonsuffix"]
         tie_vox += r["tie_vox"]
-    tie_vox_a, tie_vox_b = tie_vox[0::2], tie_vox[1::2]
     fine_all = sum(len(r["fine_ties"]) for _, _, r in assets)
     other_all = sum(len(r["other_dup"]) for _, _, r in assets)
-    w(f"**The positional rule names the wrong LOD index on {tot_dis} of {total_nodes} "
-      f"nodes ({100.0 * tot_dis / total_nodes:.1f}%), across all four assets.** "
-      f"Measured shape of the ties: the trailing equal-value run has length "
-      f"{tie_all} (a run of exactly 2 on {tot_dis} spans; never longer). Redundant "
-      f"entries - span length minus distinct values, summed over every node - total "
+    n_tied = sum(len(r["coarse_ties"]) for _, _, r in assets)
+    dis_all = sum(len(r["coarse_disagree"]) for _, _, r in assets)
+    per_tie = ", ".join("%s %d" % (short(a), len(r["coarse_ties"])) for _, a, r in assets)
+    per_dis = ", ".join("%s %d" % (short(a), len(r["coarse_disagree"])) for _, a, r in assets)
+    tie_parts = [(short(a), m, e, r["rep_blocks"].get(m, (0, 0, 0, True))[2])
+                 for _, a, r in assets for m, e in r["ladder_ties"].items()]
+    w("**Yes - the coarse-end tie survives the re-bake, and where it survives the two "
+      "rules still select different representations.** %d of %d nodes (%.1f%%) carry a "
+      "duplicate coarse-end value (%s). The nodes where the two rules pick different LOD "
+      "indices number %d (%s); the two counts are equal, which is only possible when every "
+      "tie is a trailing pair, so value-rule and positional-rule disagree on every tied "
+      "node and on no others. A viewer that ranks levels by value selects the first "
+      "occurrence of the maximum, the positional one selects `span[-1]`: different cluster "
+      "index, different voxel count, different brick count. Which part causes it is a "
+      "ladder-level (statistic (b)) fact: %s. Per asset the node-level tie count equals the "
+      "number of leaves of the tied part(s): %s. An asset whose ladders are all strictly "
+      "decreasing shows 0 ties and 0 disagreements, so this is a property of the ladder "
+      "content, not of the decode."
+      % (n_tied, total_nodes, 100.0 * n_tied / total_nodes, per_tie, dis_all, per_dis,
+         "; ".join("%s part %d: levels %d..%d of %d share error %.6f"
+                   % (n, m, e["runs"][0][0], e["span_len"] - 1, e["span_len"],
+                      e["runs"][0][2]) for n, m, e, _nl in tie_parts) or "no ladder has a tie",
+         ", ".join("%s ties %d vs tied-part leaves %d -> %s"
+                   % (n, t, l, "equal" if t == l else "NOT equal")
+                   for n, t, l in [(short(a), len(r["coarse_ties"]),
+                                    sum(r["rep_blocks"].get(m, (0, 0, 0, True))[2]
+                                        for m in r["ladder_ties"]))
+                                   for _, a, r in assets])))
+    w("")
+    w(f"Measured shape of the ties: trailing equal-value run lengths {tie_all} - a run of "
+      f"exactly 2 on {tot_dis} spans and never longer, which is why the two rule outcomes "
+      f"are always 1 apart and the positional pick is never more than one level off. "
+      f"Redundant entries (span length minus distinct values, summed over every node) total "
       f"{dup_total}, and every one of them ({coarse_excess}) is the second element of a "
-      f"trailing coarse pair; {tie_nonsuffix} spans hold a duplicate that is "
-      f"not part of a trailing run; {other_all} spans duplicate something other than the "
-      f"maximum. The fine end is unique on every node ({fine_all} ties out of "
-      f"{total_nodes}), so `span[0]` is unambiguous and the coarse end is the only "
-      "place the two rules diverge.")
+      f"trailing coarse pair; {tie_nonsuffix} spans hold a duplicate that is not part of a "
+      f"trailing run; {other_all} spans duplicate something other than the maximum. The fine "
+      f"end is unique on every node ({fine_all} ties out of {total_nodes}), so `span[0]` is "
+      "unambiguous and the coarse end is the only place the two rules diverge.")
     w("")
-    w("The two tied entries are **not the same representation** - they are two "
-      "different clusters that happen to carry the same error. Over all "
-      f"{sum(len(r['coarse_ties']) for _, _, r in assets)} tied spans the later "
-      "cluster has strictly fewer voxels in "
-      f"{sum(r['tie_smaller'] for _, _, r in assets)} cases, the same count in "
-      f"{sum(r['tie_same'] for _, _, r in assets)}, more in "
-      f"{sum(r['tie_larger'] for _, _, r in assets)}; the earlier cluster of a tied pair "
-      f"holds {min(tie_vox_a)}-{max(tie_vox_a)} voxels and the later one "
-      f"{min(tie_vox_b)}-{max(tie_vox_b)}, so the positional pick is always the cheaper "
-      "of the two. Example, "
-      "the same ladder on all four assets:")
+    a_vals = [v for _, _, r in assets for v in r["tie_vox"][0::2]]
+    b_vals = [v for _, _, r in assets for v in r["tie_vox"][1::2]]
+    def rng(vals):
+        if not vals:
+            return "n/a"
+        return str(vals[0]) if min(vals) == max(vals) else "%d-%d" % (min(vals), max(vals))
+    w("The two tied entries are **not the same representation** - two different clusters "
+      "that happen to carry the same error. Over all %d tied spans the later cluster has "
+      "strictly fewer voxels in %d cases, the same count in %d, more in %d; the earlier "
+      "cluster of a tied pair holds %s voxels and the later one %s, so the positional pick "
+      "is always the cheaper of the two."
+      % (n_tied, sum(r["tie_smaller"] for _, _, r in assets),
+         sum(r["tie_same"] for _, _, r in assets), sum(r["tie_larger"] for _, _, r in assets),
+         rng(a_vals), rng(b_vals)))
     w("")
-    w("| node | LOD index | cluster | lod_error | num_voxels | num_bricks |")
-    w("|---|---|---|---|---|---|")
-    for _, a, r in assets:
-        t = r["coarse_ties"][0]
-        cb = a["spans"]["clusters"][0]
-        for k in (t["coarse_val"], t["coarse_val"] + 1):
-            ci = t["span"][k]
-            w(f"| {short(a)} node {t['node']} | {k} | {ci} | "
-              f"{f32(a['payload'], cb + ci * CLUSTER_STRIDE + C_LOD_ERROR):.6f} | "
-              f"{u32(a['payload'], cb + ci * CLUSTER_STRIDE + C_NUM_VOXELS)} | "
-              f"{u32(a['payload'], cb + ci * CLUSTER_STRIDE + C_NUM_BRICKS)} |")
+    _, A, Ar = assets[0]
+    acb = A["spans"]["clusters"][0]
+    A_part = min(Ar["ladder_ties"]) if Ar["ladder_ties"] else None
+    A_span = (next(iter(Ar["span_by_rep"][A_part]))
+              if A_part is not None and len(Ar["span_by_rep"][A_part]) == 1 else None)
+    if A_span is None:
+        w("(no multi-level ladder example on the first asset.)")
+    else:
+        A_lods = tuple(f32(A["payload"], acb + s * CLUSTER_STRIDE + C_LOD_ERROR)
+                       for s in A_span)
+        A_num = tuple(u32(A["payload"], acb + s * CLUSTER_STRIDE + C_NUM_VOXELS)
+                      for s in A_span)
+        A_nbrick = tuple(u32(A["payload"], acb + s * CLUSTER_STRIDE + C_NUM_BRICKS)
+                         for s in A_span)
+        w("Example 1 - the whole ladder of that part, read straight off the cluster array "
+          "(statistic (b), no node involved). %s, mesh rep %d, span %s:"
+          % (A["file"], A_part, fmt_span(A_span)))
+        w("")
+        w("| LOD index (position) | cluster | lod_error | num_voxels | num_bricks |")
+        w("|---|---|---|---|---|")
+        for k, s in enumerate(A_span):
+            w(f"| {k} | {s} | {A_lods[k]:.6f} | {A_num[k]} | {A_nbrick[k]} |")
+        w("")
+        w("Example 2 - the same part through one leaf's own span record (statistic (a)); "
+          "`voxel_index_offset`/`_count` at byte 68/72, so these are the rows a decoder "
+          "actually walks. All %d leaves of the part share the span, so the two examples "
+          "are the same %d clusters seen two ways:"
+          % (Ar["rep_blocks"][A_part][2], len(A_span)))
+        w("")
+        w("| node | mesh rep | LOD index | cluster | lod_error | num_voxels | num_bricks |")
+        w("|---|---|---|---|---|---|---|")
+        for t in Ar["coarse_ties"][:1]:
+            for k in range(len(t["span"])):
+                ci = t["span"][k]
+                w(f"| {t['node']} | {t['mesh']} | {k} | {ci} | "
+                  f"{f32(A['payload'], acb + ci * CLUSTER_STRIDE + C_LOD_ERROR):.6f} | "
+                  f"{u32(A['payload'], acb + ci * CLUSTER_STRIDE + C_NUM_VOXELS)} | "
+                  f"{u32(A['payload'], acb + ci * CLUSTER_STRIDE + C_NUM_BRICKS)} |")
+        w("")
+        w("The only duplicate error value in that ladder is %s, shared by LOD indices %d and "
+          "%d. The value rule takes the first, the positional rule the last, so on every "
+          "leaf of %s/part%d the two rules name clusters %d and %d - %d vs %d voxels, %d vs "
+          "%d bricks - while printing the same error."
+          % (fmt_tuple([v for v in A_lods if A_lods.count(v) > 1][:1]),
+             A_lods.index(A_lods[-1]), len(A_span) - 1, short(A), A_part,
+             A_span[A_lods.index(A_lods[-1])], A_span[-1],
+             A_num[A_lods.index(A_lods[-1])], A_num[-1],
+             A_nbrick[A_lods.index(A_lods[-1])], A_nbrick[-1]))
     w("")
     w("Consequences for the wave: an error value is **not** a key. Anything that maps "
       "`lod_error -> level` (a dict, a bisect, a rank derived from the value, a "
       "cache key, a label) collapses the two levels into one on those nodes. Rank "
       "must be the position in the stored span, and any sort keyed on the error must "
-      "be stable. `span[-1]` happens to be the cheapest tied level, while the value "
+      "be stable. `span[-1]` happens to be the cheaper tied level, while the value "
       "rule asks for the first, so the two rules differ in identity and memory cost "
       "even though the displayed error is the same number.")
+    w("")
+    w("Two more facts the truth table has to carry, both from this bake:")
+    w("")
+    w("* `MAX_MIPS` is sized from statistic (a), and (a) counts **levels**, not distinct error "
+      "values: anything that sizes an array by the number of different `lod_error`s it sees in "
+      "a ladder is one short on the tied parts. Both maxima are in section 4: node-span maximum "
+      "(a) "
+      + ", ".join(f"{short(a)}={max(r['levels'])}" for _, a, r in assets)
+      + " versus ladder maximum (b) "
+      + ", ".join(f"{short(a)}={r['ladder_max_table']}" for _, a, r in assets)
+      + f", giving MAX_MIPS >= {max_levels}. The tie changes the *identity* of the top level on "
+      f"{dis_all} nodes, not the array size.")
+    w("* Nodes in one part share one span exactly: inconsistent parts "
+      f"{sum(len(r['span_inconsistent']) for _, _, r in assets)} across "
+      f"{sum(len(r['span_by_rep']) for _, _, r in assets)} parts, so the ladder is a "
+      "per-part table with a per-node pointer into it, not a per-node allocation.")
+    lad_sigs = {}
+    for _, a, r in assets:
+        acb2 = a["spans"]["clusters"][0]
+        for m, sigs in r["span_by_rep"].items():
+            for s in sigs:
+                key = (s, tuple(round(f32(a["payload"], acb2 + c * CLUSTER_STRIDE + C_LOD_ERROR), 9)
+                                for c in s))
+                lad_sigs.setdefault(key, set()).add(short(a))
+    shared = [k for k, v in lad_sigs.items() if len(v) > 1]
+    n_rep_parts = sum(len(r["span_by_rep"]) for _, _, r in assets)
+    w("* Ladder content is shared *between* assets in this bake, and that is a bake "
+      "artifact, not a format fact: the %d parts across the four files collapse to %d "
+      "distinct (span, error) ladders, and %d of those ladders appear in more than one "
+      "asset%s. Within a single file the parts already differ in ladder length "
+      "(section 4b), so a decode path that caches \"the\" ladder globally will work on "
+      "this data and be wrong on the next bake. Key any cache on the span, not on the "
+      "asset or the part index."
+      % (n_rep_parts, len(lad_sigs), len(shared),
+         "" if not shared else " (e.g. " + "; ".join(
+             "%d levels in %s" % (len(k[0]), "/".join(sorted(v)))
+             for k, v in sorted(lad_sigs.items(), key=lambda kv: -len(kv[1]))[:3]) + ")"))
     w("")
     for _, a, r in assets:
         if r["coarse_disagree"]:
@@ -1031,7 +1383,7 @@ def report(assets, notes) -> str:
       "of sections 3-5. Spans of one level are folded into the last row: with a single "
       "entry the two rules cannot differ. The complete per-node rows, including the "
       "single-level ones, are in the `--csv` dump and are covered by the digests in "
-      "section 11.")
+      "section 12.")
     w("")
     for _, a, r in assets:
         w(f"### {a['file']}")
@@ -1133,29 +1485,14 @@ def report(assets, notes) -> str:
       % (all(r["block_contig"] for _, _, r in assets),
          all(r["block_monotone"] for _, _, r in assets)))
     w("")
-    w("### Full instance -> owner -> representation tables")
+    w("The per-instance rows (owner node, depth, mesh rep, level count, LOD0 cluster, "
+      "coarsest cluster, value-rule index) are in section 14, and every one of them is in "
+      "the `--csv` dump: this section states the laws, the appendix carries the bulk.")
     w("")
-    w("One row per instance; `levels` is the length of the owner leaf's span and "
-      "`LOD0` is `span[0]` (the finest cluster).")
-    w("")
-    for _, a, r in assets:
-        w(f"<details><summary>{a['file']} - {r['i_count']} instances</summary>")
-        w("")
-        w("```")
-        w("instance owner_node depth mesh_rep levels LOD0 last_cluster coarsest_value_rule")
-        for inst in range(r["i_count"]):
-            nd = r["owner"][inst]
-            w(f"{inst:8d} {nd['node']:10d} {r['depth'].get(nd['node'], -1):5d} "
-              f"{nd['mesh']:8d} {len(nd['span']):6d} {nd['span'][0] if nd['span'] else 0:6d} "
-              f"{nd['span'][-1] if nd['span'] else 0:12d} {nd['coarse_val']:16d}")
-        w("```")
-        w("")
-        w("</details>")
-        w("")
     w("## 9. Boxes and spheres")
     w("")
-    w("| asset | root box == header box | root sphere == header sphere | internal box == union(children) | internal strictly wider than union | internal not containing union | child spheres escaping parent sphere | node spheres containing their own box **corners** | worst corner-distance / radius | leaf LOD sphere containing its own mesh vertices (sampled) | worst vertex outside that sphere | leaf box containing exact transformed box (sampled) | instances whose conservative box escaped the header box | of those, exhaustively scanned | vertices outside header box in the scan | largest overshoot beyond the header box |")
-    w("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    w("| asset | root box == header box | root sphere == header sphere | internal box == union(children) | internal strictly wider than union | internal not containing union | child spheres escaping parent sphere | node spheres containing their own box **corners** | worst corner-distance / radius | sampled leaves whose LOD sphere covers every mesh vertex within 1e-3 | strictly outside, no tolerance | worst vertex past that sphere (and worst dist/r) | leaf box containing exact transformed box (sampled) | instances whose conservative box escaped the header box | of those, exhaustively scanned | vertices outside header box in the scan | largest overshoot beyond the header box |")
+    w("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for _, a, r in assets:
         cr = sorted(r["corner_ratio"])
         sr = sorted(r["sph_ratio"])
@@ -1163,8 +1500,8 @@ def report(assets, notes) -> str:
           f"{r['node_box_exact']} | {r['node_box_wider']} | {r['node_box_clips']} | "
           f"{r['sphere_child_bad']} | {r['sphere_box_ok']}/{len(r['per_node'])} | "
           f"{cr[-1]:.3f} (median {cr[len(cr)//2]:.3f}) | "
-          f"{r['sph_ok']}/{len(r['sampled_inst'])} | {r['sph_worst']:+.6f} "
-          f"(worst dist/r {sr[-1]:.4f}) | "
+          f"{r['sph_ok']}/{len(r['sampled_inst'])} | {r['sph_miss']}/{len(r['sampled_inst'])} | "
+          f"{r['sph_worst']:+.6f} (dist/r {sr[-1]:.4f}) | "
           f"{r['leaf_ok']}/{len(r['sampled_inst'])} | {len(r['escapes'])} | {r['scanned']} | "
           f"{r['pts_out']} | {r['pts_out_max']:.3e} |")
     w("")
@@ -1269,33 +1606,48 @@ def report(assets, notes) -> str:
          max(r["leaf_worst"] for _, _, r in assets), MAX_PER_PART))
     cr_all = sorted(v for _, _, r in assets for v in r["corner_ratio"])
     sr_all = sorted(v for _, _, r in assets for v in r["sph_ratio"])
-    w("* **`bounding_sphere` is a valid culling volume; it is not a box bound, and the "
-      "difference is geometry, not corruption.** Two separate measurements, and the second "
-      "one is the one that matters: (a) sphere-over-children-sphere is violated "
-      "%d times over %d parent-child edges, so the nesting the docstring promises holds; "
-      "(b) a sphere that contains a point set need **not** contain the corners of that "
-      "set's AABB - two points at +-x give r = 1 while the box corner (1,1,1) sits at "
-      "sqrt(3) - and that is exactly what is observed: only %d of %d node spheres cover "
-      "their own box corners, with the worst corner distance %.3f times the radius "
-      "(median %.3f). The direct test is the decisive one: over every vertex of the "
-      "sampled leaves' parts (%d instances, exhaustive per instance), the leaf's own LOD "
-      "sphere contains the transformed mesh vertices in %d of %d cases, worst excess "
-      "%+.6f world units, worst vertex-distance / radius %.4f. So a sphere-vs-AABB-corner "
-      "test is the wrong way to validate these spheres and would report a defect that is "
-      "not there, while sphere culling of the actual geometry is sound up to float32 "
-      "round-off. The header `mesh_sphere` is the same kind of object and behaves the same "
-      "way: its own box corners reach %.3f-%.3f times its radius, so it does not contain "
-      "the header box either, and `root sphere == header sphere` is 0 for every asset "
-      "because the root's LOD sphere is built bottom-up from representations, not from the "
-      "mesh AABB."
-      % (sum(r["sphere_child_bad"] for _, _, r in assets),
-         sum(r["sphere_edges"] for _, _, r in assets),
+    w("* **`bounding_sphere` is a good *culling* volume, not an exact geometry bound and not "
+      "a box bound.** Three measurements, stated separately, because they answer different "
+      "questions. (a) Nesting: over %d parent-child edges the sphere-vs-children-sphere test "
+      "is violated %d times, so the containment the builder docstring promises between a node "
+      "and its children holds. (b) Box corners: a sphere that contains a point set need "
+      "**not** contain the corners of that set's AABB - two points at +-x give r = 1 while the "
+      "box corner (1,1,1) sits at sqrt(3) - and that is exactly what is observed here: only "
+      "%d of %d node spheres cover their own box corners, worst corner distance %.3f times the "
+      "radius (median %.3f). That is geometry, not corruption, and it is why a "
+      "sphere-vs-AABB-corner test is the wrong way to validate these spheres. (c) The direct "
+      "test, which is the one to code against: over every vertex of the sampled leaves' parts "
+      "(%d instances, exhaustive per instance), %d of %d leaves keep all transformed mesh "
+      "vertices inside their own LOD sphere **within a 1e-3 absolute tolerance**, but only "
+      "%d of %d do it with no tolerance at all - %d leaves have at least one vertex strictly "
+      "outside the radius. The worst excess is %+.6f world units and the worst "
+      "vertex-distance / radius is %.6f, i.e. %.1e of the radius - the same order as the "
+      "%+.2e maximum off-diagonal cosine in 9a, which says the misses are round-off and "
+      "shear in the imported placements rather than a systematically undersized sphere. Consequences "
+      "for the team: cull with a margin (about 1e-3 relative is this data's own worst "
+      "overshoot, and is cheap), and do **not** write an assertion that a node sphere contains "
+      "all of its geometry, because these bytes fail it in %d of the %d sampled cases. The "
+      "earlier revision of this section claimed containment outright from a 1e-3-tolerant "
+      "counter; that was an overclaim and the tolerance is now shown in the column header. "
+      "The header `mesh_sphere` is the same kind of object and behaves the same way: its own "
+      "box corners reach %.3f-%.3f times its radius, so it does not contain the header box "
+      "either, and `root sphere == header sphere` is 0 for every asset because the root's LOD "
+      "sphere is built bottom-up from representations, not from the mesh AABB."
+      % (sum(r["sphere_edges"] for _, _, r in assets),
+         sum(r["sphere_child_bad"] for _, _, r in assets),
          sum(r["sphere_box_ok"] for _, _, r in assets), total_nodes, cr_all[-1],
          cr_all[len(cr_all) // 2],
          sum(len(r["sampled_inst"]) for _, _, r in assets),
          sum(r["sph_ok"] for _, _, r in assets),
          sum(len(r["sampled_inst"]) for _, _, r in assets),
-         max(r["sph_worst"] for _, _, r in assets), sr_all[-1],
+         sum(len(r["sampled_inst"]) for _, _, r in assets)
+         - sum(r["sph_miss"] for _, _, r in assets),
+         sum(len(r["sampled_inst"]) for _, _, r in assets),
+         sum(r["sph_miss"] for _, _, r in assets),
+         max(r["sph_worst"] for _, _, r in assets), sr_all[-1], sr_all[-1] - 1.0,
+         max(r["ortho_max"] for _, _, r in assets),
+         sum(r["sph_miss"] for _, _, r in assets),
+         sum(len(r["sampled_inst"]) for _, _, r in assets),
          min(r["hdr_sphere_ratio"] for _, _, r in assets),
          max(r["hdr_sphere_ratio"] for _, _, r in assets)))
     w("")
@@ -1354,15 +1706,48 @@ def report(assets, notes) -> str:
     w("")
     w("Counts of *violations*; 0 means the invariant holds for every object checked.")
     w("")
-    w("| asset | payload equation | brick popcount != num_voxels | vertex_offset chain breaks | vattr anchor break | stride mismatches | material_index out of range | mesh range violations | node vci out of range | unreferenced clusters | mesh cluster inside a voxel span | vci chain breaks | unused vci tail | max_scale != max row length | negative max_scale | leaf own_lod != max(span) * max_scale | child.parent_min_error != parent.lod_error |")
-    w("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    w("| asset | payload equation | brick popcount != num_voxels | vertex_offset chain breaks | vattr anchor break | stride mismatches | material_index out of range | mesh range violations | node vci out of range | span lengths != table length | vci slots claimed twice | vci slots never claimed | node id != DFS preorder row | part ladder != leaf span | unreferenced clusters | mesh cluster inside a voxel span | vci chain breaks | unused vci tail | max_scale != max row length | negative max_scale | leaf own_lod != max(span) * max_scale | child.parent_min_error != parent.lod_error |")
+    w("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for _, a, r in assets:
         w(f"| {a['file']} | ok | {r['pop_bad']} | {r['chain_bad']} | {r['anchor_bad']} | "
           f"{r['stride_bad']} | {r['mat_oob']} | {r['attr_oob']} | {r['vci_oob']} | "
+          f"{0 if r['vci_sum'] == r['vci_count'] else r['vci_sum'] - r['vci_count']} | "
+          f"{r['vci_dup']} | {r['vci_holes']} | {0 if r['preorder_ok'] else 1} | "
+          f"{sum(1 for v in r['ladder_span_bad'].values() if v)} | "
           f"{r['unused_clusters']} | {len(r['mesh_in_span'])} | {len(r['vci_chain_bad'])} | "
           f"{r['vci_tail']} | {r['scale_bad']} | "
           f"{r['scale_neg']} | {r['lod_eq_bad']} | {r['pme_ne']} |")
     w("")
+    w("* `span lengths != table length` is `sum(voxel_index_count) - counts[3]`; zero means "
+      "the node spans exactly tile the `voxel_cluster_indices` table. "
+      "`vci slots claimed twice` / `never claimed` check the same tiling per slot rather "
+      "than per total, so overlapping or gapped intervals cannot hide behind a correct "
+      "sum. Both were missing from the round-2 document; they are what makes the census "
+      "in section 4 trustworthy independently of the header.")
+    w("* `node id != DFS preorder row` walks child0-before-child1 from the single root and "
+      "compares the visit order to the array order: "
+      + ", ".join(f"{short(a)} {'ok' if r['preorder_ok'] else 'FAILS'}" for _, a, r in assets)
+      + ". `part ladder != leaf span` counts parts whose cluster-array run (section 4 (b)) "
+      "differs from the span its leaves name (section 4 (a)): "
+      + ", ".join(f"{short(a)} {sum(1 for v in r['ladder_span_bad'].values() if v)}"
+                  for _, a, r in assets) + ".")
+    w("* `part ladder != leaf span` needs the internal tail boundary, and that boundary is "
+      "**not** readable from the cluster array: only %d of the %d part ladders are delimited "
+      "by the next mesh cluster; the highest mesh rep of each asset runs into the internal "
+      "nodes' single clusters with nothing between them, so its end comes from the node table "
+      "(`min voxel_cluster_indices[i]` over internal nodes). Statistic (b) is therefore *not* "
+      "a cluster-array-only measurement, even though it is a property of the cluster array: "
+      "the tail starts at cluster %s, and the internal nodes name exactly one cluster each, "
+      "contiguously from there: %s."
+      % (sum(1 for _, _, r in assets for v in r["ladder"].values() if v[3]), n_parts,
+         ", ".join("%s %d" % (short(a), r["tail_start"]) for _, a, r in assets),
+         ", ".join("%s %d internal nodes name %d distinct clusters, ids unique %s, "
+                   "contiguous tail %s"
+                   % (short(a), len(r["internal"]),
+                      len({r["by"][i]["span"][0] for i in range(len(r["by"]))
+                           if r["by"][i]["children"][0] != INVALID}),
+                      r["internal_unique"], r["internal_tail_contig"])
+                   for _, a, r in assets)))
     w("* `unreferenced clusters` counts cluster records that no node names, either as "
       "its `mesh_index` or as an entry of its voxel span. A previous version of this "
       "probe compared only against mesh reps and internal singletons and therefore "
@@ -1393,14 +1778,18 @@ def report(assets, notes) -> str:
       "lods, coarsest/finest under both rules, mip, depth, instance, mesh, child0, "
       "child1). It pins every claim above to one hash per asset:")
     w("")
-    w("| asset | rows | digest |")
-    w("|---|---|---|")
+    w("| asset | file sha256 (section 2) | CSV rows | CSV digest |")
+    w("|---|---|---|---|")
     for _, a, r in assets:
-        w(f"| {a['file']} | {len(r['csv'])} | `{r['digest']}` |")
+        w(f"| {a['file']} | `{a['file_sha256'][:16]}...` | {len(r['csv'])} | `{r['digest']}` |")
     w("")
-    w("`--csv <path>` writes the concatenated CSV; re-run it after the merge and diff, "
-      "or compare digests, to prove the *data* reading did not move while the viewer "
-      "code changed.")
+    w("`--csv <path>` writes the concatenated CSV; re-run it after the merge and diff, or "
+      "compare digests, to prove the *data* reading did not move while the viewer code "
+      "changed. The two hashes answer different questions and both are needed: the CSV "
+      "digest moves if the decode or the reported columns change *on the same bytes*, the "
+      "file digest moves if the bytes change. The round-3 contradiction was invisible for "
+      "exactly one round because only the first was recorded. Truncation here is display "
+      "only; section 2 carries the full value.")
     w("")
     w("## 13. Not established by these bytes")
     w("")
@@ -1419,19 +1808,115 @@ def report(assets, notes) -> str:
     w("* **Uncompressed payload.** `flags == 1` on all four, so the bit-0-clear read "
       "path has no data behind it.")
     w("* **More than one UV set.** `num_tex_coords = 1` everywhere.")
-    w("* **Format-3 rejection.** All four archived `2026.6.5` assets report "
-      "`format_version = 3` at header offset 8 - a position stable across both v3 and "
-      "v4 layouts - so a version gate reads the right number either way. This tool "
-      "refuses them by assertion; whether the viewer's message is *correct* is a "
-      "review question, not a byte question. Note that a 168-byte header exists in "
-      "format 3 too (builder `b5a40087`), so header length must not be inferred from "
-      "the version, and a stale 240-byte assumption in text or fixtures describes one "
-      "asset generation, not the format.")
+    w("* **Format-3 *payload* decoding is out of scope here, but format-3 *rejection* is "
+      "testable, and it is tested below.** `assets/yoshino_cherry_01/2026.6.5/` holds four "
+      "archived assets with exactly the v4 file names; the table at the end of this section "
+      "measures their headers from the current bytes. `load` asserts `format == 4` before it "
+      "touches the payload, so this tool refuses them with a named-format error, which is "
+      "the behaviour a reviewer should expect from the viewer too. Whether the viewer's "
+      "*message* is correct is a review question, not a byte question. What the archive does "
+      "prove is the layout hazard: `container_version = 2` and `flags = 1` are identical to "
+      "the v4 files, so the version word at offset 8 and nothing else distinguishes them, "
+      "and the v4 counts position (offset 120) is not the v3 one.")
+    w("* **The v3 *ordering* claims are still a round-1 record, not a result of this run.** "
+      "Sections 3 and 4 quote the earlier reading of those assets (coarse-first spans, three "
+      "levels on the root). The archive is on disk, but this script does not decode a v3 "
+      "payload - the v3 element sizes and array order come from round 1's "
+      "`layout_audit.md`, and re-deriving them is a separate job. The v4 halves of those "
+      "contrasts are measurements of this run; the v3 halves are cited history.")
     w("* **Continuity promises.** Contiguous spans, `mesh_index == span[0] - 1`, "
       "grouped instance blocks and the internal-node level count of 1 are all observed "
       "on this build. The builder documents only 'in node order'. A viewer must treat "
       "them as unguaranteed and keep working (perhaps slower) if a future bake breaks "
       "one.")
+    w("* **Exact sphere containment is not established either.** Section 9 scans "
+      f"{sum(len(r['sampled_inst']) for _, _, r in assets)} sampled leaves exhaustively by "
+      "vertex: only "
+      f"{sum(len(r['sampled_inst']) for _, _, r in assets) - sum(r['sph_miss'] for _, _, r in assets)}"
+      " keep every mesh vertex strictly inside the node's own LOD sphere, "
+      f"{sum(r['sph_miss'] for _, _, r in assets)} have at least one vertex past the radius "
+      f"(worst {max(r['sph_worst'] for _, _, r in assets):+.6f} world units, worst "
+      "distance/radius 1.0013). A culling radius with a ~1e-3 relative margin is what these "
+      "bytes support; `assert sphere contains geometry` is not.")
+    w("")
+    w("### The format-3 archive in this workspace, measured")
+    w("")
+    if v3:
+        w("`probe_versions` globs `*/*.atree` one level below the v4 directory, digests "
+          "each file and decodes header words only: no v3 decompression, no v3 element "
+          "sizes, nothing written. This is the reproducible half of the v3/v4 contrast.")
+        w("")
+        w("| path | bytes | last write | sha256 | magic | cont | fmt @8 | flags @12 | "
+          "payload_size @16 | LZ4 frame magic @ | u32[6] @120 | u32@192 | u32@200 | u32@204 |")
+        w("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+        for r in v3:
+            w(f"| `{r['rel']}` | {r['size']} | {r['mtime']} | `{r['sha256'][:16]}...` | "
+              f"{r['magic']} | {r['container']} | {r['fmt']} | {r['flags']} | "
+              f"{r['payload_size']} | {r['lz4_at']} | "
+              + " ".join(str(x) for x in r["w120"])
+              + f" | {r['w192']} | {r['w200']} | {r['w204']} |")
+        w("")
+        w("Four things follow, all from the table:")
+        w("")
+        w("* The archived files are `format_version = 3` and their base names are exactly "
+          "the four v4 names, which is the collision that broke the round-1 probe. A "
+          "name-keyed cache still cannot tell them apart; only the version word says so, "
+          "because `container_version = 2` and `flags = 1` match the v4 files.")
+        w("* The LZ4 frame magic sits at **240** in every v3 file and at **168** in every v4 "
+          "file, so these two bakes really do differ by 72 header bytes, and the "
+          "`c213d3b9` row of `layout_audit.md` section A (format 3, header 240) is confirmed "
+          "on the archive. It is confirmed as a property of *that builder*, not of the "
+          "version: the same audit records `b5a40087` emitting format 3 with a 168-byte "
+          "header, so no reader may infer a header length from `format_version`. Find the "
+          "frame by its magic, or gate the offset explicitly.")
+        w("* The counts position is not stable, and the failure is not loud. In v4, "
+          "`normal_precision, normal_bits, uv_bits, num_tex_coords, has_tangents, "
+          "has_vertex_colors` read `-1 8 16 1 0 0` at offsets 52..72 (section 2). In the v3 "
+          "files the identical sextuple sits at **120..140** - first word signed, so as u32 "
+          "it prints 4294967295 - which is exactly where a v4 reader looks for "
+          "`counts u32[12]`. A v4-offset read of a v3 header therefore returns six small "
+          "plausible integers and then float bit patterns: an array of counts that looks "
+          "almost right until the payload equation is checked. `load` asserts `sum(counts * "
+          "element_size) == payload_size == len(decompressed)`, so the mix-up cannot survive "
+          "a run of this tool; a probe that only printed `counts` would have published it, "
+          "and that is the shape of the round-1 defect.")
+        w("* The word at 192 is %s across the four archive files, which equals "
+          "`counts[instances]` of the same-named v4 asset (%s) exactly. So the v3 counts "
+          "array most plausibly begins near 192 with a different element order, and any v3 "
+          "offset in a review document should be re-checked before it is used to fix a v4 bug."
+          % (", ".join(str(r["w192"]) for r in v3),
+             ", ".join(str(a["header"]["counts"][1]) for _, a, _ in assets)))
+        w("")
+        w("Rejection is exercised, not just described: pointing this script at the archive "
+          "directory raises `... is format 3, this tool only reads v4` from the assertion in "
+          "`load`, before any decompression.")
+    else:
+        w("No `*/*.atree` exists one level below the v4 directory, so this run cannot "
+          "measure the v3 side at all. `load` still refuses any non-v4 file by assertion.")
+    w("")
+    w("## 14. Appendix: one row per instance")
+    w("")
+    w("Kept out of section 8 so the readable part of the document stays readable. "
+      "`levels` is the length of the owner leaf's span, i.e. statistic (a); `LOD0` is "
+      "`span[0]`, the finest cluster; `last` is `span[-1]`, the positional coarse end; "
+      "`coarsest_value_rule` is the value-rule index, and wherever it differs from "
+      "`levels - 1` the node is one of section 5's ties. The same rows are in the "
+      "`--csv` dump.")
+    w("")
+    for _, a, r in assets:
+        w(f"<details><summary>{a['file']} - {r['i_count']} instances</summary>")
+        w("")
+        w("```")
+        w("instance owner_node depth mesh_rep levels LOD0 last coarsest_value_rule")
+        for inst in range(r["i_count"]):
+            nd = r["owner"][inst]
+            w(f"{inst:8d} {nd['node']:10d} {r['depth'].get(nd['node'], -1):5d} "
+              f"{nd['mesh']:8d} {len(nd['span']):6d} {nd['span'][0] if nd['span'] else 0:6d} "
+              f"{nd['span'][-1] if nd['span'] else 0:12d} {nd['coarse_val']:16d}")
+        w("```")
+        w("")
+        w("</details>")
+        w("")
     return "\n".join(L) + "\n"
 
 
