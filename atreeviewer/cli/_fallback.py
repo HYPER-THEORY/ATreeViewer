@@ -855,12 +855,19 @@ class FallbackResource(object):
         refusals against each other:
 
         - a cluster naming a decode info row that does not exist;
-        - a node naming an instance or a mesh cluster past its table;
+        - a node naming an instance or a mesh cluster past its table, for every node rather
+          than only the leaf rows whose owner columns production actually reads;
         - a node whose voxel span runs off the index array, or names a cluster past the
           cluster table;
         - a cluster claimed by both a leaf and an internal node, which has two transforms;
         - a cluster no node references, refused where its space is asked for rather than
           guessed, because the transform rule is the only thing the answer feeds.
+
+        The instance and mesh id checks are the two places this reader is deliberately
+        stricter than ``HierarchyIndex``, which only ever looks at the owner columns of a
+        leaf: a row the display layer ignores is still a contradiction the file states, and
+        a degraded reader that stays silent about it cannot be the check the migration is
+        measured against.
         """
         clusters = self.clusters
         rows = int(self.decode_infos.shape[0])
@@ -898,6 +905,7 @@ class FallbackResource(object):
         # the leaf rows in reverse and overwrites, which lands on the same row.
         for index in range(total_nodes):
             row = nodes[index]
+            leaf = int(row["child0"]) == INVALID_INDEX
             mesh = int(row["mesh_cluster_index"])
             instance = int(row["instance_index"])
             if instance != INVALID_INDEX and not 0 <= instance < total_instances:
@@ -911,9 +919,15 @@ class FallbackResource(object):
                         "node %d references mesh cluster %d, past the cluster count %d"
                         % (index, mesh, total_clusters)
                     )
-                if mesh not in space:
-                    owner_instance[mesh] = instance if instance != INVALID_INDEX else -1
-                claim(mesh, "part", index)
+                if leaf:
+                    if mesh not in space:
+                        owner_instance[mesh] = instance if instance != INVALID_INDEX else -1
+                    claim(mesh, "part", index)
+                # A mesh named by an internal node claims no space: part space is what a
+                # leaf owns, and production's leaf walk is the only writer of a mesh row's
+                # space and owning instance. Answering "part" here would state a space the
+                # file does not, so the cluster keeps the unreferenced verdict and
+                # ``cluster_space`` refuses it the same way ``space_name`` does.
             start = int(row["voxel_index_offset"])
             count = int(row["voxel_index_count"])
             if count <= 0:
