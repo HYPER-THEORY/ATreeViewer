@@ -324,7 +324,7 @@ def _ladder_rows(reps: Sequence[Any], node: Optional[int] = None) -> List[_Ladde
     mapping outright (``model.ladder_row_error``), so the CLI has to hand over representations
     rather than its own row shape, and it has to do it identically on the standalone path where
     dev1's module cannot be imported at all. A ``RepresentationId`` is wrapped too, because
-    :attr:`_LadderRow.source` is what carries the original back to the caller -- the frozen
+    :meth:`_LadderRow.source` is what carries the original back to the caller -- the frozen
     record has no field for it, and a row that skipped the wrapper would answer the caller's
     ``.source`` read with an ``AttributeError``.
     """
@@ -1583,9 +1583,20 @@ class HeadlessController(object):
         """
         if self.resource is None or index is None or int(index) < 0:
             return None
+        reader = getattr(self.resource, "representation_space", None)
+        if not callable(reader):
+            # A reader with no space authority at all (a stand-in, an older bundled
+            # reader) is not a refusal: :meth:`render_items` then asks the geometry row,
+            # and if neither answers the frame fails naming the space it got.
+            return None
         try:
-            return str(self.resource.representation_space(int(index)))
-        except Exception:
+            return str(reader(int(index)))
+        except Exception as exc:
+            # The owner refused to say. Nothing is guessed here -- the space is left
+            # unresolved, which makes the frame fail -- but the reason is kept, because
+            # without it the only trace of a raising reader is the generic
+            # "unknown representation space ''" naming no cause.
+            self.last_error = "representation_space: %s" % self._one_line(exc)
             return None
 
     def selected_nodes(self) -> List[int]:
