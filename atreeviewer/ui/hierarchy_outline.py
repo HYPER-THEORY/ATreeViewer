@@ -173,10 +173,11 @@ def _representation_route(rep: Any, representation_index: int) -> Any:
 
     The label is the one reference both shipped sessions resolve before they read a number -- the
     controller matches it first and so does :meth:`atreeviewer.ui.facade.FakeController.choose`, the
-    stand-in the UI suite drives -- and contract 10.1 freezes it as unique and ASCII precisely so a
-    pick can be routed on it.  A row that states no usable label keeps the old bare id rather than
-    turning a working click into a refusal; the explicit channels are still there for a caller that
-    wants them (:func:`atreeviewer.cli.controller._explicit_reference`).
+    stand-in the UI suite drives -- and it is already a documented pick argument
+    (``docs/CONTRACT.md`` 528), frozen unique and ASCII by :class:`atreeviewer.core.model.RepresentationId`
+    and checked for uniqueness by the format suite.  A row that states no usable label keeps the old
+    bare id rather than turning a working click into a refusal; the explicit channels are still there
+    for a caller that wants them (:func:`atreeviewer.cli.controller._explicit_reference`).
     """
     if isinstance(rep, dict):
         stated_label = str(rep.get("label") or "").strip()
