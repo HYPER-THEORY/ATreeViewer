@@ -100,27 +100,27 @@ its own name rather than one overloaded replacement:
 | (P3) the fixture-side grouping of one mesh plus its voxel levels | `AtreeBuilder.add_part(mesh, voxels)`, `builder.parts`, `add_instance(part_index, transform)` | **deleted.** The grouping already exists as `node.mesh_representation_index` plus the node's voxel span, which is what `add_node` writes |
 | (P4) the bare English word ("the part of the file that ...", "apart", "partial", "partition", "parts of a split string") | most of `status_text.py`, `theme.py`, `dock_manager.py`, `_deps.py`, `protocol.py` | **unchanged.** Not a hit; never renamed mechanically |
 
-(P2-reject, from Q1.) The space string is a closed set of exactly two values, and the
-places that decide or consume it do not all enforce that today. Landing `local` means
-landing the refusal in the same commit:
+(P2-reject, from Q1.) The space string is a closed set of exactly two values, and every
+place that decides or consumes it refuses a third one. The rename and the refusal landed
+in one commit, as this ruling required:
 
-* `atreeviewer/render/geometry.py:885` is the silent default this ruling exists to
-  close: `view[21] = 1 if str(space) == "assembly" else 0` turns *any* unknown value
-  into local space, so a typo renders instead of failing. Replace it with an explicit
-  two-value map that raises `AtreeFormatError("unknown space %r, expected one of:
-  local, assembly")` on a third value. Lane 21 and `DRAW_PARAMS_LANES` do not move.
-* `atreeviewer/render/geometry.py:1303` builds a `GpuGeometry` with
-  `space=str(getattr(geo, "space", "part"))`. Both halves are wrong under the ruling:
-  the member is read through a string (invisible to an identifier pass) and the
-  fallback guesses a space. Read the attribute and let the absence raise.
-* `atreeviewer/core/model.py::HierarchyIndex.space_name` already refuses an
-  unreferenced row, and `render/geometry.py::transform_for` already refuses an
-  unreadable space (its docstring says a guess is not allowed). Those two stay as
-  behaviour and change only in wording; the rule is that no new `else` branch appears
-  anywhere on the space path.
-* `atreeviewer/cli/_fallback.py::FallbackResource.cluster_space` (renamed with it) must
-  refuse with the reader, not tolerate more than it -- the parity rule dev6 set at
-  `4625d26`.
+* `atreeviewer/render/geometry.py:91-93` is the lane table -- `DRAW_SPACE_LOCAL`,
+  `DRAW_SPACE_ASSEMBLY`, `DRAW_SPACE_LANES` -- and `normalize_draw_space` (`:842-858`)
+  raises `GeometryUploadError` with "draw space %r is not one of %s, so it has no lane 21
+  value and no transform rule" on anything outside it. The silent default that used to be
+  `view[21] = 1 if str(space) == "assembly" else 0` is gone; lane 21 and
+  `DRAW_PARAMS_LANES` did not move.
+* The `getattr(geo, "space", "part")` read that guessed a space is gone with the fallback
+  value: `render/geometry.py:1349` normalizes the member as a `GpuGeometry` is built and
+  `:1481` does the same on the pack path, so an absent or misspelled space raises instead
+  of selecting a lane.
+* `atreeviewer/core/model.py::HierarchyIndex.space_name` (`:585-606`) still refuses an
+  unreferenced row, and `render/geometry.py::transform_for` still refuses an unreadable
+  space. Those two are the behaviour this ruling was written to make universal; no `else`
+  branch survives on the space path.
+* `atreeviewer/cli/_fallback.py` reports the same two tokens and no third (`:1105`), so the
+  degraded reader cannot disagree with the core one about what space a row is in -- the
+  parity rule dev6 set at `4625d26`.
 
 One assertion per site, with a synthetic row whose space is neither value: a test that
 `pack_draw_params(space="asembly")` raises, not one that it returns lane 21 == 0.
@@ -478,7 +478,7 @@ the decision forbids, which is the whole point of Q5.
 | id | location | old | new |
 | --- | --- | --- | --- |
 | D01 | `core/model.py` module docstring | "what clusters a node owns, what space a cluster lives in"; "a part's mesh clusters and a leaf node's voxel levels are in part space" | "what representations a node owns, what space a representation lives in"; "a leaf's mesh representation and its voxel levels are in representation space" |
-| D02 | `voxel_label` format | `"node %d voxel LOD %d (%.4f)"` | **byte for byte unchanged** (Q9). What changes is what the second number means and how it is produced: `model.py:1065` takes `rank` -> `lod_index` (A42), the call site `model.py:488` stops sorting by error and uses the stored order, and the docstring "Coarse to fine rank and the voxel size" becomes "LOD index and the voxel size, LOD0 the finest". dev7's `db03bd9` is the authority for the reversal; this contract only forbids re-wording the printed string |
+| D02 | `voxel_label` format | `"node %d voxel LOD %d (%.4f)"` | **byte for byte unchanged** (Q9). What changed is what the second number means and how it is produced: `model.py:1252-1260` takes the stored rank -> `lod_index` (A42), the call site `model.py:670` walks the stored order without sorting, and the docstring "Coarse to fine rank and the voxel size" is now "The node's LOD index and the voxel size" with LOD 0 the finest (`:1254-1258`). dev7's `db03bd9` is the authority for the reversal; this contract only forbids re-wording the printed string |
 | D03 | `mesh_label` format | `"node %d mesh (%d tris)"` | unchanged (Q9 covers both helpers). `tris` stays: it counts triangles, it does not name a record |
 | D04 | controller fallback label | `"node %s %s cluster %s"` | `"node %s %s representation %s"` |
 | D05 | facade fallback label | `"node {0} {1} cluster {2}"` | `"node {0} {1} representation {2}"` |
@@ -651,23 +651,23 @@ def representation_owner_instance(self, index):
 ```
 
 **Q3 accepted, with the cost measured.** The concern was that `representation_nodes`
-needs a CSR pass at load time on a path whose timing is pinned. Run against the four
-shipped v4 assets with the current reader, best of 20, `py` 3.13:
+needs a CSR pass at load time on a path whose timing is pinned. Re-run 2026-12-13 against the
+four shipped v4 assets with the current reader, best of 20, `py` 3.13:
 
 | tier | nodes | representations | referencing pairs | CSR pass | read + array views |
 | --- | --- | --- | --- | --- | --- |
-| A | 2361 | 1263 | 14730 | 0.296 ms | 88 ms |
-| B | 1573 | 869 | 9590 | 0.164 ms | 80 ms |
-| C | 1235 | 649 | 7129 | 0.129 ms | 12 ms |
-| D | 291 | 177 | 1650 | 0.029 ms | 14 ms |
+| A | 2361 | 1236 | 10069 | 0.437 ms | 63 ms |
+| B | 1573 | 842 | 6443 | 0.296 ms | 56 ms |
+| C | 1235 | 637 | 4657 | 0.224 ms | 13 ms |
+| D | 291 | 165 | 1066 | 0.087 ms | 8 ms |
 
-The pass is `argsort(rep, kind="stable")` plus two `searchsorted` calls over
-`node["mesh_representation_index"]` and the voxel span, and its input size is the pair
-count, which is `nodes + voxel_representation_indices` -- 14730 at the top of the range.
-That is 0.34 % of asset A's read time and two orders of magnitude below the noise in the
-selftest guard (contract 10.8 gives 50 s delivered, 120 s full). Memory is one int64 pair
-array plus an `indptr`: about 240 KB on A. The asset scale is not going to grow by 100x,
-so both members ship, and `representation_owner_node` is `indptr`-derived rather than a
+The pass is one `lexsort` over the `(row, node)` pairs plus a `bincount` and a `cumsum`
+(`model.py:508-520`), and its input is the pair count: leaves plus every voxel index entry
+the spans read -- 10069 on A, which is 1181 mesh pairs and the 8888 index entries. That is
+0.69 per cent of asset A's load time and two orders of magnitude below the noise in the
+selftest guard (contract 10.8 gives 50 s delivered, 120 s full). Memory is a uint32 row of
+10069 entries plus an int64 `indptr` of 1237: about 50 KB on A. The asset scale is not going
+to grow by 100x, so both members ship, and `representation_owner_node` is `indptr`-derived rather than a
 separate cache: one structure answers both questions.
 
 **Q4 accepted, recorded as a contract.** `instance_of_cluster` filled `owner_instance`
@@ -982,15 +982,15 @@ Widest single names, one commit each wherever they appear, by files touched: `cl
 * **`check_ascii`.** `tests/test_static_checks.py::test_everything_is_ascii` covers `.md`
   files, so this document and every documentation pass must stay ASCII. It is the reason
   the Q2 ruling is quoted as a translation in 3.5 rather than in its original wording.
-* **The baseline cannot load an asset.** `atreeviewer/core/model.py:342` indexes the
-  instance row with `instances["part_index"]`, a field v4 removed, so `AssetModel`
-  raises `ValueError` inside the loader instead of taking its documented fallback, and
-  `atreeviewer/core/resource.py:760` reads `self.builder_version`, whose property at
-  `resource.py:175-177` returns `self._header.builder_version` -- a name `container.py`
-  does not define anywhere on the v4 header. Both are the v4 port being unfinished
-  rather than a naming problem, but they mean **the serial rename cannot be validated by
-  loading an asset, only by the format and oracle tests, until those two sites are dealt
-  with.** Rule 6 puts them first.
+* **The baseline could not load an asset.** `atreeviewer/core/model.py` once indexed the
+  instance row with `instances["part_index"]`, a field v4 removed, so `AssetModel` raised
+  `ValueError` inside the loader, and `core/resource.py:760` read a `builder_version` the
+  v4 header does not define. Both are dealt with: no product site reads either name, and
+  the two mentions left are prose that explains the removal (`resource.py:802-805`). So
+  the serial rename is validated by loading an asset, not only by the format and oracle
+  tests -- the 2026-12-13 re-read loaded all four shipped files through `core/resource.py`
+  and through `cli/_fallback.py` and got section 2's counts on both paths. Rule 6 put them
+  first, and the chain that closed them is recorded in 9.1.
 
 --------------------------------------------------------------------------------
 ## 5. Mechanical rules for the rename
@@ -1071,7 +1071,7 @@ delivery had to add and why each one is allowed.
      atreeviewer tests tools --exclude='_rename.py'
    ```
 
-   returns nothing.
+   prints 31 lines today, all quotations or the executor; the form below is the real gate.
 
    As run on the delivery it needs one filter, and the reason is Q2 rather than convenience:
 
@@ -1091,17 +1091,17 @@ delivery had to add and why each one is allowed.
    constant, and the single surviving W5 mention at `model.py:26` is a comment that says the
    builder calls the space that, which is not the constant name.
 
-   G3 -- docs carry the retired word only in an allowed form: every remaining
-   `Cluster` under `docs/` outside this file is inside a backticked builder symbol or a
-   W3 sentence, so
+   G3 -- docs carry the retired word only in an allowed form. Its first reading subtracted
+   the builder's own spellings from every `Cluster` under the shipped documents and expected
+   silence from what was left, so
 
    ```
    grep -rniIE 'cluster' README.md docs/ARCHITECTURE.md docs/FORMAT.md docs/CONTRACT.md \
      | grep -viE 'PackedCluster|AssemblyTreeDefinitions|as the builder names it'
    ```
 
-   returns nothing, and FORMAT.md's single W5 acknowledgement is the only `part space`
-   left in the tree.
+   answered 46 lines on the tree it was written on and 40 today, never none, and the W5
+   acknowledgement it points at is not in `docs/FORMAT.md`; the survivor is `model.py:26`.
 
    That form predates the retirement inventory and cannot be satisfied by it: a section
    whose whole subject is "these are the spellings that went away" has to write them. The
@@ -1112,13 +1112,13 @@ delivery had to add and why each one is allowed.
      docs/FORMAT.md docs/CONTRACT.md | grep -viE '`[^`]*cluster[^`]*`'
    ```
 
-   returns 7 lines on the delivery (56 with the backticked ones included), and they are
-   listed one by one in 9.7: two unbackticked `PackedCluster` table rows, one
-   `cluster element` size row, the quoted requirement-matrix sentence, the frozen
-   format-3 header dump line `offset 116 u32 max_cluster_bricks`, the README builder
-   attribution, and one line of the marked decision-log region. The filter is
-   case-insensitive on purpose: an uppercase builder constant inside backticks is still a
-   quotation, and a case-sensitive filter would report `CLUSTER_DTYPE` as residue.
+   returns 6 lines on the 2026-12-13 re-read (50 with the backticked ones included), and they
+   are listed one by one in 9.7: two unbackticked `PackedCluster` rows, one `cluster element`
+   size row, the quoted requirement-matrix sentence, the README builder attribution, and one line
+   of the marked ruling region that quotes the stale name. The format-3 header dump line left
+   the list when `docs/CONTRACT.md` section 2 was rewritten against the shipped headers. The
+   filter is case-insensitive on purpose: an uppercase builder constant inside backticks is
+   still a quotation, and a case-sensitive filter would report `CLUSTER_DTYPE` as residue.
 
    The same question for the part identifiers:
 
@@ -1129,7 +1129,7 @@ delivery had to add and why each one is allowed.
    ```
 
    returns nothing, so no unquoted retired identifier is left in the documentation, and
-   FORMAT.md's single W5 acknowledgement is still the only `part space` in the tree.
+   `part space` is likewise absent from those four files; the only survivor is `model.py:26`.
 
    G4 -- the scanner agrees, which is the gate that did not exist in round 1:
 
@@ -1219,7 +1219,7 @@ and what it commits the next round to. Nothing below is still open unless it is 
 | Q6 | Keep the `pick` token as written; change the prose. | 2.B B02 | No grammar change, so `test_static_rules.py`'s README mirror stays row-for-row except for the keys in 2.B |
 | Q7 | The `describe` top-level key is **`representations`**. | 2.B B16 | README's literal samples change (D19). The 10.6 sibling-key reading that round 1 recorded is kept as the reason; a one-line escape hatch is written next to it in case the leader later prefers the singular |
 | Q8 | `parts_lost_below` -> **`rows_lost_below`**, and no archive version field is added. | 2.C C06 (the key) and C06b (no version field) | 17 `rename-archive-key` hits, all in `tools/visual_acceptance.py`. Old manifests are simply re-generated; nothing reads them back |
-| Q9 | Label strings stay **byte-for-byte unchanged**; their meaning becomes the LOD index with LOD0 = finest. | 2.D D02/D03, 2.A A42 (`rank` -> `lod_index`) | Zero pixel churn from labels. The call site is `atreeviewer/core/model.py:488`. The ordering claim itself stays dev7's (section 7) |
+| Q9 | Label strings stay **byte-for-byte unchanged**; their meaning becomes the LOD index with LOD0 = finest. | 2.D D02/D03, 2.A A42 (`rank` -> `lod_index`) | Zero pixel churn from labels. The call site is `atreeviewer/core/model.py:670`. The ordering claim itself stays dev7's (section 7) |
 | Q10 | The badge keeps **`"vox #7"`**, because `pick` consumes it. | 2.D D06, D19 | `tools/pixel_baseline/02_hierarchy_outliner.png` is regenerated once, inside commit 5 of rule 6, and that regeneration is called out in the commit message rather than happening silently |
 
 ### 6.11 Still open, and who owns each
@@ -1449,16 +1449,16 @@ case that pins it (42 cases now, from the 28 round 2 ended with).
 ```
 G1 0 lines           (133 with only round 2's exclude, 76 with the executor out, 14 in scope)
 G2 0 lines           (21 before the quotation filter, all 21 naming the stored column)
-G3 7 lines           (56 including backticked quotations), 0 unquoted part identifiers
+G3 6 lines           (50 including backticked quotations), 0 unquoted part identifiers
 G4 exit 0, 0 actionable hits, in 60 files
-G5 6 marked locations: 45 region hits in CONTRACT, 29 in FORMAT, three test names, and this
+G5 7 marked locations: 34 region hits in CONTRACT, 29 in FORMAT, three test names, and this
    file's own mentions of the marker form
 ```
 
-G4's gross hit total is the one number in this section that is not stable: it was 2039
-before this section was written and 2099 after, because every retired spelling quoted here
-is a counted hit and W7 excludes this file from the action totals rather than from the
-count. The actionable column is the invariant, and it is 0 in every run recorded above.
+G4's gross hit total is the one number in this section that is not stable: 2039 before
+this section was written, 2099 after, 2166 on the 2026-12-13 re-run, all over 60 files,
+because every retired spelling quoted here is a counted hit and W7 excludes this file
+from the action totals rather than from the count. The actionable column stays 0.
 
 and the two checks the delivery report as its own:
 
@@ -1475,23 +1475,23 @@ instrumented runs are counted rather than skipped.
 
 ### 9.7 Residue allowlist
 
-Scanner hits per root, on the delivered tree, with `docs/NAMING.md` held out because its
-own rows are a moving number (521 at this writing, and every sentence added here grows it):
+Scanner hits per root, re-counted 2026-12-13 with this round's scratch patches deleted. The
+`docs/NAMING.md` column is held out: its own rows are a moving number (518 now, and prose grows it).
 
 | class | README | product | tests | tools | docs | review | reason |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `keep:upstream-name` | 2 | 43 | 28 | 0 | 140 | 0 | builder struct, column and record names the format contract quotes, plus the one W5 space mention |
+| `keep:upstream-name` | 2 | 43 | 28 | 0 | 140 | 0 | builder struct, column and record names the format contract quotes, plus the W5 space comment at `model.py:26` |
 | `keep:english` | 4 | 39 | 77 | 3 | 26 | 0 | P4: ordinary English ("part of the picture", "clustering at one edge") |
-| `keep:forensic-report` | 0 | 0 | 0 | 0 | 174 | 0 | `docs/v4_gaplist.md` and `docs/order_impact.md`, section 7 |
-| `keep:byte-authority` | 0 | 15 | 10 | 0 | 26 | 0 | Q2: the bytes and the offsets do not change, so the lines that state them keep the stored spelling |
-| `keep:annotated` | 0 | 0 | 3 | 0 | 74 | 0 | the `naming:keep` markers, G5: 45 in CONTRACT, 29 in FORMAT, three test names |
-| `keep:naming-table` | 3 | 0 | 9 | 145 | 3 | 0 | rows whose subject is a retired spelling, in the suites and in the tools |
+| `keep:forensic-report` | 0 | 0 | 0 | 0 | 112 | 0 | `docs/v4_gaplist.md` (104) and `docs/order_impact.md` (8), section 7 |
+| `keep:byte-authority` | 0 | 15 | 10 | 0 | 24 | 0 | Q2: the bytes and the offsets do not change, so the lines that state them keep the stored spelling |
+| `keep:annotated` | 0 | 0 | 3 | 0 | 63 | 0 | the `naming:keep` markers, G5: 34 in CONTRACT, 29 in FORMAT, three test names |
+| `keep:naming-table` | 3 | 0 | 9 | 145 | 2 | 0 | rows whose subject is a retired spelling, in the suites and in the tools |
 | `keep:forensic-probe` | 0 | 0 | 0 | 76 | 1 | 0 | the `tools/_` survey scripts, section 7 |
 | `keep:executor-map` | 0 | 0 | 0 | 103 | 0 | 0 | `tools/_apply_naming.py`, whose body is old-spelling to new-spelling pairs |
-| `keep:review-record` | 0 | 0 | 0 | 0 | 0 | 574 | `docs/review/**`, another member's tree, recorded and never rewritten |
-| **total** | **9** | **97** | **127** | **327** | **444** | **574** | 2099 hits over 60 files, 0 of them actionable |
+| `keep:review-record` | 0 | 0 | 0 | 0 | 0 | 720 | `docs/review/**`, another member's tree, recorded and never rewritten |
+| **total** | **9** | **97** | **127** | **327** | **368** | **720** | 2166 hits over 60 files, 0 of them actionable |
 
-The seven documentation lines G3 leaves, in order of appearance and each with the rule that
+The six documentation lines G3 leaves, in order of appearance and each with the rule that
 allows it:
 
 | line | content | allowed by |
@@ -1501,7 +1501,7 @@ allows it:
 | `docs/FORMAT.md:1204` | table row `4 PackedCluster \| holds \| 64 bytes ...` | Q2, same |
 | `docs/FORMAT.md:1268` | size row `cluster element` | Q2, the element the array stores |
 | `docs/FORMAT.md:1316` | quoted requirement-matrix sentence | inside the marked Appendix B region, G5 |
-| `docs/CONTRACT.md:89` | `offset 116 u32 max_cluster_bricks` | frozen format-3 header dump, section 7 |
+| (was `docs/CONTRACT.md:89`) | the `offset 116 u32 max_cluster_bricks` dump line | gone with section 2's 2026-12-13 rewrite, so the list is six rows |
 | `docs/CONTRACT.md:6806` | quotes "the part of a cluster" as the stale name | inside the marked ruling region 6762..6925, G5 |
 
 Nothing else in `atreeviewer/`, `tests/`, `tools/visual_acceptance.py` or the shipped
@@ -1523,10 +1523,10 @@ documentation carries a retired spelling outside those classes.
   values. They are numeric-truth work, which round 3's brief excluded, and two of them
   (`ErrorWordingTest`) compare frozen `docs/CONTRACT.md` sentences against the message a
   refusal now prints, which is dev5's ruling text, not a name.
-* **`docs/CONTRACT.md` section 2 still states container 2, format 3, a 240 byte header and
-  56 byte instances** while rows 3 and 4 of the same table carry the v4 array names. That is
-  a documentation-truth edit, it is outside this round's scope list, and it should not be
-  inferred from the naming pass.
+* **`docs/CONTRACT.md` section 2 stated container 2, format 3, a 240 byte header and 56 byte
+  instances** while rows 3 and 4 of the same table carried the v4 array names. That is closed
+  on 2026-12-13: section 2 now reads the four shipped headers back -- container 2, format 4,
+  the 168 byte header, the twelve-array table -- and names the four files it measured.
 * **The recorded default-tier manifest** still names cases by their pre-rename functions, so
   cases that only run in the default tier are attributed to old names until someone re-runs
   that tier with `--refresh`.

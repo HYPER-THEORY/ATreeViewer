@@ -1,13 +1,13 @@
 # Order impact: what breaks when LOD0 stops meaning "coarsest"
 
-Prepared by dev7 for the atree v3 -> v4 migration. Scope is the **representation
-order reversal only**: the header/instance/`part_index` changes are dev3, dev4,
-dev6 and dev8's territory and are named here only where an ordering conclusion
-depends on them.
+Prepared by dev7 for the atree v3 -> v4 migration and re-measured by dev8 on the shipped
+2026-12-13 bake. Scope is the **representation order reversal only**: the header and the
+instance-layout changes are dev3, dev4, dev6 and dev8's territory, named here only where an
+ordering conclusion depends on them.
 
-Nothing in `atreeviewer/` was modified. The only files added by this task are
-`docs/order_impact.md` (this file) and `tools/_order_scan.py` (a read-only byte
-probe). Both live on branch `dev/7`.
+Nothing in `atreeviewer/` was modified; the files that task added are this document and
+`tools/_order_scan.py`, a read-only byte probe. **Section 0 is the current measurement.**
+Sections 1 to 4 are dev7's snapshot of the tree before the rename; read them as history.
 
 --------------------------------------------------------------------------------
 ## 0. The measured fact
@@ -25,18 +25,18 @@ Reproduce:
     py tools/_order_scan.py <path>...          # v4 layout
     py tools/_order_scan.py --v3 <path>...     # retired layout
 
-Results, all four shipped assets plus the archived tier D:
+Re-measured 2026-12-13 on the shipped bake; keys `nodes`, `representations`, `vci_entries`:
 
-    asset  fmt  nodes  clusters  vci    multi level nodes  asc  desc  ties at coarse end
-    A      4    2361   1263      13549  1181               1181 0     416
-    B      4    1573   869       8803   787                787  0     318
-    C      4    1235   649       6511   618                618  0     264
-    D      4    291    177       1504   146                146  0     27
-    D      3    291    167       922    147                0    147   (n/a)
+    asset  fmt  nodes  representations  vci    multi level  increasing  desc  tied coarse end
+    A      4    2361   1236            8888   1181        1087        0     94
+    B      4    1573   842             5656   787         786         0     1
+    C      4    1235   637             4039   618         618         0     0
+    D      4    291    165             920    146         146         0     0
+    D      3    291    167             922    147         0           147   n/a, archived bake
 
-Every `payload_size` in the header equals `sum(counts * element_size)` and equals
-the decompressed length on all four new assets, so the probe is reading the real
-array table and not a coincidence. Four independent conclusions:
+The `order` key is `cache/w3_numbers/constants.json`; the probe prints retired column labels,
+and every `payload_size` equals `sum(counts * element_size)` and the decompressed length on
+all four assets, so the table is the real array table. Four independent conclusions:
 
 1. **The ladder direction flipped.** `v3 D` stores 147 strictly descending
    `lod_error` sequences; `v4 D` stores 146 ascending ones; A, B and C are 100
@@ -45,30 +45,30 @@ array table and not a coincidence. Four independent conclusions:
    the `desc` column and in the `mixed` / `flat` lines of the full output are the
    load-bearing numbers. The reversal is in the file, as the builder comment says,
    not in our reading of it.
-2. **It is non-decreasing, not strictly increasing.** 27 to 416 nodes per asset
-   (about 18 to 35 percent) repeat the *coarsest* value in the last two slots, and
-   **no** node ever repeats the finest value. Example, `v4 D` node 4, ten levels:
+2. **It is non-decreasing, not strictly increasing.** 94 of A's 1181 multi-level spans and 1 of
+   B's 787 repeat the *coarsest* value in the last two slots; C and D repeat it nowhere, and no
+   node repeats the finest (keys `ties_coarse_end`, `ties_fine_end`). Tier A node 55, nine levels:
 
-       0.001757, 0.002029, 0.002343, 0.002705, 0.003124,
-       0.003607, 0.004165, 0.005820, 0.008521, 0.008521
+       0.001795, 0.002628, 0.003848, 0.005634, 0.008249, 0.012078, 0.017683,
+       0.025890, 0.025890   (key `tied_spans_first20`; dev7's ten-level tier D ladder was pre-dedup)
 
-   Any new corruption gate on the ladder must therefore be **non-decreasing**; a
-   strictly-increasing gate rejects a quarter of a real asset. This is a direct
-   input to dev3's `container.py` checks and to dev6's mirrored reject list.
-3. **The ties are at the end that `default_representation` selects.** "The
-   coarsest level" is not a unique cluster on those nodes, so every tie-break we
-   keep is an observable choice, not an implementation detail. See section 3, R3.
-4. **The old FORMAT.md 8.1 sentence is now false in both directions.** It claimed
-   the stored order is coarse to fine *and* that the reader preserves it. The
-   first half is what flipped; the second half was never literally true, because
-   `representations()` sorts (see section 2).
+   Any new corruption gate on the ladder must therefore be **non-decreasing**; a strictly-
+   increasing gate rejects 94 spans on tier A and one on tier B, so it fails on two of the four
+   shipped files. 10.82 took it, and `core/container.py:639-667` enforces it on both readers.
+3. **The ties are at the end that `default_representation` selects.** "The coarsest level" is
+   not a unique representation on those 94 tier A and 1 tier B nodes, so every tie-break we keep
+   is an observable choice, not an implementation detail. See section 3, R3, and 10.80.
+4. **The old FORMAT.md 8.1 sentence was false in both directions.** It claimed the
+   stored order is coarse to fine *and* that the reader preserves it. The first half is
+   what flipped; the second half was never literally true, because `representations()`
+   sorted. 10.79 deleted the sort, so section 2 below reads as the pre-change snapshot.
 
 Shape of the shipped trees, `v4 D` and `v4 C`, measured with the same probe:
 
     D: 291 nodes = 145 internal + 146 leaf
        internal: every one carries exactly 1 voxel level, 0 carry >= 2
-       leaf    : every one carries >= 1 voxel level AND a mesh cluster
-    C: 1235 nodes = 617 internal + 618 leaf, same distribution (leaf max 10 levels)
+       leaf    : every one carries >= 1 voxel level AND a mesh representation
+    C: 1235 nodes = 617 internal + 618 leaf, same distribution (leaf spans 5 or 6 levels)
 
 Three consequences that reorder the risk list:
 
@@ -115,52 +115,52 @@ side are the deviation.
 The repository currently uses one word for three things, which is why this change
 is easy to get wrong. Naming them is most of the fix.
 
-    stored index   the position of a cluster inside
-                   voxel_cluster_indices[voxel_index_offset .. +count)
+    stored index   the position of a representation inside
+                   voxel_representation_indices[voxel_index_offset .. +count)
                    v3: coarse -> fine.   v4: fine -> coarse.
     error rank     the position after sorting by lod_error magnitude
                    descending (0 = biggest error = coarsest)
-                   this is what representations() returns TODAY, whatever the file says
+                   what representations() returned at dev7's snapshot; 10.79 retired it
     label number   the integer in "node %d voxel LOD %d (%.4f)"
-                   today = error rank, i.e. LOD 0 = coarsest
+                   today = stored index, so LOD 0 = finest (`core/model.py:1252-1260`)
 
-The user's decision is: **stop sorting, publish the stored index, and let LOD 0
-be the finest.** So after the change `stored index == label number` and
-`error rank` is no longer computed anywhere. Getting that into every consumer at
-once is the whole task; half-migrating is what produces a picture that is wrong
-but quiet.
+The ruling is 10.79: **stop sorting, publish the stored index, and let LOD 0 be**
+the finest. `stored index == label number` holds on the core side and `error rank` is
+computed nowhere there; `cli/_fallback.py:1255-1259` is the copy that still sorts.
+Getting the change into every consumer at once is the rest of the task; half-migrating
+is what produces a picture that is wrong but quiet, which is what 10.79 forbids.
 
 --------------------------------------------------------------------------------
 ## 2. Why the reversal does not fail on its own today
 
-`atreeviewer/core/model.py:463` `representations()` ends with
+`atreeviewer/core/model.py:638` `representations()` no longer ends with what dev7 quoted:
 
-    order = np.argsort(-errors, kind="stable")     # model.py:480
+    order = np.argsort(-errors, kind="stable")     # old model.py:480, deleted by 10.79
 
-so it **re-imposes coarse -> fine no matter what the file stores**. The v4
-container migration alone (dev3, already committed as `9a0f03b` on `dev/3`)
-therefore does not visibly change the viewer at all: the sort silently absorbs the
-reversal, and the labels keep saying LOD 0 = coarsest.
+so it used to **re-impose coarse -> fine no matter what the file stores**. The v4
+container migration alone (dev3, committed as `9a0f03b` on `dev/3`) therefore did not
+visibly change the viewer: the sort silently absorbed the reversal and the labels kept
+saying LOD 0 = coarsest. That shield is gone in `core/` and still active in the CLI copy.
 
-That is the single most important structural fact in this document.
+That was the single most important structural fact at dev7's snapshot.
 
-* Nothing will break loudly when dev3's change lands. `test_cli_end_to_end.py:2446`
-  and `:1135` assert descending `lod_error` on the *output of the sort*, so they
-  stay green; they would only go red if the sort is removed.
-* The moment we honour the user's decision (return stored order), every one of
-  those assertions flips meaning, and the flip is a **semantic relabel**, not a
-  crash. Code that reads `reps[0]` will keep running and start drawing the wrong
-  level.
-* Corollary: the reversal must be landed as one reviewed change across
-  `representations()`, `default_representation()`, `voxel_label()`, the CLI
-  degraded copy, the oracle, the fixtures and the tests. Landing it "file first,
-  consumers later" leaves the viewer confidently wrong with a green suite.
+* Nothing broke loudly when dev3's change landed. The suite then asserted descending
+  `lod_error` on the *output of the sort*, so it stayed green; the order claims now name
+  the stored list directly, at `tests/test_cli_end_to_end.py:2721-2726` and `:1336`.
+* Honouring 10.79 flipped the meaning of every one of those assertions, and the flip is a
+  **semantic relabel**, not a crash: code that reads `reps[0]` keeps running and starts
+  drawing the wrong level. `test_core_format.py:1702` and `:1725` are the surviving form,
+  "the published list is the stored order, LOD 0 first".
+* Corollary, still open: the reversal had to land as one reviewed change across
+  `representations()`, `default_representation()`, `voxel_label()`, the CLI degraded copy,
+  the oracle, the fixtures and the tests. The core side and the fixtures landed; the oracle
+  copy at `cli/_fallback.py:1255-1259` still sorts, and that is the half 10.79 leaves open.
 
-There is also no gate anywhere that a mis-ordered ladder trips. Grepping
-`monoton|strictly` in `atreeviewer/core/` finds only the *brick* vertex-offset
-rule (`core/resource.py:563`, `:574`). A file whose per-node chain is neither
-direction today reads as fine and gets silently re-sorted. Recommendation R8
-below adds that gate.
+The missing gate is also gone: R8 became 10.82. Grepping `monoton|strictly|non-decreasing`
+in `atreeviewer/core/` now finds the ladder rule at `core/container.py:639-667`, mirrored
+at `cli/_fallback.py:990-1005`, beside the *brick* vertex-offset rule in the same file
+(`core/resource.py:615-626`). A file whose per-node chain decreases is refused by name; a
+because 94 tier A spans and one tier B span are tied and shipping.
 
 --------------------------------------------------------------------------------
 ## 3. Impact list, ordered by risk
@@ -170,195 +170,195 @@ wrong level is drawn, or the wrong tick appears, with no exception and no red
 test.
 
 ### R1. `pick <integer>` changes target silently -- CLI grammar
-`cli/controller.py:1175`, reached from `_match_representation`
-(`:1132`), documented at `cli/protocol.py:46` and `:43`.
+`cli/controller.py:1184` `representations()`, reached from `_match_representation`
+(`:1298`), documented at `cli/protocol.py:52` and the `pick` row at `:55`.
 
     if 0 <= number < len(reps):
         match = reps[number]           # index branch wins
-    else: ... cluster id fallback
+    else: ... representation id fallback
 
-* Current assumption: `reps` is coarse -> fine, so `pick 11 0` is node 11's
-  coarsest proxy and `pick 11 5` a mid level.
+* Assumption at dev7's snapshot: `reps` was coarse -> fine, so `pick 11 0` was node
+  11's coarsest proxy and `pick 11 5` a mid level. It is the stored order now.
 * After the change: the same line selects from the opposite end. The mesh keeps
   its slot only by luck (it is still appended last).
 * Failure mode: **fully silent.** An integer is in range before and after, so no
   error is possible. Every recorded repro, acceptance note, bug report and shell
   history that says `pick N k` now means a different level.
-* Fix: keep index semantics (they are the documented grammar) but make the index
-  visible in the reply. `representations()` already emits `"index"`
-  (`controller.py:1040`) and `"lod_error"`, and `choose()` already echoes both, so
-  the machine evidence exists; what must change is the *human* documentation: the
-  verb description `"representations of one node, coarse voxel to mesh"`
-  (`protocol.py:43`) must read `"finest voxel to coarsest, mesh last"`, and the
-  help/selftest narrative for `pick` should say the list is LOD0=finest.
+* Fix, landed: index semantics stay (they are the documented grammar) and the position is
+  visible in the reply -- `representations()` stamps `"index"` at `controller.py:1203` and
+  `_representation_row` carries `lod_error`. What changed is the *human* prose: the verb
+  description is now "representations of one node, in stored order: voxel levels from LOD0
+  (finest), then the mesh appended after them" (`protocol.py:52`), and the `pick` row
+  (`protocol.py:55`) says a number is that node's representations row first and its
+  representation index otherwise.
 
 ### R2. `node_summary` becomes internally contradictory -- two keys, two directions
-`core/resource.py:789-832`.
+`core/resource.py:870-900` (`node_summary`), built from `hierarchy.representations`.
 
-    "voxel_clusters": voxels,                     # :818  node_voxel_clusters -> STORED order
-    "representation_labels": [rep.label ...],     # :829  representations()    -> SORTED order
+    "voxel_representations": voxels,             # :887  node_voxel_representations -> stored
+    "representation_labels": [rep.label ...],     # :898  representations()   -> stored order
 
-* Current assumption: stored == sorted, which v3 guarantees. The docstring at
-  `:793-796` states the labels are "coarse to fine with the mesh last".
+* Assumption at the snapshot: stored == sorted, which v3 guaranteed. The docstring then
+  stated the labels were "coarse to fine with the mesh last"; that sentence is retired.
 * After the change: if only `representations()` is switched, the two agree again;
-  if the sort is removed but the caller ordering assumption elsewhere is not, the
-  same dict reports `voxel_clusters` fine -> coarse while `representation_labels`
-  stays coarse -> fine. A reader that zips them (the natural thing to do, and what
-  `node_voxel_clusters` invites) pairs LOD 0 with the coarsest cluster.
+* The hazard dev7 described is closed: one source feeds both keys. `node_summary` reads
+  `hierarchy.node_voxel_representations(index)` (`resource.py:877`, defined at
+  `model.py:608`) for `voxel_representations` and `hierarchy.representations(index)` for the
+  labels, and 10.79 makes the second consume the first verbatim, so neither can be sorted.
 * Failure mode: **silent**, and it is in the payload both the UI inspector and the
   CLI `describe` render.
-* Fix: make `node_voxel_clusters` the single source of the ladder order and have
-  `representations()` consume it verbatim (it already calls it at `model.py:475`),
-  so both keys come from one place. Then update the docstring to "LOD 0 is the
-  finest level" and add a summary assertion to a test.
+* Fix, landed: `node_voxel_representations` is the single source of the ladder and
+  `representations()` calls it at `model.py:658`, so both keys come from one place. The
+  docstring says LOD 0 is the finest level (`model.py:640-655`), and the summary shape is
+  asserted by `tests/test_core_format.py:1702` and `:1725`.
 
 ### R3. The coarsest level is not unique; the tie-break must be decided, not inherited
-`core/model.py:480` (stable sort), `core/model.py:901-950`
-(`_build_representatives`, `err > coarse_err` at `:928` and `err <= fine_err` at
-`:933`), `core/resource.py:344` and `:348`.
+`core/model.py:1103-1124` (`HierarchyProjection._build_representatives`, defined `:1083`,
+with `err > coarse_err` at `:1115` and `err < fine_err` at `:1120` -- the symmetric pair
+10.80 rules), and `core/resource.py:326-365`. The sort dev7 cited at `model.py:480` is gone.
 
-* Current assumption, stated at `model.py:911-913`: "the coarsest is the *first*
-  stored entry among the maximum errors and the finest the *last* among the minimum
-  ones". Both tie-breaks are expressed against the **stored** order, which flipped.
-* After the change: two things move. "First stored among the maxima" is now the tie
-  member closest to the *fine* end, and the finest rule inverts outright, because
-  "last stored among the minima" was the old tail of the list and is the old tail
-  of a tie group that no longer sits at the end. Since 27 to 416 nodes per asset
-  repeat their coarsest value, `default_representation` changes cluster on that
-  fraction of nodes once an internal node carries a multi-level ladder. It cannot
-  be observed on the shipped assets, where every internal node has exactly one
-  level, which is what makes it a latent rather than an immediate defect.
+* Assumption at the snapshot: "the coarsest is the *first* stored entry among the maximum
+  errors and the finest the *last* among the minimum ones", both expressed against the
+  stored order, which had flipped. `model.py:1096` states the surviving rule instead.
+* What moved: the old code took the coarsest with `>` and the finest with `<=`, so a finest
+  tie resolved to the *later* entry while a coarsest tie resolved to the earlier one. Both
+  comparisons are strict today, which is exactly 10.80's single tie-break: the smallest LOD
+  number wins at either end. Since 94 tier A spans and one tier B span repeat the coarsest
+  value, `default_representation` changed representation on that fraction of leaves when the
+  direction flipped, and it is observable today: the tied pair is at the coarse end of a leaf
+  ladder, not hidden behind an internal node. Only `coarsest_voxel` and `finest_voxel` name
+  the ends, and `cli/_fallback.py:244-288` reimplements them by value rather than by slot.
 * Failure mode: **silent** and asset-dependent; the batch path
-  (`rep_cluster`) and the per-node path (`default_representation`) can pick
+  (`HierarchyProjection.rep_index`) and the per-node path (`default_representation`) can pick
   different members of a tie if one is updated and the other is not.
 * Fix: state the tie-break in one sentence and make both implementations use it.
   Recommended wording: "among representations with equal `lod_error`, the one with
-  the smaller LOD number (the earlier stored entry) wins" -- one rule for both ends,
-  which replaces the asymmetric pair the code carries today (`>` for coarsest, `<=`
-  for finest, so the finest tie currently takes the *later* entry). Positional
-  `rows[0]` / `rows[-1]` must disappear from both, see R4.
+  the smaller LOD number (the earlier stored entry) wins" -- one rule for both ends. That is
+  the wording `model.py:1096` and `resource.py:343-350` now carry, and the asymmetric pair
+  dev7 measured (`>` for coarsest, `<=` for finest) is gone. Positional `rows[0]` /
+  `rows[-1]` no longer appear in either path, which is R4's outcome rather than its risk.
 
 ### R4. `default_representation` is implemented twice, and the two copies have opposite robustness
-`core/resource.py:329-348` (positional) versus `core/model.py:901-950` (value
-based), both feeding the same UI bundle keys
-(`ui/facade.py:1016`, `:1064`, `:1316-1317`; consumed at
-`ui/hierarchy_outline.py:338-339`, `:509-510`, `:832-840`).
+`core/resource.py:326-365` versus the batch twin `core/model.py:1083-1138`, both feeding the
+same UI bundle keys: the facade representation rows and the outliner's badge and tick. The
+cites dev7 wrote (`resource.py:329-348`, `model.py:901-950`, `facade.py:1016`, outline
+`:338-340`) predate the rename and the flip, so they are quoted here as the snapshot.
 
-* `resource.default_representation` answers branch one with `reps[0]` (`:344`) and
-  branch three with `reps[-1]` (`:348`). Both are pure position.
-* `HierarchyProjection._build_representatives` answers the same two questions by
-  scanning values (`coarse_err` / `fine_err`), so it stays correct untouched.
-* After the change, if only the positional copy is fixed, the outliner badge and
-  the tick in the representation menu (`representation_ref`, outline `:832`)
-  disagree with what `pick` restores, node by node, with nothing raising.
-* Fix: delete the positional branches. `default_representation` should ask the
-  projection for `rep_cluster[row]`, or both should call one shared helper (R7).
-  CONTRACT 10.2 already says one facade owns the rule; today two implementations
-  of it live in `core/`.
+* `resource.default_representation` answered branch one with `reps[0]` (then `:344`) and
+  branch three with `reps[-1]` (then `:348`) -- pure position. 10.81 removed both reads:
+  `:357` calls `coarsest_voxel(reps)` and `:365` calls `finest_voxel(reps)`.
+* `HierarchyProjection._build_representatives` answered the same two questions by scanning
+  values (`coarse_err` / `fine_err`), which is why it stayed correct untouched and why the
+  two paths agree today; 10.80 makes the parity test prove it node for node.
+* **Closed on the core side.** The badge, the menu tick (`representation_ref`) and what
+  `pick` restores follow one value rule, so the split dev7 predicted cannot occur in `core/`.
+* Fix, landed: the positional branches are gone and the two helpers own the ends.
+  `core/resource.py:343-350` says so and names the batch twin as the reason. CONTRACT 10.2
+  and 10.70 keep one facade owning the rule; R5 and R7 are where it is still split.
 
 ### R5. The CLI's degraded copy of the rule hard-codes the old ends
-`cli/controller.py:1086-1130`, comment `:1118-1121`, code `:1125` `reps[0]`,
-`:1129` `reps[-1]`; plus `:1152-1154` `return reps[-1]` inside
-`_match_representation` when no default row matches.
+`cli/controller.py` routes both ends through `_voxel_endpoint` (`:244-269`), which prefers the
+imported owner and only then scans by value: `_coarsest_voxel` (`:271-278`) and `_finest_voxel`
+(`:281-288`), used at `:1289`, `:1293` and `:1322`; the `reps[0]`/`reps[-1]` reads are gone.
 
-* The comment states the invariant out loud: "representations() arrives in
-  descending lod_error order, so reps[0] is the coarsest level and reps[-1] the
-  finest". It is the only place the assumption is written down for the CLI.
-* `tests/test_static_rules.py:1034-1076` compares this copy against the owner's
-  answer node by node, so **this one fails loudly** whenever the two disagree --
-  provided the fixture actually exercises a branch where they differ. It does not:
-  on both the shipped and synthetic trees a leaf has a mesh (branch two, which is
-  kind based and order insensitive) and an internal node has one level (R12's
-  measurement). The parity test can therefore pass while both copies are wrong in
-  opposite directions.
-* Fix: same helper as R4, and extend the parity fixture with a meshless leaf whose
-  ladder has >= 2 levels and a duplicated coarsest error, which is the only shape
-  that can actually distinguish the two ends.
+* The comment that used to state the invariant out loud ("representations() arrives in
+  descending lod_error order, so reps[0] is the coarsest level and reps[-1] the finest") is
+  retired; `:150-153` names dev1's helpers as the only authority for that answer today.
+* `tests/test_static_rules.py:1048-1075` still compares the degraded copy against the owner
+  node by node, so **this one fails loudly** whenever the two disagree -- but dev7's coverage
+  point stands. On the shipped trees a leaf always owns a mesh (branch two, kind based and
+  order insensitive) and an internal node owns exactly one level (key `internal_census`), so
+  branches one and three never separate on real data. The tied shape does exist, on 94 tier A
+  spans, and it sits at the coarse end of a leaf ladder where the mesh append hides it from
+  `default_representation`; the parity test can still pass while both copies disagree.
+* Fix: the helper is shared (R4), so what is owed is the fixture -- a meshless leaf whose ladder
+  has >= 2 levels and a duplicated coarsest error, the only shape that separates the two ends.
+  It is not in the corpus yet, which keeps this the open half of R5.
 
 ### R6. `representations()` itself: the sort, the rank, and the docstring
-`core/model.py:463-497`; docstring `:465-472`; `voxel_label` `:1065-1068` with its
-"Coarse to fine rank" doc at `:1067`; call site `:488`.
+`core/model.py:638-670` `representations()`; docstring `:640-655`; `voxel_label` `:1252-1260`
+with its stored-rank doc; the mesh append after the voxel levels is `:650-655`.
 
-* Fix: drop `np.argsort`, iterate `clusters` directly, and keep
-  `enumerate(clusters)` as the rank source so LOD 0 is the first stored entry =
-  the finest. Reword the two docstrings. The mesh append stays last, which means
-  the list is deliberately **not** monotonic in error any more: fine -> coarse,
-  then the exact mesh at 0.0. That must be written down (R9), because "the last
-  entry is the finest" was true for two reasons before and is true for neither now.
+* **Landed as written.** `np.argsort` is gone, `enumerate` over the stored span is the rank
+  source so LOD 0 is the first stored entry = the finest, and both docstrings were reworded
+  (`model.py:640-655` and `:1254-1258`). The mesh append stays last, so the list is
+  deliberately **not** monotonic in error: fine -> coarse, then the exact mesh at 0.0. That is
+  written down (R9), because "the last entry is the finest" was true for two reasons before
+  and is true for neither now. The degraded reader is the exception, and it is R7's subject.
 * Failure mode if missed: total relabel, silent.
 
-### R7. The oracle already agrees with the *new* semantics, so the double implementation splits
-`cli/_fallback.py:653-680`.
+### R7. The oracle still sorts, so the degraded reader contradicts the core reader
+`cli/_fallback.py:1242-1259` re-orders every span, and its docstrings at `:33` and `:1245-1249`
+claim the core reader sorts too. It does not: `core/model.py:638-657` returns the stored order
+and forbids a sort, and the fallback's first line still calls its own order the contractual one:
 
-    for order, cluster in enumerate(clusters):        # stored position, no sort
-        "label": "node %d voxel LOD %d (%.4f)" % (node, order, lod)
+        order = sorted(                                # _fallback.py:1255
+            range(len(levels)),                         # :1256-1258, descending lod_error
 
-* `_fallback.py` never sorts. On v3 files it coincided with `model.py`; on v4
-  files it returns fine -> coarse while the product returns coarse -> fine. Since
-  dev3's commit is on `dev/3`, the moment both land the two readers disagree on
-  every multi-level node's labels and indices, and `FallbackParityTest`
-  (`tests/test_cli_end_to_end.py` ASSET_ASSERTION_SITES row 1) is the only thing
-  that can notice -- see R5 for why it may not.
-* Fix: dev6 must be told the decision explicitly (it changes the oracle's label
-  text, not just its byte layout), and this file must not be "fixed" to match the
-  product, which is what the cross-check exists to prevent. Both should be derived
-  from `docs/FORMAT.md` 8.1 only.
+* 10.79 says entry 0 is LOD 0, the finest voxel level, and the LOD number is the stored position.
+  The fallback answers coarse -> fine, so its rank, the label it prints, and the `reps[0] is the
+  coarsest level` premise in `:1247-1249` are all the retired reading. `FallbackParityTest`
+  cannot see this: parity compares two readers, not a reader against the ruling.
+* Fix: delete the sort, take the stored order, let the rank be the position in it, and correct the
+  docstring and the label with it. Do not "fix" the gap by sorting the product side: the
+  cross-check exists to catch exactly that, and 10.79's mirror rule says the degraded reader
+  may be neither looser nor stricter than the core reader it stands in for.
 
-### R8. No reader refuses a mis-ordered ladder
-`core/container.py` has no ladder check at all (it is a byte reader); the
-semantic checks live in `core/model.py:340-432` (`_fill_voxel_space`) and
-`core/resource.py:620-670`.
+### R8. A mis-ordered ladder is refused now -- this item became 10.82
+`core/container.py:639-667` carries the check. The semantic checks dev7 named moved:
+the brick offset rule is at `core/resource.py:615-626`, and `core/model.py:340-432`
+(`_fill_voxel_space`) is no longer at that range after the rename.
 
-* Failure mode: nothing fails; the sort hides it today and the stored order lies
-  about it tomorrow.
-* Fix: add one validation, phrased so it is cheap and vectorised: for each node
-  span, `diff(lod_error[span]) >= 0` (non-decreasing, ties allowed) and
-  `lod_error > 0` for every voxel entry. Mirror it in `_fallback.py` per dev6's
-  "no looser than the product" rule. Report the node, the offset and both offending
-  values in the message, single line ASCII.
-* Do **not** phrase it as strictly increasing: 416 of 1181 multi-level nodes on
-  tier A would be rejected (section 0, finding 2).
+* Failure mode at the snapshot: nothing failed, because the sort hid the direction and nobody
+  asked the file to keep it. Both halves are closed on the core side.
+* Fix, landed: one validation, cheap and vectorised -- each node span's `lod_error` steps are
+  non-decreasing (ties allowed) and every voxel entry carries a positive error. It is mirrored
+  at `_fallback.py:990-1005` per dev6's "no looser than the product" rule, and the message
+  names the node, both values, the representation id and the payload byte in one ASCII line;
+  CONTRACT 10.82 quotes the frozen sentence.
+* It is deliberately **not** strictly increasing: 94 of the 1181 tier A multi-level spans and
+  one of tier B's 787 would be rejected as corrupt (section 0, finding 2).
 
-### R9. UI text, menus and the pick list order
-`ui/hierarchy_outline.py:2067-2110` (`build_representation_menu`), via
-`representations_of` `:1850` -> `facade.representation_items` `:790-812`.
+### R9. UI text, menus and the pick list order -- landed, and the stand-ins are retired
+`ui/hierarchy_outline.py:2103-2153` (`build_representation_menu`), reached through
+`representations_of` `:1886` and `facade.representation_items` `facade.py:955-980`.
 
-* The menu lists rows in list order with no sort of its own, so it flips with R6.
-  A person who reads top to bottom currently sees "coarsest ... finest, mesh";
-  after the change the top entry is LOD 0 = finest.
-* `facade.py:810-811` assigns `row.setdefault("index", position)`, which is the same index the
-  CLI `pick` resolves (R1) -- consistent, good.
-* `ui/facade.py:787-789` `dict_rows[0]` is the last-resort default when the
-  session reports no `default_representation`. Today that is the coarsest proxy;
-  after the change it is the finest, i.e. the most expensive geometry, drawn for
-  every node of a session that cannot answer the question. Silent.
-* `ui/facade.py:3018` and `:3022` `entries[0]` in `ControllerBridge` have the same
-  problem in the opposite direction (a stand-in that used to be the cheapest proxy
-  becomes the finest).
-* Fix: none of these three should hold an opinion. They should report "the session
-  did not answer" and draw nothing, exactly as CONTRACT 10.71 requires for values
-  the asset never stated. If a stand-in must exist, take the mesh row when present,
-  else `None`.
-* The badge text itself is cluster based (`hierarchy_outline.py:368-372`:
-  `"vox {cluster}"`, `"mesh {cluster}"`), so it is order insensitive.
+* dev7's worry was that the menu listed rows in list order with no sort of its own, so a
+  reader going top-to-bottom would flip ends with the stored order. It no longer does: `:2135`
+  sorts with `_ladder_sort_key` (`:163-177`), LOD 0 = finest on top, coarser levels below it.
+* The slot comes from the row's `lod_error` through `lod_index_of`, never from the position the
+  session listed it at, so a producer still returning the retired coarse-to-fine list gets a
+  menu that reads the same way as everywhere else. A mesh, or a row the session refused to
+  number, sorts after every LOD and keeps its relative order, because `sorted` is stable.
+* The label string is unchanged byte for byte; only what its integer means moved. That is the
+  ruling NAMING.md Q9 asked for, and the menu never counts positions to build one.
+* `representation_items` stopped stamping `index` with the list position (`facade.py:973-975`
+  records the reason): after the flip that key read as "the LOD number" and is not, because the
+  mesh row sits in the same list. `facade.py:3377` still stamps `index`, but for material rows.
+* All three list-end stand-ins are gone. `default_representation` answers `None` and reports
+  "answered no default" (`:809-812`, docstring `:785-789`); `ControllerBridge` at `:3197-3221`
+  reads the door plus `chosen_representation` instead of falling to `entries[0]`.
+* The badge is representation-based (`hierarchy_outline.py:391-394`: `"vox {0}"` and
+  `"mesh {0}"` of `representation_index`), so it never named a ladder end and is order blind.
+  Nothing in this item waits on code; the degraded half of the rule is R7 and `cli/_fallback.py`.
 
-### R10. The in-process fake tree teaches the old rule to the UI tests
-`ui/facade.py:2070-2100` (`FakeController._voxel_reps`, comment `:2077-2082`,
-`for rank in range(levels)` with a falling error at `:2084-2085`),
-`ui/facade.py:2251-2270` (`FakeController.default_representation`, `rows[0]` at
-`:2266`, `rows[-1]` at `:2270`), plus `:2057` ("Internal BVH nodes get a coarser
-proxy LOD than their children").
+### R10. The in-process fake tree follows the new rule and records it in comments
+`ui/facade.py:2232-2267` (`FakeController._voxel_reps`, fine-to-coarse note `:2240-2251`,
+`for rank in range(levels)` with a rising error at `:2253-2254`, `"lod_index": rank` at
+`:2265`) and `ui/facade.py:2427-2451` (`FakeController.default_representation`).
 
-* The comment is the clearest statement of the hazard in the repository: "Read the
-  other way round, every consumer that trusts section 3 -- including
-  `default_representation` below -- takes the list end for the finest level and
-  draws the coarsest one."
-* This fake is what `tests/test_ui_docks.py` and `tests/test_ui_app.py` run
-  against, so if it is left coarse-first the UI suite will green-light a UI built
-  on the retired rule.
-* Fix: flip the fake to fine-first with the same non-decreasing error sequence, and
-  flip `default_representation` at the same time. Also worth mirroring R8's tie
-  shape here (one duplicated coarsest value), because the real assets have it.
+* dev7's warning comment -- "every consumer that trusts section 3 ... takes the list end for the
+  finest level and draws the coarsest one" -- was the clearest statement of the hazard in the
+  repository. The fake now writes the stored direction, so the hazard moved to any test that
+  still hard-codes the old reading, which is R11's list.
+* `default_representation` no longer picks an end of the list: a branch goes through
+  `coarsest_voxel` (`:2445`), a meshless leaf through `finest_voxel` (`:2450`), and a row set
+  that states no error is answered only by `sole_row` when it holds exactly one candidate.
+  The three branches match the owner's, which is what CONTRACT 10.2 asks of a stand-in.
+* Still worth adding here, and not open in the product: mirror R8's tie shape (one duplicated
+  coarsest value) so the UI exercises the shape the shipped assets have. Internal nodes keep
+  more than one level on purpose (`:2247-2251`) -- every internal node of all four files
+  carries exactly one -- which is why the coarsest branch is only ever exercised by this fake.
 
 ### R11. Tests that assert the retired direction, or that will pass for the wrong reason
 Full list in section 4. Two deserve a call-out here.
@@ -374,65 +374,65 @@ Full list in section 4. Two deserve a call-out here.
   a list to a recomputation of itself -- it is a tautology, not a guard, and someone
   will later read it as coverage.
 
-### R12. Every fixture in the repository writes a **descending** span, so the new gate is red for the wrong reason
-`tests/fixtures/synth_assets.py:146-159` builds `branch_levels = [1.0, 0.25, 0.125]`
-and `leaf_levels = [0.4, 0.2]`, and every consumer passes them coarse-first:
-`:151`, `:160`, `:190-192`, `:250`, `:268-269`;
-`tests/test_core_format.py:252`, `:306`, `:337`, `:345`;
-`tests/test_channels_synthetic.py:160`, `:184`, `:229`, and its positional
-expectations at `:286-306`.
+### R12. The fixture corpus now writes an **ascending** span, which was the gate's blocker
+`tests/fixtures/synth_assets.py:209-223` builds `branch_levels` as `[0.125, 0.25, 0.5]` and
+`leaf_levels` as `[0.2, 0.4]`, fine first. The writer no longer trusts the caller either:
+`order_voxel_chain` (`tests/fixtures/synth_atree.py:654-671`) sorts every stored chain by
+`lod_error` ascending, so the bytes carry LOD 0 = finest whatever order a call site listed.
+`VoxelSpec` (`:620-623`) additionally refuses a non-positive error, which is R8's other half.
+dev7's `add_part` is `add_group` / `add_voxel_representation` now, and what a placement draws
+comes from the node table rather than a source index, so there is no verbatim list left to flip.
 
-* Current assumption: the writer may emit any order, because the reader sorts it
-  back. Nothing in the corpus has ever had to store the ladder the way v4 does.
-* Measured, not inferred: `py tools/_order_scan.py --v3
-  cache/selftest/synth/default_lz4.atree cache/selftest/synth/torture_lz4.atree`
-  reports 3 of 3 and 2 of 2 multi-level nodes **descending**, with zero nodes whose
-  coarsest or finest value is duplicated, and zero internal nodes carrying more than
-  one level. So the corpus as it stands exercises none of the three risky shapes: no
-  internal ladder (branch one is vacuous), no tie (R3 cannot be observed), no
-  multi-level meshless leaf (branch three is unreachable). The whole fixture corpus
-  therefore passes any implementation of the default rule.
-* Note the writer's own docstring already contradicts it:
-  `tests/fixtures/synth_atree.py:18` advertises "part space voxel level chains with
-  **increasing** `lod_error`", which is the v4 rule, while every call site passes a
-  decreasing list. Whoever flips the fixtures is making the code match a promise that
-  was already written down, not inventing a new one.
-* Consequence for R8: a non-decreasing gate added to `container.py` /
-  `_fallback.py` rejects **all** synthetic assets the moment it lands, and the
-  failure looks like a bug in the gate rather than in the fixtures. `add_part` in
-  `tests/fixtures/synth_atree.py:454` takes the list verbatim and writes it
-  verbatim at `:716`, so the order is the caller's, not the builder's.
-* Consequence for the tests: `tests/test_core_format.py:341` builds an
-  `empty_leaf` with no mesh, which is the only node in the corpus that exercises
-  branch three of `default_representation`, i.e. the one positional read that flips
-  end for end. Flip the fixture ladders and that node starts testing the right
-  thing for the first time.
-* Failure mode: loud, but mis-attributed. Recommended landing order: dev4's fixture
-  writer first (span emitted fine -> coarse), then the gate, then the consumers.
-  Alternatively the gate reports and does not raise for one wave, but that is a
-  ruling for the leader, not a local decision.
+* dev7's read was that the writer emitted the caller's order verbatim while every call site
+  passed a decreasing list, so the whole corpus contradicted the v4 rule. Both halves are
+  closed: the call sites are fine-first and the builder fixes the order itself, so a fixture
+  that forgets to sort still cannot write a retired ladder into a v4 asset.
+* The direction is written into the manifest rather than assumed. `chain_evidence`
+  (`:675-752`) records `monotonic` and `direction` per node (`:749-750`), and a deliberately
+  descending chain is labelled `descending_chain` (`:1607`, read back at `:2202`), so R8's
+  reject path has a fixture instead of only an assertion in a test body.
+* I did not re-run `tools/_order_scan.py` for this refresh: the four files under
+  `cache/selftest/synth/` in this worktree are stale (the LZ4 frame refuses to decompress
+  against the 168 byte layout), and regenerating them writes into dev4's fixture directory.
+  The four shipped assets were re-scanned against the v4 layout, and section 0's table is
+  that re-measurement; only the fixture corpus is unmeasured in this pass.
+* dev7's two uncovered shapes now have dedicated fixtures: `write_tie_asset`
+  (`synth_assets.py:376-400`) writes a coarse-end tie of 0.125, 0.5, 1.0, 1.0, a fine-end tie
+  and both, plus a `swap` variant that lists the tied pair the other way, and `write_shape_asset`
+  (`:494-591`) gives an internal node 0, 1, 2 or 3 levels or removes it (`SHAPE_FAULT_KINDS` `:374`).
+* Consequence for R8, closed in the safe order: the writer emits fine -> coarse and the gate
+  in `core/container.py:639-667` accepts that order, so no synthetic asset is red because of
+  its shape. The mis-attributed failure dev7 predicted does not fire. The caller's list order
+  survives only as the tie-breaker inside `order_voxel_chain`.
+* Consequence for the tests: the meshless multi-level leaf now exercises branch three of
+  `default_representation` with the finest level at the front of the list, so a positional
+  read of `rows[0]` fails there in the new direction instead of passing for the wrong reason.
+  Consumer test line numbers move under dev6, which is why section 4 lists sites by name too.
+* Failure mode now: loud and correctly attributed. Nothing here waits on the leader, including
+  the "report instead of raise for one wave" option dev7 left open, because the gate raises
+  on both readers and neither a shipped asset nor a generated fixture trips it.
 
-### R13. Documentation and measurement narrative that is stated as "coarse first"
-`docs/FORMAT.md` 8.1 (`:442-460`), the node table row at `:113` ("ordered coarse
-to fine"), `:105` ("`lod_error` | error of the node's coarsest voxel level" -- the
-value claim survives, the implied ladder position does not), the reject list at
-`:431` and `:447`; `docs/CONTRACT.md` `:180` (API sketch comment), `:720-722`
-(ruling 9.3 errata), `:741-742` (section 9.5), `:345` (LOD is manual -- survives),
-and the measurement prose that reports a ladder "coarsest first" by position:
-`:4279-4280` ("`rep 5` is the finest voxel level and `rep 3` the fifth coarsest of
-six"), `:4579`, `:4806`, `:4809`, `:4952`, `:5036`. Owner is dev8 for FORMAT.md and
-the leader for CONTRACT.md; `tools/_nvab.py:178-190` and `tools/_nvdata.py:5,62-73`
-iterate the ladder in list order and print it as if it were coarse-first.
+### R13. The documentation narrative is refreshed; the measurement tools are the remainder
+dev7 listed `docs/FORMAT.md` 8.1 at `:442-460`, the node table row at `:113`, and CONTRACT
+spots at `:180`, `:720-722`, `:741-742`, `:4279-4280`, `:4579`, `:4806`, `:4809`, `:4952`,
+`:5036`. Those addresses are the pre-refresh file: both documents changed in the 2026-12-13
+documentation wave, so read the claims below, not the line numbers that started this item.
 
-Risk: the numbers in those rulings stay correct, only the reading direction flips,
-so a stale sentence silently inverts a published measurement. `tools/_nvab.py` is
-worse than stale prose: it addresses representations by list index throughout
-(`by_index[int(r["index"])]` at `:237`, `rep_index` at `:300`, `mesh[0]["index"]` at
-`:241` and `:247`), and CONTRACT 10.58's pixel table is published as "`rep 5` is the
-finest voxel level and `rep 3` the fifth coarsest of six" (`:4279-4280`). Re-running
-the tool after the flip renders different levels under the same `rep N` column
-heading, so the comparison silently becomes a different experiment. Either re-derive
-those tables or switch the tool to select by `lod_error`.
+* Both files now state one direction as current fact. FORMAT.md 8.1 and its status row
+  (`docs/FORMAT.md:1220`), CONTRACT rulings 10.79 to 10.82, and the container facts in FORMAT
+  2 and CONTRACT 2 all say stored order, LOD 0 = finest, mesh appended last, ties legal. The
+  retired layout survives only in sections labelled historical, per the user's 2026-12-13 ruling.
+* `docs/CONTRACT.md:4279-4280` is no longer a stale sentence, but the pixel table it
+  publishes still carries `rep N` column headings whose meaning moved. Re-deriving those
+  pixels is a measurement task, not a prose task, and it belongs with `tools/pixel_baseline`.
+* The tools are the open half, and none of them is documentation: `tools/_nvab.py:178-190`
+  and `tools/_nvdata.py:5,62-73` print the ladder in list order as if it were coarse first,
+  and `tools/_nvab.py:186` and `:199` read `r["cluster"]` / `mesh[0]["cluster"]` off rows that
+  only have `representation_index`, while `tools/_nvdata.py:64,74,81` read `rep.cluster` off a
+  `RepresentationId` that has no such attribute. Both fail on a current asset before they can
+  report a wrong direction, and their printed text still uses the retired vocabulary.
+* Fix, when the tools are needed again: select by `lod_error` or by the published `lod_index`,
+  never by list position, rename the printed key, and re-derive any table a ruling quotes.
 
 --------------------------------------------------------------------------------
 ## 4. Per-file inventory
@@ -440,34 +440,34 @@ those tables or switch the tool to select by `lod_error`.
 Counts are order-dependent sites found by reading, not raw grep hits.
 `cache/` is gitignored scratch from earlier waves and is excluded deliberately.
 
-    file                                        sites  kind
-    atreeviewer/core/model.py                     4    representations sort+doc, node_voxel_clusters
-                                                         doc, voxel_label doc, _build_representatives tie
-    atreeviewer/core/resource.py                  3    default_representation x2 ends, node_summary doc+keys
-    atreeviewer/cli/controller.py                 4    degraded ends, selected fallback, reps[-1] in match, doc
-    atreeviewer/cli/protocol.py                   1    "coarse voxel to mesh" verb description
-    atreeviewer/cli/_fallback.py                  1    label rank from stored position (dev6 owns the file)
-    atreeviewer/ui/facade.py                      5    fake ladder, fake default ends, dict_rows[0],
-                                                         entries[0] x2
-    atreeviewer/ui/hierarchy_outline.py           1    menu order is transitive; no own assumption
-    atreeviewer/render/**  (+ shaders)            0    nothing depends on ladder order
-    tests/test_cli_end_to_end.py                  8    1135, 1201-1214, 1228-1235, 2446-2447, 2464-2466, 3108
-    tests/test_static_rules.py                    4    1034-1076 parity, 1112-1127
-    tests/test_core_format.py                     2    1302-1311, 96/111/139 key sets survive
-    tests/test_format_synthetic.py                1    366-375 fixture ladder
-    tests/fixtures/synth_assets.py                4    123 and 204 (first cluster taken as the node error),
-                                                         146-159 and 244-269 (descending ladders)
-    tests/fixtures/synth_atree.py                 --   dev4 owns; :18 promises increasing while every
-                                                         caller passes decreasing; :716 writes the caller's
-                                                         order verbatim, so the fix is at the call sites
-    tests/selftest.py                             0    DEMO_LINES use a 1 level node, survives either way
-    tools/_nvab.py, tools/_nvdata.py              3    index addressed reps, printed as coarse first
-    docs/FORMAT.md, docs/CONTRACT.md              --   dev8 / leader
+    file                                        sites  current status after the 2026-12-13 re-read (dev8)
+    atreeviewer/core/model.py                     4    all four landed -- `representations` :638-657
+                                                         sorts nothing; `voxel_label` :1252-1260, tie rule :1115-1120
+    atreeviewer/core/resource.py                  3    landed -- `default_representation` :326-365 picks by value
+    atreeviewer/cli/controller.py                 4    mixed -- ranks published, no `lod_index` in a CLI reply (R1)
+    atreeviewer/cli/protocol.py                   1    landed -- verb descriptions :52 and :55 say LOD 0 = finest
+    atreeviewer/cli/_fallback.py                  1    open -- rank still taken after a descending sort :1255-1259
+    atreeviewer/ui/facade.py                      5    landed -- fake ladder :2240-2265, fake default picks by value,
+                                                         was dict_rows[0] and entries[0] x2; both answer None now
+    atreeviewer/ui/hierarchy_outline.py           1    landed -- menu sorted by `_ladder_sort_key` at `:2135`
+    atreeviewer/render/**  (+ shaders)            0    nothing depends on ladder order; one rep is drawn at a time
+    tests/test_cli_end_to_end.py                  8    inverted -- `:1336` non-decreasing, `:2746-2747` ends only
+    tests/test_static_rules.py                    4    one retired pin left -- `:1126` asserts the fallback sort (R7)
+    tests/test_core_format.py                     2    `:1729` now asserts fine to coarse; key rows :96/:111/:139 hold
+    tests/test_format_synthetic.py                1    no ladder assertion left -- `:366-375` is a uv range check
+    tests/fixtures/synth_assets.py                4    landed -- fine-first level lists at `:209-223` and `:255-266`
+                                                         (dev7's 146-159, 244-269); first-entry-as-error is gone
+    tests/fixtures/synth_atree.py                 --   dev4 owns -- `order_voxel_chain` :654-671 fixes stored order,
+                                                         `chain_evidence` :675-752 records it in the manifest, and
+                                                         `descending_chain` :1607/:2202 gives R8's gate a fixture
+    tests/selftest.py                             0    keep -- DEMO_LINES use a 1 level node, either direction
+    tools/_nvab.py, tools/_nvdata.py              3    open -- retired `cluster` reads at `:186`, `:199`, `:74` (R13)
+    docs/FORMAT.md, docs/CONTRACT.md              --   refreshed 2026-12-13; every figure cites `constants.json`
 
 Rendering is the one layer with zero exposure: `render/voxel.py`,
 `render/voxel_compute.py`, `render/geometry.py`, `render/renderer.py` and the four
-WGSL programs only ever see one cluster at a time and use `lod_error` as a box
-size (`render/shaders/common.wgsl:66`, `render/renderer.py:1203`,
+WGSL programs only ever see one representation at a time and use `lod_error` as a
+box size (`render/shaders/common.wgsl:66`, `render/renderer.py:1203`,
 `render/geometry.py:884`). CONTRACT `:345` forbids culling by `lod_error`, so
 there is no automatic LOD pass that could pick a level by rank. Unlike the
 `part`/`cluster` rename, this change touches no shader and no uniform name.
@@ -497,8 +497,8 @@ FORMAT.md 8.1 and in CONTRACT.md, replacing the current pair:
    "The coarsest representation of a set is the member with the greatest
    `lod_error`; the finest is the member with the least. On a tie at either end,
    the member with the **smallest LOD number**, that is the earliest stored entry
-   of the tie group, is the answer; so the finest of a node whose span is 0.0018,
-   0.0085, 0.0085 is LOD 0, and its coarsest is LOD 1, not LOD 2.
+   of the tie group, is the answer; so the finest of a node whose span is 0.0018, 0.0085,
+   0.0085 (an illustration, not a file measurement) is LOD 0, and its coarsest is LOD 1.
    `default_representation(node)` returns: for a node that is not a leaf and owns at
    least one voxel, the coarsest voxel; otherwise for a leaf that owns a mesh, that
    mesh; otherwise for a node that owns at least one voxel, the finest voxel;
@@ -516,60 +516,60 @@ Which formulation is safest, in order:
   is the only combination where forgetting one site cannot produce a wrong picture.
 * Middle: value based selection without the gate. Correct forever, but the pick
   list order and the LOD numbers then depend on the file's good behaviour.
-* Worst: positional selection (`rows[0]`, `rows[-1]`, `len(reps) - 1`), which is
-  what the tree contains today. It is correct exactly as long as the file keeps its
-  direction, and it fails quietly the day it does -- which is precisely the failure
-  we are analysing.
+* Worst: positional selection (`rows[0]`, `rows[-1]`, `len(reps) - 1`). dev7 counted eleven of
+  them in the tree at the snapshot; the safest combination above is the one that landed, so a
+  leftover positional read now provably names the right entry for every non-tied node, and the
+  exceptions are the sites section 4 still marks open rather than a direction the file lost.
 
-Practical rule for implementers: after this change there must be no `[0]` or
-`[-1]` on a representation list anywhere in `atreeviewer/`. Two helpers should own
-the vocabulary so no caller needs an index:
+Practical rule for implementers: no `[0]` or `[-1]` on a representation list anywhere in
+`atreeviewer/`. The two helpers that own the vocabulary exist as `finest_voxel` and
+`coarsest_voxel` at `core/model.py:72` and `:95`, called from `core/resource.py:357` and
+`:365`, mirrored for dict rows at `ui/facade.py:923` and `:931`, and copied for the CLI at
+`cli/controller.py:271` -- three copies of one rule, which is what section 3 asked to freeze:
 
     finest_voxel(reps)   -> the row with the least lod_error, earliest on a tie
     coarsest_voxel(reps) -> the row with the greatest lod_error, earliest on a tie
 
-and `default_representation` should be the only caller.
-
 One naming note for dev2's `docs/NAMING.md` (commit `17191a1` on `dev/2`, which
 routes the question here at its D02 and Q9): "LOD n" is a **rank in the stored
 order**, so `RepresentationId` deserves an explicit integer field rather than
-leaving the number only inside the label string. Today the rank exists nowhere
-except the label and the list position, which is why nine sites read the position
-to recover it. Suggested key name: `lod_index` (0 = finest), added to the
-representation row so the CLI JSON, the menu and the `pick` index argument all
-carry one agreed number instead of three implicit ones.
+leaving the number only inside the label string. That landed halfway: the rank is
+published at the UI boundary by `lod_index_of` and `fill_lod_indices`
+(`ui/facade.py:814-865`), and 10.83 keeps the key name `lod_index` (0 = finest).
+It is still absent from a CLI reply, where only `index` -- the list place that
+`pick <number>` resolves -- is published, so the second half of R1 is open.
 
-Answering Q9 directly: **yes, D02's `rank` argument changes meaning in this wave,
-and NAMING.md should say so in one sentence rather than keep "coarse-to-fine" as a
-live claim.** The string format `"node %d voxel LOD %d (%.4f)"` stays byte-identical
-(no retired word in it, and `visual_acceptance.py` does not compare label text), but
-the integer it prints becomes the stored index, so `LOD 0` becomes the finest. dev2's
-D02 wording ("keeps its coarse-to-fine meaning only until dev7's order ruling lands")
-can be replaced by "the printed number is the node's LOD index, 0 = finest, per
-CONTRACT 10.79" once the leader accepts 10.79.
+Answering Q9 directly: **yes, D02's `rank` argument changed meaning in this wave, and
+NAMING.md must not keep "coarse-to-fine" as a live claim.** The string format
+`"node %d voxel LOD %d (%.4f)"` stays byte-identical (no retired word in it, and
+`visual_acceptance.py` does not compare label text), but the integer it prints is now the
+stored index, so `LOD 0` is the finest. dev2's D02 wording ("keeps its coarse-to-fine
+meaning only until dev7's order ruling lands") is superseded: 10.79 is accepted and
+implemented in `core/`, so the sentence NAMING.md should carry is "the printed number is
+the node's LOD index, 0 = finest, per CONTRACT 10.79", with the CLI gap named as open.
 
-Two collisions the rename wave creates, which need a decision in NAMING.md and not
-silently in code:
+Two collisions the rename created. dev7 asked for a ruling in NAMING.md rather than a
+silent decision in code; the answers are here, and the NAMING.md side is dev8's edit today.
 
-* A11 renames `RepresentationId.cluster` to `representation_index`, and B27 freezes
-  the facade row keys as `("node","representation_index","kind","label","lod_error",
-  "is_voxel","space")`. Separately, `ui/facade.py:810` already writes a row key
-  literally called `index`, meaning **position in that node's pick list** -- the same
-  integer that `pick <n>` consumes (R1). After the rename a reader will see
-  `representation_index` (a table row id, e.g. 21) and `index` (a ladder slot, e.g. 9)
-  in one dict with nothing to distinguish them. My 10.83 asks for `lod_index` to be
-  that ladder slot *named unambiguously*; if dev2 adopts that spelling, `index` should
-  be retired from the row in the same pass, because it is the ambiguous one.
+* A11 renamed `RepresentationId.cluster` to `representation_index` and B27 froze the facade
+  row keys; both landed. `representation_items` no longer stamps a row with `index`
+  (`ui/facade.py:973-975` says why: after the flip that key read as the LOD number and is
+  not, because the mesh row sits in the same list), while `cli/controller.py:1184-1192`
+  documents `index` as the list place `pick <number>` resolves first. A UI row therefore
+  carries `representation_index` (a table row id) and `lod_index` (a ladder slot); only a
+  CLI reply mixes in the ambiguous `index`. `ui/facade.py:3377` keeps `index` for material
+  rows, where position is the intended meaning. NAMING.md B27 and Q9 name the canonical key
+  per boundary; the CLI half of 10.83 stays open in dev4's file, not the documentation.
 * Q6's `pick` resolution order (label, kind, list index, representation index) is a
-  semantic list, and 10.79 changes what "list index" selects. The grammar token can
-  stay `<index-or-label>` per dev2's proposal, but the prose must state that the bare
-  number is a position in the *newest* order, or a recorded `pick 2` from before the
-  flip silently means a different level (R1).
+  semantic list, and 10.79 changed what "list index" selects: `controller.py:1184-1192`
+  documents `index` as a position in the stored order, so a recorded `pick 2` from before
+  the flip names a different level. Section 3 calls that transcript risk R1: the grammar
+  token stays `<index-or-label>`, and 10.83 adds `lod_index` so an old line is audited.
 
 --------------------------------------------------------------------------------
-## 6. Proposed new CONTRACT.md rulings (numbering continues from 10.78)
+## 6. The rulings this document proposed, accepted as 10.79 to 10.84
 
-Only the ones worth freezing; the leader can merge or drop.
+The text is dev7's proposal; each block ends with its 2026-12-13 status in `docs/CONTRACT.md`.
 
 **10.79 -- LOD 0 is the finest level.** Format 4 stores a node's voxel span
 non-decreasing in `lod_error`. `representations()` returns the stored order with no
@@ -581,91 +581,91 @@ entry" as "the finest". FORMAT.md 8.1 and CONTRACT 9.3's order errata are retire
 selection rule over a representation list is stated in terms of `lod_error`, with
 "the smallest LOD number on a tie" as the single tie-break. `core/resource.py`'s
 `default_representation` and `core/model.py`'s
-`HierarchyProjection._build_representatives` must resolve to the same cluster on
-every node of every fixture, including a fixture whose ladder has >= 2 levels and a
-repeated coarsest error; the existing parity test does not cover that shape and is
-extended rather than duplicated.
+`HierarchyProjection._build_representatives` must resolve to the same representation on
+every node of every fixture, including one whose ladder has >= 2 levels and a repeated
+coarsest error. Status: the rule is implemented at `core/model.py:72-116` and
+`core/resource.py:343-365`; `write_tie_asset` builds that shape but no test reads it yet.
 
 **10.81 -- No positional read of a representation list survives in `atreeviewer/`.**
 `reps[0]`, `reps[-1]` and `index == len(reps) - 1` are banned outside the two named
-helpers of 10.80. The stand-in defaults in `ui/facade.py:787`, `:3018` and `:3022`
-are replaced by "the session did not answer", per 10.71, not by the other end of
-the list.
+helpers of 10.80. Status: the stand-ins are gone -- `ui/facade.py:809-812` and
+`:3197-3221` answer None and report, and `representation_items` stopped inventing `index`;
+`_fallback.py`'s sort is the one positional read left, and it is R7.
 
 **10.82 -- A decreasing ladder is corrupt, a tied ladder is not.** The reader
 refuses a node span whose `lod_error` decreases anywhere, with the node id, the
 byte offset and both values named in one ASCII line. Strict increase is explicitly
-not required: 416 of 1181 multi-level nodes on tier A, and 27 of 146 on tier D,
-repeat their coarsest value, so a strict gate would reject the shipped assets. The
-`_fallback.py` mirror must not be looser, and must not be stricter either.
+not required: 94 of the 1181 multi-level spans on tier A and 1 of 787 on tier B repeat
+their coarsest value, and none does on tier C or D (`constants.json`, key `order`), so a
+strict gate rejects two of the four shipped files. The mirror is neither looser nor stricter.
 
 **10.83 -- `pick <integer>` is a list index, and the reply names what it chose.**
 The grammar keeps the index, which means its target changes with 10.79. Every
 `pick` and `representations` reply carries `index`, `lod_error` and the new
 `lod_index` (0 = finest) so a recorded session line can be audited after the flip,
 and `protocol.py`'s `representations` description says "finest voxel to coarsest,
-mesh last".
+mesh last". Status: verb prose landed (`cli/protocol.py:52`, `:55`); the CLI keys are open.
 
 **10.84 -- Measurement prose states its end, not its slot.** Every published
 comparison that says "coarsest first", "rep 5 is the finest", or "the first three
 levels" is re-derived against 10.79 or re-worded to name the `lod_error` it means.
 `tools/_nvab.py` and `tools/_nvdata.py` select by `lod_error`, not by list index,
-so a rerun after the migration measures the level its table header claims.
+so a rerun measures the level its header claims. Status: prose re-derived here; tools open (R13).
 
 --------------------------------------------------------------------------------
 ## 7. Cross-check with dev1, and what I could not verify
 
-* `docs/v4_findings.md` was not on `dev/1` when this document was written, twice
+* `docs/v4_findings.md` was not on `dev/1` when dev7 wrote this, twice
   (`git show dev/1:docs/v4_findings.md` -> path does not exist; `dev/1` still at
   `c04c55f`). Section 0's four findings are therefore independent of dev1's, and
   the two sets agree if and only if dev1 also reports (a) ascending stored
-  `lod_error` on all four assets and (b) repeated coarsest values. If dev1 reports
-  strictly increasing ladders, the difference is that ties are present on 18 to 35
-  percent of multi-level nodes and only at the coarse end -- please re-run
-  `py tools/_order_scan.py` rather than re-deriving by eye, because that tie is the
-  one that changes `default_representation`.
+  `lod_error` on all four assets and (b) repeated coarsest values. dev7's estimate of
+  how often (b) holds -- "18 to 35 percent of multi-level nodes" -- came from the
+  pre-rename bake. The 2026-12-13 re-measure puts it at 94 of 1181 tier A spans (8.0
+  percent) and 1 of 787 on tier B, none on tier C or D, and always at the coarse end
+  (`constants.json`, keys `ties_coarse_end` and `multi_level_spans`).
 * Two other members landed corroboration in the meantime, and neither contradicts
   section 0: dev2's `docs/NAMING.md:116` quotes the same builder comment
   ("fine to coarse: LOD0 is the finest") as an ordering premise for the rename, and
   dev3's `9a0f03b` carries the 168-byte header and the format-3 refusal that section 0
   reproduces against. dev2 explicitly defers the ordering *semantics* to this document
   (its section 7 "out of scope" and Q9), which is what section 5 now answers.
-* I did not open `docs/CONTRACT.md` beyond grep (518 KB). The ruling numbers in
-  section 3 and 4 are the ones my grep located; there may be further positional
-  claims in the phase narratives that I did not read.
-* Whether the builder ever writes a *single* voxel level per leaf is unconfirmed by
-  me: all four assets show leaves with 1..12 levels and internals with exactly one.
-  But it is not a stable property of the builder: in the archived `v3 D` tree the
-  **root itself carries a 3-level ladder** (0.141160, 0.106056, 0.079681; node 0 has
-  children 1 and 248 and no mesh), while in `v4 D` the same root has exactly one level
-  (0.072558). Internals-with-a-ladder is therefore a thing a real generation of the
-  tool produced, not a hypothetical. It turns R4, R5 and R10 from latent into live for
-  any future build, which is the argument for fixing them now instead of leaving them.
-* `tests/fixtures/synth_assets.py:123` derives a synthetic node's `lod_error` from
-  `voxel_clusters[0]`, i.e. it encodes coarse-first into the fixture's *values*, not
-  only into its order. Fixtures whose node `lod_error` is meant to be the coarsest
-  must take the last entry after the flip, or take `max(...)` and stop depending on
-  order. dev4 owns `synth_atree.py`; `synth_assets.py` is not in anyone's exclusive
-  list, so it needs an owner before wave two.
+* `docs/CONTRACT.md` was grep-only for dev7 at 518 KB; it is 7063 lines at this read.
+  The ruling numbers in sections 3 and 4 are the ones his grep located, and the
+  2026-12-13 documentation pass re-read each of them, so those cites are current.
+* Whether the builder ever writes a *single* voxel level per leaf is still unconfirmed
+  from the builder itself: the four shipped assets show leaves spanning 1 to 9 levels
+  (`constants.json` key `max_span`, 9/9/6/6) and internals with exactly one each
+  (key `internal_census`). It is not a stable property of the tool: in the archived
+  `v3 D` tree the root itself carried a 3-level ladder (0.141160, 0.106056, 0.079681;
+  node 0 had children 1 and 248 and no mesh), while `v4 D` gives that root one level.
+  Internals-with-a-ladder is therefore a thing a real build produced, which is why
+  `write_shape_asset` now generates it as a fixture instead of waiting for the next bake.
+* dev7's last open value question is closed: a fixture no longer reads a ladder entry
+  for a node's `lod_error`. `tests/fixtures/synth_assets.py:179` and `:282-283` take
+  `max(...)` over the chain's values, which is order independent, and
+  `parent_lod_error` is a stand-in constant at `:247` and `:253` rather than a positional
+  read. Ownership of `synth_assets.py` is still a leader question, as R12 said, but no
+  claim in this document depends on the answer.
 
 ## 8. Verdict
 
-The reversal is real, uniform across all four new assets, and harmless on its own,
-because `representations()` sorts the ladder back to coarse-first. It becomes
-dangerous exactly when we implement the user's decision, and it fails silently in the
-eleven positional sites of section 3, not in the tests. The cheapest way to make the
-whole migration safe is the pair in section 5: name the ends by `lod_error`, and
-refuse a decreasing ladder at read time. With both in, every remaining positional read
-in the tree is provably equivalent to the value based one, and the suite stops
-depending on a direction the file no longer has.
+The reversal is real and uniform across the four new assets, and it was harmless on its own
+only because `representations()` sorted the ladder back to coarse-first. Neither half of
+that sentence holds today: the sort is gone from the core reader (`core/model.py:638-657`),
+so the reversal is live, and the read-time gate plus the value-based helpers of section 5 are
+what make it safe. It fails silently in positional reads, not in the tests -- dev7 counted
+eleven at the snapshot, and section 4 says which have landed. The cheapest way to keep the
+migration safe is still the pair in section 5: name the ends by `lod_error`, and refuse a
+decreasing ladder at read time. With both in, a leftover positional read is provably right.
 
-Two sequencing obligations the leader has to schedule, because they are cross-owner:
+Two sequencing obligations dev7 handed the leader, because they are cross-owner:
 
 1. The fixture ladders flip **before** the read-time gate lands (R12), or the gate
-   goes red on every synthetic asset and gets weakened by whoever is holding the
-   failure. That is dev4's file plus the call sites inside `tests/`.
+   goes red on every synthetic asset and gets weakened by whoever holds the failure.
+   Done: `order_voxel_chain` sorts on write, and the gate is in `container.py:639-667`.
 2. `representations()`, both `default_representation` copies, `voxel_label`, the CLI
-   degraded copy, the fake tree and the oracle flip in **one** change (R4, R5, R7,
-   R10). Splitting them across waves leaves the product and its cross-check reading
-   the same file in opposite directions, which is the failure the double implementation
-   exists to catch and currently cannot.
+   degraded copy, the fake tree and the oracle flip in **one** change (R4, R5, R7, R10).
+   Six of the seven flipped together; the oracle did not (`cli/_fallback.py:1255-1259`),
+   which is the split this obligation warned about and the one code item left open here.
+   R7 is the fix, and FORMAT 9 and CONTRACT 10.79 track it as the degraded half of 8.1.
