@@ -377,6 +377,14 @@ class ContainerHeader(object):
             # disagree are evidence, but they belong to ``DOCUMENTED_OFFSETS`` above and to
             # docs/FORMAT.md 2, not to the message a caller has to match. Both numbers carry
             # the unit, which is what contract 9.5 asks a size disagreement to name.
+            #
+            # The second number is ``expected``, the total of the whole table, not an element
+            # size. Round 3 checked it against the writer rather than against this file: the
+            # fixture's ``counts_claim_past_payload`` assets print "which needs 7828 bytes" and
+            # ``sum(counts[i] * synth_atree.ELEMENT_SIZES[i])`` recomputed from the header bytes
+            # is 7828. A table of ``[0, 1, 0, ...]`` prints "needs 52 bytes" because one 52 byte
+            # ``PackedInstance`` *is* the total, which is what it should read; the operand is not
+            # the element size, and a degenerate table makes the two coincide.
             raise AtreeFormatError(
                 "payload_size %d bytes does not match the array table, which needs "
                 "%d bytes" % (self.payload_size, expected)
@@ -557,6 +565,13 @@ def validate_tree(nodes, indices, representation_rows, instances, decode_infos, 
        only ever reads the owner columns of the leaves it visits, so a row it ignores stayed
        unreported. ``HierarchyIndex`` keeps its own copies of these sentences because an
        in-memory tree it is handed by ``tests/v4synth`` never went through this function.
+
+       These two rules were measured against the writer before they were kept: of the 84 assets
+       ``synth_assets.self_check`` bakes, 6 fire them, and every one of the 6 is a file the
+       fixture marks illegal or a shape probe ``HierarchyIndex._fill_voxel_space`` refuses with
+       the identical sentence when this stage is disabled. No shipped asset fires either rule, so
+       neither is a refusal the product did not already make -- the stage moves the refusal to
+       open time, where both readers can state it the same way.
     """
     node_total = int(nodes.shape[0])
     if node_total == 0:
