@@ -1820,12 +1820,33 @@ class HeadlessController(object):
         return self._picks.get(int(node))
 
     def chosen_representation(self, node: int) -> Optional[int]:
+        """The one representation index this node will draw, or ``None`` when it resolves to nothing.
+
+        Both answers are read through the boundary row builder, so this never subscripts dev1's
+        frozen ``RepresentationId``: :meth:`default_representation` sends every row -- core record,
+        fallback mapping, or a dict that came back from an archive -- through
+        :meth:`_representation_row`, which reads by attribute name (contract 9.1.1) and hands back
+        a ``dict``. Reading the core dataclass here directly would be the ``TypeError`` this door
+        was reported for, so the row builder stays the only place a representation changes shape.
+
+        What the door adds is the range check. A pick is stored state that outlives the verb that
+        wrote it (ruling 10.70), and a default is a value derived from the file, so either can be
+        the absent marker on a session whose reader stated no index. Returning ``-1`` here would
+        send it to ``geometry()`` and ``representation_space()``, where a negative index is the
+        last row of the table on a bare array; the refusal therefore happens before any of those
+        calls and names the node.
+        """
         self.require_resource()
-        pick = self._picked_representation(node)
+        index = self._check_node(self.resource, node)
+        pick = self._picked_representation(index)
         if pick is not None:
-            return int(pick)
-        default = self.default_representation(int(node))
-        return None if default is None else int(default["representation_index"])
+            return _checked_representation_index(pick, "the recorded pick", index, self.resource)
+        default = self.default_representation(index)
+        if default is None:
+            return None
+        return _checked_representation_index(
+            default.get("representation_index"), "the default representation", index, self.resource
+        )
 
     def render_items(self) -> List[Dict[str, Any]]:
         """(node, representation_index, geometry, transform) for every node in the draw set.
@@ -1843,6 +1864,10 @@ class HeadlessController(object):
         for node in self.drawn_nodes():
             rep_index = self.chosen_representation(int(node))
             if rep_index is None:
+                # No pick and no default is the documented "this row resolves to nothing", so the
+                # node is left off the frame and the drawn count reports the difference. A number
+                # that cannot address a row is not the same case and does not come here:
+                # chosen_representation refuses it.
                 continue
             geometry = self.resource.geometry(int(rep_index))
             # The owner's answer about space is the authority; a geometry that carries the same
