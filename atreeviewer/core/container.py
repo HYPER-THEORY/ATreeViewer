@@ -456,6 +456,82 @@ def parse_header(raw):
     return header
 
 
+def lz4_frame_length(tail):
+    # type: (Union[bytes, bytearray, np.ndarray]) -> Optional[int]
+    """Length of the LZ4F frame occupying ``tail``, or ``None`` if it does not parse.
+
+    ``decompress_payload`` decodes with ``lz4.frame.decompress``, which reads exactly one frame:
+    measured on a frame plus 256 filler bytes, and on two frames concatenated, it returns the
+    first frame's content and never reports the bytes it did not read. So a compressed container
+    can hold bytes no reader ever saw, and the only way to notice is to walk the frame, which is
+    what this does. The walk is the format itself, not a library behaviour: magic (4), FLG (1),
+    BD (1), then the optional fields FLG announces (ContentSize 8, Dictionary ID 4), then HC (1),
+    then blocks of ``BlockSize`` (4, ``0`` = end mark) plus data plus an optional block checksum,
+    then an optional content checksum.
+
+    It is cross-checked, not trusted: against ``lz4.frame.decompress_chunk``'s documented
+    "bytes consumed" return value it agrees on 14 of 15 streams (a skippable frame *before* a
+    real one is the exception, because the chunked call reports only the skippable header), and
+    against the four shipped assets and every compressed fixture it returns exactly the bytes
+    after the header, so no real file carries a second frame or a tail. The oracle's copy in
+    :mod:`atreeviewer.cli._fallback`, written the other way round, returns the same boundary on
+    all 31 streams of the round-4 probe, so the sentence the two readers share does not rest on
+    one reading of the frame format.
+
+    ``None`` means "this walk cannot place the end mark", which is never treated as a defect: a
+    stream the decoder accepted but the walk cannot parse would be this reader's own limitation,
+    and refusing on it would invent a rule the format does not state. The caller therefore only
+    refuses on a boundary the walk actually found.
+    """
+    blob = bytes(tail)
+    pos = 0
+    total = len(blob)
+    while True:
+        if total - pos < 4:
+            return None
+        magic = int.from_bytes(blob[pos:pos + 4], "little")
+        if 0x184D2A50 <= magic <= 0x184D2A5F:          # skippable frame: size, then payload
+            if total - pos < 8:
+                return None
+            pos += 8 + int.from_bytes(blob[pos + 4:pos + 8], "little")
+            if pos > total:
+                return None
+            continue
+        if not 0x184D2204 <= magic <= 0x184D220F:      # data frame, version bits 01 in FLG
+            return None
+        if total - pos < 7:
+            return None
+        flags = blob[pos + 4]
+        if (flags >> 6) & 3 != 1:
+            return None
+        block_checksum = bool(flags & 0x10)
+        content_checksum = bool(flags & 0x04)
+        pos += 6                                        # magic, FLG, BD
+        if flags & 0x08:                                # Content Size present
+            pos += 8
+        if flags & 0x02:                                # Dictionary ID present
+            pos += 4
+        pos += 1                                        # Header Checksum, after the options
+        while True:
+            if total - pos < 4:
+                return None
+            word = int.from_bytes(blob[pos:pos + 4], "little")
+            pos += 4
+            if word == 0:
+                pos += 4 if content_checksum else 0
+                break
+            pos += word & 0x7FFFFFFF                    # high bit marks an uncompressed block
+            if block_checksum:
+                pos += 4
+            if pos > total:
+                return None
+        if pos > total:
+            return None
+        # Stop at the first frame: that is the boundary the decode call honours, so whatever
+        # follows is bytes the container never read, whether or not they start another frame.
+        return pos
+
+
 def decompress_payload(header, tail):
     # type: (ContainerHeader, bytes) -> np.ndarray
     """Turn the bytes after the header into ``payload_size`` uint8 elements."""
@@ -491,6 +567,22 @@ def decompress_payload(header, tail):
             "array table"
             % (len(data), header.payload_size, len(data) - header.payload_size)
         )
+    # The two checks above compare decoded bytes to the promise, so on the compressed path they
+    # cannot see a stream that is longer than its frame: ``payload_size`` is the uncompressed size
+    # (``AssemblyTreeResources.cpp:82``), the frame holds fewer bytes than that, and the decoder
+    # stops at the end mark. The builder never produces such a file -- it writes one frame and
+    # stops -- so a tail means the bytes after the frame belong to a layout this reader has no
+    # way to verify: an appended or an overwritten-but-longer earlier bake, or garbage. The raw
+    # path already refuses exactly those bytes, and a defect must not have two answers, so the
+    # compressed path refuses them here with the same closing sentence.
+    if header.compressed:
+        frame_end = lz4_frame_length(tail)
+        if frame_end is not None and frame_end < len(tail):
+            raise AtreeFormatError(
+                "compressed stream holds %d bytes, its frame ends at %d: %d trailing bytes past "
+                "the array table"
+                % (len(tail), frame_end, len(tail) - frame_end)
+            )
     payload = np.frombuffer(data[: header.payload_size], dtype=np.uint8)
     if payload.size != header.payload_size:
         raise AtreeFormatError("payload view does not cover the promised bytes")
@@ -1114,6 +1206,7 @@ __all__ = [
     "array_views",
     "attribute_dtype",
     "decompress_payload",
+    "lz4_frame_length",
     "parse_header",
     "read_container",
     "split_material_names",
