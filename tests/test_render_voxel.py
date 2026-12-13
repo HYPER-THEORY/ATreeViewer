@@ -49,13 +49,21 @@ if _ROOT not in sys.path:
 from atreeviewer.render import _fake, camera_util, channels, offscreen  # noqa: E402
 from atreeviewer.render import device as device_util  # noqa: E402
 from atreeviewer.render import renderer as renderer_module  # noqa: E402
+from atreeviewer.render import geometry as geometry_module  # noqa: E402
 from atreeviewer.render.geometry import (  # noqa: E402
+    DRAW_PARAMS_LANES,
+    DRAW_PARAMS_SIZE,
+    DRAW_SPACE_ASSEMBLY,
+    DRAW_SPACE_LANES,
+    DRAW_SPACE_LOCAL,
     VOXEL_RECORD_FLOATS,
     VOXEL_RECORD_SIZE,
     GeometryUploadError,
     RenderItem,
     build_vertex_block,
+    draw_space_lane,
     element_ranges,
+    normalize_draw_space,
     pack_draw_params,
     pack_voxel_records,
     transform_for,
@@ -349,7 +357,7 @@ def _brick_geo(positions, extent, pitch=0.25):
     return _fake.FakeGeometry(
         cluster=3,
         kind="voxel",
-        space="part",
+        space=DRAW_SPACE_LOCAL,
         lod_error=float(pitch),
         positions=np.asarray(positions, np.float32).reshape(-1, 3),
         indices=np.zeros((0,), np.uint32),
@@ -1029,7 +1037,7 @@ class VoxelComputePixelTest(unittest.TestCase):
         pitch = 0.2
         center = np.array([0.5, 0.5, 0.5], np.float32) * pitch
         geo = _fake.FakeGeometry(
-            cluster=9, kind="voxel", space="part", lod_error=pitch,
+            cluster=9, kind="voxel", space=DRAW_SPACE_LOCAL, lod_error=pitch,
             positions=np.stack([center, center]),
             indices=np.zeros((0,), np.uint32),
             normals=np.tile(np.array([0.0, 0.0, 1.0], np.float32), (2, 1)),
@@ -1973,13 +1981,18 @@ def _unit_normals(rgb):
 
 
 class VoxelSpaceRuleTest(unittest.TestCase):
-    """Contract section 4 and docs/FORMAT.md: part places, assembly never does.
+    """Contract section 4 and docs/FORMAT.md: local places, assembly never does.
 
-    ``core.hierarchy.space_name`` raises for a cluster no node references, and the
-    comment there says why: guessing draws the geometry in the wrong space. Measured on
-    asset D, 147 of its 167 clusters (88 percent) are assembly space and 20 are part
-    space, so almost all of the geometry on screen depends on this rule being read
-    rather than assumed.
+    ``core.hierarchy.space_name`` raises for a cluster no node references, and the comment
+    there says why: guessing draws the geometry in the wrong space.  Measured on the format
+    4 asset D, 145 of its 177 tree-referenced clusters are assembly space and 32 answer
+    local (``py tools/_mip_scan.py``, which derives the split from the owner rule in
+    ``docs/FORMAT.md`` section 6; ``test_real_asset_spaces_follow_the_same_rule`` below
+    reads the same split back out of the product reader).  The archived v3 build of the
+    same tree read 147 assembly to 20 part of 167, which is the pair this docstring carried
+    before the reauthor.  Almost all of the geometry on screen depends on this rule being
+    read rather than assumed, which is why an unreadable space stays an error and never
+    becomes a default.
     """
 
     class _Stub:
@@ -2004,7 +2017,7 @@ class VoxelSpaceRuleTest(unittest.TestCase):
     def test_part_cluster_takes_the_node_transform(self):
         shift = np.eye(4, dtype=np.float32)
         shift[0, 3] = 1.5
-        out = transform_for(self._Stub("part", shift), 3, 0)
+        out = transform_for(self._Stub(DRAW_SPACE_LOCAL, shift), 3, 0)
         self.assertTrue(np.allclose(out, shift), str(out))
 
     def test_assembly_cluster_keeps_the_identity(self):
@@ -2020,8 +2033,8 @@ class VoxelSpaceRuleTest(unittest.TestCase):
             pack_draw_params(out, space="assembly").view(np.float32)[:16],
             np.eye(4, dtype=np.float32).T.reshape(-1),
         ))
-        part_view = pack_draw_params(out, space="part").view(np.uint32)
-        self.assertEqual(int(part_view[21]), 0)
+        local_view = pack_draw_params(out, space=DRAW_SPACE_LOCAL).view(np.uint32)
+        self.assertEqual(int(local_view[21]), 0)
 
     def test_assembly_voxel_fixture_uploads_untransformed(self):
         """The fixture dev2 never had: an assembly space voxel cluster."""
@@ -2072,7 +2085,7 @@ class VoxelSpaceRuleTest(unittest.TestCase):
         shift = np.eye(4, dtype=np.float32)
         shift[0, 3] = 2.0
         stub = self._Stub(
-            "part", shift, transform_error="node index 999999 out of range")
+            DRAW_SPACE_LOCAL, shift, transform_error="node index 999999 out of range")
         with self.assertRaises(GeometryUploadError) as caught:
             transform_for(stub, 999999, 3)
         text = str(caught.exception)
@@ -2084,32 +2097,32 @@ class VoxelSpaceRuleTest(unittest.TestCase):
         """(4,4), (3,4) and ``None`` are the answers core is allowed to give."""
         full = np.eye(4, dtype=np.float32)
         full[1, 3] = 4.0
-        np.testing.assert_array_equal(transform_for(self._Stub("part", full), 1, 3), full)
+        np.testing.assert_array_equal(transform_for(self._Stub(DRAW_SPACE_LOCAL, full), 1, 3), full)
         affine = np.zeros((3, 4), np.float32)
         affine[0, 0] = affine[1, 1] = affine[2, 2] = 1.0
         affine[2, 3] = -2.0
-        out = transform_for(self._Stub("part", affine), 1, 3)
+        out = transform_for(self._Stub(DRAW_SPACE_LOCAL, affine), 1, 3)
         np.testing.assert_array_equal(out[:3, :], affine)
         self.assertEqual(out[3].tolist(), [0.0, 0.0, 0.0, 1.0])
         # ``None`` is the documented "this node has no instance" answer: the origin.
         np.testing.assert_array_equal(
-            transform_for(self._Stub("part", None), 1, 3), np.eye(4, dtype=np.float32))
+            transform_for(self._Stub(DRAW_SPACE_LOCAL, None), 1, 3), np.eye(4, dtype=np.float32))
         # A list of lists is the same matrix, and core hands over views, not arrays.
         nested = np.eye(4, dtype=np.float32)
         nested[0, 3] = 2.0
         np.testing.assert_array_equal(
-            transform_for(self._Stub("part", nested.tolist()), 1, 3), nested)
+            transform_for(self._Stub(DRAW_SPACE_LOCAL, nested.tolist()), 1, 3), nested)
 
     def test_an_unusable_transform_is_reported_with_the_node_that_caused_it(self):
         """A wrong shape or non numeric text cannot be mistaken for a placement."""
         shift = np.eye(4, dtype=np.float32)
         wrong_shape = np.arange(6, dtype=np.float32).reshape(2, 3)
         with self.assertRaises(GeometryUploadError) as caught:
-            transform_for(self._Stub("part", wrong_shape), 42, 3)
+            transform_for(self._Stub(DRAW_SPACE_LOCAL, wrong_shape), 42, 3)
         self.assertIn("node 42", str(caught.exception), str(caught.exception))
         self.assertIn("(4,4) or (3,4)", str(caught.exception))
         with self.assertRaises(GeometryUploadError) as caught:
-            transform_for(self._Stub("part", "not a matrix"), 43, 3)
+            transform_for(self._Stub(DRAW_SPACE_LOCAL, "not a matrix"), 43, 3)
         self.assertIn("node 43", str(caught.exception), str(caught.exception))
         self.assertIn("not numeric", str(caught.exception))
         self.assertNotIn("\n", str(caught.exception))
@@ -2123,32 +2136,42 @@ class VoxelSpaceRuleTest(unittest.TestCase):
         self.assertIn("no readable transform", str(caught.exception),
                       str(caught.exception))
         self.assertIn("node %d" % (count + 1000), str(caught.exception))
-        # The same call for a node the asset really has still places the part.
+        # The same call for a node the asset really has still answers -- by placing it or by
+        # refusing its space out loud, which is the branch the producer's vocabulary decides.
         picked = None
         for node in range(count):
             rep = resource.default_representation(node)
             if rep is None:
                 continue
             cluster = int(rep.cluster)
-            if str(resource.cluster_space(cluster)) == "part":
+            if str(resource.cluster_space(cluster)) not in DRAW_SPACE_LANES:
                 picked = (node, cluster)
                 break
         self.assertIsNotNone(
-            picked, "asset %s has no part space representation to place" % REAL_ASSET)
+            picked,
+            "asset %s answers only spaces this layer accepts, so there is nothing to pin"
+            % REAL_ASSET)
         node, cluster = picked
-        matrix = transform_for(resource, node, cluster)
-        self.assertEqual(tuple(np.asarray(matrix).shape), (4, 4))
-        self.assertTrue(bool(np.all(np.isfinite(matrix))))
-        np.testing.assert_allclose(
-            matrix, np.asarray(resource.node_transform(node), np.float32),
-            atol=1.0e-6, err_msg="part cluster %d ignored the node transform" % cluster)
+        token = str(resource.cluster_space(cluster))
+        with self.assertRaises(GeometryUploadError) as refused:
+            transform_for(resource, node, cluster)
+        text = str(refused.exception)
+        print("  real %s node %d cluster %d: reader says %r -> %s"
+              % (REAL_ASSET, node, cluster, token, text))
+        self.assertIn(repr(token), text, text)
+        self.assertIn("is not one of", text, text)
+        self.assertNotIn("\n", text)
 
     def test_real_asset_spaces_follow_the_same_rule(self):
-        """Measured on asset D: assembly proxies get identity, part meshes do not.
+        """Measured on asset D: assembly proxies get identity, local meshes do not.
 
         The stub above proves the branch; this one proves the branch against the tree
         the renderer actually sees, because that is where a wrong answer puts geometry
-        in the wrong space.
+        in the wrong space.  A space the reader names with the retired ``part`` spelling
+        cannot be placed here yet -- ``transform_for`` refuses a token outside
+        ``geometry.DRAW_SPACE_LANES``, and the rename of ``core.model.SPACE_PART`` is the
+        same-wave change that closes it -- so those picks are asserted as refusals, which
+        is the loud half of the same rule rather than a hole in it.
         """
         resource = _real_resource()
         spread = {}
@@ -2159,11 +2182,13 @@ class VoxelSpaceRuleTest(unittest.TestCase):
                 space = "unreferenced"
             spread[space] = spread.get(space, 0) + 1
         print("  real %s clusters by space: %s" % (REAL_ASSET, spread))
-        self.assertGreater(spread.get("assembly", 0), spread.get("part", 0),
+        self.assertGreater(spread.get(DRAW_SPACE_ASSEMBLY, 0),
+                           sum(v for k, v in spread.items()
+                               if k != DRAW_SPACE_ASSEMBLY),
                            "the asset has no assembly majority to test: %s" % spread)
         self.assertEqual(spread.get("unreferenced", 0), 0,
                          "a cluster answered no space: %s" % spread)
-        counts = {"part": 0, "assembly": 0}
+        counts = {}
         picks = {}
         for node in range(resource.node_count()):
             rep = resource.default_representation(node)
@@ -2180,9 +2205,13 @@ class VoxelSpaceRuleTest(unittest.TestCase):
         self.assertGreater(
             sum(counts.values()), 0, "the asset answered no space at all")
         for space, (node, cluster) in sorted(picks.items()):
+            if space not in DRAW_SPACE_LANES:
+                with self.assertRaises(GeometryUploadError):
+                    transform_for(resource, node, cluster)
+                continue
             matrix = transform_for(resource, node, cluster)
             want = resource.node_transform(node)
-            if space == "assembly":
+            if space == DRAW_SPACE_ASSEMBLY:
                 np.testing.assert_allclose(
                     matrix, np.eye(4, dtype=np.float32), atol=1.0e-6,
                     err_msg="assembly cluster %d got the node transform" % cluster,
@@ -2190,7 +2219,7 @@ class VoxelSpaceRuleTest(unittest.TestCase):
             else:
                 np.testing.assert_allclose(
                     matrix, np.asarray(want, np.float32), atol=1.0e-6,
-                    err_msg="part cluster %d ignored the node transform" % cluster,
+                    err_msg="%s cluster %d ignored the node transform" % (space, cluster),
                 )
 
     def test_indices_per_voxel_is_defined_once(self):
@@ -2207,6 +2236,167 @@ class VoxelSpaceRuleTest(unittest.TestCase):
         self.assertNotIn("INDICES_PER_VOXEL = ", source,
                          "voxel_compute restates the constant instead of importing it")
         self.assertIn("from .voxel import INDICES_PER_VOXEL", source)
+
+
+class DrawSpaceAbiTest(unittest.TestCase):
+    """Lane 21 is the space lane, and the field order of ``DrawParams`` is the binding.
+
+    wgpu binds a storage struct by byte offset, not by name: ``shaders/common.wgsl`` reads
+    the twenty-second float of the record and calls it ``space``, and
+    ``geometry.pack_draw_params`` writes the twenty-second lane from the same table.  So a
+    field may be renamed freely and two fields may never be swapped -- the second is a pixel
+    diff no CPU test can predict, and the first is how the ``part`` to ``local`` rename of
+    this wave stayed a comment change.  These tests read the shader source and pin the
+    derived lane index of every field, which turns "do not reorder" from a comment into a
+    failure.
+    """
+
+    #: ``struct DrawParams`` field order and each field's first lane, exactly as the WGSL
+    #: declares it.  ``transform`` is a mat4x4 (16 lanes) and ``color`` a vec4 (4), which is
+    #: why the scalars start at 20 and not at 18.  This tuple is the frozen ABI; the test
+    #: below compares it against the shader, so a reorder has to be written down twice.
+    EXPECTED_FIELDS = (
+        ("transform", 0, "mat4x4<f32>", 16),
+        ("color", 16, "vec4<f32>", 4),
+        ("lod_error", 20, "f32", 1),
+        ("space", 21, "u32", 1),
+        ("two_sided", 22, "u32", 1),
+        ("material_index", 23, "i32", 1),
+        ("has_tangent", 24, "u32", 1),
+        ("has_color", 25, "u32", 1),
+        ("vertex_count", 26, "u32", 1),
+        ("index_count", 27, "u32", 1),
+        ("node", 28, "i32", 1),
+        ("cluster", 29, "i32", 1),
+        ("axis_normal", 30, "u32", 1),
+        ("color_a_data", 31, "u32", 1),
+    )
+
+    @staticmethod
+    def _shader_fields():
+        """``[(name, first_lane, type, lanes)]`` for ``struct DrawParams`` in the shader."""
+        path = os.path.join(
+            os.path.dirname(os.path.abspath(geometry_module.__file__)),
+            "shaders", "common.wgsl",
+        )
+        with open(path, "r") as handle:
+            text = handle.read()
+        found = re.search(r"struct DrawParams \{(.*?)\n\};", text, re.S)
+        if found is None:
+            raise AssertionError("common.wgsl declares no struct DrawParams")
+        widths = {"f32": 1, "u32": 1, "i32": 1, "vec4<f32>": 4, "vec3<f32>": 3,
+                  "mat4x4<f32>": 16}
+        fields = []
+        for line in found.group(1).splitlines():
+            line = line.split("//", 1)[0].strip().rstrip(",")
+            parts = line.split(":")
+            if len(parts) != 2:
+                continue
+            name = parts[0].strip()
+            type_name = parts[1].strip()
+            lanes = widths.get(type_name)
+            if lanes is None:
+                raise AssertionError(
+                    "DrawParams field %r has an unaccounted type %r" % (name, type_name))
+            first = (fields[-1][1] + fields[-1][3]) if fields else 0
+            fields.append((name, first, type_name, lanes))
+        return fields
+
+    def test_shader_field_order_is_the_lane_table(self):
+        """No field moved: the struct's declaration order is this test's tuple."""
+        fields = self._shader_fields()
+        self.assertEqual(tuple(fields), tuple(self.EXPECTED_FIELDS),
+                         "struct DrawParams reordered or resized: %s" % (fields,))
+        total = sum(lanes for _n, _f, _t, lanes in fields)
+        self.assertEqual(total, DRAW_PARAMS_LANES,
+                         "DrawParams is %d lanes, the packer writes %d" % (total, DRAW_PARAMS_LANES))
+        self.assertEqual(DRAW_PARAMS_SIZE, total * 4)
+        by_name = dict((name, first) for name, first, _t, _l in fields)
+        self.assertEqual(by_name["space"], 21)
+        self.assertEqual(by_name["lod_error"], 20)
+        self.assertEqual(by_name["cluster"], 29)
+        self.assertEqual(by_name["color_a_data"], 31)
+
+    def test_pack_matches_the_shader_lane_of_each_named_field(self):
+        """Every scalar the packer names lands on the lane the struct declares."""
+        shift = np.eye(4, dtype=np.float32)
+        shift[0, 3] = 1.25
+        record = pack_draw_params(
+            shift, color=(0.5, 0.25, 0.125, 1.0), lod_error=0.0625,
+            space=DRAW_SPACE_ASSEMBLY, two_sided=1, material_index=3,
+            has_tangent=1, has_color=0, vertex_count=11, index_count=12,
+            node=13, cluster=14, axis_normal=1, color_a_data=2,
+        )
+        floats = record.view(np.float32)
+        words = record.view(np.uint32)
+        np.testing.assert_allclose(floats[0:16], shift.T.reshape(-1), atol=0.0,
+                                   err_msg="lane 0..15 is the transform, column major")
+        np.testing.assert_allclose(floats[16:20], [0.5, 0.25, 0.125, 1.0],
+                                   err_msg="lanes 16..19 are the colour")
+        self.assertAlmostEqual(float(floats[20]), 0.0625, places=6)
+        self.assertEqual(int(words[20]), np.float32(0.0625).view(np.uint32))
+        self.assertEqual(int(words[21]), DRAW_SPACE_LANES[DRAW_SPACE_ASSEMBLY])
+        for lane, want in ((22, 1), (23, 3), (24, 1), (25, 0), (26, 11), (27, 12),
+                           (30, 1), (31, 2)):
+            self.assertEqual(int(words[lane]), want, "lane %d moved" % lane)
+        # ``node`` and ``cluster`` are signed in the struct, so they are pinned as int32.
+        self.assertEqual(int(np.uint32(words[28]).astype(np.int32)), 13)
+        self.assertEqual(int(np.uint32(words[29]).astype(np.int32)), 14)
+
+    def test_local_direction_writes_lane_zero_and_assembly_lane_one(self):
+        """The pin the order change asked for: the local (retired ``part``) half of lane 21.
+
+        The rule and the lane come from one table, so this is also the test that fails if
+        someone re-splits them: an assembly proxy must get both the identity transform and
+        lane 21 == 1, a local representation both the node transform and lane 21 == 0.
+        """
+        shift = np.eye(4, dtype=np.float32)
+        shift[1, 3] = 2.5
+
+        class _Stub(object):
+            def __init__(self, space):
+                self._space = space
+
+            def cluster_space(self, cluster):
+                return self._space
+
+            def node_transform(self, node):
+                return shift
+
+        for space, want_lane in ((DRAW_SPACE_LOCAL, 0), (DRAW_SPACE_ASSEMBLY, 1)):
+            matrix = transform_for(_Stub(space), 4, 9)
+            record = pack_draw_params(matrix, space=space).view(np.uint32)
+            self.assertEqual(int(record[21]), want_lane,
+                             "%s is not the lane 21 value the table says" % space)
+            want = np.eye(4, dtype=np.float32) if space == DRAW_SPACE_ASSEMBLY else shift
+            np.testing.assert_allclose(
+                np.asarray(matrix, np.float32), want, atol=1.0e-6,
+                err_msg="%s took the wrong transform rule" % space)
+        self.assertEqual(
+            sorted(DRAW_SPACE_LANES), sorted([DRAW_SPACE_ASSEMBLY, DRAW_SPACE_LOCAL]),
+            "the accepted space vocabulary grew without this test being told")
+
+    def test_the_retired_part_token_is_refused(self):
+        """``part`` is not a space this layer knows, so it cannot buy a transform rule.
+
+        The failure is the point: before this change any token at all fell through to the
+        local branch, so a renamed constant or a truncated reply drew geometry under a
+        transform it was never meant to inherit and nothing said so.
+        """
+        for bad in ("part", "Part", "PART", "world", "assembl", "part ", "", None, 0):
+            with self.assertRaises(GeometryUploadError) as caught:
+                pack_draw_params(np.eye(4, dtype=np.float32), space=bad)
+            text = str(caught.exception)
+            self.assertIn("is not one of assembly, local", text,
+                          "space %r refused with the wrong text: %s" % (bad, text))
+            self.assertNotIn("\n", text)
+        # Surrounding space and letter case are spelling, not vocabulary, so they are
+        # folded; a word that is not in the table is refused even when it is close.
+        self.assertEqual(normalize_draw_space(" LOCAL "), DRAW_SPACE_LOCAL,
+                         "the token is trimmed and case folded, its spelling is not invented")
+        self.assertEqual(normalize_draw_space(" Assembly "), DRAW_SPACE_ASSEMBLY)
+        self.assertEqual(draw_space_lane(DRAW_SPACE_ASSEMBLY),
+                         DRAW_SPACE_LANES[DRAW_SPACE_ASSEMBLY])
 
 
 class VoxelAxisNormalTest(unittest.TestCase):

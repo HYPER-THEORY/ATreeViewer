@@ -634,6 +634,21 @@ def frame_pixels(result: Any) -> Dict[str, Any]:
 REPRESENTATION_KEYS = ("node", "cluster", "kind", "label", "lod_error",
                        "is_voxel", "space")
 
+#: The ``node_summary`` key naming the part a node's instance belonged to, which is the
+#: ``part_index`` column format 3 stored first in every instance record.  This is a *key
+#: name in another owner's reply*, not a space: the space vocabulary lives in
+#: :mod:`atreeviewer.render.geometry` as ``DRAW_SPACE_LANES``, which spells the local
+#: direction ``local`` under the wave 2 ruling and holds no ``part`` token at all.  The
+#: key survives that rename because ``tests/test_core_format.py:NODE_SUMMARY_KEYS`` and
+#: ``tests/test_cli_end_to_end.py`` list it as part of the viewer contract -- "adding a key
+#: is allowed, renaming or dropping one breaks the UI inspector and the CLI describe
+#: output".  Format 4 has no ``part_index`` column to read (docs/FORMAT.md section 6), so
+#: the honest answer for a v4 node is ``None`` under this key rather than a deleted key,
+#: which is why the readers below prefer ``mesh_cluster`` and treat this one as a fallback.
+#: Spelled once here so a reader who greps for the retired space word finds this
+#: explanation instead of six call sites.
+NODE_PART_KEY = "part"
+
 #: Notes about CONTRACT 10.1 boundary violations one session has produced.  The
 #: renderer caps its disclosure lanes at ``render.channels.NOTE_LIMIT``; this lane
 #: answers the same question one layer up -- how many boundary refusals stay
@@ -764,9 +779,17 @@ def default_representation(facade: Any, node: int) -> Optional[Dict[str, Any]]:
     geometry.  When the boundary hands back a tuple or a bare dataclass the reply
     is reported through :func:`boundary_shape_note` and the controller's own
     dict-shaped row marked ``default`` or ``selected`` is used instead: the same
-    decision, read from the table the controller already produced.  When no row
-    carries either mark the first one stands in, and that substitution is reported
-    as well -- a badge chosen by list order has to say so rather than look decided.
+    decision, read from the table the controller already produced.
+
+    When no row carries either mark the answer is ``None``, and that is reported.
+    It used to be ``dict_rows[0]``.  Under the retired coarse-to-fine list that
+    first row happened to be the coarsest proxy, which is what the rule wants for a
+    branch, so the substitution looked like a harmless stand-in.  The list is now
+    stored order with LOD 0 as the finest level, so the same line would have become
+    a UI-side decision -- "show the finest level of a branch" -- made by a list
+    index, silently, on every node whose session did not answer.  Ruling 10.71 is the
+    opposite instruction: a value the asset never stated stays unstated, and the
+    outline paints the row without a badge.
     """
     found = facade_value(facade, ("default_representation",), int(node))
     if isinstance(found, dict):
@@ -783,10 +806,150 @@ def default_representation(facade: Any, node: int) -> Optional[Dict[str, Any]]:
         if row.get("default") or row.get("selected"):
             return dict(row)
     boundary_shape_note(
-        "CONTRACT 9.5: no default for %d, so representation %s stands in"
-        % (int(node), dict_rows[0].get("label", dict_rows[0].get("cluster", "?"))),
-        facade=facade)
-    return dict(dict_rows[0])
+        "CONTRACT 9.5: node %d answered no default, so the row stays unbadged"
+        % int(node), facade=facade)
+    return None
+
+
+def lod_index_of(row: Any) -> Optional[int]:
+    """The LOD slot a representation row claims inside its node's voxel ladder.
+
+    Reads the ``lod_index`` key :func:`fill_lod_indices` publishes, so a caller asks
+    one question of one row instead of counting list positions.  ``None`` means "no
+    slot": a mesh row is the exact source geometry rather than a level of a ladder, so
+    numbering it would put an integer on a row nobody may call an LOD.
+
+    The number is derived from ``lod_error`` and not from a position, and that is the
+    whole point.  All 2732 multi level ladders measured across the four shipped assets
+    are non-decreasing in ``lod_error``, so once the reader refuses a decreasing ladder
+    (proposed ruling 10.82) the value ranking and the stored order are the same
+    integers -- but a position-derived number is wrong for as long as any producer
+    still sorts the list, and a value-derived one is not.  Every consumer that used to
+    mean "an LOD" by taking the first or the last entry of the list reads this instead,
+    so the label, the menu and the pick reply cannot agree on three different numbers.
+
+    Ties go to the smaller slot, which is the same tie rule the coarsest/finest
+    selection uses: ``lod_error`` ascending, list order breaking equal errors.
+    """
+    if not isinstance(row, dict):
+        return None
+    value = row.get("lod_index")
+    return None if value is None else int(value)
+
+
+def fill_lod_indices(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Rank one node's voxel rows by ``lod_error`` and publish ``lod_index`` on them.
+
+    Written onto the rows rather than returned as a map, because the rows are what the
+    tooltip, the badge menu and the CLI reply carry.  A row with no readable error, and
+    every mesh row, keeps no ``lod_index`` at all, so no caller can mistake a mesh for
+    the finest level.  In-place and idempotent: filling twice changes nothing.
+    """
+    voxels = []
+    for row in rows:
+        if not isinstance(row, dict) or str(row.get("kind") or "") == "mesh":
+            continue
+        if "lod_index" in row:
+            # The session stated the slot -- or stated, by an explicit ``None``, that it
+            # does not know one.  Either answer outranks a number derived here.
+            continue
+        try:
+            voxels.append((float(row["lod_error"]), row))
+        except (KeyError, TypeError, ValueError):
+            continue
+    # ``list.sort`` is stable, so two rows that carry the same error keep their list
+    # order and the earlier one takes the smaller slot.  The ranking is a rule, not a
+    # tie coin toss, which is what makes it safe to show in a label.
+    voxels.sort(key=lambda pair: pair[0])
+    for slot, (_error, row) in enumerate(voxels):
+        row["lod_index"] = slot
+    return rows
+
+
+def _lod_rank(row: Any, position: int) -> Optional[Tuple[float, int]]:
+    """Sort key of one representation row, or None when the row is not an LOD.
+
+    Ranking is by value, never by list position: rulings C and D make the stored order
+    an accident of the writer, so "first" and "last" say nothing about detail.  A row
+    ranks on its ``lod_error``, falling back to a published ``lod_index`` for a session
+    that states a slot without an error.  Mesh rows rank as nothing at all -- they are
+    the exact source geometry appended after the ladder, not a level of it.
+    """
+    if not isinstance(row, dict) or str(row.get("kind") or "") == "mesh":
+        return None
+    for key in ("lod_error", "lod_index"):
+        value = row.get(key)
+        if value is None:
+            continue
+        try:
+            return (float(value), position)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def pick_voxel(rows: Any, coarsest: bool) -> Optional[Dict[str, Any]]:
+    """One end of a node's voxel ladder: the finest by default, the coarsest on request.
+
+    This is the local copy of the ``finest_voxel`` / ``coarsest_voxel`` pair the plan
+    puts in ``core.model``.  It has to live here too: section 4 forbids the UI from
+    importing ``core`` at module scope, and this module's own stand-in session
+    :class:`FakeController` has to answer CONTRACT.md section 9.5 the way the owner does.
+    Tie rule: the smaller LOD slot wins both ends, which matters because the shipped coarse
+    ends really do tie -- 416 of tier A's 1181 multi level nodes share one largest
+    ``lod_error`` (``docs/order_impact.md`` section 0, finding 2).
+    """
+    ranked: List[Tuple[Tuple[float, int], Dict[str, Any]]] = []
+    for position, row in enumerate(rows or ()):
+        key = _lod_rank(row, position)
+        if key is not None:
+            ranked.append((key, row))
+    if not ranked:
+        return None
+    # ``list.sort`` is stable, and ``position`` is already in the key, so the order is
+    # total and ties cannot be decided by whatever the session happened to append.
+    ranked.sort(key=lambda pair: pair[0])
+    if not coarsest:
+        return ranked[0][1]
+    top = ranked[-1][0][0]
+    chosen = ranked[-1][1]
+    for key, row in reversed(ranked):
+        if key[0] != top:
+            break
+        chosen = row
+    return chosen
+
+
+def coarsest_voxel(rows: Any) -> Optional[Dict[str, Any]]:
+    """The voxel row with the largest ``lod_error``; None when there is no voxel row.
+
+    The branch-node default: a subtree is previewed by its heaviest proxy.
+    """
+    return pick_voxel(rows, True)
+
+
+def finest_voxel(rows: Any) -> Optional[Dict[str, Any]]:
+    """The voxel row with the smallest ``lod_error``, i.e. LOD 0; None if there is none.
+
+    The meshless-leaf default, and the row the outline's chooser lists first.
+    """
+    return pick_voxel(rows, False)
+
+
+def sole_row(rows: Any) -> Optional[Dict[str, Any]]:
+    """The one dict of ``rows`` when there is exactly one, else None.
+
+    A last resort for the two ladder helpers, which answer None when no row states an
+    ``lod_error`` or a ``lod_index`` at all.  Requiring a single candidate is what keeps
+    it a last resort rather than a detail-level decision: with one row there is nothing
+    to rank, so naming it selects no level, while with two unranked rows the first one
+    would be a guess.  Taking it anyway is the ``dict_rows[0]`` stand-in that proposed
+    ruling 10.81 retires, so the ambiguity is declined and the row stays unbadged.
+    """
+    candidates = [row for row in (rows or ()) if isinstance(row, dict)]
+    if len(candidates) != 1:
+        return None
+    return candidates[0]
 
 
 def representation_items(facade: Any, node: int) -> List[Dict[str, Any]]:
@@ -807,9 +970,11 @@ def representation_items(facade: Any, node: int) -> List[Dict[str, Any]]:
     default = default_representation(facade, node)
     if default and not any(_same_representation(row, default) for row in out):
         out.append(default)
-    for position, row in enumerate(out):
-        row.setdefault("index", position)
-    return out
+    # No ``index`` is invented here.  A row used to be stamped with its list position
+    # under that key, which after the order flip reads as "the LOD number" and is not:
+    # the mesh row is in the list too, and the ladder slot has a name of its own now.
+    # :func:`fill_lod_indices` publishes ``lod_index``, derived from ``lod_error``.
+    return fill_lod_indices(out)
 
 
 def missing_representation_keys(item: Any) -> List[str]:
@@ -2043,7 +2208,7 @@ class FakeController:
                 "mip_level": int(math.floor(math.log2(node + 1))) if node >= 0 else 0,
                 "lod_error": 0.0,
                 "instance": None,
-                "part": None,
+                NODE_PART_KEY: None,
                 "representations": [],
                 "bounds": self._node_bounds(node),
             }
@@ -2058,29 +2223,38 @@ class FakeController:
                 depth = self.nodes[node]["mip_level"]
                 self.nodes[node]["lod_error"] = round(0.25 * (0.5 ** depth), 6)
                 self.nodes[node]["instance"] = None
-                self.nodes[node]["part"] = None
+                self.nodes[node][NODE_PART_KEY] = None
                 self.reps[node] = self._voxel_reps(node, depth, leaf=False)
             else:
                 depth = self.nodes[node]["mip_level"]
                 self.nodes[node]["lod_error"] = round(0.25 * (0.5 ** depth), 6)
                 self.nodes[node]["instance"] = node
-                self.nodes[node]["part"] = node
+                self.nodes[node][NODE_PART_KEY] = node
                 self.reps[node] = self._voxel_reps(node, depth, leaf=True)
 
     def _voxel_reps(self, node: int, depth: int, leaf: bool) -> List[Dict[str, Any]]:
         levels = max(1, 3 - (depth % 3))
-        # CONTRACT.md section 2: part voxel levels live in part space, BVH node
-        # voxel clusters are assembly space proxies and take no instance
-        # transform.  The UI must forward this so dev2 can pick a transform.
-        space = "part" if leaf else "assembly"
+        # CONTRACT.md section 2 and docs/FORMAT.md section 6: a leaf's voxel levels live
+        # in the leaf's own (local) space, a BVH node's voxel proxy is pre-merged in
+        # assembly space and takes no instance transform.  The UI must forward this so
+        # dev2 can pick a transform.
+        space = "local" if leaf else "assembly"
         out: List[Dict[str, Any]] = []
-        # Coarse to fine, exactly the ordering rule in CONTRACT.md section 3: the rank
-        # is dev1's ``voxel_label`` rank, so LOD 0 is the coarsest proxy and the error
-        # falls with the rank.  Read the other way round, every consumer that trusts
-        # section 3 -- including ``default_representation`` below -- takes the list end
-        # for the finest level and draws the coarsest one.
+        # Fine to coarse, which is the order format 4 stores, so LOD 0 is the finest
+        # proxy and the error rises with the rank.  The label string is unchanged byte
+        # for byte; only what its integer means moved, which is the wave 2 ruling on
+        # ``docs/NAMING.md`` Q9 (that file is still a proposal, so this comment is the
+        # applied record).  ``lod_index`` is published by
+        # ``fill_lod_indices`` from the error, not from this loop counter, so the fake
+        # and a real asset answer the same question the same way.
+        #
+        # The errors are the same set the old direction wrote, reversed, so a test that
+        # compared magnitudes keeps comparing them.  Internal nodes are left with more
+        # than one level on purpose: no shipped asset does (every internal node of all
+        # four files carries exactly one), which is precisely why the coarsest-selection
+        # branch of ``default_representation`` below is only ever exercised here.
         for rank in range(levels):
-            step = rank + 1
+            step = levels - rank
             err = round(0.25 * (0.5 ** (depth + step)), 6)
             cluster = self._new_cluster("voxel")
             out.append({
@@ -2091,6 +2265,7 @@ class FakeController:
                 "is_voxel": True,
                 "space": space,
                 "lod_error": err,
+                "lod_index": rank,
                 "label": "node {0} voxel LOD {1} ({2:.4f})".format(node, rank, err),
             })
         if leaf:
@@ -2100,8 +2275,12 @@ class FakeController:
                 "cluster": cluster,
                 "kind": "mesh",
                 "is_voxel": False,
-                "space": "part",
+                "space": "local",
                 "lod_error": 0.0,
+                # The mesh is appended after every voxel level, so the row list is not
+                # monotonic in error and this row is not an LOD.  ``None`` says so in the
+                # same key the voxel rows carry a number in.
+                "lod_index": None,
                 "label": "node {0} mesh".format(node),
             })
         return out
@@ -2233,7 +2412,7 @@ class FakeController:
             return {
                 "id": node, "parent": None, "children": [], "is_leaf": False,
                 "mip_level": 0, "lod_error": 0.0, "instance": None,
-                "part": None, "representations": [],
+                NODE_PART_KEY: None, "representations": [],
             }
         out = dict(info)
         # dev4's ``node_row`` carries the full representation rows, so the stand-in does
@@ -2255,19 +2434,24 @@ class FakeController:
         stand-in for dev1's ``AtreeResource`` has to answer it the way the owner does,
         and the owner's three branches are the ones that differ: a branch node takes
         its *coarsest* voxel proxy, a leaf that owns a mesh takes the mesh, and only a
-        meshless leaf takes the finest voxel.  With ``representations`` ordered coarse
-        to fine (section 3) that is ``rows[0]``, the first mesh, and ``rows[-1]`` in
-        that order.
+        meshless leaf takes the finest voxel.  None of the three branches is a list
+        position any more: the v3 reading of ``rows[0]`` as "the coarsest level" is now
+        the *finest* one, so the two voxel picks go through ``coarsest_voxel`` and
+        ``finest_voxel`` over the published rows, and a row set that states no error at
+        all is only answered when it holds a single candidate row.
         """
         rows = self.representations(int(node))
         if not rows:
             return None
+        voxels = [row for row in rows if str(row.get("kind", "")) != "mesh"]
         if not bool(self.nodes.get(int(node), {}).get("is_leaf", True)):
-            return dict(rows[0])
+            pick = coarsest_voxel(voxels) or sole_row(voxels) or sole_row(rows)
+            return dict(pick) if pick is not None else None
         for row in rows:
             if str(row.get("kind", "")) == "mesh":
                 return dict(row)
-        return dict(rows[-1])
+        pick = finest_voxel(voxels) or sole_row(rows)
+        return dict(pick) if pick is not None else None
 
     def bounds(self) -> Optional[Tuple[Sequence[float], Sequence[float]]]:
         if not self.nodes:
@@ -2426,12 +2610,20 @@ class FakeController:
             if cluster is None or cluster < 0:
                 continue
             kind = "mesh"
+            # The chosen row answers the space question, not the node: a leaf's mesh and
+            # its voxel levels live in local space, an internal node's proxy is pre-merged
+            # in assembly space (docs/FORMAT.md section 6).  ``render_items`` forwards it
+            # so the renderer picks the transform instead of guessing one from the node
+            # index.  The retired spelling of the local token was ``part``; it is now
+            # ``local``, which is what ``render.geometry.pack_draw_params`` accepts.
+            space = "local"
             for row in self.reps.get(node, []):
                 if int(row.get("cluster", -1)) == cluster:
                     kind = str(row.get("kind", "mesh"))
+                    space = str(row.get("space") or "local")
                     break
             out.append({"node": int(node), "cluster": int(cluster), "kind": kind,
-                        "space": str(self.nodes.get(node, {}).get("space", "part"))})
+                        "space": space})
         return out
 
     # ---- render switches --------------------------------------------------
@@ -2946,7 +3138,8 @@ class ControllerBridge(object):
             "mip_level": _stated_int(row.get("mip_level")),
             "lod_error": _stated_float(row.get("lod_error")),
             "instance": _positive(row.get("instance")),
-            "part": _positive(first_of(row, ("mesh_cluster", "part"), None)),
+            NODE_PART_KEY: _positive(
+                first_of(row, ("mesh_cluster", NODE_PART_KEY), None)),
             "representation_count": (
                 _stated_int(stated) if stated is not None else len(reps)),
             "representations": reps,
@@ -2969,10 +3162,9 @@ class ControllerBridge(object):
     def representations(self, node: int) -> List[Dict[str, Any]]:
         reps = self._call_safe(("representations",), int(node)) or []
         out: List[Dict[str, Any]] = []
-        for position, rep in enumerate(reps):
+        for rep in reps:
             item = dict(rep) if isinstance(rep, dict) else _rep_fields(rep)
             item.setdefault("node", int(node))
-            item.setdefault("index", position)
             out.append(item)
         if out:
             return out
@@ -2994,7 +3186,12 @@ class ControllerBridge(object):
             "node": int(node),
             "cluster": int(cluster),
             "kind": kind,
-            "index": 0,
+            # An explicit ``None`` rather than an absent key: this row names one
+            # representation the controller chose, and nothing in the file says which
+            # rung of the node's ladder it is.  Ranking a one row list would answer
+            # "LOD 0", i.e. "the finest level", which is a claim the asset never made
+            # (ruling 10.71).  :func:`fill_lod_indices` leaves a stated ``None`` alone.
+            "lod_index": None,
             "label": "node {0} {1} cluster {2}".format(node, kind, cluster),
             "lod_error": _stated_float(row.get("lod_error")),
             "selected": True,
@@ -3005,9 +3202,14 @@ class ControllerBridge(object):
         """Ask the controller which representation the viewer shows by default.
 
         CONTRACT.md section 9.5 assigns that rule to dev1's
-        ``AtreeResource.default_representation``.  The UI must not own it, so when
-        the controller does not expose it yet this falls back to the entry the
-        controller itself picked (``chosen_cluster``), never to a UI-side guess.
+        ``AtreeResource.default_representation``, and the ruling proposed as 10.81
+        forbids a UI-side stand-in
+        for it, so this reads the door and otherwise says the session did not answer.
+        The fallback used to be the controller's own ``chosen_cluster``; when that door
+        was missing too it fell to ``entries[0]``, which under the retired coarse-to-fine
+        list was the coarsest proxy and under the stored order is the finest one.  The
+        same line, silently meaning the opposite level, on the node the outline is
+        about to badge.
         """
         found = self._call_safe(("default_representation",), int(node))
         if found is not None:
@@ -3015,11 +3217,11 @@ class ControllerBridge(object):
         entries = self.representations(node)
         cluster = self.chosen_cluster(node)
         if cluster is None:
-            return entries[0] if entries else None
+            return None
         for entry in entries:
             if _as_int(entry.get("cluster"), -1) == cluster:
                 return entry
-        return entries[0] if entries else None
+        return None
 
     def chosen_cluster(self, node: int) -> Optional[int]:
         value = self._call_safe(("chosen_cluster",), int(node))
@@ -3359,10 +3561,17 @@ def _child_ids(row: Dict[str, Any]) -> List[int]:
 
 
 def _rep_fields(rep: Any) -> Dict[str, Any]:
-    """Read a RepresentationId, or any object, by attribute and never by index."""
+    """Read a RepresentationId, or any object, by attribute and never by index.
+
+    ``lod_index`` is read if the session publishes one, so a stated ladder slot outranks
+    the number :func:`fill_lod_indices` would derive (that function leaves a present key
+    alone).  ``index`` stays on the list because a session row may still carry it as its
+    own pick argument; the UI never treats it as an LOD number, which is the whole point of
+    naming the LOD key separately.
+    """
     out: Dict[str, Any] = {}
     for name in ("node", "cluster", "kind", "label", "lod_error", "is_voxel",
-                 "space", "selected", "index"):
+                 "space", "selected", "index", "lod_index"):
         if hasattr(rep, name):
             out[name] = getattr(rep, name)
     return out
@@ -3378,7 +3587,7 @@ def _cluster_kind(row: Dict[str, Any], cluster: int) -> str:
         return "unknown"
     if _positive(row.get("mesh_cluster")) == cluster:
         return "mesh"
-    if _positive(row.get("part")) == cluster:
+    if _positive(row.get(NODE_PART_KEY)) == cluster:
         return "mesh"
     for value in row.get("voxel_clusters") or ():
         if _as_int(value, -1) == cluster:

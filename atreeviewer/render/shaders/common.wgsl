@@ -60,21 +60,30 @@ struct FrameUniform {
 /// padding: a 33rd field makes the struct 144 bytes, which no longer fits the
 /// ``min_binding_size`` of the storage binding and every mesh pipeline fails to
 /// compile. Drop a named field before adding one.
+///
+/// The lanes are the ABI, not the names. wgpu binds a storage struct by byte
+/// offset, so renaming a field is free and reordering two of them silently
+/// swaps what the cpu wrote with what the shader reads -- ``py
+/// tests/selftest.py`` cannot see that happen, only the pixels can. Each
+/// comment below therefore states its lane index, and ``tests/test_render_voxel.py``
+/// reads this struct back and pins the order and derived lane of every field
+/// against ``geometry.pack_draw_params`` -- including lane 21, which the
+/// ``DRAW_SPACE_LANES`` table in that module owns.
 struct DrawParams {
-    transform: mat4x4<f32>,  // object -> world, column major as uploaded by numpy .T
-    color: vec4<f32>,        // material constant color fallback (display space)
-    lod_error: f32,          // cluster lod error, voxel box size
-    space: u32,              // 0 = part, 1 = assembly (informational only)
-    two_sided: u32,          // 1 flips normals toward the viewer, resolved on the cpu
-    material_index: i32,     // -1 when no material is bound
-    has_tangent: u32,        // 0 -> vertex_tangent channel paints MISSING_STREAM
-    has_color: u32,          // 0 -> vertex_color channel paints MISSING_STREAM
-    vertex_count: u32,
-    index_count: u32,
-    node: i32,
-    cluster: i32,
-    axis_normal: u32,        // 1 when the vertex normal is an axis, not a direction
-    color_a_data: u32,       // what v.color.a holds, see A_DATA_* below
+    transform: mat4x4<f32>,  // lanes 0..15: object -> world, column major as uploaded by numpy .T
+    color: vec4<f32>,        // lanes 16..19: material constant color fallback (display space)
+    lod_error: f32,          // lane 20: cluster lod error, voxel box size
+    space: u32,              // lane 21: 0 = local, 1 = assembly (informational only)
+    two_sided: u32,          // lane 22: 1 flips normals toward the viewer, resolved on the cpu
+    material_index: i32,     // lane 23: -1 when no material is bound
+    has_tangent: u32,        // lane 24: 0 -> vertex_tangent channel paints MISSING_STREAM
+    has_color: u32,          // lane 25: 0 -> vertex_color channel paints MISSING_STREAM
+    vertex_count: u32,       // lane 26
+    index_count: u32,        // lane 27
+    node: i32,               // lane 28
+    cluster: i32,            // lane 29
+    axis_normal: u32,        // lane 30: 1 when the vertex normal is an axis, not a direction
+    color_a_data: u32,       // lane 31: what v.color.a holds, see A_DATA_* below
 };
 
 /// What a record's vertex colour A lane holds. Only ``A_DATA_OPACITY`` is an

@@ -74,6 +74,23 @@ DRAW_PARAMS_LANES = DRAW_PARAMS_SIZE // 4
 COLOR_A_OPACITY = 0
 COLOR_A_COVERAGE = 1
 COLOR_A_ANISOTROPY = 2
+#: The space tokens a draw may name, and the ``DrawParams.space`` lane 21 value each
+#: one owns.  ``local`` is the retired ``part`` spelling renamed by the wave 2 ruling;
+#: ``docs/NAMING.md`` Q1 is the question that asked for it and the file is still a
+#: proposal, so this constant, not that document, is what the code follows.
+#: ``assembly`` is unchanged.
+#:
+#: This table is the whole accepted vocabulary.  Before it existed, lane 21 was
+#: written ``1 if space == "assembly" else 0``, so any token at all -- a typo, a
+#: renamed constant, ``"Assembly"``, ``""``, ``None`` -- silently became the local
+#: case, and a draw that should have been placed by its node transform was placed by
+#: nothing, or the reverse.  ``docs/FORMAT.md`` section 6 fixes exactly two transform
+#: rules, so a third token is a corrupt record and says so here instead of on screen.
+#: Mirrors the ``space`` field comment of ``struct DrawParams`` in
+#: ``shaders/common.wgsl`` lane for lane.
+DRAW_SPACE_LOCAL = "local"
+DRAW_SPACE_ASSEMBLY = "assembly"
+DRAW_SPACE_LANES = {DRAW_SPACE_LOCAL: 0, DRAW_SPACE_ASSEMBLY: 1}
 #: bytes of the FrameUniform block.
 FRAME_UNIFORM_SIZE = 224
 #: float32 slots per ``FrameUniform`` record.
@@ -822,11 +839,35 @@ def element_ranges(geo: Any, index_count: int) -> List[ElementRange]:
 # ---------------------------------------------------------------------------
 
 
+def normalize_draw_space(space: object) -> str:
+    """The canonical space token, refused when the table has no row for it.
+
+    Case and surrounding space are tolerated because a token that arrives from a
+    reply, a fixture or a hand written table row has been through string handling
+    already; an unknown *word* is not a spelling problem and is not forgiven.  The
+    retired ``part`` spelling is deliberately absent: the naming contract retires it
+    with no alias, so a caller still handing it over is a bug this raises on rather
+    than a compatibility the renderer quietly keeps.
+    """
+    token = str(space).strip().lower()
+    if token not in DRAW_SPACE_LANES:
+        raise GeometryUploadError(
+            "draw space %r is not one of %s, so it has no lane 21 value and no "
+            "transform rule" % (str(space), ", ".join(sorted(DRAW_SPACE_LANES)))
+        )
+    return token
+
+
+def draw_space_lane(space: object) -> int:
+    """``DrawParams.space`` (lane 21) for one space token: 0 local, 1 assembly."""
+    return DRAW_SPACE_LANES[normalize_draw_space(space)]
+
+
 def pack_draw_params(
     transform: np.ndarray,
     color: Tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0),
     lod_error: float = 0.0,
-    space: str = "part",
+    space: str = DRAW_SPACE_LOCAL,
     two_sided: int = 0,
     material_index: int = -1,
     has_tangent: int = 0,
@@ -850,6 +891,11 @@ def pack_draw_params(
     future material-less path would use. Renaming or dropping them would move the
     two halves of the ABI together, which is why they are named here rather than
     silently padded.
+
+    ``space`` names the frame the geometry was authored in and is the only thing
+    lane 21 carries: ``"local"`` (the node transform places it) or ``"assembly"``
+    (it is already placed).  It is validated through :func:`draw_space_lane`, so an
+    unknown token raises here rather than landing on lane 0.
 
     ``axis_normal`` marks a draw whose vertex attribute is an axis rather than a
     direction, which the viewer sets for every voxel cluster: under the builder's
@@ -882,7 +928,7 @@ def pack_draw_params(
     block[16:20] = np.asarray(color, np.float32)
     view = block.view(np.uint32)
     view[20] = int(np.float32(lod_error).view(np.uint32))
-    view[21] = 1 if str(space) == "assembly" else 0
+    view[21] = draw_space_lane(space)
     view[22] = int(two_sided) & 0xFFFFFFFF
     view[23] = np.int32(material_index).astype(np.uint32)
     view[24] = int(has_tangent) & 1
@@ -1300,7 +1346,8 @@ class GeometryCache:
         entry = GpuGeometry(
             cluster=int(getattr(geo, "cluster", -1)),
             kind=str(getattr(geo, "kind", "mesh")),
-            space=str(getattr(geo, "space", "part")),
+            space=normalize_draw_space(
+                getattr(geo, "space", DRAW_SPACE_LOCAL)),
             lod_error=float(getattr(geo, "lod_error", 0.0) or 0.0),
             vertex_count=int(block.shape[0]),
             index_count=int(indices.size),
@@ -1395,12 +1442,20 @@ def _one_line(value: Any) -> str:
 def transform_for(resource: Any, node: int, cluster: int) -> np.ndarray:
     """Resolve the 4x4 model matrix a draw needs for one representation.
 
-    ``part`` space clusters are placed by their node transform. ``assembly``
-    space clusters (BVH voxel proxies) are already in world coordinates and
+    ``local`` space representations are placed by their node transform. ``assembly``
+    space ones (BVH voxel proxies) are already in world coordinates and
     taking their node transform would apply the instance matrix twice, so they
-    always get the identity. The rule lives here so callers cannot get it wrong.
+    always get the identity. The rule lives here so callers cannot get it wrong, and
+    it is read through the same :data:`DRAW_SPACE_LANES` table the draw record is
+    packed with, so the transform rule and lane 21 cannot drift apart.
 
-    A cluster whose space cannot be read is an error, not a ``part`` guess:
+    A space that is not in that table raises. It used to fall through to the local
+    branch, which is the fail-open half of this function: a token the reader never
+    produced -- a retired spelling, a truncated reply, a renamed constant that missed
+    one call site -- drew the geometry under a transform it was never meant to
+    inherit, and nothing said so.
+
+    A cluster whose space cannot be read is an error, not a ``local`` guess:
     ``core.hierarchy.space_name`` raises precisely because no transform rule
     applies to a cluster no node references, and the guess that used to live here
     drew the geometry under the instance matrix it was never meant to inherit.
@@ -1411,8 +1466,8 @@ def transform_for(resource: Any, node: int, cluster: int) -> np.ndarray:
     node has no instance" answer and means the origin, and ``(4,4)`` plus ``(3,4)``
     are the shapes core produces; an exception, a non numeric value or any other
     shape raises instead of falling back to the identity, because an identity here
-    draws a part at the world origin, which looks exactly like a part that belongs
-    there.
+    draws a representation at the world origin, which looks exactly like a
+    representation that belongs there.
     """
     try:
         space = str(resource.cluster_space(cluster))
@@ -1423,7 +1478,8 @@ def transform_for(resource: Any, node: int, cluster: int) -> np.ndarray:
             "cluster %d has no readable space (%s), so no transform rule applies"
             % (int(cluster), _one_line(exc))
         ) from exc
-    if space == "assembly":
+    token = normalize_draw_space(space)
+    if token == DRAW_SPACE_ASSEMBLY:
         return np.eye(4, dtype=np.float32)
     matrix = np.eye(4, dtype=np.float32)
     try:
@@ -1432,8 +1488,8 @@ def transform_for(resource: Any, node: int, cluster: int) -> np.ndarray:
         raise
     except Exception as exc:
         raise GeometryUploadError(
-            "node %d has no readable transform (%s), so a part space cluster cannot be "
-            "placed" % (int(node), _one_line(exc))
+            "node %d has no readable transform (%s), so a local space representation "
+            "cannot be placed" % (int(node), _one_line(exc))
         ) from exc
     if value is None:
         # The one documented "no transform" answer: core returns identity for a node
