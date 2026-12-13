@@ -64,7 +64,7 @@ it lists are frozen and every one of the five points is landed code; the rest is
 * **Format 4 only.** `SUPPORTED_FORMAT_VERSIONS = (4,)` in both readers
   (`atreeviewer/core/container.py:37`, `atreeviewer/cli/_fallback.py:52`), so format 3 is
   **retired, not pending**, and the refusal names both numbers: `format version 3 is not
-  supported, this build reads format 4` (`container.py:322-333`, `_fallback.py:666-673`).
+  supported, this build reads format 4` (`container.py:322-333`, `_fallback.py:683-685`).
   There is no downgrade path, no compatibility branch and no plan to read an old asset.
   The header length is not a discriminator for this either: the 168 byte header
   landed in the builder at commit `b5a40087`, which still wrote `format_version` 3,
@@ -73,18 +73,18 @@ it lists are frozen and every one of the five points is landed code; the rest is
   section 2.1).
 * **The archived assets are out of automation.** `assets/yoshino_cherry_01/2026.6.5/`
   holds four format 3 files kept for reference. The scan is one directory deep:
-  `find_assets` globs `ASSET_GLOB = "*.atree"` (`atreeviewer/core/resource.py:44`,
-  `:933-940`), so it returns the four top-level v4 files and cannot see a subdirectory,
-  and `tests/test_core_format.py:4105-4109` pins that count at four. Nothing in the
+  `find_assets` globs `ASSET_GLOB = "*.atree"` (`atreeviewer/core/resource.py:46`,
+  `:1003-1010`), so it returns the four top-level v4 files and cannot see a subdirectory,
+  and `tests/test_core_format.py:4683-4687` pins that count at four. Nothing in the
   suites, the harness or the pixel baselines walks that folder.
 * **LOD 0 is the finest level.** A node's representation list comes back in container
   storage order, fine to coarse, with the node's mesh appended after every voxel level,
   so the list is not monotonic in `lod_error` and its last element is not its finest
   (`docs/CONTRACT.md` 10.79). Both ends are named by value through `finest_voxel` and
   `coarsest_voxel`, ties broken by the smallest LOD index, and a positional read of the
-  list is banned (10.80, 10.81). That is landed code: `core/model.py:642-648` returns the
-  stored order and forbids a sort, and the callers name both ends (`core/resource.py:357`,
-  `cli/controller.py:1289`, `ui/facade.py:2445`); only `cli/_fallback.py:1255` re-orders.
+  list is banned (10.80, 10.81). That is landed code: `core/model.py:673-691` returns the stored
+  order and forbids a sort at `:681-682`; the callers name both ends by value (`core/resource.py:357`,
+  `cli/controller.py:1467`, `ui/facade.py:2532`), and only `cli/_fallback.py:1271-1274` re-orders.
 * **`part` and `cluster` are retired as viewer nouns.** The viewer-facing word for a
   drawable thing is `representation`; the file's rows keep the builder's names, and
   `docs/FORMAT.md` section 3.1 is the mapping between the two (`docs/NAMING.md` owns the
@@ -187,7 +187,7 @@ failure naming the field that held it.
 | `describe` | `[node] [representation]` | asset detail, node summary and representation summary |
 | `nodes` | `[limit]` | node list with children, instance and representation count |
 | `node` | `drawn \| draw <node...> [subtree] \| undraw <node...> [subtree] \| toggle <node...> [subtree] \| draw all \| draw none` | the draw set: the viewport holds exactly this list, it starts empty, and nothing cascades |
-| `representations` | `<node>` | representations of one node in the order the container stores them -- finest voxel first, mesh last (10.79, `cli/controller.py:1184-1195`); `index` is a row's place in that list and what `pick <number>` resolves first |
+| `representations` | `<node>` | representations of one node in the order the container stores them -- finest voxel first, mesh last (10.79, `cli/controller.py:1349-1368`); `index` is a row's place in that list and what `pick <number>` resolves first |
 | `select` | `<node...>` | replace the selection, no argument clears it |
 | `unselect` | `<node...>` | remove nodes from the selection |
 | `pick` | `[index-or-label] \| <node> <index-or-label>` | choose the representation drawn: a lone argument is the representation of the selected node, a leading node picks on that node, no argument restores that node's default |
@@ -581,7 +581,7 @@ The recipe, in words:
 ### Pixel evidence on demand
 
 Contract 10.32 interface 3. Both frame doors, the `render` verb and the facade method the viewport
-tab calls, run through one body, `HeadlessController.render` (`atreeviewer/cli/controller.py:1963`),
+tab calls, run through one body, `HeadlessController.render` (`atreeviewer/cli/controller.py:3271`),
 and that body now takes `pixel_evidence`. The keyword decides whether a frame is only *drawn* or
 drawn *and measured*:
 
@@ -593,10 +593,10 @@ drawn *and measured*:
 The default is `True` on purpose, so nothing that asks for a frame today has to change: the wire,
 the empty-session suite, the VRAM suite and the acceptance tool still receive the same `pixels`
 block with the same keys. A caller opts out by naming the keyword, and the reply then carries an
-explicit `"pixel_evidence": false` (`controller.py:2045`) with the two stages it did not run set to
+explicit `"pixel_evidence": false` (`controller.py:3356`) with the two stages it did not run set to
 `null` -- contract 9.5's rule that an unmeasured stage is never dressed up as a zero -- and no
-`pixels` key at all (`controller.py:2055`). The `rendered` notification still strips the block
-(`controller.py:2064`), so the event shape does not change either way.
+`pixels` key at all (`controller.py:3332`). The `rendered` notification still strips the block
+(`controller.py:3381`), so the event shape does not change either way.
 `FrameEvidenceGateTest` in `tests/test_static_rules.py` is the red-on-break half of this: the reply
 has to name the evidence it owes, and a `0` standing in for `false` fails.
 
@@ -647,7 +647,7 @@ screenshot contract, so the saving here is the statistics pass, not the blit.
 ### What the HUD reports now
 
 `stats.metrics.last_render_ms`, `HeadlessController.last_frame_ms()`
-(`atreeviewer/cli/controller.py:2414`) and the reply's own `ms` used to be one short clock: the
+(`atreeviewer/cli/controller.py:4087`) and the reply's own `ms` used to be one short clock: the
 baseline started its timer immediately before `renderer.render()` and stopped it immediately after
 (`7471529`, `controller.py:1980`, `1985` and `1988`), so the number was the CPU wall clock of the submit
 alone
@@ -657,9 +657,9 @@ then took `max()` of that and the renderer's figure. That is why a HUD reading "
 window that moved at a walk: the reading was true of the draw call and false of the frame.
 
 All three now carry one number: the end to end wall clock of the frame this controller produced, timed
-from the moment the frame is asked for (`controller.py:2026`, `controller.py:2027`).
-`tests/test_cli_end_to_end.py:2544` still pins `last_frame_ms() == payload["ms"]`, so the HUD and the
-wire cannot drift apart, and `test_cli_empty_session.py:393` still pins it above zero for a presented
+from the moment the frame is asked for (`controller.py:3299`, `:3338`).
+`tests/test_cli_end_to_end.py:3644` still pins `last_frame_ms() == payload["ms"]`, so the HUD and the
+wire cannot drift apart, and `test_cli_empty_session.py:707` still pins it above zero for a presented
 frame.
 
 Included in that number:
@@ -1048,7 +1048,7 @@ the end sample was inside it, so this machine got quieter while the run was goin
 the mirror image of the phase 14 case, a run whose seconds describe a machine that calmed down. That run
 printed 69 pass / 0 fail / 0 error / 0 skip in 4.17 s and exited 0; it is a filtered run, so it is not a tier
 and records no ledger row. One wording in that helper has never been printed to a terminal on this machine:
-the incomplete-pair sentence at `tests/harness.py:417`,
+the incomplete-pair sentence at `tests/harness.py:429`,
 `the pair is incomplete, so this run's seconds do not have two stated conditions`. No run of the delivered
 code can print it, because a delivered run samples both ends and refuses before it can lose one; the wording
 is exercised into a test stream instead, by
