@@ -516,6 +516,68 @@ def _load_lz4():
     raise AtreeIoError("lz4 is required to read a compressed container, run pip install lz4")
 
 
+def lz4_frame_length(blob: bytes) -> Optional[int]:
+    """Where the container's LZ4 frame ends inside ``blob``, or None if it does not parse.
+
+    The oracle's own copy of the walk. ``core.container.lz4_frame_length`` states the same
+    format with ``int.from_bytes`` slices and one exit point; this one accumulates an offset
+    through ``struct.unpack_from``, so when the two readers agree about a tail the agreement is
+    evidence about the frame format rather than a shared helper. Both stop at the end mark of
+    the first data frame, because ``lz4.frame.decompress`` -- the call both readers decode with
+    -- reads one frame and no further: measured on a frame plus 256 filler bytes, and on two
+    frames concatenated, it returned the first frame's content and never reported the rest.
+
+    Layout: magic (4), FLG (1), BD (1), the optional Content Size (8) and Dictionary ID (4) that
+    FLG announces, HC (1), then blocks of BlockSize (4, zero is the end mark, the high bit means
+    stored uncompressed) plus data plus an optional block checksum, then an optional content
+    checksum. Skippable frames (0x184D2A5n) ahead of the data frame are part of the stream, so
+    the walk steps over them. None means the walk could not place the boundary, which the
+    callers never read as a defect: refusing a stream the decoder accepted because this function
+    cannot parse it would be the reader inventing a rule the format does not state.
+    """
+    total = len(blob)
+    offset = 0
+    while True:
+        if total - offset < 4:
+            return None
+        magic = struct.unpack_from("<I", blob, offset)[0]
+        if 0x184D2A50 <= magic <= 0x184D2A5F:
+            if total - offset < 8:
+                return None
+            data_length = struct.unpack_from("<I", blob, offset + 4)[0]
+            if total - offset - 8 < data_length:
+                return None
+            offset += 8 + data_length
+            continue
+        if magic < 0x184D2204 or magic > 0x184D220F:
+            return None
+        if total - offset < 7:
+            return None
+        flags = blob[offset + 4]
+        if (flags & 0xC0) != 0x40:                      # frame version must be 01
+            return None
+        body = 7                                        # magic, FLG, BD, HC
+        body += 8 if flags & 0x08 else 0                # Content Size
+        body += 4 if flags & 0x02 else 0                # Dictionary ID
+        tail_cksum = 4 if flags & 0x04 else 0           # Content Checksum
+        block_cksum = 4 if flags & 0x10 else 0          # Block Checksum
+        offset += body
+        while True:
+            if total - offset < 4:
+                return None
+            word = struct.unpack_from("<I", blob, offset)[0]
+            offset += 4
+            if word == 0:
+                offset += tail_cksum
+                break
+            offset += (word & 0x7FFF_FFFF) + block_cksum
+            if offset > total:
+                return None
+        if offset > total:
+            return None
+        return offset
+
+
 class FallbackGeometry(object):
     """Mirror of the contract section 3 Geometry dataclass."""
 
@@ -760,6 +822,7 @@ class FallbackResource(object):
         counts = self._array_counts
         raw = blob[HEADER_SIZE:]
         if self.flags & FLAG_COMPRESSED:
+            stream = raw
             lz4 = _load_lz4()
             try:
                 raw = lz4.decompress(raw)
@@ -788,6 +851,24 @@ class FallbackResource(object):
                 "array table"
                 % (len(raw), self.payload_size, len(raw) - self.payload_size)
             )
+        if self.flags & FLAG_COMPRESSED:
+            # Same ruling as ``core.container.decompress_payload``, in its own words here: those
+            # two checks cannot see a tail on this path because ``payload_size`` promises the
+            # *uncompressed* size, the frame is smaller than that, and ``lz4.frame.decompress``
+            # stops at the end mark without telling anyone how many input bytes it read. Bytes
+            # after the frame are therefore bytes the container never read, and the format gives
+            # them no meaning -- the builder writes its header plus one frame and the encoder's
+            # own last check is the array table against ``payload_size``, never the file length.
+            # Accepting them would let one defect answer twice: the raw sibling of the same
+            # fixture fault is refused, so a loader that ignores them on the compressed path
+            # reports a tree from a container the other reader rejects.
+            frame_end = lz4_frame_length(stream)
+            if frame_end is not None and frame_end < len(stream):
+                raise AtreeFormatError(
+                    "compressed stream holds %d bytes, its frame ends at %d: %d trailing bytes "
+                    "past the array table"
+                    % (len(stream), frame_end, len(stream) - frame_end)
+                )
         self._payload = raw[: self.payload_size]
         views: Dict[str, Tuple[int, int]] = {}
         cursor = 0
