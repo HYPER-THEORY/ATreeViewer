@@ -14,8 +14,11 @@ not hinge on exact naming in dev4's controller.
 A fourth rule lives here because this module is where the view learns what a node
 shows.  "The node has no representation" is an **empty answer**, spelled ``None``,
 and never the number ``-1``: :func:`representation_slot` is the one door that decides
-it, and the two bundle columns that still carry an int per row say why in
-:func:`_representation_column`.  The retired sentinel is a legal Python index, so a
+it, and every seam in this module answers through it.  Two hierarchy columns still
+carry an int per row because another owner's model rebuilds them eagerly with
+``int(v)``; :data:`_BUNDLE_ABSENT_CELL` names that exception, states the measured lines
+that force it, and is the single place left to delete when the read becomes
+``None`` tolerant.  The retired sentinel is a legal Python index, so a
 viewer that reads it unguarded draws the last row of the table for a node that has no
 representation at all -- which is the defect docs/CONTRACT.md 10.71 describes as a
 substitution the caller cannot read.
@@ -645,19 +648,27 @@ REPRESENTATION_KEYS = ("node", "representation_index", "kind", "label", "lod_err
 
 
 #: The names a row used to carry for what this seam calls ``representation_index``, and
-#: what each one is called now.  Read off the pre-rename tree (``git show
-#: 4d19774:atreeviewer/ui/facade.py`` keys ``cluster``, ``part``, ``mesh_cluster``,
-#: ``voxel_clusters``, ``chosen_cluster``, ``cluster_space``, and the bundle keys
-#: ``rep_cluster``/``clusters_own``) and the same map NAMING.md 2.B/2.C files as B06-B09,
-#: B27, B28.  A ``None`` value is a key the rename deleted rather than moved: format 4
-#: stores no owner column, so the row has no successor to be read under.
+#: what each one is called now.  Provenance was re-read for this round rather than assumed:
+#: eight of the nine are string literals in ``git show 4d19774:atreeviewer/ui/facade.py``
+#: (``cluster``, ``part``, ``mesh_cluster``, ``voxel_clusters``, ``chosen_cluster``,
+#: ``cluster_space``, and the bundle keys ``rep_cluster``/``clusters_own``), which is the same
+#: map NAMING.md 2.B/2.C files as B06-B09, B27, B28.  The ninth, ``parts``, is not in that file:
+#: the row document carried it because the controller wrote it (``4d19774`` controller line 871,
+#: ``out["parts"] = sorted(...)`` off ``instances["part_index"]``), and a seam that refused only
+#: what its own source spelled would let a whole owner column through.  No entry here is a guess;
+#: and no entry that this seam never received was added either -- ``voxel_cluster``,
+#: ``mesh_clusters``, ``cluster_bounds``, ``builder_version``, ``cluster_count`` and
+#: ``cluster_summary`` are wire names the pre-rename facade did not read, so they belong to
+#: :data:`atreeviewer.cli.protocol.RETIRED_WIRE_KEYS` and not to this table.  A ``None`` value is a
+#: key the rename deleted rather than moved: format 4 stores no owner column, so the row has no
+#: successor to be read under.
 #:
 #: The point is the refusal, not the map.  :func:`retired_row_keys` is how the boundary
 #: says "this controller answers the old spelling" out loud instead of reading the row as
 #: if the retired key were simply absent, which is the silent ``-1`` this lane used to
 #: produce; accepting the old spelling under the new name would be the alias NAMING.md 5
-#: rule 7 forbids.  The CLI refuses the same names on its own reply door in
-#: :mod:`atreeviewer.cli.protocol`, which is where the wire spelling lives; this table is
+#: rule 7 forbids.  The CLI refuses the wire names on its own reply door in
+#: :mod:`atreeviewer.cli.protocol`, which is where that spelling lives; this table is
 #: the controller-to-UI half of that ruling, so the seam keeps its own copy of its own keys
 #: and neither layer has to know the other's list.
 RETIRED_ROW_KEYS: Dict[str, Optional[str]] = {
@@ -1153,29 +1164,57 @@ def _representation_at(value: Any, total: Optional[int]) -> Optional[int]:
     return slot
 
 
-def _representation_column(slot: Optional[int]) -> int:
-    """The bundle's ``rep_index`` cell for one row, in the only shape the outline reads.
+#: The single number this module still writes to mean "this row has no representation".
+#: It is *not* the typed empty state -- :func:`representation_slot` answers that as ``None``, and
+#: every seam in the module uses it.  This value exists only because two int-typed hierarchy
+#: columns are rebuilt eagerly by another owner's model: ``hierarchy_outline.py:388`` runs
+#: ``[int(v) for v in (bundle.get("rep_index") or [])]`` before it ever reaches a row, ``:393``
+#: does the same to ``material``, and :meth:`HierarchyOutlineModel.representation_ref` re-reads the
+#: column with a bare ``int(...)`` at ``:896``.  Measured on the merged tree: a bundle that carries
+#: ``None`` in either column raises ``TypeError: int() argument must be ... not 'NoneType'`` out of
+#: ``set_bundle``, which is a crash in the view rather than a refusal.  The eager comprehension is
+#: the whole obstacle -- the per-row reads at ``:407`` and ``:430`` already tolerate a row the
+#: column does not answer for -- so one dev1 change (a ``None``-tolerant comprehension in those two
+#: lines) lets this constant and both adapters below be deleted, and nothing else in the module
+#: has to be found again.
+_BUNDLE_ABSENT_CELL = -1
 
-    ``HierarchyOutlineModel._compose_text`` rebuilds the column with a bare ``int(v)``
-    (``hierarchy_outline.py:362``; measured: ``TypeError: int() argument must be ... not
-    'NoneType'``) and :meth:`HierarchyOutlineModel.representation_ref` repeats it at ``:870``, so a
-    ``None`` in this list raises inside another owner's file.  The typed empty therefore
-    stops at this line: every other representation seam in the module answers ``None``, and
-    these two column writers are the only places the old ``-1`` is still written, which makes
-    them the only lines a dev1 change has to reach.
+
+def _bundle_cell(slot: Optional[int]) -> int:
+    """One cell of an int-typed bundle column: the slot, or the absent marker above."""
+    return _BUNDLE_ABSENT_CELL if slot is None else int(slot)
+
+
+#: The marker for "this row has no row in front of it", in the two columns that carry *row
+#: addresses* rather than representation slots (``parent`` and ``row_of``).  Kept apart from
+#: :data:`_BUNDLE_ABSENT_CELL` on purpose: a representation index is an identity the view asks the
+#: session to draw, while a row address is a position in the model's own arrays, and the outline
+#: reads the second one as a range question at ``hierarchy_outline.py:353`` (``parent < 0`` is the
+#: root), ``:410``, ``:659`` and ``:913-918``.  Those reads are written for the marker, so the
+#: column is not the defect the representation columns are; the literal is named here so the module
+#: holds two documented markers instead of five unexplained sentinels in three call sites.
+_ABSENT_ROW = -1
+
+
+def _representation_column(slot: Optional[int]) -> int:
+    """The bundle's ``rep_index`` cell for one row, in the only shape the outline reads today.
+
+    Deliberately thin over :func:`_bundle_cell` so the column keeps its own name at the call site:
+    ``rep_index`` is B28's successor and the relay that forces the int is
+    ``hierarchy_outline.py:388``/``:896``, which is a different line from the material one.
     """
-    return -1 if slot is None else int(slot)
+    return _bundle_cell(slot)
 
 
 def _material_column(slot: Optional[int]) -> int:
     """The bundle's ``material`` cell for one row, ints for the same reason as above.
 
-    the same ``_compose_text`` reads ``material`` with ``int(mats[row])`` at ``:404`` and paints
-    ``material < 0`` as "no material known", so the empty state cannot be a ``None`` here
-    either until that read is None tolerant.  Same shape as :func:`_representation_column`,
-    different column and different relay line.
+    ``_compose_text`` rebuilds ``material`` at ``hierarchy_outline.py:393`` and paints
+    ``material < 0`` as "no material known" at ``:431``, so the empty state cannot be a ``None``
+    there either until that read is ``None`` tolerant.  Same shape as
+    :func:`_representation_column`, different column and different relay line.
     """
-    return -1 if slot is None else int(slot)
+    return _bundle_cell(slot)
 
 
 def _representation_total(resource: Any) -> Optional[int]:
@@ -1444,7 +1483,7 @@ def _bundle_from_projection(projection: Any, resource: Any) -> Optional[Dict[str
     bundle = _empty_bundle("projection")
     bundle["rows"] = rows
     bundle["node"] = [int(v) for v in node_at_row]
-    bundle["parent"] = [int(v) if int(v) < rows else -1 for v in parent_row]
+    bundle["parent"] = [int(v) if int(v) < rows else _ABSENT_ROW for v in parent_row]
     bundle["depth"] = [int(v) for v in depth[:rows]] + [0] * max(0, rows - len(depth))
     bundle["leaf"] = [bool(v) for v in leaf[:rows]] + [True] * max(0, rows - len(leaf))
     bundle["subtree_size"] = [int(v) for v in subtree_size[:rows]] + [1] * max(0, rows - len(subtree_size))
@@ -1468,7 +1507,7 @@ def _bundle_from_projection(projection: Any, resource: Any) -> Optional[Dict[str
         stop = int(indptr[row + 1])
         kids.append([int(v) for v in child_rows[start:stop] if int(v) < rows])
     bundle["children"] = kids
-    row_of = [-1] * (max(bundle["node"]) + 1 if bundle["node"] else 0)
+    row_of = [_ABSENT_ROW] * (max(bundle["node"]) + 1 if bundle["node"] else 0)
     for row, node in enumerate(bundle["node"]):
         row_of[node] = row
     bundle["row_of"] = row_of
@@ -1600,7 +1639,7 @@ def _bundle_from_rows(facade: Any) -> Dict[str, Any]:
     )
     bundle["node"] = list(order)
     index_of = {node: row for row, node in enumerate(order)}
-    bundle["row_of"] = [index_of.get(node, -1) for node in range(max(order) + 1 if order else 0)]
+    bundle["row_of"] = [index_of.get(node, _ABSENT_ROW) for node in range(max(order) + 1 if order else 0)]
     parents: List[int] = []
     depths: List[int] = []
     children: List[List[int]] = []
@@ -1618,7 +1657,7 @@ def _bundle_from_rows(facade: Any) -> Dict[str, Any]:
     for node in order:
         info = infos.get(node, {})
         father = parent_of.get(node)
-        parents.append(index_of[father] if father is not None else -1)
+        parents.append(index_of[father] if father is not None else _ABSENT_ROW)
         depth = 0
         walk = father
         while walk is not None and depth < rows:
@@ -1850,8 +1889,9 @@ def choose_representation(facade: Any, node: int, ref: Any) -> Tuple[Any, str]:
 def render_triples(facade: Any) -> Tuple[List[Tuple[int, int, str]], str]:
     """``(node, representation, kind)`` for what the session says to draw, plus a note.
 
-    This replaces :meth:`RepresentationPicker.render_list`, which is retired by ruling
-    10.36: the chosen representation is the controller's state now, so the draw list is
+    This is the seam's own reading of :meth:`ControllerBridge.render_items`, and it stands in for
+    the picker-side list builder ruling
+    10.36 retired: the chosen representation is the controller's state now, so the draw list is
     read back from it instead of being assembled from a second copy of the rule in the
     UI (section 10.2 forbids that copy).  Ruling 10.42 moved the answer from the selection
     to the draw set, so the list is what the user asked for and nothing else -- no filter
