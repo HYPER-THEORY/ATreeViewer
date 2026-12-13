@@ -241,6 +241,133 @@ def _rep_is_voxel(rep: Any) -> bool:
     return str(_rep_attr(rep, "kind") or "") == "voxel"
 
 
+class _LadderRow(object):
+    """One representation ladder entry wearing the attribute face dev1's helpers read.
+
+    Contract 9.1.1 makes ``RepresentationId`` an attribute-only record, and ruling D puts the
+    whole vocabulary of "which end is coarse" behind
+    :func:`atreeviewer.core.model.coarsest_voxel` and :func:`~atreeviewer.core.model.finest_voxel`.
+    Those two read ``rep.is_voxel`` and ``rep.lod_error``, and the CLI hands them rows of three
+    different shapes: the core reader's ``RepresentationId``, the bundled fallback reader's
+    ``dict``, and the boundary ``dict`` this controller produced for the UI out of a reply or an
+    archive. Handing over a mapping used to fail as ``AttributeError: 'dict' object has no
+    attribute 'is_voxel'`` from inside dev1's scan, which is neither typed nor localizable.
+    This class is that normalization: one adapter, built by the only door that reads a ladder
+    (:func:`_ladder_rows`), carrying ``source`` so the caller still returns the row it was given.
+    A row that already answers by attribute is returned untouched, so the core path pays nothing
+    and object identity survives a round trip.
+    """
+
+    __slots__ = ("is_voxel", "lod_error", "kind", "label", "representation_index", "node", "source")
+
+    def __init__(self, source: Any, kind: str, is_voxel: bool, lod_error: float,
+                 representation_index: Optional[int], node: Optional[int], label: str):
+        self.source = source
+        self.kind = kind
+        self.is_voxel = is_voxel
+        self.lod_error = lod_error
+        self.representation_index = representation_index
+        self.node = node
+        self.label = label
+
+    def __repr__(self) -> str:
+        return "_LadderRow(%r, %s, lod_error=%r)" % (
+            self.representation_index, self.kind, self.lod_error,
+        )
+
+
+def _ladder_row(rep: Any, position: int, node: Optional[int] = None) -> _LadderRow:
+    """One ladder entry as a :class:`_LadderRow`, refused when it states nothing readable.
+
+    ``node`` names the ladder in the message, because "entry 2 is a dict" is only actionable
+    once the reader knows which verb produced it. A row is readable when it says what kind it is
+    (``kind`` or a boolean ``is_voxel``) and, for a voxel row, what its error is. A voxel row
+    whose error cannot be read is refused rather than ranked: choosing an end of a ladder needs
+    a value, and the previous behaviour of keeping such a row as "the last resort" let an
+    unreadable row win a comparison it never took part in.
+    """
+    source_node = _rep_attr(rep, "node")
+    kind_value = _rep_attr(rep, "kind")
+    flag = _rep_attr(rep, "is_voxel")
+    if kind_value is None and not isinstance(flag, bool):
+        raise CommandError(
+            "representation ladder entry %d%s states no kind: %r is neither a representation "
+            "record nor a mapping with a 'kind' or 'is_voxel' key"
+            % (position, "" if node is None else " of node %d" % int(node), rep)
+        )
+    kind = str(kind_value or ("voxel" if flag else "mesh"))
+    is_voxel = bool(flag) if isinstance(flag, bool) else kind == "voxel"
+    lod_error = _rep_lod_error(rep)
+    if is_voxel and lod_error is None:
+        raise CommandError(
+            "representation ladder entry %d%s is a voxel level without a lod_error: %r, so "
+            "neither end of its ladder can be named by value"
+            % (position, "" if node is None else " of node %d" % int(node), rep)
+        )
+    index_value = _rep_attr(rep, "representation_index")
+    label_value = _rep_attr(rep, "label")
+    return _LadderRow(
+        rep,
+        kind,
+        is_voxel,
+        0.0 if lod_error is None else float(lod_error),
+        None if index_value is None else int(index_value),
+        None if source_node is None else int(source_node),
+        "" if label_value is None else str(label_value),
+    )
+
+
+def _ladder_row_readable(rep: Any) -> bool:
+    """Whether one ladder entry already answers the two attributes dev1's helpers read.
+
+    The mirror of :func:`atreeviewer.core.model.ladder_row_error`, kept as a local predicate so
+    the standalone path (no core import) makes the same decision as the core one instead of
+    normalizing rows that were already fine. A ``RepresentationId`` is frozen and carries both, so
+    it is passed through untouched and identity survives.
+    """
+    return hasattr(rep, "is_voxel") and hasattr(rep, "lod_error")
+
+
+def _ladder_rows(reps: Sequence[Any], node: Optional[int] = None) -> List[_LadderRow]:
+    """Every entry of one ladder, normalized, with attribute-shaped rows passed through.
+
+    Normalization is what lets the model helpers stay the single authority: dev1 refuses a
+    mapping outright (``model.ladder_row_error``), so the CLI has to hand over representations
+    rather than its own row shape, and it has to do it identically on the standalone path where
+    dev1's module cannot be imported at all.
+    """
+    out: List[_LadderRow] = []
+    for position, rep in enumerate(reps):
+        if isinstance(rep, _LadderRow):
+            out.append(rep)
+            continue
+        if _ladder_row_readable(rep):
+            out.append(rep)  # type: ignore[arg-type]
+            continue
+        out.append(_ladder_row(rep, position, node))
+    return out
+
+
+def _representation_endpoint(reps: Sequence[Any], coarsest: bool, node: Optional[int] = None) -> Optional[Any]:
+    """The coarsest (``coarsest=True``) or finest voxel row of one ladder, as the caller gave it.
+
+    dev1's authority is used when it can be imported, the local scan when it cannot, and both
+    see the same normalized rows, so the two doors cannot disagree about a tie. The row is
+    returned in the shape it arrived in, because the callers put it back into a reply, into a
+    pick, or into ``render_items``.
+    """
+    rows = _ladder_rows(reps, node)
+    if not rows:
+        return None
+    module = _optional("model")
+    owner = getattr(module, "coarsest_voxel" if coarsest else "finest_voxel", None) if module is not None else None
+    if callable(owner):
+        picked = owner(rows)
+    else:
+        picked = _voxel_endpoint(rows, coarsest=coarsest)
+    return None if picked is None else picked.source
+
+
 def _voxel_endpoint(reps: Sequence[Any], coarsest: bool) -> Optional[Any]:
     """The coarsest or finest voxel row of one ladder, decided by ``lod_error`` value.
 
@@ -249,43 +376,45 @@ def _voxel_endpoint(reps: Sequence[Any], coarsest: bool) -> Optional[Any]:
     and degraded-reader paths.  Two rules of ruling D are visible in the arithmetic: the
     comparison is strict, so a tie keeps the row the ladder lists first -- the smaller LOD
     index, which is what v4's fine-to-coarse storage order makes the finest of the tied pair --
-    and nothing here reads an index off either end of the list.  A row whose error cannot be
-    read stays reachable as the last resort rather than being dropped, because the caller has to
-    draw *something* for a node that owns representations; the fact is that its error is
-    unknown, not that it is coarse.
+    and nothing here reads an index off either end of the list.
+
+    It takes the rows :func:`_ladder_rows` produced, so every candidate states a kind and a
+    readable error.  The branch that used to keep a row whose error could not be read as "the
+    last resort" is gone: an unrung row winning an end it never competed for is the same class of
+    silent wrong answer as a positional read, and :func:`_ladder_row` now refuses it where the
+    node is still known.
     """
-    candidates = [rep for rep in reps if _rep_is_voxel(rep)] or list(reps)
+    candidates = [row for row in reps if _rep_is_voxel(row)] or list(reps)
+    if not candidates:
+        return None
     best: Optional[Any] = None
     best_error: Optional[float] = None
-    for rep in candidates:
-        error = _rep_lod_error(rep)
+    for row in candidates:
+        error = _rep_lod_error(row)
         if error is None:
-            if best is None:
-                best = rep
-            continue
+            raise CommandError(
+                "representation ladder entry %s is a voxel level without a readable lod_error, "
+                "so %s end of the ladder cannot be named"
+                % (row.representation_index, "the coarsest" if coarsest else "the finest")
+            )
         if best_error is None or (error > best_error if coarsest else error < best_error):
-            best, best_error = rep, error
+            best, best_error = row, error
     return best
 
 
-def _coarsest_voxel(reps: Sequence[Any]) -> Optional[Any]:
-    """dev1's coarsest voxel level of one node's ladder, the only authority for the answer."""
-    reps = list(reps)
-    module = _optional("model")
-    owner = getattr(module, "coarsest_voxel", None) if module is not None else None
-    if callable(owner):
-        return owner(reps)
-    return _voxel_endpoint(reps, coarsest=True)
+def _coarsest_voxel(reps: Sequence[Any], node: Optional[int] = None) -> Optional[Any]:
+    """dev1's coarsest voxel level of one node's ladder, the only authority for the answer.
+
+    The rows are normalized on the way in and the chosen row comes back in the shape it arrived
+    in, so a fallback reader's ``dict`` and the core reader's ``RepresentationId`` get the same
+    answer from the same function.
+    """
+    return _representation_endpoint(reps, coarsest=True, node=node)
 
 
-def _finest_voxel(reps: Sequence[Any]) -> Optional[Any]:
+def _finest_voxel(reps: Sequence[Any], node: Optional[int] = None) -> Optional[Any]:
     """dev1's finest voxel level of one node's ladder, the only authority for the answer."""
-    reps = list(reps)
-    module = _optional("model")
-    owner = getattr(module, "finest_voxel", None) if module is not None else None
-    if callable(owner):
-        return owner(reps)
-    return _voxel_endpoint(reps, coarsest=False)
+    return _representation_endpoint(reps, coarsest=False, node=node)
 
 
 def _as_list(value: Any) -> List[Any]:
@@ -1286,11 +1415,11 @@ class HeadlessController(object):
         # tests/test_static_rules.py compares this branch against the owner's answer node by
         # node, so the copy cannot drift into a second opinion.
         if not bool(resource.is_leaf(index)):
-            picked = _coarsest_voxel(reps)
+            picked = _coarsest_voxel(reps, index)
         else:
             picked = next((rep for rep in reps if str(_rep_attr(rep, "kind")) == "mesh"), None)
             if picked is None:
-                picked = _finest_voxel(reps)
+                picked = _finest_voxel(reps, index)
         if picked is None:
             return None
         return self._representation_row(index, picked)
@@ -1319,7 +1448,7 @@ class HeadlessController(object):
             for rep in reps:
                 if rep.get("default"):
                     return rep
-            fallback = _finest_voxel(reps)
+            fallback = _finest_voxel(reps, int(node))
             if fallback is not None:
                 return fallback
         text = str(ref).strip()
