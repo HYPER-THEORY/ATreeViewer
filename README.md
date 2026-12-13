@@ -1,8 +1,9 @@
 # ATreeViewer
 
 Viewer and tooling for baked Assembly Tree `.atree` assets: a 146 instance cherry
-tree stored as a binary hierarchy of voxel clusters and triangle meshes, decoded
-with numpy and drawn through wgpu.
+tree stored as a binary hierarchy whose nodes carry **representations** -- voxel LOD
+levels and triangle meshes, which the file itself calls clusters -- decoded with numpy
+and drawn through wgpu.
 
 This repository is built by four parallel worktrees against
 [`docs/CONTRACT.md`](docs/CONTRACT.md), which is the binding interface
@@ -54,6 +55,55 @@ invocation of `tests/selftest.py`; `--quick` and `--full` are the same suite wit
 cases removed or added, the summary prints which cases the run being reported
 did not measure, and every recorded number prints with the load witness pair of contract 10.30 and
 10.31 beside it.
+
+### Format and vocabulary scope
+
+Read this before the command tables and the captured replies below, because the rulings
+it lists are frozen and the code is still catching up on three of the five points.
+
+* **Format 4 only.** `SUPPORTED_FORMAT_VERSIONS = (4,)` in both readers
+  (`atreeviewer/core/container.py:32`, `atreeviewer/cli/_fallback.py:52`), and a file
+  that carries anything else is refused with the version named in the message
+  (`container.py:295-306`, `_fallback.py:652-656`). Format 3 is **retired, not pending**:
+  there is no downgrade path, no compatibility branch and no plan to read an old asset.
+  The header length is not a discriminator for this either: the 168 byte header
+  landed in the builder at commit `b5a40087`, which still wrote `format_version` 3,
+  so a file with the current header and the retired payload layout exists in
+  principle, and the version field alone is what refuses it (`docs/FORMAT.md`
+  section 2.1).
+* **The archived assets are out of automation.** `assets/yoshino_cherry_01/2026.6.5/`
+  holds four format 3 files kept for reference. The scan is one directory deep:
+  `find_assets` globs `ASSET_GLOB = "*.atree"` (`atreeviewer/core/resource.py:44`,
+  `:933-940`), so it returns the four top-level v4 files and cannot see a subdirectory,
+  and `tests/test_core_format.py:4105-4109` pins that count at four. Nothing in the
+  suites, the harness or the pixel baselines walks that folder.
+* **LOD 0 is the finest level.** A node's representation list comes back in container
+  storage order, fine to coarse, with the node's mesh appended after every voxel level,
+  so the list is not monotonic in `lod_error` and its last element is not its finest
+  (`docs/CONTRACT.md` 10.79). Both ends are named by value through `finest_voxel` and
+  `coarsest_voxel`, ties broken by the smallest LOD index, and a positional read of the
+  list is banned (10.80, 10.81). The sorting in `atreeviewer/core/model.py:480` and the
+  `reps[0]` / `reps[-1]` reads in `resource.py`, `controller.py` and `facade.py` are the
+  code that has not landed yet.
+* **`part` and `cluster` are retired as viewer nouns.** The viewer-facing word for a
+  drawable thing is `representation`; the file's rows keep the builder's names, and
+  `docs/FORMAT.md` section 3.1 is the mapping between the two (`docs/NAMING.md` owns the
+  spellings, `docs/CONTRACT.md` 10.87 owns the bundling). The rename moves no bytes: the
+  payload is located by the header's twelve counts and a fixed element-size table, never
+  by a name.
+* **Draw space values become `local` and `assembly`.** An unrecognised space string is
+  refused rather than quietly treated as the other space (`docs/CONTRACT.md` 10.86), in
+  the same commit as the rename above.
+
+Two consequences for the material below this list: the captured JSON replies and the
+command descriptions quoted from `atreeviewer/cli/protocol.py` were recorded before the
+10.79 order flip and the 10.86 space rename, so a reply that prints `"space": "assembly"`
+next to a `cluster` key, or a `node %d voxel LOD %d` label whose number still counts from
+the coarse end, is an honest record of the tree this page measured and not the target
+vocabulary. dev4 re-records them in the flip commit; the requirement matrix rows are
+pinned by `tests/test_static_rules.py` against the map data in
+`tests/test_cli_end_to_end.py`, so those cells move in that commit too and are deliberately
+untouched here.
 
 ## Install
 
@@ -137,7 +187,7 @@ failure naming the field that held it.
 | `describe` | `[node] [representation]` | asset detail, node summary and cluster summary |
 | `nodes` | `[limit]` | node list with children, instance and representation count |
 | `node` | `drawn \| draw <node...> [subtree] \| undraw <node...> [subtree] \| toggle <node...> [subtree] \| draw all \| draw none` | the draw set: the viewport holds exactly this list, it starts empty, and nothing cascades |
-| `representations` | `<node>` | representations of one node, coarse voxel to mesh |
+| `representations` | `<node>` | representations of one node; the target is stored order, finest voxel first and mesh last (10.79), and this tree still answers coarse to fine -- see the note above |
 | `select` | `<node...>` | replace the selection, no argument clears it |
 | `unselect` | `<node...>` | remove nodes from the selection |
 | `pick` | `[index-or-label] \| <node> <index-or-label>` | choose the representation drawn: a lone argument is the representation of the selected node, a leading node picks on that node, no argument restores that node's default |

@@ -35,9 +35,19 @@ path.
     camera.py      interaction state that is not in the file
     errors.py      the exception vocabulary
 
-`container.py` knows the file: the 240 byte header dtype, the twelve element
+`container.py` knows the file: the 168 byte header dtype, the twelve element
 sizes, the array table, lz4 framing, the strided attribute dtypes. It validates
 the header and hands back numpy views. It never interprets a bitfield.
+
+One version is read: `SUPPORTED_FORMAT_VERSIONS = (4,)` (`container.py:32`,
+and the bundled reader keeps its own copy at `cli/_fallback.py:52`). Format
+3 is retired, not pending, so there is no compatibility branch, no downgrade
+path and nothing that turns an old asset into a new one; the refusal names
+both numbers (`container.py:295-306`) so a stale asset cannot be mistaken
+for a truncated header. The header's shape is not the discriminator: the 168
+byte layout arrived in the builder at commit `b5a40087` while it still wrote
+`format_version` 3, which is why the version field is the gate and
+`docs/FORMAT.md` section 2.1 is the timeline that says so.
 
 `decode.py` knows the math: bit reversed brick masks, the 19 bit signed origin,
 octahedral normals and tangents, UV dequantization, RGBA normalization, voxel
@@ -45,9 +55,19 @@ centers, material range expansion. Every function takes and returns numpy
 arrays; none iterates in Python. It has no knowledge of files or of the
 hierarchy, which is what makes it testable against hand computed bit patterns.
 
-`model.py` knows the tree: which node is a leaf, which clusters a node owns,
-which space a cluster lives in, which representation list a node offers, and the
-`Geometry` and `RepresentationId` types everything else passes around.
+`model.py` knows the tree: which node is a leaf, which representations a
+node carries, which space a representation lives in, and the `Geometry` and
+`RepresentationId` types everything else passes around. Three rules decide
+how much the walk may assume. An owner comes from the node table only --
+`voxelIndexOffset` and `voxelIndexCount`, `instanceIndex` and
+`meshClusterIndex` -- never from the shape of the index array, because a
+ladder that 260 leaves share describes a part, not a node
+(`docs/CONTRACT.md` 10.85). A node's list is the stored order, finest voxel
+first with the mesh appended last, so neither end of it carries a meaning
+(`docs/CONTRACT.md` 10.79). And the two ends of a ladder are read by
+`lod_error` value through `finest_voxel` and `coarsest_voxel`, ties broken
+by the smallest LOD index, which are the only places a representation may be
+selected at all (`docs/CONTRACT.md` 10.80, 10.81).
 
 `resource.py` is the facade. It loads, keeps the payload buffer alive so the
 views stay valid, builds the `HierarchyIndex` once, and caches one decoded
@@ -93,21 +113,41 @@ them after the resource is dropped.
 
 ## 5. The space invariant
 
-`Geometry.space` and `AtreeResource.cluster_space` encode the single most
-important rule in the viewer, described in `docs/FORMAT.md` section 6: part space
-for a leaf's mesh and its part's voxel levels, assembly space for an internal
-node's proxy voxels. `transformed_positions(node, cluster)` applies it, and the
-renderer should draw exactly those positions with the identity model matrix, or
-upload `node_transform(node)` only for part space clusters. Getting this wrong
-renders each proxy cluster once per instance of the group it summarizes.
+`Geometry.space` and the resource's space lookup encode the single most
+important rule in the viewer, described in `docs/FORMAT.md` section 6: local
+space for a leaf's mesh and the voxel levels of the instance it belongs to,
+assembly space for an internal node's proxy voxels.
+`transformed_positions(node, cluster)` applies it, and the renderer draws
+exactly those positions with the identity model matrix, or uploads
+`node_transform(node)` only for local space rows. Getting this wrong renders
+each proxy once per instance of the group it summarizes.
+
+The two spellings are the rule, so they are pinned rather than defaulted:
+the values are `"local"` and `"assembly"` and anything else raises
+(`docs/CONTRACT.md` 10.86). Today the two halves of an upload disagree
+instead -- `render/geometry.py:885` maps any string that is not `"assembly"`
+onto the part lane, while `core/resource.py:733` treats any value that is
+not `part` as assembly space -- so a misspelled space would place vertices
+by one rule and report them by the other. Refusing is the sibling of
+`model.py:412-416`, which already declines to guess a space name for exactly
+that reason.
 
 ## 6. Error model
 
 Three types, all single line ASCII: `AtreeError` as the base,
 `AtreeFormatError` for a file or argument that cannot be understood, and
-`AtreeIoError` for a path that cannot be read. Every layer raises into this
-vocabulary, so the CLI envelope's `err` field can carry `str(exc)` verbatim
-without a newline breaking the JSON line protocol.
+`AtreeIoError` for a path that cannot be read. Every layer that *reads the
+file* raises into this vocabulary, so the CLI envelope's `err` field can
+carry `str(exc)` verbatim without a newline breaking the JSON line protocol.
+
+The upload path is the exception, and it is documented here rather than
+discovered in a failure: `render/geometry.py:190` raises
+`GeometryUploadError(RuntimeError)`, which is not an `AtreeError`, for a
+record it cannot pack. The envelope still prints it, because the rule that
+matters for the protocol is single line ASCII, not the class name -- 10.86's
+space refusal is deliberately raised as that existing upload error rather
+than as a new core type, so a bad space string reads like every other
+refused upload.
 
 ## 7. Dependency bootstrap
 
@@ -120,6 +160,13 @@ place lz4 is imported anywhere. `container.py` calls it from inside
 missing; the failure surfaces only when a compressed file is opened. Nothing
 outside `_deps.py` may hardcode an absolute asset or dependency path.
 
+The asset scan is deliberately one directory deep: `find_assets` globs
+`ASSET_GLOB = "*.atree"` inside `assets/yoshino_cherry_01`
+(`core/resource.py:44`, `:933-940`), so the archived format 3 files under
+`2026.6.5/` never reach a test, a harness call or a pixel baseline. They are
+reference material for `docs/FORMAT.md`, and this build would refuse them on
+the version field anyway.
+
 ## 8. Test strategy
 
 `tests/test_core_format.py` is unittest based and runnable without pytest, in
@@ -129,3 +176,14 @@ invariants of the shipped assets, the numeric sanity of decoded channels, and
 the failure paths of a corrupted file. The brick bit layout is additionally
 pinned by a hand written copy of the C++ `packBrick` shifts, so a decoder that
 drifts from the builder is caught even when every asset happens to agree.
+
+`tests/test_static_rules.py` is where a rule that no data can violate still
+gets paid for: it reads the requirement matrix out of
+`test_cli_end_to_end.py` and the published table out of `README.md`, pins
+each CLI-visible universe to the module that owns it, and is the home of the
+source-shaped checks -- including the ban on selecting a representation by
+position that `docs/CONTRACT.md` 10.81 asks for. Synthetic fixtures are
+cached under `cache/selftest/synth`, and a cached file is reused whether or
+not the writer still agrees with it (`tests/harness.py:179-195`). So after a
+format change, `--refresh` is a correctness step and not a speed one: a
+fixture older than its writer looks exactly like a reader regression.

@@ -177,10 +177,10 @@ res.node_voxel_clusters(node: int) -> list[int]
 res.node_children(node: int) -> list[int]
 res.node_instance(node: int) -> int | None
 res.node_transform(node: int) -> np.ndarray   # (4,4) float32, identity for internal
-res.representations(node: int) -> list[RepresentationId]  # coarse to fine, mesh last
+res.representations(node: int) -> list[RepresentationId]  # stored fine-to-coarse, mesh last: 10.79
 res.instance_of_cluster(cluster: int) -> int | None       # owning part's, for mesh
 res.part_of_mesh_cluster(cluster: int) -> int | None
-res.cluster_space(cluster: int) -> str                    # "part" or "assembly"
+res.cluster_space(cluster: int) -> str                    # "local" or "assembly": 10.86
 
 res.geometry(cluster: int) -> Geometry        # decoded, cached per cluster
 res.material_ids_of_cluster(cluster: int) -> np.ndarray   # per element (tri or brick)
@@ -717,9 +717,9 @@ ViewerRenderer.detach_target() -> None      # render_to_view stays as an alias
   shipped assets.
 - Y up is a viewer convention for this asset family, it is not derivable from the
   format.
-- Coarse to fine order is the stored `voxel_cluster_indices` order; the finest
-  voxel entry is the last one, and a leaf with a mesh has its mesh appended
-  after all voxel levels.
+- The stored `voxel_cluster_indices` order is **fine to coarse**, LOD0 first, mesh last.
+  What this line used to say, "coarse to fine ... the finest voxel entry is the last one",
+  was the format 3 reading: 10.79 above retires it, and 10.80 states both ends by value.
 
 ### 9.4 Self test rules
 
@@ -4277,7 +4277,7 @@ scores 31.6 degrees" was never a defence of the face.
 
 **The three candidates, on the picture.**  Node 11, `CENTER (-4.633, 4.503, -2.135)`, halo 0.05, the mesh
 image as the target, signed after the 10.54 fold; `rep 5` is the finest voxel level and `rep 3` the fifth
-coarsest of six:
+coarsest of six, both ranks counted in the coarse-to-fine order 10.79 retires (10.84):
 
 | rule | level | median | inside 20 deg | over 160 deg | unsigned median | distinct directions |
 |------|-------|--------|---------------|--------------|-----------------|---------------------|
@@ -4806,8 +4806,8 @@ the byte.
 representations at index 0 to 5 with lod error 0.0136 down to 0.0018, the mesh at index 6 -- the mean
 direction of a voxel cluster sits 0.4 to 7.2 degrees from the mesh's in `vertex_normal` and 0.4 to 3.7 in
 `world_normal`, which reads like a rule that works. Per pixel the same six frames answer 53.3, 42.6, 32.1,
-24.1, 17.1 and 11.3 degrees median in `vertex_normal`, coarsest cluster first, with a p90 of 136 degrees at
-the coarse end. A frame can average to the right vector and still disagree with the mesh over half of what
+24.1, 17.1 and 11.3 degrees median in `vertex_normal`, coarsest cluster first in the order 10.79 retires (10.84), with a p90 of 136 degrees
+at the coarse end. A frame can average to the right vector and still disagree with the mesh over half of what
 it shows.  10.66 re-measured both columns on the tree that keeps the record's own lobe, where the same six
 levels answer 33.3 down to 12.5 degrees with a p90 of 73.7 at the coarse end. `world_normal` runs 44.9 down to 11.1 over the same six, closer to the mesh at every step, which is
 10.54's turn toward the eye doing what it claims rather than what a mean would suggest. The sequence falling
@@ -4949,7 +4949,7 @@ builder's own branch and it is what `t` is inverted from.  And 10.56 stands enti
 still not opacity.
 
 **Evidence.**  Asset A's node 11, its six voxel clusters against its own mesh at 800x600 with
-`tools/_nvab.py`, coarsest level first, measured per pixel over the pixels both representations paint:
+`tools/_nvab.py`, coarsest level first in the order 10.79 retires (10.84), measured per pixel over the pixels both representations paint:
 
 | lod error | median | p90 | under 20 deg | no claim |
 |-----------|--------|-----|--------------|----------|
@@ -6456,3 +6456,605 @@ ruling with `3 != 1 : [('A', (0, 0, 1280, 722)), ('B', (0, 723, 1280, 38)), ('C'
 of those lists: it arrived after the merge, from the field, against `main`.  Nothing in the eight
 reports named it, which is what a write-before-read gate that had been shipping for two phases was
 expected to do -- the archive was never wrong before, because nobody read it.
+
+## 10.79 LOD 0 is the finest level, and a representation list is the stored order with the mesh last
+
+**The symptom.**  Three sentences in this repository, and one docstring in the reader, each
+said a different thing about the same list.  `docs/CONTRACT.md:180` froze the API sketch as
+"coarse to fine, mesh last"; `docs/CONTRACT.md:720` recorded as *container errata* that
+"coarse to fine order is the stored `voxel_cluster_indices` order; the finest voxel entry is
+the last one"; and `atreeviewer/cli/_fallback.py:31-33` stated the v4 fact and then refused
+it: a node's range "is stored **fine to coarse**, LOD0 first, where format 3 stored it coarse
+to fine.  The display order the viewer contract freezes stays coarse to fine".  Both halves
+were true at once, which is the definition of a contract that has started to disagree with
+the file it describes.  The reader reconciled them by sorting: `np.argsort(-errors,
+kind="stable")` at `atreeviewer/core/model.py:480` and its mirror at
+`atreeviewer/cli/_fallback.py:1090`.
+
+**The decision.**  It goes the other way, and this is the frozen form of it.
+
+- LOD index 0 is the **finest** level.  This is the builder's own sentence, not a viewer
+  preference: `AssemblyTreeResources.h:65` documents `voxelIndexCount` as "Number of voxel
+  clusters, ordered fine to coarse: LOD0 is the finest."  The retired reading, in which a
+  higher number was a finer level, is a property of the earlier documents -- the same field at
+  `b5a40087:AssemblyTreeResources.h:65` still ends "ordered coarse to fine" -- and of nothing
+  the viewer has to keep.
+- `representations(node)` returns the node's voxel span in **container storage order**, with
+  no sort.  A builder that ever wrote the span the other way round produced a corrupt file,
+  and the reader says so (10.82) instead of repairing it into agreement.
+- The node's mesh representation, when it has one, is appended **after every voxel level of
+  that node**, because a mesh is not a rung on the ladder.
+- Therefore the returned list is **not monotonic** in `lod_error`, and `reps[-1]` is the mesh,
+  not the finest level.  A consumer that reads the end of the list as "the finest" gets the
+  mesh's zero error and calls it a voxel level.
+
+**The evidence that storage order is the fine end first.**  Measured on the four shipped v4
+assets, comparing adjacent entries of every multi-level span in the order the file stores
+them: asset A has 1181 multi-level spans carrying 10772 strictly increasing and 416 equal
+adjacent pairs and **zero** decreasing ones; B 6912/318/0 across 787 spans; C 5012/264/0
+across 618; D 1186/27/0 across 146.  Stored order and ascending `lod_error` are the same
+order on every span of every asset, so the sort at `model.py:480` is currently sorting an
+already-sorted list -- which is why the disagreement was invisible in the viewport and only
+showed up in what a label *means*.
+
+**The evidence that the mesh is not a rung.**  A mesh row is a different kind of row, and the
+file says so twice.  Every cluster row a voxel span references has `flags` bit 0 set and no
+referenced mesh row does: on A the 1256 rows reached through `voxel_index_offset` carry
+`flags == 1` and the 7 rows reached only through `mesh_cluster_index` carry `flags == 0`
+(same split on B 862/7, C 646/3, D 174/3).  And a mesh row's stored `lod_error` is 0.0 on all
+20 of those rows across all four assets, while the voxel rows of the same tables span
+0.001627 to 0.353970 (A), 0.230020 (B), 0.132162 (C), 0.072558 (D).  A value-only rule over the
+whole list therefore selects the mesh as the "finest" thing a node has.  That is why 10.80
+names its helpers after voxels.
+
+**What this retires.**  `docs/CONTRACT.md:180` and `docs/CONTRACT.md:720-722` are marked in
+place as superseded by this ruling; `docs/FORMAT.md` section 8.1 is restated on values
+(`docs/FORMAT.md:969-973`, restated on values at `:1003-1009`); and the two docstrings that promise the old order --
+`atreeviewer/core/model.py:465` ("Voxel levels coarse to fine, then the leaf's mesh if it has
+one") and `atreeviewer/cli/_fallback.py:1076-1085` ("Coarse to fine voxel levels, then the
+node's mesh, as the contract orders them") -- are wrong about the order and must be rewritten
+with the code, not after it.  `voxel_label` at `atreeviewer/core/model.py:1065-1068` prints
+"node %d voxel LOD %d (%.4f)" from a rank argument, and its comment says "Coarse to fine rank
+and the voxel size"; the rank it is handed becomes the stored rank, so the printed `LOD 0`
+names the finest level, and that comment changes in the same commit.
+
+**Why a recorded pick survives the flip.**  Because a pick is stored as a cluster id, not as a
+position: `self._picks[int(node)] = int(cluster)` at `atreeviewer/cli/controller.py:1200`,
+read back by `chosen_cluster` at `:1447-1453`.  What does not survive is a *transcript*: a
+recorded `pick 2` line is a list index (`atreeviewer/cli/protocol.py:46`), and its target
+moves with this ruling.  10.83 is the mitigation -- every reply names the values as well as
+the slot, so an old line can be re-read against the file it came from.
+
+**Waiting on code.**  `atreeviewer/core` belongs to dev1 and `atreeviewer/cli` to dev4
+(`docs/CONTRACT.md:15`, `:49`), so the sort removal in `core/model.py` is dev1's and the mirror
+in `cli/_fallback.py` is dev4's; the label comment and the API sketch line at `docs/CONTRACT.md:180`
+move with them.  Nothing in the tree changed because of this ruling, which only freezes the
+target.
+
+## 10.80 Coarsest and finest are named by value, over voxel rows, with one tie-break
+
+**The decision.**  Any selection rule over a representation list is written in terms of
+`lod_error`, and in exactly one way.  The word "coarsest" is itself the builder's: a node's own
+`lodError` is documented as "Error of the node's coarsest representation"
+(`AssemblyTreeResources.h:57`)
+
+- the **coarsest** voxel representation of a node is the one with the *maximum* `lod_error`;
+- the **finest** voxel representation is the one with the *minimum* `lod_error`;
+- a tie is broken by the **smallest LOD index**, i.e. the row that comes earlier in the
+  storage order of that node's span, which is the same rank 10.79 makes `voxel_label` print.
+
+The comparison is over the node's **voxel** representations.  A mesh row is excluded, not
+because it is unimportant but because its `lod_error` is a placeholder: 0.0 in the file
+(`docs/FORMAT.md` section 5), and `atreeviewer/core/model.py:500` sets the same value on the
+viewer side.  0.0 is the minimum of every ladder, so including the mesh would make every mesh
+the "finest level" and every branch node default to a mesh it does not own.
+
+**The only entry points.**  `finest_voxel(reps)` and `coarsest_voxel(reps)` in
+`atreeviewer/core/model.py`, the names dev7 proposed at `docs/order_impact.md:528-529`.  They
+do not exist yet.  No other call site may compute an extremum, and no other helper may exist:
+a second implementation is a second opinion, which is what `docs/CONTRACT.md` section 10.2
+already forbids for the default-representation rule.
+
+**The rule that is *not* changed.**  Section 9.5's three branches stay exactly as written
+(`docs/CONTRACT.md:741-742`): a branch node takes its coarsest voxel level, a leaf that owns a
+mesh takes the mesh, any other node takes its finest voxel level, `None` only when there is no
+geometry.  Only the *resolution* of "coarsest" and "finest" moves, from a slot to a value.  In
+the current code those three branches are spelled `reps[0]` and `reps[-1]` three times over --
+`atreeviewer/core/resource.py:344` and `:348`, `atreeviewer/cli/controller.py:1125` and `:1129`
+and `:1154`, `atreeviewer/ui/facade.py:2266` and `:2270` -- and 10.81 bans them.
+
+**Parity is part of the ruling.**  `AtreeResource.default_representation`
+(`atreeviewer/core/resource.py:329`) and `HierarchyProjection._build_representatives`
+(`atreeviewer/core/model.py:901`) must resolve to the same row for every node of every fixture.
+This is dev7's requirement (`docs/order_impact.md:580-587`) and it survives the merge: the
+parity is what proves the two sites were rewritten the same way, and the fixture it needs is
+one whose ladder has at least two levels and a *repeated coarsest* value, because that is the
+shape on which a slot read and a value read disagree.  It cannot be caught today on the
+shipped assets' branch nodes, which carry exactly one level each (10.89), so the fixture is the
+only place this is testable.
+
+**Ties are not hypothetical.**  416 of A's 1181 multi-level spans repeat a value, 318/787 on B,
+264/618 on C, 27/146 on D; asset D node 4 ends
+`..., 0.005821, 0.008521, 0.008521`.  A tie-break is therefore load-bearing on shipped data,
+and "earliest in storage order" is the only form that needs no second key.
+
+## 10.81 No positional read of a representation list survives
+
+**The decision.**  Outside the two helpers of 10.80, `atreeviewer/` contains no expression that
+selects a representation by position.  Banned forms, on any list a `representations()` call
+produced: `x[0]`, `x[-1]`, `i == len(x) - 1`, and any loop that "remembers the last one".  A
+site that wants an end of the ladder calls `finest_voxel` or `coarsest_voxel`; a site that
+wants the row the user chose reads the recorded cluster id.
+
+**The inventory this ruling names, so that it is a work list and not a slogan.**  Eight reads
+and two comments, on the tree this document is cut at:
+
+| site | today |
+|------|-------|
+| `atreeviewer/core/resource.py:344` | `return reps[0]` for a branch node |
+| `atreeviewer/core/resource.py:348` | `return reps[-1]` for a meshless leaf |
+| `atreeviewer/cli/controller.py:1046` | `item["selected"] = index == len(reps) - 1` |
+| `atreeviewer/cli/controller.py:1125` | `picked = reps[0]`, the degraded branch rule |
+| `atreeviewer/cli/controller.py:1129` | `picked = reps[-1]`, the degraded finest |
+| `atreeviewer/cli/controller.py:1154` | `return reps[-1]` when the default cannot be matched |
+| `atreeviewer/ui/facade.py:2266` | `return dict(rows[0])` |
+| `atreeviewer/ui/facade.py:2270` | `return dict(rows[-1])` |
+| `atreeviewer/cli/controller.py:1118-1119` | comment: "reps[0] is the coarsest level and reps[-1] the finest" |
+| `atreeviewer/cli/_fallback.py:1082-1083` | comment: the same claim for the degraded default |
+
+**What replaces the stand-ins.**  `atreeviewer/ui/facade.py:3018` and `:3022` answer
+`entries[0]` when the session has no pick and no default, and `facade.py:785-789` prints a note
+naming `dict_rows[0]` as the stand-in.  Neither becomes "the other end of the list".  A node
+whose representation the session cannot resolve reports that it cannot resolve it, per 10.71's
+rule that a value the asset never stated is reported as unstated: the answer is `None` plus a
+note, and the draw set skips the node, which is the shape 10.42 already gives a node that is on
+the frame with nothing to draw.
+
+**What is out of scope, stated so nobody sweeps it up.**  `entries[0]` at
+`atreeviewer/render/renderer.py:1100` and `:1145` selects a *draw entry*, `rows[0]` at
+`atreeviewer/ui/hierarchy_outline.py:1569` an outline row, `rows[0]` at `facade.py:806` and
+`:1548` a table readout.  None of them is a representation list, and this ruling does not
+pretend to know their ordering semantics.
+
+**The gate.**  The check is static, because the failure mode is a call site that runs fine and
+picks the wrong level: a rule in `tests/test_static_rules.py`, which is already the home of
+source-shaped rules, that fails on any banned form whose receiver names a representation list
+(`reps`, or `entries`/`rows` produced by a `representations` boundary) outside the two helpers.
+It is paired with the fixture rule of 10.80, and the same file carries the retired reading as
+an assertion today: `test_the_degraded_lod_rule_still_picks_the_finest_voxel_for_a_meshless_leaf`
+(`tests/test_static_rules.py:1078`) takes `trimmed[-1]` as the finest at `:1116` and pins
+"representations must arrive coarse to fine" at `:1126`, so the case moves with the sort.
+
+**Waiting on code.**  Owned by dev1 (`atreeviewer/core/resource.py`), dev4
+(`atreeviewer/cli/controller.py`, `atreeviewer/cli/_fallback.py`), dev3
+(`atreeviewer/ui/facade.py`), and dev4 owns the harness the static rule goes in
+(`docs/CONTRACT.md:54`).  The helpers and the last positional read move in one commit, because
+the tree in between cannot pass the gate.
+
+## 10.82 A node span whose lod_error decreases is refused; a tie is not
+
+**The decision.**  A v4 file whose `voxel_index_offset` span, read in stored order, drops in
+`lod_error` anywhere is corrupt, and the reader refuses it.  Strict increase is explicitly
+**not** required: equal adjacent values are legal and common.
+
+**The message, frozen.**  One line, ASCII, naming three things: the node id, the byte offset of
+the offending span entry inside the payload, and both values (the previous one and the one that
+dropped).  The byte offset rather than only a rank, because a refusal that cannot be pointed at
+in a hex dump cannot be filed against the builder.  `single_line_ascii` from
+`atreeviewer/core/errors.py` keeps the line single, and the refusal is an `AtreeFormatError`
+like every other container refusal.
+
+**Why ties must not trip it.**  Measured: 416 equal adjacent pairs inside A's 1181 multi-level
+spans, 318 in B, 264 in C, 27 in D.  A strict-increase gate rejects all four shipped assets, so
+the only way to learn the difference between "increasing" and "non-decreasing" on real data is
+to write the gate and run it against `assets/yoshino_cherry_01`.
+
+**The mirror rule.**  `atreeviewer/cli/_fallback.py` is an independent reader and must be
+neither looser nor stricter, for the reason 10.79 made concrete: today both readers sort instead
+of checking, and a sorted reader cannot report a disorder it repaired (`model.py:480`,
+`_fallback.py:1090`).  Once 10.79 removes the sorts, the check is the only thing standing
+between a reversed span and a silently inverted ladder on screen.
+
+**Where it sits in the gate order.**  After the container and version gates
+(`atreeviewer/core/container.py:290-293`, `:295-304`) and the array-table agreement check
+(`:344-350`), and with the node-table pass that already refuses a span reaching outside the
+index array (`atreeviewer/core/model.py:456-461`).  A span that decreases is a *node* property,
+so the node id is in hand at that point; the same check inside `ContainerHeader.validate` would
+have no node id to print, which is why it belongs to the node pass and not the header pass.
+
+**Why refusing is cheaper than repairing.**  `docs/FORMAT.md` section 7 lists the conditions
+this reader refuses rather than guesses at, and the ladder belongs there for the same reason the
+others do: the alternative is a viewer that renders a tree whose LOD selection is the reverse of
+the builder's, which produces a picture that looks plausible at every distance and wrong at all
+of them.  The archived format 3 assets under `assets/yoshino_cherry_01/2026.6.5/` are the
+demonstration -- they store the same ladder descending -- and this gate is one more reason a v3
+file cannot be misread as a v4 one, alongside the version gate itself
+(`SUPPORTED_FORMAT_VERSIONS = (4,)`, `atreeviewer/core/container.py:32`).
+
+**Waiting on code.**  The two readers are `atreeviewer/core/container.py` (dev1) and
+`atreeviewer/cli/_fallback.py` (dev4), and the node pass lives in `core/model.py` (dev1), so this
+is a two-owner commit or a coordinated pair.  The acceptance shape is a fixture with a reversed
+span refused by both readers with the same three-field line, plus the four shipped assets still
+loading clean.
+
+## 10.83 A pick integer is a list index, and every reply names what it chose
+
+**The scope, kept narrow on purpose.**  This ruling does not change the grammar.  `pick`
+accepts an index-or-label (`atreeviewer/cli/protocol.py:46`), and
+`HeadlessController._match_representation` resolves in the documented order -- exact label, then
+a kind that names one row, then a list index, then a cluster id
+(`atreeviewer/cli/controller.py:1086-1093`).  What changes is *which list* the index counts and
+*what the reply says back*.
+
+**The decision.**
+
+- An integer argument to `pick` is a position in the list 10.79 returns, so its target moves
+  with that ruling.  Nothing here pretends otherwise, because the alternative -- silently
+  remapping `pick 2` to keep its old meaning -- would make the number mean a different thing in
+  two files and the same thing in no file.
+- Every reply that presents a representation carries, next to the slot, the values that make the
+  slot readable: `index`, `lod_error`, and a new `lod_index`, which is 0 for the finest voxel
+  level and `null` for a mesh row, because a mesh is not a rung (10.79).  `lod_index` is the same
+  number `voxel_label` prints (`atreeviewer/core/model.py:1065-1068`), so a human reading a label
+  and a tool reading a key agree.
+- `protocol.py:43`'s one-line description, "representations of one node, coarse voxel to mesh",
+  becomes "finest voxel to coarsest, mesh last".  The description is the grammar's only prose, so
+  it moves in the same commit as the order.
+
+**What is on the wire today.**  `representations` rows already carry `index`
+(`atreeviewer/cli/controller.py:1040`) and, through `_representation_row`, the keys `node`,
+`cluster`, `kind`, `label`, `lod_error`, `is_voxel`, `space`
+(`atreeviewer/cli/controller.py:1076-1084`).  A `pick` reply carries `node`, `cluster`, `kind`,
+`label`, `lod_error`, `space`, `changed`, `selected`
+(`atreeviewer/cli/controller.py:1211-1219`).  So `lod_error` is already there and `lod_index` is
+the only new key on either reply; `index` is the one addition to the `pick` reply.  No key is
+renamed or removed by this ruling, which keeps it out of 10.87's way.
+
+**Why the reply is the mitigation for a recorded session.**  A pick is persisted as a cluster id
+(`atreeviewer/cli/controller.py:1200`), so an in-place upgrade of a settings file cannot
+mis-resolve; what can go stale is a *transcript* -- the CLI lines a report or a bug file quotes,
+where `pick 2` is a position (`docs/order_impact.md:566` calls this risk R1).  A reply that names
+`index`, `lod_index` and `lod_error` together lets an old line be re-read against the asset it
+came from instead of guessed at.
+
+**Waiting on code.**  dev4 owns `atreeviewer/cli` (`docs/CONTRACT.md:49`): the key additions in
+`controller.py`, the description in `protocol.py`.  The harness assertions that read these replies
+are dev4's too (`docs/CONTRACT.md:54`).
+
+## 10.84 Measurement prose states its end, not its slot
+
+**The symptom.**  This file is a measurement log as much as a contract, and its measurements are
+written in the vocabulary the flip retires.  `docs/CONTRACT.md:4279` says "`rep 5` is the finest
+voxel level and `rep 3` the fifth coarsest of six"; `docs/CONTRACT.md:4809` and `:4952` report
+runs "coarsest cluster first" and "coarsest level first".  Under 10.79 those sentences are either
+still true by value, which is fine, or true only because of a list position that no longer means
+what it said, which is a silently wrong number in a document people quote.
+
+**The decision.**  Published comparison prose names its end by value or by `lod_index`, never by
+a bare slot, and a table whose header says "coarsest first" must have been produced by code that
+selected the coarsest.  When a rerun is not on hand, the sentence is re-worded rather than left to
+age: the ruling forbids *claiming* a re-derivation that did not happen, which is 10.71's honesty
+rule pointed at prose.  Historical rulings are not rewritten -- 10.60's measurement stays as the
+record of what was measured then -- but each quoted rank gets a marker naming the order in force at
+the time of the measurement, so a reader cannot mistake it for the order in force now.
+
+**The tools are the part that can be checked mechanically.**  `tools/_nvab.py` and
+`tools/_nvdata.py` print per-representation tables, and their level selection is already kind-based
+rather than slot-based: `[r for r in reps if r["kind"] == "mesh"]`
+(`tools/_nvab.py:187`) and the same shape at `tools/_nvdata.py:63-64`, with
+`tools/_nvab.py:184-186` printing `index`, `kind`, `cluster`, `space`, `lod_error` side by side.
+They stay that way, and any new selection of a ladder end goes through the helpers of 10.80 rather
+than a slice.
+
+**One correction to the draft this ruling merges.**  `docs/order_impact.md` asks for an owner of
+the synthetic fixture that derives a node's `lod_error` from its levels, citing
+`tests/fixtures/synth_assets.py:123`.  On the tree this document is cut at, that derivation is
+already value-based: `tests/fixtures/synth_assets.py:129-132` computes
+`lod = max((builder.voxel_specs[level].lod_error for level in levels), default=0.0)` under the
+comment "PackedNode::lodError is the error of the node's coarsest representation, so the last
+entry of the fine to coarse chain. Taking the largest error keeps that true whatever order the
+levels are listed in."  That is exactly the 10.80 discipline, arrived at independently, so there is
+nothing to fix there and no owner to assign -- which also means the fixture does not currently
+exercise a *reversed* ladder, and the shape 10.82 needs must be added to
+`tests/fixtures/synth_atree.py`, not assumed present.
+
+## 10.85 Which node owns a voxel row is read from the node table and inferred from nothing else
+
+**The decision.**  A voxel or mesh row's owning node, and therefore the instance and the part a
+representation belongs to, comes from the node table: `voxelIndexOffset`/`voxelIndexCount`
+(`AssemblyTreeResources.h:64-65`) and `instanceIndex`/`meshClusterIndex` (`:62-63`) read at a node
+index, and nothing else.  It is **forbidden** to recover an owner from the shape of the index array
+-- from a contiguous run's length, from a run's position in the array, or from the fact that the
+rows arrived in ascending order.
+
+**Why anybody would have been tempted.**  Because on the shipped files it looks derivable.  The
+builder fills `voxelClusterIndices` "in node order" and the cluster table "part by part, each
+part's mesh then its voxel levels fine to coarse, then the voxel levels of the BVH's nodes in node
+order" (`AssemblyTreeResources.h:161-164`), and the result is that every one of asset A's 2361
+spans is a contiguous ascending run.  Measured across all four assets, the runs repeat heavily:
+A has 2361 spans but only **1187 distinct index tuples** -- 1180 of them the single-row spans of
+the internal nodes, and the remaining **7** the leaf ladders, the most-used of which is repeated
+260 times; B 1573 spans / 793 tuples / 7 shared (209 uses); C 1235 / 620 / 3 (286 uses); D 291 /
+148 / 3 (101 uses).  reviewer1's audit records the same shape, plus the two halves that make
+ownership *sound*: every instance is named by exactly one leaf (`unreferenced = 0`,
+`referenced_more_than_once = 0`) and the number of distinct mesh clusters equals the part count, 7
+for A/B and 3 for C/D (`docs/review/layout_audit.md:218-230`, finding F).  My own pass adds the
+last arithmetic: the rows a span references are 1256 of A's 1263 cluster rows, 862/869 on B,
+646/649 on C, 174/177 on D, and the difference is exactly the mesh rows, which no span ever
+references -- the intersection of the two sets is empty on all four assets.
+
+**Why the shortcut is nevertheless refused.**  Because the repetition *is* the reason.  A leaf
+ladder reused by 260 leaves is a run whose length describes a part, not a node, so grouping by
+contiguity gives a partition of a different kind than the one the node table states -- and the
+builder promises only "in node order" (`AssemblyTreeResources.h:164`), which is a statement about
+the *fill*, not a promise that runs cannot be shared, reordered or interleaved by a future
+builder.  The viewer's own contract already routes these questions through nodes:
+`instance_of_cluster` and `part_of_mesh_cluster` are specified at `docs/CONTRACT.md:181-182` as
+"owning part's, for mesh", and the degraded reader builds its owner map inside the node walk
+(`atreeviewer/cli/_fallback.py:921-925`), where it also refuses to invent a space for a mesh named
+by an internal node (`:926-930`, "Answering \"part\" here would state a space the file does not").
+That refusal is the same instinct as this ruling, and this ruling makes it a rule for the whole
+tree.
+
+**The consequence for the rename.**  10.87 retires the noun "part" from viewer identifiers.  What
+it must not retire is the *relationship* the noun was carrying: a mesh row belongs to a part in the
+builder's sense, and the only way a viewer can name that group today is "the set of nodes that
+reference this mesh row".  So the API consequence dev7 asked to be priced in
+(`docs/review/layout_audit.md:226-229`) is: a group is obtained by walking nodes, and any helper
+that hands back "the part of a cluster" is a node-derived answer with a stale name, not a lookup
+into the index array.
+
+**The gate.**  A reader-side test on a fixture whose spans are *not* contiguous -- two nodes whose
+ladders interleave, and one ladder reused by two nodes that are not adjacent in the node table --
+asserting that ownership, `cluster_space` and the draw set still resolve.  The fixture work belongs
+to `tests/fixtures/synth_atree.py` (dev1's writer, `docs/CONTRACT.md:56`), and the assertion is
+where a contiguous-run assumption dies.
+
+## 10.86 The draw space values are "local" and "assembly", and an unknown value raises
+
+**The decision.**  `pack_draw_params` stops accepting a space string it does not recognise, and
+the recognised strings become `"local"` and `"assembly"`.  Both halves land in one commit.  The
+refusal is a raise, not a default.
+
+**The symptom, in two lines that disagree with each other.**
+`atreeviewer/render/geometry.py:885` reads `view[21] = 1 if str(space) == "assembly" else 0`, so
+anything that is not the exact word `assembly` -- `Assembly`, `world`, a typo, `None` -- is
+recorded as the *other* space.  Meanwhile `atreeviewer/core/resource.py:733`
+(`if geo.space == SPACE_PART:`) treats any value that is not `part` as assembly space and returns
+the positions untransformed at `:735`.  A misspelled space therefore becomes **part on the GPU and
+assembly on the CPU**, which is the worst possible split: the geometry that gets uploaded is placed
+by one rule and the debug readout says the other.  The lane itself is documented as
+informational (`atreeviewer/render/shaders/common.wgsl:67`, "0 = part, 1 = assembly (informational
+only)"), so the CPU branch is the one that moves vertices -- and the CPU branch is the one with no
+refusal at all.
+
+**Why a raise, and why the same commit as the rename.**  A rename that turns `part` into `local`
+leaves every caller that still passes the old word silently on the wrong branch.  The sites are
+these: the defaults `atreeviewer/render/geometry.py:829`
+and `:1303`, `atreeviewer/cli/_fallback.py:549`, `atreeviewer/render/_fake.py:238`, `:316`, `:355`,
+`:640`, `atreeviewer/ui/facade.py:2075`, `:2103`, `:2434`, the branch writes at
+`atreeviewer/cli/_fallback.py:925` and `:940`, the comparisons at
+`atreeviewer/core/resource.py:733` and `atreeviewer/cli/controller.py:1485`, the read-back at
+`controller.py:1474`, the constants themselves `atreeviewer/core/model.py:25-26`
+(`SPACE_PART`/`SPACE_ASSEMBLY`), the docstrings `model.py:412` and `resource.py:368`, the synthetic
+asset writer `tests/fixtures/synth_assets.py:157-159`, and the pixel assertions
+`tests/test_render_voxel.py:2017`, `:2023`, `:2046`.  If the refusal ships with the rename, every
+miss is a loud failure at the site that missed it.  If it ships after, the tree renders wrong
+geometry in the meantime; if it ships before, the rename is forced to be a no-op.
+
+**The shape of the refusal.**  `GeometryUploadError`, the exception the same function already
+raises for a malformed transform (`atreeviewer/render/geometry.py:876-879`), naming the value it
+was given and the two it accepts.  The precedent for refusing an unknown space rather than guessing
+is already in `core`: `HierarchyIndex.space_name` raises when no node references a cluster, because
+"guessing would silently render the geometry in the wrong space"
+(`atreeviewer/core/model.py:412-416`, `:429-430`).  `pack_draw_params` is the same decision one
+layer down, and it currently takes the other branch.
+
+**What this ruling does not touch.**  No byte moves.  Lane 21 is one `u32` in a
+`DRAW_PARAMS_LANES`-wide record and its encoding (0/1) is unchanged; only the strings that map onto
+it change, and the set of strings that reach it.  Nor does this ruling rename the *noun* "part"
+where it is a label for the builder's source-mesh concept -- `mesh_cluster`/`part` node keys at
+`atreeviewer/cli/controller.py:1000`, `atreeviewer/core/resource.py:816`,
+`atreeviewer/ui/facade.py:2046` and `:2949` are 10.87's and `docs/NAMING.md`'s business, and the
+two changes must not be conflated: one is a value of a space field, the other is the name of a
+thing.  The disk format has no space field at all: version 4 removed the per-instance part index,
+which is why the space is a *derived* answer (`core/model.py:423-427`) rather than a stored one.
+
+**Wire-visible consequence.**  The `space` key in a `representations` row
+(`atreeviewer/cli/controller.py:1083`) and in a `pick` reply (`:1217`) changes its value set, so the
+CLI's JSON consumers and their assertions move with it, and `docs/CONTRACT.md:183`'s API sketch
+comment ("`"part"` or `"assembly"`") is corrected in the same commit.
+
+**Waiting on code.**  dev2 owns `atreeviewer/render` (`docs/CONTRACT.md:24`), dev1 owns
+`core/model.py`'s constants, dev4 owns the CLI rows, dev3 the UI rows.  This is the widest
+single-commit dependency in the merge set, and it is the one to schedule first, because 10.79-10.83
+all sit on top of a tree whose vocabulary is settled.
+
+## 10.87 The representation rename moves names, and it moves no bytes
+
+**The scope, since the word "rename" was doing work in three places at once.**  The viewer-side
+noun retirement (`part`/`cluster` -> `representation`) covers four things, and this ruling fixes
+how far each of them reaches.  `docs/NAMING.md` owns the *spellings* (dev2); this ruling owns the
+*bundling* and the claim about the file.
+
+**The decision.**
+
+- The twelve array names (`atreeviewer/core/container.py:47-60`, where the entry to be renamed is
+  `"clusters"` at `:52` and `"voxel_cluster_indices"` at `:51`), the record dtype field names
+  (`atreeviewer/core/container.py:627-633`, e.g. `mesh_cluster_index` at `:633`), and the
+  second reader's copies of both (`atreeviewer/cli/_fallback.py:74-79`, `:252`) change in **one**
+  commit.  A tree where `ARRAY_NAMES` says `representations` and `CLUSTER_DTYPE` still says
+  `num_cluster_verts` is worse than either endpoint, because the mismatch is invisible at import.
+- `docs/FORMAT.md` keeps the builder's identifiers as the byte authority and does not follow the
+  rename.  Its "Names" paragraph says so already (`docs/FORMAT.md:42-50`): "`PackedCluster` is the
+  stored row, `voxelClusterIndices` is the stored index array, and `part` in this document only
+  ever means the builder's source mesh concept".  Section 3.1 of that document is the map between
+  the two vocabularies, and it is the place a reader goes to translate a disk name into a viewer
+  name.
+- The rename moves **no bytes**.  The payload carries no names at all: the header's twelve counts
+  (`AssemblyTreeResources.cpp:106`, header offset 120) and the fixed element-size table
+  (`AssemblyTreeResources.cpp:59-72`, mirrored at `atreeviewer/core/container.py:67`) are the only
+  description of where each array starts, and the builder states the arrays "are written in a
+  fixed order" (`AssemblyTreeResources.h:158-159`).  `array_views` carves by span
+  (`atreeviewer/core/container.py:477-482`), so a Python identifier cannot move a byte.
+- Wire-visible keys move with the names, in the same commit.  `summary()` publishes the array
+  counts under the array names (`atreeviewer/core/resource.py:780`,
+  `atreeviewer/cli/controller.py:859`, `:901-904`, `atreeviewer/cli/_fallback.py:1564`), so the
+  JSON a report reads changes too.  This is the part that is easy to miss and impossible to
+  recover afterwards: an unchanged key with a renamed constant leaves two spellings of one thing
+  in two different layers.
+
+**What protects the change.**  Both readers already assert name-set agreement at import, which is
+why a half-done rename fails rather than misreads: `assert set(array_dtypes()) == set(ARRAY_NAMES)`
+(`atreeviewer/core/container.py:688`), the header's `assert HEADER_FIELD_OFFSETS[_name] == _offset,
+"header offset drift: " + _name` and field-set equality (`:134`, `:139-140`), and the second
+reader's table cross-check that raises `unknown array in the record table: %s`
+(`atreeviewer/cli/_fallback.py:266-267`).  The builder pins the sizes the same way it always has
+(`AssemblyTreeResources.cpp:108` `static_assert(sizeof(FileHeader) == 168, "FileHeader layout
+changed.");`), and a name change cannot disturb a `sizeof`.
+
+**What this ruling is not.**  It is not a license to rename the *disk* concepts in prose.  A
+`PackedCluster` row is still a cluster row in the builder's source, and a part is still what the
+baker handed the builder; those words stay in `docs/FORMAT.md` where they describe bytes.  Nor
+does it touch the two node keys that name a mesh relationship (`mesh_cluster`/`part` at
+`atreeviewer/core/resource.py:816`, `atreeviewer/cli/controller.py:1000`,
+`atreeviewer/ui/facade.py:2046`, `:2949`): those are `docs/NAMING.md`'s rows, and archived-key
+compatibility is ruled by 10.71's territory, not here.
+
+## 10.88 Trailing payload bytes and an unknown flag bit are refused; a sparse material mask is not
+
+**What was decided.**  Three boundary conditions, settled in different directions, in one ruling
+because all three are "does this file offend the reader" questions that a future contributor will
+otherwise re-litigate one at a time.
+
+**One: bytes left over after the payload are refused.**  The builder refuses its own version of
+this condition -- `AssemblyTreeResources.cpp:401`,
+`FALCOR_CHECK(cursor == payload.data() + payload.size(), "Assembly Tree file '{}' has trailing
+payload data.", path.string());` -- and a reader that silently truncates instead has thrown away
+the only evidence that the file and its table disagree.  Today's viewer truncates: after refusing
+a short payload (`atreeviewer/core/container.py:438-442`) it slices
+`data[: header.payload_size]` at `:443`, and the mirror does the same at
+`atreeviewer/cli/_fallback.py:733-738`.  The gate is "the bytes in hand are exactly the bytes
+promised", on both sides, with a one-line message naming both sizes.
+
+**A limitation that has to be said out loud, or the rule is a lie.**  For a *compressed* asset the
+bytes in hand are whatever the LZ4 frame decoder returns, and measured on this interpreter
+(python-lz4, `py` 3.13.11): `lz4.frame.decompress(frame + b"JUNKBYTES")` returns the correct 11
+bytes and reports nothing, and appending a *second whole frame* also decodes to the first frame's
+11 bytes.  The container records no compressed length (`AssemblyTreeResources.cpp:82`, `payloadSize`, is the only
+size the header carries), so trailing bytes after a frame end are not observable through this
+decoder.  The rule is therefore: refuse the over-long payload wherever the reader can see it, which
+is every uncompressed file and every compressed file whose decoded length exceeds the promise, and
+state in `docs/FORMAT.md` section 7 that a compressed stream's tail is unchecked rather than claim a
+guarantee the reader does not have.  That is 10.71's honesty rule applied to a check instead of a
+value.  Locating the frame end marker to close the gap is possible and is *not* required here.
+
+**Two: a `flags` bit the format does not define is refused.**  The builder declares exactly one
+header bit, `kFlagCompressed = 1` (`AssemblyTreeResources.cpp:31`), sets it only when it compresses
+(`:219`), and reads it back the same way (`:345`).  The viewer already refuses anything else --
+`if self.flags & ~FLAG_KNOWN_BITS` at `atreeviewer/core/container.py:331-334` with
+`FLAG_KNOWN_BITS = FLAG_COMPRESSED` at `:34`, mirrored at `atreeviewer/cli/_fallback.py:662-665`.
+This ruling does not change code; it freezes the existing behavior so that a future bit is added
+deliberately, with the constant extended in both readers in the same commit.  Measured: `flags` is
+`1` in all eight shipped files, the four version 4 assets and the four archived version 3 ones
+(`2026.6.5/`), so no shipped file distinguishes the two readings of this rule -- which is exactly
+why it needs a fixture rather than an asset.
+
+**Three: a `voxel_materials_mask` bit at or above `num_materials` is NOT refused, and nobody may add
+that check.**  The header field is documented as "Materials used by voxel clusters,
+FResources::VoxelMaterialsMask." (`AssemblyTreeResources.h:193-194`), and its only writer is an
+unconditional union over the ranges the voxel material ranges actually reference:
+`Encode/AssemblyTreeEncode.cpp:773`,
+`resources.voxelMaterialsMask |= 1ull << range.materialIndex;`.  Nothing about a material index is
+dense: nothing says material 5 cannot be absent while material 7 is present.  Rejecting a hole would
+be inventing a requirement the builder never states, and it would do so in the one direction that
+breaks silently -- a file the builder wrote happily becomes unreadable.  Measured on the shipped
+data: `num_materials` is 2 and the mask is `0x3` in all four v4 assets and all four archived ones,
+so the case is unexercised rather than forbidden; the *adjacent* check that the material name blob is
+big enough for the declared materials is a different matter and stays refused
+(`atreeviewer/core/container.py:336-339`).
+
+**Where the doc side lives.**  `docs/FORMAT.md` section 7 is the rejection list, and it carries all
+three of these already, with the byte-offset citations this ruling quotes.
+
+## 10.89 parent_lod_error keeps the parent's finest error, and one level per internal node is an observation
+
+**The decision, in two halves that belong together.**
+
+- `parent_lod_error` stays a field of its own, carrying the parent's **finest** error, and it is
+  never merged with, or recomputed from, the node's own `lod_error`.
+- The fact that every internal node in the shipped data carries exactly one voxel level is an
+  **observation about four files**, not an invariant of the format, and no code path may be written
+  as though an internal node had one level.
+
+**The builder's own words, which are two different definitions.**
+`AssemblyTreeResources.h:57` documents `lodError` as "Error of the node's coarsest representation."
+and `:58` documents `parentMinError` as "Finest error of the parent's representations;
+RootParentLODError at the root."  The root sentinel is a real value, not a zero:
+`AssemblyTreeDefinitions.h:72` `constexpr float RootParentLODError = 1e10f;`, pushed for the root by
+`Encode/AssemblyTreeEncode.cpp:356`, and asserted by the builder's own unit test as "The root's
+parent error is 1e10."
+(`ARP/Source/Samples/AssemblyTreeBaker/UnitTest/UnitTests.cpp:766-770`).  Neither field is redundant
+with the other, and the viewer keeps them apart: `("lod_error", "<f4")` at offset 40 and
+`("parent_lod_error", "<f4")` at offset 44 (`atreeviewer/core/container.py:627-628`).
+
+**Why the temptation exists now.**  The equality `child.parentMinError == parent.lodError` holds on
+every internal edge of every shipped v4 asset -- 2360/2360, 1572/1572, 1234/1234, 290/290 -- and it
+**fails twice per archived asset**, exactly at the two children of those files' three-level root
+(`docs/review/layout_audit.md:186-195`, finding C).  The equality is therefore a *consequence* of
+the one-level-per-internal-node shape, not a definition: with a single level, the builder's
+`getMaxError` and `getMinError` return the same number.  A change that dropped offset 44 and read
+the parent's offset 40 instead would pass every test the current data can write and be wrong the
+moment an internal node carries two levels -- the audit's own words: "Any simplification that drops
+`parentMinError` and reads the parent's `lodError` instead would be a latent bug, not a cleanup."
+The same distinction is why the field was *renamed* rather than redefined between revisions:
+`b5a40087:AssemblyTreeResources.h:58` already said `parentLODError` with "Error of the parent's
+finest level", and the working copy renamed it to `parentMinError` while keeping the finest-end
+semantics -- a documentation change that means a reader may not read the name as "the parent's
+error".
+
+**The second half, with its numbers.**  `AssemblyTreeResources.h:44-45` says "An internal node names
+two children and its own voxel level", where
+`c213d3b9:AssemblyTreeResources.h:46-48` said "its own voxel levels: one, or for the root its proxy
+plus the extra levels above it."  Measured, the shape change is real: the v4 internal spans are
+`{1: 1180}`, `{1: 786}`, `{1: 617}`, `{1: 145}` for A/B/C/D -- every internal node, root included,
+one level -- while the archived files were `{1: 1179, 3: 1}`, `{1: 785, 3: 1}`, `{1: 616, 3: 1}`,
+`{1: 144, 3: 1}` (`docs/review/layout_audit.md:164-184`, finding B).  Leaves are where the ladders
+live: A's 1181 leaf spans have lengths `{9: 251, 10: 572, 12: 264, 13: 94}`.
+
+So a viewer may *expect* one level per internal node and be right about every byte it has, and it
+still may not *assume* it: an assumption written as a special case ("internal node -> take index 0")
+is a silent wrong-representation bug under the next bake, which is precisely the failure class the
+audit names at `docs/review/layout_audit.md:179-184` ("it silently picks the wrong representation").
+The rule is: iterate the node's span, and let 10.80's helpers pick the end.  `default_representation`
+for a branch node and for the root are the two sites most likely to take the shortcut, since both
+are correct today under it.
+
+**Bounds, from the same shape change.**  `AssemblyTreeResources.h:48-50` now states that "A node's
+box and LOD sphere are the union of its children's and of every representation the node carries
+itself", and the shipped data shows the extra contribution: 58 of A's 1180 internal boxes are
+strictly wider than the union of their children's (worst slack 0.11404 at node 3), 77 of C's 617,
+10 of D's 145, with 335/127/43 LOD spheres larger than the children require.  A child box never
+leaves its parent's box, and a child sphere never leaves its parent's.  `docs/FORMAT.md` section 8.5
+carries the table; the reader rule is that bounds and spheres are **read**, never re-derived from the
+children, and that a test may assert containment but never equality.
+
+**The gate.**  A synthetic asset with a two-level internal node whose `lod_error` and its children's
+`parent_lod_error` disagree (the writer's node record takes both as arguments:
+`tests/fixtures/synth_atree.py`, `NODE_DTYPE` fields at `atreeviewer/core/container.py:627-628`),
+asserting that the LOD walk visits both levels and that `parent_lod_error` survives as the value that
+was written.  Fixture work follows `docs/CONTRACT.md:54`: the harness is dev4's and each developer owns
+its own files, and the writer this needs is `tests/fixtures/synth_atree.py`, which is dev1's.  It is
+also the fixture 10.80's tie-break parity needs.
+
+**Numbering note.**  10.79-10.89 are dev7's draft (`docs/order_impact.md:574-613`) merged with the
+lead's eight decisions, and the merge kept every slot dev7 asked for: 10.79-10.82 are dev7's numbers
+with the decisions strengthened (the sole-entry-point rule, the value-only wording of the tie-break,
+the byte offset in the refusal message), 10.83 and 10.84 are dev7's unchanged in meaning, and the
+five items dev7 did not draft -- ownership, the draw-space values, the rename's scope, the three
+boundary conditions, and the parent error field -- take 10.85 through 10.89.  Nothing here is a
+retraction of 10.78, and no number below 10.79 moves, so the citations in the earlier sections and in
+`docs/FORMAT.md` stay valid.  The two places in this file that contradicted 10.79 -- the API sketch at
+line 180 and the container errata at 720-722 -- are marked in place rather than rewritten, and those
+markers were written without adding a line, so every line number this file cites still points where
+it said.
