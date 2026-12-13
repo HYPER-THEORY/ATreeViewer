@@ -775,7 +775,8 @@ def attribute_dtype(stride, has_tangents, has_colors, num_tex_coords, uv_bits=16
     # type: (int, bool, bool, int, int) -> np.dtype
     """Strided record dtype for one vertex or voxel of an attribute stream.
 
-    ``stride`` is taken from the cluster so per cluster strides keep working.
+    ``stride`` is taken from the representation record, so a file may give each
+    representation its own width.
     Field layout follows ``appendNormal`` / ``appendTangent`` / ``appendColor`` /
     ``appendUVs`` in the builder: 4 byte octahedral normal, optional 4 byte
     tangent, optional (always for voxels) 4 byte RGBA8 color, then
