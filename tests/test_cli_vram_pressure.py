@@ -1,20 +1,22 @@
 """VRAM pressure driven through the real CLI (owner: dev4, phase 7 task 2).
 
 Requirement 4.2 hands the user a tree they can select all of at once, and asset A
-is the worst case the lab has: the container's counts word (docs/FORMAT.md 2, read
-independently by ``cli/_fallback.py``) says 2361 nodes over 1263 representation rows,
-2382467 voxels and 1916371 triangles. The retired sentence quoted the v3 container
-(1237 rows, 1574331 voxels, 1916340 triangles) with 25.9 GB of device buffers, and
-that gigabyte figure was measured rather than derived, so it does not survive the
-re-bake as a number. What the two containers do support is the direction and the
-scale of the change, straight off the counts word: the voxel side grows 1.5133x
-(2382467 voxels over 1574331, 442037 bricks over 299797) while the mesh side is
-untouched (1362151 positions both times, 1916371 triangles against 1916340: thirty
-one triangles in nineteen hundred thousand). Per element cost is then the only
-unknown, so the honest statement is the one this file makes: the format 4 worst case
-is strictly above the old 25.9 GB, and the exact total has to come back from the
-``stats`` counters once a load works again (dev3 owns that path) rather than from a
-hand-written guess here. No assertion below reads a gigabyte total; the guards all
+is the worst case the lab has: the container's counts word (docs/FORMAT.md 2) gives
+2361 nodes over 1236 representation rows and 299451 brick records, and the row table sums
+1582185 voxels and 1916371 triangles. Those are the keys ``A.nodes``,
+``A.representations``, ``A.bricks``, ``A.voxels_from_rows`` and ``A.triangles_from_rows``
+of ``cache/w3_numbers/constants.json``, re-read from the shipped bytes by
+``py -X utf8 cache/w3_tests/probe.py A``, and the mesh arrays are shared by every tier
+(1362151 positions, 5749113 indices). The sentence this one replaced quoted the bake before
+this one (1263 rows, 442037 bricks and 2382467 voxels for tier A, dumped by
+cache/tmp/dev5_t6_facts.json) plus a measured 25.9 GB of device buffers. That container is
+no longer in ``assets/yoshino_cherry_01`` and the gigabyte figure was measured rather than
+derived, so none of them is restated as a number here. What this file needs from the
+container is only the direction: tier A
+is the largest selection the lab can build, and per element cost is a property of the
+renderer rather than of the header, so the honest statement is the one this file makes: the
+exact total has to come back from the ``stats`` counters (dev3 owns that path) rather than
+from a hand-written guess here. No assertion below reads a gigabyte total; the guards all
 drive the byte budget the environment asks for. Before dev2's byte budget landed, the
 CLI path grew the geometry cache until the driver refused new buffers, and the only
 thing that came back was a crash. This file is the end to end gate for that failure
@@ -78,13 +80,13 @@ GEOMETRY_METRICS = (
 
 #: 4 MiB over asset D: eight selected nodes decode to well past one ceiling, which is
 #: what the case records and what the budget exists to make visible. Only the direction
-#: is re-derivable from the container: tier D's counts word (docs/FORMAT.md 2 and 5, read
-#: off the file by cache/tmp/dev5_t6_facts.py) gives 51149 bricks over 3464820 voxel
-#: attribute bytes for format 4 against 34897 and 2384040 for the retired bake, so the
-#: same eight selections now cover about 1.46x the voxel geometry they used to, and the
-#: ceiling is crossed sooner rather than later. The stale 12 MB note is not repeated as a
-#: number here, and no assertion in this file reads a byte estimate: they read the
-#: ``stats`` counters, which is the only honest way to restate the figure after dev3's
+#: is re-derivable from the container: the current tier D bake carries 34853 brick records
+#: over 2390724 voxel attribute bytes (``cache/w3_numbers/constants.json`` keys ``D.bricks``
+#: and ``D.voxel_attribute_bytes``, which are the header count words read off the file by
+#: ``py -X utf8 cache/w3_tests/probe.py D``), and that is the geometry the eight selections
+#: have to overflow. The figures this note replaced belonged to a bake no longer on disk and
+#: are not repeated as numbers. No assertion in this file reads a byte estimate: they read
+#: the ``stats`` counters, which is the only honest way to restate the figure after dev3's
 #: load path works again.
 TIGHT_BUDGET_BYTES = 4 << 20
 
@@ -410,8 +412,8 @@ class FullSelectionEvictionTest(VramChildCase):
     This is the case phase 7 task 2 asks for: the budget is set below what selecting
     everything needs, so eviction is not a corner of the policy but the whole run. Tier D
     was chosen over tier A because it reaches the same code path for a quarter of the
-    wall clock (177 representation rows over 291 nodes instead of 1263 over 2361) and
-    the point here
+    wall clock (165 representation rows over 291 nodes instead of 1236 over 2361, the
+    ``D``/``A`` rows of ``cache/w3_numbers/constants.json``) and the point here
     is the LRU under load, not the device memory ceiling, which
     ``FullSelectionPressureTest`` covers on tier A.
     """

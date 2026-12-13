@@ -397,20 +397,26 @@ REPRESENTATION_KEYS = {
 }
 
 # Ground truth for the four shipped format 4 tiers. Derivation, in this order:
-# docs/FORMAT.md appendix A's measured asset table (instances, nodes, rows, bricks,
-# voxels), cross read by cli/_fallback.py straight off the bytes (the same numbers
-# in cache/tmp/dev5_t6_facts.json, which is the file this table was copied from),
-# and never from what the viewer currently reports -- the viewer cannot load these
-# files while it still asks the instance record for a source index.
-# ``representations`` is the row count of PackedCluster, one row per mesh or voxel
-# representation: A 7 mesh + 1256 voxel = 1263, B 7 + 862 = 869, C 3 + 646 = 649,
-# D 3 + 174 = 177. Format 3 counted 1237/843/639/167 because its builder emitted
-# fewer levels per source mesh, not because a different rule was in play.
+# the container's own array table (header ``counts``), read straight off the bytes of
+# the current bake by ``py -X utf8 cache/w3_numbers/w3_probe.py``, published as
+# ``cache/w3_numbers/constants.json`` (keys ``nodes``, ``instances``,
+# ``representations`` per tier) and as the table in ``cache/w3_numbers/constants.md``
+# section 1. docs/FORMAT.md appendix A and the viewer are deliberately not the source:
+# the appendix still quotes the pre-dedup bake, and the viewer is what these cases test.
+# ``representations`` is the row count of one representation record, one row per mesh or
+# voxel representation: A 7 mesh + 1229 voxel = 1236, B 7 + 835 = 842, C 3 + 634 = 637,
+# D 3 + 162 = 165. Format 3 counted 1237/843/639/167, and the bake before this one
+# counted 1263/869/649/177: the builder now dedups a source mesh's LOD ladder per
+# archetype instead of emitting one ladder per leaf, so the leaf side of the row table
+# shrank while every internal node still owns exactly one proxy. The split, straight off
+# the bytes with ``py -X utf8 cache/w3_tests/probe.py layout A B C D``: A has 49 leaf-side
+# voxel rows and 1180 interior ones (49 + 1180 = 1229), B 49 and 786 (= 835), C 17 and 617
+# (= 634), D 17 and 145 (= 162), and the two sides are disjoint on every tier.
 TRUTH = {
-    "A": {"instances": 1181, "nodes": 2361, "representations": 1263},
-    "B": {"instances": 787, "nodes": 1573, "representations": 869},
-    "C": {"instances": 618, "nodes": 1235, "representations": 649},
-    "D": {"instances": 146, "nodes": 291, "representations": 177},
+    "A": {"instances": 1181, "nodes": 2361, "representations": 1236},
+    "B": {"instances": 787, "nodes": 1573, "representations": 842},
+    "C": {"instances": 618, "nodes": 1235, "representations": 637},
+    "D": {"instances": 146, "nodes": 291, "representations": 165},
 }
 
 _TIMINGS = []  # type: list
@@ -794,19 +800,24 @@ class ContainerLoadTest(unittest.TestCase):
 
     def test_measured_truths(self):
         # type: () -> None
-        """The shipped tiers against the byte level table in docs/FORMAT.md appendix A.
+        """The shipped tiers against the array table each container carries.
 
-        Every number here is read off the file by cli/_fallback.py (the independent
-        reader, which is why it is safe to state it as an expectation while
-        ``core.resource`` is mid change) and matches the appendix A row of the same
-        asset. Derivation is written beside each group.
+        Every number here is read off the bytes by a struct level walk of the header and
+        the array table (``py -X utf8 cache/w3_numbers/w3_probe.py``, published as
+        ``cache/w3_numbers/constants.json``), which is why it is safe to state it as an
+        expectation while ``core.resource`` is mid change. docs/FORMAT.md appendix A is
+        NOT the source for this revision: it still lists the pre-dedup bake
+        (1263/869/649/177 rows), and this case is what notices.
         """
         d = loaded("D")
-        # instances/nodes: FORMAT appendix A (146/291). Rows: 3 mesh + 174 voxel = 177,
-        # against format 3's 167 because the new bake emits more levels per source mesh.
+        # instances/nodes: the container's own array table (constants.json D.instances
+        # D.nodes, and the two header count words asserted below). Rows: 3 mesh + 162
+        # voxel = 165 (constants.json D.representations, D.mesh_rows, D.voxel_rows). The
+        # bake before this one said 177 and format 3 said 167, because the builder now
+        # emits one shared LOD ladder per source mesh instead of one per leaf.
         self.assertEqual(d.instance_count(), 146)
         self.assertEqual(d.node_count(), 291)
-        self.assertEqual(rep_count(d), 177)
+        self.assertEqual(rep_count(d), 165)
         # Header scalars, identical on all four shipped files (FORMAT 2 and appendix A):
         # num_materials 2, num_tex_coords 1, has_tangents 0, has_vertex_colors 0,
         # normal_bits 8, uv_bits 16, num_rays 64, separable 0, voxel_ndf 1,
@@ -824,8 +835,10 @@ class ContainerLoadTest(unittest.TestCase):
         self.assertEqual(d.header.num_rays, 64)
         self.assertEqual(d.voxel_materials_mask, 0x3)
         # payload_size is the decompressed byte count, so it pins the whole array
-        # table at once: 12 arrays, 10138608 bytes for D.
-        self.assertEqual(d.payload_size, 10138608)
+        # table at once: 12 arrays, 8734432 bytes for D (constants.json D.payload_actual,
+        # which is header counts 108+146+291+920+165+330+165+151558+639228+1212464+34853
+        # +2390724 weighted by their element sizes).
+        self.assertEqual(d.payload_size, 8734432)
         # The two attribute strides are header derived, not per row guesses: FORMAT 5
         # gives mesh 4 + 4*has_tangents + 4*has_vertex_colors + 4*num_tex_coords = 8 and
         # voxel 4 + 4 + 4*num_tex_coords = 12 for the shipped flags.
@@ -834,8 +847,8 @@ class ContainerLoadTest(unittest.TestCase):
         a = loaded("A")
         self.assertEqual(a.instance_count(), 1181)
         self.assertEqual(a.node_count(), 2361)
-        self.assertEqual(rep_count(a), 1263)
-        self.assertEqual(a.payload_size, 88156944)
+        self.assertEqual(rep_count(a), 1236)
+        self.assertEqual(a.payload_size, 75679092)
         self.assertEqual(a.material_names[0], "/Tree_Yoshino_Cherry_01_A/Materials/TwoSided_Material")
         self.assertEqual(a.material_names[1], "/Tree_Yoshino_Cherry_01_A/Materials/Tileable_Material")
         for key, truth in TRUTH.items():
@@ -995,17 +1008,19 @@ class StructureTest(unittest.TestCase):
             self.assertTrue(bool(np.all(counts <= 64)), "representation %d brick overflows 4x4x4" % representation)
             checked += 1
         # checked counts the voxel rows of D, because the loop skips the mesh rows.
-        # docs/FORMAT.md appendix A gives D 177 representation rows and 3 mesh rows
-        # (measured through cli/_fallback.py in cache/tmp/dev5_own.json), so 174 rows
-        # carry bricks. The v3 build said 164 = 167 - 3.
-        self.assertEqual(checked, 174)
+        # The array table of asset D holds 165 rows, 3 of them mesh (constants.json
+        # D.representations and D.mesh_rows), so 162 rows carry bricks -- which is the
+        # same number as D.voxel_rows and as D.rows_with_bricks: every voxel row of this
+        # bake has its own brick span. The v3 build said 164 = 167 - 3.
+        self.assertEqual(checked, 162)
 
     def test_representation_spaces(self):
         # type: () -> None
         res = loaded("D")
         # Space is a statement about who references the row, so the CSR recomputed
         # from the node table is the oracle (NAMING 3.3). docs/FORMAT.md 4 gives the
-        # field, cache/tmp/dev5_own.json holds the measurement.
+        # field; the same reference sets straight off the bytes are printed by
+        # ``py -X utf8 cache/w3_tests/probe.py owners D``.
         owners = owner_nodes(res)
         rows = rep_rows(res)
         self.assertEqual(
@@ -1030,8 +1045,8 @@ class StructureTest(unittest.TestCase):
                 "row %d" % row,
             )
         root_rows = facade(res, "node_voxel_representations")(0)
-        # The root carries one proxy row and it is the last of the table: measured 176
-        # of 0..176 for D, 868 for B, 648 for C, 1262 for A, i.e. count - 1 in every
+        # The root carries one proxy row and it is the last of the table: measured 164 of
+        # 0..164 for D, 841 for B, 636 for C, 1235 for A, i.e. count - 1 in every
         # asset (docs/FORMAT.md 4 says the proxy run is emitted last, bottom-up).
         self.assertEqual(root_rows, [len(rows) - 1])
         self.assertEqual(facade(res, "representation_space")(root_rows[0]), ASSEMBLY_SPACE)
@@ -1064,14 +1079,18 @@ class StructureTest(unittest.TestCase):
         ``instances["part_index"]``. Both sides of that comparison are gone: the column
         is not in the format 4 instance record and the method is deleted with no
         replacement (NAMING 4.4). NAMING 3.3 replaces the question with three node-table
-        queries, so the expected values here are the CSR of cache/tmp/dev5_own.json:
-        D has mesh rows 0, 11 and 22, referenced by 18, 27 and 101 leaves (146 in
-        total), owned by nodes 11, 4 and 12, whose instances are 0, 28 and 138.
+        queries, so the expected values here are the CSR of the current bake, recomputed
+        from the node table alone by ``py -X utf8 cache/w3_tests/probe.py layout D`` (the
+        same walk published as ``cache/w3_numbers/rows.json``): asset D's three mesh rows
+        are 0, 7 and 14, referenced by 18, 27 and 101 leaves (146 in total), owned by
+        nodes 11, 5 and 12, whose instances are 0, 26 and 138. The leaf side adds 17
+        shared voxel rows and the 145 interior nodes one proxy row each, which together
+        with the 3 mesh rows is the whole 165 row table.
         """
         res = loaded("D")
         rows = rep_rows(res)
         mesh = [i for i in range(len(rows)) if not facade(res, "is_voxel_representation")(i)]
-        self.assertEqual(mesh, [0, 11, 22])
+        self.assertEqual(mesh, [0, 7, 14])
         owners = owner_nodes(res)
         by_row = {}  # type: dict
         for node in range(res.node_count()):
@@ -1082,8 +1101,8 @@ class StructureTest(unittest.TestCase):
         self.assertEqual(
             [len(by_row[row]) for row in mesh], [18, 27, 101], "leaves per mesh row"
         )
-        expected_owner = {0: 11, 11: 4, 22: 12}
-        expected_instance = {0: 0, 11: 28, 22: 138}
+        expected_owner = {0: 11, 7: 5, 14: 12}
+        expected_instance = {0: 0, 7: 26, 14: 138}
         for row, nodes in by_row.items():
             first_leaf = min(nodes)
             self.assertEqual(first_leaf, expected_owner[row], "row %d" % row)
@@ -1109,26 +1128,33 @@ class StructureTest(unittest.TestCase):
         # "a shared mesh representation maps to one source mesh" asserted, restated
         # without the retired grouping word.
         self.assertEqual(
-            sorted(expected_instance[r] for r in mesh), [0, 28, 138]
+            sorted(expected_instance[r] for r in mesh), [0, 26, 138]
         )
         # The other half of the retired pair of assertions asked whether a voxel row
         # had an owning instance or source index. In v4 the answer is structural:
         # proxies belong to exactly one node each and have no instance, while the leaf
         # voxel rows are the shared LOD bands. Measured on D from the node table:
-        # 145 interior rows for 145 interior nodes, 29 leaf rows, no row in both, and
-        # no unreferenced row (cache/tmp/dev5_own.json).
+        # 145 interior rows for 145 interior nodes, 17 leaf rows, no row in both, and
+        # no unreferenced row (the same layout walk, and cache/w3_numbers/rows.json).
         interior_rows, leaf_rows_by_kind = set(), set()
-        for row, pairs in owners.items():
+        for row, nodes in owners.items():
             if not facade(res, "is_voxel_representation")(row):
                 continue
-            (leaf_rows_by_kind if pairs[0][1] else interior_rows).add(row)
+            # ``owner_nodes`` returns ascending node ids, so the first entry is the lowest
+            # node that reaches the row. All owners of a row are the same kind of node
+            # (test_representation_spaces asserts exactly that), so the first owner
+            # decides whether this is a leaf band or an interior proxy.
+            (leaf_rows_by_kind if res.is_leaf(nodes[0]) else interior_rows).add(row)
         self.assertEqual(len(interior_rows), res.node_count() - 146)
-        self.assertEqual(len(leaf_rows_by_kind), 29)
+        self.assertEqual(len(leaf_rows_by_kind), 17)
         self.assertFalse(interior_rows & leaf_rows_by_kind)
         self.assertEqual(len(interior_rows | leaf_rows_by_kind), len(rows) - len(mesh))
         for row in interior_rows:
             self.assertEqual(len(owners[row]), 1, "interior row %d" % row)
-            self.assertIsNone(res.node_instance(min(p[0] for p in owners[row])))
+            # ``owner_nodes`` yields node ids, so the single owner is read directly. The
+            # v4 proxy row belongs to an interior node, and interior nodes carry no
+            # instance of their own (docs/FORMAT.md 4: instances are leaves' placements).
+            self.assertIsNone(res.node_instance(min(owners[row])))
 
     def test_material_ranges_cover_elements(self):
         # type: () -> None
@@ -1747,14 +1773,32 @@ class DefaultRepresentationTest(unittest.TestCase):
         # type: () -> None
         """Why the meshless branch above is never taken on the shipped tiers.
 
-        Measured off the bytes with cli/_fallback.py: the leaf count and the number of
-        leaves naming a mesh representation agree on every tier (1181/1181, 787/787,
-        618/618, 146/146), and the mesh rows themselves are 7/7/3/3, because the tiers
-        share their source parts. Stating it as its own case means the branch rule
-        above fails loudly if a future bake ever ships a leaf without a mesh, instead
-        of the else branch quietly becoming reachable with no coverage.
+        Measured off the array table and the node table of the current bake
+        (``cache/w3_numbers/constants.json`` keys ``leaves``, ``instances``,
+        ``mesh_rows``; ``py -X utf8 cache/w3_tests/probe.py layout`` reproduces the row
+        ids): the leaf count and the number of leaves naming a mesh representation agree
+        on every tier (1181/1181, 787/787, 618/618, 146/146), and the mesh rows themselves
+        are 7/7/3/3, because the tiers share their source meshes.
+
+        The mesh row ids are not 0, 1, 2 ... : v4 lays the representation table out one
+        block per source mesh, the mesh row first and then the shared voxel ladder that
+        belongs to it (docs/FORMAT.md 3, and the archetype walk in
+        ``cache/w3_numbers/rows.json``), so A and B answer 0, 10, 19, 28, 36, 43, 50 and
+        C and D answer 0, 7, 14. The old assertion of contiguity was a v3 accident of the
+        writer, and it is the reason a re-bake that dedups ladders per archetype reads as
+        a failure here while the product answers correctly. What the format actually
+        promises is weaker and stronger at once: the leaves reach every mesh row of the
+        table exactly once each, in table order. Stating it as its own case means the
+        branch rule above fails loudly if a future bake ever ships a leaf without a mesh,
+        instead of the else branch quietly becoming reachable with no coverage.
         """
         mesh_rows = {"A": 7, "B": 7, "C": 3, "D": 3}
+        mesh_row_ids = {
+            "A": [0, 10, 19, 28, 36, 43, 50],
+            "B": [0, 10, 19, 28, 36, 43, 50],
+            "C": [0, 7, 14],
+            "D": [0, 7, 14],
+        }
         for key in FILES:
             res = loaded(key)
             leaves = [n for n in range(res.node_count()) if res.is_leaf(n)]
@@ -1764,7 +1808,10 @@ class DefaultRepresentationTest(unittest.TestCase):
                 mesh = node_mesh_row(res, node)
                 self.assertIsNotNone(mesh, "%s leaf %d has no mesh row" % (key, node))
                 owners.add(mesh)
-            self.assertEqual(sorted(owners), sorted(range(len(owners))), key)
+            declared = [row for row in range(rep_count(res))
+                        if not facade(res, "is_voxel_representation")(row)]
+            self.assertEqual(sorted(owners), declared, key)
+            self.assertEqual(declared, mesh_row_ids[key], key)
             self.assertEqual(len(owners), mesh_rows[key], key)
 
     def test_out_of_range_nodes_are_refused(self):
@@ -2332,9 +2379,15 @@ class SyntheticHierarchyTest(unittest.TestCase):
             self.assertEqual(res.node_children(leaf), [])
         self.assertEqual(res.node_children(ids["root"]), [ids["bare"], ids["empty_leaf"]])
         self.assertEqual(res.node_children(ids["bare"]), [ids["mesh_leaf"], ids["voxel_leaf"]])
+        # The summary lists the stored chain, and the stored chain is fine to coarse
+        # whatever order the caller passed: ``write_rules_asset`` asked for
+        # ``[coarse, fine]``, and ``synth_atree.order_voxel_chain`` (fixtures file, lines
+        # 654..672) sorts a node's levels by lod_error ascending before writing them,
+        # which is docs/order_impact.md ruling 10.79 in the writer. So the answer is
+        # ``[fine, coarse]`` from the bytes, not a restatement of what the reader returns.
         self.assertEqual(
             res.node_summary(ids["mesh_leaf"])["voxel_representations"],
-            [ids["coarse"], ids["fine"]],
+            [ids["fine"], ids["coarse"]],
         )
         self.assertEqual(res.node_summary(ids["root"])["space"], ASSEMBLY_SPACE)
         self.assertEqual(res.node_summary(ids["mesh_leaf"])["space"], LOCAL_SPACE)
@@ -2534,6 +2587,12 @@ class ErrorWordingTest(unittest.TestCase):
 
     def test_array_table_contradiction_names_bytes(self):
         # type: () -> None
+        # docs/CONTRACT.md 9.1 item 3 (line 639..642) is the authority for this
+        # sentence, and the ruling on this branch is that the literal wins over what
+        # the readers emit today: both container.py and _fallback.py still splice the
+        # two field offsets into the message ("... at header offset 16 ... at offset
+        # 120 ..."), which is dev6's work item. The assertions below are therefore
+        # deliberately the contract text and stay red until that lands.
         promised = int(np.frombuffer(bytes(self.raw[16:24]), dtype="<Q")[0])
 
         def mutate(raw):
@@ -2552,6 +2611,10 @@ class ErrorWordingTest(unittest.TestCase):
 
     def test_the_contract_sentence_is_exact(self):
         # type: () -> None
+        # The whole-string form of the same ruling: no offset clause, no trailing
+        # text, and the basename prefix kept. The two producers that add the offsets
+        # today are core/container.py:380 (ContainerHeader.validate) and
+        # cli/_fallback.py:733 (FallbackResource._parse_header); both are dev6's.
         promised = self.base.stat().st_size * 4
 
         def mutate(raw):
@@ -2728,11 +2791,11 @@ class FailurePathTest(unittest.TestCase):
         res = AtreeResource.load(str(path))
         self.assertFalse(res.compressed)
         self.assertEqual(res.node_count(), 291)
-        # The same asset read uncompressed must report the same table: 291 nodes and 177
-        # representation rows (docs/FORMAT.md appendix A, cross checked against
-        # cache/tmp/dev5_t6_facts.json). v3 said 167; the bake emits more levels per
-        # surface, not a different rule.
-        self.assertEqual(facade(res, "representation_count")(), 177)
+        # The same asset read uncompressed must report the same table: 291 nodes and 165
+        # representation rows (constants.json D.nodes and D.representations, i.e. header
+        # count words 2 and 4 of asset D). The bake before this one said 177 and v3 said
+        # 167; both were row counts, not a different rule.
+        self.assertEqual(facade(res, "representation_count")(), 165)
         reference = loaded("D")
         self.assertEqual(res.geometry(0).vertex_count, reference.geometry(0).vertex_count)
         np.testing.assert_array_equal(
@@ -3620,9 +3683,18 @@ class HierarchyProjectionShapeTest(unittest.TestCase):
 
     def test_voxels_levels_pick_the_representative(self):
         # type: () -> None
-        """Coarse first for an interior node, finest for a leaf, mesh when owned."""
-        # 0 is interior with levels (10, 20); 1 is a leaf with levels (30, 40);
-        # 2 is a leaf with a mesh only; 3 is a leaf with both.
+        """Interior nodes pick the coarsest level, leaves the finest, owners the mesh.
+
+        Every pick above the tie group is named by ``lod_error`` (docs/order_impact.md 6,
+        rulings 10.79/10.80); none of them is a slot read off the end of a span, which is
+        the shape 10.81 bans. The tie group itself is dev1's region in this wave (the PM
+        holds it together with ``core/model.py``), so its two pins are left exactly as they
+        were at 33abbc1 and the last assertion of this case is the one that stays red until
+        he lands: ruling 10.80 makes the tie-break the same at both ends -- the smallest LOD
+        index, i.e. the earliest stored entry -- so the meshless leaf has to answer 1, not 2.
+        """
+        # 0 is interior with children 1 and 2; 1 is interior with child 3; 2 and 3 are
+        # leaves. The voxel spans are set below, after the tables exist.
         edges = [(1, 2), (3, -1), (-1, -1), (-1, -1)]
         representations = projection_representation_table(
             triangles=[5], voxels=[8, 9, 10, 11, 12, 13], bricks=[1, 1, 1, 1, 1, 1],
@@ -3644,7 +3716,8 @@ class HierarchyProjectionShapeTest(unittest.TestCase):
         # interior node 0 gets the coarsest of its stored levels, representation 1 (err 4).
         self.assertEqual(int(column(proj, "rep_index")[0]), 1)
         self.assertEqual(proj.rep_kind_name(0), "voxel")
-        # row 1 is interior node 1 -> coarsest of representations 3 (3.0) and 4 (0.5).
+        # row 1 is interior node 1, whose span vci[2:4] is rows 3 and 4, errors 3.0 and
+        # 2.0 -> the coarsest is row 3.
         self.assertEqual(int(column(proj, "rep_index")[1]), 3)
         # row 2 is leaf node 3 with a mesh -> the mesh wins.
         self.assertEqual(int(column(proj, "rep_index")[2]), 0)
@@ -4394,9 +4467,9 @@ class ContainerHeaderMagicTest(unittest.TestCase):
 class FallbackHeaderSymmetryTest(unittest.TestCase):
     """``--fallback-reader`` may not answer about a container the default reader calls corrupt.
 
-    10.71 tightened ``core.container.Header.validate`` and left the CLI's mirror header
-    reader holding the older half of that list. The two readers then disagreed about the
-    same bytes on the same machine: the mirror took any flag pattern with bit 0 clear as
+    10.71 tightened ``core.container.ContainerHeader.validate`` and left the CLI's mirror
+    header reader holding the older half of that list. The two readers then disagreed about
+    the same bytes on the same machine: the mirror took any flag pattern with bit 0 clear as
     "uncompressed", accepted a wider ``uv_bits`` and a fifth uv set, and let
     ``num_materials`` claim more names than the blob holds -- after which it decoded
     whatever stride it liked and printed numbers. Each case patches one documented header
@@ -4427,29 +4500,47 @@ class FallbackHeaderSymmetryTest(unittest.TestCase):
         blob[offset:offset + 4] = int(value).to_bytes(4, "little")
         return bytes(blob)
 
-    def read_both(self, blob, fragment, field):
-        # type: (bytes, str, str) -> None
+    def mirror_message(self, blob, field):
+        # type: (bytes, str) -> str
+        """The fallback reader's refusal of ``blob``, taken through its public entry.
+
+        ``cli/_fallback.py`` has no byte-buffer parse method at 33abbc1 -- the stages are
+        ``_parse_header`` and ``_parse_payload`` -- and the stable way to run them in the
+        documented order is the constructor, which reads a file and calls them in that
+        order (``_fallback.py:601..615``). So the patched bytes go to a temp file and
+        ``FallbackResource.load`` is what is asked. That entry prefixes the basename on a
+        header refusal, which is why the caller compares containment rather than equality.
+        The fallback stands on its own error base, because it has to work in a process
+        where ``atreeviewer.core`` cannot be imported at all; asserting the core class
+        here would turn a real refusal into an unrelated error escaping the assertion.
+        """
         from atreeviewer.cli import _fallback
 
+        with tempfile.TemporaryDirectory(prefix="atree_mirror_") as tmp:
+            path = os.path.join(tmp, "mirror_%s.atree" % field)
+            with open(path, "wb") as handle:
+                handle.write(blob)
+            with self.assertRaises(
+                    _fallback.AtreeFormatError,
+                    msg="the fallback accepted a header carrying a bad %s" % field) as caught:
+                _fallback.FallbackResource.load(path)
+        return str(caught.exception)
+
+    def read_both(self, blob, fragment, field):
+        # type: (bytes, str, str) -> None
         with self.assertRaises(AtreeFormatError) as core:
             C.parse_header(blob)
         self.assertIn(fragment, str(core.exception), "core answered %r for %s"
                       % (str(core.exception), field))
-        mirror = _fallback.FallbackResource.__new__(_fallback.FallbackResource)
-        # The fallback stands on its own error base, because it has to work in a
-        # process where ``atreeviewer.core`` cannot be imported at all. Asserting the
-        # core class here would turn a real refusal into an unrelated error escaping
-        # the assertion.
-        with self.assertRaises(_fallback.AtreeFormatError) as fallback:
-            mirror._parse(blob)
-        self.assertIn(fragment, str(fallback.exception),
+        message = self.mirror_message(blob, field)
+        self.assertIn(fragment, message,
                       "the fallback reader answered %r for %s, so a session started with "
                       "--fallback-reader reports a header the default reader refuses"
-                      % (str(fallback.exception), field))
+                      % (message, field))
         self.assertTrue(
-            all(ord(ch) <= 127 for ch in str(fallback.exception)),
+            all(ord(ch) <= 127 for ch in message),
             "a fallback refusal must stay inside the one line ASCII envelope: %r"
-            % (str(fallback.exception),),
+            % (message,),
         )
 
     def test_the_mirror_refuses_the_headers_the_reader_refuses(self):

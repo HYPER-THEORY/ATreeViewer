@@ -302,35 +302,46 @@ CONTROLLER_FACADE_NAMES = (
 
 # Ground truth for the shipped tier D container, format 4.
 #
-# Every value is derived from the bytes, not from what the viewer prints today: the
-# product is being repaired in parallel (HierarchyIndex still reads the deleted
-# ``instances["part_index"]`` field, so ``load D`` answers with a ValueError), which
-# rules out "run it and see" as a source of truth. Three independent readings agree
-# and each row names its own:
+# Every value is derived from the bytes, not from what the viewer prints today, because the
+# product is repaired in parallel and a reader bug must not be able to move a pinned asset
+# fact. Three independent readings agree and each row names its own:
 #
 #   * docs/FORMAT.md 2 -- the header field offsets, checked against
-#     ``C.DOCUMENTED_OFFSETS`` and against the raw file in cache/tmp/dev5_facts.py,
+#     ``C.DOCUMENTED_OFFSETS`` by the header walk in this class,
 #   * docs/FORMAT.md 3..7 -- the twelve payload arrays, their element sizes and the
 #     brick occupancy mask, counted by ``cli/_fallback.py`` (a reader that shares no
 #     code with ``atreeviewer/core``),
-#   * cache/tmp/dev5_t6_facts.json -- the dump those probes produced, kept in the
-#     ignored scratch directory so a rebuild can be re-derived from the same script.
+#   * cache/w3_numbers/constants.json -- the wave-3 stage-1 dump of those header words and
+#     row counts per tier, which ``py -X utf8 cache/w3_tests/probe.py [layout|owners] A B
+#     C D`` re-derives from the shipped files without importing the product.
 #
 # Header words for tier D, read at their documented offsets: container_version 2,
-# format_version 4, flags 1, payload_size 10138608, voxel_materials_mask 0x3,
+# format_version 4, flags 1, payload_size 8734432, voxel_materials_mask 0x3,
 # num_tex_coords 1, has_tangents 0, has_vertex_colors 0, num_materials 2, and the
-# counts word 120 that begins the twelve u4 array lengths. The file is 7663326 bytes
+# counts word 120 that begins the twelve u4 array lengths. The file is 6567570 bytes
 # on disk, shorter than payload_size, and the four bytes at ``C.HEADER_SIZE`` are the
 # lz4 frame magic -- which is what ``compressed`` reports.
 #
-# Row counts: 146 instances, 291 nodes, 177 representation rows (of which 3 carry
-# flags == 0 and 174 flags == 1), 51149 bricks, 151558 mesh positions, 639228 mesh
-# indices, 3464820 voxel attribute records. mesh_triangles is the index count over
-# three, voxels is the popcount of the 128-bit occupancy mask summed over the bricks.
-# The fallback reader reaches the same numbers by its own route (atreeviewer/cli/
-# _fallback.py:1525-1528 sums ``num_voxels`` over the flags==1 rows and ``num_tris``
+# Row counts, the current bake (``cache/w3_numbers/constants.json`` tier D row, and
+# ``py -X utf8 cache/w3_tests/probe.py D`` re-derives them from the container bytes):
+# 146 instances, 291 nodes, 165 representation rows (of which 3 carry flags == 0 and
+# 162 flags == 1), 34853 bricks, 151558 mesh positions, 639228 mesh indices, 1212464
+# mesh attribute bytes and 2390724 voxel attribute bytes. mesh_triangles is the index
+# count over three, voxels is the popcount of each brick's 64 bit occupancy mask summed
+# over the bricks. The fallback reader reaches the same numbers by its own route
+# (atreeviewer/cli/_fallback.py sums ``num_voxels`` over the flags==1 rows and ``num_tris``
 # over the rest), which is the cross-check that makes the table trustworthy: two
-# independent derivations, one file.
+# independent derivations, one file. Both routes give 199227 voxels and 213076 triangles
+# here, which is also what the weighted count sum
+# (108+146*52+291*76+920*4+165*64+330*12+165*64+151558*12+639228*4+1212464+34853*20+2390724)
+# is inside: the payload_size above.
+#
+# The ``was`` notes on the rows below are history with a named dump, not a claim a case
+# re-derives: the bake this table pinned before the current one measured 177 rows, 51149
+# bricks and 288735 voxels (cache/tmp/dev5_t6_facts.json), and the archived format 3
+# container counted 167 rows and 34897 bricks (cache/tmp/dev5_v3_final.json, slots 4 and 10
+# of its counts word).  Neither container is what this checkout loads, so only the values in
+# the dict are checkable now: constants.json, or ``py -X utf8 cache/w3_tests/probe.py D``.
 ASSET_D = {
     "container_version": 2,
     "format_version": 4,
@@ -342,11 +353,11 @@ ASSET_D = {
     "num_materials": 2,
     "instances": 146,
     "nodes": 291,
-    "representations": 177,          # was 167 on the superseded tier D container
-    "bricks": 51149,                 # was 34897
-    "voxels": 288735,                # was 198670
+    "representations": 165,          # was 177, and 167 in the archived container
+    "bricks": 34853,                 # was 51149
+    "voxels": 199227,                # was 288735
     "mesh_vertices": 151558,         # unchanged: the mesh arrays are shared by all tiers
-    "mesh_triangles": 213076,        # was 213065
+    "mesh_triangles": 213076,        # unchanged for the same reason
 }
 
 
@@ -2622,12 +2633,13 @@ class RealAssetTest(unittest.TestCase):
     def test_hierarchy_semantics(self):
         """The tree and the reference sets of tier D, counted from the node table.
 
-        The numbers are the ones cache/tmp/dev5_t6_facts.json records for the shipped
-        bytes: 291 node rows, 146 of them leaves (``child0`` is the invalid index), and
-        177 representation rows of which the three with ``flags == 0`` are the meshes.
-        ``part_of_mesh_representation`` is deleted with no replacement (docs/NAMING.md row 69),
-        so the source mesh identity is asserted the way section 3.3 reconstructs it: from
-        the nodes that reference the row.
+        The numbers are the current bake's, recorded in
+        ``cache/w3_numbers/constants.json`` (tier D: 291 node rows, 146 leaves, 165
+        representation rows of which the three with ``flags == 0`` are the meshes) and
+        re-derivable from the container bytes with ``py -X utf8 cache/w3_tests/probe.py
+        owners D``. The query docs/NAMING.md row 69 deletes has no replacement, so the
+        source mesh identity is asserted the way section
+        3.3 reconstructs it: from the nodes that reference the row.
         """
         resource = real_resource(harness.asset_file("D"))
         nodes = resource.nodes
@@ -2648,14 +2660,23 @@ class RealAssetTest(unittest.TestCase):
         rows = rep_rows(resource)
         mesh_rows = [i for i in range(len(rows)) if int(rows[i]["flags"]) == 0]
         voxel_rows = [i for i in range(len(rows)) if int(rows[i]["flags"]) != 0]
-        self.assertEqual(mesh_rows, [0, 11, 22], "tier D ships three source meshes")
+        # constants.json D.mesh_row_ids. Three source meshes, not three consecutive rows:
+        # v4 lays each mesh out with its own voxel ladder, so the mesh ids are the heads of
+        # those blocks (the same walk tests/test_core_format.py pins for the owners).
+        self.assertEqual(mesh_rows, [0, 7, 14], "tier D ships three source meshes")
         self.assertEqual(len(voxel_rows), ASSET_D["representations"] - 3)
         for row in mesh_rows:
             self.assertEqual(float(rows[row]["lod_error"]), 0.0, "a mesh row carries no LOD error")
             self.assertEqual(facade(resource, "representation_space")(row), LOCAL_SPACE, "row %d" % row)
-        # ownership, recomputed from the node table alone (NAMING 3.3): row 0 is
-        # referenced by 18 leaf nodes whose smallest index is 11, row 11 by 27 with
-        # smallest index 4, row 22 by 101 with smallest index 12.
+        # ownership, recomputed from the node table alone (NAMING 3.3).  ``node_mesh_row``
+        # answers for every node that names the row, not just leaves, and the same table
+        # also collects the voxel spans, so these are reference-set sizes rather than leaf
+        # counts: row 0 has 18 owners with the earliest at node 11, row 7 has 27 at node 5,
+        # row 14 has 101 at node 12.  Measured from the shipped bytes with
+        # ``py -X utf8 cache/w3_tests/probe.py owners D``, which walks the node table and the
+        # voxel-index array without importing the product.  The pins this replaced (row ids
+        # 0/11/22 with 18/27/101 owners at nodes 11/4/12) were the archived bake's, and its
+        # dump is still cache/tmp/dev5_own.json.
         owners = {}
         ids = voxel_ids(resource)
         for node in range(len(nodes)):
@@ -2667,24 +2688,23 @@ class RealAssetTest(unittest.TestCase):
                 owners.setdefault(int(ids[start + step]), []).append(node)
         self.assertEqual(
             [(len(owners[i]), min(owners[i])) for i in mesh_rows],
-            [(18, 11), (27, 4), (101, 12)],
+            [(18, 11), (27, 5), (101, 12)],
             "the mesh reference sets changed with the container",
         )
         proxy = [index for index in voxel_rows if facade(resource, "representation_space")(index) == ASSEMBLY_SPACE]
         self.assertTrue(proxy, "the BVH must carry assembly space proxies")
-        # Measured from the shipped bytes rather than documented: cache/tmp/dev5_own.py
-        # rebuilds the section 3.3 reference sets straight from the node table and gets
-        # root_rows == [176] and 29 shared bands for tier D. FORMAT.md fixes the DFS
-        # preorder of the node array (239) but says nothing about the order of the row
-        # table, so these two are asset facts; they move if the builder is re-run, and
-        # the message says which one moved.
+        # The same byte walk gives the last row of the table as the root's own band and 20
+        # rows referenced by more than one node (cache/w3_tests/probe.py owners D).  These
+        # are asset facts: FORMAT.md fixes the DFS preorder of the node array (239) but says
+        # nothing about the order of the row table, so they move if the builder is re-run,
+        # and each message says which one moved.
         self.assertEqual(sorted(owners[len(rows) - 1]), [0], "the last row belongs to the root")
         self.assertEqual(
             sum(1 for nodes_i in owners.values() if len(nodes_i) > 1),
-            29,
-            "tier D shares proxy bands between nodes",
+            20,
+            "tier D shares representation bands between nodes",
         )
-        self.assertEqual(len(rows) - 1, 176, "the root representation is the final row")
+        self.assertEqual(len(rows) - 1, 164, "the root representation is the final row")
 
     def test_representations_follow_the_stored_order(self):
         """Contract 9.3 as re-ruled for format 4: finest voxel first, mesh appended last.
@@ -2853,17 +2873,18 @@ class RealAssetTest(unittest.TestCase):
 
         ``{tier: (instances, nodes, representations)}``. The counts are the u32 words at
         ``C.DOCUMENTED_OFFSETS["counts"]`` (offset 120, twelve entries in
-        ``C.ARRAY_NAMES`` order), read by ``cli/_fallback.py`` in
-        cache/tmp/dev5_t6_facts.json: slots 1, 2 and 4 are instances, nodes and
-        representation rows. The old third column was the v3 row count (639/843/1237),
-        which the rebuilt containers raised by 10/26/26 rows -- a format 4 container
-        always carries one decode_infos row per representation row, and the two columns
-        agree here: 649, 869 and 1263 in both.
+        ``C.ARRAY_NAMES`` order), slots 1, 2 and 4 of which are instances, nodes and
+        representation rows. ``cache/w3_numbers/constants.json`` records them per tier and
+        ``py -X utf8 cache/w3_tests/probe.py A B C`` re-reads them from the shipped files.
+        The third column is the current bake: 1236/842/637 rows. The numbers this pin
+        carried before (1263/869/649) belonged to the bake the builder produced before it
+        started deduping a source mesh's LOD ladder, so the row table shrank by 27/27/12
+        rows while the node and instance words did not move at all.
         """
         expected = {
-            "C": (618, 1235, 649),
-            "B": (787, 1573, 869),
-            "A": (1181, 2361, 1263),
+            "C": (618, 1235, 637),
+            "B": (787, 1573, 842),
+            "A": (1181, 2361, 1236),
         }
         if os.environ.get("ATREEVIEWER_FULL") != "1":
             raise unittest.SkipTest("only asset D is loaded by default, pass --full for A/B/C")
@@ -2876,11 +2897,14 @@ class RealAssetTest(unittest.TestCase):
             self.assertEqual(facade(resource, "representation_count")(), representations, tier)
             # The mesh/voxel split is the row table's flags word (FORMAT.md 5): tier D
             # and C ship three source meshes, A and B seven, and a mesh row is the only
-            # kind that carries triangles.
+            # kind that carries triangles. The ids are the heads of those mesh blocks in the
+            # row table, read off the shipped bytes by
+            # ``py -X utf8 cache/w3_tests/probe.py A B C`` (each line's ``mesh rows``), and
+            # are not consecutive because every mesh now owns its own deduped ladder.
             rows = rep_rows(resource)
             mesh = [i for i in range(len(rows)) if int(rows[i]["flags"]) == 0]
             mesh_set = set(mesh)
-            self.assertEqual(mesh, [0, 11, 22] if tier in ("C", "D") else [0, 14, 27, 40, 51, 62, 73], tier)
+            self.assertEqual(mesh, [0, 7, 14] if tier in ("C", "D") else [0, 10, 19, 28, 36, 43, 50], tier)
             for i in range(len(rows)):
                 tris, voxels = int(rows[i]["num_tris"]), int(rows[i]["num_voxels"])
                 if i in mesh_set:
@@ -4351,7 +4375,7 @@ class FallbackParityTest(unittest.TestCase):
         # B13 renames the three row-count keys and B14 deletes ``parts`` outright, so the
         # two readers are compared on the format 4 shape. The mesh count replaces the
         # retired source count, and tier D's three source meshes are the flags==0 rows of
-        # the row table (docs/FORMAT.md 5, cache/tmp/dev5_t6_facts.json).
+        # the row table (docs/FORMAT.md 5, constants.json key ``D.mesh_rows``).
         for key in ("nodes", "representations", "voxel_representations", "mesh_representations", "leaf_nodes", "internal_nodes"):
             self.assertEqual(core_summary[key], fallback_summary[key], "summary field %s" % key)
         for key in ("voxels", "triangles", "bricks", "instances"):
@@ -4409,8 +4433,16 @@ class FallbackParityTest(unittest.TestCase):
         for array_name in _fallback.ARRAY_NAMES:
             if array_name == "material_names":
                 continue
-            left = np.asarray(getattr(reader, array_name))
-            right = np.asarray(getattr(oracle, array_name))
+            # Slot 4 of the container's array table is labelled ``representations``, and A43
+            # made both readers publish that table as ``representation_rows`` because the bare
+            # name is taken by the ``representations(node)`` method (see the note at the top of
+            # this file). Asking each reader for the *label* therefore returned a bound method,
+            # whose object arrays compare unequal at element 0 without ever reading a row, which
+            # is what this loop did between the rename landing and now. Translate the label the
+            # same way every other case here does.
+            attribute = REPRESENTATION_ROWS if array_name == C.ARRAY_NAMES[4] else array_name
+            left = np.asarray(getattr(reader, attribute))
+            right = np.asarray(getattr(oracle, attribute))
             self.assertEqual(left.shape, right.shape, "%s shape" % array_name)
             self.assertEqual(left.dtype, right.dtype, "%s dtype" % array_name)
             if left.dtype.fields is not None:

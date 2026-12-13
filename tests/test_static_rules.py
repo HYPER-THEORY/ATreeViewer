@@ -1032,7 +1032,24 @@ class OwnershipBoundaryTest(unittest.TestCase):
         )
 
     def test_the_degraded_lod_rule_matches_dev1s_answer_node_by_node(self):
-        """The CLI's copy of the representation choice has to be the owner's choice."""
+        """The CLI's copy of the representation choice has to be the owner's choice.
+
+        Both sides of the comparison are the CLI boundary, not a core internal:
+        ``HeadlessController.default_representation`` returns ``_representation_row``, which
+        ruling 10.1 froze as the dict the CLI and UI agree on, so the subscripts below are
+        the contract's own shape.  Contract 9.1.1's "read by attribute" rule is about
+        dev1's ``RepresentationId``, which never crosses this boundary
+        (``atreeviewer/cli/controller.py:1222-1248``).
+
+        The degraded side is expected to be red on the current tree for a product reason,
+        and the assertion is deliberately left unsoftened: ``controller.py:1289`` and
+        ``:1293`` hand the fallback reader's rows -- ``_fallback.py:1241`` builds plain
+        dicts -- straight to ``_coarsest_voxel``/``_finest_voxel`` (``controller.py:271-288``),
+        which forward to ``core/model.coarsest_voxel``/``finest_voxel``, and ``model.py:61``
+        reads ``rep.is_voxel``.  A dict has no attribute, so the parity check cannot start.
+        The controller already carries the dict-tolerant copy at ``_voxel_endpoint``
+        (``controller.py:244-268``, via ``_rep_attr``), which is what 10.80 asks for here.
+        """
         from atreeviewer.cli import controller as cli_controller
 
         assets = harness.synthetic_assets()
@@ -1076,7 +1093,15 @@ class OwnershipBoundaryTest(unittest.TestCase):
         print("ownership: %d nodes where the CLI's degraded LOD rule equals dev1's" % checked)
 
     def test_the_degraded_lod_rule_still_picks_the_finest_voxel_for_a_meshless_leaf(self):
-        """Branch three of the rule, which no synthetic asset exercises on its own."""
+        """Branch three of the rule, which no synthetic asset exercises on its own.
+
+        Same product defect as the parity case above stops this one from reaching its
+        assertions: the meshless leaf takes ``_finest_voxel`` at
+        ``atreeviewer/cli/controller.py:1293``, which forwards the fallback reader's dicts
+        to ``atreeviewer/core/model.py:61``. Nothing here is relaxed for it -- the case is
+        the regression gate for the CLI fix, and it passes the moment the dicts reach a
+        helper that can read them.
+        """
         from atreeviewer.cli import controller as cli_controller
 
         path = harness.synthetic_assets()["default_lz4"]
@@ -1113,7 +1138,15 @@ class OwnershipBoundaryTest(unittest.TestCase):
             )
             trimmed = [row for row in resource.representations(node) if str(row.get("kind")) != "mesh"]
             self.assertGreater(len(trimmed), 1, "the fixture no longer has a multi level leaf")
-            finest = trimmed[-1]
+            # 10.81 names these two lines as the positional reads that had to move: the
+            # finest level is now selected by value (least ``lod_error``, earliest in the
+            # ladder on a tie, per 10.80) instead of by taking ``[-1]`` of a list whose
+            # direction the ruling retires, and the order premise below reads the container
+            # span rather than the mirror's sorted reply.
+            errors = [rep["lod_error"] for rep in trimmed if rep.get("lod_error") is not None]
+            self.assertEqual(len(errors), len(trimmed), "a voxel level stated no lod_error")
+            least = min(float(value) for value in errors)
+            finest = next(row for row in trimmed if float(row["lod_error"]) == least)
             degraded.resource = MeshlessLeaf(resource, node)
             row = degraded.default_representation(node)
             self.assertIsNotNone(row, "a leaf with only voxels has to get a representation")
@@ -1122,9 +1155,15 @@ class OwnershipBoundaryTest(unittest.TestCase):
                 (finest["representation_index"], finest["kind"]),
                 "a meshless leaf must get its finest voxel level, the owner's third rule",
             )
-            errors = [rep["lod_error"] for rep in trimmed if rep.get("lod_error") is not None]
-            self.assertEqual(errors, sorted(errors, reverse=True), "representations must arrive coarse to fine")
-            self.assertAlmostEqual(float(row["lod_error"]), min(float(value) for value in errors), places=6)
+            stored = resource.node_voxel_representations(node)
+            ladder = [float(resource.representation_rows[int(row)]["lod_error"])
+                      for row in stored]
+            self.assertEqual(len(ladder), len(trimmed), "the span and the reply disagree")
+            self.assertTrue(
+                all(a <= b for a, b in zip(ladder, ladder[1:])),
+                "a stored span that is not fine to coarse is corrupt (10.82): %s" % ladder,
+            )
+            self.assertAlmostEqual(float(row["lod_error"]), least, places=6)
         finally:
             degraded.resource = resource
             cli_controller._optional = original
