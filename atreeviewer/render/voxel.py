@@ -30,7 +30,7 @@ A brick unit is one ``PackedBrick`` at the range the file gives it:
 ``Geometry.brick_extent``. The box is therefore not cubic -- a brick holding a
 2x2x1 slab of cells draws that slab's box -- and it is drawn at the stored range
 without being shrunk to the cells, so a cell the brick does not occupy inside that
-range stays part of the picture the user asked for. On the shipped assets the stored
+range stays inside the picture the user asked for. On the shipped assets the stored
 origin is already the lowest occupied cell (ruling 10.67 measured no leading gap), so
 what a brick adds over its cells is the interior emptiness, not a border. The two
 arrays come out of ``decode.brick_fields``, the same call that made ``positions``,

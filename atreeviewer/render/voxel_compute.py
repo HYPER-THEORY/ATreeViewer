@@ -1335,7 +1335,7 @@ class VoxelComputeRaster:
         The publishing dispatch walks the same footprints a second time, and its setup runs
         again with them, so a voxel is shaded for the frame twice. That is the price of a
         pixel being two locations instead of one, and what it buys is that no pixel shows the
-        shading of a voxel that lost its own depth test. Each half pays part of it back: the
+        shading of a voxel that lost its own depth test. Each half pays some of it back: the
         claim pass neither runs the per pixel side test nor stores a colour, and the publish
         pass issues no atomic on the depth cell -- it reads a winner there rather than
         competing for one. Its single store is atomic, because an equal key is matched by every

@@ -980,12 +980,12 @@ def _compact(value: int) -> str:
 def _vector(value: Any) -> str:
     """A 3 tuple as one ASCII triple, or ``-`` when the bundle carried nothing."""
     try:
-        parts = [float(v) for v in (value or [])][:3]
+        coords = [float(v) for v in (value or [])][:3]
     except (TypeError, ValueError):
         return "-"
-    if len(parts) < 3:
+    if len(coords) < 3:
         return "-"
-    return "({0:.3f}, {1:.3f}, {2:.3f})".format(parts[0], parts[1], parts[2])
+    return "({0:.3f}, {1:.3f}, {2:.3f})".format(coords[0], coords[1], coords[2])
 
 
 def _count_or_missing(value: Optional[int]) -> str:
@@ -1013,13 +1013,13 @@ def _material_tail(name: str) -> str:
     # ``Tree_Yoshino_Cherry_01_Bark_C`` differ only in their last two segments, so a
     # left-hand cut labelled both rows ``Yoshino_Cherry_01_`` -- two identical tags on the
     # rows the user is trying to tell apart, which is the mess 10.32 is about.
-    parts = text.split("_")
+    segments = text.split("_")
     for take in (2, 1):
-        if len(parts) > take:
-            tail = "_".join(parts[-take:])
+        if len(segments) > take:
+            tail = "_".join(segments[-take:])
             if len(tail) <= MATERIAL_LABEL_W:
                 return tail
-    return parts[-1][-MATERIAL_LABEL_W:]
+    return segments[-1][-MATERIAL_LABEL_W:]
 
 
 # ---------------------------------------------------------------------------

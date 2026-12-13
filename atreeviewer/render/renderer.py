@@ -1322,7 +1322,7 @@ class ViewerRenderer:
         ``MaterialLibrary.sync`` a caller ran without going through
         ``set_materials``, which is exactly when the old bind groups died.
         """
-        parts: List[Any] = [
+        key_items: List[Any] = [
             self._material_revision,
             int(getattr(self._materials, "sync_generation", 0)),
         ]
@@ -1337,8 +1337,8 @@ class ViewerRenderer:
             except (TypeError, ValueError):
                 node = -1
                 representation_index = -1
-            parts.append((id(geo), node, representation_index))
-        return tuple(parts)
+            key_items.append((id(geo), node, representation_index))
+        return tuple(key_items)
 
     def _release_draw_groups(self) -> None:
         """Retire the draw records the renderer is about to replace.

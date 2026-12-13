@@ -304,7 +304,7 @@ class AtreeResource(object):
 
     def node_transform(self, node):
         # type: (int) -> np.ndarray
-        """Part to assembly matrix of a leaf's instance, identity for internal nodes."""
+        """Local to assembly matrix of a leaf's instance, identity for internal nodes."""
         instance = self.node_instance(self._check_node(node))
         if instance is None:
             return identity_matrix()
@@ -408,7 +408,7 @@ class AtreeResource(object):
         """``min(representation_nodes(representation))``, ``None`` when the row is unreferenced.
 
         Lowest, not first seen, so the answer is stable across loads and across a
-        reordered payload. This is what the retired ``part_of_mesh_representation`` caller
+        reordered payload. This is what the retired source-index caller of a mesh row
         actually wanted: one stable node id for a representation shared by several
         leaves.
         """

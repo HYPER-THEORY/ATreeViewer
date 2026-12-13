@@ -675,7 +675,7 @@ class MaterialParams(object):
             #
             # The two shapes treat an unrecognised name differently, and the shapes
             # are why: a flat preset's top level is the *material*, so a key the
-            # reader has no field for is an ordinary part of the file and is passed
+            # reader has no field for is an ordinary stretch of the file and is passed
             # over. A nested ``params`` object is nothing but the parameter list, so
             # a name in it that is not a parameter is the file claiming a slider the
             # viewer has never heard of, and the constructor refuses it.
