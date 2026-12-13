@@ -368,6 +368,56 @@ def _representation_endpoint(reps: Sequence[Any], coarsest: bool, node: Optional
     return None if picked is None else picked.source
 
 
+def _checked_representation_index(value: Any, where: str, node: Optional[int] = None,
+                                 resource: Any = None) -> Optional[int]:
+    """A representation index this session may act on, refused when it could not name a row.
+
+    ``None`` is the documented "the node resolves to nothing" answer and is passed through, which
+    is what lets :meth:`render_items` skip such a row instead of inventing one. A number is only
+    usable when it lands inside the table: ``-1`` is both the value a row builder falls back to
+    for an index-less representation and the shape an unresolved index takes in an old reply or a
+    stale archive, and a structured array happily reads ``-1`` as the last row of the table. Both
+    shipped readers refuse it eventually, but they refuse it as ``AtreeFormatError: representation
+    index -1 out of range 0..164``, which names no node and no verb, so the check happens here,
+    where the node is known and the answer can be a :class:`CommandError`.
+
+    The upper bound is read from the resource when it states one, because a session must not claim
+    a row the loaded asset does not have; a reader that gives no count is trusted for the lower
+    bound only, which is the whole sentinel problem anyway.
+    """
+    if value is None:
+        return None
+    who = "" if node is None else " for node %d" % int(node)
+    try:
+        index = int(value)
+    except (TypeError, ValueError):
+        # A pick that is not a number at all is the same class of defect as a marker: it cannot
+        # address a row, and letting ValueError escape would reach the CLI reply as an untyped
+        # crash instead of a refusal that names the node.
+        raise CommandError(
+            "%s%s is %r, which is not a representation index this session can resolve"
+            % (where, who, value)
+        )
+    if index < 0:
+        raise CommandError(
+            "%s%s has no representation to draw: %d is the absent marker, not a row of the table"
+            % (where, who, index)
+        )
+    count: Optional[int] = None
+    stated = getattr(resource, "representation_count", None) if resource is not None else None
+    if callable(stated):
+        try:
+            count = int(stated())
+        except Exception:
+            count = None
+    if count is not None and index >= count:
+        raise CommandError(
+            "%s%s names representation %d, the loaded asset has %d of them (0..%d)"
+            % (where, who, index, count, count - 1)
+        )
+    return index
+
+
 def _voxel_endpoint(reps: Sequence[Any], coarsest: bool) -> Optional[Any]:
     """The coarsest or finest voxel row of one ladder, decided by ``lod_error`` value.
 
@@ -1355,8 +1405,21 @@ class HeadlessController(object):
         so dev1's frozen ``RepresentationId`` stays a core internal: the keys and
         their order match ``representations`` entries exactly.
         """
-        rep_index = _rep_attr(rep, "representation_index")
-        rep_index = int(rep_index) if rep_index is not None else -1
+        # Contract 10.1 freezes ``representation_index`` as a key every row carries, so a row
+        # that does not state one is not a row with a missing field: it is a row this session
+        # cannot address. Turning it into ``-1`` here was what let the absent marker travel
+        # onwards -- into a pick, into ``render_items``, and into a structured array, where ``-1``
+        # is the last table entry. Refusing it at the door keeps the reply shape intact and makes
+        # the failure name the node and the row that caused it.
+        stated_index = _rep_attr(rep, "representation_index")
+        if stated_index is None:
+            raise CommandError(
+                "node %d handed back a representation that states no representation_index: %r"
+                % (int(node), rep)
+            )
+        rep_index = _checked_representation_index(
+            stated_index, "node %d's representation list" % int(node), node, self.resource
+        )
         kind = str(_rep_attr(rep, "kind") or "")
         label = _rep_attr(rep, "label")
         owner = _rep_attr(rep, "node")
@@ -1491,7 +1554,15 @@ class HeadlessController(object):
         return self._apply_choice(int(node), match)
 
     def _apply_choice(self, node: int, match: Dict[str, Any]) -> Dict[str, Any]:
-        rep_index = int(match["representation_index"])
+        # The pick is recorded for the life of the session, so an unusable index has to be
+        # refused here rather than downstream: every consumer of ``_picks`` -- ``render_items``,
+        # ``describe``, the outline -- assumes a recorded pick is drawable. ``choose`` reached this
+        # method only through ``_match_representation``, which reads the boundary rows, so the
+        # common failure is a row that states no index at all, and the marker it used to carry
+        # was -1.
+        rep_index = _checked_representation_index(
+            match["representation_index"], "the requested representation", node, self.resource
+        )
         previous = self.chosen_representation(node)
         # Ruling 10.70: the choice belongs to the node, not to the act of
         # selecting it, so it is recorded outside Selection -- clicking another
