@@ -308,8 +308,8 @@ def unknown_command_note(name: str) -> str:
 #: (``Tree_Yoshino_Cherry_01_C.atree``, 637 representations, node 8 whose ladder is slots 0..6
 #: carrying ids ``1 2 3 4 5 6 0``), so id 1 and slot 1 are two rows and the conflict case is
 #: reachable without inventing a shape.  Each ``fragment`` is the tail of the sentence, because the
-#: head names the node and the door, which is the part a ruling may reword without changing what is
-#: refused.
+#: head names the node and the door, and a ruling may reword that head without changing which
+#: boundary refuses what.
 PICK_GRAMMAR_REPLAY: Tuple[Tuple[str, Any, str], ...] = (
     # The id channel, asked past the end of the table: the reply states the asset's own count and
     # the inclusive range, so the caller learns the bound and not merely the refusal.
