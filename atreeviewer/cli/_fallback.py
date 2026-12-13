@@ -28,9 +28,11 @@ the same ``static_assert``.
 Two v4 facts are semantic rather than arithmetical, and both are stated where they are
 used: ``PackedInstance`` no longer carries a ``part_index`` (the record is 52 bytes, the
 transform rows and the max scale), and a node's ``voxel_index_offset`` range is stored
-**fine to coarse**, LOD0 first, where format 3 stored it coarse to fine. The display order
-the viewer contract freezes stays coarse to fine, so :meth:`FallbackResource.representations`
-sorts rather than trusting the stored order, exactly as ``core.model.HierarchyIndex`` does.
+**fine to coarse**, LOD0 first, where format 3 stored it coarse to fine. The viewer order
+is that same stored order (ruling D), so :meth:`FallbackResource.representations` walks the
+span as the container wrote it and adds no sort, exactly as ``core.model.HierarchyIndex``
+does; a reader that sorts the errors invents an order the file never stated and cannot
+recover a stored tie.
 """
 
 from __future__ import annotations
@@ -742,7 +744,11 @@ class FallbackResource(object):
             # Word for word the contract 9.1.3 sentence, which is also what
             # ``core.container`` now raises: no offset may be inserted into it. The offsets of
             # the two disagreeing fields are ``HEADER_TILING`` here and ``DOCUMENTED_OFFSETS``
-            # there, both checked at import, and docs/FORMAT.md 2 states them.
+            # there, both checked at import, and docs/FORMAT.md 2 states them. ``expected`` is
+            # the whole table total, which is what the sentence says the table needs; it equals a
+            # single element size only when the table names one element, and the round-3 corpus
+            # run recomputed it from the header bytes with ``synth_atree.ELEMENT_SIZES`` on every
+            # asset that prints the line.
             raise AtreeFormatError(
                 "payload_size %d bytes does not match the array table, which needs "
                 "%d bytes" % (self.payload_size, expected)
@@ -978,8 +984,8 @@ class FallbackResource(object):
         Format 4 writes a node's voxel levels fine to coarse, so ``lod_error`` may stay level
         along a span (the shipped assets hold 416 such ties in the largest tree and none in
         the smallest) but may never fall: a fall means two rows of one span came from two
-        different orderings, and the display sort that turns the span into the contract's
-        coarse to fine rank list cannot recover which is which.
+        different orderings, and the stored position is what the LOD number in
+        :meth:`representations` reports, so no reader may recover the rank list afterwards.
         """
         total = int(nodes.shape[0])
         if total == 0:
@@ -1051,7 +1057,13 @@ class FallbackResource(object):
         are stricter than the display layer, which only ever looks at the owner columns of a
         leaf: a row the display layer ignores is still a contradiction the file states, and a
         degraded reader that stays silent about it cannot be the check the migration is measured
-        against.
+        against. Measured on the fixture corpus instead of assumed: of the 84 assets
+        ``synth_assets.self_check`` writes, 6 fire these two rules -- the four the writer itself
+        calls illegal (``space_claim_conflict``, ``vci_entry_out_of_range``) and the two shape
+        probes whose double claim ``HierarchyIndex._fill_voxel_space`` refuses with the same
+        sentence even when this walk is switched off. No shipped asset fires either rule, so
+        neither is a refusal the product did not already make; moving it here only makes it
+        happen at open, in both readers, at the same byte.
         """
         nodes = self.nodes
         self._check_tree_shape(nodes)
@@ -1189,9 +1201,9 @@ class FallbackResource(object):
     def node_voxel_representations(self, node: int) -> List[int]:
         """The node's voxel levels in **stored** order, which format 4 writes fine to coarse.
 
-        Not the display order: :meth:`representations` turns this span into the contract's
-        coarse to fine rank list. The span itself is refused rather than clipped, the same
-        way ``_check_hierarchy`` refuses it across the whole table, because a shortened
+        It is also the display order: :meth:`representations` emits this span unchanged and
+        appends the node's mesh after it. The span itself is refused rather than clipped, the
+        same way ``_check_hierarchy`` refuses it across the whole table, because a shortened
         level list reads as an asset that had fewer levels (10.71).
         """
         index = self._check_node(node)
@@ -1255,25 +1267,27 @@ class FallbackResource(object):
         return (int(self.representation_rows[self._check_representation(representation)]["flags"]) & 1) != 0
 
     def representations(self, node: int) -> List[Dict[str, object]]:
-        """Coarse to fine voxel levels, then the node's mesh, as the contract orders them.
+        """The node's representations in the order the container stores them, then its mesh.
 
-        The container's stored order is fine to coarse in format 4, so this sorts by
-        descending ``lod_error`` instead of trusting the span, exactly as
-        ``core.model.HierarchyIndex.representations`` does -- the CLI's degraded copy of the
-        default representation rule reads ``reps[0]`` as the coarsest level and ``reps[-1]``
-        as the finest, and it runs against this reader whenever the core one is absent. The
-        sort is stable, so equal errors keep stored order.
+        Format 4 writes a node's ``voxel_representation_indices`` span **fine to coarse**, so
+        entry 0 is LOD 0, the finest voxel level, and the largest error is last. This reader is
+        the independent reimplementation of that stored order, so it walks the span as it is and
+        never sorts it, exactly as ``core.model.HierarchyIndex.representations`` does: the LOD
+        number in the label is the stored position, and two levels may share a ``lod_error``, so
+        no sort of the errors can recover which row was which. A sort here used to label the
+        coarsest level LOD 0, which made this reader and production disagree on 146 of D's 291
+        nodes and inverted the meaning of ``pick <label>`` for every asset.
+
+        A leaf that owns a mesh gets that mesh appended after every voxel level, so the list is
+        not monotonic in detail: the mesh row is exact, its error is ``0.0`` and it still sits at
+        the end. Callers that want an end of the ladder take it by value, never by place.
         """
         index = self._check_node(node)
         out: List[Dict[str, object]] = []
         levels = self.node_voxel_representations(index)
         table = self.representation_rows
-        order = sorted(
-            range(len(levels)),
-            key=lambda position: -float(table[int(levels[position])]["lod_error"]),
-        )
-        for rank, position in enumerate(order):
-            representation = int(levels[position])
+        for rank, representation in enumerate(levels):
+            representation = int(representation)
             lod = float(table[representation]["lod_error"])
             out.append(
                 {
