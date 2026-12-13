@@ -81,18 +81,18 @@ EXIT_GUI_MISSING = 3
 # ---------------------------------------------------------------------------
 # v4 wire seam (docs/NAMING.md sections 2 and 3, rows A01, A02, A122, B05..B13, B20)
 #
-# dev6 retires the last of the representation vocabulary while this suite is being rebuilt,
-# and the CLI is the surface that vocabulary is published on, so every key the suite
-# freezes is written with the name the ruling gives it. A reply is a dict, so a key
-# has no positional fallback the way ``ARRAY_NAMES`` and ``NODE_DTYPE.names`` have:
-# the retired spellings are translated on read instead.
+# dev6 retired the last of the representation vocabulary, and it has landed on this tree
+# (docs/CONTRACT.md 9.1 item 3 is the one document still spelling the old payload sentence),
+# so every key the suite freezes is written with the name the ruling gives it. A reply is a
+# dict, so a key has no positional fallback the way ``ARRAY_NAMES`` and ``NODE_DTYPE.names``
+# have: a retired spelling reaching a reply is a finding this suite cannot absorb by index.
 #
 # The keys are frozen here rather than spelled at each assertion because the CLI answers
 # with a dict, and a dict key has no positional fallback the way ``ARRAY_NAMES`` and
 # ``NODE_DTYPE.names`` have. Round 3 retired the old spellings with no compatibility
 # reader, so nothing is translated any more: ``normalise_keys`` reports the reply's own
 # keys and the freezes below compare them directly. A reply that still carries a retired
-# key (B07 deletes the summary space key, B14 and B15 drop two more) is red rather than
+# key (B07 deletes the summary's ``part``, B14 and B15 drop two more) is red rather than
 # quietly renamed into matching an old expectation. tests/test_core_format.py froze the
 # same names for the in-process reader; the tables are repeated rather than imported here
 # because this module must stay importable across the process boundary.
@@ -238,11 +238,12 @@ ASSEMBLY_SPACE = MODEL.SPACE_ASSEMBLY
 #: dev1 froze ``AtreeResource.node_summary`` at these keys on the merged tree (contract
 #: 10.4).  The CLI composes the same row itself whenever a member is missing, so the
 #: shape is a boundary promise between the reader, the CLI envelope and the inspector.
-#: Written with the format 4 spellings: docs/NAMING.md B08 renames ``mesh_representation``,
-#: B09 renames ``voxel_representations`` and B07/B20 delete ``part``, because the source mesh
-#: identity is reconstructed from the reference sets instead (section 3.3). The freeze
-#: compares ``normalise_keys`` output, so it is red until dev6 lands all three rows and
-#: green without touching this tuple again.
+#: Written with the format 4 spellings, which have landed: docs/NAMING.md B08 renamed
+#: ``mesh_cluster`` to ``mesh_representation``, B09 renamed ``voxel_clusters`` to
+#: ``voxel_representations`` and B07/B20 deleted ``part``, because the source mesh identity
+#: is reconstructed from the reference sets instead (section 3.3). The freeze compares the
+#: reply's own keys (``normalise_keys`` translates nothing), so this tuple is green exactly
+#: while the row carries these names (``len(NODE_SUMMARY_KEYS)``) and nothing else.
 NODE_SUMMARY_KEYS = (
     "bounds",
     "child0",
@@ -272,9 +273,10 @@ REPRESENTATION_ROW_KEYS = CORE_REPRESENTATION_ROW_KEYS + ("space",)
 
 #: The facade names contract 10.2 measured as missing on HeadlessController.  The UI
 #: probes them through ``facade_call``, so a miss is silent: the menu simply stays empty.
-#: They are written with the format 4 spelling (NAMING A66/A73 rename ``representation_summary``),
-#: which is the name the UI has to call once dev6 lands; until then the probe below
-#: reports it as missing, and that is the debt rather than a hidden relaxation.
+#: They are written with the format 4 spelling, and it has landed -- NAMING A66/A73 renamed
+#: ``cluster_summary`` to ``representation_summary``, which is what ``controller.py:4111``
+#: defines today -- so the probe below is a gate on the name staying callable, not a debt
+#: note: a rename that drops one of these makes the case list the missing names.
 CONTROLLER_FACADE_NAMES = (
     "channel",
     "voxel_backend",
