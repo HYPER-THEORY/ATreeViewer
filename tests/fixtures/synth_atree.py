@@ -25,6 +25,13 @@ dropped it too. What that means for this module:
   cluster's lod_error is its voxel size, so that is non-decreasing lod_error).
   ``pack`` emits the chain in that order however the caller listed it and says
   so in the manifest, because the file has no other way to express the order.
+  The order is non-decreasing, **not** strictly increasing: shipped assets repeat
+  the coarsest error on 18 to 35 percent of their multi level nodes and never
+  repeat the finest (docs/order_impact.md section 0). A tie therefore has to be
+  broken by position, and the agreed rule is the smallest LOD number, that is the
+  earliest stored entry of the tie group (docs/order_impact.md section 5, ruling
+  C/D). ``chain_evidence`` writes exactly that information into the manifest so a
+  test can assert the rank instead of re-deriving it.
 
 What the generator can express:
 
@@ -43,16 +50,67 @@ What the generator can express:
 * non trivial uv bias/scale decode infos;
 * payload either raw (flags 0) or lz4 frame compressed when lz4 is importable.
 
-Terminology note: the viewer wide rename of part and cluster to representation
-is owned by dev2 (docs/NAMING.md) and is deliberately NOT applied here yet. The
-bytes are v4; the names change in one pass once that contract lands.
+Turning one knob never moves a byte another knob owns, and the honest
+assets (``write_default_asset``, ``write_torture_asset``) are byte for byte what
+they were before the knobs existed (measured: sha256 of all four is unchanged, see
+``cache/probe_faults_dev4.py`` output). ``FAULT_EXPECTATIONS`` says, per knob, whether
+the format calls the result corrupt (a reader must refuse it) or legal (a reader
+must accept it). Several knobs are here precisely to prove a reader does NOT
+refuse something legal.
+
+Usage, one file per row::
+
+    from tests.fixtures.synth_assets import write_fault_asset
+
+    m = write_fault_asset(path, "tail_bytes")                 # +7 bytes after payload
+    m = write_fault_asset(path, "unknown_flag_bits", bits=8)  # flags |= 0x8 at offset 12
+    m = write_fault_asset(path, "descending_chain", nodes=[2])  # span of node 2 reversed
+    m = write_fault_asset(path, "mask_bits_above_num_materials")  # legal, must read
+    m = write_fault_asset(path, "coarse_tie")   # 1.0, 1.0 at the coarse end, legal
+    m = write_fault_asset(path, "fine_tie")     # 0.125, 0.125 at the fine end, legal
+    m = write_fault_asset(path, "tie_stable_order")  # tied pair listed the other way
+    m = write_fault_asset(path, "internal_two_levels")     # root span has 2 entries
+    m = write_fault_asset(path, "internal_no_levels")      # root span has 0 entries
+    m = write_fault_asset(path, "single_instance_no_internal")  # one node, one instance
+
+    m["faults"]["byte_edits"][0]["offset"]        # header or file offset of the edit
+    m["faults"]["chain_deviations"][0]            # node record and span offsets, hex
+    m["fault_expectation"]                        # "refuse" or "accept"
+
+Every knob composes with ``compress=True``, and a byte edit is recorded with the
+value before and after, so a test can assert on the file rather than on the intent.
+
+Naming switch
+-------------
+
+docs/NAMING.md rows A01, A02, A122 and A123 retire the words "clusters" and
+"voxel_cluster_indices" for ``representations`` and ``voxel_representation_indices``,
+and the node field ``mesh_cluster_index`` for ``mesh_representation_index``. dev6
+lands the same rows in ``core/container.py`` and ``cli/_fallback.py``. Every
+internal reference in this module goes through the payload **slot numbers**
+(``SLOT_REPRESENTATIONS`` and friends), never through those words, so the rename is
+one line here: set ``NAME_SPELLING`` to ``"naming"``. Until dev6's rows are merged
+the fixture keeps the spelling the product reader uses, because a manifest count
+dict and a reader count dict are compared for equality by the parity tests and two
+spellings would make that test red for a reason that has nothing to do with bytes.
+
+Which published words the flip moves, and which it does not::
+
+    manifest["counts"], read_back()["counts"], read_back()["ranges"]  follow ARRAY_NAMES
+    manifest["arrays"]           keeps this module's own keys (PACK_KEYS), always
+    manifest["nodes"][i]         carries both mesh lane spellings, same integer
+    the bytes                    identical either way (checked by cache/probe_faults_dev4.py)
 
 Public entry points:
 
-    write_default_asset(path, compress=False) -> dict   # in synth_assets
+    write_default_asset(path, compress=False, faults=None) -> dict   # in synth_assets
     write_torture_asset(path, compress=False) -> dict   # in synth_assets
-    read_back(path) -> dict          # independent minimal parser
-    verify_written(path, manifest)   # raises AssertionError with ASCII text
+    write_tie_asset(path, end=..., swap=...) -> dict     # in synth_assets
+    write_shape_asset(path, internal_levels=..., only_leaf=...) -> dict
+    write_fault_asset(path, kind, ...) -> dict           # one knob at a time
+    Faults(**knobs)                     # the knob set, passed to AtreeBuilder
+    read_back(path) -> dict             # independent minimal parser
+    verify_written(path, manifest)      # raises AssertionError with ASCII text
 """
 
 from __future__ import annotations
@@ -81,7 +139,25 @@ NORMAL_BITS = 8
 UV_BITS = 16
 MAX_UVS = 4
 
-ARRAY_NAMES = (
+# The twelve payload arrays, in the order they are concatenated. docs/NAMING.md
+# A01/A02 retire the words at slots 3 and 4; nothing in this module looks an array
+# up by word, it uses the SLOT_* constants below, so the rename is this tuple and
+# the two spellings, not a hunt through the writer.
+SLOT_MATERIAL_NAMES = 0
+SLOT_INSTANCES = 1
+SLOT_NODES = 2
+SLOT_VOXEL_REPRESENTATION_INDICES = 3
+SLOT_REPRESENTATIONS = 4
+SLOT_MATERIAL_RANGES = 5
+SLOT_DECODE_INFOS = 6
+SLOT_MESH_POSITIONS = 7
+SLOT_MESH_INDICES = 8
+SLOT_MESH_ATTRIBUTES = 9
+SLOT_BRICKS = 10
+SLOT_VOXEL_ATTRIBUTES = 11
+
+#: Slots 3 and 4 in the words the format uses today (NAMING.md rows A01, A02).
+RETIRED_ARRAY_NAMES = (
     "material_names",
     "instances",
     "nodes",
@@ -95,6 +171,56 @@ ARRAY_NAMES = (
     "bricks",
     "voxel_attributes",
 )
+#: The same slots after the rename dev6 lands this wave.
+NAMING_ARRAY_NAMES = (
+    "material_names",
+    "instances",
+    "nodes",
+    "voxel_representation_indices",
+    "representations",
+    "material_ranges",
+    "decode_infos",
+    "mesh_positions",
+    "mesh_indices",
+    "mesh_attributes",
+    "bricks",
+    "voxel_attributes",
+)
+#: Which spelling this fixture publishes in manifests and read_back dicts. Flip to
+#: "naming" in the same integration that lands A01/A02 in core/container.py and
+#: cli/_fallback.py: a manifest count dict and a reader count dict are compared for
+#: equality by the parity tests, and two different word sets would make that red for
+#: a reason that has nothing to do with the bytes.
+NAME_SPELLING = "retired"
+ARRAY_NAMES = NAMING_ARRAY_NAMES if NAME_SPELLING == "naming" else RETIRED_ARRAY_NAMES
+#: PackedNode's mesh lane, NAMING.md row A122.
+NODE_MESH_FIELD = "mesh_representation_index" if NAME_SPELLING == "naming" else "mesh_cluster_index"
+
+# Both spellings resolve to one slot, so a test written against either word works
+# before and after the rename lands.
+ARRAY_NAME_SLOTS = {}
+for _slot, _naming, _retired in zip(range(12), NAMING_ARRAY_NAMES, RETIRED_ARRAY_NAMES):
+    ARRAY_NAME_SLOTS[_naming] = _slot
+    ARRAY_NAME_SLOTS[_retired] = _slot
+del _slot, _naming, _retired
+
+
+def array_slot(name):
+    # type: (str) -> int
+    """Payload slot of an array named in either spelling."""
+    try:
+        return ARRAY_NAME_SLOTS[name]
+    except KeyError:
+        raise KeyError(
+            "unknown array name %r, the table is %s" % (name, list(NAMING_ARRAY_NAMES))
+        )
+
+
+def array_name(slot):
+    # type: (int) -> str
+    """The name this fixture publishes for a payload slot."""
+    return ARRAY_NAMES[int(slot)]
+
 
 ELEMENT_SIZES = (1, 52, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1)
 
@@ -180,9 +306,12 @@ NODE_DTYPE = np.dtype(
         ("child0", "<u4"),
         ("child1", "<u4"),
         ("instance_index", "<u4"),
-        ("mesh_cluster_index", "<u4"),
+        # PackedNode::meshRepresentationIndex in the NAMING spelling (A122): the
+        # mesh representation this leaf draws, K_INVALID_INDEX for an internal node.
+        (NODE_MESH_FIELD, "<u4"),
         # The chain at voxel_index_offset runs fine to coarse in v4: LOD0 first,
-        # so the lod_error of the named clusters never decreases.
+        # so the lod_error of the named clusters never decreases. Equal errors are
+        # legal and only ever measured at the coarse end of a shipped ladder.
         ("voxel_index_offset", "<u4"),
         ("voxel_index_count", "<u4"),
     ],
@@ -222,34 +351,48 @@ BRICK_DTYPE = np.dtype(
 )
 
 RECORD_DTYPES = {
-    "instances": INSTANCE_DTYPE,
-    "nodes": NODE_DTYPE,
-    "clusters": CLUSTER_DTYPE,
-    "material_ranges": MATERIAL_RANGE_DTYPE,
-    "decode_infos": DECODE_INFO_DTYPE,
-    "bricks": BRICK_DTYPE,
+    # Keyed by payload slot, not by name: NAMING.md A01/A02 change two of the
+    # twelve words and no slot number, so the dtype table survives the rename
+    # untouched. dtype_of(name) accepts either spelling.
+    SLOT_INSTANCES: INSTANCE_DTYPE,
+    SLOT_NODES: NODE_DTYPE,
+    SLOT_REPRESENTATIONS: CLUSTER_DTYPE,
+    SLOT_MATERIAL_RANGES: MATERIAL_RANGE_DTYPE,
+    SLOT_DECODE_INFOS: DECODE_INFO_DTYPE,
+    SLOT_BRICKS: BRICK_DTYPE,
 }
+
+
+def dtype_of(name):
+    # type: (str) -> np.dtype
+    """Record dtype of a named payload array, in either naming spelling."""
+    return RECORD_DTYPES[array_slot(name)]
+
 
 # The builder static_asserts these widths (52, 76, 64, 12, 64, 20), and the
 # payload length check in write() adds them up against ELEMENT_SIZES, so a drift
 # between the dtype, the element table and the array names fails at import.
-for _name, _size in (
-    ("instances", 52),
-    ("nodes", 76),
-    ("clusters", 64),
-    ("material_ranges", 12),
-    ("decode_infos", 64),
-    ("bricks", 20),
+for _slot, _size in (
+    (SLOT_INSTANCES, 52),
+    (SLOT_NODES, 76),
+    (SLOT_REPRESENTATIONS, 64),
+    (SLOT_MATERIAL_RANGES, 12),
+    (SLOT_DECODE_INFOS, 64),
+    (SLOT_BRICKS, 20),
 ):
-    if RECORD_DTYPES[_name].itemsize != _size:
+    _name = array_name(_slot)
+    if RECORD_DTYPES[_slot].itemsize != _size:
         raise RuntimeError(
             "%s dtype is %d bytes, the builder layout requires %d"
-            % (_name, RECORD_DTYPES[_name].itemsize, _size)
+            % (_name, RECORD_DTYPES[_slot].itemsize, _size)
         )
-    if ELEMENT_SIZES[ARRAY_NAMES.index(_name)] != _size:
+    if ELEMENT_SIZES[_slot] != _size:
         raise RuntimeError(
-            "ELEMENT_SIZES gives %s a different width than its dtype" % _name
+            "ELEMENT_SIZES gives slot %d (%s) a different width than its dtype"
+            % (_slot, _name)
         )
+    if array_slot(_name) != _slot:
+        raise RuntimeError("array name %s does not resolve to slot %d" % (_name, _slot))
 
 
 # -----------------------------------------------------------------------------
@@ -553,9 +696,291 @@ def order_voxel_chain(
     return [entries[i] for i in order]
 
 
+def chain_evidence(
+    written: Sequence[int],
+    requested: Sequence[int],
+    voxel_specs: Sequence[Optional[VoxelSpec]],
+) -> Dict[str, object]:
+    """Everything a reader needs to prove what a stored voxel chain says.
+
+    ``written`` is the order the bytes carry, ``requested`` the order the caller
+    listed. The chain's LOD numbers are positions in ``written``, so they are a
+    property of the file, not of the errors: two clusters can share a lod_error and
+    the format still calls the earlier stored one LOD n and the later one LOD n+1.
+
+    The tie rule this documents (docs/order_impact.md section 5, and the same
+    sentences FORMAT.md 8.1 is moving to) is: the coarsest of a set is the member
+    with the greatest lod_error and the finest the member with the least, and on a
+    tie the answer is the member with the **smallest LOD number**, i.e. the earliest
+    stored entry of the tie group. ``finest_cluster`` and ``coarsest_cluster`` are
+    that answer computed against the written order, so a test compares its reader to
+    the fixture rather than re-deriving the rule a third time.
+
+    Returns::
+
+        {"written", "requested", "lod_errors", "lod_numbers", "tie_groups",
+         "finest_cluster", "coarsest_cluster", "monotonic", "direction"}
+    """
+    entries = [int(v) for v in written]
+    wanted = [int(v) for v in requested]
+    errors = [float(voxel_specs[i].lod_error) for i in entries] if entries else []
+    ranks = {cluster: position for position, cluster in enumerate(entries)}
+    groups: List[Dict[str, object]] = []
+    position = 0
+    while position < len(entries):
+        run = [position]
+        while run and run[-1] + 1 < len(entries) and errors[run[-1] + 1] == errors[position]:
+            run.append(run[-1] + 1)
+        if len(run) > 1:
+            groups.append(
+                {
+                    "lod_error": errors[position],
+                    "positions": list(run),
+                    "clusters": [entries[p] for p in run],
+                    "lod_numbers": list(run),
+                    # smallest LOD number of the group wins both the finest and the
+                    # coarsest question, which is the whole content of the tie rule.
+                    "winner_cluster": entries[run[0]],
+                    "winner_lod_number": run[0],
+                    "loser_clusters": [entries[p] for p in run[1:]],
+                    "requested_positions": {c: wanted.index(c) for c in entries[run[0] : run[-1] + 1]},
+                }
+            )
+        position = run[-1] + 1
+    finest = min(range(len(errors)), key=lambda i: (errors[i], i)) if errors else None
+    coarsest = min(range(len(errors)), key=lambda i: (-errors[i], i)) if errors else None
+    decreasing = any(b < a for a, b in zip(errors, errors[1:]))
+    increasing = any(b > a for a, b in zip(errors, errors[1:]))
+    if not entries:
+        direction = "empty"
+    elif len(entries) == 1:
+        direction = "single"
+    elif decreasing:
+        direction = "descending"
+    elif not increasing:
+        direction = "flat"
+    else:
+        direction = "fine_to_coarse"
+    return {
+        "written": list(entries),
+        "requested": list(wanted),
+        "lod_errors": errors,
+        "lod_numbers": {int(c): int(p) for c, p in ranks.items()},
+        "tie_groups": groups,
+        "tied": bool(groups),
+        "finest_cluster": None if finest is None else entries[finest],
+        "coarsest_cluster": None if coarsest is None else entries[coarsest],
+        "monotonic": not decreasing,
+        "direction": direction,
+    }
+
+
+# -----------------------------------------------------------------------------
+# fault knobs
+# -----------------------------------------------------------------------------
+
+#: Each knob the fixture can turn on, and whether the format calls the result
+#: corrupt or legal. This is a statement about the reader's job, not about this
+#: writer: a "refuse" row is what a rejection gate must reject, and an "accept" row
+#: exists to prove a gate does not over-reject. FORMAT.md section 7 is the rule list
+#: these come from; the trailing-bytes and decreasing-ladder rows are the two the
+#: readers do not enforce yet (FORMAT.md 9, "7 trailing bytes: waiting on code").
+FAULT_EXPECTATIONS = {
+    # header and file shape: corrupt
+    "tail_bytes": "refuse",
+    "unknown_flag_bits": "refuse",
+    "descending_chain": "refuse",
+    # header shape the format tolerates: legal, must still read
+    "mask_bits_above_num_materials": "accept",
+    # ladder shapes: legal (non-decreasing allows equal steps), must still read, and
+    # the rank answer on them is positional
+    "coarse_tie": "accept",
+    "fine_tie": "accept",
+    "both_ties": "accept",
+    "tie_stable_order": "accept",
+    # tree shapes no shipped asset carries: legal, and they are what the selection
+    # rules (internal node shows coarsest, leaf shows its mesh, meshless leaf shows
+    # finest) actually branch on
+    "internal_two_levels": "accept",
+    "internal_no_levels": "accept",
+    "single_instance_no_internal": "accept",
+}
+
+#: Knobs that live in Faults (bytes) versus knobs that live in the tree (shape).
+BYTE_FAULTS = ("tail_bytes", "unknown_flag_bits", "descending_chain", "mask_bits_above_num_materials")
+SHAPE_FAULTS = tuple(k for k in FAULT_EXPECTATIONS if k not in BYTE_FAULTS)
+
+CHAIN_ORDER_MODES = ("fine_to_coarse", "as_listed", "reversed")
+
+
+class Faults(object):
+    """Named, individually switchable deviations from the honest v4 output.
+
+    Every knob defaults to off, and knobs do not overlap: ``tail_bytes`` only ever
+    touches bytes after the payload, ``unknown_flag_bits`` only the four flag bytes at
+    header offset 12, ``mask_bits_above_num_materials`` only the eight mask bytes at
+    offset 24, and ``chain_order`` only the four bytes of one node's
+    ``voxel_index_offset`` plus the entries it appends to the index array. An honest
+    asset is a ``Faults()`` and is byte for byte what it was before knobs existed.
+
+    Each knob records what it did in ``manifest["faults"]`` with a byte offset, so a
+    reader test asserts on the file rather than on the intent.
+    """
+
+    def __init__(
+        self,
+        tail_bytes: int = 0,
+        unknown_flag_bits: int = 0,
+        mask_bits_above_num_materials: int = 0,
+        chain_order: Optional[str] = None,
+        chain_nodes: Optional[Sequence[int]] = None,
+        kind: Optional[str] = None,
+    ) -> None:
+        if kind is not None and kind not in FAULT_EXPECTATIONS:
+            raise ValueError("unknown fault %r, the knobs are %s" % (kind, sorted(FAULT_EXPECTATIONS)))
+        if tail_bytes < 0 or tail_bytes > 4096:
+            raise ValueError("tail_bytes must be 0..4096, got %d" % tail_bytes)
+        if unknown_flag_bits & FLAG_COMPRESSED:
+            raise ValueError(
+                "bit 0 of flags is compression, not an unknown bit; pass it with compress=True"
+            )
+        if unknown_flag_bits < 0 or unknown_flag_bits > 0xFFFFFFFF:
+            raise ValueError("unknown_flag_bits must fit in the u32 flags field")
+        if mask_bits_above_num_materials < 0 or mask_bits_above_num_materials > 16:
+            raise ValueError("mask_bits_above_num_materials must be 0..16")
+        if chain_order is not None and chain_order not in CHAIN_ORDER_MODES:
+            raise ValueError(
+                "chain_order must be one of %s, got %r" % (list(CHAIN_ORDER_MODES), chain_order)
+            )
+        self.tail_bytes = int(tail_bytes)
+        self.unknown_flag_bits = int(unknown_flag_bits)
+        self.mask_bits_above_num_materials = int(mask_bits_above_num_materials)
+        # None means "the honest fine to coarse order"; "as_listed" writes what the
+        # caller passed (so a caller can lay a ladder out coarse to fine on purpose);
+        # "reversed" writes the opposite of the honest order, which is a guaranteed
+        # decreasing ladder on any chain of two or more distinct levels.
+        self.chain_order = chain_order
+        # Which nodes the order knob applies to: None is every node, which is how a
+        # whole asset is made wrong; a list is how one node carries the defect while
+        # every other chain stays legal.
+        self.chain_nodes = None if chain_nodes is None else [int(n) for n in chain_nodes]
+        # Which FAULT_EXPECTATIONS row this knob set is asserting, so a manifest can
+        # say "this file is the descending_chain case, expected refuse" instead of
+        # making a test re-derive it from the knobs that happen to be on.
+        self.kind = kind
+
+    def __bool__(self) -> bool:
+        return self.active() != {}
+
+    def expectation(self) -> str:
+        """refuse or accept for this knob set, straight from FAULT_EXPECTATIONS."""
+        if self.kind is not None:
+            return FAULT_EXPECTATIONS[self.kind]
+        active = self.active()
+        if not active:
+            return "accept"
+        for knob, outcome in (("tail_bytes", "refuse"), ("unknown_flag_bits", "refuse")):
+            if knob in active:
+                return outcome
+        if active.get("chain_order") == "reversed":
+            return "refuse"
+        # "as_listed" is not a verdict on its own: whether writing the caller's order
+        # verbatim is legal depends on that order, and chain_evidence says which.
+        # mask_bits_above_num_materials is the one knob that is deliberately legal.
+        return "accept"
+
+    def active(self) -> Dict[str, object]:
+        """The knobs that are on, by name."""
+        out: Dict[str, object] = {}
+        if self.tail_bytes:
+            out["tail_bytes"] = self.tail_bytes
+        if self.unknown_flag_bits:
+            out["unknown_flag_bits"] = self.unknown_flag_bits
+        if self.mask_bits_above_num_materials:
+            out["mask_bits_above_num_materials"] = self.mask_bits_above_num_materials
+        if self.chain_order is not None and self.chain_order != "fine_to_coarse":
+            out["chain_order"] = self.chain_order
+            out["chain_nodes"] = list(self.chain_nodes) if self.chain_nodes is not None else "all"
+        return out
+
+    @classmethod
+    def for_kind(cls, kind: str, **kw) -> "Faults":
+        """The knob set behind one name of FAULT_EXPECTATIONS.
+
+        Shape kinds (ties, internal level counts, the single instance tree) need no
+        byte knob: their tree already is the case, and synth_assets builds it.
+        """
+        if kind not in FAULT_EXPECTATIONS:
+            raise ValueError(
+                "unknown fault %r, the knobs are %s" % (kind, sorted(FAULT_EXPECTATIONS))
+            )
+        if kind == "tail_bytes":
+            return cls(tail_bytes=int(kw.get("count", 7)), kind=kind)
+        if kind == "unknown_flag_bits":
+            return cls(unknown_flag_bits=int(kw.get("bits", 1 << 4)), kind=kind)
+        if kind == "descending_chain":
+            return cls(chain_order="reversed", chain_nodes=kw.get("nodes"), kind=kind)
+        if kind == "mask_bits_above_num_materials":
+            return cls(mask_bits_above_num_materials=int(kw.get("count", 2)), kind=kind)
+        return cls()
+
+
 # -----------------------------------------------------------------------------
 # builder
 # -----------------------------------------------------------------------------
+
+
+#: Key of each payload slot inside a pack() result and the arrays object. These are
+#: this module's own names and deliberately do NOT follow NAMING.md: the writer reads
+#: the table by slot number, so renaming a published array word changes
+#: ARRAY_NAMES only.
+PACK_KEYS = (
+    "material_blob",           # SLOT_MATERIAL_NAMES
+    "instances",               # SLOT_INSTANCES
+    "nodes",                   # SLOT_NODES
+    "voxel_cluster_indices",   # SLOT_VOXEL_REPRESENTATION_INDICES
+    "clusters",                # SLOT_REPRESENTATIONS
+    "material_ranges",
+    "decode_infos",
+    "mesh_positions",
+    "mesh_indices",
+    "mesh_attributes",
+    "bricks",
+    "voxel_attributes",
+)
+
+assert len(PACK_KEYS) == 12
+assert len(set(PACK_KEYS)) == 12
+
+
+def array_range(info: Dict[str, Tuple[int, int]], slot: int) -> Tuple[int, int]:
+    """(payload offset, byte size) of one slot in a read_back result, by slot."""
+    return info["ranges"][ARRAY_NAMES[int(slot)]]
+
+
+def array_count(counts: Dict[str, int], slot: int) -> int:
+    """Count of one payload slot in a counts dict, by slot."""
+    return int(counts[ARRAY_NAMES[int(slot)]])
+
+
+def payload_offsets(counts: Sequence[int]) -> Tuple[Tuple[int, int], ...]:
+    """(payload offset, byte size) of each slot, indexed by slot number.
+
+    The payload is the concatenation of the twelve arrays in table order, so these
+    are the only coordinates a byte level assertion needs.
+    """
+    out: List[Tuple[int, int]] = []
+    cursor = 0
+    for slot in range(12):
+        size = int(counts[slot]) * int(ELEMENT_SIZES[slot])
+        out.append((cursor, size))
+        cursor += size
+    return tuple(out)
+
+
+#: Byte offset of each PackedNode lane inside its record, for byte evidence.
+NODE_FIELD_BYTES = {name: int(NODE_DTYPE.fields[name][1]) for name in NODE_DTYPE.names}
+assert max(NODE_FIELD_BYTES.values()) + 4 == NODE_DTYPE.itemsize
 
 
 class AtreeBuilder(object):
@@ -572,9 +997,11 @@ class AtreeBuilder(object):
         ray_backup: float = 0.0,
         separable: int = 0,
         voxel_opacity: int = 0,
+        faults: Optional[Faults] = None,
     ) -> None:
         if not (0 <= num_tex_coords <= MAX_UVS):
             raise ValueError("num_tex_coords must be in 0..4")
+        self.faults = faults if faults is not None else Faults()
         self.num_tex_coords = int(num_tex_coords)
         self.has_tangents = bool(has_tangents)
         self.has_vertex_colors = bool(has_vertex_colors)
@@ -599,6 +1026,8 @@ class AtreeBuilder(object):
         self.cluster_space: List[str] = []
         # node index -> the chain as pack() wrote it, filled by pack().
         self.written_chains: Dict[int, List[int]] = {}
+        # node index -> chain_evidence() of the written chain, filled by pack().
+        self.chain_records: Dict[int, Dict[str, object]] = {}
         self._next_node_index = 0
 
     # -- table growth ---------------------------------------------------------
@@ -666,8 +1095,20 @@ class AtreeBuilder(object):
             "child0": K_INVALID_INDEX,
             "child1": K_INVALID_INDEX,
             "instance_index": K_INVALID_INDEX,
-            "mesh_cluster_index": K_INVALID_INDEX,
+            NODE_MESH_FIELD: K_INVALID_INDEX,
             "voxel_clusters": [],
+        }
+        # Both NAMING spellings of the mesh lane are accepted so the rename stays one
+        # line in this module: A122 says the field is mesh_representation_index, and a
+        # caller that has not been updated yet still means the same u32.
+        for retired, canonical in (("mesh_cluster_index", "mesh_representation_index"),):
+            if retired in kwargs and canonical not in kwargs:
+                kwargs[canonical] = kwargs.pop(retired)
+            elif retired in kwargs:
+                raise ValueError("add_node takes %s or %s, not both" % (retired, canonical))
+        kwargs = {
+            ({"mesh_representation_index": NODE_MESH_FIELD}.get(key, key)): value
+            for key, value in kwargs.items()
         }
         node.update(kwargs)
         index = len(self.nodes)
@@ -695,7 +1136,7 @@ class AtreeBuilder(object):
         levels: List[int] = []
         for index in users:
             node = self.nodes[index]
-            mesh = int(node["mesh_cluster_index"])
+            mesh = int(node[NODE_MESH_FIELD])
             if mesh != int(K_INVALID_INDEX) and mesh not in meshes:
                 meshes.append(mesh)
             for level in [int(c) for c in node["voxel_clusters"]]:
@@ -718,7 +1159,7 @@ class AtreeBuilder(object):
         """Cluster points expressed in assembly space."""
         mesh = self.mesh_specs[cluster]
         if mesh is not None:
-            users = [n for n in self.nodes if int(n["mesh_cluster_index"]) == int(cluster)]
+            users = [n for n in self.nodes if int(n[NODE_MESH_FIELD]) == int(cluster)]
             points = []
             for node in users:
                 inst = self.instances[int(node["instance_index"])]
@@ -742,6 +1183,29 @@ class AtreeBuilder(object):
 
     def voxel_attribute_stride(self) -> int:
         return 4 + (4 if self.has_tangents else 0) + 4 + 4 * self.num_tex_coords
+
+    def _chain_to_write(
+        self, node_index: int, requested: Sequence[int], honest: Sequence[int]
+    ) -> List[int]:
+        """The chain pack() puts on disk for one node, after any chain knob.
+
+        ``honest`` is order_voxel_chain's fine to coarse answer, computed for every
+        node whether or not a knob is on. A chain of fewer than two entries has no
+        order to get wrong, so a knob leaves it alone: a decreasing ladder needs two
+        entries to decrease between. ``chain_nodes`` scopes the knob to named nodes,
+        which is how one bad ladder sits in an otherwise legal asset.
+        """
+        nodes = self.faults.chain_nodes
+        if nodes is not None and node_index not in nodes:
+            return list(honest)
+        mode = self.faults.chain_order
+        if mode is None or mode == "fine_to_coarse" or len(honest) < 2:
+            return list(honest)
+        if mode == "as_listed":
+            return list(requested)
+        if mode == "reversed":
+            return list(reversed(honest))
+        raise ValueError("unhandled chain_order %r" % (mode,))
 
     def pack(self) -> Dict[str, np.ndarray]:
         arrays = _EmptyArrays()
@@ -927,10 +1391,13 @@ class AtreeBuilder(object):
 
         # Nodes last: their voxel index list needs the final cluster indices.
         # The chain is written fine to coarse whatever the caller listed, which is
-        # the whole of the v4 LOD ordering contract for a node.
+        # the whole of the v4 LOD ordering contract for a node. A chain knob can
+        # override that for the nodes it names, and only for those: the honest order
+        # is computed for every chain, so the manifest can show both side by side.
         voxel_index_list: List[int] = []
         node_rows = []
         chains: Dict[int, List[int]] = {}
+        records: Dict[int, Dict[str, object]] = {}
         for node_index, node in enumerate(self.nodes):
             row = np.zeros(1, dtype=NODE_DTYPE)
             row["bounds_min"][0] = np.asarray(node["bounds_min"], dtype=np.float32)
@@ -942,9 +1409,15 @@ class AtreeBuilder(object):
             row["child0"] = np.uint32(node["child0"])
             row["child1"] = np.uint32(node["child1"])
             row["instance_index"] = np.uint32(node["instance_index"])
-            row["mesh_cluster_index"] = np.uint32(node["mesh_cluster_index"])
-            chain = order_voxel_chain(node["voxel_clusters"], self.voxel_specs)
+            row[NODE_MESH_FIELD] = np.uint32(node[NODE_MESH_FIELD])
+            requested = [int(c) for c in node["voxel_clusters"]]
+            honest = order_voxel_chain(requested, self.voxel_specs)
+            chain = self._chain_to_write(node_index, requested, honest)
             chains[node_index] = chain
+            record = chain_evidence(chain, requested, self.voxel_specs)
+            record["honest_order"] = list(honest)
+            record["node"] = node_index
+            records[node_index] = record
             row["voxel_index_offset"] = np.uint32(len(voxel_index_list))
             row["voxel_index_count"] = np.uint32(len(chain))
             voxel_index_list.extend(chain)
@@ -952,7 +1425,9 @@ class AtreeBuilder(object):
         arrays.nodes = _stack(node_rows, NODE_DTYPE)
         arrays.voxel_cluster_indices = np.asarray(voxel_index_list, dtype=np.uint32)
         self.written_chains = chains
+        self.chain_records = records
         expected["chains"] = chains
+        expected["chain_evidence"] = records
 
         bounds_min, bounds_max, sphere = self._bounds()
         arrays.bounds_min = bounds_min
@@ -1023,37 +1498,43 @@ class AtreeBuilder(object):
 
     def write(self, path: str, compress: bool = False) -> Dict[str, object]:
         arrays = self.pack()
-        counts = (
-            len(arrays["material_blob"]),
-            len(arrays["instances"]),
-            len(arrays["nodes"]),
-            len(arrays["voxel_cluster_indices"]),
-            len(arrays["clusters"]),
-            len(arrays["material_ranges"]),
-            len(arrays["decode_infos"]),
-            len(arrays["mesh_positions"]),
-            len(arrays["mesh_indices"]),
-            len(arrays["mesh_attributes"]),
-            len(arrays["bricks"]),
-            len(arrays["voxel_attributes"]),
-        )
+        counts = tuple(len(arrays[PACK_KEYS[slot]]) for slot in range(12))
         payload_bytes = bytearray()
-        for name, size in zip(ARRAY_NAMES, counts):
-            if name == "material_names":
-                payload_bytes.extend(arrays["material_blob"])
+        for slot in range(12):
+            value = arrays[PACK_KEYS[slot]]
+            if slot == SLOT_MATERIAL_NAMES:
+                payload_bytes.extend(value)
             else:
-                payload_bytes.extend(np.asarray(arrays[name]).tobytes(order="C"))
+                payload_bytes.extend(np.asarray(value).tobytes(order="C"))
         if len(payload_bytes) != sum(c * e for c, e in zip(counts, ELEMENT_SIZES)):
             raise RuntimeError("payload length does not match the array table")
+        offsets = payload_offsets(counts)
 
-        flags = 0
+        faults = self.faults if isinstance(self.faults, Faults) else Faults()
+        clean_flags = FLAG_COMPRESSED if compress else 0
         written_payload = bytes(payload_bytes)
         if compress:
             frame = try_compress(written_payload)
             if frame is None:
                 raise RuntimeError("lz4 is not importable, cannot write a compressed asset")
             written_payload = frame
-            flags = FLAG_COMPRESSED
+
+        # The three byte level knobs fire here and nowhere else: a clean builder
+        # ANDs in nothing, so its file is byte for byte what it was before knobs
+        # existed. Each edit is recorded with the header offset it came from, so the
+        # manifest points at real bytes instead of restating an intention.
+        clean_mask = int(self._voxel_materials_mask())
+        num_materials = len(self.material_names)
+        mask_extra = 0
+        if faults.mask_bits_above_num_materials:
+            if num_materials + faults.mask_bits_above_num_materials > 64:
+                raise ValueError(
+                    "voxel_materials_mask is a u64: %d bits above num_materials=%d does not fit"
+                    % (faults.mask_bits_above_num_materials, num_materials)
+                )
+            mask_extra = ((1 << faults.mask_bits_above_num_materials) - 1) << num_materials
+        mask = clean_mask | mask_extra
+        flags = clean_flags | faults.unknown_flag_bits
 
         header = bytearray(b"\x00" * HEADER_SIZE)
         # Every offset comes from HEADER_FIELDS, the same table read_back unpacks,
@@ -1065,7 +1546,7 @@ class AtreeBuilder(object):
         write_header_field(header, "format_version", FORMAT_VERSION)
         write_header_field(header, "flags", flags)
         write_header_field(header, "payload_size", len(payload_bytes))
-        write_header_field(header, "voxel_materials_mask", self._voxel_materials_mask())
+        write_header_field(header, "voxel_materials_mask", mask)
         write_header_field(header, "num_rays", self.num_rays)
         write_header_field(header, "ray_backup", self.ray_backup)
         write_header_field(header, "separable", self.separable)
@@ -1080,17 +1561,126 @@ class AtreeBuilder(object):
         write_header_field(header, "mesh_bounds_min", *[float(v) for v in arrays["bounds_min"]])
         write_header_field(header, "mesh_bounds_max", *[float(v) for v in arrays["bounds_max"]])
         write_header_field(header, "mesh_sphere", *[float(v) for v in arrays["sphere"]])
-        write_header_field(header, "num_materials", len(self.material_names))
+        write_header_field(header, "num_materials", num_materials)
         write_header_field(header, "counts", *counts)
         if len(header) != HEADER_SIZE:
             raise RuntimeError("header is not %d bytes" % HEADER_SIZE)
 
+        tail = bytes(bytearray(0xA5 for _ in range(faults.tail_bytes)))
         directory = os.path.dirname(os.path.abspath(path))
         if directory:
             os.makedirs(directory, exist_ok=True)
         with open(path, "wb") as handle:
             handle.write(bytes(header))
             handle.write(written_payload)
+            # The container has no field for this: payload_size still counts exactly
+            # the array table, so the reader sees bytes it never asked for.
+            if tail:
+                handle.write(tail)
+
+        byte_edits: List[Dict[str, object]] = []
+        if faults.unknown_flag_bits:
+            byte_edits.append(
+                {
+                    "kind": "unknown_flag_bits",
+                    "field": "flags",
+                    "offset": HEADER_FIELD_OFFSETS["flags"],
+                    "width": struct.calcsize(HEADER_FIELD_FORMATS["flags"]),
+                    "clean_value": clean_flags,
+                    "written_value": flags,
+                    "unknown_bits": faults.unknown_flag_bits,
+                    "hex": bytes(header[HEADER_FIELD_OFFSETS["flags"]:][:4]).hex(),
+                }
+            )
+        if mask_extra:
+            byte_edits.append(
+                {
+                    "kind": "mask_bits_above_num_materials",
+                    "field": "voxel_materials_mask",
+                    "offset": HEADER_FIELD_OFFSETS["voxel_materials_mask"],
+                    "width": struct.calcsize(HEADER_FIELD_FORMATS["voxel_materials_mask"]),
+                    "clean_value": clean_mask,
+                    "written_value": mask,
+                    "extra_bits": [num_materials + i for i in range(faults.mask_bits_above_num_materials)],
+                    "num_materials": num_materials,
+                    "hex": bytes(header[HEADER_FIELD_OFFSETS["voxel_materials_mask"]:][:8]).hex(),
+                }
+            )
+        if tail:
+            byte_edits.append(
+                {
+                    "kind": "tail_bytes",
+                    "field": None,
+                    "offset": HEADER_SIZE + len(written_payload),
+                    "width": len(tail),
+                    "payload_size_field": HEADER_FIELD_OFFSETS["payload_size"],
+                    "declared_payload_size": len(payload_bytes),
+                    "on_disk_payload_size": len(written_payload),
+                    "clean_value": 0,
+                    "written_value": len(tail),
+                    "hex": tail[:16].hex(),
+                }
+            )
+
+        chain_deviations: List[Dict[str, object]] = []
+        nodes_base = offsets[SLOT_NODES][0]
+        chain_base = offsets[SLOT_VOXEL_REPRESENTATION_INDICES][0]
+        for index in range(len(arrays["nodes"])):
+            record = self.chain_records[index]
+            if list(record["written"]) == list(record["honest_order"]):
+                continue
+            row = arrays["nodes"][index]
+            span = int(row["voxel_index_offset"])
+            length = int(row["voxel_index_count"])
+            raw_span = payload_bytes[chain_base + span * 4 : chain_base + span * 4 + length * 4]
+            record_offset = HEADER_SIZE + nodes_base + index * NODE_DTYPE.itemsize
+            chain_offset = chain_base + span * 4
+            chain_deviations.append(
+                {
+                    "kind": "descending_chain" if record["direction"] == "descending" else "chain_order",
+                    "node": index,
+                    "written": list(record["written"]),
+                    "requested": list(record["requested"]),
+                    "honest": list(record["honest_order"]),
+                    "lod_errors": list(record["lod_errors"]),
+                    "direction": record["direction"],
+                    "node_record_offset": record_offset,
+                    "voxel_index_offset_field_offset": record_offset + NODE_FIELD_BYTES["voxel_index_offset"],
+                    "chain_payload_offset": chain_offset,
+                    # Raw payload coordinates when the frame is compressed: the bytes
+                    # below are not at this file offset on disk.
+                    "chain_file_offset": None if compress else HEADER_SIZE + chain_offset,
+                    "chain_word_hex": raw_span.hex(),
+                    "chain_indices": [int(v) for v in np.frombuffer(bytes(raw_span), dtype=np.uint32)],
+                }
+            )
+
+        declared = faults.active()
+        fault_evidence = {
+            "kind": faults.kind,
+            "declared": declared,
+            "expectation": faults.expectation(),
+            "expectation_table": dict(sorted(FAULT_EXPECTATIONS.items())),
+            "honest": not declared,
+            "byte_edits": byte_edits,
+            "chain_deviations": chain_deviations,
+            "compressed": bool(compress),
+            "header_size": HEADER_SIZE,
+            "declared_payload_size": len(payload_bytes),
+            "on_disk_payload_size": len(written_payload),
+            "tail_bytes": len(tail),
+            "file_size": os.path.getsize(path),
+            # Where every array starts in the payload, so a test can point at the
+            # byte it means without recomputing the table.
+            "array_offsets": {
+                array_name(slot): [offsets[slot][0], offsets[slot][1]] for slot in range(12)
+            },
+            "offsets_are": (
+                "raw payload coordinates; the payload is LZ4 framed on disk"
+                if compress
+                else "file coordinates (header + payload)"
+            ),
+        }
 
         manifest = {
             "path": os.path.abspath(path).replace("\\", "/"),
@@ -1101,6 +1691,9 @@ class AtreeBuilder(object):
             "compressed": bool(compress),
             "flags": flags,
             "payload_size": len(payload_bytes),
+            # What the byte and chain knobs did to this file, with offsets. Empty
+            # byte_edits and chain_deviations and honest=True is the honest case.
+            "faults": fault_evidence,
             "num_materials": len(self.material_names),
             "material_names": list(self.material_names),
             "num_tex_coords": self.num_tex_coords,
@@ -1116,7 +1709,9 @@ class AtreeBuilder(object):
             "bounds_min": [float(v) for v in arrays["bounds_min"]],
             "bounds_max": [float(v) for v in arrays["bounds_max"]],
             "lod_sphere": [float(v) for v in arrays["sphere"]],
-            "voxel_materials_mask": int(self._voxel_materials_mask()),
+            # The value in the bytes, which is the clean mask OR the knob's bits.
+            "voxel_materials_mask": int(mask),
+            "voxel_materials_mask_clean": int(clean_mask),
             "bricks": arrays["expected"]["bricks"],
             "attributes": arrays["expected"]["attributes"],
             "decode_infos": arrays["expected"]["uvs"],
@@ -1128,16 +1723,30 @@ class AtreeBuilder(object):
                 {"mesh_cluster": int(g["mesh_cluster"]), "voxel_clusters": [int(c) for c in g["voxel_clusters"]]}
                 for g in self.groups
             ],
-            # The order the bytes carry: fine to coarse, LOD0 first.
+            # The order the bytes carry: fine to coarse, LOD0 first, unless a chain
+            # knob said otherwise (manifest["faults"] says when).
             "node_voxel_chains": [self.written_chains[i] for i in range(len(self.nodes))],
+            # Per node: the written order, the requested order, the errors, the LOD
+            # number each cluster got, and the tie groups with the entry the smallest
+            # LOD number picks. See chain_evidence.
+            "chain_evidence": [self.chain_records[i] for i in range(len(self.nodes))],
+            # The same thing flattened for the cases that only want the ranking:
+            # node index -> {representation index -> LOD number}.
+            "node_lod_numbers": [dict(self.chain_records[i]["lod_numbers"]) for i in range(len(self.nodes))],
             "nodes": [
                 {
                     "index": int(i),
                     "leaf": bool(int(n["child0"]) == int(K_INVALID_INDEX)),
                     "instance_index": int(n["instance_index"]),
-                    "mesh_cluster_index": int(n["mesh_cluster_index"]),
+                    # Both spellings of the mesh lane, so the fixture's published
+                    # vocabulary follows NAMING A122 without stranding a caller that
+                    # reads the retired word. The values are the same integer.
+                    "mesh_cluster_index": int(n[NODE_MESH_FIELD]),
+                    "mesh_representation_index": int(n[NODE_MESH_FIELD]),
                     "voxel_clusters": list(self.written_chains[i]),
                     "voxel_clusters_requested": [int(c) for c in n["voxel_clusters"]],
+                    "lod_errors": list(self.chain_records[i]["lod_errors"]),
+                    "tie_groups": list(self.chain_records[i]["tie_groups"]),
                 }
                 for i, n in enumerate(self.nodes)
             ],
@@ -1358,7 +1967,7 @@ def assets_dir(explicit: Optional[str] = None) -> str:
 # -----------------------------------------------------------------------------
 
 
-def read_back(path: str) -> Dict[str, object]:
+def read_back(path: str, tail_hint: int = 0) -> Dict[str, object]:
     """Parse a container without numpy views of the contract dtypes.
 
     Returns the header, the array table and the payload split by byte range.
@@ -1366,6 +1975,12 @@ def read_back(path: str) -> Dict[str, object]:
     Every header field is read through HEADER_FIELDS, the table the writer packs
     from, so this is a check of the payload and the array table rather than a
     second hand written copy of the offsets.
+
+    Unlike the product reader this one reports bytes after the payload instead of
+    refusing or silently ignoring them, because the fixture has to be able to
+    verify the ``tail_bytes`` knob it just wrote. ``tail_hint`` is the byte count the
+    manifest says the knob added; it is only needed for a compressed container,
+    where the frame length is not derivable from payload_size.
     """
     with open(path, "rb") as handle:
         blob = handle.read()
@@ -1406,20 +2021,50 @@ def read_back(path: str) -> Dict[str, object]:
     expected_payload = sum(c * e for c, e in zip(counts, ELEMENT_SIZES))
     if expected_payload != payload_size:
         raise AssertionError("array table needs %d bytes, header says %d" % (expected_payload, payload_size))
-    raw = blob[HEADER_SIZE:]
+    on_disk = blob[HEADER_SIZE:]
+    trailing = 0
+    tail_window = on_disk
+    if tail_hint:
+        tail_window = on_disk[: len(on_disk) - int(tail_hint)]
     if flags & FLAG_COMPRESSED:
         frame = _import_lz4_frame()
         if frame is None:
             raise AssertionError("lz4 is required to read a compressed container")
-        raw = frame.decompress(raw)
+        try:
+            raw = frame.decompress(tail_window)
+            trailing = int(tail_hint) if tail_hint else 0
+        except Exception:
+            # A frame reader should stop at the end mark; some builds raise on the
+            # bytes after it. Trim from the end until the frame reads cleanly, which
+            # is the tail a knob wrote, counted.
+            raw = None
+            for cut in range(1, min(len(on_disk), 4096) + 1):
+                try:
+                    raw = frame.decompress(on_disk[: len(on_disk) - cut])
+                except Exception:
+                    continue
+                trailing = cut
+                break
+            if raw is None:
+                raise AssertionError(
+                    "payload frame does not decompress, %d bytes after the header" % len(on_disk)
+                )
+    else:
+        if len(on_disk) < payload_size:
+            raise AssertionError(
+                "only %d bytes after the header, header promises %d" % (len(on_disk), payload_size)
+            )
+        # Bytes past payload_size are the tail, not part of the payload.
+        trailing = len(on_disk) - payload_size
+        raw = on_disk[:payload_size]
     if len(raw) != payload_size:
         raise AssertionError("payload is %d bytes, header promises %d" % (len(raw), payload_size))
     ranges: Dict[str, Tuple[int, int]] = {}
     cursor = 0
-    for name, count, size in zip(ARRAY_NAMES, counts, ELEMENT_SIZES):
-        ranges[name] = (cursor, count * size)
-        cursor += count * size
-    names_start, names_length = ranges["material_names"]
+    for slot in range(12):
+        ranges[array_name(slot)] = (cursor, int(counts[slot]) * int(ELEMENT_SIZES[slot]))
+        cursor += int(counts[slot]) * int(ELEMENT_SIZES[slot])
+    names_start, names_length = ranges[array_name(SLOT_MATERIAL_NAMES)]
     return {
         "magic": header[0:4].decode("ascii"),
         "header_size": HEADER_SIZE,
@@ -1447,6 +2092,15 @@ def read_back(path: str) -> Dict[str, object]:
         "counts": dict(zip(ARRAY_NAMES, [int(c) for c in counts])),
         "ranges": ranges,
         "payload": raw,
+        # Byte facts the product reader does not report: bytes the container never
+        # claimed, and the flag bits the format never defined.
+        "file_size": len(blob),
+        "payload_on_disk": len(on_disk) - trailing,
+        "trailing_bytes": trailing,
+        "tail_file_offset": (HEADER_SIZE + len(on_disk) - trailing) if trailing else None,
+        "tail_hex": on_disk[len(on_disk) - trailing :][:16].hex() if trailing else "",
+        "unknown_flag_bits": int(flags) & ~FLAG_COMPRESSED,
+        "header_hex": bytes(header).hex(),
     }
 
 
@@ -1457,8 +2111,16 @@ def verify_written(path: str, manifest: Dict[str, object]) -> Dict[str, object]:
     compare them to the manifest the builder accumulated, so a field that the
     builder filled in but the writer dropped, reordered or sized differently shows
     up as a mismatch instead of a passing test.
+
+    A fault knob does not switch these checks off. The structural checks that are
+    unaffected by a knob (the 52 byte instance record, the array table, the brick
+    bit fields) still have to hold, and the knob's own defect is checked from the
+    other side: it must be present in the bytes, at the offset the manifest gives,
+    and a chain knob must actually have reversed the chain it claims to have.
     """
-    info = read_back(path)
+    faults = manifest.get("faults") or {}
+    declared = dict(faults.get("declared") or {})
+    info = read_back(path, tail_hint=int(declared.get("tail_bytes", 0) or 0))
     problems: List[str] = []
     if info["flags"] != manifest["flags"]:
         problems.append("flags mismatch")
@@ -1484,7 +2146,7 @@ def verify_written(path: str, manifest: Dict[str, object]) -> Dict[str, object]:
         problems.append("voxel_materials_mask mismatch")
     if info["normal_bits"] != NORMAL_BITS or info["uv_bits"] != UV_BITS:
         problems.append("quantization bits are not %d/%d" % (NORMAL_BITS, UV_BITS))
-    if info["ranges"]["voxel_attributes"][1] != info["counts"]["voxel_attributes"]:
+    if info["ranges"][array_name(SLOT_VOXEL_ATTRIBUTES)][1] != info["counts"][array_name(SLOT_VOXEL_ATTRIBUTES)]:
         problems.append("voxel attribute byte count is wrong")
 
     payload = info["payload"]
@@ -1492,10 +2154,12 @@ def verify_written(path: str, manifest: Dict[str, object]) -> Dict[str, object]:
     # Instances: 52 bytes of transform plus max_scale, and nothing else. v3 spent
     # the first four bytes on a part index; a record that still carries one moves
     # every float below, which the comparison catches lane by lane.
-    inst_start, inst_bytes = info["ranges"]["instances"]
-    if inst_bytes != info["counts"]["instances"] * INSTANCE_DTYPE.itemsize:
+    inst_start, inst_bytes = array_range(info, SLOT_INSTANCES)
+    if inst_bytes != array_count(info["counts"], SLOT_INSTANCES) * INSTANCE_DTYPE.itemsize:
         problems.append("instance array is not sized by a 52 byte record")
-    disk_instances = np.frombuffer(payload, dtype=INSTANCE_DTYPE, count=int(info["counts"]["instances"]), offset=inst_start)
+    if INSTANCE_DTYPE.itemsize != 52:
+        problems.append("instance record is %d bytes, the v4 contract says 52" % INSTANCE_DTYPE.itemsize)
+    disk_instances = np.frombuffer(payload, dtype=INSTANCE_DTYPE, count=int(info["counts"][array_name(SLOT_INSTANCES)]), offset=inst_start)
     wanted = manifest["arrays"]["instances"]
     for index in range(len(disk_instances)):
         if index >= len(wanted):
@@ -1509,22 +2173,32 @@ def verify_written(path: str, manifest: Dict[str, object]) -> Dict[str, object]:
     # Nodes and their voxel chains, decoded from the bytes rather than trusted
     # from the builder: the chain must be fine to coarse and it must be the chain
     # the manifest says was written.
-    node_count = int(info["counts"]["nodes"])
+    node_count = int(info["counts"][array_name(SLOT_NODES)])
     disk_nodes = np.frombuffer(
-        payload, dtype=NODE_DTYPE, count=node_count, offset=info["ranges"]["nodes"][0]
+        payload, dtype=NODE_DTYPE, count=node_count, offset=array_range(info, SLOT_NODES)[0]
     )
     disk_clusters = np.frombuffer(
-        payload, dtype=CLUSTER_DTYPE, count=int(info["counts"]["clusters"]), offset=info["ranges"]["clusters"][0]
+        payload, dtype=CLUSTER_DTYPE, count=array_count(info["counts"], SLOT_REPRESENTATIONS),
+        offset=array_range(info, SLOT_REPRESENTATIONS)[0],
     )
     disk_chain = np.frombuffer(
-        payload, dtype=np.uint32, count=int(info["counts"]["voxel_cluster_indices"]),
-        offset=info["ranges"]["voxel_cluster_indices"][0],
+        payload, dtype=np.uint32, count=array_count(info["counts"], SLOT_VOXEL_REPRESENTATION_INDICES),
+        offset=array_range(info, SLOT_VOXEL_REPRESENTATION_INDICES)[0],
     )
     written = manifest.get("node_voxel_chains") or []
+    evidence = manifest.get("chain_evidence") or []
+    chain_knob = declared.get("chain_order")
+    knob_nodes = declared.get("chain_nodes")
+    knob_verified = 0
+    if chain_knob not in (None, "fine_to_coarse") and not knob_nodes:
+        problems.append("chain knob %r is declared for no node at all" % chain_knob)
     for index in range(node_count):
         row = disk_nodes[index]
         offset = int(row["voxel_index_offset"])
         count = int(row["voxel_index_count"])
+        knob_here = chain_knob in ("as_listed", "reversed") and count >= 2 and (
+            knob_nodes in (None, "all") or index in [int(v) for v in (knob_nodes or [])]
+        )
         if offset + count > len(disk_chain):
             problems.append("node %d chain runs past the index array" % index)
             continue
@@ -1543,12 +2217,33 @@ def verify_written(path: str, manifest: Dict[str, object]) -> Dict[str, object]:
                 break
             errors.append(float(disk_clusters[cluster]["lod_error"]))
         if errors and any(b < a for a, b in zip(errors, errors[1:])):
+            descending = True
+        else:
+            descending = False
+        if descending and not knob_here:
             problems.append("node %d voxel chain is not fine to coarse: %s" % (index, errors))
-        mesh = int(row["mesh_cluster_index"])
+        if knob_here:
+            knob_verified += 1
+            # The knob promised a chain that is not the honest order. Check that it
+            # really got written that way, so a layout change that quietly stops the
+            # knob firing fails here instead of producing a legal file a rejection
+            # test then reads as a passing reader.
+            record = evidence[index] if index < len(evidence) else None
+            if record is None:
+                problems.append("node %d has no chain evidence for its order knob" % index)
+            elif list(record["written"]) != chain:
+                problems.append("node %d chain evidence is not the chain on disk" % index)
+            elif list(record["written"]) == list(record["honest_order"]):
+                problems.append("node %d order knob changed nothing" % index)
+            if record is not None and record["direction"] == "descending" and not descending:
+                problems.append("node %d is labelled descending but reads as %s" % (index, errors))
+        mesh = int(row[NODE_MESH_FIELD])
         if mesh != int(K_INVALID_INDEX) and mesh >= len(disk_clusters):
-            problems.append("node %d mesh cluster index %d is out of range" % (index, mesh))
+            problems.append("node %d mesh representation index %d is out of range" % (index, mesh))
         if int(row["instance_index"]) != int(K_INVALID_INDEX) and int(row["instance_index"]) >= len(disk_instances):
             problems.append("node %d instance index %d is out of range" % (index, int(row["instance_index"])))
+    if chain_knob in ("as_listed", "reversed") and knob_verified == 0:
+        problems.append("chain order knob %r fired on no node" % chain_knob)
     brick_start = info["ranges"]["bricks"][0]
     for entry in manifest["bricks"]:
         offset = brick_start + int(entry["brick_offset"]) * BRICK_DTYPE.itemsize
@@ -1588,6 +2283,48 @@ def verify_written(path: str, manifest: Dict[str, object]) -> Dict[str, object]:
                         value = low + q * float(scale[uv_index][comp])
                         if not (low - 1e-5 <= value <= high + 1e-5):
                             problems.append("uv out of range for cluster %d" % entry["cluster"])
+
+    # Fault presence: every declared byte edit has to be in the file at the offset
+    # the manifest claims, and no undeclared one may be. A knob that stopped firing
+    # because the layout moved would otherwise hand a rejection test a legal file and
+    # let it report that the reader accepted a corrupt one.
+    want_tail = int(declared.get("tail_bytes", 0) or 0)
+    if int(info["trailing_bytes"]) != want_tail:
+        problems.append(
+            "file carries %d bytes past payload_size, the manifest declared %d"
+            % (int(info["trailing_bytes"]), want_tail)
+        )
+    if want_tail:
+        edit = [e for e in faults.get("byte_edits") or [] if e["kind"] == "tail_bytes"]
+        if not edit:
+            problems.append("tail_bytes knob has no byte edit evidence")
+        elif int(edit[0]["offset"]) + want_tail != int(info["file_size"]):
+            problems.append(
+                "tail evidence offset %d plus %d bytes is not the file size %d"
+                % (int(edit[0]["offset"]), want_tail, int(info["file_size"]))
+            )
+    want_bits = int(declared.get("unknown_flag_bits", 0) or 0)
+    if int(info["unknown_flag_bits"]) != want_bits:
+        problems.append(
+            "flags carry unknown bits 0x%x, the manifest declared 0x%x"
+            % (int(info["unknown_flag_bits"]), want_bits)
+        )
+    num_materials = int(info["num_materials"])
+    clean_mask = int(manifest.get("voxel_materials_mask_clean", info["voxel_materials_mask"]))
+    extra = int(info["voxel_materials_mask"]) & ~clean_mask & ((1 << 64) - 1)
+    want_mask = int(declared.get("mask_bits_above_num_materials", 0) or 0)
+    if want_mask:
+        expected_extra = ((1 << want_mask) - 1) << num_materials
+        if extra != expected_extra:
+            problems.append(
+                "mask bits above num_materials are 0x%x, expected 0x%x" % (extra, expected_extra)
+            )
+        if extra & ((1 << num_materials) - 1):
+            problems.append("mask knob set a bit at or below num_materials, which is not its lane")
+    elif extra:
+        problems.append("undeclared bits above num_materials in the mask: 0x%x" % extra)
+    if not declared and (info["trailing_bytes"] or info["unknown_flag_bits"]):
+        problems.append("honest manifest but the file has byte faults")
 
     if problems:
         raise AssertionError("; ".join(problems[:6]))
