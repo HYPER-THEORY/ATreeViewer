@@ -781,10 +781,8 @@ figure below and is not reused here.
 4553 hits in 65 files, 1110 of them allowlisted -- are printed for completeness and they
 drift by a few hits each time this document is edited, because the scanner counts
 `docs/NAMING.md` and `tools/_rename.py` as `keep:naming-table` rows of its own table.
-The action figures do not drift: no line in either file is actionable. Every number below
-comes from the same run as the 3443. The action numbers are stable across edits; the hit total
-drifts by a handful between one run and the next, because this document and the scanner
-are two of the files being scanned (the two 0-action rows below).
+The action figures do not drift: no line in either file is actionable. Every number
+below comes from the same run as the 3443.
 
 Columns: **action** = hits needing a change; **lines** = distinct lines that change;
 **ident** = `rename-identifier` + `rename-hidden-identifier` + `rename-dtype-name`;
