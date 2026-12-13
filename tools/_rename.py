@@ -5,9 +5,10 @@ repository and prints one line per hit::
 
     file:line:disposition
 
-It never writes. There is no code path in this file that opens anything for
-writing, no ``--apply`` flag, and no in-place edit: the rename itself is done by
-hand, commit by commit, with this report as the checklist.
+It never rewrites the vocabulary of a scanned file. The only write path is
+``--drop --apply``, which deletes rows from :data:`ALLOWLIST` in this file once
+their sites are gone. The renames themselves are done by hand, commit by commit,
+with this report as the checklist.
 
 Why a tool and not a grep: ``grep 'cluster'`` cannot tell an identifier from a
 JSON key from an English noun, and the three have different owners. A bare word
@@ -30,15 +31,30 @@ Classes reported (``--category`` filters, ``DISPOSITIONS`` below is the truth):
 * ``rename-message``      an error/label/status string -> 2.D
 * ``rewrite-comment`` / ``rewrite-docstring`` / ``rewrite-doc-prose``
 * ``keep:*``              allowlisted: upstream name, english, byte authority,
-                          forensic probe or forensic report, the naming table
+                          forensic probe or forensic report, the naming table, the
+                          executor's own map, or an author ``naming:keep`` marker
+
+Two keep classes were added when the round 3 audit refused to accept a green gate as
+a finished rename, because the scanner had been counting both of them as work left to
+do (see :data:`LEX_ROLE` for the classes they produce):
+
+* ``keep:refusal-table``  an *entry* of a table whose purpose is to recognise a retired
+  spelling and reject it (``RETIRED_WIRE_KEYS`` and friends). Renaming the key does not
+  retire a word, it deletes the refusal. Prose about such a table is not exempt: a
+  comment can describe a code state that no longer exists, which is reviewer1's R2.
+* ``keep:history-mention``  a past-tense sentence that quotes the old spelling to record
+  what it used to report.
 
 Run::
 
     py tools/_rename.py                    # summary + per-file table + couplings
     py tools/_rename.py --all              # every file:line:disposition
     py tools/_rename.py --category rename-json-key
+    py tools/_rename.py --category keep:refusal-table
     py tools/_rename.py --gate             # exit 1 unless every hit is explained
     py tools/_rename.py --allowlist        # each tolerated row: owner, reason, expiry
+    py tools/_rename.py --lexicon          # residue vs retained name vs deferred
+    py tools/_rename.py --refs             # role targets and file:line anchors vs the tree
     py tools/_rename.py --project          # what the gate expects at the next merge
     py tools/_rename.py --drop W-ANNOT-TESTS          # dry run of one row's deletion
     py tools/_rename.py --drop W-ANNOT-TESTS --apply  # remove it from this file
@@ -49,6 +65,29 @@ A ``keep:*`` answer is not self-justifying: it has to be covered by a row of
 unexplained keep exactly as it fails on an action, and it fails on a row that
 tolerates nothing, so a deleted site retires its row instead of quietly widening
 what the tool will accept.
+
+The gate states the three classes separately, because "the word is still there" is not
+one number: *residue* is retired vocabulary the tree still uses and must go, *exempt* is
+a name that has to spell it (a builder symbol, an on-disk field, a refusal key), and
+*deferred* is a site some member owes a decision about, tolerated only until the merge
+named in its row.  The floor of the exempt class is structural, not editorial: a row with
+an expiry cannot claim ``exempt`` and a permanent row cannot claim ``deferred``, a row has
+to name the reviewer1 argument that justifies it, and every keep disposition has to appear
+in :data:`LEX_ROLE`, so :func:`allowlist_selfcheck` fails the run rather than letting the
+allowlist collect unfinished work.
+
+``--refs`` covers the one audit finding that a spelling gate cannot see by construction.
+The round 3 review showed a rename can leave ``:meth:`` targets and attribute reads
+pointing at symbols that no longer exist, and no count of old words notices that, because
+the words are new and correct while the pointer is dead. This mode indexes every
+identifier the live python defines, then reports a cross-reference whose target is absent
+and a ``file.py:NNNN`` anchor past the end of its file. Third party roots are excused (the
+tree cannot index ``rendercanvas``) and record files are excused because
+:data:`REFERENCE_RECORDS` quotes retired history on purpose, and the gate runs the check
+so an orphaned pointer fails the merge. The *value* half of that blind spot is not a text
+question at all: two readers can order the same ladder differently while every name in
+them is correct. ``py tools/_ladder_scan.py --gate`` answers that one by loading an asset
+twice and comparing the rows to the bytes.
 """
 
 from __future__ import annotations
@@ -60,7 +99,7 @@ import re
 import sys
 import tokenize
 from collections import Counter, defaultdict
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 try:  # script execution
     import _scan  # type: ignore
@@ -171,6 +210,47 @@ BUILDER_ATTRIBUTION = re.compile(
 #: the hit sits, and section 9.7 is the index of every marker in the tree.
 ANNOTATION = re.compile(r"naming:keep")
 
+#: ---------------------------------------------------------------------------
+#: The two lexical classes (round 3, task 3 of the gate regrading).
+#:
+#: "part/cluster residue" and "a technical name that legitimately still spells it"
+#: were the same number in the report, which is why a green actionable count could be
+#: published while reviewer1 still found an unretired word. These patterns split them.
+#:
+#: A *refusal table* is data whose job is to recognise a retired spelling and reject
+#: it: the assignment name says so (``RETIRED_WIRE_KEYS``), and the retired word is a
+#: key. Renaming such a key deletes the refusal -- the CLI would stop answering
+#: "cluster is retired" and start answering "unknown key". It is exempt, but it is
+#: exempt for a stated reason, so it gets its own disposition and its own row instead
+#: of being folded into "keep" silently.
+REFUSAL_TARGET = re.compile(
+    r"\b(?:RETIRED|REFUSED|REJECTED|DENIED|QUARANTINED|LEGACY)[A-Z0-9_]*\b")
+
+#: A sentence that refuses the spelling it quotes. Narrow on purpose: it needs both a
+#: refusal verb and the run inside quotes or backticks on the same line, so ordinary
+#: residue prose ("the cluster groups the bricks") stays actionable.
+REFUSAL_VERB = re.compile(
+    r"\b(?:refus\w*|reject\w*|deprecat\w+|decommission\w+|no longer\s+"
+    r"(?:accepted|valid|read|supported|written))\b"
+    # The CJK verb "to refuse" for Chinese refusal sentences, written as an escape so
+    # this file keeps passing tools/check_ascii.py -- the same gate that has to prove no
+    # retired spelling was smuggled into the tree as an untranslatable comment.
+    r"|\u62D2",
+    re.I,
+)
+
+#: A line that reports the word as something the tree *used* to spell. Recording the
+#: history of a name once is evidence, not live vocabulary. Also narrow: a past-tense
+#: copula or an explicit renaming adverb has to sit next to the run.
+HISTORY_MENTION = re.compile(
+    r"\b(?:was|were|formerly|previously|originally|once)\b"
+    # CJK "former name", "old name", "once named", "previously spelled as", escaped for
+    # the ASCII gate reason given above.
+    r"|\u539F\u540D|\u65E7\u540D|\u66FE\u540D|\u6B64\u524D\u62FC\u4F5C",
+    re.I,
+)
+
+#: ---------------------------------------------------------------------------
 #: A local named ``parts`` almost always holds fragments of one text line. The
 #: retired P3 grouping token is the one that is built from domain rows, so the
 #: domain words have to appear near it. Without this guard the scanner reports
@@ -216,7 +296,7 @@ REVIEW_PREFIXES = ("docs/review/",)
 
 #: Throwaway forensic probes. They read a retired layout on purpose.
 PROBE_PREFIXES = ("tools/_nv", "tools/_scan", "tools/_order_scan", "tools/_v4survey",
-                  "tools/_mip_scan")
+                  "tools/_mip_scan", "tools/_ladder_scan")
 
 #: The executor this round wrote: its mapping table is the rename, so a hit inside
 #: it is the tool's own data, not vocabulary that survived (NAMING.md section 7).
@@ -253,6 +333,17 @@ KIND_SELF = "keep:naming-table"
 #: that exercises the refused token), and NAMING.md 9.7 lists what each marker is.
 KIND_EXECUTOR = "keep:executor-map"
 KIND_ANNOTATED = "keep:annotated"
+#: A refusal table. The retired word is the *subject* of the sentence that refuses
+#: it, so renaming the key rewrites the refusal into a rename request. Round 3
+#: added this disposition because the gate was counting these keys as work left to
+#: do, which made the actionable count a measure of the table's completeness
+#: rather than of the vocabulary's retirement.
+KIND_REFUSAL = "keep:refusal-table"
+#: A sentence in prose that reports the old spelling as a thing the tree used to write
+#: ("``part`` was the builder noun"), which records history instead of using the
+#: vocabulary. Same shape test as the refusal claim: the run has to be quoted and the
+#: line has to be past-tense, so residue prose stays actionable.
+KIND_HISTORY = "keep:history-mention"
 
 DISPOSITIONS = (
     KIND_IDENTIFIER,
@@ -276,6 +367,8 @@ DISPOSITIONS = (
     KIND_SELF,
     KIND_EXECUTOR,
     KIND_ANNOTATED,
+    KIND_REFUSAL,
+    KIND_HISTORY,
 )
 
 #: which classes an action pass must touch at all
@@ -295,6 +388,94 @@ ACTION_KINDS = frozenset(
         KIND_DOC_PROSE,
     ]
 )
+
+# ---------------------------------------------------------------------------
+# the enclosing statement, which is what makes a table readable as a table
+
+
+def line_indent(raw):
+    # type: (str) -> int
+    return len(raw) - len(raw.lstrip())
+
+
+#: The first line of a statement: a name, optionally annotated, being assigned.
+_ASSIGN_HEAD = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\s*:[^=]+)?\s*=")
+
+
+def block_of(lines, lineno, path=""):
+    # type: (Sequence[str], int, str) -> str
+    """The assignment a line sits inside, or the empty string.
+
+    This is what lets a table be read as a table. The disposition of a quoted
+    ``"cluster"`` depends entirely on whether it is a key of the refusal table or a key
+    the CLI still emits, and a refusal table is identifiable by the name on its
+    assignment line, which is the first line at a shallower indentation above the hit.
+
+    A comment block written directly above an assignment is that assignment's own
+    documentation (all three refusal tables are introduced that way), so a comment hit
+    also reads the statement its block introduces. Both walks stop at a blank line, at a
+    statement that is not an assignment, and after 80 lines, so a hit never inherits a
+    table it merely happens to sit near.
+    """
+    index = lineno - 1
+    if index < 0 or index >= len(lines):
+        return ""
+    hit = lines[index]
+    stripped = hit.strip()
+    if _ASSIGN_HEAD.match(stripped):
+        return stripped
+    depth = line_indent(hit)
+    if stripped.startswith("#"):
+        # ``#:`` attribute docs sit above the name they document, with no blank line
+        # between, so the statement is found by walking down out of the comment run.
+        walk = index + 1
+        while walk < min(len(lines), index + 81):
+            head = lines[walk].strip()
+            if not head.startswith("#") or line_indent(lines[walk]) != depth:
+                break
+            walk += 1
+        if walk < len(lines) and _ASSIGN_HEAD.match(lines[walk].strip()):
+            return lines[walk].strip()
+        return ""
+    for walk in range(index - 1, max(-1, index - 81), -1):
+        raw = lines[walk]
+        if not raw.strip():
+            return ""
+        indent = line_indent(raw)
+        if indent >= depth:
+            continue
+        head = raw.strip()
+        return head if _ASSIGN_HEAD.match(head) else ""
+    return ""
+
+
+def block_name(block):
+    # type: (str) -> str
+    """The assigned name of a block, without its annotation or its value.
+
+    ``RETIRED_WIRE_KEYS: Dict[str, Optional[str]] = {`` reports ``RETIRED_WIRE_KEYS``,
+    so a note cites the table a reader would grep for instead of its type spelling.
+    """
+    head = block.split("=", 1)[0]
+    return head.split(":", 1)[0].strip()
+
+
+def quoted_run(text, run):
+    # type: (str, str) -> bool
+    """True when the line names the run as a spelling rather than using it.
+
+    Quotes, backticks or angle brackets around the exact run. Both the refusal and the
+    history classes need this: a sentence that refuses ``cluster`` and a sentence that
+    mentions the old ``cluster`` column are records about the word, while "the cluster
+    groups the bricks" is the retired vocabulary still in service.
+    """
+    for left, right in (('"', '"'), ("'", "'"), ("<", ">"),
+                        (BACKTICK, BACKTICK), (BACKTICK * 2, BACKTICK * 2),
+                        (BACKTICK * 3, BACKTICK * 3)):
+        if left + run + right in text:
+            return True
+    return False
+
 
 # ---------------------------------------------------------------------------
 # token level helpers
@@ -383,6 +564,7 @@ def classify(
     doc_block,     # type: bool
     code_span,     # type: bool
     near=None,     # type: Optional[str]
+    block=None,    # type: Optional[str]
 ):
     # type: (...) -> Tuple[str, str]
     """Return (kind, note) for one retired-noun run.
@@ -391,7 +573,9 @@ def classify(
     patterns need to stay anchored. ``near`` is optionally the same line plus its
     two neighbours, for the checks that are about the variable rather than the
     statement: a ``parts`` list built three lines up, or a ``SPACE_PART`` whose
-    alias sits on the following line.
+    alias sits on the following line. ``block`` is the enclosing assignment, which
+    is the only way to tell a refusal table from a live table: both spell the word
+    as a key, and only one of them is allowed to.
     """
     lower = run.lower()
 
@@ -413,6 +597,20 @@ def classify(
         return KIND_ENGLISH, "not a domain term"
     if run.lower() in BUILDER_SNAKE and _quoted_builder(context, run):
         return KIND_BYTE, "backticked builder field, FORMAT.md is the authority (Q2)"
+    if block and REFUSAL_TARGET.search(block) and in_string and not doc_block:
+        # The run is an entry of a table whose own name says it holds retired spellings.
+        # Renaming it does not retire a word, it removes the refusal, so the CLI stops
+        # answering "cluster is retired" and starts answering "unknown key". Only the
+        # entries are exempt: the comment above the table is a claim about the code, and
+        # a claim can be stale -- reviewer1's R2 is exactly that. Prose falls through to
+        # the quoted-name class, whose row expires.
+        return KIND_REFUSAL, "entry of the refusal table %s" % block_name(block)
+    if (in_comment or in_string or doc_block or path.endswith(".md")) \
+            and quoted_run(context, run) and REFUSAL_VERB.search(context):
+        return KIND_REFUSAL, "sentence that refuses the spelling it quotes"
+    if (in_comment or doc_block or path.endswith(".md")) \
+            and quoted_run(context, run) and HISTORY_MENTION.search(context):
+        return KIND_HISTORY, "past tense mention of the old spelling, quoted"
     if _quoted_builder(context, run) and (in_comment or in_string or doc_block):
         # Gate G5 (NAMING.md 9.6): a backticked name in prose quotes an identifier, it
         # does not use the retired vocabulary. Rewriting the quote would invent a symbol
@@ -718,7 +916,8 @@ def scan_python(path, text):
             near = "\n".join(lines[max(0, index - 3):index + 4])
             # An identifier's meaning is in the statements around it, not on its
             # own line: which table it is declared in, what it is joined with.
-            kind, note = classify(path, tok.string, near, False, False, False, False, near)
+            kind, note = classify(path, tok.string, near, False, False, False, False,
+                                  near, block_of(lines, tok.start[0]))
             hits.append(Hit(path, tok.start[0], tok.string, kind, note))
         elif tok.type in (tokenize.STRING, tokenize.FSTRING_MIDDLE, tokenize.FSTRING_START):
             raw = tok.string
@@ -733,7 +932,8 @@ def scan_python(path, text):
                 where = line_at(starts, base + offset, tok.start[0])
                 if where != tok.start[0]:
                     context = _context_of(lines, where)
-                kind, note = classify(path, run, context, True, False, doc_block, False)
+                kind, note = classify(path, run, context, True, False, doc_block, False,
+                                      None, block_of(lines, where))
                 hits.append(Hit(path, where, run, kind, note))
         elif tok.type == tokenize.COMMENT:
             context = tok.string
@@ -742,7 +942,8 @@ def scan_python(path, text):
                 if term_of(run) is None and not is_upstream(run):
                     continue
                 where = line_at(starts, base + offset, tok.start[0])
-                kind, note = classify(path, run, context, False, True, False, False)
+                kind, note = classify(path, run, context, False, True, False, False,
+                                      None, block_of(lines, where))
                 hits.append(Hit(path, where, run, kind, note))
     return _drop_duplicates(_apply_keep_blocks(hits, lines)), None
 
@@ -819,7 +1020,8 @@ def scan_text(path, text):
     """Line scan for markdown, WGSL and configuration files."""
     hits = []  # type: List[Hit]
     inside_fence = False
-    marked = _keep_lines(text.splitlines())
+    source = text.splitlines()
+    marked = _keep_lines(source)
     for number, line in enumerate(text.splitlines(), 1):
         stripped = line.strip()
         if stripped.startswith("```"):
@@ -835,7 +1037,8 @@ def scan_text(path, text):
                 hits.append(Hit(path, number, run, KIND_ANNOTATED,
                                 "inside a naming:keep block (NAMING.md 9.7)"))
                 continue
-            kind, note = classify(path, run, line, False, in_comment, False, code_span)
+            kind, note = classify(path, run, line, False, in_comment, False, code_span,
+                                  None, block_of(source, number))
             hits.append(Hit(path, number, run, kind, note))
     return _drop_duplicates(hits)
 
@@ -1128,6 +1331,43 @@ ALLOWLIST = (
         None,
     ),
     # <<< allow W-BYTE-TESTS
+    # >>> allow W-REFUSAL-CORE
+    (
+        "W-REFUSAL-CORE",
+        ("atreeviewer/",),
+        KIND_REFUSAL,
+        "dev3",
+        "the refusal tables (protocol.RETIRED_WIRE_KEYS, RETIRED_COMMAND_WORDS, "
+        "ui.facade.RETIRED_ROW_KEYS/RETIRED_ROW_VALUES, ui.dock_manager."
+        "RETIRED_STORE_TOKENS) are data whose job is to recognise a retired spelling "
+        "and reject it. Renaming a key does not retire a word, it deletes the refusal: "
+        "the CLI would answer 'unknown key' instead of 'that name is retired'. "
+        "The gate counted all 35 of these as unfinished renames until round 3",
+        None,
+    ),
+    # <<< allow W-REFUSAL-CORE
+    # >>> allow W-REFUSAL-TESTS
+    (
+        "W-REFUSAL-TESTS",
+        ("tests/",),
+        KIND_REFUSAL,
+        "dev5",
+        "fixtures/synth_atree.py RETIRED_SPACE_TOKENS: the spellings the synthetic "
+        "builder asserts it refuses to write. Deleting the entry deletes the assertion",
+        None,
+    ),
+    # <<< allow W-REFUSAL-TESTS
+    # >>> allow W-HISTORY-DOCS
+    (
+        "W-HISTORY-DOCS",
+        ("docs/",),
+        KIND_HISTORY,
+        "dev8",
+        "a document that records what a retired name used to report (FORMAT.md on "
+        "part_of_mesh_cluster). Rewriting it would rewrite the measurement it cites",
+        None,
+    ),
+    # <<< allow W-HISTORY-DOCS
     # >>> allow W-PROBE
     (
         "W-PROBE",
@@ -1253,10 +1493,374 @@ ALLOWLIST = (
         "next merge: dev5's test-side old-name pins",
     ),
     # <<< allow W-ANNOT-TESTS
+    # >>> allow W-NAMING-PRODUCT
+    (
+        "W-NAMING-PRODUCT",
+        ("atreeviewer/cli/protocol.py", "atreeviewer/ui/facade.py"),
+        KIND_SELF,
+        "dev3",
+        "the comment blocks above the two refusal tables: they quote the retired "
+        "identifiers to say which ones the table holds and which ones it deliberately "
+        "does not (protocol.py 165-173, facade.py 638-653). Only the entries of a "
+        "refusal table are permanently unrenamable; the prose about them is a claim "
+        "about the code and reviewer1's R2 says one of the two blocks is stale, so "
+        "this row expires and dev3 re-reads both before the next merge",
+        "next merge: dev3 verifies the two refusal-table comments",
+    ),
+    # <<< allow W-NAMING-PRODUCT
+    # >>> allow W-HISTORY-CORE
+    (
+        "W-HISTORY-CORE",
+        ("atreeviewer/cli/protocol.py",),
+        KIND_HISTORY,
+        "dev3",
+        "one past-tense sentence in the same refusal-table comment: ``part_index`` and "
+        "``mesh_cluster_index`` were dtype reads so they were never wire keys, and "
+        "``node_mesh_cluster`` was an accessor. Historical claims about deleted names; "
+        "renaming them would invent symbols the tree does not have. Same expiry as the "
+        "row above, because it is the same paragraph",
+        "next merge: dev3 verifies the two refusal-table comments",
+    ),
+    # <<< allow W-HISTORY-CORE
+    # >>> allow W-ANNOT-REVIEW
+    (
+        "W-ANNOT-REVIEW",
+        ("docs/review/",),
+        KIND_ANNOTATED,
+        "dev8",
+        "naming:keep blocks in the review tree: w2_checklist.md quotes the old spelling "
+        "because it is measuring how much of it was left, w3_gate.md cites the "
+        "pre-rename gate line. Recorded, not renamed -- but recorded only until the "
+        "audit passes, which is why this row expires instead of being permanent",
+        "next merge: dev8 rewrites w2_checklist.md and w3_gate.md",
+    ),
+    # <<< allow W-ANNOT-REVIEW
 )
 
 #: Every disposition the scanner may answer with that is not an action.
 KEEP_KINDS = frozenset(kind for kind in DISPOSITIONS if kind not in ACTION_KINDS)
+
+# ---------------------------------------------------------------------------
+# the two lexical classes, and the third one the first two hide
+#
+# Round 3's audit could call the rename unfinished while every number I published
+# said otherwise, because "the word is still there" and "the word is still there on
+# purpose" were the same column. This maps each disposition onto the distinction, so
+# the gate states a domain-vocabulary residue count instead of a hit count.
+LEX_RESIDUE = "residue"
+LEX_EXEMPT = "exempt"
+#: Neither retired vocabulary nor a permanently legitimate name: a site some member
+#: owes a decision about, tolerated only until the merge named in its row. Splitting
+#: this out is what stops the allowlist from working as an unbounded bin.
+LEX_DEFERRED = "deferred"
+
+#: disposition -> (class, subkind).  Complete by construction: ``allowlist_selfcheck``
+#: refuses a disposition that is missing here, so a new keep class cannot report zero.
+LEX_ROLE = {
+    KIND_IDENTIFIER: (LEX_RESIDUE, "identifier"),
+    KIND_HIDDEN: (LEX_RESIDUE, "identifier-read-by-name"),
+    KIND_DTYPE: (LEX_RESIDUE, "dtype-field"),
+    KIND_JSON_KEY: (LEX_RESIDUE, "outward-key"),
+    KIND_ARCHIVE_KEY: (LEX_RESIDUE, "archive-key"),
+    KIND_SPACE_VALUE: (LEX_RESIDUE, "space-value"),
+    KIND_DELETE: (LEX_RESIDUE, "retired-symbol"),
+    KIND_COMPAT: (LEX_RESIDUE, "compat-reader"),
+    KIND_MESSAGE: (LEX_RESIDUE, "user-visible-text"),
+    KIND_COMMENT: (LEX_RESIDUE, "prose-comment"),
+    KIND_DOCSTRING: (LEX_RESIDUE, "prose-docstring"),
+    KIND_DOC_PROSE: (LEX_RESIDUE, "prose-document"),
+    KIND_UPSTREAM: (LEX_EXEMPT, "upstream-symbol"),
+    KIND_ENGLISH: (LEX_EXEMPT, "english-idiom"),
+    KIND_BYTE: (LEX_EXEMPT, "byte-authority"),
+    KIND_PROBE: (LEX_EXEMPT, "forensic-probe"),
+    KIND_FORENSIC: (LEX_EXEMPT, "recorded-mention"),
+    KIND_REVIEW: (LEX_EXEMPT, "recorded-mention"),
+    KIND_SELF: (LEX_EXEMPT, "recorded-mention"),
+    KIND_EXECUTOR: (LEX_EXEMPT, "naming-table"),
+    KIND_ANNOTATED: (LEX_EXEMPT, "author-marked"),
+    KIND_REFUSAL: (LEX_EXEMPT, "refusal-table"),
+    KIND_HISTORY: (LEX_EXEMPT, "history-mention"),
+}
+
+#: allowlist rule -> (class, reviewer1 citation).  The class is what the row claims the
+#: site is; the citation is the audit finding that the row stands on, or ``none`` when
+#: the row is about a spelling class the audit never had to reach.  Every row needs an
+#: entry, and an expiring row may not claim ``exempt``: a third-party name does not come
+#: with a deadline, and a deadline means somebody owes work, which is ``deferred``.
+ROW_CLASS = {
+    "W-BUILDER": (LEX_EXEMPT, "none: builder spelling, NAMING W2/W4"),
+    "W-ENGLISH-CORE": (LEX_EXEMPT, "none: not a domain term (P4)"),
+    "W-ENGLISH-TESTS": (LEX_EXEMPT, "none: not a domain term (P4)"),
+    "W-ENGLISH-DOCS": (LEX_EXEMPT, "none: not a domain term (P4)"),
+    "W-ENGLISH-TOOLS": (LEX_EXEMPT, "none: not a domain term (P4)"),
+    "W-BYTE-DOCS": (LEX_EXEMPT, "none: on-disk name (Q2)"),
+    "W-BYTE-CORE": (LEX_EXEMPT, "none: on-disk name (Q2)"),
+    "W-BYTE-TESTS": (LEX_EXEMPT, "none: on-disk name (Q2)"),
+    "W-REFUSAL-CORE": (LEX_EXEMPT, "gate defect, not audit A-G: 21+14+15 refusal keys"),
+    "W-REFUSAL-TESTS": (LEX_EXEMPT, "gate defect, not audit A-G: fixture refusal list"),
+    "W-HISTORY-DOCS": (LEX_EXEMPT, "none: past tense record of a deleted name"),
+    "W-PROBE": (LEX_EXEMPT, "R3/R7: the probes are retired-layout readers"),
+    "W-FORENSIC": (LEX_EXEMPT, "none: wave 1 measurement records"),
+    "W-REVIEW": (LEX_EXEMPT, "R7: w3_gate.md cites the pre-rename line"),
+    "W-NAMING-DOC": (LEX_EXEMPT, "none: the rename contract itself (W7)"),
+    "W-NAMING-EXEC": (LEX_EXEMPT, "none: this scanner names what it hunts"),
+    "W-NAMING-CONTRACT": (LEX_EXEMPT, "C: contract wording that quotes both names"),
+    "W-NAMING-TESTS": (LEX_DEFERRED, "B/E: stale test seams, dev5 deletes them"),
+    "W-NAMING-PRODUCT": (LEX_DEFERRED, "R2: one of the two blocks is stale, dev3"),
+    "W-HISTORY-CORE": (LEX_DEFERRED, "R2: same paragraph as W-NAMING-PRODUCT, dev3"),
+    "W-EXECUTOR": (LEX_EXEMPT, "none: the rewriter's own map"),
+    "W-ANNOT-SELF": (LEX_EXEMPT, "none: marker grammar in NAMING.md"),
+    "W-ANNOT-DOCS": (LEX_EXEMPT, "C: author-witnessed regions in the contract"),
+    "W-ANNOT-TESTS": (LEX_DEFERRED, "B/E: pinned with the test seam, dev5"),
+    "W-ANNOT-REVIEW": (LEX_DEFERRED, "R7: review prose that still quotes the old name"),
+}
+
+
+def lexical_counts(hits):
+    # type: (Sequence[Hit]) -> Tuple[Dict[str, int], Dict[str, int], Dict[str, int]]
+    """``(by_class, by_subkind, by_file)`` for the residue / exempt / deferred split.
+
+    A kept hit is classified by the row that owns it, not by its disposition: the same
+    ``keep:annotated`` marker is a permanent third-party quote in one file and an
+    unfinished deletion note in another. That is only visible once ownership is settled,
+    which is what ``explain`` does.
+    """
+    counts, unexplained, _overlaps = explain(hits)
+    owner = {}  # type: Dict[str, str]
+    for row in ALLOWLIST:
+        owner[row[0]] = row
+    by_class = {LEX_RESIDUE: 0, LEX_EXEMPT: 0, LEX_DEFERRED: 0}
+    by_subkind = {}  # type: Dict[str, int]
+    by_file = {}  # type: Dict[str, int]
+    for hit in hits:
+        path = normalise(hit.path)
+        if hit.kind in ACTION_KINDS:
+            name, sub = LEX_RESIDUE, LEX_ROLE[hit.kind][1]
+            by_file[path] = by_file.get(path, 0) + 1
+        else:
+            rule = None
+            for row in ALLOWLIST:
+                if row[2] == hit.kind and _allow_scoped(row[1], path):
+                    rule = row[0]
+                    break
+            name, _reason = ROW_CLASS.get(rule, (LEX_DEFERRED, "no row")) if rule \
+                else (LEX_DEFERRED, "no row")
+            if rule is None:
+                sub = "unexplained"
+            else:
+                sub = LEX_ROLE[hit.kind][1]
+        by_class[name] = by_class.get(name, 0) + 1
+        key = "%s:%s" % (name, sub)
+        by_subkind[key] = by_subkind.get(key, 0) + 1
+    return by_class, by_subkind, by_file
+
+
+def lexicon_lines(hits):
+    # type: (Sequence[Hit]) -> List[str]
+    """The residue report: what is left to retire, and what was never vocabulary."""
+    by_class, by_subkind, by_file = lexical_counts(hits)
+    counts, unexplained, _overlaps = explain(hits)
+    out = [
+        "=" * 74,
+        "lexical classes: domain residue versus a retained technical name",
+        "=" * 74,
+        "  %-10s %5d  retired vocabulary the tree still uses" % (LEX_RESIDUE, by_class[LEX_RESIDUE]),
+        "  %-10s %5d  a name that has to spell it (builder, bytes, refusal tables, records)"
+        % (LEX_EXEMPT, by_class[LEX_EXEMPT]),
+        "  %-10s %5d  tolerated only until a named merge decides" % (LEX_DEFERRED, by_class[LEX_DEFERRED]),
+        "",
+        "subkinds",
+    ]
+    for key in sorted(by_subkind, key=lambda item: (-by_subkind[item], item)):
+        out.append("  %-34s %5d" % (key, by_subkind[key]))
+    out.append("")
+    out.append("residue by file, the dispatch list")
+    for path in sorted(by_file, key=lambda item: (-by_file[item], item)):
+        out.append("  %-52s %4d" % (path, by_file[path]))
+    if not by_file:
+        out.append("  none: no domain residue anywhere in the tree")
+    out.append("")
+    out.append("deferred sites, each with the row and expiry that holds it")
+    for (rule, scopes, kind, owner, reason, expires) in ALLOWLIST:
+        if ROW_CLASS.get(rule, (None,))[0] != LEX_DEFERRED:
+            continue
+        out.append("  %-16s %4d  owner %-10s expires %s"
+                   % (rule, counts.get(rule, 0), owner, expires))
+    if unexplained:
+        out.append("")
+        out.append("unexplained keeps, which are neither class until a row claims them")
+        files = {}  # type: Dict[str, int]
+        for hit in unexplained:
+            key = "%s %s" % (normalise(hit.path), hit.kind)
+            files[key] = files.get(key, 0) + 1
+        for key in sorted(files, key=lambda item: (-files[item], item)):
+            out.append("  %-66s %4d" % (key, files[key]))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# dead cross-references (reviewer1 blind spot two: the gate reads text, not types)
+#
+#: A spelling gate cannot see R1 or R3, because ``row["representation_index"]`` and
+#: ``row["cluster"]`` are equally prose to it: what broke was the *type* of the value, not
+#: the word. The cheap part of that gap is closable without a type checker. A rename that
+#: deletes a symbol leaves its documentation behind, and documentation is read as
+#: authority, so every cross-reference in the tree is checked against the identifiers the
+#: live python actually defines, and every ``file.py:NNNN`` anchor against the length of
+#: the file it cites. Records that quote retired history stay out of this judgement: see
+#: :data:`REFERENCE_RECORDS`.
+REF_ROLE = re.compile(r":(?:meth|attr|func|class|exc|obj|data|mod):`~?([^`]+)`")
+
+#: Used only to learn which dotted roots are third party, so their symbols are not judged
+#: against an index that was never going to contain them. The shapes are those of real
+#: statements, because docstrings wrap mid-sentence and a line beginning "import with no
+#: Qt present" is prose, not an import: a name counted as a package would silently excuse
+#: the very targets this check exists to find.
+REF_IMPORT = re.compile(
+    r"^\s*import\s+([A-Za-z_][A-Za-z0-9_.]*)\s*(?:as\s+[A-Za-z_]\w*)?\s*(?:,|$)"
+    r"|^\s*from\s+([A-Za-z_][A-Za-z0-9_.]*)\s+import\s+(?:\(|[A-Za-z_*])",
+    re.M,
+)
+
+#: ``container.py:1078`` and ``facade.py`:640`` both occur in this tree: an optional
+#: backtick sits between the path and the separator, and both spellings have to be caught.
+REF_ANCHOR = re.compile(
+    r"\b([A-Za-z0-9_][A-Za-z0-9_./-]*\.(?:py|md|json|wgsl|txt))`?\s*(?:line\s+|l\.?\s*)?[:#]\s*(\d+)")
+
+#: Files that quote retired names and old line numbers on purpose. A dead reference here
+#: would be a historical record being corrected, which is not what this check is for.
+REFERENCE_RECORDS = tuple(REVIEW_PREFIXES) + tuple(FORENSIC_REPORTS) + ("docs/NAMING.md",)
+
+#: Only these directories define the names a live cross-reference may point at.
+DEFINING_PREFIXES = ("atreeviewer/", "tests/", "tools/")
+
+
+def name_tokens(text):
+    # type: (str) -> set
+    """Every bare identifier a python file spells outside of strings."""
+    names = set()
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(text).readline):
+            if token.type == tokenize.NAME:
+                names.add(token.string)
+    except Exception:
+        # A file that does not tokenise is still part of the tree. Falling back to a word
+        # scan keeps the definition index from being quietly smaller than the code, which
+        # would turn every reference into a dead one.
+        names.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text))
+    return names
+
+
+def role_target(text):
+    # type: (str) -> str
+    """The identifier a ``:meth:`` style target ends in, or an empty string."""
+    target = text.split("<")[-1].strip()          # ``display text <real.target>``
+    if target.split():
+        target = target.split()[-1]
+    target = target.strip("`~").rstrip("()")
+    if "(" in target:                             # ``foo(bar)`` -> ``foo``
+        target = target.split("(")[0]
+    last = target.rsplit(".", 1)[-1].strip("[]<>")
+    return last if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", last) else ""
+
+
+def reference_report(root):
+    # type: (str) -> Tuple[List[str], List[str]]
+    """Dead role targets and anchors past the end of the file they cite.
+
+    Returns ``(lines, failures)``. ``failures`` holds only sites in files the check could
+    actually judge, so the report can state what it skipped without letting a record's
+    quoted history fail a merge. Target granularity is the final identifier: the check
+    proves the name exists somewhere in the live tree, which is what a deleted symbol
+    breaks, and it does not claim class scoped precision.
+    """
+    defined = set()
+    line_counts = {}  # type: Dict[str, int]
+    by_name = {}  # type: Dict[str, List[str]]
+    imported = set()  # type: set
+    for rel, text in iter_files(root):
+        if not rel.endswith(".py"):
+            continue
+        line_counts[rel] = len(text.splitlines())
+        by_name.setdefault(rel.rsplit("/", 1)[-1], []).append(rel)
+        if rel.startswith(DEFINING_PREFIXES):
+            defined.update(name_tokens(text))
+            # A module's own name is not spelled inside itself, so ``:mod:`tools.v4_layout```
+            # would read as dead without these: the file stem and every component of the
+            # dotted path are part of what the tree defines.
+            defined.update(part for part in rel[:-3].split("/") if part)
+            for match in REF_IMPORT.finditer(text):
+                imported.add((match.group(1) or match.group(2)).split(".")[0])
+    # A root is local if the tree has a directory, a top level module or any module of
+    # that name, because this project imports sibling files through a sys.path insert.
+    local_roots = {rel.split("/", 1)[0] for rel in line_counts} | {
+        rel[:-3].rsplit("/", 1)[-1] for rel in line_counts}
+    external_roots = {name for name in imported if name not in local_roots}
+
+    dead = []  # type: List[str]
+    anchors = []  # type: List[str]
+    skipped = 0
+    external = 0
+    seen_roles = 0
+    judged = 0
+    for rel, text in iter_files(root):
+        if not rel.endswith((".py", ".md")):
+            continue
+        if rel.startswith(REFERENCE_RECORDS):
+            skipped += 1
+            continue
+        judged += 1
+        for number, line in enumerate(text.splitlines(), 1):
+            for match in REF_ROLE.finditer(line):
+                seen_roles += 1
+                target = role_target(match.group(1))
+                root_name = match.group(1).lstrip("~").split(".")[0]
+                if root_name in external_roots:
+                    # Third party API names are not in this tree, so the index cannot say
+                    # whether they exist; judging them would report a finding that no
+                    # member can act on.
+                    external += 1
+                    continue
+                if target and len(target) > 3 and target not in defined:
+                    dead.append("%s:%d target %r ends in %s, which no live file defines"
+                                % (rel, number, match.group(1), target))
+            for match in REF_ANCHOR.finditer(line):
+                path = match.group(1).lstrip("./")
+                wanted = int(match.group(2))
+                candidates = [path] if path in line_counts else by_name.get(
+                    path.rsplit("/", 1)[-1], [])
+                if not candidates:
+                    continue
+                total = max(line_counts[c] for c in candidates)
+                if wanted > total:
+                    anchors.append("%s:%d cites %s:%d but that file has %d lines"
+                                   % (rel, number, candidates[0], wanted, total))
+    out = [
+        "=" * 74,
+        "cross-reference check: names and anchors the rename could have orphaned",
+        "=" * 74,
+        "  defined identifiers      %5d  bare NAME tokens under %s"
+        % (len(defined), ", ".join(DEFINING_PREFIXES)),
+        "  role targets seen        %5d  in %d judged files (%d record files skipped)"
+        % (seen_roles, judged, skipped),
+        "  third party targets       %5d  roots imported but absent: %s"
+        % (external, ", ".join(sorted(external_roots)) or "none"),
+        "  dead role targets        %5d" % len(dead),
+        "  anchors past end of file %5d" % len(anchors),
+    ]
+    for group, label in ((dead, "dead targets"), (anchors, "stale anchors")):
+        if group:
+            out.append("")
+            out.append(label)
+            out.extend("  " + entry for entry in group[:40])
+            if len(group) > 40:
+                out.append("  ... %d more" % (len(group) - 40))
+    if not dead and not anchors:
+        out.append("")
+        out.append("  nothing orphaned: every role target names a live identifier and")
+        out.append("  every file:line anchor sits inside its file")
+    return out, dead + anchors
+
 
 
 def _allow_scoped(scopes, path):
@@ -1484,12 +2088,17 @@ def summarise(hits):
         "user visible text": [KIND_MESSAGE],
         "comments / docstrings / prose": [KIND_COMMENT, KIND_DOCSTRING, KIND_DOC_PROSE],
         "kept by allowlist": [KIND_UPSTREAM, KIND_ENGLISH, KIND_BYTE, KIND_PROBE, KIND_FORENSIC,
-                              KIND_EXECUTOR, KIND_ANNOTATED,
+                              KIND_EXECUTOR, KIND_ANNOTATED, KIND_REFUSAL, KIND_HISTORY,
                           KIND_REVIEW, KIND_SELF],
     }
     for label, members in groups.items():
         count = sum(kinds.get(member, 0) for member in members)
         out.append("  %-28s %5d  %5.1f %%" % (label, count, 100.0 * count / max(total, 1)))
+
+    out.append("")
+    out.append("top files (action hits / all hits)")
+    for path, count in files.most_common(30):
+        out.append("  %-52s %4d / %4d" % (path, action_files.get(path, 0), count))
 
     counts, unexplained, overlaps = explain(hits)
     out.append("")
@@ -1502,11 +2111,35 @@ def summarise(hits):
     out.append("  rows used / rows in the table                             %d / %d"
                % (len(counts), len(ALLOWLIST)))
 
+    by_class, by_subkind, by_file = lexical_counts(hits)
     out.append("")
-    out.append("top files (action hits / all hits)")
-    for path, count in files.most_common(30):
-        out.append("  %-52s %4d / %4d" % (path, action_files.get(path, 0), count))
+    out.append("the split the audit asked for: residue is not the same number as retained")
+    out.append("  %-10s %5d  retired vocabulary the tree still uses (%s)"
+               % (LEX_RESIDUE, by_class[LEX_RESIDUE], _top_subkinds(by_subkind, LEX_RESIDUE)))
+    out.append("  %-10s %5d  a name that has to spell it (%s)"
+               % (LEX_EXEMPT, by_class[LEX_EXEMPT], _top_subkinds(by_subkind, LEX_EXEMPT)))
+    out.append("  %-10s %5d  kept until a named merge decides (%s)"
+               % (LEX_DEFERRED, by_class[LEX_DEFERRED], _top_subkinds(by_subkind, LEX_DEFERRED)))
+    out.append("  residue files %d, longest tail %s"
+               % (len(by_file), max(by_file, key=by_file.get) if by_file else "none"))
     return out
+
+
+def _top_subkinds(by_subkind, cls, limit=4):
+    # type: (Mapping[str, int], str, int) -> str
+    """Largest subkinds of one lexical class, for the one line summary.
+
+    A slice of the joined string would cut a count in half, which is exactly the kind of
+    number a report should not contain, so this caps the *entries* and says how many were
+    folded away. The full table is ``--lexicon``.
+    """
+    named = sorted((sub, n) for sub, n in by_subkind.items() if sub.startswith(cls))
+    named.sort(key=lambda item: (-item[1], item[0]))
+    shown = ["%s %d" % (sub.split(":")[-1], n) for sub, n in named[:limit]]
+    if len(named) > limit:
+        rest = sum(n for _sub, n in named[limit:])
+        shown.append("%d more in %d subkinds, see --lexicon" % (rest, len(named) - limit))
+    return ", ".join(shown) if shown else "none"
 
 
 def _describe(kind):
@@ -1531,6 +2164,10 @@ def _describe(kind):
         KIND_FORENSIC: "scope 7",
         KIND_REVIEW: "scope 2",
         KIND_SELF: "W7",
+        KIND_EXECUTOR: "section 7",
+        KIND_ANNOTATED: "9.7",
+        KIND_REFUSAL: "gate regrade: refusal data",
+        KIND_HISTORY: "gate regrade: past tense",
     }.get(kind, "")
 
 
@@ -1628,7 +2265,50 @@ SELFCHECK_CASES = (
      False, False, False, False, KIND_DELETE),
     ("atreeviewer/render/shaders/common.wgsl", "clusters", "// t > 1 clusters the normals",
      False, True, False, False, KIND_ENGLISH),
+    # ---- round 3 regrade: a refusal table is data, and the gate has to know it
+    # An entry of a table named for retirement is not a rename candidate: renaming the
+    # key deletes the refusal. The shape is otherwise a plain outward key.
+    ("atreeviewer/cli/protocol.py", "cluster", '    "cluster": "representation_index",',
+     True, False, False, False, KIND_REFUSAL,
+     "RETIRED_WIRE_KEYS: Dict[str, Optional[str]] = {"),
+    ("tests/fixtures/synth_atree.py", "part",
+     'RETIRED_SPACE_TOKENS = ("world", "part", "model")',
+     True, False, False, False, KIND_REFUSAL,
+     "RETIRED_SPACE_TOKENS = (\"world\", \"part\", \"model\")"),
+    # The same key shape under a table that is NOT a refusal list stays a rename: the
+    # exemption comes from the table's declared purpose, not from being a dict key.
+    ("atreeviewer/cli/protocol.py", "cluster", '    "cluster": representation,',
+     True, False, False, False, KIND_JSON_KEY, "REPLY_KEYS: Dict[str, int] = {"),
+    # A comment above the table documents it; the comment can be stale even when the
+    # keys cannot, so prose is not exempted by proximity. Unquoted, it stays an action.
+    ("atreeviewer/ui/facade.py", "cluster", "#: the cluster keys were read off the old tree",
+     False, True, False, False, KIND_COMMENT,
+     "RETIRED_ROW_KEYS: Dict[str, Optional[str]] = {"),
+    # A sentence that refuses the spelling it quotes is the refusal, word for word.
+    ("atreeviewer/cli/protocol.py", "cluster",
+     "#: names the keys this build refuses to answer, ``cluster`` among them",
+     False, True, False, False, KIND_REFUSAL),
+    # Past tense plus a quoted name is a record of a deleted spelling.
+    ("docs/FORMAT.md", "part_of_mesh_cluster",
+     "the grouping, which is what the retired `part_of_mesh_cluster` was reporting",
+     False, False, False, False, KIND_HISTORY),
+    # Present tense residue is still residue even next to the word "retired".
+    ("docs/FORMAT.md", "cluster", "each cluster holds the voxel bricks under it",
+     False, False, False, False, KIND_DOC_PROSE),
 )
+
+
+def _selfcheck_cases():
+    # type: () -> List[Tuple[str, str, str, bool, bool, bool, bool, str, Optional[str]]]
+    """The cases normalised to nine fields, so older eight-field rows keep working."""
+    out = []
+    for case in SELFCHECK_CASES:
+        row = list(case) + [None]
+        path, run, context, in_string, in_comment, doc_block, code_span, want, block = row[:9]
+        out.append((path, run, context, in_string, in_comment, doc_block, code_span,
+                    want, block))
+    return out
+
 
 
 def allowlist_selfcheck():
@@ -1642,7 +2322,7 @@ def allowlist_selfcheck():
     problems = []  # type: List[str]
     seen = set()
     for row in ALLOWLIST:
-        rule, scopes, kind, owner, reason, _expires = row
+        rule, scopes, kind, owner, reason, expires = row
         if rule in seen:
             problems.append("duplicate rule id %s" % rule)
         seen.add(rule)
@@ -1655,8 +2335,31 @@ def allowlist_selfcheck():
         for prefix in scopes:
             if prefix != prefix.strip() or "\\" in prefix:
                 problems.append("%s scope %r is not a clean path prefix" % (rule, prefix))
+        claimed = ROW_CLASS.get(rule)
+        if claimed is None:
+            problems.append("%s declares no lexical class (add it to ROW_CLASS)" % rule)
+        else:
+            name, citation = claimed
+            if name not in (LEX_RESIDUE, LEX_EXEMPT, LEX_DEFERRED):
+                problems.append("%s class %r is not one of the three" % (rule, name))
+            if not str(citation).strip():
+                problems.append("%s cites no finding for its class" % rule)
+            # The floor. A row may only claim "this name is not ours to change" if it
+            # never goes away: putting an expiry on it admits someone owes a decision,
+            # which is the deferred class, and the deferred class is what --project
+            # counts down. An unexpiring row cannot claim deferred either, because then
+            # nothing in the tree would ever close it.
+            if expires is None and name == LEX_DEFERRED:
+                problems.append("%s claims deferred work with no expiry" % rule)
+            if expires is not None and name == LEX_EXEMPT:
+                problems.append("%s claims a permanent name but expires at %r"
+                                % (rule, expires))
     for kind in sorted(KEEP_KINDS - {row[2] for row in ALLOWLIST}):
         problems.append("no row tolerates %s" % kind)
+    for kind in sorted(set(DISPOSITIONS) - set(LEX_ROLE)):
+        problems.append("disposition %s has no lexical class" % kind)
+    for extra in sorted(set(ROW_CLASS) - seen):
+        problems.append("ROW_CLASS names %s, which is not a row" % extra)
     try:
         with open(os.path.abspath(__file__), "r", encoding="utf-8", newline="") as handle:
             text = handle.read()
@@ -1689,21 +2392,60 @@ def selfcheck():
     """Re-run the classifier on the cases above. Exits 1 on any change of mind."""
     failures = []  # type: List[str]
     for (case_path, run, context, in_string, in_comment,
-     doc_block, code_span, want) in SELFCHECK_CASES:
+     doc_block, code_span, want, block) in _selfcheck_cases():
         got, _note = classify(case_path, run, context, in_string, in_comment,
-                              doc_block, code_span, context)
+                              doc_block, code_span, context, block)
         if got != want:
             failures.append("  %s %r -> %s, want %s" % (case_path, run, got, want))
     for problem in allowlist_selfcheck():
         failures.append("  allowlist: " + problem)
+    for problem in reference_selfcheck():
+        failures.append("  references: " + problem)
     if failures:
         sys.stdout.write("selfcheck FAILED (%d of %d)\n"
                          % (len(failures), len(SELFCHECK_CASES) + 1))
         sys.stdout.write("\n".join(failures) + "\n")
         return 1
-    sys.stdout.write("selfcheck ok: %d classification cases, %d allowlist rows\n"
-                     % (len(SELFCHECK_CASES), len(ALLOWLIST)))
+    sys.stdout.write("selfcheck ok: %d classification cases, %d allowlist rows, "
+                     "%d reference forms\n"
+                     % (len(SELFCHECK_CASES), len(ALLOWLIST), len(REFERENCE_CASES)))
     return 0
+
+
+#: The target grammar of :func:`role_target`, pinned the same way the classifier is
+#: pinned: a change here silently turns live pointers into reported dead ones.
+REFERENCE_CASES = (
+    ("RepresentationPicker.render_list", "render_list"),
+    ("~container.AtreeContainer.load", "load"),
+    ("facade.representations()", "representations"),
+    ("pick list <ui.hierarchy_outline.derived_mips>", "derived_mips"),
+    ("model:``cluster``", ""),
+    ("resource", "resource"),
+    ("42", ""),
+)
+
+
+def reference_selfcheck():
+    # type: () -> List[str]
+    problems = []
+    for target, want in REFERENCE_CASES:
+        got = role_target(target)
+        if got != want:
+            problems.append("target %r parses to %r, want %r" % (target, got, want))
+    for pattern, want in (("container.py:1078", ("container.py", 1078)),
+                          ("facade.py`:640", ("facade.py", 640)),
+                          ("docs/FORMAT.md:214", ("docs/FORMAT.md", 214))):
+        match = REF_ANCHOR.search(pattern)
+        if match is None:
+            problems.append("anchor %r is not recognised" % pattern)
+            continue
+        got = (match.group(1), int(match.group(2)))
+        if got != want:
+            problems.append("anchor %r parses to %r, want %r" % (pattern, got, want))
+    for prose in ("import with no Qt present at all.", "from the tree, and a leaf"):
+        if REF_IMPORT.search(prose):
+            problems.append("prose line %r is read as an import" % prose)
+    return problems
 
 
 def main(argv=None):
@@ -1719,6 +2461,10 @@ def main(argv=None):
                         help="run the classifier cases and exit; reads no files")
     parser.add_argument("--allowlist", action="store_true",
                         help="print every tolerated row with its owner, reason and expiry")
+    parser.add_argument("--lexicon", action="store_true",
+                        help="print the residue / exempt / deferred classes with counts")
+    parser.add_argument("--refs", action="store_true",
+                        help="check role targets and file:line anchors against the live tree")
     parser.add_argument("--project", nargs="?", const="next merge", default=None,
                         metavar="LABEL",
                         help="project the actionable count once rows expiring at LABEL go")
@@ -1747,6 +2493,17 @@ def main(argv=None):
     if args.allowlist:
         sys.stdout.write("\n".join(allowlist_lines(hits)) + "\n")
         return 0
+
+    if args.lexicon:
+        sys.stdout.write("\n".join(lexicon_lines(hits)) + "\n")
+        return 0
+
+    if args.refs:
+        report, failures = reference_report(root)
+        report.append("")
+        report.append("refs: %d orphaned cross-reference(s)" % len(failures))
+        sys.stdout.write("\n".join(report) + "\n")
+        return 1 if failures else 0
 
     if args.project:
         sys.stdout.write("\n".join(project_lines(hits, args.project)) + "\n")
@@ -1778,10 +2535,27 @@ def main(argv=None):
         counts, unexplained, overlaps = explain(hits)
         stale = [row[0] for row in ALLOWLIST if row[0] not in counts]
         broken = allowlist_selfcheck()
+        by_class, by_subkind, by_file = lexical_counts(hits)
         if remaining:
             sys.stdout.write("gate: %d actionable hits remain\n" % len(remaining))
         else:
             sys.stdout.write("gate: no actionable hits remain\n")
+        sys.stdout.write("gate: the audit's split -- domain residue %d in %d files, "
+                         "retained technical names %d, deferred %d, unexplained %d\n"
+                         % (by_class[LEX_RESIDUE], len(by_file),
+                            by_class[LEX_EXEMPT], by_class[LEX_DEFERRED],
+                            len(unexplained)))
+        if by_file:
+            for path in sorted(by_file, key=lambda item: (-by_file[item], item)):
+                sys.stdout.write("  residue %-52s %4d\n" % (path, by_file[path]))
+        deferred = [(row[0], row[3], row[5], counts.get(row[0], 0))
+                    for row in ALLOWLIST
+                    if ROW_CLASS.get(row[0], (None,))[0] == LEX_DEFERRED]
+        if deferred:
+            sys.stdout.write("gate: %d deferred sites in %d rows, each owed to a named "
+                             "merge\n" % (sum(item[3] for item in deferred), len(deferred)))
+            for rule, owner, expires, used in deferred:
+                sys.stdout.write("  %-16s %4d  %-10s %s\n" % (rule, used, owner, expires))
         if unexplained:
             sys.stdout.write("gate: %d kept hits have no allowlist row\n" % len(unexplained))
             for hit in unexplained[:10]:
@@ -1798,7 +2572,20 @@ def main(argv=None):
         if broken:
             for problem in broken:
                 sys.stdout.write("gate: allowlist is malformed: %s\n" % problem)
-        if remaining or unexplained or stale or broken:
+        # A retired symbol left in a :meth: target is not a spelling problem, so no
+        # category above can see it; the gate fails on it anyway, because the reader of
+        # that line trusts it as a live pointer.
+        ref_lines, orphaned = reference_report(root)
+        if orphaned:
+            sys.stdout.write("gate: %d orphaned cross-reference(s), full list: "
+                             "py tools/_rename.py --refs\n" % len(orphaned))
+            for entry in orphaned[:6]:
+                sys.stdout.write("  %s\n" % entry)
+        else:
+            sys.stdout.write("gate: cross-references resolve -- every role target names "
+                             "a live identifier and every file:line anchor sits inside "
+                             "its file\n")
+        if remaining or unexplained or stale or broken or orphaned:
             return 1
         sys.stdout.write("gate: %d hits tolerated by %d explained rows, %d double claims\n"
                          % (len(hits) - len(remaining), len(counts), len(overlaps)))
