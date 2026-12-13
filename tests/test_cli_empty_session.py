@@ -746,8 +746,8 @@ class EmptySessionFrameTest(_EmptySessionCase):
         )
         for lane, lines in sorted(notes.items()):
             # A lane is a list or ``None``, and the two answers mean different things
-            # (contract 10.72): ``[]`` is the part answering for itself and finding
-            # nothing to substitute, ``None`` is the part not existing yet.  An empty
+            # (contract 10.72): ``[]`` is the lane answering for itself and finding
+            # nothing to substitute, ``None`` is the lane not existing yet.  An empty
             # session has neither a compute raster nor an overlay, because nothing was
             # drawn that would have created one, and reporting ``[]`` there would claim a
             # measurement nobody made.
@@ -761,7 +761,7 @@ class EmptySessionFrameTest(_EmptySessionCase):
         self.assertEqual(
             [lane for lane in sorted(notes) if notes[lane] is None],
             ["overlay", "voxel_compute"],
-            "the sub-reporters of a session that drew no clusters and lit no debug layer "
+            "the sub-reporters of a session that drew no representations and lit no debug layer "
             "were reported as having answered empty",
         )
         self.assertEqual(notes["frame"], [], notes)
@@ -872,7 +872,7 @@ class _NoteBearingCache(object):
 
 class _GpuGeometry(object):
     def __init__(self, count: int) -> None:
-        self.notes = ["the cluster was rewritten %d times" % i for i in range(count)]
+        self.notes = ["the representation was rewritten %d times" % i for i in range(count)]
         self.vertex_count = 8
         self.index_count = 36
 
@@ -914,9 +914,9 @@ class FrameReplyDisclosureTest(unittest.TestCase):
         controller.renderer = renderer
         # The notes a frame reports come out of the uploads, and an empty session uploads
         # nothing, so the draw list is stated rather than loaded: this is the shape of a
-        # frame that drew one cluster whose upload had something to say.
+        # frame that drew one representation whose upload had something to say.
         controller.render_items = lambda: [{
-            "geometry": object(), "transform": None, "node": 0, "cluster": 7,
+            "geometry": object(), "transform": None, "node": 0, "representation_index": 7,
         }]
         reply = controller.render(8, 8, pixel_evidence=False)
         self.assertEqual(renderer.geometry_cache.uploads, 1, reply)

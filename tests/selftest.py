@@ -259,9 +259,9 @@ SUBSYSTEMS: Tuple[Tuple[str, str, Tuple[str, ...], str, str], ...] = (
 #: real assertion. Nothing here is a failure, and nothing here is a hardcoded claim.
 PENDING_CAPABILITIES: Tuple[Tuple[str, str, Tuple[str, ...], str, str], ...] = (
     (
-        "node and cluster summaries",
+        "node and representation summaries",
         "atreeviewer.core.resource",
-        ("AtreeResource.node_summary", "AtreeResource.cluster_summary", "AtreeResource.default_representation"),
+        ("AtreeResource.node_summary", "AtreeResource.representation_summary", "AtreeResource.default_representation"),
         "dev1",
         "9.5",
     ),
@@ -497,7 +497,7 @@ def record_tier(
     ledger[tier] = {
         "total_s": round(float(total_s), 2),
         "when": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "python": ".".join(str(part) for part in sys.version_info[:3]),
+        "python": ".".join(str(piece) for piece in sys.version_info[:3]),
         "budget_s": round(float(budget_s), 2) if budget_s else None,
         "witness": witness,
         "witness_end": witness_end,
@@ -1287,7 +1287,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 for row in blocked
             ],
             "gpu": dict(harness.gpu_state()[1]),
-            "python": ".".join(str(part) for part in sys.version_info[:3]),
+            "python": ".".join(str(piece) for piece in sys.version_info[:3]),
             "tier": tier,
             "tiers": {
                 name: ledger[name] for name in TIER_ORDER if isinstance(ledger.get(name), dict)

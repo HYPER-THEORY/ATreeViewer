@@ -44,30 +44,34 @@ K_INVALID = 0xFFFFFFFF
 
 #: The two space tags the fixture writes. This suite deliberately never imports
 #: ``atreeviewer`` (the writer and the reader have to agree by construction, not by
-#: sharing a constant), so the tags are named once here. NAMING A09/Q1 may carry the
-#: value of the first to ``"representation"``, and the fixture moves with it under
-#: A114/A115; when that happens these two lines are the edit.
+#: sharing a constant), so the tags are named once here. A09/Q1 is settled and the
+#: value is ``"local"`` (A114/A115 landed with the wave 2 integration), so a file
+#: that still writes the retired tag is a broken fixture rather than a legal v4.
 SPACE_ASSEMBLY = "assembly"
-PART_SPACE = "part"
+LOCAL_SPACE = "local"
 
 # ---------------------------------------------------------------------------
 # v4 wire names (docs/NAMING.md A01, A02, A122)
 #
-# The retired cluster vocabulary is renamed this round by dev6, and the fixture
-# writer carries the same table (A123/A124), so this suite addresses the two renamed
-# arrays by payload slot and the one renamed PackedNode field by dtype position. The
+# The retired representation vocabulary was renamed in round 3, and the fixture writer
+# carries the same table (A123/A124), so this suite addresses the renamed PackedNode
+# field by dtype position and the arrays by the reader's own attribute names. The
 # payload order and the record layout are what docs/FORMAT.md defines; the identifiers
 # are not, and a test that has to be re-edited when a name improves proves nothing
 # about the bytes.
 # ---------------------------------------------------------------------------
-REPRESENTATION_ROWS = ARRAY_NAMES[4]     # A01: clusters -> representations
-VOXEL_ROW_ID_RUN = ARRAY_NAMES[3]        # A02: voxel_cluster_indices -> ..._representation_indices
-NODE_MESH_FIELD = synth_atree.NODE_DTYPE.names[9]   # A122: mesh_cluster_index -> ...
+#: Slot 4 of ``ARRAY_NAMES`` is labelled ``representations``, which on the reader is the
+#: ``representations(node)`` method; the row table itself is the attribute
+#: ``representation_rows`` (NAMING A43/A14). Label and attribute are different names, so
+#: the attribute is spelled here and the slot is not consulted.
+REPRESENTATION_ROWS = "representation_rows"
+VOXEL_ROW_ID_RUN = ARRAY_NAMES[3]        # A02: voxel_representation_indices -> ..._representation_indices
+NODE_MESH_FIELD = synth_atree.NODE_DTYPE.names[9]   # A122: mesh_representation_index -> ...
 
 
 def rep_rows(resource):
     # type: (object) -> object
-    """The representation row table of a loaded resource, by payload array index."""
+    """The representation row table of a loaded resource, by reader attribute name."""
     return getattr(resource, REPRESENTATION_ROWS)
 
 
@@ -98,7 +102,7 @@ class ContainerLayoutTest(unittest.TestCase):
 
     def test_element_sizes_match_the_contract_table(self):
         # FORMAT 4 record widths (docs/FORMAT.md 4, cross read from the shipped
-        # files' array table): PackedInstance is 52 because the v3 u32 part_index
+        # files' array table): ``PackedInstance`` is 52 because the v3 u32 ``part_index``
         # ahead of the transform matrix is gone, PackedNode is 76 and PackedCluster
         # is 64 as before, and the small arrays are the same byte counts. dev4's
         # writer declares the same table (synth_atree.ELEMENT_SIZES), which is why
@@ -181,9 +185,9 @@ class ContainerLayoutTest(unittest.TestCase):
     def test_strides_follow_the_attribute_rules(self):
         mesh_stride = 4 + 4 + 4 + 4 * self.info["num_tex_coords"]
         voxel_stride = 4 + 4 + 4 + 4 * self.info["num_tex_coords"]
-        clusters = self.manifest["arrays"][ARRAY_NAMES[4]]
-        mesh = [row for row in clusters if int(row["flags"]) & 1 == 0]
-        voxel = [row for row in clusters if int(row["flags"]) & 1]
+        representations = self.manifest["arrays"][ARRAY_NAMES[4]]
+        mesh = [row for row in representations if int(row["flags"]) & 1 == 0]
+        voxel = [row for row in representations if int(row["flags"]) & 1]
         self.assertTrue(mesh and voxel)
         for row in mesh:
             self.assertEqual(int(row["attribute_stride"]), mesh_stride)
@@ -350,7 +354,7 @@ class AttributeStreamTest(unittest.TestCase):
         self.assertTrue(any(value > 0.0 for value in flat), "the fixture promises a real uv scale")
         self.assertTrue(all(value != 1.0 for value in flat if value > 0.0), "scale must stay normalized by 65535")
         for entry in entries[:4]:
-            base = start + entry["cluster"] * 64
+            base = start + entry["representation_index"] * 64
             scale = struct.unpack_from("<8f", payload, base)
             bias = struct.unpack_from("<8f", payload, base + 32)
             for axis in range(2):
@@ -366,7 +370,7 @@ class AttributeStreamTest(unittest.TestCase):
 
 
 class HierarchySemanticsTest(unittest.TestCase):
-    """Nodes, clusters and instance transforms as the contract describes them."""
+    """Nodes, representations and instance transforms as the contract describes them."""
 
     @classmethod
     def setUpClass(cls):
@@ -413,7 +417,7 @@ class HierarchySemanticsTest(unittest.TestCase):
         first = [[float(v) for v in row] for row in self.arrays["instances"][0]["transform"]]
         self.assertGreater(abs(first[0][2]), 1e-3, "the first instance must be rotated")
 
-    def test_part_levels_get_coarser_and_proxies_are_assembly_space(self):
+    def test_local_levels_get_coarser_and_proxies_are_assembly_space(self):
         # type: () -> None
         """Stored order is LOD0 first, and the space follows who references the row.
 
@@ -424,14 +428,14 @@ class HierarchySemanticsTest(unittest.TestCase):
         in stored order must be non decreasing in ``lod_error``, with equal steps legal
         (decision E) and a descent corrupt. The space half comes from the fixture's own
         bookkeeping: a row an internal node references is an assembly proxy, a row only
-        leaves reference is a part level.
+        leaves reference is a source-mesh level.
         """
         rows = self.arrays[ARRAY_NAMES[4]]
         ids = self.arrays[ARRAY_NAMES[3]]
         nodes = self.arrays["nodes"]
-        spaces = self.manifest["cluster_space"]
+        spaces = self.manifest["representation_space"]
         self.assertIn(SPACE_ASSEMBLY, spaces)
-        self.assertIn(PART_SPACE, spaces)
+        self.assertIn(LOCAL_SPACE, spaces)
         self.assertEqual(len(spaces), self.manifest["counts"][ARRAY_NAMES[4]])
         chains = []
         interior_rows, leaf_rows = set(), set()
@@ -455,24 +459,24 @@ class HierarchySemanticsTest(unittest.TestCase):
             2,
             "the fixture must carry a multi level voxel chain",
         )
-        self.assertFalse(interior_rows & leaf_rows, "a row is both a proxy and a part level")
+        self.assertFalse(interior_rows & leaf_rows, "a row is both a proxy and a source-mesh level")
         for row in interior_rows:
             self.assertEqual(spaces[row], SPACE_ASSEMBLY, "row %d" % row)
         for row in leaf_rows:
-            self.assertEqual(spaces[row], PART_SPACE, "row %d" % row)
+            self.assertEqual(spaces[row], LOCAL_SPACE, "row %d" % row)
         for row in range(len(rows)):
             if int(rows[row]["flags"]) & 1:
                 self.assertGreater(float(rows[row]["lod_error"]), 0.0, "row %d" % row)
             else:
                 self.assertEqual(float(rows[row]["lod_error"]), 0.0, "row %d" % row)
 
-    def test_one_mesh_cluster_per_part_and_decode_info_per_cluster(self):
-        clusters = self.arrays[ARRAY_NAMES[4]]
-        mesh = [row for row in clusters if int(row["flags"]) & 1 == 0]
-        self.assertEqual(len(mesh), 2, "the fixture has two parts")
-        decode_indices = [int(row["decode_info_index"]) for row in clusters]
-        self.assertEqual(decode_indices, list(range(len(clusters))))
-        self.assertEqual(len(clusters), self.manifest["counts"]["decode_infos"])
+    def test_one_mesh_representation_per_source_and_decode_info_per_representation(self):
+        representations = self.arrays[ARRAY_NAMES[4]]
+        mesh = [row for row in representations if int(row["flags"]) & 1 == 0]
+        self.assertEqual(len(mesh), 2, "the fixture has two mesh rows")
+        decode_indices = [int(row["decode_info_index"]) for row in representations]
+        self.assertEqual(decode_indices, list(range(len(representations))))
+        self.assertEqual(len(representations), self.manifest["counts"]["decode_infos"])
 
     def test_material_ranges_have_multiple_segments(self):
         ranges = self.arrays["material_ranges"]
@@ -480,17 +484,17 @@ class HierarchySemanticsTest(unittest.TestCase):
         used = {int(row["material_index"]) for row in ranges}
         self.assertGreaterEqual(len(used), 3)
         self.assertTrue(all(int(row["num_elements"]) > 0 for row in ranges))
-        for cluster in self.arrays[ARRAY_NAMES[4]]:
-            first = int(cluster["first_material_range"])
-            owned = [int(row["first_element"]) for row in ranges[first : first + int(cluster["num_material_ranges"])]]
-            self.assertEqual(owned, sorted(owned), "ranges of cluster %s are not ordered" % cluster["flags"])
+        for representation in self.arrays[ARRAY_NAMES[4]]:
+            first = int(representation["first_material_range"])
+            owned = [int(row["first_element"]) for row in ranges[first : first + int(representation["num_material_ranges"])]]
+            self.assertEqual(owned, sorted(owned), "ranges of representation_index %s are not ordered" % representation["flags"])
 
     def test_voxel_materials_mask_covers_the_voxel_ranges(self):
         mask = int(self.manifest["voxel_materials_mask"])
-        clusters = self.arrays[ARRAY_NAMES[4]]
+        representations = self.arrays[ARRAY_NAMES[4]]
         ranges = self.arrays["material_ranges"]
         used = set()
-        for index, row in enumerate(clusters):
+        for index, row in enumerate(representations):
             if int(row["flags"]) & 1 == 0:
                 continue
             first = int(row["first_material_range"])
@@ -529,10 +533,10 @@ class CrossReaderTest(unittest.TestCase):
         from atreeviewer.cli import _fallback
 
         resource = _fallback.FallbackResource.load(self.path)
-        mesh_cluster = next(index for index in range(len(rep_rows(resource))) if not resource.is_voxel_cluster(index))
-        geo = resource.geometry(mesh_cluster)
+        mesh_representation = next(index for index in range(len(rep_rows(resource))) if not resource.is_voxel_representation(index))
+        geo = resource.geometry(mesh_representation)
         self.assertEqual(geo.kind, "mesh")
-        self.assertEqual(int(geo.indices.max()), len(geo.positions) - 1, "mesh indices are local to the cluster")
+        self.assertEqual(int(geo.indices.max()), len(geo.positions) - 1, "mesh indices are local to the representation")
         self.assertEqual(geo.tangents.shape[1], 4)
         self.assertEqual(geo.colors.shape[1], 4)
         self.assertEqual(len(geo.uv_sets), 4)

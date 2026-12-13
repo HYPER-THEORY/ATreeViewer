@@ -7,7 +7,7 @@ Runnable three ways, no pytest:
     python -m unittest tests.test_render_debug
 
 Contract 9.2 freezes the layer list as exactly ``bvh_box``, ``lod_sphere``,
-``cluster_bounds``, ``mip_label``, ``selection_hull`` and ``voxel_grid_hint``, and
+``representation_bounds``, ``mip_label``, ``selection_hull`` and ``voxel_grid_hint``, and
 requires ``mip_label`` to draw text from a Pillow generated ASCII 32..126 bitmap
 atlas of about 13 px, white, with the accent ``#00E5A0`` for selected nodes. The
 atlas and the layer geometry are pure CPU and asserted here without a device; the
@@ -81,9 +81,9 @@ CELL = (float(GLYPH_CELL_WIDTH), float(ATLAS_HEIGHT))
 class _DrawStub:
     """The five attributes ``build_scene`` reads off a resolved draw record."""
 
-    def __init__(self, node, cluster, bounds, model, voxel=False, voxel_size=0.0):
+    def __init__(self, node, representation_index, bounds, model, voxel=False, voxel_size=0.0):
         self.node = int(node)
-        self.cluster = int(cluster)
+        self.representation_index = int(representation_index)
         self.bounds = bounds
         self.model = model
         self.voxel = bool(voxel)
@@ -170,7 +170,7 @@ def _without_grid_thinning(notes):
     """Overlay notes minus the ``voxel_grid_hint`` plane-cap disclosure.
 
     The hint thins its lattice to ``GRID_MAX_STEPS_PER_AXIS`` planes per axis, which is the
-    layer working as designed on any cluster bigger than that -- so the disclosure travels
+    layer working as designed on any representation bigger than that -- so the disclosure travels
     with the layer a person switched on, and the "a healthy asset stays quiet" pins below
     are about complaints.  The thinning note is still asserted where it belongs, in
     :meth:`OverlayGeometryTest.test_a_thinned_grid_says_so`.
@@ -214,8 +214,8 @@ def setUpModule():
     renderer.set_materials(materials)
     renderer.set_items(
         [
-            RenderItem(geo=cube_geo, node=1, cluster=1),
-            RenderItem(geo=voxel_geo, node=2, cluster=2),
+            RenderItem(geo=cube_geo, node=1, representation_index=1),
+            RenderItem(geo=voxel_geo, node=2, representation_index=2),
         ]
     )
     bounds = _fake.transformed_bounds([cube, voxels], transforms)
@@ -378,7 +378,7 @@ class OverlayGeometryTest(unittest.TestCase):
             [
                 "bvh_box",
                 "lod_sphere",
-                "cluster_bounds",
+                "representation_bounds",
                 "mip_label",
                 "selection_hull",
                 "voxel_grid_hint",
@@ -454,7 +454,7 @@ class OverlayGeometryTest(unittest.TestCase):
     def test_the_grid_sits_on_the_voxel_faces_not_the_centers(self):
         """``bounds`` is the AABB of voxel centers, so the lattice starts half a pitch out.
 
-        ``core.resource`` fills the cluster bounds from the centers and the renderer expands
+        ``core.resource`` fills the representation bounds from the centers and the renderer expands
         each one by half an edge, so a plane drawn on the reported minimum crosses the middle
         of the outermost cubes rather than bounding them.
         """
@@ -697,14 +697,14 @@ class OverlayGeometryTest(unittest.TestCase):
 
         The three draw driven layers used to be silent with an empty draw list, and
         ``selection_hull`` was worse than silent: it announced "no selection, hulling
-        every cluster" while hulling nothing, so a note that reads as proof the layer
+        every representation" while hulling nothing, so a note that reads as proof the layer
         ran was a false statement in a report.  A mesh only asset is deliberately not
         covered here -- ``voxel_grid_hint`` has no lattice to draw there and says
-        nothing, which :meth:`test_build_scene_skips_mesh_clusters_for_the_grid_hint`
+        nothing, which :meth:`test_build_scene_skips_mesh_representations_for_the_grid_hint`
         pins.
         """
         for name, phrase in (
-            ("cluster_bounds", "no resolved draw to bound"),
+            ("representation_bounds", "no resolved draw to bound"),
             ("selection_hull", "no resolved draw to hull"),
             ("voxel_grid_hint", "no resolved draw to grid"),
         ):
@@ -723,11 +723,11 @@ class OverlayGeometryTest(unittest.TestCase):
             world_aabb=renderer_module.world_aabb,
         )
         self.assertFalse(
-            any("hulling every cluster" in note for note in notes), notes
+            any("hulling every representation_index" in note for note in notes), notes
         )
         # Draws that exist but resolve to no box keep the separate, accurate report.
         _lines, _labels, notes = build_scene(
-            _only("cluster_bounds"), self.draws, source=self.table,
+            _only("representation_bounds"), self.draws, source=self.table,
             world_aabb=lambda bounds, model: None,
         )
         self.assertTrue(any("no usable box" in note for note in notes), notes)
@@ -789,7 +789,7 @@ class OverlayGeometryTest(unittest.TestCase):
         self.assertEqual((lines, labels), ([], []))
         self.assertEqual(notes, [])
 
-    def test_build_scene_skips_mesh_clusters_for_the_grid_hint(self):
+    def test_build_scene_skips_mesh_representations_for_the_grid_hint(self):
         lines, _labels, notes = build_scene(
             _scene_layers("voxel_grid_hint"),
             _stub_draws(with_voxel=False),
@@ -801,7 +801,7 @@ class OverlayGeometryTest(unittest.TestCase):
         no_box = [_DrawStub(5, 5, None, _identity(), voxel=True, voxel_size=0.5)]
         no_pitch = [_DrawStub(5, 5, _box(-1.0, 1.0), _identity(), voxel=True,
                               voxel_size=0.0)]
-        for name in ("cluster_bounds", "selection_hull", "voxel_grid_hint"):
+        for name in ("representation_bounds", "selection_hull", "voxel_grid_hint"):
             _lines, _labels, notes = build_scene(
                 _only(name), no_box, world_aabb=renderer_module.world_aabb
             )
@@ -813,14 +813,14 @@ class OverlayGeometryTest(unittest.TestCase):
             world_aabb=renderer_module.world_aabb,
         )
         self.assertTrue(any("no voxel pitch" in note for note in notes), notes)
-        # A missing box is reported once per distinct cluster, so the count is usable.
+        # A missing box is reported once per distinct representation, so the count is usable.
         _l, _b, notes = build_scene(
-            _only("cluster_bounds"),
+            _only("representation_bounds"),
             no_box + [_DrawStub(5, 6, None, _identity(), voxel=True, voxel_size=0.5)],
             world_aabb=renderer_module.world_aabb,
         )
         self.assertTrue(
-            any(note.startswith("cluster_bounds: 2 draws") for note in notes), notes
+            any(note.startswith("representation_bounds: 2 draws") for note in notes), notes
         )
 
     def test_build_scene_deduplicates_one_box_two_draws(self):
@@ -828,7 +828,7 @@ class OverlayGeometryTest(unittest.TestCase):
         single = [_DrawStub(7, 7, box, _identity(), voxel=True, voxel_size=0.5)]
         twice = [single[0], _DrawStub(7, 7, box, _identity(), voxel=True,
                                       voxel_size=0.5)]
-        for name in ("cluster_bounds", "selection_hull", "mip_label"):
+        for name in ("representation_bounds", "selection_hull", "mip_label"):
             first, first_labels, _n = build_scene(
                 _only(name), single, source=self.table,
                 world_aabb=renderer_module.world_aabb,
@@ -841,7 +841,7 @@ class OverlayGeometryTest(unittest.TestCase):
             self.assertEqual(len(first_labels), len(second_labels), name)
 
     def test_selection_narrows_the_hull_and_tints_the_label(self):
-        both = {"bvh_box": False, "lod_sphere": False, "cluster_bounds": False,
+        both = {"bvh_box": False, "lod_sphere": False, "representation_bounds": False,
                 "mip_label": True, "selection_hull": True, "voxel_grid_hint": False}
         accent = np.asarray(channels.ACCENT_RGB, np.float32)
         lines, labels, notes = build_scene(
@@ -849,7 +849,7 @@ class OverlayGeometryTest(unittest.TestCase):
             world_aabb=renderer_module.world_aabb,
         )
         self.assertTrue(any("no selection" in note for note in notes), notes)
-        # Without a selection every resolved cluster is hulled: nodes 1 and 2.
+        # Without a selection every resolved representation is hulled: nodes 1 and 2.
         self.assertEqual(_match_color(lines, "selection_hull"), 2 * HULL_VERTS)
         self.assertEqual(
             int(np.count_nonzero(np.all(np.abs(_colors(labels)[:, :3] - accent) < 1.0e-3, axis=-1))),
@@ -860,8 +860,8 @@ class OverlayGeometryTest(unittest.TestCase):
             both, self.draws, source=self.table,
             world_aabb=renderer_module.world_aabb, selection=[2],
         )
-        # Node 2 owns one cluster, and its own node box is added because a pick has
-        # to show what it refers to even when the cluster box differs from it.
+        # Node 2 owns one representation, and its own node box is added because a pick has
+        # to show what it refers to even when the representation box differs from it.
         self.assertEqual(_match_color(sel_lines, "selection_hull"), 2 * HULL_VERTS)
         rows = _colors(sel_labels)
         hits = int(np.count_nonzero(np.all(np.abs(rows[:, :3] - accent) < 1.0e-3, axis=-1)))
@@ -872,14 +872,14 @@ class OverlayGeometryTest(unittest.TestCase):
         # Labels are never dropped by a selection, only recoloured: the text is the
         # context that makes the accent readable.
         self.assertEqual(len(sel_labels), len(labels))
-        # A node with no resolved cluster still gets exactly its table box.
+        # A node with no resolved representation still gets exactly its table box.
         only_zero, _l, notes = build_scene(
             both, self.draws, source=self.table,
             world_aabb=renderer_module.world_aabb, selection=[0],
         )
         self.assertEqual(notes, [], notes)
         self.assertEqual(_match_color(only_zero, "selection_hull"), HULL_VERTS)
-        # Selecting everything hulls every cluster plus every node box.
+        # Selecting everything hulls every representation plus every node box.
         wide, _l, _n = build_scene(
             both, self.draws, source=self.table,
             world_aabb=renderer_module.world_aabb, selection=[1, 2],
@@ -931,7 +931,7 @@ class OverlayGeometryTest(unittest.TestCase):
         np.testing.assert_allclose(rows[:, 12], origins * step, rtol=0, atol=1.0e-5)
         self.assertLessEqual(int(origins.max()), debug_font.GLYPH_COUNT - 1)
         self.assertGreater(int(origins.max()), 0, "every glyph sat in slot zero")
-        # The corner status block is screen anchored, the cluster labels are world.
+        # The corner status block is screen anchored, the representation labels are world.
         self.assertGreater(int(np.count_nonzero(rows[:, 7] < 0.5)), 0)
         self.assertGreater(int(np.count_nonzero(rows[:, 7] > 0.5)), 0)
 
@@ -1092,7 +1092,7 @@ class DebugOverlayPixelTest(unittest.TestCase):
 
     def test_overlay_rebuilds_only_on_state_change(self):
         renderer = self.renderer
-        renderer.set_debug_layers(["mip_label", "cluster_bounds"])
+        renderer.set_debug_layers(["mip_label", "representation_bounds"])
         renderer.render()
         rebuilt = renderer.stats()["overlay"]["rebuilt"]
         self.assertGreaterEqual(rebuilt, 1)
@@ -1141,9 +1141,9 @@ class DebugOverlayPixelTest(unittest.TestCase):
 
     def test_missing_node_table_is_reported_not_silent(self):
         renderer = self.renderer
-        pixels = self._shoot(["bvh_box", "cluster_bounds"], source="none")
+        pixels = self._shoot(["bvh_box", "representation_bounds"], source="none")
         self.assertEqual(_layer_pixels(pixels, self.plain, "bvh_box"), 0)
-        self.assertGreater(_layer_pixels(pixels, self.plain, "cluster_bounds"), 0)
+        self.assertGreater(_layer_pixels(pixels, self.plain, "representation_bounds"), 0)
         notes = renderer.stats()["overlay"]["notes"]
         self.assertTrue(any("set_debug_source" in note for note in notes), notes)
         pixels = self._shoot(["bvh_box"], source="keep")
@@ -1199,7 +1199,7 @@ class DebugOverlayPixelTest(unittest.TestCase):
         one, and the log counted notes nobody had re-stated.
         """
         renderer = self.renderer
-        self._shoot(["bvh_box", "cluster_bounds"], source="none")
+        self._shoot(["bvh_box", "representation_bounds"], source="none")
         lit = renderer.fidelity_notes()["overlay"]
         self.assertTrue(
             any("set_debug_source" in line for line in lit),
@@ -1397,7 +1397,7 @@ class DebugOverlayPixelTest(unittest.TestCase):
 REAL_ASSET = "D"
 REAL_NODE_STEP = 6
 #: Layers contract section 10 asks to see painted on a real tree.
-REAL_REQUIRED_LAYERS = ("bvh_box", "lod_sphere", "cluster_bounds", "mip_label")
+REAL_REQUIRED_LAYERS = ("bvh_box", "lod_sphere", "representation_bounds", "mip_label")
 
 
 def _real_state():
@@ -1434,14 +1434,14 @@ def _real_state():
         rep = resource.default_representation(node)
         if rep is None:
             continue
-        geo = resource.geometry(rep.cluster)
-        # docs/FORMAT.md: a part space mesh needs the instance matrix, an assembly
+        geo = resource.geometry(rep.representation_index)
+        # docs/FORMAT.md: a local space mesh needs the instance matrix, an assembly
         # space voxel proxy must not get it a second time.
-        matrix = resource.node_transform(node) if geo.space == "part" else ident
+        matrix = resource.node_transform(node) if geo.space == "local" else ident
         items.append(
-            RenderItem(geo=cache.upload(geo, matrix), node=node, cluster=int(rep.cluster))
+            RenderItem(geo=cache.upload(geo, matrix), node=node, representation_index=int(rep.representation_index))
         )
-        nodes.append((node, int(rep.cluster), str(rep.kind)))
+        nodes.append((node, int(rep.representation_index), str(rep.kind)))
     renderer.set_items(items)
     upload_ms = (time.perf_counter() - started) * 1000.0
     bounds = np.array([resource.bounds_min, resource.bounds_max], np.float32)
@@ -1472,7 +1472,7 @@ class RealAssetOverlayTest(unittest.TestCase):
     (a fake table that happens to be centred on the origin cannot catch a doubled
     instance matrix), the draw records of a decoded asset give ``voxel_grid_hint`` a
     pitch, so it does not fall back to its "no voxel pitch" note, and the labels of
-    ``mip_label`` sit on clusters the renderer actually resolved.
+    ``mip_label`` sit on representations the renderer actually resolved.
     """
 
     def setUp(self):
@@ -1537,7 +1537,7 @@ class RealAssetOverlayTest(unittest.TestCase):
         """The instance matrix must not be applied a second time to node rows.
 
         docs/FORMAT.md fixes ``bounds_min``/``bounds_max``/``lod_sphere`` as assembly
-        space. Asset D has 146 leaf nodes whose ``node_transform`` is a real part to
+        space. Asset D has 146 leaf nodes whose ``node_transform`` is a real local to
         assembly matrix, so a layer that multiplied the rows by it would push their
         boxes outside the resource bounds, which is exactly what this asserts against.
         """
@@ -1589,7 +1589,7 @@ class RealAssetOverlayTest(unittest.TestCase):
     def test_voxel_grid_hint_finds_a_pitch_in_real_geometry(self):
         """The phase 2 gap: a decoded Geometry carries voxel_size, so the hint draws."""
         draws = [draw for draw in self.renderer._draws if bool(draw.voxel)]
-        self.assertGreater(len(draws), 0, "asset D has no voxel cluster uploaded")
+        self.assertGreater(len(draws), 0, "asset D has no voxel representation uploaded")
         pitches = sorted({round(float(draw.voxel_size), 6) for draw in draws})
         self.assertTrue(all(pitch > 0.0 for pitch in pitches), pitches)
         self.assertLess(pitches[0], 1.0, "a tree is not a metre of voxels")

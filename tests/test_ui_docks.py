@@ -2871,9 +2871,9 @@ class TestHierarchyOutline(unittest.TestCase):
         self.assertTrue(badge.startswith("vox ") or badge.startswith("mesh "), badge)
         # The tooltip writes the same choice out instead of abbreviating it, and it says so
         # when the session reported no material slot rather than printing an index of -1.
-        kind, cluster = badge.split(" ", 1)
-        self.assertIn("representation {0}  cluster {1}".format(
-            "voxel" if kind == "vox" else "mesh", cluster), self.model.tooltip(leaf))
+        kind, representation_index = badge.split(" ", 1)
+        self.assertIn("representation {0}  representation {1}".format(
+            "voxel" if kind == "vox" else "mesh", representation_index), self.model.tooltip(leaf))
         self.assertIn("material not reported", self.model.tooltip(leaf))
         self.assertNotIn("-1", self.model.tooltip(leaf).splitlines()[3])
         # No readable text was invented for a node the format cannot name: the name is the
@@ -3037,8 +3037,8 @@ class TestHierarchyOutline(unittest.TestCase):
             "parent": [-1, 0, 0], "depth": [0, 1, 1],
             "children": [[1, 2], [], []], "leaf": [False, True, True],
             "subtree_size": [3, 1, 1],
-            "rep_kind": ["voxel", "mesh", "voxel"], "rep_cluster": [11, 12, 13],
-            "clusters_own": [2, 1, 1], "triangles_own": [0, 12800, 0],
+            "rep_kind": ["voxel", "mesh", "voxel"], "rep_index": [11, 12, 13],
+            "reps_own": [2, 1, 1], "triangles_own": [0, 12800, 0],
             "triangles_subtree": [12800, 12800, 0], "voxels_own": [4200, 0, 9],
             "elements_own": [0, 0, 0],
             "material": [1, 1, 0], "material_count": [1, 2, 1],
@@ -3103,7 +3103,7 @@ class TestHierarchyOutline(unittest.TestCase):
             "node": [5, 6], "row_of": [-1] * 5 + [0, 1],
             "parent": [-1, 0], "depth": [0, 1], "children": [[1], []],
             "leaf": [False, True], "subtree_size": [2, 1],
-            "rep_kind": ["voxel", "mesh"], "rep_cluster": [3, 4],
+            "rep_kind": ["voxel", "mesh"], "rep_index": [3, 4],
             # Row 0's counts are stated and are genuinely zero; row 1 falls off the end of
             # every column, which is the shape an older reader leaves behind.
             "triangles_own": [0], "triangles_subtree": [7], "voxels_own": [0],
@@ -3952,8 +3952,8 @@ class TestHierarchyOutline(unittest.TestCase):
         row = self._row(0)
         reps = self.controller.representations(0)
         self.assertEqual(len(reps), 3)
-        self.assertEqual([int(r["cluster"]) for r in reps],
-                         [rep["cluster"] for rep in self.view.representations_of(row)])
+        self.assertEqual([int(r["representation_index"]) for r in reps],
+                         [rep["representation_index"] for rep in self.view.representations_of(row)])
         menu = self.view.build_representation_menu(row)
         self.assertIsInstance(menu, QMenu)
         # Built and not shown: QMenu.exec opens a modal loop, which is why the builder and
@@ -3966,10 +3966,10 @@ class TestHierarchyOutline(unittest.TestCase):
         self.assertEqual([a.text() for a in checkable],
                          [theme_module.option_label(r["label"]) for r in reps])
         self.assertEqual([a.data() for a in checkable],
-                         [int(r["cluster"]) for r in reps])
-        shown = int(self.controller.default_representation(0)["cluster"])
+                         [int(r["representation_index"]) for r in reps])
+        shown = int(self.controller.default_representation(0)["representation_index"])
         self.assertEqual([a.data() for a in checkable if a.isChecked()], [shown],
-                         "the tick must sit on the cluster the session shows")
+                         "the tick must sit on the representation the session shows")
         self.assertEqual(shown, self.model.representation_ref(row))
         self.assertIn("Controller Default", [a.text() for a in menu.actions()])
         # It is reachable from the row: the context menu carries exactly one submenu.
@@ -3999,14 +3999,14 @@ class TestHierarchyOutline(unittest.TestCase):
         """
         row = self._row(0)
         reps = self.controller.representations(0)
-        default = int(self.controller.default_representation(0)["cluster"])
-        other = [int(r["cluster"]) for r in reps if int(r["cluster"]) != default][0]
+        default = int(self.controller.default_representation(0)["representation_index"])
+        other = [int(r["representation_index"]) for r in reps if int(r["representation_index"]) != default][0]
         lines = []
         self.view.status_message.connect(lines.append)
         self.controller.set_selection([0])
         self.view.choose_representation(row, other)
         _pump()
-        self.assertEqual(self.controller.chosen_cluster(0), other)
+        self.assertEqual(self.controller.chosen_representation(0), other)
         self.assertEqual(self.model.representation_ref(row), other)
         menu = self.view.build_representation_menu(row)
         entry = [a for a in menu.actions() if a.text() == "Controller Default"]
@@ -4014,7 +4014,7 @@ class TestHierarchyOutline(unittest.TestCase):
         del lines[:]
         entry[0].trigger()
         _pump()
-        self.assertEqual(self.controller.chosen_cluster(0), default,
+        self.assertEqual(self.controller.chosen_representation(0), default,
                          "the default entry left the row on the level it had picked")
         self.assertEqual(
             [line for line in lines if "representation" in line],
@@ -4034,15 +4034,15 @@ class TestHierarchyOutline(unittest.TestCase):
         reps = self.controller.representations(0)
         changed = []
         self.tab.draw_changed.connect(changed.append)
-        shown = self.controller.chosen_cluster(0)
-        others = [int(rep["cluster"]) for rep in reps if int(rep["cluster"]) != shown]
+        shown = self.controller.chosen_representation(0)
+        others = [int(rep["representation_index"]) for rep in reps if int(rep["representation_index"]) != shown]
         self.assertTrue(others, "the node has only the representation it already shows: %s" % reps)
         target = others[-1]
-        self.assertNotEqual(target, self.controller.chosen_cluster(0))
+        self.assertNotEqual(target, self.controller.chosen_representation(0))
         result = self.view.choose_representation(row, target)
         _pump()
         self.assertFalse(result["refusal"], result)
-        self.assertEqual(self.controller.chosen_cluster(0), target)
+        self.assertEqual(self.controller.chosen_representation(0), target)
         self.assertEqual(len(changed), 1, changed)
         self.assertEqual(changed[0]["action"], "representation")
         self.assertEqual(self.model.representation_ref(row), target)
@@ -4050,7 +4050,7 @@ class TestHierarchyOutline(unittest.TestCase):
         # The row was only selected, never drawn, so the frame is still empty.
         self.assertEqual(self.controller.drawn_nodes(), [])
         self.assertEqual(self.tab.render_items(), [])
-        # Draw it and the chosen cluster is what arrives.
+        # Draw it and the chosen representation is what arrives.
         self.tab.draw_selection()
         _pump()
         self.assertEqual([item for item in self.tab.render_items() if item[0] == 0][0][1],
@@ -5563,7 +5563,7 @@ class TestHudReadoutMask(unittest.TestCase):
         controls.set_backends(["auto", "opengl", "wgpu"], "auto")
         controls.set_channels(["vertex_normal", "base_color", "subsurface_color"],
                               "subsurface_color")
-        controls.set_layers(["lod", "cluster"], {"lod": True})
+        controls.set_layers(["lod", "representation_index"], {"lod": True})
         host.show()
         _pump(pumps)
         return host, overlay, controls
@@ -5885,7 +5885,7 @@ class TestHudControlAlignment(unittest.TestCase):
         controls.set_backends(["auto", "opengl", "wgpu"], "auto")
         controls.set_channels(["base_color", "subsurface_color"], "subsurface_color")
         controls.set_granularities(["voxel", "voxel_brick"], "voxel_brick")
-        controls.set_layers(["lod", "cluster"], {"lod": True})
+        controls.set_layers(["lod", "representation_index"], {"lod": True})
         host.show()
         _pump(6)
         return host, overlay, controls
@@ -7639,7 +7639,7 @@ class TestSelectionForwarding(unittest.TestCase):
         self.assertEqual(self.seen, [[3, 4]], self.seen)
 
     def test_another_event_name_reaches_nobody(self):
-        for event, payload in (("pick", {"node": 3, "cluster": 9}),
+        for event, payload in (("pick", {"node": 3, "representation_index": 9}),
                                ("loaded", {"path": "x.atree"}),
                                ("camera", {"action": "fit"}),
                                ("material", {"index": 0})):
@@ -7972,7 +7972,7 @@ class TestWindowWiring(unittest.TestCase):
 
         The retired panel was a second widget holding a second copy of the rule; the menu asks
         the session through the same facade door, so the observable is unchanged: the node keeps
-        its row, the cluster and the kind both move.
+        its row, the representation and the kind both move.
         """
         outline = self.window.hierarchy_tab().view
         self.window.add_tab("viewport")
@@ -7984,9 +7984,9 @@ class TestWindowWiring(unittest.TestCase):
         self.assertGreaterEqual(row, 0)
         reps = self.controller.representations(8)
         before = self.window.viewport_tab().render_items()[0]
-        other = [rep for rep in reps if int(rep.get("cluster", -1)) != before[1]]
+        other = [rep for rep in reps if int(rep.get("representation_index", -1)) != before[1]]
         self.assertTrue(other, "the asset offers no second representation: %r" % (reps,))
-        reply = outline.choose_representation(row, other[0]["cluster"])
+        reply = outline.choose_representation(row, other[0]["representation_index"])
         self.assertFalse(reply["refusal"], reply)
         _pump()
         after = self.window.viewport_tab().render_items()[0]

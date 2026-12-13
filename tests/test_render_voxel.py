@@ -15,8 +15,8 @@ percent and a centre half MAD of at most twelve LSB. Every measured number this
 file computes is printed, so the handoff can quote it instead of restating the
 tolerance.
 
-A tolerance on its own licenses a silence. A cluster whose colour publish rejects
-every pixel it owns is a hundred percent loss for that cluster, and in a scene with
+A tolerance on its own licenses a silence. A representation whose colour publish rejects
+every pixel it owns is a hundred percent loss for that representation, and in a scene with
 other geometry it is a rounding error for the frame -- which is how the defect
 contract 10.74 names reached a shipped tree with a passing test suite. So every
 coverage gate here is paired with a disclosure gate: ``assert_coverage_matches``
@@ -85,13 +85,13 @@ from atreeviewer.render.voxel_compute import (  # noqa: E402
 #: Contract 9.2 acceptance limits for the compute versus hardware pair. These are the
 #: limits the contract states, and they are not the whole gate: ``assert_coverage_matches``
 #: pairs them with the renderer's own disclosure, because a loss the renderer never reported
-#: is a defect no tolerance can describe -- an all-or-nothing loss on one of twenty clusters
+#: is a defect no tolerance can describe -- an all-or-nothing loss on one of twenty representations
 #: of similar size is a five percent frame difference, which is what "inside the limit" means
-#: for a whole cluster that stopped painting.
+#: for a whole representation that stopped painting.
 MAX_COVERAGE_RATIO = 0.05
 MAX_CENTRE_MAD_LSB = 12
 #: The channels the consistency matrix walks. ``vertex_tangent`` and ``world_normal``
-#: are left out on purpose: the fake voxel cluster carries no tangents and no normal
+#: are left out on purpose: the fake voxel representation carries no tangents and no normal
 #: map, so those channels have nothing to agree about.
 CONSISTENCY_CHANNELS = (
     "vertex_normal", "vertex_color", "material_id", "uv0", "uv1", "base_color",
@@ -123,16 +123,16 @@ def setUpModule():
     renderer = ViewerRenderer(device, "rgba8unorm", WIDTH, HEIGHT)
     _STATE["renderer"] = renderer
     ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
-    voxels = _fake.brick_voxel_geometry(cluster=2, lod_error=0.12)
-    cube = _fake.cube_geometry(cluster=1, half=0.8, with_uv=4)
+    voxels = _fake.brick_voxel_geometry(representation_index=2, lod_error=0.12)
+    cube = _fake.cube_geometry(representation_index=1, half=0.8, with_uv=4)
     shift = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
     shift[0, 3] = -1.1
     _STATE["voxels"] = voxels
     _STATE["cube"] = cube
     _STATE["voxel_geo"] = renderer.geometry_cache.upload(voxels, ident)
     _STATE["cube_geo"] = renderer.geometry_cache.upload(cube, shift)
-    _STATE["voxel_item"] = RenderItem(geo=_STATE["voxel_geo"], node=2, cluster=2)
-    _STATE["cube_item"] = RenderItem(geo=_STATE["cube_geo"], node=1, cluster=1)
+    _STATE["voxel_item"] = RenderItem(geo=_STATE["voxel_geo"], node=2, representation_index=2)
+    _STATE["cube_item"] = RenderItem(geo=_STATE["cube_geo"], node=1, representation_index=1)
     _STATE["camera"] = camera_util.fit_view(
         voxels.bounds, float(WIDTH) / float(HEIGHT))[:3]
     _STATE["away_camera"] = camera_util.fit_view(
@@ -251,7 +251,7 @@ def disclosure(renderer):
 
     ``stats`` describes the most recent frame, so this belongs to the call right after the
     compute ``shoot``; ``shoot`` switches the backend back to hardware without rendering.
-    A lane that reads ``None`` is a part that does not exist -- no raster, no overlay -- and
+    A lane that reads ``None`` is a row that does not exist -- no raster, no overlay -- and
     so never stated anything, which is a different answer from an empty lane.
     """
     stats = renderer.stats()
@@ -276,12 +276,12 @@ def assert_coverage_matches(self, hardware, compute, label, renderer=None,
     same rounding and a disagreement is the defect rather than the silhouette. ``min_pixels``
     is how big the hardware reference has to be for the comparison to mean anything; a lattice
     block of one voxel is a real picture of 144 pixels and needs a smaller bar than an organic
-    cluster does.
+    representation does.
 
     That ordering is the point. A loss with no note behind it is a defect a percentage cannot
     describe, and it is the shape of the failure this gate exists for: the colour publish
     rejected the owner of every pixel a box covered, the cells kept their depths, and a frame
-    holding a dozen similar clusters lost one of them at a ratio the tolerance reads as a
+    holding a dozen similar representations lost one of them at a ratio the tolerance reads as a
     rounding error. This file has no route to widening 9.2; naming the loss is the fix.
     """
     renderer = renderer if renderer is not None else _STATE["renderer"]
@@ -345,7 +345,7 @@ def face_on(bounds, aspect, distance=2.0, aim=(0.5, 0.5, 0.5)):
     return (camera_util.look_at(eye, point),
             camera_util.perspective(50.0, aspect, near=0.01, far=40.0), eye)
 def _brick_geo(positions, extent, pitch=0.25):
-    """A voxel cluster shaped like stored brick rows, with ``extent`` as given.
+    """A voxel representation shaped like stored brick rows, with ``extent`` as given.
 
     ``_fake.brick_voxel_geometry`` derives the extent from occupancy offsets and refuses an
     offset outside the grid a ``PackedBrick`` stores, which is the right rule for a fixture
@@ -355,7 +355,7 @@ def _brick_geo(positions, extent, pitch=0.25):
     """
     count = int(np.asarray(positions).reshape(-1, 3).shape[0])
     return _fake.FakeGeometry(
-        cluster=3,
+        representation_index=3,
         kind="voxel",
         space=DRAW_SPACE_LOCAL,
         lod_error=float(pitch),
@@ -425,7 +425,7 @@ class VoxelComputeLogicTest(unittest.TestCase):
         """The two ``None`` doors in the culling helpers, and the one that must raise.
 
         Culling is an optimization, so a bounds column or a camera that cannot be read
-        returns ``None`` and keeps every cluster in the draw list. What it may not do is
+        returns ``None`` and keeps every representation in the draw list. What it may not do is
         invent a box. A malformed transform is the opposite case: that matrix comes from
         ``transform_for``, so it is a caller bug and it propagates.
         """
@@ -449,7 +449,7 @@ class VoxelComputeLogicTest(unittest.TestCase):
     def test_records_match_the_box_expansion(self):
         """One record per voxel, holding what the eight box corners repeat."""
         voxels = _STATE.get("voxels") or _fake.brick_voxel_geometry(
-            cluster=2, lod_error=0.12
+            representation_index=2, lod_error=0.12
         )
         records, side = pack_voxel_records(voxels)
         positions = np.asarray(voxels.positions, np.float32).reshape(-1, 3)
@@ -538,7 +538,7 @@ class VoxelComputeLogicTest(unittest.TestCase):
         """No view means count nothing, not count the near plane's answer.
 
         ``frustum_planes_for`` returns ``None`` for a camera it cannot read and the cull keeps
-        every cluster. The eye test has the same door, and it may not fall back to the
+        every representation. The eye test has the same door, and it may not fall back to the
         projection's near plane: that would print a number for a question the shader never
         asked, which is the defect this file exists to keep open.
         """
@@ -602,7 +602,7 @@ class VoxelComputeLogicTest(unittest.TestCase):
         return voxel_compute_module.VoxelJob(
             material_group=None, workgroups=1, voxels=int(voxels),
             params_row=np.zeros(10, np.float32), material_row=np.zeros(4, np.float32),
-            node=1, cluster=1)
+            node=1, representation_index=1)
 
     def test_the_colour_publish_is_atomic_on_the_branch_where_it_can_race(self):
         """Two workgroups, one pixel, one quantized depth: the tie has to be atomic.
@@ -610,7 +610,7 @@ class VoxelComputeLogicTest(unittest.TestCase):
         The publish half of the walk paints a cell whose key it holds, and the key is depth
         alone -- no box index rides in it. A box whose front face is parallel to the image
         plane sits on a single view depth, so two touching bricks (or two ranges, or a
-        cluster seen straight on) can answer with the same key for the same pixel, and both
+        representation seen straight on) can answer with the same key for the same pixel, and both
         pass ``current == key``. WGSL calls two plain stores to one location inside one
         dispatch a data race with undefined behaviour, not a last-writer-wins: the second
         ``else if`` branch of ``raster_walk`` was the only cell write that was not atomic,
@@ -742,8 +742,8 @@ class VoxelComputeLogicTest(unittest.TestCase):
                         "a cell record no longer carries the same half edge on three axes: %s"
                         % reach[:3])
 
-    def test_mesh_clusters_have_no_records(self):
-        records, side = pack_voxel_records(_fake.cube_geometry(cluster=1))
+    def test_mesh_representations_have_no_records(self):
+        records, side = pack_voxel_records(_fake.cube_geometry(representation_index=1))
         self.assertEqual(records.shape, (0, VOXEL_RECORD_FLOATS))
         self.assertEqual(side, 0.0)
 
@@ -814,7 +814,7 @@ class VoxelComputeReportScopeTest(unittest.TestCase):
         # row in. The dataclass default is ``None`` because a draw without a row never
         # becomes a job, so a stand-in job carries arrays of its own.
         return voxel_compute_module.VoxelJob(
-            material_group=None, workgroups=1, voxels=voxels, node=0, cluster=0,
+            material_group=None, workgroups=1, voxels=voxels, node=0, representation_index=0,
             params_row=np.zeros(10, np.float32), material_row=np.zeros(4, np.float32))
 
     def test_a_moved_camera_adds_no_new_refusal_sentence(self):
@@ -883,15 +883,15 @@ class VoxelComputeReportScopeTest(unittest.TestCase):
         """
         raster = _ReportOnlyRaster()
         for index in range(channels.NOTE_LIMIT + 40):
-            raster._note("cluster %d has no usable voxel records" % index)
+            raster._note("representation %d has no usable voxel records" % index)
         self.assertEqual(
             len(raster.notes), channels.NOTE_LIMIT,
             "the compute lane grew past the ceiling the other lanes carry",
         )
-        self.assertEqual(raster.notes[0], "cluster 0 has no usable voxel records")
+        self.assertEqual(raster.notes[0], "representation 0 has no usable voxel records")
         self.assertEqual(raster.notes[-1],
-                         "cluster %d has no usable voxel records" % (channels.NOTE_LIMIT - 1))
-        raster._note("cluster 0 has no usable voxel records")
+                         "representation %d has no usable voxel records" % (channels.NOTE_LIMIT - 1))
+        raster._note("representation 0 has no usable voxel records")
         self.assertEqual(len(raster.notes), channels.NOTE_LIMIT, "the lane lost its dedup")
         raster.select([self._job()], [self.straddle], self.planes)
         self.assertTrue(
@@ -1037,7 +1037,7 @@ class VoxelComputePixelTest(unittest.TestCase):
         pitch = 0.2
         center = np.array([0.5, 0.5, 0.5], np.float32) * pitch
         geo = _fake.FakeGeometry(
-            cluster=9, kind="voxel", space=DRAW_SPACE_LOCAL, lod_error=pitch,
+            representation_index=9, kind="voxel", space=DRAW_SPACE_LOCAL, lod_error=pitch,
             positions=np.stack([center, center]),
             indices=np.zeros((0,), np.uint32),
             normals=np.tile(np.array([0.0, 0.0, 1.0], np.float32), (2, 1)),
@@ -1053,7 +1053,7 @@ class VoxelComputePixelTest(unittest.TestCase):
                         "the two boxes do not reach the same far face either")
         self.assertGreater(side, 0.0)
         uploaded = renderer.geometry_cache.upload(geo, np.eye(4, dtype=np.float32))
-        item = RenderItem(geo=uploaded, node=9, cluster=9)
+        item = RenderItem(geo=uploaded, node=9, representation_index=9)
         camera = camera_util.fit_view(
             geo.bounds, float(WIDTH) / float(HEIGHT), direction=(0.0, 0.0, 1.0))[:3]
         hardware, _ms = shoot(NEUTRAL_CHANNEL, "hardware", items=[item], camera=camera)
@@ -1083,7 +1083,7 @@ class VoxelComputePixelTest(unittest.TestCase):
                              "tie MAD %s LSB over %d pixels" % (mad, samples))
 
     @gpu
-    def test_a_camera_inside_a_cluster_declines_every_box_and_says_so(self):
+    def test_a_camera_inside_a_representation_declines_every_box_and_says_so(self):
         """The eye plane case on a real device: nothing is painted, on either backend.
 
         With the camera inside the boxes, ``setup_voxel`` declines every voxel of the range and
@@ -1096,7 +1096,7 @@ class VoxelComputePixelTest(unittest.TestCase):
         """
         renderer = _STATE["renderer"]
         voxels = _STATE["voxels"]
-        # An eye at the centre of the cluster's box: every range hull contains it, so every
+        # An eye at the centre of the representation's box: every range hull contains it, so every
         # box of the range reaches the plane ``setup_voxel`` declines on. ``fit_view`` keeps
         # the camera outside by construction, which is why this pose is built by hand.
         center = (np.asarray(voxels.bounds[0], np.float32)
@@ -1115,7 +1115,7 @@ class VoxelComputePixelTest(unittest.TestCase):
         b = coverage(compute)
         lost = int(np.count_nonzero(a & ~b))
         extra = int(np.count_nonzero(b & ~a))
-        print("  camera inside the cluster: hardware=%d compute=%d lost=%d extra=%d "
+        print("  camera inside the representation: hardware=%d compute=%d lost=%d extra=%d "
               "eye_ranges=%s eye_voxels=%s near_plane_ranges=%s"
               % (int(a.sum()), int(b.sum()), lost, extra,
                  visible.get("eye_ranges"), visible.get("eye_voxels"),
@@ -1224,7 +1224,7 @@ class VoxelComputePixelTest(unittest.TestCase):
             renderer.set_voxel_backend("hardware")
 
     @gpu
-    def test_off_axis_cluster_is_culled_and_the_draw_stays_empty(self):
+    def test_off_axis_representation_is_culled_and_the_draw_stays_empty(self):
         """Looking away must not rasterize, and the indirect draw stays zero sized."""
         renderer = _STATE["renderer"]
         renderer.set_voxel_backend("compute")
@@ -1238,14 +1238,14 @@ class VoxelComputePixelTest(unittest.TestCase):
         self.assertGreater(
             visible["culled"], 0, "nothing was culled: %s" % raster.stats()
         )
-        self.assertEqual(visible["clusters"], 0, "a culled cluster still rasterized")
+        self.assertEqual(visible["representations"], 0, "a culled representation_index still rasterized")
         self.assertEqual(int(coverage(pixels).sum()), 0, "the frame is not empty")
         counters = raster.read_counters()
         self.assertEqual(counters["voxels"], 0, "counters moved: %s" % counters)
         self.assertEqual(counters["args"][1], 0, "the indirect draw was enabled")
         renderer.set_camera(*_STATE["camera"])
         pixels = offscreen.render_to_array(renderer)
-        self.assertGreater(int(coverage(pixels).sum()), 400, "the cluster never came back")
+        self.assertGreater(int(coverage(pixels).sum()), 400, "the representation never came back")
         counters = raster.read_counters()
         self.assertGreater(counters["voxels"], 0, str(counters))
         self.assertEqual(counters["args"][:1], [3], "vertex count is not the triangle")
@@ -1258,7 +1258,7 @@ class VoxelComputePixelTest(unittest.TestCase):
         compute, _ms = shoot(NEUTRAL_CHANNEL, "compute", items=[_STATE["cube_item"]])
         self.assertTrue(
             np.array_equal(hardware, compute),
-            "a mesh cluster changed when the voxel backend moved",
+            "a mesh representation changed when the voxel backend moved",
         )
         self.assertGreater(int(coverage(hardware).sum()), 1000)
 
@@ -1299,11 +1299,11 @@ class VoxelComputePixelTest(unittest.TestCase):
         self.assertEqual(renderer.stats()["voxel_backend"], "hardware")
 
 
-#: Reference asset for the material split evidence, and the voxel cluster in it the
+#: Reference asset for the material split evidence, and the voxel representation in it the
 #: numbers were measured against. Asset D is the smallest shipped tree and loads in
 #: about ten milliseconds, so this costs the suite far less than one extra frame.
 REAL_ASSET = "D"
-REAL_VOXEL_CLUSTER = 1
+REAL_VOXEL_REPRESENTATION = 1
 #: Two base colors far enough apart that a pixel can be assigned to one of them by
 #: distance alone. ``base_color`` reads the material constant with no lighting term.
 SPLIT_COLORS = ((0.90, 0.15, 0.15, 1.0), (0.12, 0.85, 0.25, 1.0))
@@ -1350,13 +1350,13 @@ def _nearest_color_masks(pixels, colors):
 class VoxelHeadOnLatticeTest(unittest.TestCase):
     """Contract 10.74: face on lattice blocks, head on, on both voxel units.
 
-    The acceptance fixture the backend has always been scored on is an organic fake cluster, and
+    The acceptance fixture the backend has always been scored on is an organic fake representation, and
     no face of it is ever exactly parallel to the image plane -- so it agreed between the two
     paths while a cube of two voxels per edge painted nothing at all. These are the shapes that
     reproduce it: an axis aligned block of occupied cells, seen down an axis, where every front
     face sits on one view depth and the publish pass has to accept a key equal to its own hull
     bound up to rounding. Growing the block is what makes the defect show: one voxel painted,
-    two per edge lost the whole cluster. Both units are swept, because the brick unit's boxes are
+    two per edge lost the whole representation. Both units are swept, because the brick unit's boxes are
     the ranges the file stored and the same rounding decides them too.
 
     Each case is asked for the mask the hardware path produced, with the pairing gate on the
@@ -1385,11 +1385,11 @@ class VoxelHeadOnLatticeTest(unittest.TestCase):
         renderer = _STATE["renderer"]
         dx, dy, dz = shape
         offsets = [(x, y, z) for x in range(dx) for y in range(dy) for z in range(dz)]
-        geo = _fake.brick_voxel_geometry(cluster=0, lod_error=self.PITCH,
+        geo = _fake.brick_voxel_geometry(representation_index=0, lod_error=self.PITCH,
                                         bricks=[((0, 0, 0), offsets)])
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
         up = renderer.geometry_cache.upload(geo, ident, gran)
-        return RenderItem(geo=up, node=3, cluster=0)
+        return RenderItem(geo=up, node=3, representation_index=0)
 
     @gpu
     def test_a_face_on_block_paints_the_pixels_hardware_paints(self):
@@ -1485,12 +1485,12 @@ class VoxelHeadOnLatticeTest(unittest.TestCase):
                 colors=[(0.8, 0.2, 0.2, 1.0)], alpha_clip=0.0))
             dx, dy, dz = shape
             offsets = [(x, y, z) for x in range(dx) for y in range(dy) for z in range(dz)]
-            geo = _fake.brick_voxel_geometry(cluster=0, lod_error=self.PITCH,
+            geo = _fake.brick_voxel_geometry(representation_index=0, lod_error=self.PITCH,
                                             bricks=[((0, 0, 0), offsets)])
             ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
             renderer.set_voxel_granularity("voxel")
             up = renderer.geometry_cache.upload(geo, ident, "voxel")
-            item = RenderItem(geo=up, node=3, cluster=0)
+            item = RenderItem(geo=up, node=3, representation_index=0)
             renderer.set_camera(*face_on(up.bounds, float(WIDTH) / float(HEIGHT),
                                          distance=distance, aim=aim))
             renderer.set_voxel_backend("hardware")
@@ -1524,7 +1524,7 @@ class VoxelHeadOnLatticeTest(unittest.TestCase):
         and the hardware path draws the frame whole.
 
         The defect is injected by severing the store (``NO_PUBLISH``) rather than by taking the
-        guard band out. Band removal is pose specific: it eats a whole cluster only where the front
+        guard band out. Band removal is pose specific: it eats a whole representation only where the front
         face rounds past the record's own bound, so it proves the witness fires at that pose and
         says nothing about the others. A store that cannot happen is the same signature everywhere,
         which is what these assertions need; ``test_a_blackout_from_the_hull_bound_is_never_silent``
@@ -1645,19 +1645,19 @@ class VoxelMaterialSplitTest(unittest.TestCase):
     """Contract 5.1/5.2: each voxel run keeps the material its brick declared.
 
     ``core.model.Geometry`` documents ``element_material`` as one id per **brick** for a
-    voxel cluster, while the renderer draws one box per voxel. Before phase 6 the two
-    sizes were compared and, when they disagreed, the whole cluster was drawn as
+    voxel representation, while the renderer draws one box per voxel. Before phase 6 the two
+    sizes were compared and, when they disagreed, the whole representation was drawn as
     material 0. On asset D that silently flattened 17804 of 198670 voxels (9.0 percent)
     and on asset A 221460 of 1574331 (14.1 percent) into one colour.
     """
 
     def test_fake_voxel_fixture_declares_the_brick_layout(self):
-        """The fixture must be shaped like a decoded cluster, not like a convenient one."""
+        """The fixture must be shaped like a decoded representation, not like a convenient one."""
         import dataclasses
 
         from atreeviewer.core.model import Geometry
 
-        geo = _fake.brick_voxel_geometry(cluster=7, lod_error=0.1)
+        geo = _fake.brick_voxel_geometry(representation_index=7, lod_error=0.1)
         fake_fields = [f.name for f in dataclasses.fields(geo)]
         core_fields = [f.name for f in dataclasses.fields(Geometry)]
         self.assertEqual(
@@ -1690,7 +1690,7 @@ class VoxelMaterialSplitTest(unittest.TestCase):
 
     def test_per_brick_column_expands_into_one_range_per_run(self):
         """Two bricks with two materials must become two ElementRanges."""
-        geo = _fake.brick_voxel_geometry(cluster=7, lod_error=0.1)
+        geo = _fake.brick_voxel_geometry(representation_index=7, lod_error=0.1)
         positions, indices = voxel_boxes(geo)
         self.assertEqual(indices.size, 5 * INDICES_PER_VOXEL)
         ranges = element_ranges(geo, indices.size)
@@ -1704,7 +1704,7 @@ class VoxelMaterialSplitTest(unittest.TestCase):
 
     def test_both_brick_columns_expand_the_same_way(self):
         """Either description of the layout is enough; only their absence is fatal."""
-        geo = _fake.brick_voxel_geometry(cluster=7, lod_error=0.1)
+        geo = _fake.brick_voxel_geometry(representation_index=7, lod_error=0.1)
         positions, indices = voxel_boxes(geo)
         want = [(r.first_element, r.count, r.material_index)
                 for r in element_ranges(geo, indices.size)]
@@ -1724,29 +1724,29 @@ class VoxelMaterialSplitTest(unittest.TestCase):
         """No silent material 0: an undecidable split has to be reported.
 
         Deleting the fallback is the point of the change, so the failure path is
-        asserted as a real exception with the cluster and both row counts in it.
+        asserted as a real exception with the representation and both row counts in it.
         """
         import copy
 
         positions, indices = voxel_boxes(
-            _fake.brick_voxel_geometry(cluster=7, lod_error=0.1)
+            _fake.brick_voxel_geometry(representation_index=7, lod_error=0.1)
         )
-        broken = copy.deepcopy(_fake.brick_voxel_geometry(cluster=9, lod_error=0.1))
+        broken = copy.deepcopy(_fake.brick_voxel_geometry(representation_index=9, lod_error=0.1))
         broken.element_material = np.asarray([0, 1, 2], np.uint32)
         broken.brick_counts = np.zeros(0, np.int32)
         broken.voxel_brick_index = np.zeros(0, np.int64)
         with self.assertRaises(GeometryUploadError) as caught:
             element_ranges(broken, indices.size)
         text = str(caught.exception)
-        self.assertIn("cluster 9", text, text)
+        self.assertIn("representation 9", text, text)
         self.assertIn("voxel_brick_index", text, text)
         self.assertIn("brick_counts", text, text)
-        # A mesh cluster keeps the same rule with the triangle as its element.
-        mesh = copy.deepcopy(_fake.cube_geometry(cluster=8))
+        # A mesh representation keeps the same rule with the triangle as its element.
+        mesh = copy.deepcopy(_fake.cube_geometry(representation_index=8))
         mesh.element_material = np.zeros((5,), np.uint32)
         with self.assertRaises(GeometryUploadError) as caught:
             element_ranges(mesh, int(np.asarray(mesh.indices).size))
-        self.assertIn("cluster 8", str(caught.exception))
+        self.assertIn("representation 8", str(caught.exception))
         # The one honest single range case: the asset declared no materials at all.
         silent = copy.deepcopy(broken)
         silent.element_material = np.zeros((0,), np.uint32)
@@ -1761,29 +1761,29 @@ class VoxelMaterialSplitTest(unittest.TestCase):
         import copy
 
         renderer = _STATE["renderer"]
-        broken = copy.deepcopy(_fake.brick_voxel_geometry(cluster=11, lod_error=0.1))
+        broken = copy.deepcopy(_fake.brick_voxel_geometry(representation_index=11, lod_error=0.1))
         broken.element_material = np.asarray([0, 1, 2], np.uint32)
         broken.brick_counts = np.zeros(0, np.int32)
         broken.voxel_brick_index = np.zeros(0, np.int64)
         ident = np.eye(4, dtype=np.float32)
         with self.assertRaises(GeometryUploadError):
             renderer.geometry_cache.upload(broken, ident)
-        # The same cluster with the layout restored uploads, so the guard rejects the
+        # The same representation with the layout restored uploads, so the guard rejects the
         # shape and not the voxel path.
-        good = _fake.brick_voxel_geometry(cluster=12, lod_error=0.1)
+        good = _fake.brick_voxel_geometry(representation_index=12, lod_error=0.1)
         uploaded = renderer.geometry_cache.upload(good, ident)
         self.assertEqual(len(uploaded.ranges), 2, str(uploaded.ranges))
 
     @gpu
-    def test_real_voxel_cluster_paints_two_material_colors(self):
-        """The pixel proof: the two runs of a real cluster really differ in colour."""
+    def test_real_voxel_representation_paints_two_material_colors(self):
+        """The pixel proof: the two runs of a real representation really differ in colour."""
         resource = _real_resource()
         renderer = _STATE["renderer"]
-        geo = resource.geometry(REAL_VOXEL_CLUSTER)
+        geo = resource.geometry(REAL_VOXEL_REPRESENTATION)
         ident = np.eye(4, dtype=np.float32)
         uploaded = renderer.geometry_cache.upload(geo, ident)
         self.assertGreaterEqual(len(uploaded.ranges), 2, str(uploaded.ranges))
-        item = RenderItem(geo=uploaded, node=0, cluster=REAL_VOXEL_CLUSTER)
+        item = RenderItem(geo=uploaded, node=0, representation_index=REAL_VOXEL_REPRESENTATION)
         camera = camera_util.fit_view(uploaded.bounds, float(WIDTH) / float(HEIGHT))[:3]
         materials = _fake.material_table(colors=SPLIT_COLORS, alpha_clip=0.0)
         wanted = [tuple(int(round(c * 255.0)) for c in color[:3]) for color in SPLIT_COLORS]
@@ -1829,7 +1829,7 @@ class VoxelMaterialSplitTest(unittest.TestCase):
             )
 
     def test_real_asset_degenerate_normals_agree_between_backends(self):
-        """On a shipped cluster the two backends light each voxel at the same angle.
+        """On a shipped representation the two backends light each voxel at the same angle.
 
         The deterministic case above can only prove equality where one voxel is one
         color, because then nothing about how a pixel was resolved shows in the pixel. A
@@ -1838,20 +1838,20 @@ class VoxelMaterialSplitTest(unittest.TestCase):
         its centre, and the order in which the two rasterizers resolve coincident surfaces
         becomes visible as well: the compute pass publishes with an atomic over a depth
         key, and for two touching boxes that key is a tie whose winner is whichever lane
-        lands first. Measured on this cluster, a rerun of the compute pass alone moves a
+        lands first. Measured on this representation, a rerun of the compute pass alone moves a
         handful of pixels of a still frame, which is the floor any cross backend
         comparison here has to sit above.
 
         So this is an aggregate gate rather than a byte gate: the covered area agrees, and
         the angle between the two directions at a covered pixel stays small. It is small
-        because this cluster is fitted to the frame, so a voxel is a few pixels wide and
+        because this representation is fitted to the frame, so a voxel is a few pixels wide and
         the centre answer is the fragment answer to within the quantisation the channel
         can show; ``VoxelNormalByteTest.test_voxel_normal_paints_the_visible_mean_of_the_stored_lobe``
         in ``test_render_channels.py`` is the case where the two are deliberately far apart.
         """
         resource = _real_resource()
         renderer = _STATE["renderer"]
-        geo = resource.geometry(REAL_VOXEL_CLUSTER)
+        geo = resource.geometry(REAL_VOXEL_REPRESENTATION)
         colors = np.asarray(geo.colors, np.float32).reshape(-1, 4)
         # The encoding's own switch, not a knee fitted on one asset: a byte at or above
         # 0.5 is the case where the mean of the visible half is not the stored axis, which
@@ -1859,11 +1859,11 @@ class VoxelMaterialSplitTest(unittest.TestCase):
         broad = float(np.mean(colors[:, 3] >= 0.5))
         ident = np.eye(4, dtype=np.float32)
         uploaded = renderer.geometry_cache.upload(geo, ident)
-        item = RenderItem(geo=uploaded, node=0, cluster=REAL_VOXEL_CLUSTER)
+        item = RenderItem(geo=uploaded, node=0, representation_index=REAL_VOXEL_REPRESENTATION)
         camera = camera_util.fit_view(uploaded.bounds, float(WIDTH) / float(HEIGHT))[:3]
         self.assertGreater(
             broad, 0.05,
-            "no voxel of this cluster has a byte at or above the encoding's own switch, "
+            "no voxel of this representation has a byte at or above the encoding's own switch, "
             "so nothing here tests that half of the rule",
         )
         for channel in ("vertex_normal", "world_normal"):
@@ -1928,8 +1928,8 @@ class VoxelMaterialSplitTest(unittest.TestCase):
         self.addCleanup(raster.dispose)
         ident = np.eye(4, dtype=np.float32)
         geo = raster.geometry_cache.upload(
-            _fake.brick_voxel_geometry(cluster=57, lod_error=0.1), ident)
-        item = RenderItem(geo=geo, node=3, cluster=57)
+            _fake.brick_voxel_geometry(representation_index=57, lod_error=0.1), ident)
+        item = RenderItem(geo=geo, node=3, representation_index=57)
         camera = camera_util.fit_view(
             geo.bounds, float(WIDTH) / float(HEIGHT))[:3]
         # Display level 5: one step the linear grid does not have. 0.02 linearizes to
@@ -1983,13 +1983,13 @@ def _unit_normals(rgb):
 class VoxelSpaceRuleTest(unittest.TestCase):
     """Contract section 4 and docs/FORMAT.md: local places, assembly never does.
 
-    ``core.hierarchy.space_name`` raises for a cluster no node references, and the comment
+    ``core.hierarchy.space_name`` raises for a representation no node references, and the comment
     there says why: guessing draws the geometry in the wrong space.  Measured on the format
-    4 asset D, 145 of its 177 tree-referenced clusters are assembly space and 32 answer
+    4 asset D, 145 of its 177 tree-referenced representations are assembly space and 32 answer
     local (``py tools/_mip_scan.py``, which derives the split from the owner rule in
     ``docs/FORMAT.md`` section 6; ``test_real_asset_spaces_follow_the_same_rule`` below
     reads the same split back out of the product reader).  The archived v3 build of the
-    same tree read 147 assembly to 20 part of 167, which is the pair this docstring carried
+    same tree read 147 assembly to 20 local of 167, which is the pair this docstring carried
     before the reauthor.  Almost all of the geometry on screen depends on this rule being
     read rather than assumed, which is why an unreadable space stays an error and never
     becomes a default.
@@ -2004,7 +2004,7 @@ class VoxelSpaceRuleTest(unittest.TestCase):
             self._error = error
             self._transform_error = transform_error
 
-        def cluster_space(self, cluster):
+        def representation_space(self, representation_index):
             if self._error is not None:
                 raise RuntimeError(self._error)
             return self._space
@@ -2014,13 +2014,13 @@ class VoxelSpaceRuleTest(unittest.TestCase):
                 raise RuntimeError(self._transform_error)
             return self._matrix
 
-    def test_local_cluster_takes_the_node_transform(self):
+    def test_local_representation_takes_the_node_transform(self):
         shift = np.eye(4, dtype=np.float32)
         shift[0, 3] = 1.5
         out = transform_for(self._Stub(DRAW_SPACE_LOCAL, shift), 3, 0)
         self.assertTrue(np.allclose(out, shift), str(out))
 
-    def test_assembly_cluster_keeps_the_identity(self):
+    def test_assembly_representation_keeps_the_identity(self):
         """A BVH proxy is already in world coordinates; the node matrix would double it."""
         shift = np.eye(4, dtype=np.float32)
         shift[0, 3] = 1.5
@@ -2037,9 +2037,9 @@ class VoxelSpaceRuleTest(unittest.TestCase):
         self.assertEqual(int(local_view[21]), 0)
 
     def test_assembly_voxel_fixture_uploads_untransformed(self):
-        """The fixture dev2 never had: an assembly space voxel cluster."""
+        """The fixture dev2 never had: an assembly space voxel representation."""
         geo = _fake.brick_voxel_geometry(
-            cluster=21, lod_error=0.12, space="assembly"
+            representation_index=21, lod_error=0.12, space="assembly"
         )
         self.assertEqual(geo.space, "assembly")
         shift = np.eye(4, dtype=np.float32)
@@ -2054,7 +2054,7 @@ class VoxelSpaceRuleTest(unittest.TestCase):
         np.testing.assert_array_equal(
             np.asarray(uploaded.transform, np.float32).reshape(4, 4),
             np.eye(4, dtype=np.float32),
-            "an assembly cluster got the instance matrix",
+            "an assembly representation got the instance matrix",
         )
         params = pack_draw_params(
             uploaded.transform, space=uploaded.space,
@@ -2063,14 +2063,14 @@ class VoxelSpaceRuleTest(unittest.TestCase):
         self.assertEqual(int(params[21]), 1, str(params[:24]))
 
     def test_unknown_space_is_an_error_not_a_guess(self):
-        """A cluster whose space cannot be read must not default to a transform rule."""
+        """A representation whose space cannot be read must not default to a transform rule."""
         shift = np.eye(4, dtype=np.float32)
         shift[2, 3] = 3.0
-        stub = self._Stub(None, shift, error="cluster 77 is not referenced by any node")
+        stub = self._Stub(None, shift, error="representation 77 is not referenced by any node")
         with self.assertRaises(GeometryUploadError) as caught:
             transform_for(stub, 1, 77)
         text = str(caught.exception)
-        self.assertIn("cluster 77", text, text)
+        self.assertIn("representation 77", text, text)
         self.assertIn("no transform rule applies", text, text)
         self.assertNotIn("\n", text)
 
@@ -2143,21 +2143,21 @@ class VoxelSpaceRuleTest(unittest.TestCase):
             rep = resource.default_representation(node)
             if rep is None:
                 continue
-            cluster = int(rep.cluster)
-            if str(resource.cluster_space(cluster)) not in DRAW_SPACE_LANES:
-                picked = (node, cluster)
+            representation_index = int(rep.representation_index)
+            if str(resource.representation_space(representation_index)) not in DRAW_SPACE_LANES:
+                picked = (node, representation_index)
                 break
         self.assertIsNotNone(
             picked,
             "asset %s answers only spaces this layer accepts, so there is nothing to pin"
             % REAL_ASSET)
-        node, cluster = picked
-        token = str(resource.cluster_space(cluster))
+        node, representation_index = picked
+        token = str(resource.representation_space(representation_index))
         with self.assertRaises(GeometryUploadError) as refused:
-            transform_for(resource, node, cluster)
+            transform_for(resource, node, representation_index)
         text = str(refused.exception)
-        print("  real %s node %d cluster %d: reader says %r -> %s"
-              % (REAL_ASSET, node, cluster, token, text))
+        print("  real %s node %d representation %d: reader says %r -> %s"
+              % (REAL_ASSET, node, representation_index, token, text))
         self.assertIn(repr(token), text, text)
         self.assertIn("is not one of", text, text)
         self.assertNotIn("\n", text)
@@ -2167,59 +2167,59 @@ class VoxelSpaceRuleTest(unittest.TestCase):
 
         The stub above proves the branch; this one proves the branch against the tree
         the renderer actually sees, because that is where a wrong answer puts geometry
-        in the wrong space.  A space the reader names with the retired ``part`` spelling
+        in the wrong space.  A space the reader names with the retired ``local`` spelling
         cannot be placed here yet -- ``transform_for`` refuses a token outside
-        ``geometry.DRAW_SPACE_LANES``, and the rename of ``core.model.SPACE_PART`` is the
+        ``geometry.DRAW_SPACE_LANES``, and the rename of ``core.model.SPACE_LOCAL`` is the
         same-wave change that closes it -- so those picks are asserted as refusals, which
         is the loud half of the same rule rather than a hole in it.
         """
         resource = _real_resource()
         spread = {}
-        for cluster in range(resource.cluster_count()):
+        for representation in range(resource.representation_count()):
             try:
-                space = str(resource.cluster_space(cluster))
+                space = str(resource.representation_space(representation))
             except Exception:
                 space = "unreferenced"
             spread[space] = spread.get(space, 0) + 1
-        print("  real %s clusters by space: %s" % (REAL_ASSET, spread))
+        print("  real %s representations by space: %s" % (REAL_ASSET, spread))
         self.assertGreater(spread.get(DRAW_SPACE_ASSEMBLY, 0),
                            sum(v for k, v in spread.items()
                                if k != DRAW_SPACE_ASSEMBLY),
                            "the asset has no assembly majority to test: %s" % spread)
         self.assertEqual(spread.get("unreferenced", 0), 0,
-                         "a cluster answered no space: %s" % spread)
+                         "a representation answered no space: %s" % spread)
         counts = {}
         picks = {}
         for node in range(resource.node_count()):
             rep = resource.default_representation(node)
             if rep is None:
                 continue
-            cluster = int(rep.cluster)
+            representation_index = int(rep.representation_index)
             try:
-                space = str(resource.cluster_space(cluster))
+                space = str(resource.representation_space(representation_index))
             except Exception:
                 continue
             counts[space] = counts.get(space, 0) + 1
-            picks.setdefault(space, (node, cluster))
+            picks.setdefault(space, (node, representation_index))
         print("  real %s representations by space: %s" % (REAL_ASSET, counts))
         self.assertGreater(
             sum(counts.values()), 0, "the asset answered no space at all")
-        for space, (node, cluster) in sorted(picks.items()):
+        for space, (node, representation_index) in sorted(picks.items()):
             if space not in DRAW_SPACE_LANES:
                 with self.assertRaises(GeometryUploadError):
-                    transform_for(resource, node, cluster)
+                    transform_for(resource, node, representation_index)
                 continue
-            matrix = transform_for(resource, node, cluster)
+            matrix = transform_for(resource, node, representation_index)
             want = resource.node_transform(node)
             if space == DRAW_SPACE_ASSEMBLY:
                 np.testing.assert_allclose(
                     matrix, np.eye(4, dtype=np.float32), atol=1.0e-6,
-                    err_msg="assembly cluster %d got the node transform" % cluster,
+                    err_msg="assembly representation %d got the node transform" % representation_index,
                 )
             else:
                 np.testing.assert_allclose(
                     matrix, np.asarray(want, np.float32), atol=1.0e-6,
-                    err_msg="%s cluster %d ignored the node transform" % (space, cluster),
+                    err_msg="%s representation %d ignored the node transform" % (space, representation_index),
                 )
 
     def test_indices_per_voxel_is_defined_once(self):
@@ -2267,7 +2267,7 @@ class DrawSpaceAbiTest(unittest.TestCase):
         ("vertex_count", 26, "u32", 1),
         ("index_count", 27, "u32", 1),
         ("node", 28, "i32", 1),
-        ("cluster", 29, "i32", 1),
+        ("representation_index", 29, "i32", 1),
         ("axis_normal", 30, "u32", 1),
         ("color_a_data", 31, "u32", 1),
     )
@@ -2314,7 +2314,7 @@ class DrawSpaceAbiTest(unittest.TestCase):
         by_name = dict((name, first) for name, first, _t, _l in fields)
         self.assertEqual(by_name["space"], 21)
         self.assertEqual(by_name["lod_error"], 20)
-        self.assertEqual(by_name["cluster"], 29)
+        self.assertEqual(by_name["representation_index"], 29)
         self.assertEqual(by_name["color_a_data"], 31)
 
     def test_pack_matches_the_shader_lane_of_each_named_field(self):
@@ -2325,7 +2325,7 @@ class DrawSpaceAbiTest(unittest.TestCase):
             shift, color=(0.5, 0.25, 0.125, 1.0), lod_error=0.0625,
             space=DRAW_SPACE_ASSEMBLY, two_sided=1, material_index=3,
             has_tangent=1, has_color=0, vertex_count=11, index_count=12,
-            node=13, cluster=14, axis_normal=1, color_a_data=2,
+            node=13, representation_index=14, axis_normal=1, color_a_data=2,
         )
         floats = record.view(np.float32)
         words = record.view(np.uint32)
@@ -2339,7 +2339,7 @@ class DrawSpaceAbiTest(unittest.TestCase):
         for lane, want in ((22, 1), (23, 3), (24, 1), (25, 0), (26, 11), (27, 12),
                            (30, 1), (31, 2)):
             self.assertEqual(int(words[lane]), want, "lane %d moved" % lane)
-        # ``node`` and ``cluster`` are signed in the struct, so they are pinned as int32.
+        # ``node`` and ``representation`` are signed in the struct, so they are pinned as int32.
         self.assertEqual(int(np.uint32(words[28]).astype(np.int32)), 13)
         self.assertEqual(int(np.uint32(words[29]).astype(np.int32)), 14)
 
@@ -2357,7 +2357,7 @@ class DrawSpaceAbiTest(unittest.TestCase):
             def __init__(self, space):
                 self._space = space
 
-            def cluster_space(self, cluster):
+            def representation_space(self, representation_index):
                 return self._space
 
             def node_transform(self, node):
@@ -2376,8 +2376,8 @@ class DrawSpaceAbiTest(unittest.TestCase):
             sorted(DRAW_SPACE_LANES), sorted([DRAW_SPACE_ASSEMBLY, DRAW_SPACE_LOCAL]),
             "the accepted space vocabulary grew without this test being told")
 
-    def test_the_retired_part_token_is_refused(self):
-        """``part`` is not a space this layer knows, so it cannot buy a transform rule.
+    def test_the_retired_part_token_is_refused(self):  # naming:keep
+        """``local`` is not a space this layer knows, so it cannot buy a transform rule.
 
         The failure is the point: before this change any token at all fell through to the
         local branch, so a renamed constant or a truncated reply drew geometry under a
@@ -2419,7 +2419,7 @@ class VoxelAxisNormalTest(unittest.TestCase):
             view = pack_draw_params(eye, axis_normal=value).view(np.uint32)
             self.assertEqual(int(view[30]), want, str(view[28:32]))
         # The default is the mesh answer, so a caller that forgets the argument cannot
-        # turn a part's own normals around.
+        # turn a row's own normals around.
         self.assertEqual(int(pack_draw_params(eye).view(np.uint32)[30]), 0)
         # Still 32 slots: the record is the shader's struct, and a 33rd lane would
         # outgrow the storage binding's min_binding_size and fail every pipeline.
@@ -2436,7 +2436,7 @@ class VoxelAxisNormalTest(unittest.TestCase):
         ``shade_fragment`` multiplies the vertex colour into the fragment alpha only
         when that lane means opacity. With the real material clip of 0.333 in the way,
         reading the anisotropy byte as alpha discarded 0.30 of every voxel leaf from
-        the material channels while the attribute channels kept it, so the same cluster
+        the material channels while the attribute channels kept it, so the same representation
         looked denser on vertex_normal than on world_normal. The two payload codes say
         which of the two a draw carries, and only the anisotropy one lets the normal
         decode read the byte at all.
@@ -2445,7 +2445,7 @@ class VoxelAxisNormalTest(unittest.TestCase):
         for value, want in ((0, 0), (1, 1), (2, 2)):
             view = pack_draw_params(eye, color_a_data=value).view(np.uint32)
             self.assertEqual(int(view[31]), want, str(view[28:32]))
-        # The default is the mesh answer again, so a part's own vertex alpha still clips.
+        # The default is the mesh answer again, so a row's own vertex alpha still clips.
         self.assertEqual(int(pack_draw_params(eye).view(np.uint32)[31]), 0)
         # The two voxel words are separate: one is about the normal's sign, the other
         # about what the colour lane holds, and an asset could carry one without the
@@ -2516,8 +2516,8 @@ class VoxelAxisNormalTest(unittest.TestCase):
         """
         renderer = _STATE["renderer"]
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
-        ndf = _fake.brick_voxel_geometry(cluster=12, lod_error=0.12)
-        plain = _fake.brick_voxel_geometry(cluster=13, lod_error=0.12, voxel_ndf=0)
+        ndf = _fake.brick_voxel_geometry(representation_index=12, lod_error=0.12)
+        plain = _fake.brick_voxel_geometry(representation_index=13, lod_error=0.12, voxel_ndf=0)
         # Both stay referenced: an entry only counts as its geometry while the object
         # behind ``id(geo)`` is still alive.
         keep = [ndf, plain]
@@ -2529,7 +2529,7 @@ class VoxelAxisNormalTest(unittest.TestCase):
 
 
 class VoxelGranularityTest(unittest.TestCase):
-    """Contract 10.67: what one drawn box of a voxel cluster stands for.
+    """Contract 10.67: what one drawn box of a voxel representation stands for.
 
     ``voxel`` is an occupied cell, ``voxel_brick`` is one stored ``PackedBrick`` at its
     own ``origin .. origin + block_max`` range. The class is the CPU half of that claim
@@ -2539,7 +2539,7 @@ class VoxelGranularityTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.geo = _fake.brick_voxel_geometry(cluster=2, lod_error=0.12)
+        self.geo = _fake.brick_voxel_geometry(representation_index=2, lod_error=0.12)
         self.pitch = np.float32(self.geo.voxel_size)
         self.origin = np.asarray(self.geo.brick_origin, np.float32).reshape(-1, 3)
         self.extent = np.asarray(self.geo.brick_extent, np.float32).reshape(-1, 3)
@@ -2562,7 +2562,7 @@ class VoxelGranularityTest(unittest.TestCase):
             int(np.unique(halves).size), 1, "a cell box is cubic at cell granularity")
 
     def test_an_unknown_unit_is_refused_by_name(self):
-        for bad in ("voxel_cluster", "brick", "cells", 4, "mesh"):
+        for bad in ("voxel_representation", "brick", "cells", 4, "mesh"):
             with self.assertRaises(ValueError):
                 voxel_module.normalize_unit(bad)
         self.assertEqual(
@@ -2630,7 +2630,7 @@ class VoxelGranularityTest(unittest.TestCase):
         self.assertEqual(bricks, self.geo.brick_count)
         self.assertLess(bricks, cells, "the fixture no longer separates the two units")
 
-    def test_a_cluster_without_brick_rows_refuses_the_brick_unit(self):
+    def test_a_representation_without_brick_rows_refuses_the_brick_unit(self):
         """No invented 4x4x4 and no silent fallback to cells: the shape is reported."""
         import copy
 
@@ -2640,7 +2640,7 @@ class VoxelGranularityTest(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             voxel_module.voxel_units(blind, "voxel_brick")
         message = str(caught.exception)
-        self.assertIn("cluster 2", message)
+        self.assertIn("representation 2", message)
         self.assertIn("no brick rows", message)
         mismatched = copy.deepcopy(self.geo)
         mismatched.brick_extent = np.zeros((1, 3), np.int32)
@@ -2793,7 +2793,7 @@ class VoxelGranularityTest(unittest.TestCase):
         extra.brick_counts = np.array([2, 2, 1], np.int32)
         with self.assertRaises(GeometryUploadError) as caught:
             pack_voxel_records(extra, "voxel_brick")
-        self.assertIn("cluster 2", str(caught.exception))
+        self.assertIn("representation 2", str(caught.exception))
         self.assertIn("3 bricks", str(caught.exception))
         self.assertIn("2 boxes", str(caught.exception))
 
@@ -2875,7 +2875,7 @@ class VoxelGranularityTest(unittest.TestCase):
     def test_a_brick_past_the_half_cell_margin_stays_in_the_frame(self):
         """The cull box has to contain the boxes being drawn, at the unit actually drawn.
 
-        Two ways to name the clusters a viewer can see, computed independently in one pose.
+        Two ways to name the representations a viewer can see, computed independently in one pose.
         The first is the box the raster really gets: ``voxel_units`` answers a brick's half
         range as ``brick_extent * pitch / 2``, and ``pack_voxel_records`` copies that into the
         record's extent lane, which is the lane ``setup_voxel`` walks. The second is the box
@@ -2884,15 +2884,15 @@ class VoxelGranularityTest(unittest.TestCase):
 
         A single occupied cell at offset ``(3,3,3)`` of a four wide brick puts the centre at
         ``0.35`` and the brick box at ``[0, 0.4]``, so the cull box is short by three cells on
-        the low side. The pose here aims a four degree cone at the low part of that brick, so
+        the low side. The pose here aims a four degree cone at the low end of that brick, so
         the centre box misses it entirely and the brick box is mostly inside it. With the drawn
-        hull the cluster is in the job list and paints; with the fallback it is culled and
-        paints nothing. Ruling 10.67 measured the shipped assets at zero over-reach per cluster
+        hull the representation is in the job list and paints; with the fallback it is culled and
+        paints nothing. Ruling 10.67 measured the shipped assets at zero over-reach per representation
         because their bricks fill their lattice -- a property of the bake, not a rule, and not
         something a cull may rely on.
 
         Measured once per granularity, because the two units answer different boxes for one
-        cluster: at cell granularity the drawn hull and the inflated centre box are the same
+        representation: at cell granularity the drawn hull and the inflated centre box are the same
         box, which is what the last block below asserts.
         """
         renderer = _STATE["renderer"]
@@ -2935,14 +2935,14 @@ class VoxelGranularityTest(unittest.TestCase):
             hull[None], planes)[0]), "the drawn box misses the cone")
         self.assertFalse(bool(voxel_compute_module.boxes_in_frustum(
             fallback[None], planes)[0]), "the cull box is inside the cone too")
-        item = RenderItem(geo=brick, node=31, cluster=31)
+        item = RenderItem(geo=brick, node=31, representation_index=31)
         try:
             renderer.set_items([])
             before = len(renderer._runtime_notes or ())
             pixels, _ms = shoot(NEUTRAL_CHANNEL, "compute", items=[item], camera=camera)
             visible = renderer._raster.stats()["visible"]
             kept = int(coverage(pixels).sum())
-            self.assertEqual(visible["clusters"], 1, visible)
+            self.assertEqual(visible["representations"], 1, visible)
             self.assertEqual(visible["culled"], 0, visible)
             # The renderer keeps runtime notes for the whole session, so compare against
             # what this frame added rather than against the whole list.
@@ -2957,15 +2957,15 @@ class VoxelGranularityTest(unittest.TestCase):
             brick.box_bounds = hull
             renderer.set_items([])
         print("  brick in the cone: with the drawn hull %d px, with the half cell margin "
-              "%d px (clusters %d, culled %d)"
-              % (kept, dropped, blind["clusters"], blind["culled"]))
+              "%d px (representations %d, culled %d)"
+              % (kept, dropped, blind["representations"], blind["culled"]))
         self.assertGreater(kept, 400, "the brick painted nothing in a cone aimed at it")
-        self.assertEqual(blind["clusters"], 0, blind)
+        self.assertEqual(blind["representations"], 0, blind)
         self.assertGreaterEqual(blind["culled"], 1, blind)
         self.assertLess(dropped, kept, "the premature cull cost nothing visible")
         self.assertIn("fell back to a half cell margin",
                       " | ".join(renderer._runtime_notes or ()))
-        # The other granularity, same cluster: a cell's box is the centre grown by half an
+        # The other granularity, same representation: a cell's box is the centre grown by half an
         # edge, so the two rules agree and the margin was never wrong here. This is the
         # measurement the shipped assets report as zero over-reach, done on the box rule
         # rather than on the bake.
@@ -2980,13 +2980,13 @@ class VoxelGranularityTest(unittest.TestCase):
                     "different boxes, which they should not be",
         )
 
-    def test_the_cache_holds_both_units_of_one_cluster(self):
+    def test_the_cache_holds_both_units_of_one_representation(self):
         """Switching granularity is an upload of the other shape, and back is a hit."""
         from atreeviewer.render.geometry import GeometryCache
 
         adapter, device, queue = device_util.get_device()
         cache = GeometryCache(device)
-        geo = _fake.brick_voxel_geometry(cluster=31, lod_error=0.12)
+        geo = _fake.brick_voxel_geometry(representation_index=31, lod_error=0.12)
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
         try:
             cells = cache.upload(geo, ident, "voxel")
@@ -3034,7 +3034,7 @@ class VoxelGranularityTest(unittest.TestCase):
         ident = np.diag([1.0, 1.0, 1.0, 1.0]).astype(np.float32)
         geo = _STATE["voxels"]
         bricks = renderer.geometry_cache.upload(geo, ident, "voxel_brick")
-        item = RenderItem(geo=bricks, node=2, cluster=2)
+        item = RenderItem(geo=bricks, node=2, representation_index=2)
         low, high = voxel_module.voxel_aabb(geo, "voxel_brick")
         camera = camera_util.fit_view(
             np.array([low, high], np.float32), float(WIDTH) / float(HEIGHT))[:3]
@@ -3042,7 +3042,7 @@ class VoxelGranularityTest(unittest.TestCase):
         self.assertEqual(renderer.voxel_granularity(), "voxel_brick",
                          "the renderer forgot the unit it was told")
         with self.assertRaises(ValueError):
-            renderer.set_voxel_granularity("voxel_cluster")
+            renderer.set_voxel_granularity("voxel_representation")
         frames = {}
         for backend in ("hardware", "compute"):
             pixels, _ms = shoot(NEUTRAL_CHANNEL, backend, items=[item], camera=camera)

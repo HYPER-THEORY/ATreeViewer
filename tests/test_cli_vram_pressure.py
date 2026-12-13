@@ -519,7 +519,7 @@ class FullSelectionPressureTest(VramChildCase):
             self.assertTrue(err, "a failed reply must state why it failed")
             self.assertNotIn("\n", err.strip(), "the refusal is not a single line")
             self.assertIn("geometry upload failed", err, "the refusal does not name the geometry upload: %s" % err[:200])
-            self.assertIn("cluster", err, "the refusal does not say which cluster failed: %s" % err[:200])
+            self.assertIn("representation", err, "the refusal does not say which representation failed: %s" % err[:200])
             self.assertGreater(counters["geometry_evictions"], 0, "the frame failed while the cache claims it evicted nothing, the bound is not engaged")
             print(
                 "every node of A (%d): refused after %.2f s at %.1f MiB live / %.0f MiB budget with %d evictions: %s"

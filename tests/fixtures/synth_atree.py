@@ -13,7 +13,7 @@ It writes format version 4. The layout is reproduced field for field from
 Version 3 is not written and not read: the builder dropped it, so the fixture
 dropped it too. What that means for this module:
 
-* the header is 168 bytes and has no builder_version, no max_cluster_bricks and
+* the header is 168 bytes and has no ``builder_version``, no ``max_cluster_bricks`` and
   no tail padding. It is written from HEADER_FIELDS below, so the offsets the
   writer uses and the offsets read_back parses are the same table.
 * an instance record is a transform plus a max scale only. There is no source
@@ -260,7 +260,7 @@ def _header_extent():
 assert _header_extent() == HEADER_SIZE, "the header table must cover exactly 168 bytes"
 
 # PackedInstance: rows 0-2 of the placement matrix plus its largest axis scale.
-# The v3 part_index lane is gone from the format, so nothing here names it.
+# The v3 ``part_index`` lane is gone from the format, so nothing here names it.
 INSTANCE_DTYPE = np.dtype(
     [
         ("transform", "<f4", (3, 4)),
@@ -1506,7 +1506,7 @@ class AtreeBuilder(object):
         header = bytearray(b"\x00" * HEADER_SIZE)
         # Every offset comes from HEADER_FIELDS, the same table read_back unpacks,
         # so the writer and the checker cannot drift from each other. The v3
-        # builder_version lane and max_cluster_bricks are gone from the format:
+        # ``builder_version`` lane and ``max_cluster_bricks`` are gone from the format:
         # there is nowhere in 168 bytes to put them.
         write_header_field(header, "magic", MAGIC)
         write_header_field(header, "container_version", CONTAINER_VERSION)

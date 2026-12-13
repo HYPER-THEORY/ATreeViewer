@@ -1046,7 +1046,7 @@ class OwnershipBoundaryTest(unittest.TestCase):
             owner = {}
             for node in range(real.resource.node_count()):
                 row = real.default_representation(node)
-                owner[node] = None if row is None else (row["cluster"], row["kind"])
+                owner[node] = None if row is None else (row["representation_index"], row["kind"])
             original = cli_controller._optional
             degraded = cli_controller.HeadlessController(fallback_reader=True)
 
@@ -1063,7 +1063,7 @@ class OwnershipBoundaryTest(unittest.TestCase):
                 )
                 for node in range(degraded.resource.node_count()):
                     row = degraded.default_representation(node)
-                    mine = None if row is None else (row["cluster"], row["kind"])
+                    mine = None if row is None else (row["representation_index"], row["kind"])
                     self.assertEqual(
                         mine,
                         owner[node],
@@ -1118,8 +1118,8 @@ class OwnershipBoundaryTest(unittest.TestCase):
             row = degraded.default_representation(node)
             self.assertIsNotNone(row, "a leaf with only voxels has to get a representation")
             self.assertEqual(
-                (row["cluster"], row["kind"]),
-                (finest["cluster"], finest["kind"]),
+                (row["representation_index"], row["kind"]),
+                (finest["representation_index"], finest["kind"]),
                 "a meshless leaf must get its finest voxel level, the owner's third rule",
             )
             errors = [rep["lod_error"] for rep in trimmed if rep.get("lod_error") is not None]
