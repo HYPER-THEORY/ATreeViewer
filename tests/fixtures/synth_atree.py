@@ -6,26 +6,51 @@ the real parser lives on another branch and it doubles as an independent
 cross check of contract section 2 (this writer and dev1's reader must agree on
 every byte).
 
+It writes format version 4. The layout is reproduced field for field from
+``ARP/Source/AssemblyTree/Builder/AssemblyTreeResources.h`` and ``.cpp``
+(``FileHeader`` with ``static_assert(sizeof(FileHeader) == 168)``,
+``PackedInstance`` == 52, ``PackedNode`` == 76, ``PackedCluster`` == 64).
+Version 3 is not written and not read: the builder dropped it, so the fixture
+dropped it too. What that means for this module:
+
+* the header is 168 bytes and has no builder_version, no max_cluster_bricks and
+  no tail padding. It is written from HEADER_FIELDS below, so the offsets the
+  writer uses and the offsets read_back parses are the same table.
+* an instance record is a transform plus a max scale only. There is no part
+  index any more: which representations a placement draws comes from the leaf
+  nodes that name the instance, so ``add_instance`` takes a transform and
+  nothing else, and the group a mesh representation and its voxel levels belong
+  to is keyed by the mesh representation index.
+* a node's voxel chain is ordered **fine to coarse**, LOD0 first (the voxel
+  cluster's lod_error is its voxel size, so that is non-decreasing lod_error).
+  ``pack`` emits the chain in that order however the caller listed it and says
+  so in the manifest, because the file has no other way to express the order.
+
 What the generator can express:
 
-* the 240 byte header with all twelve array counts;
+* the 168 byte header with all twelve array counts;
 * any material table (>= 3 materials, NUL terminated blob padded to 4 bytes);
 * mesh clusters with tangents, vertex colors and up to four UV sets, so the
   attribute stride formula 4 + 4*tangents + 4*colors + 4*uvs is exercised;
 * voxel clusters made of packed 4x4x4 bricks, including sparse masks, fully
   occupied masks, blockMax combinations from 1 to 4 and brick positions that
   cross the 19 bit sign boundary and the two word split of the Y component;
-* part space voxel level chains with increasing lod_error and assembly space
-  proxies owned by BVH internal nodes;
+* part space voxel level chains listed coarse to fine or fine to coarse, which
+  are always written fine to coarse, and assembly space proxies owned by BVH
+  internal nodes;
 * leaf instances with rotation plus anisotropic scale;
 * multi segment material ranges for both meshes and voxels;
 * non trivial uv bias/scale decode infos;
 * payload either raw (flags 0) or lz4 frame compressed when lz4 is importable.
 
+Terminology note: the viewer wide rename of part and cluster to representation
+is owned by dev2 (docs/NAMING.md) and is deliberately NOT applied here yet. The
+bytes are v4; the names change in one pass once that contract lands.
+
 Public entry points:
 
-    write_default_asset(path, compress=False) -> dict
-    write_torture_asset(path, compress=False) -> dict
+    write_default_asset(path, compress=False) -> dict   # in synth_assets
+    write_torture_asset(path, compress=False) -> dict   # in synth_assets
     read_back(path) -> dict          # independent minimal parser
     verify_written(path, manifest)   # raises AssertionError with ASCII text
 """
@@ -40,9 +65,9 @@ import numpy as np
 
 MAGIC = b"ATRE"
 CONTAINER_VERSION = 2
-FORMAT_VERSION = 3
+FORMAT_VERSION = 4
 FLAG_COMPRESSED = 1
-HEADER_SIZE = 240
+HEADER_SIZE = 168
 
 BRICK_SIZE = 4
 VOXELS_PER_BRICK = 64
@@ -71,11 +96,71 @@ ARRAY_NAMES = (
     "voxel_attributes",
 )
 
-ELEMENT_SIZES = (1, 56, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1)
+ELEMENT_SIZES = (1, 52, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1)
 
+# One entry per header field: name, struct format, byte offset. The writer packs
+# from this table and read_back unpacks from it, and the assert below proves the
+# table tiles [0, HEADER_SIZE) exactly, which is what the builder's
+# static_assert(sizeof(FileHeader) == 168) says about the C++ struct: explicit
+# 32 bit fields, no implicit padding, nothing after the count table.
+HEADER_FIELDS = (
+    ("magic", "4s", 0),
+    ("container_version", "<I", 4),
+    ("format_version", "<I", 8),
+    ("flags", "<I", 12),
+    ("payload_size", "<Q", 16),
+    ("voxel_materials_mask", "<Q", 24),
+    ("num_rays", "<I", 32),
+    ("ray_backup", "<f", 36),
+    ("separable", "<I", 40),
+    ("voxel_ndf", "<I", 44),
+    ("voxel_opacity", "<I", 48),
+    ("normal_precision", "<i", 52),
+    ("normal_bits", "<I", 56),
+    ("uv_bits", "<I", 60),
+    ("num_tex_coords", "<I", 64),
+    ("has_tangents", "<I", 68),
+    ("has_vertex_colors", "<I", 72),
+    ("mesh_bounds_min", "<3f", 76),
+    ("mesh_bounds_max", "<3f", 88),
+    ("mesh_sphere", "<4f", 100),
+    ("num_materials", "<I", 116),
+    ("counts", "<12I", 120),
+)
+
+HEADER_FIELD_OFFSETS = {name: offset for name, _fmt, offset in HEADER_FIELDS}
+HEADER_FIELD_FORMATS = {name: fmt for name, fmt, _offset in HEADER_FIELDS}
+
+
+def write_header_field(header: bytearray, name: str, *values) -> None:
+    """Pack one header field, taking its format and offset from HEADER_FIELDS."""
+    struct.pack_into(HEADER_FIELD_FORMATS[name], header, HEADER_FIELD_OFFSETS[name], *values)
+
+
+def read_header_field(header: bytes, name: str):
+    """Unpack one header field, the read side of write_header_field."""
+    return struct.unpack_from(HEADER_FIELD_FORMATS[name], header, HEADER_FIELD_OFFSETS[name])
+
+
+def _header_extent():
+    """End of the header table, raising on any gap or overlap."""
+    cursor = 0
+    for name, fmt, offset in HEADER_FIELDS:
+        if offset != cursor:
+            raise RuntimeError(
+                "header field %s starts at %d, the previous field ends at %d"
+                % (name, offset, cursor)
+            )
+        cursor += struct.calcsize(fmt)
+    return cursor
+
+
+assert _header_extent() == HEADER_SIZE, "the header table must cover exactly 168 bytes"
+
+# PackedInstance: rows 0-2 of the placement matrix plus its largest axis scale.
+# The v3 part_index lane is gone from the format, so nothing here names it.
 INSTANCE_DTYPE = np.dtype(
     [
-        ("part_index", "<u4"),
         ("transform", "<f4", (3, 4)),
         ("max_scale", "<f4"),
     ],
@@ -85,13 +170,19 @@ NODE_DTYPE = np.dtype(
         ("bounds_min", "<f4", (3,)),
         ("bounds_max", "<f4", (3,)),
         ("lod_sphere", "<f4", (4,)),
+        # lod_error: error of the node's coarsest representation, so of the last
+        # entry of its voxel chain.
         ("lod_error", "<f4"),
+        # parent_lod_error is PackedNode::parentMinError in v4: the finest error
+        # among the parent's representations, K_ROOT_PARENT_LODE_ERROR at the root.
         ("parent_lod_error", "<f4"),
         ("mip_level", "<u4"),
         ("child0", "<u4"),
         ("child1", "<u4"),
         ("instance_index", "<u4"),
         ("mesh_cluster_index", "<u4"),
+        # The chain at voxel_index_offset runs fine to coarse in v4: LOD0 first,
+        # so the lod_error of the named clusters never decreases.
         ("voxel_index_offset", "<u4"),
         ("voxel_index_count", "<u4"),
     ],
@@ -130,18 +221,34 @@ BRICK_DTYPE = np.dtype(
     ],
 )
 
-for _name, _dtype, _size in (
-    ("instance", INSTANCE_DTYPE, 56),
-    ("node", NODE_DTYPE, 76),
-    ("cluster", CLUSTER_DTYPE, 64),
-    ("material_range", MATERIAL_RANGE_DTYPE, 12),
-    ("decode_info", DECODE_INFO_DTYPE, 64),
-    ("brick", BRICK_DTYPE, 20),
+RECORD_DTYPES = {
+    "instances": INSTANCE_DTYPE,
+    "nodes": NODE_DTYPE,
+    "clusters": CLUSTER_DTYPE,
+    "material_ranges": MATERIAL_RANGE_DTYPE,
+    "decode_infos": DECODE_INFO_DTYPE,
+    "bricks": BRICK_DTYPE,
+}
+
+# The builder static_asserts these widths (52, 76, 64, 12, 64, 20), and the
+# payload length check in write() adds them up against ELEMENT_SIZES, so a drift
+# between the dtype, the element table and the array names fails at import.
+for _name, _size in (
+    ("instances", 52),
+    ("nodes", 76),
+    ("clusters", 64),
+    ("material_ranges", 12),
+    ("decode_infos", 64),
+    ("bricks", 20),
 ):
-    if _dtype.itemsize != _size:
+    if RECORD_DTYPES[_name].itemsize != _size:
         raise RuntimeError(
-            "%s dtype is %d bytes, contract section 2 requires %d"
-            % (_name, _dtype.itemsize, _size)
+            "%s dtype is %d bytes, the builder layout requires %d"
+            % (_name, RECORD_DTYPES[_name].itemsize, _size)
+        )
+    if ELEMENT_SIZES[ARRAY_NAMES.index(_name)] != _size:
+        raise RuntimeError(
+            "ELEMENT_SIZES gives %s a different width than its dtype" % _name
         )
 
 
@@ -369,17 +476,23 @@ class BrickSpec(object):
 
 
 class MeshSpec(object):
+    """The geometry of one mesh representation.
+
+    v3 callers named the part this mesh belonged to. v4 has no such field on the
+    record or on the instance, so ownership is stated where the format states it:
+    by the leaf nodes that name this mesh representation, which is what
+    ``AtreeBuilder.representations_of_instance`` reads back out of the node array.
+    """
+
     def __init__(
         self,
         positions: Sequence[Sequence[float]],
         triangles: Sequence[Sequence[int]],
         material_per_tri: Sequence[int],
-        part_index: int = 0,
     ) -> None:
         self.positions = np.asarray(positions, dtype=np.float32).reshape(-1, 3)
         self.triangles = np.asarray(triangles, dtype=np.uint32).reshape(-1, 3)
         self.material_per_tri = [int(m) for m in material_per_tri]
-        self.part_index = int(part_index)
         if len(self.material_per_tri) != len(self.triangles):
             raise ValueError("material_per_tri must name a material for every triangle")
 
@@ -395,6 +508,52 @@ class VoxelSpec(object):
 
 
 # -----------------------------------------------------------------------------
+# voxel chain order
+# -----------------------------------------------------------------------------
+
+
+def chain_lod_errors(chain: Sequence[int], voxel_specs: Sequence[Optional[VoxelSpec]]) -> List[float]:
+    """The lod_error of every cluster in a node chain, in the order given.
+
+    Raises when the chain is not a chain of distinct voxel clusters, which is the
+    one thing the reader cannot recover: it would pick an LOD band that is not
+    ordered by error.
+    """
+    seen = set()
+    errors: List[float] = []
+    for entry in chain:
+        index = int(entry)
+        if index in seen:
+            raise ValueError("a node names voxel cluster %d twice" % index)
+        seen.add(index)
+        if not 0 <= index < len(voxel_specs) or voxel_specs[index] is None:
+            raise ValueError("voxel chain entry %d is not a voxel cluster" % index)
+        errors.append(float(voxel_specs[index].lod_error))
+    return errors
+
+
+def order_voxel_chain(
+    chain: Sequence[int], voxel_specs: Sequence[Optional[VoxelSpec]]
+) -> List[int]:
+    """A node's voxel clusters as v4 stores them: fine to coarse, LOD0 first.
+
+    A voxel cluster's lod_error is its voxel size, so fine to coarse is
+    non-decreasing lod_error. PackedNode::voxelIndexCount says the stored order is
+    that one and the container has nothing else to say it with, so the writer
+    fixes the order rather than trusting the caller's: the fixtures were written
+    against v3, where a part's levels ran coarse to fine, and the bytes must not
+    carry that order any more. Equal errors keep the caller's relative order.
+    """
+    entries = [int(v) for v in chain]
+    errors = chain_lod_errors(entries, voxel_specs)
+    order = sorted(
+        range(len(entries)),
+        key=lambda i: (errors[i], i),
+    )
+    return [entries[i] for i in order]
+
+
+# -----------------------------------------------------------------------------
 # builder
 # -----------------------------------------------------------------------------
 
@@ -407,26 +566,39 @@ class AtreeBuilder(object):
         num_tex_coords: int = 4,
         has_tangents: bool = True,
         has_vertex_colors: bool = True,
-        builder_version: str = "ATreeViewer synthetic builder 0.1",
         voxel_ndf: int = 1,
         normal_precision: int = -1,
+        num_rays: int = 64,
+        ray_backup: float = 0.0,
+        separable: int = 0,
+        voxel_opacity: int = 0,
     ) -> None:
         if not (0 <= num_tex_coords <= MAX_UVS):
             raise ValueError("num_tex_coords must be in 0..4")
         self.num_tex_coords = int(num_tex_coords)
         self.has_tangents = bool(has_tangents)
         self.has_vertex_colors = bool(has_vertex_colors)
-        self.builder_version = builder_version
         self.voxel_ndf = int(voxel_ndf)
         self.normal_precision = int(normal_precision)
+        # Build settings the header records. These defaults are what the shipped
+        # v4 assets carry, see cache/probe_v4_header_dev4.py output.
+        self.num_rays = int(num_rays)
+        self.ray_backup = float(ray_backup)
+        self.separable = int(separable)
+        self.voxel_opacity = int(voxel_opacity)
 
         self.material_names: List[str] = []
         self.instances: List[Dict[str, object]] = []
-        self.parts: List[Dict[str, object]] = []
+        # Groups of representations that came from one source part, keyed by the
+        # mesh representation index. The name follows dev2's NAMING.md later; the
+        # container stores none of it.
+        self.groups: List[Dict[str, object]] = []
         self.nodes: List[Dict[str, object]] = []
         self.mesh_specs: List[Optional[MeshSpec]] = []
         self.voxel_specs: List[Optional[VoxelSpec]] = []
         self.cluster_space: List[str] = []
+        # node index -> the chain as pack() wrote it, filled by pack().
+        self.written_chains: Dict[int, List[int]] = {}
         self._next_node_index = 0
 
     # -- table growth ---------------------------------------------------------
@@ -452,13 +624,35 @@ class AtreeBuilder(object):
         return len(self.mesh_specs) - 1
 
     def add_part(self, mesh_cluster: int, voxel_clusters: Sequence[int]) -> int:
-        self.parts.append({"mesh_cluster": int(mesh_cluster), "voxel_clusters": [int(v) for v in voxel_clusters]})
-        return len(self.parts) - 1
+        """Record that a mesh representation and these voxel levels are one source part.
 
-    def add_instance(self, part_index: int, transform: Sequence[Sequence[float]]) -> int:
+        Nothing is written for it: v4 has no part table, and an instance no
+        longer names one. The group is bookkeeping for the fixture and the
+        manifest, and it is checked instead of trusted, because the only place
+        the format states this belonging is the leaf nodes themselves.
+        """
+        mesh = int(mesh_cluster)
+        levels = [int(v) for v in voxel_clusters]
+        if not 0 <= mesh < len(self.mesh_specs) or self.mesh_specs[mesh] is None:
+            raise ValueError("group does not name a mesh cluster: %d" % mesh)
+        for level in levels:
+            if not 0 <= level < len(self.voxel_specs) or self.voxel_specs[level] is None:
+                raise ValueError("group does not name a voxel cluster: %d" % level)
+            if self.cluster_space[level] != "part":
+                raise ValueError("a part group holds part space levels only, %d is %s" % (level, self.cluster_space[level]))
+        self.groups.append({"mesh_cluster": mesh, "voxel_clusters": levels})
+        return len(self.groups) - 1
+
+    def add_instance(self, transform: Sequence[Sequence[float]]) -> int:
+        """One placement of the source part: matrix rows plus the largest axis scale."""
+        if isinstance(transform, (int, np.integer)):
+            raise ValueError(
+                "a v4 instance holds only a transform; the v3 part index argument is gone "
+                "and ownership comes from the leaf nodes, so call add_instance(matrix)"
+            )
         matrix = np.asarray(transform, dtype=np.float32).reshape(3, 4)
         scales = np.sqrt(np.sum(np.asarray(matrix[:, :3], dtype=np.float64) ** 2, axis=0))
-        self.instances.append({"part_index": int(part_index), "transform": matrix, "max_scale": float(scales.max())})
+        self.instances.append({"transform": matrix, "max_scale": float(scales.max())})
         return len(self.instances) - 1
 
     def add_node(self, **kwargs) -> int:
@@ -483,12 +677,48 @@ class AtreeBuilder(object):
 
     # -- derived geometry -----------------------------------------------------
 
+    def nodes_of_instance(self, instance: int) -> List[int]:
+        """Leaf nodes naming this instance, which is how v4 says what it places."""
+        return [
+            int(n["index"]) for n in self.nodes if int(n["instance_index"]) == int(instance)
+        ]
+
+    def representations_of_instance(self, instance: int) -> Dict[str, object]:
+        """What a placement draws, read back the way a reader has to.
+
+        v3 asked the instance which part it was. v4 has no such field, so the
+        answer comes from the leaf nodes: their mesh representation index and the
+        voxel chain they name.
+        """
+        users = self.nodes_of_instance(instance)
+        meshes: List[int] = []
+        levels: List[int] = []
+        for index in users:
+            node = self.nodes[index]
+            mesh = int(node["mesh_cluster_index"])
+            if mesh != int(K_INVALID_INDEX) and mesh not in meshes:
+                meshes.append(mesh)
+            for level in [int(c) for c in node["voxel_clusters"]]:
+                if level not in levels:
+                    levels.append(level)
+        return {"nodes": users, "mesh_clusters": meshes, "voxel_clusters": levels}
+
+    def chain_of_node(self, node_index: int) -> List[int]:
+        """The node's voxel clusters in the order v4 stores them: fine to coarse.
+
+        ``pack`` writes exactly this list at the node's voxel_index_offset, so a
+        test that wants the on disk order asks for it here instead of assuming the
+        order it passed to add_node.
+        """
+        return order_voxel_chain(
+            self.nodes[int(node_index)]["voxel_clusters"], self.voxel_specs
+        )
+
     def world_positions(self, cluster: int) -> np.ndarray:
         """Cluster points expressed in assembly space."""
         mesh = self.mesh_specs[cluster]
         if mesh is not None:
-            part = self.parts[mesh.part_index]
-            users = [n for n in self.nodes if n["mesh_cluster_index"] == cluster]
+            users = [n for n in self.nodes if int(n["mesh_cluster_index"]) == int(cluster)]
             points = []
             for node in users:
                 inst = self.instances[int(node["instance_index"])]
@@ -519,7 +749,6 @@ class AtreeBuilder(object):
         instance_rows = []
         for inst in self.instances:
             row = np.zeros(1, dtype=INSTANCE_DTYPE)
-            row["part_index"] = np.uint32(inst["part_index"])
             row["transform"][0] = inst["transform"]
             row["max_scale"] = np.float32(inst["max_scale"])
             instance_rows.append(row)
@@ -697,9 +926,12 @@ class AtreeBuilder(object):
         arrays.voxel_attributes = np.frombuffer(bytes(voxel_attributes), dtype=np.uint8)
 
         # Nodes last: their voxel index list needs the final cluster indices.
+        # The chain is written fine to coarse whatever the caller listed, which is
+        # the whole of the v4 LOD ordering contract for a node.
         voxel_index_list: List[int] = []
         node_rows = []
-        for node in self.nodes:
+        chains: Dict[int, List[int]] = {}
+        for node_index, node in enumerate(self.nodes):
             row = np.zeros(1, dtype=NODE_DTYPE)
             row["bounds_min"][0] = np.asarray(node["bounds_min"], dtype=np.float32)
             row["bounds_max"][0] = np.asarray(node["bounds_max"], dtype=np.float32)
@@ -711,12 +943,16 @@ class AtreeBuilder(object):
             row["child1"] = np.uint32(node["child1"])
             row["instance_index"] = np.uint32(node["instance_index"])
             row["mesh_cluster_index"] = np.uint32(node["mesh_cluster_index"])
+            chain = order_voxel_chain(node["voxel_clusters"], self.voxel_specs)
+            chains[node_index] = chain
             row["voxel_index_offset"] = np.uint32(len(voxel_index_list))
-            row["voxel_index_count"] = np.uint32(len(node["voxel_clusters"]))
-            voxel_index_list.extend(int(c) for c in node["voxel_clusters"])
+            row["voxel_index_count"] = np.uint32(len(chain))
+            voxel_index_list.extend(chain)
             node_rows.append(row)
         arrays.nodes = _stack(node_rows, NODE_DTYPE)
         arrays.voxel_cluster_indices = np.asarray(voxel_index_list, dtype=np.uint32)
+        self.written_chains = chains
+        expected["chains"] = chains
 
         bounds_min, bounds_max, sphere = self._bounds()
         arrays.bounds_min = bounds_min
@@ -820,25 +1056,34 @@ class AtreeBuilder(object):
             flags = FLAG_COMPRESSED
 
         header = bytearray(b"\x00" * HEADER_SIZE)
-        header[0:4] = MAGIC
-        struct.pack_into("<III", header, 4, CONTAINER_VERSION, FORMAT_VERSION, flags)
-        struct.pack_into("<QQ", header, 16, len(payload_bytes), self._voxel_materials_mask())
-        version = self.builder_version.encode("ascii")
-        if len(version) >= 64:
-            raise ValueError("builder version must be shorter than 64 ASCII characters")
-        header[32 : 32 + len(version)] = version
-        struct.pack_into("<I", header, 96, 64)
-        struct.pack_into("<f", header, 100, 0.0)
-        struct.pack_into("<IIII", header, 104, 0, self.voxel_ndf, 0, 128)
-        struct.pack_into("<i", header, 120, self.normal_precision)
-        struct.pack_into("<IIIII", header, 124, NORMAL_BITS, UV_BITS, self.num_tex_coords, 1 if self.has_tangents else 0, 1 if self.has_vertex_colors else 0)
-        struct.pack_into("<3f", header, 144, *[float(v) for v in arrays["bounds_min"]])
-        struct.pack_into("<3f", header, 156, *[float(v) for v in arrays["bounds_max"]])
-        struct.pack_into("<4f", header, 168, *[float(v) for v in arrays["sphere"]])
-        struct.pack_into("<I", header, 184, len(self.material_names))
-        struct.pack_into("<12I", header, 188, *counts)
+        # Every offset comes from HEADER_FIELDS, the same table read_back unpacks,
+        # so the writer and the checker cannot drift from each other. The v3
+        # builder_version lane and max_cluster_bricks are gone from the format:
+        # there is nowhere in 168 bytes to put them.
+        write_header_field(header, "magic", MAGIC)
+        write_header_field(header, "container_version", CONTAINER_VERSION)
+        write_header_field(header, "format_version", FORMAT_VERSION)
+        write_header_field(header, "flags", flags)
+        write_header_field(header, "payload_size", len(payload_bytes))
+        write_header_field(header, "voxel_materials_mask", self._voxel_materials_mask())
+        write_header_field(header, "num_rays", self.num_rays)
+        write_header_field(header, "ray_backup", self.ray_backup)
+        write_header_field(header, "separable", self.separable)
+        write_header_field(header, "voxel_ndf", self.voxel_ndf)
+        write_header_field(header, "voxel_opacity", self.voxel_opacity)
+        write_header_field(header, "normal_precision", self.normal_precision)
+        write_header_field(header, "normal_bits", NORMAL_BITS)
+        write_header_field(header, "uv_bits", UV_BITS)
+        write_header_field(header, "num_tex_coords", self.num_tex_coords)
+        write_header_field(header, "has_tangents", 1 if self.has_tangents else 0)
+        write_header_field(header, "has_vertex_colors", 1 if self.has_vertex_colors else 0)
+        write_header_field(header, "mesh_bounds_min", *[float(v) for v in arrays["bounds_min"]])
+        write_header_field(header, "mesh_bounds_max", *[float(v) for v in arrays["bounds_max"]])
+        write_header_field(header, "mesh_sphere", *[float(v) for v in arrays["sphere"]])
+        write_header_field(header, "num_materials", len(self.material_names))
+        write_header_field(header, "counts", *counts)
         if len(header) != HEADER_SIZE:
-            raise RuntimeError("header is not 240 bytes")
+            raise RuntimeError("header is not %d bytes" % HEADER_SIZE)
 
         directory = os.path.dirname(os.path.abspath(path))
         if directory:
@@ -850,6 +1095,9 @@ class AtreeBuilder(object):
         manifest = {
             "path": os.path.abspath(path).replace("\\", "/"),
             "file_size": os.path.getsize(path),
+            "container_version": CONTAINER_VERSION,
+            "format_version": FORMAT_VERSION,
+            "header_size": HEADER_SIZE,
             "compressed": bool(compress),
             "flags": flags,
             "payload_size": len(payload_bytes),
@@ -858,6 +1106,9 @@ class AtreeBuilder(object):
             "num_tex_coords": self.num_tex_coords,
             "has_tangents": self.has_tangents,
             "has_vertex_colors": self.has_vertex_colors,
+            "num_rays": self.num_rays,
+            "voxel_ndf": self.voxel_ndf,
+            "normal_precision": self.normal_precision,
             "mesh_attribute_stride": self.mesh_attribute_stride(),
             "voxel_attribute_stride": self.voxel_attribute_stride(),
             "counts": dict(zip(ARRAY_NAMES, [int(c) for c in counts])),
@@ -870,16 +1121,29 @@ class AtreeBuilder(object):
             "attributes": arrays["expected"]["attributes"],
             "decode_infos": arrays["expected"]["uvs"],
             "cluster_space": list(self.cluster_space),
+            # Grouped by the mesh representation index: v4 stores no part table,
+            # so this is the fixture's own note about which representations came
+            # from one source part.
+            "groups": [
+                {"mesh_cluster": int(g["mesh_cluster"]), "voxel_clusters": [int(c) for c in g["voxel_clusters"]]}
+                for g in self.groups
+            ],
+            # The order the bytes carry: fine to coarse, LOD0 first.
+            "node_voxel_chains": [self.written_chains[i] for i in range(len(self.nodes))],
             "nodes": [
                 {
                     "index": int(i),
-                    "leaf": bool(n["child0"] == K_INVALID_INDEX),
+                    "leaf": bool(int(n["child0"]) == int(K_INVALID_INDEX)),
                     "instance_index": int(n["instance_index"]),
                     "mesh_cluster_index": int(n["mesh_cluster_index"]),
-                    "voxel_clusters": [int(c) for c in n["voxel_clusters"]],
+                    "voxel_clusters": list(self.written_chains[i]),
+                    "voxel_clusters_requested": [int(c) for c in n["voxel_clusters"]],
                 }
                 for i, n in enumerate(self.nodes)
             ],
+            # What a placement draws, derived the way a reader must derive it:
+            # from the leaf nodes that name the instance.
+            "instance_uses": [self.representations_of_instance(i) for i in range(len(self.instances))],
         }
         return manifest
 
@@ -1099,29 +1363,46 @@ def read_back(path: str) -> Dict[str, object]:
 
     Returns the header, the array table and the payload split by byte range.
     Used to prove that the bytes on disk match the manifest the builder produced.
+    Every header field is read through HEADER_FIELDS, the table the writer packs
+    from, so this is a check of the payload and the array table rather than a
+    second hand written copy of the offsets.
     """
     with open(path, "rb") as handle:
         blob = handle.read()
     if len(blob) < HEADER_SIZE:
-        raise AssertionError("file %s is shorter than the 240 byte header" % path)
+        raise AssertionError(
+            "file %s is %d bytes, shorter than the %d byte v4 header" % (path, len(blob), HEADER_SIZE)
+        )
     header = blob[:HEADER_SIZE]
     if header[0:4] != MAGIC:
         raise AssertionError("bad magic %r" % header[0:4])
-    container_version, format_version, flags = struct.unpack_from("<III", header, 4)
-    payload_size, voxel_mask = struct.unpack_from("<QQ", header, 16)
-    builder_version = header[32:96].split(b"\x00")[0].decode("ascii")
-    num_tex_coords = struct.unpack_from("<I", header, 132)[0]
-    has_tangents = struct.unpack_from("<I", header, 136)[0] != 0
-    has_vertex_colors = struct.unpack_from("<I", header, 140)[0] != 0
-    bounds_min = struct.unpack_from("<3f", header, 144)
-    bounds_max = struct.unpack_from("<3f", header, 156)
-    sphere = struct.unpack_from("<4f", header, 168)
-    num_materials = struct.unpack_from("<I", header, 184)[0]
-    counts = struct.unpack_from("<12I", header, 188)
+    container_version = read_header_field(header, "container_version")[0]
+    format_version = read_header_field(header, "format_version")[0]
+    flags = read_header_field(header, "flags")[0]
+    payload_size = read_header_field(header, "payload_size")[0]
+    voxel_mask = read_header_field(header, "voxel_materials_mask")[0]
+    num_rays = read_header_field(header, "num_rays")[0]
+    ray_backup = read_header_field(header, "ray_backup")[0]
+    separable = read_header_field(header, "separable")[0]
+    voxel_ndf = read_header_field(header, "voxel_ndf")[0]
+    voxel_opacity = read_header_field(header, "voxel_opacity")[0]
+    normal_precision = read_header_field(header, "normal_precision")[0]
+    normal_bits = read_header_field(header, "normal_bits")[0]
+    uv_bits = read_header_field(header, "uv_bits")[0]
+    num_tex_coords = read_header_field(header, "num_tex_coords")[0]
+    has_tangents = read_header_field(header, "has_tangents")[0] != 0
+    has_vertex_colors = read_header_field(header, "has_vertex_colors")[0] != 0
+    bounds_min = read_header_field(header, "mesh_bounds_min")
+    bounds_max = read_header_field(header, "mesh_bounds_max")
+    sphere = read_header_field(header, "mesh_sphere")
+    num_materials = read_header_field(header, "num_materials")[0]
+    counts = read_header_field(header, "counts")
     if container_version != CONTAINER_VERSION:
-        raise AssertionError("container version %d" % container_version)
+        raise AssertionError("container version %d, expected %d" % (container_version, CONTAINER_VERSION))
     if format_version != FORMAT_VERSION:
-        raise AssertionError("format version %d" % format_version)
+        raise AssertionError(
+            "this writer only produces format %d, the file says %d" % (FORMAT_VERSION, format_version)
+        )
     expected_payload = sum(c * e for c, e in zip(counts, ELEMENT_SIZES))
     if expected_payload != payload_size:
         raise AssertionError("array table needs %d bytes, header says %d" % (expected_payload, payload_size))
@@ -1138,17 +1419,23 @@ def read_back(path: str) -> Dict[str, object]:
     for name, count, size in zip(ARRAY_NAMES, counts, ELEMENT_SIZES):
         ranges[name] = (cursor, count * size)
         cursor += count * size
+    names_start, names_length = ranges["material_names"]
     return {
         "magic": header[0:4].decode("ascii"),
+        "header_size": HEADER_SIZE,
         "container_version": container_version,
         "format_version": format_version,
         "flags": flags,
         "payload_size": payload_size,
         "voxel_materials_mask": voxel_mask,
-        "builder_version": builder_version,
-        "num_rays": struct.unpack_from("<I", header, 96)[0],
-        "normal_bits": struct.unpack_from("<I", header, 124)[0],
-        "uv_bits": struct.unpack_from("<I", header, 128)[0],
+        "num_rays": num_rays,
+        "ray_backup": ray_backup,
+        "separable": separable,
+        "voxel_ndf": voxel_ndf,
+        "voxel_opacity": voxel_opacity,
+        "normal_precision": normal_precision,
+        "normal_bits": normal_bits,
+        "uv_bits": uv_bits,
         "num_tex_coords": num_tex_coords,
         "has_tangents": has_tangents,
         "has_vertex_colors": has_vertex_colors,
@@ -1156,26 +1443,37 @@ def read_back(path: str) -> Dict[str, object]:
         "bounds_max": bounds_max,
         "lod_sphere": sphere,
         "num_materials": num_materials,
-        "material_names": unpack_material_names(raw[ranges["material_names"][0] : ranges["material_names"][0] + ranges["material_names"][1]], num_materials),
+        "material_names": unpack_material_names(raw[names_start : names_start + names_length], num_materials),
         "counts": dict(zip(ARRAY_NAMES, [int(c) for c in counts])),
         "ranges": ranges,
         "payload": raw,
-        "pad": bytes(header[236:240]),
     }
 
 
 def verify_written(path: str, manifest: Dict[str, object]) -> Dict[str, object]:
-    """Re-read a written asset and check header, counts, brick bits, attributes."""
+    """Re-read a written asset and check header, counts, brick bits, attributes.
+
+    The v4 checks here read the payload bytes back with the contract dtypes and
+    compare them to the manifest the builder accumulated, so a field that the
+    builder filled in but the writer dropped, reordered or sized differently shows
+    up as a mismatch instead of a passing test.
+    """
     info = read_back(path)
     problems: List[str] = []
     if info["flags"] != manifest["flags"]:
         problems.append("flags mismatch")
+    if info["format_version"] != manifest.get("format_version", FORMAT_VERSION):
+        problems.append("format_version mismatch")
+    if info["header_size"] != HEADER_SIZE:
+        problems.append("header size mismatch")
     if info["payload_size"] != manifest["payload_size"]:
         problems.append("payload_size mismatch")
     if info["counts"] != manifest["counts"]:
         problems.append("array counts mismatch: %s vs %s" % (info["counts"], manifest["counts"]))
     if info["material_names"] != manifest["material_names"]:
         problems.append("material names mismatch")
+    if info["num_materials"] != len(manifest["material_names"]):
+        problems.append("num_materials does not match the name blob")
     if info["num_tex_coords"] != manifest["num_tex_coords"]:
         problems.append("num_tex_coords mismatch")
     if info["has_tangents"] != manifest["has_tangents"]:
@@ -1184,12 +1482,73 @@ def verify_written(path: str, manifest: Dict[str, object]) -> Dict[str, object]:
         problems.append("has_vertex_colors mismatch")
     if info["voxel_materials_mask"] != manifest["voxel_materials_mask"]:
         problems.append("voxel_materials_mask mismatch")
-    if info["pad"] != b"\x00\x00\x00\x00":
-        problems.append("header tail padding is not zero")
+    if info["normal_bits"] != NORMAL_BITS or info["uv_bits"] != UV_BITS:
+        problems.append("quantization bits are not %d/%d" % (NORMAL_BITS, UV_BITS))
     if info["ranges"]["voxel_attributes"][1] != info["counts"]["voxel_attributes"]:
         problems.append("voxel attribute byte count is wrong")
 
     payload = info["payload"]
+
+    # Instances: 52 bytes of transform plus max_scale, and nothing else. v3 spent
+    # the first four bytes on a part index; a record that still carries one moves
+    # every float below, which the comparison catches lane by lane.
+    inst_start, inst_bytes = info["ranges"]["instances"]
+    if inst_bytes != info["counts"]["instances"] * INSTANCE_DTYPE.itemsize:
+        problems.append("instance array is not sized by a 52 byte record")
+    disk_instances = np.frombuffer(payload, dtype=INSTANCE_DTYPE, count=int(info["counts"]["instances"]), offset=inst_start)
+    wanted = manifest["arrays"]["instances"]
+    for index in range(len(disk_instances)):
+        if index >= len(wanted):
+            problems.append("more instances on disk than the builder made")
+            break
+        if not np.array_equal(disk_instances[index]["transform"], np.asarray(wanted[index]["transform"], dtype=np.float32)):
+            problems.append("instance %d transform differs on disk" % index)
+        if abs(float(disk_instances[index]["max_scale"]) - float(wanted[index]["max_scale"])) > 1e-5:
+            problems.append("instance %d max_scale differs on disk" % index)
+
+    # Nodes and their voxel chains, decoded from the bytes rather than trusted
+    # from the builder: the chain must be fine to coarse and it must be the chain
+    # the manifest says was written.
+    node_count = int(info["counts"]["nodes"])
+    disk_nodes = np.frombuffer(
+        payload, dtype=NODE_DTYPE, count=node_count, offset=info["ranges"]["nodes"][0]
+    )
+    disk_clusters = np.frombuffer(
+        payload, dtype=CLUSTER_DTYPE, count=int(info["counts"]["clusters"]), offset=info["ranges"]["clusters"][0]
+    )
+    disk_chain = np.frombuffer(
+        payload, dtype=np.uint32, count=int(info["counts"]["voxel_cluster_indices"]),
+        offset=info["ranges"]["voxel_cluster_indices"][0],
+    )
+    written = manifest.get("node_voxel_chains") or []
+    for index in range(node_count):
+        row = disk_nodes[index]
+        offset = int(row["voxel_index_offset"])
+        count = int(row["voxel_index_count"])
+        if offset + count > len(disk_chain):
+            problems.append("node %d chain runs past the index array" % index)
+            continue
+        chain = [int(c) for c in disk_chain[offset : offset + count]]
+        if written and index < len(written) and chain != [int(c) for c in written[index]]:
+            problems.append("node %d chain on disk is not the chain the builder wrote" % index)
+        errors = []
+        for cluster in chain:
+            if cluster >= len(disk_clusters):
+                problems.append("node %d chain names cluster %d out of range" % (index, cluster))
+                errors = []
+                break
+            if not int(disk_clusters[cluster]["flags"]) & CLUSTER_FLAG_VOXEL:
+                problems.append("node %d chain names the mesh cluster %d as a voxel level" % (index, cluster))
+                errors = []
+                break
+            errors.append(float(disk_clusters[cluster]["lod_error"]))
+        if errors and any(b < a for a, b in zip(errors, errors[1:])):
+            problems.append("node %d voxel chain is not fine to coarse: %s" % (index, errors))
+        mesh = int(row["mesh_cluster_index"])
+        if mesh != int(K_INVALID_INDEX) and mesh >= len(disk_clusters):
+            problems.append("node %d mesh cluster index %d is out of range" % (index, mesh))
+        if int(row["instance_index"]) != int(K_INVALID_INDEX) and int(row["instance_index"]) >= len(disk_instances):
+            problems.append("node %d instance index %d is out of range" % (index, int(row["instance_index"])))
     brick_start = info["ranges"]["bricks"][0]
     for entry in manifest["bricks"]:
         offset = brick_start + int(entry["brick_offset"]) * BRICK_DTYPE.itemsize

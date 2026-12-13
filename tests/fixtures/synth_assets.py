@@ -9,6 +9,11 @@ non trivial instance transforms.
 ``write_torture_asset`` concentrates on the packed brick bit fields: all 64
 blockMax combinations, fully occupied masks and 19 bit signed positions that
 cross the sign boundary and the two word split of the Y component.
+
+Both write container format 4. A node's voxel levels are listed here fine to
+coarse, which is the order format 4 stores them in; the writer reorders a chain
+that arrives the other way round, so the level lists below are documentation
+rather than a second place the rule has to be remembered.
 """
 
 from __future__ import annotations
@@ -120,11 +125,15 @@ def _sphere(points: np.ndarray) -> np.ndarray:
 
 def _leaf_node(builder: AtreeBuilder, instance: int, mesh_cluster: int, voxel_clusters: Sequence[int]) -> int:
     points = builder.world_positions(mesh_cluster)
-    lod = builder.voxel_specs[voxel_clusters[0]].lod_error if voxel_clusters else 0.0
+    levels = [int(v) for v in voxel_clusters]
+    # PackedNode::lodError is the error of the node's coarsest representation, so
+    # the last entry of the fine to coarse chain. Taking the largest error keeps
+    # that true whatever order the levels are listed in.
+    lod = max((builder.voxel_specs[level].lod_error for level in levels), default=0.0)
     return builder.add_node(
         instance_index=np.uint32(instance),
         mesh_cluster_index=np.uint32(mesh_cluster),
-        voxel_clusters=list(voxel_clusters),
+        voxel_clusters=levels,
         bounds_min=points.min(axis=0),
         bounds_max=points.max(axis=0),
         lod_sphere=_sphere(points),
@@ -134,42 +143,45 @@ def _leaf_node(builder: AtreeBuilder, instance: int, mesh_cluster: int, voxel_cl
 
 
 def write_default_asset(path: str, compress: bool = False) -> Dict[str, object]:
-    """Write the standard tree: 5 nodes, 2 parts, 3 instances, 9 clusters."""
+    """Write the standard tree: 5 nodes, 2 source parts, 3 instances, 9 clusters."""
     builder = AtreeBuilder(num_tex_coords=4, has_tangents=True, has_vertex_colors=True)
     builder.add_material("MAT_BARK_A")
     builder.add_material("MAT_LEAF_CA")
     builder.add_material("MAT_BRANCH_N")
 
     cube_mesh = builder.add_mesh_cluster(
-        MeshSpec(CUBE_POSITIONS, CUBE_TRIANGLES, [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2], part_index=0)
+        MeshSpec(CUBE_POSITIONS, CUBE_TRIANGLES, [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2])
     )
+    # Fine to coarse, the order format 4 stores a node's levels in.
     branch_levels = [
-        builder.add_voxel_cluster(VoxelSpec(0.5, pattern_bricks(2, 3, 0)), space="part"),
-        builder.add_voxel_cluster(VoxelSpec(0.25, pattern_bricks(3, 3, 2)), space="part"),
         builder.add_voxel_cluster(VoxelSpec(0.125, pattern_bricks(4, 3, 4)), space="part"),
+        builder.add_voxel_cluster(VoxelSpec(0.25, pattern_bricks(3, 3, 2)), space="part"),
+        builder.add_voxel_cluster(VoxelSpec(0.5, pattern_bricks(2, 3, 0)), space="part"),
     ]
     part_branch = builder.add_part(cube_mesh, branch_levels)
 
     leaf_mesh = builder.add_mesh_cluster(
-        MeshSpec(TETRA_POSITIONS, TETRA_TRIANGLES, [2, 2, 1, 1], part_index=1)
+        MeshSpec(TETRA_POSITIONS, TETRA_TRIANGLES, [2, 2, 1, 1])
     )
     leaf_levels = [
-        builder.add_voxel_cluster(VoxelSpec(0.4, pattern_bricks(1, 3, 1)), space="part"),
         builder.add_voxel_cluster(VoxelSpec(0.2, pattern_bricks(2, 3, 5)), space="part"),
+        builder.add_voxel_cluster(VoxelSpec(0.4, pattern_bricks(1, 3, 1)), space="part"),
     ]
     part_leaf = builder.add_part(leaf_mesh, leaf_levels)
 
+    # An instance is a placement only: format 4 carries no part index on it, so
+    # which representations it draws comes from the leaf nodes that name it.
     instance_a = builder.add_instance(
-        part_branch, make_transform(rotation_y(0.5236), (1.0, 1.3, 0.7), (0.2, 0.0, -0.1))
+        make_transform(rotation_y(0.5236), (1.0, 1.3, 0.7), (0.2, 0.0, -0.1))
     )
     instance_b = builder.add_instance(
-        part_branch, make_transform(np.eye(3), (1.0, 1.0, 1.0), (-0.7, 0.15, 0.4))
+        make_transform(np.eye(3), (1.0, 1.0, 1.0), (-0.7, 0.15, 0.4))
     )
     instance_c = builder.add_instance(
-        part_leaf, make_transform(rotation_x(0.349), (0.9, 0.9, 1.7), (0.45, 0.55, 0.35))
+        make_transform(rotation_x(0.349), (0.9, 0.9, 1.7), (0.45, 0.55, 0.35))
     )
     if (part_branch, part_leaf) != (0, 1):
-        raise RuntimeError("unexpected part ordering")
+        raise RuntimeError("unexpected group ordering")
 
     proxy_root = builder.add_voxel_cluster(VoxelSpec(1.0, pattern_bricks(2, 3, 3)), space="assembly")
     proxy_inner = builder.add_voxel_cluster(VoxelSpec(0.8, pattern_bricks(1, 3, 6)), space="assembly")
@@ -193,6 +205,19 @@ def write_default_asset(path: str, compress: bool = False) -> Dict[str, object]:
     if (root, inner, leaf_a, leaf_b, leaf_c) != (0, 1, 2, 3, 4):
         raise RuntimeError("nodes were not emitted in DFS preorder")
 
+    # Ownership is only knowable once the leaves exist: v4 has no part index on an
+    # instance, so the leaf nodes that name it are what says what it draws.
+    for instance, mesh, levels in (
+        (instance_a, cube_mesh, branch_levels),
+        (instance_b, cube_mesh, branch_levels),
+        (instance_c, leaf_mesh, leaf_levels),
+    ):
+        uses = builder.representations_of_instance(instance)
+        if uses["mesh_clusters"] != [mesh]:
+            raise RuntimeError("instance %d does not resolve to one mesh representation" % instance)
+        if sorted(uses["voxel_clusters"]) != sorted(int(v) for v in levels):
+            raise RuntimeError("instance %d does not resolve to its voxel levels" % instance)
+
     all_points = np.concatenate(
         [builder.world_positions(cluster) for cluster in range(len(builder.mesh_specs))], axis=0
     )
@@ -201,7 +226,9 @@ def write_default_asset(path: str, compress: bool = False) -> Dict[str, object]:
         spec["bounds_min"] = all_points.min(axis=0)
         spec["bounds_max"] = all_points.max(axis=0)
         spec["lod_sphere"] = _sphere(all_points)
-        spec["lod_error"] = np.float32(builder.voxel_specs[spec["voxel_clusters"][0]].lod_error)
+        spec["lod_error"] = np.float32(
+            max(builder.voxel_specs[int(v)].lod_error for v in spec["voxel_clusters"])
+        )
         spec["mip_level"] = np.uint32(1 + max(int(builder.nodes[child]["mip_level"]) for child in children))
     for leaf in (leaf_a, leaf_b, leaf_c):
         builder.nodes[leaf]["parent_lod_error"] = np.float32(builder.nodes[leaf]["lod_error"]) * np.float32(4.0)
@@ -218,7 +245,7 @@ def write_torture_asset(path: str, compress: bool = False) -> Dict[str, object]:
     builder.add_material("MAT_OTHER")
 
     mesh = builder.add_mesh_cluster(
-        MeshSpec(TETRA_POSITIONS, TETRA_TRIANGLES, [0, 0, 1, 1], part_index=0)
+        MeshSpec(TETRA_POSITIONS, TETRA_TRIANGLES, [0, 0, 1, 1])
     )
     blocks: List[BrickSpec] = []
     for bx in range(1, 5):
@@ -247,11 +274,14 @@ def write_torture_asset(path: str, compress: bool = False) -> Dict[str, object]:
         VoxelSpec(1.0, [BrickSpec((4, -5, 6), ((0, 0, 0), (1, 1, 1)), material=1)]),
         space="assembly",
     )
-    builder.add_part(mesh, [coarse, fine])
+    # fine to coarse, as format 4 stores the chain
+    builder.add_part(mesh, [fine, coarse])
 
-    instance_a = builder.add_instance(0, make_transform(rotation_y(1.0), (2.0, 0.5, 1.0), (0.0, 0.0, 0.0)))
+    instance_a = builder.add_instance(
+        make_transform(rotation_y(1.0), (2.0, 0.5, 1.0), (0.0, 0.0, 0.0))
+    )
     instance_b = builder.add_instance(
-        0, make_transform(np.eye(3), (1.0, 1.0, 1.0), (0.02, 0.03, 0.01))
+        make_transform(np.eye(3), (1.0, 1.0, 1.0), (0.02, 0.03, 0.01))
     )
 
     root = builder.add_node(
@@ -265,8 +295,8 @@ def write_torture_asset(path: str, compress: bool = False) -> Dict[str, object]:
         lod_error=np.float32(1.0),
         mip_level=np.uint32(1),
     )
-    leaf_a = _leaf_node(builder, instance_a, mesh, [coarse, fine])
-    leaf_b = _leaf_node(builder, instance_b, mesh, [coarse, fine])
+    leaf_a = _leaf_node(builder, instance_a, mesh, [fine, coarse])
+    leaf_b = _leaf_node(builder, instance_b, mesh, [fine, coarse])
     if (root, leaf_a, leaf_b) != (0, 1, 2):
         raise RuntimeError("torture nodes are out of order")
 
