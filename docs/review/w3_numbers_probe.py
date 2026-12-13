@@ -5,6 +5,8 @@ Layout constants come from the builder header (AssemblyTreeDefinitions.h) as rea
 round 1 and re-typed here by hand, so a rename in the product cannot move this probe.
 Usage: py -X utf8 docs/review/w3_numbers_probe.py <assets_dir> <out.json>
 """
+
+from __future__ import annotations
 import hashlib
 import json
 import lz4.frame

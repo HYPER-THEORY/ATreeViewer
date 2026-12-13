@@ -2,6 +2,8 @@
 
 Usage: py -X utf8 docs/review/w3_numbers_diff.py <mine.json> <dev5.json> [asset ...]
 """
+
+from __future__ import annotations
 import json, sys
 
 me = json.load(open(sys.argv[1], encoding="utf-8"))

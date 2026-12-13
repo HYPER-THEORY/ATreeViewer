@@ -6,6 +6,8 @@ Hypotheses, per node: (h1) union of representation ids over the node's own span 
 every ancestor's span; (h2) own span len + number of ancestors with a span;
 (h3) distinct lod_error values over the same set; (h4) tree depth to a leaf.
 """
+
+from __future__ import annotations
 import sys, json, pathlib, struct, lz4.frame, collections
 
 EL = [1, 52, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1]
