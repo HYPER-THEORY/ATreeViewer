@@ -36,6 +36,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import tempfile
 import time
 import unittest
 
@@ -1308,6 +1309,28 @@ REAL_VOXEL_REPRESENTATION = 1
 #: distance alone. ``base_color`` reads the material constant with no lighting term.
 SPLIT_COLORS = ((0.90, 0.15, 0.15, 1.0), (0.12, 0.85, 0.25, 1.0))
 
+#: dev4's published fixture writer, imported the way ``tests/test_core_format.py`` imports it:
+#: consumed as a black box, never modified here, and only needed by the cases that have to
+#: hold a shape no shipped bake carries. The shipped tree stores what it stores, so a rule
+#: about a file the format allows but no asset ships is only testable through the writer.
+_FIXTURES_DIR = os.path.join(_HERE, "fixtures")
+if _FIXTURES_DIR not in sys.path:
+    sys.path.insert(0, _FIXTURES_DIR)
+
+
+def _synth_assets():
+    # type: () -> object
+    """``synth_assets`` or ``None`` when the writer is not importable on this interpreter."""
+    try:
+        import synth_assets
+    except ImportError:
+        return None
+    return synth_assets
+
+
+SYNTH = _synth_assets()
+NeedsSynth = unittest.skipIf(SYNTH is None, "the synthetic asset writer is not importable")
+
 
 def _real_resource():
     """Open the reference asset once per module run, or skip when it is absent."""
@@ -2147,41 +2170,133 @@ class VoxelSpaceRuleTest(unittest.TestCase):
         # premise did not go stale with the re-bake, it went impossible with the format:
         # v4 stores no space column at all, the answer is derived from who references the
         # row (``core/model.py`` ``space_name`` -> local for a leaf owner, assembly for an
-        # interior owner, and it raises for a row no node reaches). No v4 container can
-        # answer a third token, so the honest assertion is the fact the scan proved --
-        # every row and every default pick of this bake lands inside the lane table --
-        # and the refusal branch is pinned separately, on the resource shape that can
-        # still produce it. The counts below are the bake's own:
-        # ``cache/w3_numbers/constants.json`` D has 165 representations (3 mesh + 162
-        # voxel), 145 internal nodes and 146 leaves, and the split is the ownership rule
-        # read out of the node table (re-derive with
-        # ``py -X utf8 cache/w3_tests/probe.py layout D``, or with ``py tools/_mip_scan.py``).
+        # interior owner, and it refuses a row no node reaches). So no v4 container can
+        # answer a third token, and a shipped bake holds no unreferenced row either: the
+        # counter-example reviewer2 opened loads and answers, because the refusal is asked
+        # for and not read at ``core/resource.py`` ``summary`` time. Two things are pinned
+        # instead of a number -- the rows this asset does hold are checked against the rule
+        # that produces them, read out of the node table, and the refusal itself is
+        # reproduced on a file that can still produce it, in
+        # ``test_a_row_no_node_reaches_is_loaded_and_refused_on_request``.
         rows = int(resource.representation_count())
-        self.assertEqual(rows, 165, "asset %s row count moved without this case being told"
-                         % REAL_ASSET)
         spread = {}
+        unreached = []
         for row in range(rows):
+            users = resource.representation_nodes(row)
+            if not users:
+                unreached.append(row)
+                continue
+            owner = int(resource.representation_owner_node(row))
             token = str(resource.representation_space(row))
             self.assertIn(token, DRAW_SPACE_LANES, "row %d answers %r" % (row, token))
             spread[token] = spread.get(token, 0) + 1
-        self.assertEqual(
-            spread, {DRAW_SPACE_ASSEMBLY: 145, DRAW_SPACE_LOCAL: 20},
-            "asset %s rows by space: %s" % (REAL_ASSET, spread))
+            # Ownership is the whole of the space answer: a leaf places its row with its
+            # instance transform, an internal node's proxy is already in assembly space, a
+            # row claimed by both is refused on load (contract 10.86), and the table is
+            # filled from the node records by ``core/model.py`` ``_fill_voxel_space``.
+            want = DRAW_SPACE_LOCAL if resource.is_leaf(owner) else DRAW_SPACE_ASSEMBLY
+            self.assertEqual(
+                token, want,
+                "row %d is reached from node %d (leaf=%s), which wants %s, and it answers %s"
+                % (row, owner, resource.is_leaf(owner), want, token))
+        self.assertEqual(unreached, [],
+                         "asset %s carries rows no node reaches: %s" % (REAL_ASSET, unreached))
+        print("  real %s rows by space: %s" % (REAL_ASSET, spread))
         picks = {}
         for node in range(count):
             rep = resource.default_representation(node)
-            if rep is None:
-                picks["none"] = picks.get("none", 0) + 1
-                continue
-            token = str(resource.representation_space(int(rep.representation_index)))
+            self.assertIsNotNone(
+                rep, "node %d of %s has no default representation, so the scan below does not "
+                     "cover the whole tree" % (node, REAL_ASSET))
+            row = int(rep.representation_index)
+            token = str(resource.representation_space(row))
             self.assertIn(token, DRAW_SPACE_LANES,
-                          "node %d representation %d answers %r"
-                          % (node, int(rep.representation_index), token))
+                          "node %d representation %d answers %r" % (node, row, token))
             picks[token] = picks.get(token, 0) + 1
+        self.assertEqual(sum(picks.values()), count,
+                         "asset %s asked %d nodes and got %d picks"
+                         % (REAL_ASSET, count, sum(picks.values())))
+        print("  real %s default picks by space: %s" % (REAL_ASSET, picks))
+
+    @NeedsSynth
+    def test_a_row_no_node_reaches_is_loaded_and_refused_on_request(self):
+        """The refusal the stale premise above used to borrow from the shipped bake.
+
+        A representation no node reaches has no transform rule, so the reader must refuse it
+        when something asks, and must not guess ``local``: the guess draws the geometry under
+        an instance matrix it was never meant to inherit. What the reader must not do is
+        refuse the file. The format allows the row, the container loads it, and every other
+        row of the same file keeps working -- which is what the old version of this half got
+        backwards when it waited for a load-time error and never got one.
+
+        The file is dev4's published ``unreferenced_representation`` fault and its published
+        verdict, so the shape is not invented here: ``SHAPE_VERDICTS["bake_orphans"]`` and
+        ``FAULT_READER_VERDICTS["unreferenced_representation_raw"]`` both put the answer in
+        the model layer, lazily, and the fragment asserted below is their string rather than
+        a copy of it. The honest sibling written into the same directory is the control:
+        without it, a refusal that came from an unreadable file would look like the rule.
+        """
+        from atreeviewer.core.errors import AtreeFormatError
+        from atreeviewer.core.resource import AtreeResource
+
+        tmp = tempfile.TemporaryDirectory(prefix="atree_orphan_")
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "orphan_raw.atree")
+        manifest = SYNTH.write_fault_asset(path, "unreferenced_representation")
+        self.assertEqual(manifest["fault_expectation"], "refuse",
+                         "the fault table no longer calls an unreferenced row a refusal")
+        layer, detail = SYNTH.FAULT_READER_VERDICTS["unreferenced_representation_raw"]
+        self.assertEqual(layer, "lazy", "the published verdict moved off the lazy answer")
+        self.assertTrue(detail.startswith("model:"), detail)
+        fragment = detail.split("model:", 1)[1]
+        asked = [int(row) for row in manifest["orphan_case"]["orphan_rows"]]
+        self.assertTrue(manifest["orphan_case"]["loadable"],
+                        "the fixture no longer claims the file is loadable")
+
+        resource = AtreeResource.load(path)
+        self.assertTrue(asked, "the writer produced no orphan row to ask about")
+        rows = int(resource.representation_count())
+        unreached = [row for row in range(rows) if not resource.representation_nodes(row)]
+        self.assertEqual(unreached, asked,
+                         "the node table reaches nothing at %s, the file was written with "
+                         "%s unreferenced" % (unreached, asked))
+        for row in unreached:
+            self.assertIsNone(resource.representation_owner_node(row),
+                              "row %d has no user and an owner at the same time" % row)
+            with self.assertRaises(AtreeFormatError) as caught:
+                resource.representation_space(row)
+            self.assertIn(fragment, str(caught.exception), str(caught.exception))
+
+        # A node the tree really has, so the refusal below is about the row and not about a
+        # caller that asked for the transform of nothing.
+        reached = [row for row in range(rows) if row not in unreached]
+        self.assertTrue(reached, "the fault file lost its referenced rows as well")
+        node = int(resource.representation_owner_node(reached[0]))
+        for row in unreached:
+            with self.assertRaises(GeometryUploadError) as caught:
+                transform_for(resource, node, row)
+            text = str(caught.exception)
+            self.assertIn("no readable space", text, text)
+            self.assertIn("no transform rule applies", text, text)
+            self.assertIn(str(row), text, text)
+            self.assertNotIn("\n", text, text)
+        for row in reached:
+            token = str(resource.representation_space(row))
+            self.assertIn(token, DRAW_SPACE_LANES, "row %d answers %r" % (row, token))
+            owner = int(resource.representation_owner_node(row))
+            matrix = transform_for(resource, owner, row)
+            self.assertEqual(matrix.shape, (4, 4), "row %d placed with %s" % (row, matrix.shape))
+        print("  orphan asset: %d rows, %d unreferenced %s, asked from node %d"
+              % (rows, len(unreached), unreached, node))
+
+        honest = os.path.join(tmp.name, "honest_raw.atree")
+        SYNTH.write_default_asset(honest)
+        sibling = AtreeResource.load(honest)
         self.assertEqual(
-            picks, {DRAW_SPACE_ASSEMBLY: 145, DRAW_SPACE_LOCAL: 146},
-            "asset %s default picks by space: %s" % (REAL_ASSET, picks))
-        self.assertEqual(sum(picks.values()), count)
+            [row for row in range(int(sibling.representation_count()))
+             if not sibling.representation_nodes(row)], [],
+            "the control file carries an unreferenced row too, so nothing above is evidence "
+            "about the fault")
 
     def test_a_space_outside_the_lane_table_has_no_transform_rule(self):
         """The loud branch of the case above, on the only resource that can reach it.
@@ -2208,21 +2323,26 @@ class VoxelSpaceRuleTest(unittest.TestCase):
     def test_real_asset_spaces_follow_the_same_rule(self):
         """Measured on asset D: assembly proxies get identity, local meshes do not.
 
-        The stub above proves the branch; this one proves the branch against the tree
-        the renderer actually sees, because that is where a wrong answer puts geometry
-        in the wrong space.  A space the reader names with the retired ``local`` spelling
-        cannot be placed here yet -- ``transform_for`` refuses a token outside
-        ``geometry.DRAW_SPACE_LANES``, and the rename of ``core.model.SPACE_LOCAL`` is the
-        same-wave change that closes it -- so those picks are asserted as refusals, which
-        is the loud half of the same rule rather than a hole in it.
+        The stub above proves the branch; this one proves it against the tree the renderer
+        actually sees, because that is where a wrong answer puts geometry in the wrong space.
+        Every row and every default pick of this bake sits inside
+        ``geometry.DRAW_SPACE_LANES`` and is reached from the node table -- the two cases
+        before it hold the refusal for a token outside the table and for a row nothing
+        reaches -- so nothing here can be walked past on the way to an exception the asset
+        does not produce. Every node is placed, not one representative per space.
         """
         resource = _real_resource()
         spread = {}
         for representation in range(resource.representation_count()):
             try:
                 space = str(resource.representation_space(representation))
-            except Exception:
-                space = "unreferenced"
+            except Exception as exc:
+                spread["unreferenced"] = spread.get("unreferenced", 0) + 1
+                print("  real %s representation %d refused: %s"
+                      % (REAL_ASSET, representation, exc))
+                continue
+            self.assertIn(space, DRAW_SPACE_LANES,
+                          "row %d answers %r, outside the lane table" % (representation, space))
             spread[space] = spread.get(space, 0) + 1
         print("  real %s representations by space: %s" % (REAL_ASSET, spread))
         self.assertGreater(spread.get(DRAW_SPACE_ASSEMBLY, 0),
@@ -2232,38 +2352,34 @@ class VoxelSpaceRuleTest(unittest.TestCase):
         self.assertEqual(spread.get("unreferenced", 0), 0,
                          "a representation answered no space: %s" % spread)
         counts = {}
-        picks = {}
+        placed = 0
         for node in range(resource.node_count()):
             rep = resource.default_representation(node)
-            if rep is None:
-                continue
+            self.assertIsNotNone(rep, "node %d has no default representation to place" % node)
             representation_index = int(rep.representation_index)
-            try:
-                space = str(resource.representation_space(representation_index))
-            except Exception:
-                continue
+            space = str(resource.representation_space(representation_index))
+            self.assertIn(space, DRAW_SPACE_LANES,
+                          "node %d representation %d answers %r"
+                          % (node, representation_index, space))
             counts[space] = counts.get(space, 0) + 1
-            picks.setdefault(space, (node, representation_index))
-        print("  real %s representations by space: %s" % (REAL_ASSET, counts))
-        self.assertGreater(
-            sum(counts.values()), 0, "the asset answered no space at all")
-        for space, (node, representation_index) in sorted(picks.items()):
-            if space not in DRAW_SPACE_LANES:
-                with self.assertRaises(GeometryUploadError):
-                    transform_for(resource, node, representation_index)
-                continue
             matrix = transform_for(resource, node, representation_index)
             want = resource.node_transform(node)
+            placed += 1
             if space == DRAW_SPACE_ASSEMBLY:
                 np.testing.assert_allclose(
                     matrix, np.eye(4, dtype=np.float32), atol=1.0e-6,
-                    err_msg="assembly representation %d got the node transform" % representation_index,
+                    err_msg="assembly representation %d of node %d got the node transform"
+                            % (representation_index, node),
                 )
             else:
                 np.testing.assert_allclose(
                     matrix, np.asarray(want, np.float32), atol=1.0e-6,
-                    err_msg="%s representation %d ignored the node transform" % (space, representation_index),
+                    err_msg="%s representation %d of node %d ignored the node transform"
+                            % (space, representation_index, node),
                 )
+        print("  real %s default picks placed by space: %s" % (REAL_ASSET, counts))
+        self.assertEqual(placed, int(resource.node_count()),
+                         "the loop placed %d nodes of %d" % (placed, resource.node_count()))
 
     def test_indices_per_voxel_is_defined_once(self):
         """One constant, so the hardware and compute paths cannot drift apart."""
@@ -2288,10 +2404,10 @@ class DrawSpaceAbiTest(unittest.TestCase):
     the twenty-second float of the record and calls it ``space``, and
     ``geometry.pack_draw_params`` writes the twenty-second lane from the same table.  So a
     field may be renamed freely and two fields may never be swapped -- the second is a pixel
-    diff no CPU test can predict, and the first is how the ``part`` to ``local`` rename of
-    this wave stayed a comment change.  These tests read the shader source and pin the
-    derived lane index of every field, which turns "do not reorder" from a comment into a
-    failure.
+    diff no CPU test can predict, and the first is how this wave's rename stayed a comment
+    change: lane 21 is a token table and the boundary rejects a row that says ``part``, so no
+    shader constant moved.  These tests read the shader source and pin the derived lane index
+    of every field, which turns "do not reorder" from a comment into a failure.
     """
 
     #: ``struct DrawParams`` field order and each field's first lane, exactly as the WGSL
@@ -2387,7 +2503,8 @@ class DrawSpaceAbiTest(unittest.TestCase):
         self.assertEqual(int(np.uint32(words[29]).astype(np.int32)), 14)
 
     def test_local_direction_writes_lane_zero_and_assembly_lane_one(self):
-        """The pin the order change asked for: the local (retired ``part``) half of lane 21.
+        """The pin the order change asked for: lane 21's local value, spelled ``local`` where the
+        boundary rejects ``part``.
 
         The rule and the lane come from one table, so this is also the test that fails if
         someone re-splits them: an assembly proxy must get both the identity transform and
