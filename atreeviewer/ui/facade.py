@@ -10,6 +10,15 @@ alone.
 The protocol is intentionally structural (duck typed): :func:`facade_call`
 tolerates a small set of alternative method names so the integration step does
 not hinge on exact naming in dev4's controller.
+
+A fourth rule lives here because this module is where the view learns what a node
+shows.  "The node has no representation" is an **empty answer**, spelled ``None``,
+and never the number ``-1``: :func:`representation_slot` is the one door that decides
+it, and the two bundle columns that still carry an int per row say why in
+:func:`_representation_column`.  The retired sentinel is a legal Python index, so a
+viewer that reads it unguarded draws the last row of the table for a node that has no
+representation at all -- which is the defect docs/CONTRACT.md 10.71 describes as a
+substitution the caller cannot read.
 """
 
 from __future__ import annotations
@@ -1099,12 +1108,113 @@ def first_of(mapping: Dict[str, Any], names: Sequence[str], default: Any = None)
 
 
 # ---------------------------------------------------------------------------
+# the empty representation state
+# ---------------------------------------------------------------------------
+
+#: The container's own "this slot names nothing" marker, spelled ``K_INVALID_INDEX`` in dev6's
+#: ``atreeviewer.core.container`` (line 48) and documented in docs/FORMAT.md section 2.  It is
+#: written here rather than imported because no module under ``atreeviewer/ui`` imports
+#: numpy at module scope (the rule :func:`_plain_list` states), and ``core.container`` is a
+#: numpy module.  A single value, not a table: the header offsets this build needs are dev6's
+#: ``HEADER_FIELD_OFFSETS`` and are never restated in this file.
+_K_INVALID_INDEX = 0xFFFFFFFF
+
+
+def representation_slot(value: Any) -> Optional[int]:
+    """The representation a caller named, or ``None`` when it named none.
+
+    v4 retires the ``-1`` this module used to keep for "the node has no representation".
+    The number is a legal Python index, so one reader that forgets to test it lands on the
+    last row of the table -- which is why :meth:`atreeviewer.cli.controller.HeadlessController.chosen_representation`
+    answers ``None`` from the session side and why the ``nodes`` reply publishes
+    ``"chosen": null``.  Every representation seam here answers ``Optional[int]`` for the
+    same reason: an index, or ``None``.
+
+    Absent, unparsable, negative and the container's unsigned marker all read as ``None``,
+    so a door that still answers the retired ``-1`` reaches the view as the typed empty
+    state instead of as an index.  A range test needs the table length, so a caller that has
+    it still applies it (:func:`_representation_at`); this only decides "named vs. not".
+    """
+    if value is None:
+        return None
+    number = _stated_int(value)
+    if number is None or number < 0 or number >= _K_INVALID_INDEX:
+        return None
+    return number
+
+
+def _representation_at(value: Any, total: Optional[int]) -> Optional[int]:
+    """One ``rep_index`` cell as a slot: named, inside the table, and not the marker."""
+    slot = representation_slot(value)
+    if slot is None:
+        return None
+    if total is not None and slot >= total:
+        return None
+    return slot
+
+
+def _representation_column(slot: Optional[int]) -> int:
+    """The bundle's ``rep_index`` cell for one row, in the only shape the outline reads.
+
+    ``HierarchyOutlineModel._compose_text`` rebuilds the column with a bare ``int(v)``
+    (``hierarchy_outline.py:362``; measured: ``TypeError: int() argument must be ... not
+    'NoneType'``) and :meth:`HierarchyOutlineModel.representation_ref` repeats it at ``:870``, so a
+    ``None`` in this list raises inside another owner's file.  The typed empty therefore
+    stops at this line: every other representation seam in the module answers ``None``, and
+    these two column writers are the only places the old ``-1`` is still written, which makes
+    them the only lines a dev1 change has to reach.
+    """
+    return -1 if slot is None else int(slot)
+
+
+def _material_column(slot: Optional[int]) -> int:
+    """The bundle's ``material`` cell for one row, ints for the same reason as above.
+
+    the same ``_compose_text`` reads ``material`` with ``int(mats[row])`` at ``:404`` and paints
+    ``material < 0`` as "no material known", so the empty state cannot be a ``None`` here
+    either until that read is None tolerant.  Same shape as :func:`_representation_column`,
+    different column and different relay line.
+    """
+    return -1 if slot is None else int(slot)
+
+
+def _representation_total(resource: Any) -> Optional[int]:
+    """How many rows the representation table has, asked through the reader's own door.
+
+    ``AtreeResource.representations`` is a *method* (``representations(node)``), not the
+    table, so reading ``.shape`` off it answered nothing and the count came out ``0``.  Every
+    live index then looked out of range and the bundle wrote the empty sentinel on all of
+    them -- the bug this door closes.  The names that answer are ``representation_count()``
+    and the ``representation_rows`` array.  ``None`` means the reader would not say, and the
+    caller then keeps the marker test instead of rejecting live indices against a guess.
+    """
+    counter = getattr(resource, "representation_count", None)
+    if callable(counter):
+        try:
+            total = int(counter())
+        except Exception:
+            total = 0
+        if total > 0:
+            return total
+    table = getattr(resource, "representation_rows", None)
+    try:
+        total = int(table.shape[0])
+    except Exception:
+        return None
+    return total if total > 0 else None
+
+
+# ---------------------------------------------------------------------------
 # hierarchy bundle (CONTRACT.md ruling 10.36)
 # ---------------------------------------------------------------------------
 
 #: Every key :func:`hierarchy_bundle` answers with.  The outline may not paint a value it
 #: cannot name from this list, so a degraded bundle keeps every key and empties the values
 #: instead of dropping them: a view then disables that column rather than guessing.
+#:
+#: One column is not a typed-empty list: ``rep_index`` carries an int per row, because the
+#: outline rebuilds it with ``int(v)``.  :func:`_representation_column` owns that exception
+#: and the relay note that lifts it.
 HIERARCHY_BUNDLE_KEYS = (
     "source",
     "note",
@@ -1247,43 +1357,63 @@ def _append_bundle_note(bundle: Dict[str, Any], text: str) -> None:
     bundle["note"] = "%s; %s" % (before, line) if before else line
 
 
-def _bundle_materials(projection: Any, resource: Any, rows: int, representation_total: int) -> Tuple[List[int], List[int], List[str]]:
+def _representation_table(resource: Any) -> Any:
+    """The representation array, or ``None`` when this reader has no array to hand out.
+
+    ``AtreeResource`` names the array ``representation_rows`` and keeps ``representations``
+    for the per node *method* (``representations(node)``, docs/FORMAT.md section 9.5), so a
+    caller that reaches for ``representations`` gets a bound method and every read off it
+    raises.  A structured array is recognised by its ``dtype``, which a method does not have.
+    """
+    for name in ("representation_rows", "representations"):
+        value = getattr(resource, name, None)
+        if getattr(value, "dtype", None) is not None and getattr(value, "shape", None) is not None:
+            return value
+    return None
+
+
+def _bundle_materials(projection: Any, resource: Any, rows: int,
+                     representation_total: Optional[int]) -> Tuple[List[int], List[int], List[str]]:
     """First material index and material range count per row, plus the asset's names.
 
     The gather runs on the arrays dev1 already built, so a material chip per row costs no
-    per node Python call.  A row whose representation names nothing outside the tables reads -1,
-    which the delegate paints as "no material known" rather than as material zero.
+    per node Python call.  A row whose representation names nothing outside the tables reads
+    the empty state, which the delegate paints as "no material known" rather than as material
+    zero.  The column is ints because ``_compose_text`` rebuilds it with ``int(v)`` -- the same
+    blocker :func:`_representation_column` documents for ``rep_index``.
     """
     names = [str(name) for name in _plain_list(getattr(resource, "material_names", None))]
-    representations = getattr(resource, "representations", None)
+    table = _representation_table(resource)
     ranges = getattr(resource, "material_ranges", None)
     rep = getattr(projection, "rep_index", None)
-    if representations is None or ranges is None or rep is None or rows <= 0:
-        return [-1] * rows, [0] * rows, names
+    if table is None or ranges is None or rep is None or rows <= 0:
+        return [_material_column(None)] * rows, [0] * rows, names
     try:
         range_total = int(ranges.shape[0])
-        safe = rep.clip(0, max(0, representation_total - 1))
-        first = representations["first_material_range"][safe]
-        count = representations["num_material_ranges"][safe]
+        table_total = int(table.shape[0])
+        limit = min(representation_total or table_total, table_total)
+        safe = rep.clip(0, max(0, limit - 1))
+        first = table["first_material_range"][safe]
+        count = table["num_material_ranges"][safe]
         picks = first.clip(0, max(0, range_total - 1))
         ids = _plain_list(ranges["material_index"][picks])
         firsts = _plain_list(first)
         counts = _plain_list(count)
         owned = _plain_list(rep)
     except Exception:
-        return [-1] * rows, [0] * rows, names
+        return [_material_column(None)] * rows, [0] * rows, names
     indices: List[int] = []
     tallies: List[int] = []
     for row in range(rows):
         try:
-            has_representation = int(owned[row]) < representation_total
+            has_representation = _representation_at(owned[row], limit) is not None
             has_range = bool(has_representation and int(counts[row]) > 0 and int(firsts[row]) < range_total)
         except Exception:
             has_range = False
-        value = int(ids[row]) if has_range and row < len(ids) else -1
-        if names and value >= len(names):
-            value = -1
-        indices.append(value)
+        value = int(ids[row]) if has_range and row < len(ids) else None
+        if names and value is not None and value >= len(names):
+            value = None
+        indices.append(_material_column(value))
         tallies.append(int(counts[row]) if has_range else 0)
     return indices, tallies, names
 
@@ -1309,12 +1439,7 @@ def _bundle_from_projection(projection: Any, resource: Any) -> Optional[Dict[str
     if len(node_at_row) != rows or len(parent_row) != rows or len(indptr) < rows + 1:
         return None
 
-    representation_total = 0
-    representations = getattr(resource, "representations", None)
-    try:
-        representation_total = int(representations.shape[0]) if representations is not None else 0
-    except Exception:
-        representation_total = 0
+    representation_total = _representation_total(resource)
 
     bundle = _empty_bundle("projection")
     bundle["rows"] = rows
@@ -1327,7 +1452,8 @@ def _bundle_from_projection(projection: Any, resource: Any) -> Optional[Dict[str
     # would otherwise misalign every badge. Padding is a shape requirement, not an answer:
     # depth 0 says "root", leaf True says "no children", subtree_size 1 says "one node per
     # subtree", and all three are wrong for a reader that simply did not fill the column.
-    # So the shortfall is named, the way ``rep_index`` answers -1 for the same silence.
+    # So the shortfall is named, the way the empty representation state is named by
+    # :func:`representation_slot` rather than by a number the reader has to remember.
     short = [name for name, column in (("depth", depth), ("leaf", leaf),
                                        ("subtree_size", subtree_size))
              if len(column) < rows]
@@ -1347,13 +1473,21 @@ def _bundle_from_projection(projection: Any, resource: Any) -> Optional[Dict[str
         row_of[node] = row
     bundle["row_of"] = row_of
     bundle["rep_index"] = [
-        int(v) if int(v) < representation_total else -1 for v in rep_index[:rows]
-    ] + [-1] * max(0, rows - len(rep_index))
+        _representation_column(_representation_at(v, representation_total))
+        for v in rep_index[:rows]
+    ] + [_representation_column(None)] * max(0, rows - len(rep_index))
     naming = getattr(projection, "rep_kind_name", None)
     kinds: List[Optional[str]] = []
     for row in range(rows):
         kind = None
-        if callable(naming):
+        # A kind is only published for a row that names a representation.  The delegate
+        # prints the badge text off ``rep_kind`` and the number off ``rep_index``, so a kind
+        # beside an empty row reaches the user as "vox -1" -- the sentinel, spelled out in
+        # the tree.  Without the kind the same row falls to the "none" badge, which is the
+        # asset's answer rather than the viewer's placeholder.
+        named = (row < len(rep_index)
+                 and _representation_at(rep_index[row], representation_total) is not None)
+        if callable(naming) and named:
             try:
                 kind = naming(row)
             except Exception:
@@ -1510,23 +1644,29 @@ def _bundle_from_rows(facade: Any) -> Dict[str, Any]:
         leaf_value = bool(first_of(info, ("leaf", "is_leaf"), not kids))
         leaf.append(leaf_value)
         own_counts.append(own)
-        chosen = _as_int(info.get("chosen"), -1)
+        chosen = representation_slot(info.get("chosen"))
         default = None
         for rep in reps:
-            if _as_int(rep.get("representation_index"), -1) == chosen and chosen >= 0:
+            if chosen is not None and representation_slot(rep.get("representation_index")) == chosen:
                 default = rep
                 break
         if default is None:
             default = _swept_default(target, node, reps)
-        kinds.append(None if default is None else str(default.get("kind") or None))
-        representations.append(_as_int(None if default is None else default.get("representation_index"), -1))
+        stated_kind = default.get("kind") if default else None
+        # ``None`` is the empty state here, not the string "None": the delegate tests the
+        # kind against "voxel"/"mesh" and a spelled-out None would take the badge of a row
+        # that named no kind at all.
+        kinds.append(str(stated_kind) if stated_kind else None)
+        representations.append(_representation_column(representation_slot(
+            None if default is None else default.get("representation_index"))))
         tri_counts.append(_as_int(default.get("triangles"), 0) if default else 0)
         vox_counts.append(_as_int(default.get("voxels"), 0) if default else 0)
         elem_counts.append(tri_counts[-1] + vox_counts[-1])
         # A source index is not a material index, so the sweep only takes a material the
         # session actually names; otherwise the delegate says "unknown" rather than
         # painting a chip that means something else than the projection path's chip.
-        materials.append(_as_int(first_of(info, ("material", "material_index"), -1), -1))
+        materials.append(_material_column(
+            _positive(first_of(info, ("material", "material_index"), None))))
         material_counts.append(0)
         bounds = info.get("bounds")
         if isinstance(bounds, (list, tuple)) and len(bounds) == 2:
@@ -1733,16 +1873,19 @@ def render_triples(facade: Any) -> Tuple[List[Tuple[int, int, str]], str]:
         out: List[Tuple[int, int, str]] = []
         for row in rows:
             if isinstance(row, dict):
-                node = _as_int(row.get("node"), -1)
-                representation_index = _as_int(row.get("representation_index"), -1)
+                node = _positive(row.get("node"))
+                representation_index = representation_slot(row.get("representation_index"))
                 kind = str(row.get("kind") or row.get("label") or "mesh")
             elif isinstance(row, (list, tuple)) and len(row) >= 2:
-                node = _as_int(row[0], -1)
-                representation_index = _as_int(row[1], -1)
+                node = _positive(row[0])
+                representation_index = representation_slot(row[1])
                 kind = str(row[2]) if len(row) > 2 else "mesh"
             else:
                 continue
-            if node >= 0 and representation_index >= 0:
+            # Both halves are ``Optional`` now: a row that names no node or no representation
+            # is skipped rather than being carried through the draw list as a negative number
+            # a downstream ``[-1]`` read would land on.
+            if node is not None and representation_index is not None:
                 out.append((node, representation_index, kind))
         return out, ""
     note = "the draw list came from the per node path because this session has no render_items door"
@@ -1767,8 +1910,8 @@ def render_triples(facade: Any) -> Tuple[List[Tuple[int, int, str]], str]:
         rep = default_representation(target, node)
         if not isinstance(rep, dict):
             continue
-        representation_index = _as_int(rep.get("representation_index"), -1)
-        if representation_index < 0:
+        representation_index = representation_slot(rep.get("representation_index"))
+        if representation_index is None:
             continue
         out.append((node, representation_index, str(rep.get("kind") or "mesh")))
     return out, note
@@ -2496,7 +2639,7 @@ class FakeController:
             return {
                 "id": node, "parent": None, "children": [], "is_leaf": False,
                 "mip_level": 0, "lod_error": 0.0, "instance": None,
-                "representations": [],
+                "representations": [], "chosen": None,
             }
         out = dict(info)
         # dev4's ``node_row`` carries the full representation rows, so the stand-in does
@@ -2504,7 +2647,10 @@ class FakeController:
         # call per node to know which kinds the node has.
         out["representations"] = [dict(row) for row in self.reps.get(node, [])]
         out["representation_count"] = len(self.reps.get(node, []))
-        out["chosen"] = self._chosen.get(int(node), -1)
+        # ``None`` is the answer to "the user never chose one", not ``-1``: the retired
+        # sentinel is a legal index and the CLI already publishes ``"chosen": null`` for the
+        # same state, so the stand-in and the session now say the same thing.
+        out["chosen"] = representation_slot(self._chosen.get(int(node)))
         out["drawn"] = self.is_drawn(int(node))
         return out
 
@@ -2666,32 +2812,38 @@ class FakeController:
                 if str(row.get("label", "")) == text:
                     match = row
                     break
-            if match is None and text.lstrip("-").isdigit():
+            if match is None and text.isdigit():
                 value = int(text)
                 for row in rows:
-                    if int(row.get("representation_index", -1)) == value:
+                    if representation_slot(row.get("representation_index")) == value:
                         match = row
                         break
                 if match is None and 0 <= value < len(rows):
                     match = rows[value]
         if match is None:
             raise KeyError("node {0} has no representation matching {1!r}".format(node, ref))
-        self._chosen[node] = int(match["representation_index"])
+        slot = representation_slot(match.get("representation_index"))
+        if slot is None:
+            # A row that names no index is not a choice.  The stale entry goes away instead
+            # of being replaced by a stand-in, so the node reports the empty state.
+            self._chosen.pop(int(node), None)
+        else:
+            self._chosen[int(node)] = slot
         return dict(match)
 
     def chosen_representation(self, node: int) -> Optional[int]:
-        stored = self._chosen.get(int(node))
+        stored = representation_slot(self._chosen.get(int(node)))
         if stored is not None:
-            return int(stored)
+            return stored
         default = self.default_representation(int(node))
-        return None if default is None else int(default.get("representation_index", -1))
+        return representation_slot(None if default is None else default.get("representation_index"))
 
     def render_items(self) -> List[Dict[str, Any]]:
         """The draw list: the draw set, each at its chosen representation."""
         out: List[Dict[str, Any]] = []
         for node in self.drawn_nodes():
             representation_index = self.chosen_representation(node)
-            if representation_index is None or representation_index < 0:
+            if representation_index is None:
                 continue
             kind = "mesh"
             # The chosen row answers the space question, not the node: a leaf's mesh and
@@ -2702,7 +2854,7 @@ class FakeController:
             # ``local``, which is what ``render.geometry.pack_draw_params`` accepts.
             space = ""
             for row in self.reps.get(node, []):
-                if int(row.get("representation_index", -1)) == representation_index:
+                if representation_slot(row.get("representation_index")) == representation_index:
                     kind = str(row.get("kind", "mesh"))
                     # Read through the same helper a caller outside this module uses, and forward
                     # what it answers with no default behind it: a row that names the retired space
@@ -3268,7 +3420,7 @@ class ControllerBridge(object):
 
     def _chosen_entry(self, node: int) -> List[Dict[str, Any]]:
         representation_index = self.chosen_representation(node)
-        if representation_index is None or representation_index < 0:
+        if representation_index is None:
             return []
         row = self._row(node)
         kind = _representation_kind(row, representation_index)
@@ -3309,13 +3461,20 @@ class ControllerBridge(object):
         if representation_index is None:
             return None
         for entry in entries:
-            if _as_int(entry.get("representation_index"), -1) == representation_index:
+            if representation_slot(entry.get("representation_index")) == representation_index:
                 return entry
         return None
 
     def chosen_representation(self, node: int) -> Optional[int]:
-        value = self._call_safe(("chosen_representation",), int(node))
-        return None if value is None else _as_int(value, -1)
+        """Which representation the session shows, or ``None`` when it shows none.
+
+        The session's own door already answers ``None`` (dev1's
+        ``HeadlessController.chosen_representation`` documents why ``-1`` cannot travel).  This
+        bridge keeps that shape: a door that still answers the retired sentinel, or a value
+        that is not an index, is read as the empty state rather than forwarded as a number the
+        view would index a table with.
+        """
+        return representation_slot(self._call_safe(("chosen_representation",), int(node)))
 
     def choose(self, node: int, ref: Any) -> Optional[Dict[str, Any]]:
         return self._call(("choose", "pick"), int(node), ref)
@@ -3326,14 +3485,18 @@ class ControllerBridge(object):
         out: List[Any] = []
         for item in self._call_safe(("render_items",)) or []:
             if isinstance(item, dict):
-                node = _as_int(first_of(item, ("node", "id"), -1), -1)
-                representation_index = _as_int(item.get("representation_index"), -1)
+                node = _positive(first_of(item, ("node", "id"), None))
+                representation_index = representation_slot(item.get("representation_index"))
                 kind = str(first_of(item, ("kind",), "")
                            or getattr(item.get("geometry"), "kind", "") or "")
-                if node >= 0 and representation_index >= 0:
+                if node is not None and representation_index is not None:
                     out.append((node, representation_index, kind))
             elif isinstance(item, (list, tuple)) and len(item) >= 2:
-                out.append(tuple(item))
+                # Same gate as the dict path: an entry naming no node or no representation is
+                # not a draw item, and ``-1`` in either half is the retired stand-in for that
+                # silence rather than a value the renderer may index a table with.
+                if _positive(item[0]) is not None and representation_slot(item[1]) is not None:
+                    out.append(tuple(item))
         return out
 
     # --------------------------------------------------------------- selection
@@ -3667,18 +3830,21 @@ def _rep_fields(rep: Any) -> Dict[str, Any]:
     return out
 
 
-def _representation_kind(row: Dict[str, Any], representation_index: int) -> str:
+def _representation_kind(row: Dict[str, Any], representation_index: Optional[int]) -> str:
     """Label an already chosen representation as mesh, voxel or unknown.
 
     The representation itself is the controller's decision; this only reads the node row
-    to name it, so no representation rule moves into the UI.
+    to name it, so no representation rule moves into the UI.  ``None`` -- the empty state of
+    :func:`representation_slot` -- is "unknown", which is what the retired ``-1`` also meant
+    without the number ever being mistaken for the last table row.
     """
-    if representation_index < 0:
+    slot = representation_slot(representation_index)
+    if slot is None:
         return "unknown"
-    if _positive(row.get("mesh_representation")) == representation_index:
+    if _positive(row.get("mesh_representation")) == slot:
         return "mesh"
     for value in row.get("voxel_representations") or ():
-        if _as_int(value, -1) == representation_index:
+        if representation_slot(value) == slot:
             return "voxel"
     return "unknown"
 
