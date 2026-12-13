@@ -45,6 +45,63 @@ def is_invalid(index):
     return int(index) == int(K_INVALID_INDEX)
 
 
+def _voxel_end_by_error(representations, least):
+    # type: (object, bool) -> Optional[RepresentationId]
+    """One shared scan for both ends, so they cannot drift apart.
+
+    Mesh rows are skipped: their ``lod_error`` is ``0.0`` by definition, which would
+    make every ladder look like it bottomed out on the mesh. ``least`` picks the
+    smallest error, otherwise the greatest. A comparison is strict in both
+    directions, so the *first* member of a tie group is kept, and the callers hand
+    in the list in stored order, where the first member is the smallest LOD number.
+    """
+    picked = None  # type: Optional[RepresentationId]
+    for rep in representations:
+        if not rep.is_voxel:
+            continue
+        if picked is None:
+            picked = rep
+        elif least and rep.lod_error < picked.lod_error:
+            picked = rep
+        elif not least and rep.lod_error > picked.lod_error:
+            picked = rep
+    return picked
+
+
+def finest_voxel(representations):
+    # type: (object) -> Optional[RepresentationId]
+    """The voxel representation with the least ``lod_error``, ``None`` without voxels.
+
+    This and :func:`coarsest_voxel` are the **only** legal way to name an end of a
+    representation ladder. Format 4 stores a node's voxel span fine to coarse (LOD 0
+    is the finest level), and a leaf's mesh row is appended after every voxel level,
+    so the list is not monotonic in ``lod_error`` and neither end of the list means
+    anything: the last entry is the mesh, and the first is the finest voxel only while
+    the file behaves. Naming the ends by value therefore cannot rot if a future build
+    changes the stored direction.
+
+    On a tie at either end the member with the smallest LOD number wins, i.e. the
+    earliest stored entry of the tie group, because that is the entry the container
+    lists first. The tie is real, not hypothetical: 416 of the 1181 multi level nodes
+    of asset A repeat their coarsest ``lod_error`` (``docs/FORMAT.md`` 8.1).
+
+    The argument is a representation list in the order
+    :meth:`HierarchyIndex.representations` returns it, which is the container's order.
+    """
+    return _voxel_end_by_error(representations, least=True)
+
+
+def coarsest_voxel(representations):
+    # type: (object) -> Optional[RepresentationId]
+    """The voxel representation with the greatest ``lod_error``, earliest on a tie.
+
+    The mirror of :func:`finest_voxel`, with the same tie-break and the same rule
+    about which end of a list is meaningless. See that docstring for why the ends are
+    named by value.
+    """
+    return _voxel_end_by_error(representations, least=False)
+
+
 def empty_positions():
     # type: () -> np.ndarray
     return np.zeros((0, 3), dtype=np.float32)
@@ -259,6 +316,16 @@ class HierarchyIndex(object):
 
     All fields are numpy arrays indexed by node or cluster id, built in one
     vectorized pass at load time.
+
+    Ownership is read off the node table and nowhere else. Format 4 deleted the part
+    column of ``PackedInstance``, so the file no longer names the source surface a
+    representation belongs to: the only thing it states is which node points at which
+    row, either through a leaf's mesh slot or through the node's voxel span. Every
+    owner answer below is therefore derived from those two columns (:attr:`representation_nodes`,
+    :attr:`representation_owner_node`, :attr:`representation_owner_instance`), and
+    nothing here walks the cluster table, its runs or its array order to guess a group,
+    because a leaf's voxel span is contiguous with the internal proxies of the
+    neighbouring part in ``docs/v4_gaplist.md`` 1.6 asset C.
     """
 
     __slots__ = (
@@ -271,9 +338,10 @@ class HierarchyIndex(object):
         "leaf_mask",
         "cluster_is_voxel",
         "cluster_space",
-        "mesh_owner_instance",
-        "mesh_owner_part",
-        "cluster_owner_nodes",
+        "representation_node_indptr",
+        "representation_node_rows",
+        "representation_owner_node",
+        "representation_owner_instance",
     )
 
     def __init__(self, nodes, clusters, instances, voxel_cluster_indices):
@@ -290,115 +358,198 @@ class HierarchyIndex(object):
             (clusters["flags"] & np.uint32(CLUSTER_FLAG_VOXEL)) != 0
         )
 
-        owner_instance = np.full(self.cluster_count, -1, dtype=np.int64)
-        owner_part = np.full(self.cluster_count, -1, dtype=np.int64)
-        owner_node = np.full(self.cluster_count, -1, dtype=np.int64)
         space = np.full(self.cluster_count, -1, dtype=np.int8)
-
         leaf_nodes = np.flatnonzero(self.leaf_mask)
         internal_nodes = np.flatnonzero(~self.leaf_mask)
-        if leaf_nodes.size:
-            # Reversed so that a mesh cluster shared by several instances of the
-            # same part keeps the lowest numbered owning node, which is stable
-            # across loads.
-            order = np.arange(leaf_nodes.size)[::-1]
-            nodes_in = leaf_nodes[order]
-            mesh = nodes["mesh_cluster_index"][nodes_in].astype(np.int64)
-            inst = nodes["instance_index"][nodes_in].astype(np.int64)
-            valid = mesh != int(K_INVALID_INDEX)
-            mesh = mesh[valid]
-            inst = inst[valid]
-            nodes_in = nodes_in[valid]
-            # Anything that is not the absent marker has to name a real cluster.
-            # Filtering an out of range reference instead would leave the file
-            # loadable with a node that quietly owns no mesh, which is a wrong file
-            # reading as a right one; the voxel path below already refuses the same
-            # contradiction, so both halves of the tree answer the same way.
-            outside = (mesh < 0) | (mesh >= self.cluster_count)
-            if outside.any():
-                bad = int(np.flatnonzero(outside)[0])
-                raise AtreeFormatError(
-                    "node %d references mesh cluster %d, past the cluster count %d"
-                    % (int(nodes_in[bad]), int(mesh[bad]), self.cluster_count)
-                )
-            # The instance slot uses the same absent marker. It is normalised to
-            # -1 here so an owner lookup reports "no instance" instead of the
-            # marker as a very large index, and a number that is neither the
-            # marker nor a real row is refused rather than kept.
-            inst = np.where(inst == int(K_INVALID_INDEX), -1, inst)
-            bad_inst = (inst < -1) | (inst >= len(instances))
-            if bad_inst.any():
-                bad = int(np.flatnonzero(bad_inst)[0])
-                raise AtreeFormatError(
-                    "node %d references instance %d, past the instance count %d"
-                    % (int(nodes_in[bad]), int(inst[bad]), len(instances))
-                )
-            owner_instance[mesh] = inst
-            owner_node[mesh] = nodes_in
-            space[mesh] = 0
-            good_inst = inst >= 0
-            part = np.full(inst.shape, -1, dtype=np.int64)
-            if good_inst.any():
-                part[good_inst] = instances["part_index"][inst[good_inst]].astype(np.int64)
-            owner_part[mesh] = part
 
-        self._fill_voxel_space(space, owner_node, leaf_nodes, internal_nodes)
-        self.mesh_owner_instance = owner_instance
-        self.mesh_owner_part = owner_part
-        self.cluster_owner_nodes = owner_node
+        # The three half pairs are the whole ownership evidence: every mesh row named by
+        # a leaf, and every voxel row named by any node's span. They are concatenated
+        # once and turned into a CSR, so the owner of a row is ``min`` of its node list
+        # by construction rather than by a walk order that a future build could change.
+        mesh_reps, mesh_nodes = self._mesh_pairs(leaf_nodes)
+        instance_of_node = self._instance_column()
+        leaf_reps, leaf_nodes_of = self._voxel_span_pairs(leaf_nodes)
+        internal_reps, internal_nodes_of = self._voxel_span_pairs(internal_nodes)
+        self._build_owner_index(
+            np.concatenate((mesh_reps, leaf_reps, internal_reps)),
+            np.concatenate((mesh_nodes, leaf_nodes_of, internal_nodes_of)),
+            instance_of_node,
+        )
+        # A mesh row is part space before anything else is decided: it is a whole source
+        # mesh, drawn with the owning leaf's instance transform (docs/FORMAT.md 6). Only
+        # the rows a leaf actually names are marked, so a mesh slot that no leaf reaches
+        # stays unreferenced and :meth:`space_name` refuses it instead of guessing.
+        if mesh_reps.size:
+            space[mesh_reps] = 0
+        self._fill_voxel_space(
+            space,
+            ((leaf_reps, leaf_nodes_of, 0), (internal_reps, internal_nodes_of, 1)),
+        )
         self.cluster_space = space
 
-    def _fill_voxel_space(self, space, owner_node, leaf_nodes, internal_nodes):
-        # type: (np.ndarray, np.ndarray, np.ndarray, np.ndarray) -> None
+    def _instance_column(self):
+        # type: () -> np.ndarray
+        """Every node's instance row, with the absent marker normalised to ``-1``.
+
+        The marker must not survive as a huge positive index: every owner lookup tests
+        for a negative value, so a leaked marker reads as a valid instance. Checking the
+        whole column rather than only the leaves that own a mesh is what lets
+        :meth:`_build_owner_index` answer for an internal owner too, and it is the
+        strictness ``cli/_fallback.py`` already applies, so the two readers now refuse
+        the same node id.
+        """
+        total_instances = int(self.instances.shape[0])
+        raw_instance = self.nodes["instance_index"].astype(np.int64)
+        instance_of_node = np.where(
+            raw_instance == int(K_INVALID_INDEX), -1, raw_instance
+        )
+        bad_inst = (instance_of_node < -1) | (instance_of_node >= total_instances)
+        if bad_inst.any():
+            bad = int(np.flatnonzero(bad_inst)[0])
+            raise AtreeFormatError(
+                "node %d references instance %d, past the instance count %d"
+                % (bad, int(instance_of_node[bad]), total_instances)
+            )
+        return instance_of_node
+
+    def _mesh_pairs(self, leaf_nodes):
+        # type: (np.ndarray) -> Tuple[np.ndarray, np.ndarray]
+        """Leaf mesh references as ``(row, node)`` pairs.
+
+        A mesh row is placed by leaves: an internal node has no instance to draw it
+        with, so its mesh slot claims no ownership and no space, which is the same
+        verdict :meth:`_fill_voxel_space` reaches for a voxel row. The id check still
+        runs over *every* node, because a row the display layer ignores is a
+        contradiction the file states, and ``cli/_fallback.py`` refuses it the same way.
+        """
+        raw_mesh = self.nodes["mesh_cluster_index"].astype(np.int64)
+        named = raw_mesh != int(K_INVALID_INDEX)
+        # Anything that is not the absent marker has to name a real cluster.
+        # Filtering an out of range reference instead would leave the file loadable
+        # with a node that quietly owns no mesh, which is a wrong file reading as a
+        # right one; the voxel path below already refuses the same contradiction.
+        outside = named & ((raw_mesh < 0) | (raw_mesh >= self.cluster_count))
+        if outside.any():
+            bad = int(np.flatnonzero(outside)[0])
+            raise AtreeFormatError(
+                "node %d references mesh cluster %d, past the cluster count %d"
+                % (bad, int(raw_mesh[bad]), self.cluster_count)
+            )
+        rows = np.flatnonzero(named & self.leaf_mask).astype(np.int64)
+        if rows.size == 0:
+            return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+        return raw_mesh[rows], rows
+
+    def _voxel_span_pairs(self, group):
+        # type: (np.ndarray) -> Tuple[np.ndarray, np.ndarray]
+        """``(row, node)`` pairs for every entry of this node group's voxel spans.
+
+        The span rule is the one :meth:`_fill_voxel_space` applies and the one
+        :meth:`node_voxel_clusters` repeats per node: a span that runs off the index
+        array, or names a row off the cluster table, is refused rather than clipped,
+        so a caller cannot report a node's ladder as the levels that survived a clip.
+        Returning the pairs instead of writing the table is what lets the owner CSR
+        and the space table be built from one reading of the same bytes.
+        """
+        empty = np.zeros(0, dtype=np.int64)
+        if group.size == 0:
+            return empty, empty
         indices = self.voxel_cluster_indices
-        if self.node_count == 0:
-            return
-        # An empty index array is only ignorable when no node claims a range from it.
-        # Returning here for a claim would leave the cluster space unset while
-        # ``_voxel_flat`` and ``node_voxel_clusters`` both name the span as corrupt.
-        counts_all = self.nodes["voxel_index_count"]
-        if indices.size == 0 and not bool(np.any(counts_all.astype(np.int64) > 0)):
-            return
-        for group, value in ((leaf_nodes, 0), (internal_nodes, 1)):
-            if group.size == 0:
-                continue
-            offsets = self.nodes["voxel_index_offset"][group].astype(np.int64)
-            counts = self.nodes["voxel_index_count"][group].astype(np.int64)
-            keep = counts > 0
-            if not keep.any():
-                continue
-            offsets = offsets[keep]
-            counts = counts[keep]
-            group = group[keep]
-            # The offsets are unsigned, so only the upper edge can be crossed.
-            if (offsets + counts > indices.size).any():
-                bad = int(np.flatnonzero(offsets + counts > indices.size)[0])
-                raise AtreeFormatError(
-                    "node %d voxel range [%d, %d) is outside the voxel cluster "
-                    "index array (%d entries)"
-                    % (
-                        int(group[bad]),
-                        int(offsets[bad]),
-                        int(offsets[bad] + counts[bad]),
-                        int(indices.size),
-                    )
+        offsets = self.nodes["voxel_index_offset"][group].astype(np.int64)
+        counts = self.nodes["voxel_index_count"][group].astype(np.int64)
+        keep = counts > 0
+        if not keep.any():
+            return empty, empty
+        offsets = offsets[keep]
+        counts = counts[keep]
+        group = group[keep]
+        # The offsets are unsigned, so only the upper edge can be crossed.
+        if (offsets + counts > indices.size).any():
+            bad = int(np.flatnonzero(offsets + counts > indices.size)[0])
+            raise AtreeFormatError(
+                "node %d voxel range [%d, %d) is outside the voxel cluster "
+                "index array (%d entries)"
+                % (
+                    int(group[bad]),
+                    int(offsets[bad]),
+                    int(offsets[bad] + counts[bad]),
+                    int(indices.size),
                 )
-            starts = np.zeros(counts.size, dtype=np.int64)
-            if counts.size > 1:
-                np.cumsum(counts[:-1], out=starts[1:])
-            rank = np.arange(int(counts.sum()), dtype=np.int64) - np.repeat(starts, counts)
-            positions = np.repeat(offsets, counts) + rank
-            clusters = indices[positions].astype(np.int64)
-            nodes_of = np.repeat(group.astype(np.int64), counts)
-            if (clusters >= self.cluster_count).any():
-                bad = int(np.flatnonzero(clusters >= self.cluster_count)[0])
-                raise AtreeFormatError(
-                    "node %d references voxel cluster %d, past the cluster count %d"
-                    % (int(nodes_of[bad]), int(clusters[bad]), self.cluster_count)
-                )
+            )
+        starts = np.zeros(counts.size, dtype=np.int64)
+        if counts.size > 1:
+            np.cumsum(counts[:-1], out=starts[1:])
+        rank = np.arange(int(counts.sum()), dtype=np.int64) - np.repeat(starts, counts)
+        positions = np.repeat(offsets, counts) + rank
+        rows = indices[positions].astype(np.int64)
+        nodes_of = np.repeat(group.astype(np.int64), counts)
+        if (rows >= self.cluster_count).any():
+            bad = int(np.flatnonzero(rows >= self.cluster_count)[0])
+            raise AtreeFormatError(
+                "node %d references voxel cluster %d, past the cluster count %d"
+                % (int(nodes_of[bad]), int(rows[bad]), self.cluster_count)
+            )
+        return rows, nodes_of
+
+    def _build_owner_index(self, rows, nodes_of, instance_of_node):
+        # type: (np.ndarray, np.ndarray, np.ndarray) -> None
+        """Turn the ``(row, node)`` evidence into a CSR plus the two owner columns.
+
+        ``representation_node_rows`` is sorted by ``(row, node)``, so a row's slice is
+        ascending node ids and its first entry is ``min(representation_nodes(row))``.
+        That is the stable-owner promise the retired ``instance_of_cluster`` docstring
+        already made ("the lowest numbered owning leaf"): lowest, not first seen, so a
+        reordered payload gives the same answer. An unreferenced row keeps ``-1`` in
+        both owner columns, which :meth:`space_name` refuses and the summaries report
+        as ``None``.
+        """
+        if rows.size:
+            order = np.lexsort((nodes_of, rows))
+            sorted_rows = rows[order]
+            sorted_nodes = nodes_of[order]
+            per_row = np.bincount(sorted_rows, minlength=self.cluster_count)
+        else:
+            sorted_rows = rows
+            sorted_nodes = nodes_of
+            per_row = np.zeros(self.cluster_count, dtype=np.int64)
+        indptr = np.zeros(self.cluster_count + 1, dtype=np.int64)
+        np.cumsum(per_row, out=indptr[1:])
+        self.representation_node_indptr = indptr
+        self.representation_node_rows = np.ascontiguousarray(sorted_nodes, dtype=np.uint32)
+
+        owner = np.full(self.cluster_count, -1, dtype=np.int64)
+        claimed = per_row > 0
+        if claimed.any():
+            owner[claimed] = sorted_nodes[indptr[:-1][claimed]]
+        self.representation_owner_node = owner
+
+        # ``instance_of_node`` is already normalised and range checked, so the gather
+        # is safe for every owner, including an internal node whose answer is "no
+        # instance". A mesh row and a leaf voxel row now answer the same way because
+        # the owner is a node in every case, which is the uniformity NAMING.md Q4
+        # records as a behaviour change against ``instance_of_cluster``.
+        owner_instance = np.full(self.cluster_count, -1, dtype=np.int64)
+        has_owner = owner >= 0
+        if has_owner.any():
+            owner_instance[has_owner] = instance_of_node[owner[has_owner]]
+        self.representation_owner_instance = owner_instance
+
+    def _fill_voxel_space(self, space, pairs):
+        # type: (np.ndarray, Tuple[Tuple[np.ndarray, np.ndarray, int], ...]) -> None
+        """Mark each voxel row's space from the node group that references it.
+
+        The scan order is leaves first, then internal nodes, and the first writer wins,
+        because that is the only place the two groups can be told apart: a row claimed
+        by both has two transforms and is refused, not resolved by precedence. The
+        owner columns come from :meth:`_build_owner_index`, which reads the same pairs,
+        so the space table and the owner table cannot disagree about which rows the
+        tree reaches.
+        """
+        for clusters, nodes_of, value in pairs:
+            if clusters.size == 0:
+                continue
             first = space[clusters] < 0
             space[clusters[first]] = np.int8(value)
-            owner_node[clusters[first]] = nodes_of[first]
             clash = (space[clusters] != np.int8(value)) & ~first
             if clash.any():
                 bad = int(np.flatnonzero(clash)[0])
@@ -406,6 +557,28 @@ class HierarchyIndex(object):
                     "cluster %d is claimed by both a leaf and an internal node, "
                     "so its space is ambiguous" % int(clusters[bad])
                 )
+
+    def representation_nodes(self, cluster):
+        # type: (int) -> List[int]
+        """Every node that references this representation, ascending node id.
+
+        A mesh representation and a leaf's voxel representations are shared by every
+        leaf that draws that source surface, so this list normally has one entry per
+        instance of it. An internal node's own voxel proxy is referenced once. Empty
+        when the tree never reaches the row, which is a file the reader still loads but
+        reports through :meth:`representation_owner_node` as ``None``.
+
+        Backed by the CSR built once at load time in :meth:`_build_owner_index`, so the
+        answer costs a slice, not a tree walk.
+        """
+        index = int(cluster)
+        if index < 0 or index >= self.cluster_count:
+            raise AtreeFormatError(
+                "cluster index %d out of range 0..%d" % (index, self.cluster_count - 1)
+            )
+        start = int(self.representation_node_indptr[index])
+        stop = int(self.representation_node_indptr[index + 1])
+        return [int(node) for node in self.representation_node_rows[start:stop]]
 
     def space_name(self, cluster):
         # type: (int) -> str
@@ -462,14 +635,22 @@ class HierarchyIndex(object):
 
     def representations(self, node):
         # type: (int) -> List[RepresentationId]
-        """Voxel levels coarse to fine, then the leaf's mesh if it has one.
+        """The node's representations in the order the container stores them.
 
-        The container stores a node's ``voxel_cluster_indices`` already in
-        descending ``lod_error`` order, so the first entry is the coarsest level
-        and the last voxel entry is the finest; the stable sort below only keeps
-        that order honest if a builder ever writes it differently. A leaf that
-        owns a mesh gets the mesh appended after every voxel level, because a
-        mesh carries no LOD error.
+        Format 4 stores a node's ``voxel_cluster_indices`` span **fine to coarse**, so
+        entry 0 is LOD 0, the finest voxel level, and the largest error is last
+        (``docs/FORMAT.md`` 8.1). The stored order is non-decreasing in ``lod_error``
+        but not strictly so: two levels can share an error, and the LOD number is the
+        stored position, which no sort of the errors can recover. There is therefore no
+        sort here, and none may be added: a caller that wants an end of the ladder
+        takes it by value through :func:`finest_voxel` or :func:`coarsest_voxel`.
+
+        A leaf that owns a mesh gets that mesh appended after every voxel level, which
+        is why the returned list is deliberately not monotonic in ``lod_error``: a mesh
+        is exact, so its error is ``0.0`` and it is the finest thing the node has, yet
+        it sits at the end. The last entry of the list is therefore never "the finest
+        voxel", and the first is only the finest voxel while the file keeps its
+        direction.
         """
         node = int(node)
         clusters = self.node_voxel_clusters(node)
@@ -477,16 +658,15 @@ class HierarchyIndex(object):
         if clusters:
             ids = np.asarray(clusters, dtype=np.int64)
             errors = np.asarray(self.clusters["lod_error"][ids], dtype=np.float32)
-            order = np.argsort(-errors, kind="stable")
-            for rank, pos in enumerate(order):
+            for rank, pos in enumerate(ids):
                 pos = int(pos)
                 out.append(
                     RepresentationId(
                         node=node,
-                        cluster=int(ids[pos]),
+                        cluster=pos,
                         kind=KIND_VOXEL,
-                        label=voxel_label(node, int(rank), float(errors[pos])),
-                        lod_error=float(errors[pos]),
+                        label=voxel_label(node, int(rank), float(errors[rank])),
+                        lod_error=float(errors[rank]),
                     )
                 )
         mesh = int(self.nodes["mesh_cluster_index"][node])
@@ -900,18 +1080,23 @@ class HierarchyProjection(object):
 
     def _build_representatives(self, flat, offsets, levels, mesh, has_mesh, leaf, clusters, count):
         # type: (np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int) -> None
-        """The representation each row should show, by the rule in
+        """The representation each row shows, by the rule in
         :meth:`~atreeviewer.core.resource.AtreeResource.default_representation`.
 
-        Kept in one place and read by the same priority list, so the batch answer
-        and the per node answer cannot drift: an internal node with voxel levels
-        gets its coarsest, any node with a mesh and no voxel level gets the mesh, a
-        leaf gets its mesh when it owns one and otherwise its finest voxel level.
-        ``HierarchyIndex.representations`` orders by a stable sort of descending
-        ``lod_error``, so the coarsest is the *first* stored entry among the maximum
-        errors and the finest the *last* among the minimum ones; both tie breaks are
-        reproduced below. The scan runs once per LOD level (10 on tier A), never once
-        per node.
+        Kept in one place and read by the same priority list, so the batch answer and
+        the per node answer cannot drift: an internal node with voxel levels gets its
+        coarsest, any node with a mesh and no voxel level gets the mesh, a leaf gets its
+        mesh when it owns one and otherwise its finest voxel level.
+
+        Both ends are named by ``lod_error``, never by a position, because format 4
+        stores a span fine to coarse and appends the mesh last, so neither end of the
+        stored list means anything. The scan walks the span in stored order and compares
+        strictly on both sides, which makes the *earliest* member of a tie group win,
+        the same tie-break :func:`finest_voxel` and :func:`coarsest_voxel` apply to a
+        representation list: the smallest LOD number. The two are then provably the same
+        entry for every node, including a ladder whose coarsest value repeats, which is
+        416 of the 1181 multi level nodes of asset A. The scan runs once per LOD level
+        (13 on tier A), never once per node.
         """
         coarse = np.full(count, K_INVALID_INDEX, dtype=np.uint32)
         fine = np.full(count, K_INVALID_INDEX, dtype=np.uint32)
@@ -930,7 +1115,7 @@ class HierarchyProjection(object):
                 picked = at[higher]
                 coarse[picked] = cluster[higher]
                 coarse_err[picked] = err[higher]
-            lower = err <= fine_err[at]
+            lower = err < fine_err[at]
             if lower.any():
                 picked = at[lower]
                 fine[picked] = cluster[lower]
@@ -1064,7 +1249,12 @@ def _segment_sum(values, offsets, lengths):
 
 def voxel_label(node, rank, lod_error):
     # type: (int, int, float) -> str
-    """Coarse to fine rank and the voxel size, formatted as plain ASCII."""
+    """The node's LOD index and the voxel size, formatted as plain ASCII.
+
+    ``rank`` is the position in the container's stored span, so ``LOD 0`` is the
+    **finest** level of that node and the largest error is the last one. The string
+    format is unchanged from the coarse-first reader, only what the number counts.
+    """
     return "node %d voxel LOD %d (%.4f)" % (node, rank, lod_error)
 
 
