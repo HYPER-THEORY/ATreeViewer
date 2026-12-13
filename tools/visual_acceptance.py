@@ -304,6 +304,13 @@ BASELINE_DIR = os.path.join(REPO_ROOT, "tools", "pixel_baseline")
 #: not contain, so a compare measures the asset and calls the difference a regression.  Both stay
 #: inside :data:`BASELINE_ASSET_SCOPED`, which is the rule that retired them and has to outlive the
 #: state change: an archive of either id is only a reference for the asset it was cut from.
+#: What the three ids above actually cost, over the twenty-six desktop sittings of this tree
+#: (``cache/w3_va6``, ``cache/w3_va7``, ``cache/w5_va1``, ``cache/w5_va2``, ``cache/w5_va3``,
+#: ``cache/w5_final``): ``02_viewport_after_load`` and ``09_material_editor`` answer
+#: ``mean_abs 0.000`` every single time, and ``01_empty_viewport`` answers 0.000 or 0.006 with at
+#: most 0.020 per cent of pixels shifted -- about eighty times headroom on the mean and ten on the
+#: shift ratio.  That is the number the same table would have to reach to look like the two ids of
+#: :data:`BASELINE_PENDING_RERECORD`, which measure 0.31-0.75 and 1.80-2.72.
 BASELINE_SUBSET = ("01_empty_viewport", "02_viewport_after_load", "09_material_editor")
 #: The ids whose picture *is* asset content, and what part of the picture that is.  Measured rather
 #: than assumed, on the committed archive against the four current assets -- ``py -X utf8
