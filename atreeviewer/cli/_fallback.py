@@ -604,21 +604,34 @@ class FallbackResource(object):
             raise AtreeIoError("no such file: %s" % self.path.replace("\\", "/"))
         with open(self.path, "rb") as handle:
             blob = handle.read()
-        # ``core.container.read_container`` names the file for a header refusal and leaves the
-        # payload and tree stages to report the rule sentence alone, and its callers assert both
-        # halves of that split. The oracle prefixes the same stage and nothing else, so the cross
-        # check can compare whole messages instead of thirteen manufactured differences.
-        try:
-            self._parse_header(blob)
-        except AtreeFormatError as exc:
-            raise AtreeFormatError("%s: %s" % (os.path.basename(self.path), exc)) from None
-        self._parse_payload(blob)
+        self._parse(blob)
 
     @classmethod
     def load(cls, path: str) -> "FallbackResource":
         return cls(path)
 
     # -- container ------------------------------------------------------------
+
+    def _parse(self, blob: bytes) -> None:
+        """The two parse stages in the order both readers refuse in.
+
+        ``_parse_header`` then ``_parse_payload``, which is the only place that order is
+        stated. ``core.container`` splits the same work between ``parse_header`` and
+        ``decompress_payload``, and it names the file for a header refusal and leaves the
+        payload and tree stages to report the rule sentence alone; its callers assert both
+        halves of that split, so this mirrors it. The file name is a path fact, so it is
+        attached only when this resource was opened from a path: a caller that hands a
+        mutated blob straight to the mirror (the header symmetry test) gets the bare
+        sentence, exactly what ``core.container.parse_header`` raises for the same bytes.
+        """
+        try:
+            self._parse_header(blob)
+        except AtreeFormatError as exc:
+            name = getattr(self, "path", None)
+            if name is None:
+                raise
+            raise AtreeFormatError("%s: %s" % (os.path.basename(name), exc)) from None
+        self._parse_payload(blob)
 
     def _parse_header(self, blob: bytes) -> None:
         if len(blob) < HEADER_SIZE:
@@ -725,14 +738,14 @@ class FallbackResource(object):
         if counts[0] > MAX_MATERIAL_NAME_BLOB:
             raise AtreeFormatError("material name blob is implausibly large")
         expected = sum(c * e for c, e in zip(counts, ELEMENT_SIZES))
-        # The unit and the two header offsets, because the disagreement is between two
-        # fields the file states and a reader that prints bare integers cannot say which
-        # one lied (contract 9.5 asks the wording to name bytes).
         if expected != self.payload_size:
+            # Word for word the contract 9.1.3 sentence, which is also what
+            # ``core.container`` now raises: no offset may be inserted into it. The offsets of
+            # the two disagreeing fields are ``HEADER_TILING`` here and ``DOCUMENTED_OFFSETS``
+            # there, both checked at import, and docs/FORMAT.md 2 states them.
             raise AtreeFormatError(
-                "payload_size %d bytes at header offset %d does not match the array table "
-                "at offset %d, which needs %d bytes"
-                % (self.payload_size, 16, COUNTS_OFFSET, expected)
+                "payload_size %d bytes does not match the array table, which needs "
+                "%d bytes" % (self.payload_size, expected)
             )
         self._array_counts = counts
 
@@ -1022,20 +1035,23 @@ class FallbackResource(object):
            representation past the representation table, and a representation claimed by both a
            leaf and an internal node, which has two transforms.
 
-        The first three of stage 5 are also ``core.container.validate_tree``'s, with the same
-        texts in the same order: a container that states a contradiction is refused on open, not
-        when a caller happens to ask about the row that lies. The span entry bounds and the
-        shared claim are the point the two readers settle differently by construction: production
-        answers them in ``core.model.HierarchyIndex``, which runs after ``array_views`` returned,
-        because they need the leaf and internal walk that builds the owner tables. This oracle
-        walks the rows in Python instead of reading them with numpy, so a disagreement about what
-        the tables are *supposed* to satisfy shows up as two different verdicts on the same bytes
-        rather than as the same vectorized expression copied twice.
+        All five are now ``core.container.validate_tree``'s too, with the same texts in the same
+        order: a container that states a contradiction is refused on open, not when a caller
+        happens to ask about the row that lies. What still differs is the mechanism, and that is
+        the point of the pair. This oracle walks the rows in Python, in the order the rules above
+        are asked; the production reader reaches the same answer with numpy table scans and a
+        ``(node, slot)`` comparison that reproduces this walk's precedence. A disagreement about
+        what the tables are *supposed* to satisfy, or about which rule speaks first, therefore
+        shows up as two different verdicts on the same bytes rather than as one vectorized
+        expression copied twice.
 
-        The instance and mesh id checks are the two places this reader is stricter than
-        ``HierarchyIndex``, which only ever looks at the owner columns of a leaf: a row the
-        display layer ignores is still a contradiction the file states, and a degraded reader that
-        stays silent about it cannot be the check the migration is measured against.
+        The span entry bounds and the shared claim are the two the production reader used to
+        leave to ``core.model.HierarchyIndex``, which still states both sentences for the trees
+        it is handed in memory; the instance and mesh id checks are the two places both readers
+        are stricter than the display layer, which only ever looks at the owner columns of a
+        leaf: a row the display layer ignores is still a contradiction the file states, and a
+        degraded reader that stays silent about it cannot be the check the migration is measured
+        against.
         """
         nodes = self.nodes
         self._check_tree_shape(nodes)
