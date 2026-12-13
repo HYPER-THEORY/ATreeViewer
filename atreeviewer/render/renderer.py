@@ -4,8 +4,8 @@ Passes, in order, inside one render pass so the depth buffer is shared:
 
 1. background fullscreen triangle (only when enabled, depth compare always,
    depth write off)
-2. mesh clusters, indexed triangles, one draw per material range
-3. voxel clusters, CPU expanded boxes, same draw loop
+2. mesh representations, indexed triangles, one draw per material range
+3. voxel representations, CPU expanded boxes, same draw loop
 
 Pipeline layouts are per pass and must match exactly what the shader module
 declares: wgpu-native refuses a draw when a pipeline layout mentions a bind
@@ -197,24 +197,24 @@ class _Draw:
     params_group: Any
     material_group: Any
     node: int
-    cluster: int
+    representation_index: int
     material_index: int
     #: The uploaded geometry this record draws from, or ``None`` for a record built
     #: without one. Source of the three buffer properties below.
     geo: Any = None
-    #: Cluster local bounds and the model matrix, used for the frustum test.
+    #: Representation local bounds and the model matrix, used for the frustum test.
     bounds: Any = None
     #: Local space hull of the boxes this record draws, from ``GpuGeometry.box_bounds``.
-    #: ``bounds`` is the cluster's stored box, which a brick reaches past, so the cull asks
+    #: ``bounds`` is the representation's stored box, which a brick reaches past, so the cull asks
     #: for this one and falls back to the centre span grown by half a cell.
     box_bounds: Any = None
     #: What one drawn box stands for here, copied off the uploaded entry so a note can say
     #: which unit was being culled.
     voxel_unit: str = "voxel"
     model: Any = None
-    #: Box edge length of a voxel cluster, 0.0 for a mesh cluster. The debug overlay
+    #: Box edge length of a voxel representation, 0.0 for a mesh representation. The debug overlay
     #: uses it to place the voxel lattice of ``voxel_grid_hint``, and the compute cull
-    #: to widen a centre span into the box span the cluster actually covers.
+    #: to widen a centre span into the box span the representation actually covers.
     voxel_size: float = 0.0
     #: The compute raster job, filled on demand by ``VoxelComputeRaster.job_for``.
     #: It lives and dies with this record because it wraps this record's bind groups.
@@ -243,7 +243,7 @@ class _Draw:
 
     @property
     def voxel_buffer(self) -> Any:
-        """Per voxel record buffer of the source geometry, ``None`` for a mesh cluster.
+        """Per voxel record buffer of the source geometry, ``None`` for a mesh representation.
 
         The compute backend binds a slice of it instead of drawing the expanded boxes.
         """
@@ -269,9 +269,9 @@ def _box_is_absent(bounds: Any) -> bool:
 
     An all zero ``((2, 3) == 0)`` box is what ``core.model.positions_bounds`` writes
     for an empty point cloud and what :func:`atreeviewer.render.geometry` falls back
-    to for bounds it could not read, so it means "no box" rather than "a cluster
+    to for bounds it could not read, so it means "no box" rather than "a representation
     flattened onto the origin". Reading it as a real box hands the cull a point at
-    world zero, which is off screen for almost every pose, and the cluster disappears
+    world zero, which is off screen for almost every pose, and the representation disappears
     -- the opposite of the rule that a missing box may cost frames but never pixels.
 
     A ragged or non numeric entry is reported as *present* because this predicate
@@ -288,9 +288,9 @@ def _box_is_absent(bounds: Any) -> bool:
 
 
 def world_aabb(bounds: Any, transform: Any) -> Optional[np.ndarray]:
-    """Return the ``(2, 3)`` world space box of one cluster, or ``None``.
+    """Return the ``(2, 3)`` world space box of one representation, or ``None``.
 
-    The cluster bounds and the model matrix both live in local space, so the
+    The representation bounds and the model matrix both live in local space, so the
     corners have to be transformed before the frustum test means anything. A
     missing or degenerate box yields ``None``, which the caller treats as
     "cannot cull" rather than "cull".
@@ -324,15 +324,15 @@ def world_aabb(bounds: Any, transform: Any) -> Optional[np.ndarray]:
 def world_aabbs(bounds: Sequence[Any], models: Sequence[Any]):
     """World space ``(N, 2, 3)`` boxes for a whole frame, plus a usable row mask.
 
-    :func:`world_aabb` per cluster costs a Python corner list, a matrix product and a
-    reduction each, which for the two hundred ninety clusters of a real tree came to
+    :func:`world_aabb` per representation costs a Python corner list, a matrix product and a
+    reduction each, which for the two hundred ninety representations of a real tree came to
     twelve milliseconds a frame -- more than the raster dispatch it was protecting.
     The same box comes out of transforming the centre and pushing the half extents
     through the absolute rotation block, both done as one batched product for the frame.
 
     A row whose bounds are absent, empty, an all zero box, ragged, non numeric or
     inverted, or whose matrix holds a non finite value, is reported unusable and is
-    filled with zeros; the caller keeps such a cluster, which is the same answer
+    filled with zeros; the caller keeps such a representation, which is the same answer
     ``None`` gives in the single box path. Filling with zeros is why the mask cannot be
     read back out of the boxes: the padding value and an absent asset look identical
     once they are in the array, so :func:`_box_is_absent` judges the entry the caller
@@ -384,7 +384,7 @@ def world_aabbs(bounds: Sequence[Any], models: Sequence[Any]):
 
 def voxel_cull_bounds(bounds: Any, voxel_size: float, lod_error: float = 0.0,
                       drawn: Any = None) -> Any:
-    """A local space box that contains every box the cluster draws, for the frustum test.
+    """A local space box that contains every box the representation draws, for the frustum test.
 
     ``drawn`` is that box already, as ``GpuGeometry.box_bounds``: the hull of the expanded
     boxes, read off the same centre and extent lanes the rasterizer uses. When it is there
@@ -396,9 +396,9 @@ def voxel_cull_bounds(bounds: Any, voxel_size: float, lod_error: float = 0.0,
     span grown by half an edge spans the cells exactly. A brick is not: its half range is
     ``brick_extent * voxel_size / 2`` per axis, so a brick whose cells reach four deep
     stands two cells proud of the centre it was counted from, and a box inflated by half a
-    cell does not contain it. Culling on that smaller box drops a cluster whose bricks cover
+    cell does not contain it. Culling on that smaller box drops a representation whose bricks cover
     screen pixels, with nothing said about it. Ruling 10.67 measured the shipped assets at
-    zero over-reach per cluster because their bricks fill their lattice, which is a property
+    zero over-reach per representation because their bricks fill their lattice, which is a property
     of the bake rather than a rule: a single occupied cell at offset ``(3, 3, 3)`` of a
     four wide brick puts its centre at ``3.5 * pitch``, draws a box from ``0`` to
     ``4 * pitch``, and leaves the inflated centre box short by three cells on the low side.
@@ -426,10 +426,10 @@ def voxel_cull_bounds(bounds: Any, voxel_size: float, lod_error: float = 0.0,
         return bounds
     # Exactly enough and no more. A cell box is ``voxel_size`` wide on an occupied centre, so
     # the centre span grown by half an edge is the union of the cells, to the last bit of the
-    # arithmetic: ruling 10.67's measurement of four shipped assets puts the worst per cluster
+    # arithmetic: ruling 10.67's measurement of four shipped assets puts the worst per representation
     # over-reach of the drawn boxes at 0.5000 cell against an inflation of exactly 0.5. That is
     # 10.67's "the union of the brick boxes is the union of the cells they wrap" read as a margin
-    # instead of as a box. The margin is therefore zero, and a few of those clusters come back a
+    # instead of as a box. The margin is therefore zero, and a few of those representations come back a
     # hair above half a cell in float32 -- ULP scale at the asset's own coordinates, not a fact
     # about the lattice. This line does not buy slack for it, because an epsilon here is a number
     # nobody measured; the case where the margin matters at all is the brick draw, and that one
@@ -463,7 +463,7 @@ def frustum_planes_for(camera: Dict[str, Any]) -> Optional[np.ndarray]:
     Each absorbed error is named rather than caught broadly: ``ImportError`` for a
     partial install without the compute module, ``TypeError``/``ValueError`` for a
     camera dict that does not hold two 4x4 matrices. Both mean "the frustum is
-    unknown", which keeps every cluster in the draw list.
+    unknown", which keeps every representation in the draw list.
     """
     try:
         from .voxel_compute import frustum_planes
@@ -531,7 +531,7 @@ class ViewerRenderer:
         self._items: List[RenderItem] = []
         self._draws: List[_Draw] = []
         #: Voxel ranges the compute raster refused this frame, so a caller can see the
-        #: hardware fallback happening instead of wondering where the cluster went.
+        #: hardware fallback happening instead of wondering where the representation went.
         self._voxel_fallback_ranges = 0
         #: Ranges the coverage witness sent back to the hardware path this frame, and the
         #: arm that says it is standing. See ``VoxelComputeRaster.encode_witness``.
@@ -1127,7 +1127,7 @@ class ViewerRenderer:
         """Return ``(bind_group, packed_record, two_sided)`` for a material id.
 
         An id the table does not hold is named in a note rather than passed over in
-        silence. Contract 10.12 rejected exactly this shape once already (a cluster
+        silence. Contract 10.12 rejected exactly this shape once already (a representation
         drawn entirely with material 0 while nothing said so), and the ``material_id``
         channel keeps painting the real index, so the two channels disagree unless the
         substitution is stated.
@@ -1209,7 +1209,7 @@ class ViewerRenderer:
                         vertex_count=geo.vertex_count,
                         index_count=geo.index_count,
                         node=int(getattr(item, "node", -1)),
-                        cluster=int(getattr(item, "cluster", geo.cluster)),
+                        representation_index=int(getattr(item, "representation_index", geo.representation_index)),
                         axis_normal=1 if geo.is_voxel else 0,
                         color_a_data=(
                             COLOR_A_ANISOTROPY if (geo.is_voxel and geo.voxel_ndf)
@@ -1227,7 +1227,7 @@ class ViewerRenderer:
                         int(element_range.first_element),
                         int(element_range.material_index),
                         int(getattr(item, "node", -1)),
-                        int(getattr(item, "cluster", geo.cluster)),
+                        int(getattr(item, "representation_index", geo.representation_index)),
                         packed,
                     )
                 )
@@ -1266,7 +1266,7 @@ class ViewerRenderer:
                 first_index,
                 material_index,
                 node,
-                cluster,
+                representation_index,
                 material_row,
             ) = entry
             draws.append(
@@ -1280,7 +1280,7 @@ class ViewerRenderer:
                     material_row=material_row,
                     material_group=material_group,
                     node=node,
-                    cluster=cluster,
+                    representation_index=representation_index,
                     material_index=material_index,
                     geo=geo,
                     bounds=geo.bounds,
@@ -1315,7 +1315,7 @@ class ViewerRenderer:
 
         One ``GpuGeometry`` is built once per (source geometry, transform) by
         ``GeometryCache.upload`` and never rewritten, so the identity of the entry
-        plus the node and cluster it is drawn for decides every field
+        plus the node and representation it is drawn for decides every field
         ``_rebuild_draws`` packs. The material side enters twice, as the revision
         and as the library's sync generation: a record's color, two sided flag and
         bind group come from the table, and the second counter also catches a
@@ -1328,16 +1328,16 @@ class ViewerRenderer:
         ]
         for item in self._items:
             geo = getattr(item, "geo", None)
-            cluster = getattr(item, "cluster", None)
-            if cluster is None and geo is not None:
-                cluster = getattr(geo, "cluster", -1)
+            representation_index = getattr(item, "representation_index", None)
+            if representation_index is None and geo is not None:
+                representation_index = getattr(geo, "representation_index", -1)
             try:
                 node = int(getattr(item, "node", -1))
-                cluster = -1 if cluster is None else int(cluster)
+                representation_index = -1 if representation_index is None else int(representation_index)
             except (TypeError, ValueError):
                 node = -1
-                cluster = -1
-            parts.append((id(geo), node, cluster))
+                representation_index = -1
+            parts.append((id(geo), node, representation_index))
         return tuple(parts)
 
     def _release_draw_groups(self) -> None:
@@ -1626,7 +1626,7 @@ class ViewerRenderer:
 
         Accepts anything ``debug_overlay.nodes_of`` understands: a core
         ``Resource``, its ``.nodes`` structured array, or a plain dict of columns.
-        ``None`` clears it. The draw list layers (``cluster_bounds``,
+        ``None`` clears it. The draw list layers (``representation_bounds``,
         ``selection_hull``, ``voxel_grid_hint``) work without it; the node layers
         record a note in ``stats()["overlay"]["notes"]`` instead of guessing.
         """
@@ -1709,7 +1709,7 @@ class ViewerRenderer:
     # -- voxel backend -------------------------------------------------------
 
     def set_voxel_backend(self, backend: str) -> None:
-        """Select "hardware" or "compute" for voxel clusters.
+        """Select "hardware" or "compute" for voxel representations.
 
         The compute raster is created on first use at the current target size and
         follows every later ``resize``. A device that cannot build it keeps the
@@ -1805,7 +1805,7 @@ class ViewerRenderer:
 
         ``select`` is what records the per frame counts, so it always runs, even
         when the camera is degenerate; ``planes`` is ``None`` in that case and
-        nothing is dropped. A job is one material range of one cluster, mirroring
+        nothing is dropped. A job is one material range of one representation, mirroring
         the hardware path record for record.
 
         A range the raster will not take is marked ``voxel_fallback`` rather than
@@ -1813,9 +1813,9 @@ class ViewerRenderer:
         range, a range that runs past its buffer and a draw with no packed rows, and
         its own docstring promises a reported fallback: leaving the record out of the
         job list is not a fallback, because the resolve replaces every voxel draw once
-        any job survives, so the cluster would render in neither path.
+        any job survives, so the representation would render in neither path.
 
-        The box the cull works on is the hull of the boxes being drawn, not the cluster's
+        The box the cull works on is the hull of the boxes being drawn, not the representation's
         stored bounds: a brick stands proud of the centre it was counted from by half its
         own extent, and a margin of half a cell does not cover that. See
         :func:`voxel_cull_bounds`.
@@ -1853,7 +1853,7 @@ class ViewerRenderer:
             )
             return None
         # One batched box pass for the frame rather than a corner expansion per
-        # cluster: the cull has to cost far less than the dispatch it protects.
+        # representation: the cull has to cost far less than the dispatch it protects.
         cull = []
         blind = 0
         for draw in picked:
@@ -1870,7 +1870,7 @@ class ViewerRenderer:
             # deduplicates by sentence, and a count in it costs a line per change.
             self._note(
                 "voxel cull fell back to a half cell margin on a brick draw, whose boxes "
-                "reach past it, so a cluster may be culled while still on screen"
+                "reach past it, so a representation may be culled while still on screen"
             )
         boxes, usable = world_aabbs(cull, [draw.model for draw in picked])
         # The margin must not buy an absent box a small one: ``world_aabbs`` cannot see
@@ -1885,7 +1885,7 @@ class ViewerRenderer:
         """Record the compute passes.
 
         Returns the jobs that survived culling, or ``None`` when this frame has no
-        voxel pass at all: no voxel cluster, no raster could be built, or no range
+        voxel pass at all: no voxel representation, no raster could be built, or no range
         could build a job. The caller must not draw the resolve in that case, and
         must fall back to the hardware pipeline, because the cell buffers then hold
         an older frame.
@@ -1971,12 +1971,12 @@ class ViewerRenderer:
     def _encode_draws(self, render_pass: Any, resolve: bool) -> int:
         """Record every geometry draw of one frame; return the records it skipped.
 
-        Bind state elision.  Two material runs of one cluster share the pipeline, the
+        Bind state elision.  Two material runs of one representation share the pipeline, the
         frame group and both vertex buffers, and differ only in the draw params slice
         and the material group, so repeating those calls cannot have changed anything.
         Every ``render_pass`` call is a Python to Rust transition, and the phase 7
         measurement says what that costs: two runs of 40 interleaved frames at 960x600
-        over every sixth cluster of the shipped asset D (98 records against 49 for a
+        over every sixth representation of the shipped asset D (98 records against 49 for a
         pixel identical frame) put the repeated binds at 25 to 26 percent of the per frame
         encode cost -- median encode 1.13 ms raw against 0.85 ms elided, and 0.76 against
         0.56 -- and the marginal CPU price of one extra draw at 6.5 to 9.3 microseconds
@@ -2102,7 +2102,7 @@ class ViewerRenderer:
         if self._raster is not None:
             # The same rule one layer down, for the numbers the raster measures inside
             # ``select``: a frame that never reaches it -- hardware backend, no voxel
-            # cluster, no job built -- measured nothing, and the previous compute
+            # representation, no job built -- measured nothing, and the previous compute
             # frame's counts are not that answer.
             self._raster.clear_frame_report()
         if compute:
@@ -2161,7 +2161,7 @@ class ViewerRenderer:
             # less comparison, so mesh geometry recorded above still occludes a
             # farther voxel and the voxels cover whatever is behind them. The draw
             # is unconditional because the finalize pass already published zero
-            # instances for a frame whose clusters were all culled.
+            # instances for a frame whose representations were all culled.
             self._raster.draw_resolve(render_pass)
         self._last_jobs = jobs or []
         if any(self._debug_layers.values()):
@@ -2412,7 +2412,7 @@ class ViewerRenderer:
     # -- diagnostics / teardown --------------------------------------------
 
     def fidelity_notes(self) -> Dict[str, Any]:
-        """Every substitution this renderer recorded, keyed by the part that made it.
+        """Every substitution this renderer recorded, keyed by the lane that made it.
 
         ``_note``, the material table, the voxel compute pass and the overlay each keep a
         list for a condition that still leaves a frame on screen: a draw given row 0 of a
@@ -2422,8 +2422,8 @@ class ViewerRenderer:
         picture of a fallback, so they have to be readable in one call by the CLI reply
         and the status panel alike.
 
-        Two answers, not one.  An empty list means that part answered for itself and found
-        nothing; ``None`` means the part does not exist, so nothing was ever collected --
+        Two answers, not one.  An empty list means that lane answered for itself and found
+        nothing; ``None`` means the lane does not exist, so nothing was ever collected --
         the distinction contract 10.71 says an empty answer may not be read as.  A clean
         frame of a loaded asset reports five empty lists, and that is the contract's
         requirement, not a defect; a session that never selected the compute backend

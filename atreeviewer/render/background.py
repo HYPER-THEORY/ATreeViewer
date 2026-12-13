@@ -18,7 +18,7 @@ ground colour and looking up toward the sky colour, camera roll swings it sidewa
 how fast the ramp runs across the frame is set by the field of view, because a wider
 frustum reaches a higher elevation at the same device coordinate.
 
-``ray_world`` is never needed explicitly. The view matrix's rotation part is
+``ray_world`` is never needed explicitly. The view matrix's rotation block is
 orthonormal, so the dot product with world up can be taken in camera space, where the
 ray through device coordinate ``(x, y)`` is
 

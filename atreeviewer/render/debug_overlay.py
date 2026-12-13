@@ -17,23 +17,23 @@ Layer list, exactly ``channels.DEBUG_LAYER_NAMES``:
 ``lod_sphere``
     ``lod_sphere`` of every node row as a three ring wire sphere, so an
     over-generous LOD bound is visible as a ball around a thin branch.
-``cluster_bounds``
-    World space AABB of each resolved draw, deduplicated per node and cluster.
+``representation_bounds``
+    World space AABB of each resolved draw, deduplicated per node and representation.
     This is the layer that makes a wrong instance transform obvious.
 ``mip_label``
-    Text. One ``n<node> c<cluster> m<mip_level>`` label at the centre of every
-    drawn cluster, white, and the accent for a cluster whose node is in the
+    Text. One ``n<node> c<representation> m<mip_level>`` label at the centre of every
+    drawn representation, white, and the accent for a representation whose node is in the
     selection handed to ``ViewerRenderer.set_debug_selection``; plus a fixed status
     block in the top left corner repeating the active channel, mip level and voxel
     backend. Glyphs come from ``render/debug_font.py``.
 ``selection_hull``
     Accent coloured, slightly inflated outline with a corner tick on all eight
-    corners, so it is distinguishable from ``cluster_bounds`` even where the two
-    overlap. Drawn for the selected nodes, and for every resolved cluster while no
+    corners, so it is distinguishable from ``representation_bounds`` even where the two
+    overlap. Drawn for the selected nodes, and for every resolved representation while no
     selection is set, which is reported in a note.
 ``voxel_grid_hint``
-    The voxel lattice of every voxel cluster: lines along each axis at
-    ``voxel_size`` pitch, thinned so a large cluster cannot upload a million
+    The voxel lattice of every voxel representation: lines along each axis at
+    ``voxel_size`` pitch, thinned so a large representation cannot upload a million
     vertices.
 
 Vertex ABI (must match ``shaders/debug.wgsl``), sixteen float32 per vertex:
@@ -76,7 +76,7 @@ VERTS_PER_GLYPH = 6
 LAYER_COLORS: Dict[str, Tuple[float, float, float, float]] = {
     "bvh_box": (0.30, 0.70, 1.00, 1.0),
     "lod_sphere": (1.00, 0.84, 0.20, 1.0),
-    "cluster_bounds": (1.00, 0.40, 0.80, 1.0),
+    "representation_bounds": (1.00, 0.40, 0.80, 1.0),
     "selection_hull": (
         float(channels_module.ACCENT_RGB[0]),
         float(channels_module.ACCENT_RGB[1]),
@@ -213,7 +213,7 @@ def grid_lines(
     thinned: Optional[List[Tuple[str, int, int]]] = None,
     ragged: Optional[List[Tuple[str, float]]] = None,
 ) -> int:
-    """Append the voxel lattice of one cluster box at ``pitch`` spacing.
+    """Append the voxel lattice of one representation box at ``pitch`` spacing.
 
     Each of the three line directions draws segments parallel to itself, stepped along one
     perpendicular axis at grid pitch and placed on both extremes of the other perpendicular
@@ -221,7 +221,7 @@ def grid_lines(
     for ``y``, ``x`` for ``z`` -- so every axis carries the stepped lattice of exactly one
     direction and no axis is only ever an extreme. Taking the perpendicular pair in stored
     order instead stepped ``x`` twice and never stepped ``z`` at all, so a reader comparing
-    the hint against the cluster's voxel count was counting two lattices in one axis and
+    the hint against the representation's voxel count was counting two lattices in one axis and
     none in the other.
 
     ``bounds`` is the AABB of the voxel *centers* (``core.resource`` builds it with
@@ -238,14 +238,14 @@ def grid_lines(
     supposed to describe, and clamping that plane back onto the far face -- which an older
     version of this function did -- keeps the overshoot honest about the box while lying
     about the pitch, so neither is what is done here. Ask for the remainder instead: a
-    nonzero ``ragged`` entry means this cluster's reported pitch does not tile the box its
+    nonzero ``ragged`` entry means this representation's reported pitch does not tile the box its
     centers describe, which is a fact about the asset rather than about the hint.
 
-    ``max_steps`` keeps the count per axis under a limit so a fine cluster still shows its
+    ``max_steps`` keeps the count per axis under a limit so a fine representation still shows its
     outline instead of a solid block: the hint says "voxels live here", not every voxel.
     ``thinned`` collects one ``(axis, planes kept, planes total)`` per decimated axis so the
     caller can say so: a thinned grid shows some planes and not others, and a reader counting
-    the lines against the cluster's voxel count has to be able to tell thinning from an
+    the lines against the representation's voxel count has to be able to tell thinning from an
     absent plane. ``ragged`` collects one ``(axis, leftover pitches)`` per axis whose far
     face is not a cube face for the same reason. A leftover is only reported when it is
     larger than what float32 storage of ``bounds`` can distinguish, since the box arrives as
@@ -289,7 +289,7 @@ def grid_lines(
             rough.append(("xyz"[near_axis], leftover))
         # Evenly spread indices that keep both end planes of the lattice. A fixed stride
         # dropped the far plane whenever the count was not a multiple of it, so the grid
-        # quietly stopped short of the cluster instead of showing the whole lattice thinned.
+        # quietly stopped short of the representation instead of showing the whole lattice thinned.
         count = min(planes, budget)
         if count >= planes:
             picks = range(planes)
@@ -373,7 +373,7 @@ def hierarchy_lines(
     same section warns that applying the instance matrix to assembly space data
     double transforms it. The instance matrix is therefore not consulted here; the
     per item model matrix reaches the overlay through the draw records, which is
-    what ``cluster_bounds`` and the hull of a selected cluster read.
+    what ``representation_bounds`` and the hull of a selected representation read.
     """
     palette = dict(LAYER_COLORS)
     if colors:
@@ -421,7 +421,7 @@ def node_mip_levels(source: Any) -> Optional[np.ndarray]:
 
     ``mip_label`` reads this through the node table rather than through the draw
     records, because the mip level is a property of the BVH node and several
-    clusters can share it.
+    representations can share it.
     """
     nodes = nodes_of(source)
     if nodes is None:
@@ -528,7 +528,7 @@ def build_scene(
     ``(bounds, model)`` to a ``(2, 3)`` world box or ``None``. ``selection`` is the
     node id list the UI holds: ``selection_hull`` hulls those nodes and
     ``mip_label`` draws their text in the accent. An empty selection makes
-    ``selection_hull`` fall back to every resolved cluster and say so in a note, so
+    ``selection_hull`` fall back to every resolved representation and say so in a note, so
     the layer is never silently blank.  An empty *draw list* -- the state contract
     10.20 calls an ordinary frame -- is named by every draw driven layer too, so a
     toggle that produced nothing can be told apart from a toggle that is broken
@@ -557,16 +557,16 @@ def build_scene(
     boxes: Dict[Tuple[int, int], Optional[np.ndarray]] = {}
 
     def box_of(draw: Any) -> Optional[np.ndarray]:
-        key = (int(draw.node), int(draw.cluster))
+        key = (int(draw.node), int(draw.representation_index))
         if key not in boxes:
             boxes[key] = world_aabb(draw.bounds, draw.model)
         return boxes[key]
 
-    if layers.get("cluster_bounds"):
+    if layers.get("representation_bounds"):
         missing = 0
         drawn = set()
         for draw in draws:
-            key = (int(draw.node), int(draw.cluster))
+            key = (int(draw.node), int(draw.representation_index))
             if key in drawn:
                 continue
             drawn.add(key)
@@ -574,15 +574,15 @@ def build_scene(
             if box is None:
                 missing += 1
                 continue
-            box_lines(lines, box, palette["cluster_bounds"])
+            box_lines(lines, box, palette["representation_bounds"])
         if missing:
-            notes.append("cluster_bounds: %d draws have no usable box" % missing)
+            notes.append("representation_bounds: %d draws have no usable box" % missing)
         # An empty draw list is the session contract 10.20 describes, not a rendering
         # error, but the person who just pressed the toggle still has to learn which
         # of the two happened.  A layer that draws nothing and says nothing is
         # indistinguishable from a broken toggle, which is what contract 10.3 forbids.
         if not draws:
-            notes.append("cluster_bounds: no resolved draw to bound")
+            notes.append("representation_bounds: no resolved draw to bound")
     if layers.get("selection_hull"):
         hulls = 0
         missed = 0
@@ -590,7 +590,7 @@ def build_scene(
         for draw in draws:
             if wanted and int(draw.node) not in wanted:
                 continue
-            key = (int(draw.node), int(draw.cluster))
+            key = (int(draw.node), int(draw.representation_index))
             if key in hulled:
                 continue
             hulled.add(key)
@@ -601,7 +601,7 @@ def build_scene(
             box_lines(lines, box, palette["selection_hull"], scale=1.04)
             corner_ticks(lines, box, palette["selection_hull"])
             hulls += 1
-        # A selected node that owns no resolved cluster still has a box in the node
+        # A selected node that owns no resolved representation still has a box in the node
         # table, and the point of the hull is to see what the pick refers to.
         nodes = nodes_of(source)
         mins = _column(nodes, "bounds_min", 3) if nodes is not None else None
@@ -619,17 +619,17 @@ def build_scene(
                 hulls += 1
         if not wanted:
             if hulls:
-                notes.append("selection_hull: no selection, hulling every cluster")
+                notes.append("selection_hull: no selection, hulling every representation_index")
             elif not draws:
                 # That note is a statement about what was drawn, so it may only be
-                # written when something was.  Claiming "hulling every cluster" from an
+                # written when something was.  Claiming "hulling every representation" from an
                 # empty scene would be worse than silence: a report reads a note as
                 # evidence the layer ran.  Draws that exist but have no usable box are
                 # already accounted for by the missed count below.
                 notes.append("selection_hull: no resolved draw to hull")
         elif not hulls:
             notes.append(
-                "selection_hull: none of %s matches a cluster or node"
+                "selection_hull: none of %s matches a representation or node"
                 % ",".join(str(i) for i in sorted(wanted))
             )
         if missed:
@@ -644,23 +644,23 @@ def build_scene(
             box = box_of(draw)
             if box is None:
                 # Same reporting rule as the other draw driven layers: a voxel
-                # cluster the resolver gave no box for is a real gap, not a
-                # cluster with no voxels.
+                # representation the resolver gave no box for is a real gap, not a
+                # representation with no voxels.
                 missing_box += 1
                 continue
             pitch = float(getattr(draw, "voxel_size", 0.0) or 0.0)
             if pitch <= 0.0:
                 notes.append(
-                    "voxel_grid_hint: cluster %d reports no voxel pitch"
-                    % int(draw.cluster)
+                    "voxel_grid_hint: representation %d reports no voxel pitch"
+                    % int(draw.representation_index)
                 )
                 continue
-            # The lattice lives in the cluster's own space: ``voxel_size`` is a local
+            # The lattice lives in the representation's own space: ``voxel_size`` is a local
             # pitch and the box the frustum test uses is the world hull of the rotated
             # corners, which is a wider box on a rotated instance. grid_lines takes its
             # points through the transform itself, so it wants the local bounds; handing it
             # the world hull too multiplied the instance matrix and left the grid where the
-            # cluster had been before it was placed.
+            # representation had been before it was placed.
             grid_lines(lines, draw.bounds, pitch, palette["voxel_grid_hint"], draw.model,
                        thinned=thinned, ragged=ragged)
         if missing_box:
@@ -668,7 +668,7 @@ def build_scene(
                 "voxel_grid_hint: %d draws have no usable box" % missing_box
             )
         if thinned:
-            # One line for the whole layer rather than three per cluster: the cap is a
+            # One line for the whole layer rather than three per representation: the cap is a
             # property of this hint, and the picture is still the lattice -- thinned.
             # "Worst" is the axis that kept the smallest share of its planes, which is what
             # lets a reader see that the orange planes are not all of them without drowning
@@ -682,7 +682,7 @@ def build_scene(
         if ragged:
             # Planes are laid out from the low face at whole pitches, so the remainder is
             # drawn as empty box rather than as a line the reader would count as a plane.
-            # For a cluster the size its own pitch implies the remainder is zero, and a
+            # For a representation the size its own pitch implies the remainder is zero, and a
             # nonzero one says the draw's pitch does not tile the box its centers describe.
             axis, worst = max(ragged, key=lambda item: item[1])
             notes.append(
@@ -710,9 +710,9 @@ def build_scene(
         anchored = 0
         labelled = set()
         for draw in draws:
-            key = (int(draw.node), int(draw.cluster))
+            key = (int(draw.node), int(draw.representation_index))
             if key in labelled:
-                # Two material ranges of one cluster share one box, so one label.
+                # Two material ranges of one representation share one box, so one label.
                 continue
             labelled.add(key)
             box = box_of(draw)
@@ -721,9 +721,9 @@ def build_scene(
             center = ((box[0] + box[1]) * 0.5).astype(np.float32)
             node = int(draw.node)
             if mips is not None and 0 <= node < int(mips.shape[0]):
-                tag = "n%d c%d m%d" % (node, int(draw.cluster), int(mips[node]))
+                tag = "n%d c%d m%d" % (node, int(draw.representation_index), int(mips[node]))
             else:
-                tag = "n%d c%d m?" % (node, int(draw.cluster))
+                tag = "n%d c%d m?" % (node, int(draw.representation_index))
             labels.extend(
                 label_vertices(
                     tag, (-14.0, -8.0), cell,

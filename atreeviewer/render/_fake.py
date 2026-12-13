@@ -8,7 +8,7 @@ holds two things:
    imported at runtime, so ``atreeviewer.render`` never depends on core being
    present.
 2. Dataclasses that replicate contract section 3 field-for-field, plus small
-   builders (tetrahedron, cube mesh, brick voxel cluster) used by
+   builders (tetrahedron, cube mesh, brick voxel representation) used by
    ``tests/test_render_channels.py`` and by any future offline benchmark.
 
 The field lists are asserted to match in ``tests/test_render_channels.py`` so a
@@ -43,7 +43,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only, never executed
 class FakeGeometry:
     """Field-for-field copy of ``core.model.Geometry``."""
 
-    cluster: int
+    representation_index: int
     kind: str
     space: str
     lod_error: float
@@ -138,7 +138,7 @@ class FakeResource:
     """The two things ``render.debug_overlay`` reads off a loaded resource.
 
     ``nodes`` is the structured table and ``node_transform`` maps a node row to the
-    part to assembly matrix a *geometry* upload needs. Render code is not allowed to
+    local to assembly matrix a *geometry* upload needs. Render code is not allowed to
     import core, so this stand-in is what the debug layer tests walk. The node rows
     stay assembly space either way (docs/FORMAT.md), which is why no overlay layer
     multiplies them by this matrix; ``tests/test_render_debug.py`` pins that.
@@ -186,7 +186,7 @@ def _bounds_of(positions: np.ndarray) -> np.ndarray:
 
 
 def tetra_geometry(
-    cluster: int = 0,
+    representation_index: int = 0,
     half: float = 1.0,
     with_uv: int = 1,
     with_tangents: bool = False,
@@ -235,7 +235,7 @@ def tetra_geometry(
         )
         uv_sets.append(uv)
     return FakeGeometry(
-        cluster=cluster,
+        representation_index=representation_index,
         kind="mesh",
         space=DRAW_SPACE_LOCAL,
         lod_error=0.0,
@@ -252,7 +252,7 @@ def tetra_geometry(
 
 
 def cube_geometry(
-    cluster: int = 0,
+    representation_index: int = 0,
     half: float = 1.0,
     with_uv: int = 1,
     with_tangents: bool = True,
@@ -313,7 +313,7 @@ def cube_geometry(
     tangents[:, 0] = 1.0
     tangents[:, 3] = 1.0
     return FakeGeometry(
-        cluster=cluster,
+        representation_index=representation_index,
         kind="mesh",
         space=DRAW_SPACE_LOCAL,
         lod_error=0.0,
@@ -351,13 +351,13 @@ def _face_normals(positions: np.ndarray, indices: np.ndarray, vert_count: int) -
 
 
 def brick_voxel_geometry(
-    cluster: int = 0,
+    representation_index: int = 0,
     lod_error: float = 0.1,
     bricks: Optional[List[Any]] = None,
     space: str = DRAW_SPACE_LOCAL,
     voxel_ndf: int = 1,
 ) -> FakeGeometry:
-    """A voxel cluster built from explicit bricks.
+    """A voxel representation built from explicit bricks.
 
     ``bricks`` is a list of ``(origin(3,) int, occupied_offsets list[(x,y,z)])``.
     Centers follow the contract formula
@@ -372,7 +372,7 @@ def brick_voxel_geometry(
     have kept the material split looking correct while no real asset was shaped that way.
 
     ``space`` selects the transform rule: ``"assembly"`` stands in for a BVH voxel proxy
-    that is already in world coordinates, ``"local"`` (the retired ``part`` spelling)
+    that is already in world coordinates, ``"local"`` (the retired source-space spelling)
     for geometry the node transform places.
 
     ``voxel_ndf`` is the asset header field, and it defaults to 1 because every shipped
@@ -437,7 +437,7 @@ def brick_voxel_geometry(
     colors[:, 3] = 0.25
     uv_sets = [np.zeros((positions.shape[0], 2), np.float32)]
     return FakeGeometry(
-        cluster=cluster,
+        representation_index=representation_index,
         kind="voxel",
         space=str(space),
         lod_error=error,
@@ -503,7 +503,7 @@ def as_dict(geometry: Any) -> Dict[str, Any]:
     """Shallow dict view of a geometry, for test diagnostics."""
     out: Dict[str, Any] = {}
     for name in (
-        "cluster",
+        "representation_index",
         "kind",
         "space",
         "lod_error",
@@ -531,17 +531,17 @@ def fake_scene():
     """Return ``(geometries, transforms, materials, flags)`` for a small scene.
 
     Two objects that together cover everything a real asset exercises: a cube
-    with tangents, vertex colors and four UV sets, and a voxel cluster built
-    from the bricks in ``DEFAULT_BRICKS``. The cube is a mesh cluster in local
-    space, so its transform carries a translation; the voxel cluster stands in
+    with tangents, vertex colors and four UV sets, and a voxel representation built
+    from the bricks in ``DEFAULT_BRICKS``. The cube is a mesh representation in local
+    space, so its transform carries a translation; the voxel representation stands in
     for a BVH node proxy in assembly space and therefore gets the identity,
     which is the rule the contract sets for node proxies. The two therefore also
     cover both values of draw lane 21, which is the only way this scene tests
     the space field at all -- the shader treats it as informational, so the
     pixels of the two records cannot differ because of it.
     """
-    cube = cube_geometry(cluster=1, half=0.8, with_uv=4)
-    voxels = brick_voxel_geometry(cluster=2, lod_error=0.12,
+    cube = cube_geometry(representation_index=1, half=0.8, with_uv=4)
+    voxels = brick_voxel_geometry(representation_index=2, lod_error=0.12,
                                   space=DRAW_SPACE_ASSEMBLY)
     # Same convention as camera_util.translate and the shaders: column vector
     # matrices with the translation in the last column, because mesh.wgsl
@@ -594,7 +594,7 @@ def transformed_bounds(geometries, transforms) -> np.ndarray:
 
 
 def uv_plane_geometry(
-    cluster: int = 0,
+    representation_index: int = 0,
     half_x: float = 1.0,
     half_y: float = 1.0,
     uv_scale: float = 1.0,
@@ -641,7 +641,7 @@ def uv_plane_geometry(
     )
     indices = np.array([0, 1, 2, 0, 2, 3], np.uint32)
     return FakeGeometry(
-        cluster=cluster,
+        representation_index=representation_index,
         kind="mesh",
         space=DRAW_SPACE_LOCAL,
         lod_error=0.0,
@@ -672,7 +672,7 @@ def node_table(
 
     ``columns`` drops named columns, which is how the tests prove a missing column
     produces a note instead of an empty layer. ``with_transforms`` gives every row
-    its own part to assembly matrix, the shape a real ``AtreeResource`` has, so the
+    its own local to assembly matrix, the shape a real ``AtreeResource`` has, so the
     tests can pin that the overlay leaves the assembly space rows where the table
     puts them instead of transforming them a second time.
     """

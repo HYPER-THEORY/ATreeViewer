@@ -72,7 +72,7 @@ struct FrameUniform {
 struct DrawParams {
     transform: mat4x4<f32>,  // lanes 0..15: object -> world, column major as uploaded by numpy .T
     color: vec4<f32>,        // lanes 16..19: material constant color fallback (display space)
-    lod_error: f32,          // lane 20: cluster lod error, voxel box size
+    lod_error: f32,          // lane 20: representation lod error, voxel box size
     space: u32,              // lane 21: 0 = local, 1 = assembly (informational only)
     two_sided: u32,          // lane 22: 1 flips normals toward the viewer, resolved on the cpu
     material_index: i32,     // lane 23: -1 when no material is bound
@@ -81,7 +81,7 @@ struct DrawParams {
     vertex_count: u32,       // lane 26
     index_count: u32,        // lane 27
     node: i32,               // lane 28
-    cluster: i32,            // lane 29
+    representation_index: i32,  // lane 29
     axis_normal: u32,        // lane 30: 1 when the vertex normal is an axis, not a direction
     color_a_data: u32,       // lane 31: what v.color.a holds, see A_DATA_* below
 };
@@ -556,7 +556,7 @@ fn material_eval(bc_texel: vec4<f32>, nm_texel: vec4<f32>,
 }
 
 /// Shared channel dispatch. mesh.wgsl, voxel.wgsl and voxel_compute.wgsl all
-/// reach the same colour through this function so a voxel cluster renders
+/// reach the same colour through this function so a voxel representation renders
 /// identically no matter which backend drew it; only the way the varyings are
 /// produced differs.
 ///
@@ -629,7 +629,7 @@ fn material_id_color(index: i32) -> vec3<f32> {
 /// as the stored normal; Builder/Representation.cpp 563-573 writes
 /// a = 0.5 * X / Y when X <= Y and a = 1 - 0.5 * Y / X when X > Y. Both branches
 /// invert to the same ratio t = Y / X, so the byte is a scale ratio and nothing
-/// more: t > 1 clusters the normals on the axis, t = 1 is a sphere, and t < 1
+/// more: t > 1 pulls the normals together on the axis, t = 1 is a sphere, t < 1
 /// spreads them in the plane through it. See docs/FORMAT.md 5.1 and 5.3.
 ///
 /// What a normal channel can show for such a record is the mean of the half of it
@@ -646,7 +646,7 @@ fn material_id_color(index: i32) -> vec3<f32> {
 /// The taper this replaced fitted the branch picture rather than the record: mixing
 /// the axis toward that perpendicular by saturate((a - 0.5) * 2) stood 81 degrees off
 /// the sampled mean at a = 0.5 and 10 to 14 off it at a = 0.9, on a byte distribution
-/// that is bimodal (0.47 of one cluster below 0.1, 0.31 above 0.9, 0.03 between 0.2
+/// that is bimodal (0.47 of one representation below 0.1, 0.31 above 0.9, 0.03 between 0.2
 /// and 0.5), so the taper governed pixels the asset barely contains and invented a
 /// continuum the record does not state.
 ///

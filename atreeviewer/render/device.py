@@ -91,7 +91,7 @@ def _adapter_matches(adapter: Any, wanted: str) -> bool:
 #: record belongs to the adapter it describes (``_selections``), because the process caches
 #: a device per request and ``describe()`` reports the cached one -- which is not the one
 #: the most recent ``pick_adapter`` call chose. A single module dict made an integrated
-#: GPU's report claim the discrete part's route, and vice versa.
+#: GPU's report claim the discrete adapter's route, and vice versa.
 _last_selection: Dict[str, str] = {}
 
 #: ``adapter key -> route`` for every adapter this module picked, in pick order.  The key
@@ -219,7 +219,7 @@ def pick_adapter(
                 route["path"] = "runtime request"
         except Exception as exc:
             # The reason the runtime's own choice failed is kept rather than dropped: the
-            # fallback below takes ``adapters[0]``, which may be the integrated part, and a
+            # fallback below takes ``adapters[0]``, which may be the integrated adapter, and a
             # reader of ``describe()`` has to be able to tell "this machine has no discrete
             # GPU" from "the request threw and the first row of the catalog won".
             chosen = None

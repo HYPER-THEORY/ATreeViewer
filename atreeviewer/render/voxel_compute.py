@@ -1,7 +1,7 @@
 """Compute voxel backend: the screen cell rasterizer behind ``set_voxel_backend``.
 
 Contract 9.2 asks for a GPU per pixel voxel raster with one screen cell per
-pixel, a cell buffer that is only rebuilt on resize, basic cluster level culling
+pixel, a cell buffer that is only rebuilt on resize, basic representation level culling
 and an indirect draw. This module owns all four, and it is the whole of the
 "compute" backend: ``render/voxel.py`` keeps producing the box mesh for the
 hardware path and nothing in the hardware path changes when this one is selected.
@@ -28,9 +28,9 @@ renderer already begins so voxels share the mesh depth buffer:
 4. ``draw_indirect`` of one fullscreen triangle that turns the cells back into
    colour plus real ``[0, 1]`` depth.
 
-Cluster level culling is the CPU frustum test in :func:`frustum_planes` and
+Representation level culling is the CPU frustum test in :func:`frustum_planes` and
 :func:`aabb_in_frustum`, run against the box the geometry cache draws -- the hull of the
-record centre and extent lanes, falling back to the cluster's stored bounds grown by half a
+record centre and extent lanes, falling back to the representation's stored bounds grown by half a
 cell. It is view culling only: contract section 4 forbids culling by
 ``lod_error``, and whatever level the user picked is always drawn.
 """
@@ -134,7 +134,7 @@ def boxes_in_frustum(boxes: np.ndarray, planes: np.ndarray) -> np.ndarray:
     takes ``center + sign(plane.xyz) * half`` per axis, so the maximum over the corners
     is ``dot(plane.xyz, center) + dot(abs(plane.xyz), half)``. That is two matrix
     products for the whole stack instead of a meshgrid, a homogenous multiply and a
-    reduction per cluster, which is what made the cull cost more than the dispatch.
+    reduction per representation, which is what made the cull cost more than the dispatch.
     """
     plane = np.asarray(planes, np.float32).reshape(6, 4)
     array = np.asarray(boxes, np.float32).reshape(-1, 2, 3)
@@ -186,7 +186,7 @@ def boxes_cross_near(boxes: np.ndarray, planes: np.ndarray) -> np.ndarray:
     and rejects at the eye plane (:func:`boxes_reach_eye`). The two sets are different
     boxes, not one set with a rounding margin between them: a box can straddle the near
     plane and still sit entirely in front of the eye, and a box entirely in front of the
-    near plane can reach the eye when the camera is inside the cluster.
+    near plane can reach the eye when the camera is inside the representation.
 
     What a straddling box does cost is the clipping itself. The hull projection stays
     finite for it, so it walks its rectangle and loses the pixels whose hit lands nearer
@@ -265,7 +265,7 @@ def _box_stack(boxes: Sequence[Any],
                valid: Optional[np.ndarray]):
     """Normalise the two shapes ``select`` accepts into one array and one mask.
 
-    A stack comes back as it is; a list of per cluster arrays, which is what a caller
+    A stack comes back as it is; a list of per representation arrays, which is what a caller
     without a frame wide batch has, is copied into one. Entries that are missing or
     cannot be read as numbers are reported unusable rather than raising, because an
     unreadable box may not cost pixels, only frames.
@@ -308,7 +308,7 @@ def aabb_in_frustum(bounds: Sequence[float], transform: Sequence[float],
                     planes: np.ndarray) -> bool:
     """True when the transformed ``(2, 3)`` bounds overlap all six planes.
 
-    Tests the eight corners rather than a sphere: a tree branch cluster is long and
+    Tests the eight corners rather than a sphere: a tree branch representation is long and
     thin, and a bounding sphere test would keep far too much of the scene alive.
     """
     array = np.asarray(bounds, np.float32).reshape(2, 3)
@@ -327,7 +327,7 @@ def aabb_in_frustum(bounds: Sequence[float], transform: Sequence[float],
 
 @dataclass
 class VoxelJob:
-    """One material range of one cluster, as the merged raster dispatch needs it.
+    """One material range of one representation, as the merged raster dispatch needs it.
 
     A job used to own a bind group over its voxel record slice because it was
     dispatched on its own. One dispatch now covers a whole texture set, so a job is a
@@ -344,7 +344,7 @@ class VoxelJob:
     params_row: Any = None
     material_row: Any = None
     node: int = -1
-    cluster: int = -1
+    representation_index: int = -1
 
 
 class VoxelComputeRaster:
@@ -459,7 +459,7 @@ class VoxelComputeRaster:
                  "buffer": {"type": read_only, "has_dynamic_offset": False}},
             ],
         )
-        # group 1 of the raster pass: the per cluster records of one texture set,
+        # group 1 of the raster pass: the per representation records of one texture set,
         # indexed by the job a voxel belongs to. Arrays rather than one bound record
         # because the pass is one dispatch, and a dispatch has one bind state.
         self._layouts["jobs"] = make(
@@ -758,10 +758,10 @@ class VoxelComputeRaster:
             # a Rust panic instead of raising.  Returning ``None`` routes the range
             # through the reported fallback, the same answer a missing buffer gets.
             self._note(
-                "cluster %s has no usable voxel record buffer, so the compute pass cannot "
+                "representation %s has no usable voxel record buffer, so the compute pass cannot "
                 "rasterize its %d indices"
                 % (
-                    getattr(draw, "cluster", -1),
+                    getattr(draw, "representation_index", -1),
                     int(getattr(draw, "index_count", 0) or 0),
                 )
             )
@@ -771,9 +771,9 @@ class VoxelComputeRaster:
         voxels = index_count // INDICES_PER_VOXEL
         if voxels <= 0:
             self._note(
-                "cluster %s range holds %d indices, which is fewer than one box, so the "
+                "representation %s range holds %d indices, which is fewer than one box, so the "
                 "compute pass rasterizes nothing from it"
-                % (getattr(draw, "cluster", -1), index_count)
+                % (getattr(draw, "representation_index", -1), index_count)
             )
             return None
         if voxels > self._bucket_voxels:
@@ -783,8 +783,8 @@ class VoxelComputeRaster:
             # the frame. Refusing sends the range to the hardware pipeline, which has no
             # such ceiling.
             self._note(
-                "cluster %s has %d voxels, above the %d one dispatch can address"
-                % (getattr(draw, "cluster", -1), voxels, self._bucket_voxels)
+                "representation %s has %d voxels, above the %d one dispatch can address"
+                % (getattr(draw, "representation_index", -1), voxels, self._bucket_voxels)
             )
             return None
         from atreeviewer.render.geometry import VOXEL_RECORD_SIZE
@@ -793,8 +793,8 @@ class VoxelComputeRaster:
         size = voxels * VOXEL_RECORD_SIZE
         if offset + size > int(buffer.size):
             self._note(
-                "cluster %s voxel records cover %d bytes, range needs %d"
-                % (getattr(draw, "cluster", -1), int(buffer.size), offset + size)
+                "representation %s voxel records cover %d bytes, range needs %d"
+                % (getattr(draw, "representation_index", -1), int(buffer.size), offset + size)
             )
             return None
         params_row = getattr(draw, "params_row", None)
@@ -804,8 +804,8 @@ class VoxelComputeRaster:
             # reporting it routes the range through the fallback like any other
             # unusable record.
             self._note(
-                "cluster %s draw carries no params or material row"
-                % getattr(draw, "cluster", -1)
+                "representation %s draw carries no params or material row"
+                % getattr(draw, "representation_index", -1)
             )
             return None
         job = VoxelJob(
@@ -818,7 +818,7 @@ class VoxelComputeRaster:
             params_row=np.ascontiguousarray(params_row, np.float32),
             material_row=np.ascontiguousarray(material_row, np.float32),
             node=int(getattr(draw, "node", -1)),
-            cluster=int(getattr(draw, "cluster", -1)),
+            representation_index=int(getattr(draw, "representation_index", -1)),
         )
         # Only the draw holds the job. An id keyed mirror here would outlive the record
         # it describes, and a recycled address is exactly what the cache must not trust.
@@ -833,7 +833,7 @@ class VoxelComputeRaster:
         references a destroyed buffer. Dropping the references lets wgpu-py release
         them once the device is done.
 
-        The refusal list goes with them. Every sentence in it names a cluster's record
+        The refusal list goes with them. Every sentence in it names a representation's record
         buffer, and this is the event that retires those records -- an asset reload keeps
         this raster alive (the renderer is reused, only its draw set changes), so without
         the clear the previous file's declines stayed readable as declines of the ranges
@@ -855,11 +855,11 @@ class VoxelComputeRaster:
                planes: Optional[np.ndarray],
                valid: Optional[np.ndarray] = None,
                view: Any = None) -> List[VoxelJob]:
-        """Drop jobs whose cluster bounds miss the frustum, keep the statistics.
+        """Drop jobs whose representation bounds miss the frustum, keep the statistics.
 
         ``boxes`` is either the ``(N, 2, 3)`` stack the renderer builds for the whole
-        frame or, for a caller that has one cluster at hand, a list of such arrays with
-        ``None`` for a cluster whose bounds could not be read. ``valid`` names the rows
+        frame or, for a caller that has one representation at hand, a list of such arrays with
+        ``None`` for a representation whose bounds could not be read. ``valid`` names the rows
         of a stack that hold a usable box; an unusable one is kept, because culling is
         an optimization and a missing box may not cost pixels.
 
@@ -956,7 +956,7 @@ class VoxelComputeRaster:
             self._witness_due = bool(key)
         self._witness_key = key
         self._counts = {
-            "clusters": len(kept),
+            "representations": len(kept),
             "culled": culled,
             "voxels": sum(job.voxels for job in kept),
             "workgroups": sum(job.workgroups for job in kept),
@@ -1016,7 +1016,7 @@ class VoxelComputeRaster:
         self._witness_samples += 1
         self._witness.append({
             "buffer": slot,
-            "clusters": len(jobs),
+            "representations": len(jobs),
             "voxels": sum(int(job.voxels) for job in jobs),
             "frame": self._encoded_frames,
             "mapping": False,
@@ -1188,8 +1188,8 @@ class VoxelComputeRaster:
         A dispatch has one bind state, but a material brings its own two textures and
         WGSL has no bindless array of them, so the plan splits by material group: one
         bucket per texture set, one dispatch per bucket. An asset that shares one
-        material across its clusters -- which is what a baked tree is -- collapses to a
-        single dispatch for the whole frame, and every cluster of the bucket still gets
+        material across its representations -- which is what a baked tree is -- collapses to a
+        single dispatch for the whole frame, and every representation of the bucket still gets
         its own ``DrawParams`` and ``Material`` because those are read from arrays
         indexed by ``JobOf``.
 
@@ -1325,7 +1325,7 @@ class VoxelComputeRaster:
         """Two dispatches per texture set. The record arrays only change with the plan.
 
         ``wgpu`` charges about four microseconds for a ``dispatch_workgroups`` record
-        while a bind group change costs nothing at all, so the per cluster dispatches
+        while a bind group change costs nothing at all, so the per representation dispatches
         this backend used to encode were the whole cost of the pass: 290 of them
         measured 1.15 ms of the 1.38 ms, for rasterization work worth about 0.2 ms.
         Culling stays per frame because it only rewrites the visibility array, and the
@@ -1466,7 +1466,7 @@ class VoxelComputeRaster:
         """Forget the visibility numbers the last frame measured.
 
         ``stats()["visible"]`` describes a frame, and only :meth:`select` measures one. A
-        frame that never reaches it -- the hardware backend, no voxel cluster, a pass that
+        frame that never reaches it -- the hardware backend, no voxel representation, a pass that
         built no job -- measured nothing, and the previous frame's counts are not that
         answer. Contract 10.71: what was not measured has to read as unmeasured.
         """
