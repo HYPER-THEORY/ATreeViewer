@@ -1098,8 +1098,11 @@ class GeometryCache:
 
     The byte budget bounds how much device memory that identity map may hold.
     An asset's representation set is far larger than any usable selection
-    history: measured on the biggest tree in the test corpus (2361 nodes, 1237
-    representations), one uploaded node averages 10.5 MiB of buffers, a 256 node
+    history: measured on the biggest tree of the current asset set -- tier A,
+    2 361 nodes and 1 236 representations, the container's own header counts in
+    ``cache/w3_numbers/constants.json`` (``counts`` of its ``A`` entry, read off
+    the file headers by the wave 3 forensics) -- one uploaded node averages
+    10.5 MiB of buffers, a 256 node
     selection already costs 2.1 GiB, and an unbounded cache was still holding
     6.5 GiB after 638 of those 2361 nodes when the device started refusing new
     buffers with ``GPUValidationError: Not enough memory left``. Extrapolated
