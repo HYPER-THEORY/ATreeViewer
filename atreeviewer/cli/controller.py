@@ -86,6 +86,50 @@ WARMUP_JOIN_TIMEOUT_S = 5.0
 #: window is up.  A release that never comes has to stop costing the first frame.
 WARMUP_ARM_TIMEOUT_S = 2.0
 
+#: The space values a representation may carry, in the words the v4 contract uses
+#: (NAMING A09/B12, ruling of the second wave: the retired ``"part"`` value becomes
+#: ``"local"``, ``"assembly"`` is unchanged).  ``core.model`` defines them and
+#: ``render/geometry.transform_for`` obeys them; the CLI is only a reader here, and it reads
+#: them to answer one question: does the node's instance matrix place this geometry, or is it
+#: already in assembly coordinates?  :func:`_space_needs_node_transform` is the only door, and
+#: it refuses every other spelling -- an unknown space applied as an identity transform is how
+#: a shared mesh geometry ends up drawn at the origin forever.
+SPACE_LOCAL = "local"
+SPACE_ASSEMBLY = "assembly"
+SPACES = (SPACE_LOCAL, SPACE_ASSEMBLY)
+
+
+def _space_needs_node_transform(space: Any) -> bool:
+    """Whether one space spelling means "place me with the node's transform".
+
+    ``True`` for :data:`SPACE_LOCAL`, ``False`` for :data:`SPACE_ASSEMBLY`, and a
+    :class:`CommandError` for anything else -- including the empty string a geometry carries
+    when its space was never resolved.  No branch here guesses: an unknown value is a fact the
+    session cannot honour, and drawing the geometry under the wrong matrix would report it as
+    a frame that worked.
+    """
+    text = str(space or "")
+    if text == SPACE_LOCAL:
+        return True
+    if text == SPACE_ASSEMBLY:
+        return False
+    raise CommandError(
+        "unknown representation space '%s', this build transforms %s or %s and never guesses"
+        % (text, SPACE_LOCAL, SPACE_ASSEMBLY)
+    )
+
+
+#: No retired reply key is read or re-spelled anywhere in this module, and that is a contract
+#: position rather than an oversight: NAMING 5 rule 7 forbids aliases, gate G1 forbids the old
+#: nouns in ``atreeviewer`` outright, and NAMING 5's wave order lands the readers' own rename
+#: (container -> model -> resource -> fixtures) *before* the CLI layer.  So the CLI states the
+#: new keys and nothing else: :meth:`HeadlessController._derive_summary` answers
+#: ``representations``, ``voxel_representations`` and ``mesh_representations`` from the section 3.1
+#: members, and a reader that has not renamed its own summary or its own members is a gap that
+#: fails by name -- ``AttributeError: ... has no attribute 'node_voxel_representations'`` in a
+#: reply, ``clusters`` still in a dict it handed up -- rather than one the CLI hides by editing
+#: the other layer's words on the way out.
+#:
 #: Modules and the member the CLI needs from each, with the owning branch. These
 #: strings are what a missing collaborator reports, so the failure is actionable.
 _COLLABORATORS: Tuple[Tuple[str, str, str, str], ...] = (
@@ -99,6 +143,11 @@ _COLLABORATORS: Tuple[Tuple[str, str, str, str], ...] = (
     ("geometry", "atreeviewer.render.geometry", "RenderItem", "dev2"),
     ("renderer", "atreeviewer.render.renderer", "ViewerRenderer", "dev2"),
     ("offscreen", "atreeviewer.render.offscreen", "save_png", "dev2"),
+    # The LOD endpoints of one node's ladder.  Ruling D of the v4 wave: an .atree file stores
+    # voxel levels fine to coarse (LOD0 finest) and appends the mesh after them, so which row
+    # is coarsest is the reader's answer and never a position a caller may assume.  dev1 owns
+    # the answer; the CLI asks for it.
+    ("model", "atreeviewer.core.model", "coarsest_voxel", "dev1"),
     # The one image reader that handles the shipped ``.TGA`` files. Reached only for a
     # material thumbnail, never on the frame path.
     ("image_loader", "atreeviewer.render.materials_gpu", "load_image_rgba", "dev2"),
@@ -173,6 +222,69 @@ def _rep_attr(rep: Any, key: str) -> Any:
     return getattr(rep, key, None)
 
 
+def _rep_lod_error(rep: Any) -> Optional[float]:
+    """One representation's ``lod_error`` as a float, or None when it is unstated."""
+    value = _rep_attr(rep, "lod_error")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _rep_is_voxel(rep: Any) -> bool:
+    """Whether one representation is a voxel row, from its own answer and not its place."""
+    flag = _rep_attr(rep, "is_voxel")
+    if isinstance(flag, bool):
+        return flag
+    return str(_rep_attr(rep, "kind") or "") == "voxel"
+
+
+def _voxel_endpoint(reps: Sequence[Any], coarsest: bool) -> Optional[Any]:
+    """The coarsest or finest voxel row of one ladder, decided by ``lod_error`` value.
+
+    Only reached when dev1's :func:`atreeviewer.core.model.coarsest_voxel` and
+    :func:`~atreeviewer.core.model.finest_voxel` are not importable, which is the standalone
+    and degraded-reader paths.  Two rules of ruling D are visible in the arithmetic: the
+    comparison is strict, so a tie keeps the row the ladder lists first -- the smaller LOD
+    index, which is what v4's fine-to-coarse storage order makes the finest of the tied pair --
+    and nothing here reads an index off either end of the list.  A row whose error cannot be
+    read stays reachable as the last resort rather than being dropped, because the caller has to
+    draw *something* for a node that owns representations; the fact is that its error is
+    unknown, not that it is coarse.
+    """
+    candidates = [rep for rep in reps if _rep_is_voxel(rep)] or list(reps)
+    best: Optional[Any] = None
+    best_error: Optional[float] = None
+    for rep in candidates:
+        error = _rep_lod_error(rep)
+        if error is None:
+            if best is None:
+                best = rep
+            continue
+        if best_error is None or (error > best_error if coarsest else error < best_error):
+            best, best_error = rep, error
+    return best
+
+
+def _coarsest_voxel(reps: Sequence[Any]) -> Optional[Any]:
+    """dev1's coarsest voxel level of one node's ladder, the only authority for the answer."""
+    reps = list(reps)
+    module = _optional("model")
+    owner = getattr(module, "coarsest_voxel", None) if module is not None else None
+    if callable(owner):
+        return owner(reps)
+    return _voxel_endpoint(reps, coarsest=True)
+
+
+def _finest_voxel(reps: Sequence[Any]) -> Optional[Any]:
+    """dev1's finest voxel level of one node's ladder, the only authority for the answer."""
+    reps = list(reps)
+    module = _optional("model")
+    owner = getattr(module, "finest_voxel", None) if module is not None else None
+    if callable(owner):
+        return owner(reps)
+    return _voxel_endpoint(reps, coarsest=False)
+
+
 def _as_list(value: Any) -> List[Any]:
     if value is None:
         return []
@@ -222,9 +334,10 @@ class _ChannelSource(object):
     ``viewer_materials``, see ``atreeviewer/render/channels.py:_material_table_of``).  dev1's
     ``AtreeResource`` names none of those, so the resource alone always meant "no table is
     reachable", which made the map channels unconditionally available.  This wrapper carries
-    the table the session built and forwards everything else, so the per cluster filters dev2
-    applies (``is_voxel_cluster``, ``material_ids_of_cluster``, ``clusters``) keep working on
-    the real object.  It adds no policy of its own: the answer stays dev2's.
+    the table the session built and forwards everything else, so whatever per representation
+    filters dev2 applies (NAMING 3.5 names them ``representation_is_voxel``,
+    ``material_ids_of_representation`` and the row reader) keep working on the real object.  It
+    adds no policy of its own: the answer stays dev2's.
     """
 
     def __init__(self, resource: Any, table: Any) -> None:
@@ -297,8 +410,8 @@ class HeadlessController(object):
         #: decides what the viewport holds.  The ruling deletes the hidden deny list this
         #: used to be, together with the parent map its cascade walked.
         self._drawn: set = set()
-        #: Ruling 10.70: node -> the cluster the UI picked for it.  A choice about *what*
-        #: to draw, not about *what* is selected, so it lives here instead of inside
+        #: Ruling 10.70: node -> the representation index the UI picked for it.  A choice about
+        #: *what* to draw, not about *what* is selected, so it lives here instead of inside
         #: ``Selection``: re-selecting a row must not quietly change another row's
         #: representation.  A node absent from this map falls back to
         #: ``default_representation``, and only a new asset or a teardown resets it.
@@ -642,8 +755,8 @@ class HeadlessController(object):
         self._stats["last_load_ms"] = round(float(elapsed_ms), 3)
         self.selection.clear()
         self._drawn = set()
-        # A cluster number means something inside one resource, so a choice carried to
-        #: the next asset would be an answer about a node that never asked it.
+        # A representation row number means something inside one resource, so a choice carried
+        #: to the next asset would be an answer about a node that never asked it.
         self._picks = {}
         self._materials = table
         #: Row -> .T3D path, so the editor can say which file a row came from.  The
@@ -665,9 +778,9 @@ class HeadlessController(object):
             "backend": self.resource_backend,
             "load_ms": round(float(elapsed_ms), 3),
             "nodes": summary.get("nodes"),
-            "clusters": summary.get("clusters"),
-            "voxel_clusters": summary.get("voxel_clusters"),
-            "mesh_clusters": summary.get("mesh_clusters"),
+            "representations": summary.get("representations"),
+            "voxel_representations": summary.get("voxel_representations"),
+            "mesh_representations": summary.get("mesh_representations"),
             "leaf_nodes": summary.get("leaf_nodes"),
             "instances": counts.get("instances", summary.get("instances")),
             "materials": summary.get("material_names", []),
@@ -684,7 +797,7 @@ class HeadlessController(object):
         """Use dev1's MaterialTable so the renderer and the UI share one truth.
 
         A table that cannot be built is an error, not a degradation.  Falling back to
-        ``None`` here leaves every cluster at ``material_index`` -1 in the render layer,
+        ``None`` here leaves every representation at ``material_index`` -1 in the render layer,
         which draws a constant colour while ``load`` still answers ok: the user has no way
         to see that the material data was never used.  This is deliberately different from
         a texture file that is missing on disk, which contract section 5 keeps as a silent
@@ -826,7 +939,8 @@ class HeadlessController(object):
         for key in (
             "container_version",
             "format_version",
-            "builder_version",
+            # NAMING B15: no builder version.  The v4 header has no such field, so the CLI does
+            # not ask for one and does not carry a key that can only ever be null.
             "flags",
             "compressed",
             "payload_size",
@@ -846,38 +960,58 @@ class HeadlessController(object):
         put("bounds_max", lambda: [float(v) for v in resource.bounds_max])
         put("lod_sphere", lambda: [float(v) for v in resource.lod_sphere])
         put("nodes", lambda: int(resource.node_count()))
-        clusters = getattr(resource, "clusters", None)
-        if clusters is not None:
-            try:
-                total = int(len(clusters))
-                voxel = 0
-                for index in range(total):
-                    try:
-                        voxel += 1 if resource.is_voxel_cluster(index) else 0
-                    except Exception:
-                        voxel += 0
-                out["clusters"] = total
-                out["voxel_clusters"] = voxel
-                out["mesh_clusters"] = total - voxel
-            except Exception:  # pragma: no cover - exotic cluster table
-                pass
+        # NAMING B13: the summary counts the representation table three ways.  dev1 owns the
+        # table (``representation_count``, ``is_voxel_representation`` and the row reader
+        # ``representation``), and the CLI reads only those: there is no attribute name a v4
+        # reader is required to publish for the whole table, so a per row read is the one door
+        # that cannot be a second opinion about the layout.
+        rep_total = None
+        try:
+            rep_total = int(resource.representation_count())
+        except Exception:  # pragma: no cover - a resource with no representation table
+            rep_total = None
         instances = getattr(resource, "instances", None)
         if instances is not None:
             try:
                 out["instances"] = int(len(instances))
             except Exception:  # pragma: no cover - exotic instance table
                 pass
-            try:
-                out["parts"] = sorted({int(value) for value in instances["part_index"]})
-            except Exception:  # pragma: no cover
-                pass
-        if clusters is not None:
-            try:
-                voxel = (np.asarray(clusters["flags"], dtype=np.uint32) & 1) != 0
-                out["voxels"] = int(np.asarray(clusters["num_voxels"], dtype=np.int64)[voxel].sum())
-                out["triangles"] = int(np.asarray(clusters["num_tris"], dtype=np.int64)[~voxel].sum())
-            except Exception:  # pragma: no cover - exotic cluster table
-                pass
+        if rep_total is not None:
+            voxel = 0
+            voxels = 0
+            triangles = 0
+            summed = False
+            for index in range(rep_total):
+                try:
+                    is_voxel = bool(resource.is_voxel_representation(index))
+                except Exception:  # pragma: no cover - exotic representation table
+                    is_voxel = False
+                if is_voxel:
+                    voxel += 1
+                # ``voxels`` and ``triangles`` are the volumes the VRAM and decode cases scale
+                # with, so they are worth one row read each.  They are published only once some
+                # row answered, because a zero from a table that never replied reads as an empty
+                # asset rather than an unreadable one.
+                try:
+                    row = resource.representation(index)
+                    if is_voxel:
+                        voxels += int(row["num_voxels"])
+                    else:
+                        triangles += int(row["num_tris"])
+                    summed = True
+                except Exception:  # pragma: no cover - exotic representation table
+                    continue
+            out["representations"] = rep_total
+            out["voxel_representations"] = voxel
+            out["mesh_representations"] = rep_total - voxel
+            if summed:
+                out["voxels"] = voxels
+                out["triangles"] = triangles
+        # NAMING B14 and 3.3: there is no part inventory.  v4 has no part column, and the
+        # question ``parts`` used to answer -- how many distinct source surfaces does this asset
+        # instance -- is already ``mesh_representations``.  Where a caller needs the nodes that
+        # reference one row, the answer is ``representation_nodes`` and it is published under a
+        # plural node name, never as a set of ids called "parts".
         bricks = getattr(resource, "bricks", None)
         if bricks is not None:
             try:
@@ -894,20 +1028,27 @@ class HeadlessController(object):
         except Exception:  # pragma: no cover - a resource without a hierarchy
             pass
         counts = getattr(resource, "counts", None)
-        if isinstance(counts, dict):
-            out["counts"] = dict(counts)
-        else:
-            merged: Dict[str, int] = {}
-            for key in ("instances", "nodes", "clusters"):
-                if key in out:
-                    merged[key] = int(out[key])
-            for key, attribute in (("bricks", "bricks"), ("voxel_cluster_indices", "voxel_cluster_indices")):
-                try:
-                    merged[key] = int(len(getattr(resource, attribute)))
-                except Exception:
-                    continue
-            if merged:
-                out["counts"] = merged
+        merged: Dict[str, Any] = dict(counts) if isinstance(counts, dict) else {}
+        # NAMING B05/B13: the counts table the reply carries speaks the viewer word whatever the
+        # reader's own table is called.  The reader wins a key it states -- it owns the number --
+        # and the CLI only fills what is missing, so ``representations`` and
+        # ``voxel_representation_indices`` are present for a script even while the layer under it
+        # still names them otherwise.  ``voxel_representation_indices`` is NAMING A44, the renamed
+        # attribute this reads.  ``info``'s ``arrays`` rows name the same sections straight out of
+        # the container's ``ARRAY_NAMES``, so those two spellings only agree once A01/A02 land in
+        # ``core/container.py``.
+        for key in ("instances", "nodes", "representations"):
+            if merged.get(key) is None and key in out:
+                merged[key] = int(out[key])
+        for key, attribute in (("bricks", "bricks"), ("voxel_representation_indices", "voxel_representation_indices")):
+            try:
+                length = int(len(getattr(resource, attribute)))
+            except Exception:
+                continue
+            if merged.get(key) is None:
+                merged[key] = length
+        if merged:
+            out["counts"] = merged
         spans = self._array_table(resource)
         if spans:
             out["arrays"] = spans
@@ -971,24 +1112,36 @@ class HeadlessController(object):
                 return (derived["bounds_min"], derived["bounds_max"])
         return None
 
+    def _node_voxel_representations(self, resource: Any, row: Any, node: int) -> List[int]:
+        """The node's own voxel rows, from the reader's door or from the span it stores.
+
+        NAMING 3.1 puts ``node_voxel_representations`` on the reader and that answer is what this
+        replies with.  A reader that has not published it yet still keeps the span in the node
+        table, and the span is the whole of the answer -- ``voxel_index_offset`` for
+        ``voxel_index_count`` rows, in stored order -- so reading those two columns states the
+        same fact instead of adding a second opinion.  Nothing here reaches for a retired
+        spelling: the fallback is the v4 column pair, not the old member name.
+        """
+        getter = getattr(resource, "node_voxel_representations", None)
+        if callable(getter):
+            return [int(v) for v in _as_list(getter(int(node)))]
+        start = _row_int(row, "voxel_index_offset")
+        count = _row_int(row, "voxel_index_count")
+        if start is None or count is None or count <= 0:
+            return []
+        return list(range(int(start), int(start) + int(count)))
+
     def node_row(self, node: int) -> Dict[str, Any]:
         resource = self.require_resource()
         self._check_node(resource, node)
         row = resource.nodes[int(node)]
         children = [int(child) for child in _as_list(resource.node_children(int(node)))]
         instance = resource.node_instance(int(node))
-        mesh = resource.node_mesh_cluster(int(node)) if hasattr(resource, "node_mesh_cluster") else _row_int(row, "mesh_cluster_index")
-        part: Optional[int] = None
-        if mesh is not None:
-            try:
-                part = resource.part_of_mesh_cluster(int(mesh))
-            except Exception:
-                part = None
-        if part is None and instance is not None:
-            try:
-                part = int(resource.instances["part_index"][int(instance)])
-            except Exception:
-                part = None
+        mesh = (
+            resource.node_mesh_representation(int(node))
+            if callable(getattr(resource, "node_mesh_representation", None))
+            else _row_int(row, "mesh_representation_index")
+        )
         reps = self.representations(int(node))
         return {
             "node": int(node),
@@ -997,9 +1150,8 @@ class HeadlessController(object):
             "child0": int(row["child0"]),
             "child1": int(row["child1"]),
             "instance": instance,
-            "part": part,
-            "mesh_cluster": mesh,
-            "voxel_clusters": [int(c) for c in _as_list(resource.node_voxel_clusters(int(node)))],
+            "mesh_representation": mesh,
+            "voxel_representations": self._node_voxel_representations(resource, row, int(node)),
             "mip_level": int(row["mip_level"]),
             "lod_error": float(row["lod_error"]),
             "parent_lod_error": float(row["parent_lod_error"]),
@@ -1009,7 +1161,7 @@ class HeadlessController(object):
             # to len(representations), so this key is a list of rows, never a count.
             "representations": reps,
             "representation_count": len(reps),
-            "chosen": self._picked_cluster(int(node)),
+            "chosen": self._picked_representation(int(node)),
             # Ruling 10.42: the row's toggle reads this, and ``nodes`` carries it so a script
             # sees the draw set directly instead of re-deriving it from a deny list.
             "drawn": self.is_drawn(int(node)),
@@ -1027,32 +1179,40 @@ class HeadlessController(object):
         return {"count": total, "shown": cap, "limit": limit, "items": items}
 
     def representations(self, node: int) -> List[Dict[str, Any]]:
+        """One node's representations, in the order the container stores them (ruling C).
+
+        That order is voxel levels from LOD0 (the finest) upward and then the mesh row, so the
+        list is not monotonic in detail and the last row is not "the finest" in general.  Which
+        row is the default is therefore asked of :meth:`default_representation`, never read off
+        an end of this list; ``index`` is the row's place in it and is what ``pick <number>``
+        resolves first.
+        """
         resource = self.require_resource()
         self._check_node(resource, node)
         reps = list(resource.representations(int(node)))
         default = self.default_representation(int(node))
-        default_cluster = None if default is None else int(default["cluster"])
-        chosen = self._picked_cluster(int(node))
+        default_rep_index = None if default is None else int(default["representation_index"])
+        chosen = self._picked_representation(int(node))
         out: List[Dict[str, Any]] = []
         for index, rep in enumerate(reps):
             item = self._representation_row(int(node), rep)
-            cluster = int(item["cluster"])
+            rep_index = int(item["representation_index"])
             item["index"] = index
-            if chosen is not None:
-                item["selected"] = cluster == int(chosen)
-            elif default_cluster is not None:
-                item["selected"] = cluster == int(default_cluster)
-            else:
-                item["selected"] = index == len(reps) - 1
-            item["default"] = default_cluster is not None and cluster == default_cluster
+            # Three answers, in this order: the user's pick, then the default the reader
+            # derives from the stored values, then nothing.  The last case is deliberate --
+            # with neither a pick nor a default, no row of this list is selected, because
+            # falling back to an end of the list would claim a level the asset never named.
+            wanted = chosen if chosen is not None else default_rep_index
+            item["selected"] = wanted is not None and rep_index == int(wanted)
+            item["default"] = default_rep_index is not None and rep_index == default_rep_index
             out.append(item)
         return out
 
-    def _cluster_lod_error(self, cluster: int) -> Optional[float]:
-        if self.resource is None or cluster < 0:
+    def _representation_lod_error(self, index: int) -> Optional[float]:
+        if self.resource is None or index is None or index < 0:
             return None
         try:
-            return float(self.resource.clusters["lod_error"][cluster])
+            return float(self.resource.representation(int(index))["lod_error"])
         except Exception:
             return None
 
@@ -1063,24 +1223,24 @@ class HeadlessController(object):
         so dev1's frozen ``RepresentationId`` stays a core internal: the keys and
         their order match ``representations`` entries exactly.
         """
-        cluster = _rep_attr(rep, "cluster")
-        cluster = int(cluster) if cluster is not None else -1
+        rep_index = _rep_attr(rep, "representation_index")
+        rep_index = int(rep_index) if rep_index is not None else -1
         kind = str(_rep_attr(rep, "kind") or "")
         label = _rep_attr(rep, "label")
         owner = _rep_attr(rep, "node")
-        lod_error = self._cluster_lod_error(cluster)
+        lod_error = self._representation_lod_error(rep_index)
         if lod_error is None:
             reported = _rep_attr(rep, "lod_error")
             lod_error = float(reported) if isinstance(reported, (int, float)) and not isinstance(reported, bool) else None
         is_voxel = _rep_attr(rep, "is_voxel")
         return {
             "node": int(owner) if owner is not None else int(node),
-            "cluster": cluster,
+            "representation_index": rep_index,
             "kind": kind,
-            "label": str(label) if label else "node %s %s cluster %s" % (node, kind, cluster),
+            "label": str(label) if label else "node %s %s representation %s" % (node, kind, rep_index),
             "lod_error": lod_error,
             "is_voxel": bool(is_voxel) if isinstance(is_voxel, bool) else kind == "voxel",
-            "space": self._cluster_space(cluster),
+            "space": self._representation_space(rep_index),
         }
 
     def default_representation(self, node: int) -> Optional[Dict[str, Any]]:
@@ -1089,8 +1249,8 @@ class HeadlessController(object):
         Contract section 9.5 freezes the rule and section 10.1 the shape: dev1 owns
         the heuristic (coarsest voxel level for a branch, the mesh for a leaf that
         has one, else the finest voxel level) and this boundary answers with a dict
-        carrying ``node, cluster, kind, label, lod_error, is_voxel, space``.  The
-        local fallback below only runs while ``AtreeResource.default_representation``
+        carrying ``node, representation_index, kind, label, lod_error, is_voxel, space``.
+        The local fallback below only runs while ``AtreeResource.default_representation``
         is missing, and its result goes through the same row builder, so neither the
         UI nor the CLI can see a dataclass.
         """
@@ -1107,26 +1267,29 @@ class HeadlessController(object):
                     "AtreeResource.default_representation refused node %d: %s: %s"
                     % (index, type(exc).__name__, self._one_line(exc))
                 )
-            if rep is None or _rep_attr(rep, "cluster") is None:
+            if rep is None or _rep_attr(rep, "representation_index") is None:
                 return None
             return self._representation_row(index, rep)
         reps = list(resource.representations(index))
         if not reps:
             return None
         # Degraded copy of dev1's rule, reached only when the resource has no
-        # default_representation. It mirrors atreeviewer/core/resource.py exactly:
-        # representations() arrives in descending lod_error order, so reps[0] is the
-        # coarsest level and reps[-1] the finest; a branch takes the coarsest level of
-        # any kind, a leaf that owns a mesh takes the first mesh in that order, and
-        # anything else takes its finest level. tests/test_static_rules.py compares
-        # this branch against the owner's answer node by node, so the copy cannot
-        # drift into a second opinion.
+        # default_representation.  It mirrors atreeviewer/core/resource.py in the *rule* and
+        # takes the two endpoints from dev1's helpers: a branch takes the coarsest voxel level,
+        # a leaf that owns a mesh takes that mesh, anything else takes its finest voxel level.
+        # Which row is coarsest or finest is an answer about ``lod_error`` values, never a place
+        # in the list, because v4 stores voxel levels fine to coarse and appends the mesh after
+        # them, and because equal errors on adjacent levels are common (docs/order_impact.md).
+        # tests/test_static_rules.py compares this branch against the owner's answer node by
+        # node, so the copy cannot drift into a second opinion.
         if not bool(resource.is_leaf(index)):
-            picked = reps[0]
+            picked = _coarsest_voxel(reps)
         else:
             picked = next((rep for rep in reps if str(_rep_attr(rep, "kind")) == "mesh"), None)
             if picked is None:
-                picked = reps[-1]
+                picked = _finest_voxel(reps)
+        if picked is None:
+            return None
         return self._representation_row(index, picked)
 
     def _match_representation(self, node: int, ref: Any) -> Dict[str, Any]:
@@ -1134,7 +1297,8 @@ class HeadlessController(object):
 
         Read-only: it records no pick, touches no selection and notifies no listener, so
         a report can use it.  The matching order is the one the CLI grammar promises:
-        exact label, then a kind that names one row, then a list index, then a cluster id.
+        exact label, then a kind that names one row, then a list index, then a representation
+        index.
 
         ``ref`` None is the node's default representation, which is what section 6 and
         :data:`atreeviewer.cli.protocol` promise for a bare ``pick``.  The stored choice is
@@ -1146,12 +1310,15 @@ class HeadlessController(object):
         if not reps:
             raise CommandError("node %d has no representation" % int(node))
         if ref is None:
-            default = self.default_representation(int(node))
-            if default is not None:
-                for rep in reps:
-                    if int(rep.get("cluster", -1)) == int(default["cluster"]):
-                        return rep
-            return reps[-1]
+            # ``representations`` already marked which row is this node's default, and that row
+            # is the answer -- the alternative of taking an end of the list is exactly what
+            # ruling D forbids, because v4 stores fine to coarse and appends the mesh last.
+            for rep in reps:
+                if rep.get("default"):
+                    return rep
+            fallback = _finest_voxel(reps)
+            if fallback is not None:
+                return fallback
         text = str(ref).strip()
         match: Optional[Dict[str, Any]] = None
         for rep in reps:
@@ -1176,7 +1343,7 @@ class HeadlessController(object):
                 match = reps[number]
             else:
                 for rep in reps:
-                    if int(rep.get("cluster", -1)) == number:
+                    if int(rep.get("representation_index", -1)) == number:
                         match = rep
                         break
         if match is None:
@@ -1184,7 +1351,7 @@ class HeadlessController(object):
         return match
 
     def choose(self, node: int, ref: Any) -> Dict[str, Any]:
-        """Resolve a representation by list index, cluster index or label, and record it.
+        """Resolve a representation by list index, representation index or label, and record it.
 
         ``ref`` may be None, which means the default representation of the node.
         """
@@ -1192,16 +1359,16 @@ class HeadlessController(object):
         return self._apply_choice(int(node), match)
 
     def _apply_choice(self, node: int, match: Dict[str, Any]) -> Dict[str, Any]:
-        cluster = int(match["cluster"])
-        previous = self.chosen_cluster(node)
+        rep_index = int(match["representation_index"])
+        previous = self.chosen_representation(node)
         # Ruling 10.70: the choice belongs to the node, not to the act of
         # selecting it, so it is recorded outside Selection -- clicking another
         # row cannot take this node's representation away.
-        self._picks[int(node)] = int(cluster)
+        self._picks[int(node)] = int(rep_index)
         moved = node not in self.selection.nodes()
         if moved:
             self.selection.add(node)
-        self.notify("pick", {"node": node, "cluster": cluster, "kind": match.get("kind")})
+        self.notify("pick", {"node": node, "representation_index": rep_index, "kind": match.get("kind")})
         if moved:
             # Ruling 10.77: a verb that moves the selection publishes it on the channel the
             # selection has, not only on its own name.  ``select_nodes``, ``unselect`` and
@@ -1210,20 +1377,25 @@ class HeadlessController(object):
             self.notify("selection", {"selected": self.selection.nodes()})
         return {
             "node": node,
-            "cluster": cluster,
+            "representation_index": rep_index,
             "kind": str(match.get("kind", "")),
             "label": str(match.get("label", "")),
             "lod_error": match.get("lod_error"),
-            "space": self._cluster_space(cluster),
-            "changed": previous != cluster,
+            "space": self._representation_space(rep_index),
+            "changed": previous != rep_index,
             "selected": self.selection.nodes(),
         }
 
-    def _cluster_space(self, cluster: int) -> Optional[str]:
-        if self.resource is None or cluster is None or cluster < 0:
+    def _representation_space(self, index: Optional[int]) -> Optional[str]:
+        """The space one representation is drawn in, read from its owner (NAMING A50).
+
+        ``None`` means the reader would not say, which :meth:`render_items` treats as an
+        unresolved space and refuses -- the geometry is never placed by a guess.
+        """
+        if self.resource is None or index is None or int(index) < 0:
             return None
         try:
-            return str(self.resource.cluster_space(int(cluster)))
+            return str(self.resource.representation_space(int(index)))
         except Exception:
             return None
 
@@ -1436,24 +1608,24 @@ class HeadlessController(object):
             "nodes": self.node_count() if self.resource is not None else 0,
         }
 
-    def _picked_cluster(self, node: int) -> Optional[int]:
-        """The cluster the user picked for this node, or None while it has no pick.
+    def _picked_representation(self, node: int) -> Optional[int]:
+        """The representation index the user picked for this node, or None while it has no pick.
 
         Ruling 10.70: this answer outlives the selection it was made from, so the
         rows the outliner reads stay the rows the user left behind.
         """
         return self._picks.get(int(node))
 
-    def chosen_cluster(self, node: int) -> Optional[int]:
+    def chosen_representation(self, node: int) -> Optional[int]:
         self.require_resource()
-        pick = self._picked_cluster(node)
+        pick = self._picked_representation(node)
         if pick is not None:
             return int(pick)
         default = self.default_representation(int(node))
-        return None if default is None else int(default["cluster"])
+        return None if default is None else int(default["representation_index"])
 
     def render_items(self) -> List[Dict[str, Any]]:
-        """(node, cluster, geometry, transform) for every node in the draw set.
+        """(node, representation_index, geometry, transform) for every node in the draw set.
 
         Ruling 10.42 moved this off the selection: what is on the frame is its own state,
         so looking at a row cannot empty the viewport and a click below the last row
@@ -1466,28 +1638,37 @@ class HeadlessController(object):
         geometry_module = _optional("geometry")
         items: List[Dict[str, Any]] = []
         for node in self.drawn_nodes():
-            cluster = self.chosen_cluster(int(node))
-            if cluster is None:
+            rep_index = self.chosen_representation(int(node))
+            if rep_index is None:
                 continue
-            geometry = self.resource.geometry(int(cluster))
+            geometry = self.resource.geometry(int(rep_index))
+            # The owner's answer about space is the authority; a geometry that carries the same
+            # word is the fallback for a reader that will not say.  Either way the value is
+            # classified before a transform is chosen: an unrecognised spelling -- including the
+            # retired one and the empty string of a row no node references -- raises rather than
+            # leaving the identity matrix in the item, which is how a local space representation
+            # used to get drawn at the assembly origin and reported as a frame that worked.
+            space = self._representation_space(int(rep_index))
+            if space is None:
+                space = str(getattr(geometry, "space", "") or "")
+            needs_node_transform = _space_needs_node_transform(space)
             transform = np.eye(4, dtype=np.float32)
-            space = str(getattr(geometry, "space", "part"))
             if geometry_module is not None and hasattr(geometry_module, "transform_for"):
                 try:
                     transform = np.asarray(
-                        geometry_module.transform_for(self.resource, int(node), int(cluster)), np.float32
+                        geometry_module.transform_for(self.resource, int(node), int(rep_index)),
+                        np.float32,
                     )
-                    space = self._cluster_space(int(cluster)) or space
                 except Exception as exc:
                     self.last_error = "transform_for: %s" % self._one_line(exc)
-            else:
-                space = self._cluster_space(int(cluster)) or space
-                if space == "part":
-                    transform = np.asarray(self.resource.node_transform(int(node)), dtype=np.float32)
+                    if needs_node_transform:
+                        transform = np.asarray(self.resource.node_transform(int(node)), dtype=np.float32)
+            elif needs_node_transform:
+                transform = np.asarray(self.resource.node_transform(int(node)), dtype=np.float32)
             items.append(
                 {
                     "node": int(node),
-                    "cluster": int(cluster),
+                    "representation_index": int(rep_index),
                     "geometry": geometry,
                     "transform": transform,
                     "space": space,
@@ -1521,9 +1702,9 @@ class HeadlessController(object):
         reported exactly like one whose maps were simply not reachable.  The controller owns
         the live table, so it wraps the resource here instead of asking either sibling to
         change:
-        every other attribute, including ``is_voxel_cluster`` and
-        ``material_ids_of_cluster``, is forwarded untouched, which keeps the per cluster
-        answer dev2 computes correct as well.
+        every other attribute, including the per representation predicates dev2 reads, is
+        forwarded untouched, which keeps the per representation answer dev2 computes correct as
+        well.
         """
         if self.resource is None:
             return None
@@ -1534,14 +1715,14 @@ class HeadlessController(object):
             return self.resource
         return _ChannelSource(self.resource, table)
 
-    def available_channels(self, cluster: Optional[int] = None) -> List[str]:
-        """Channels the asset can feed, optionally filtered to one cluster.
+    def available_channels(self, representation_index: Optional[int] = None) -> List[str]:
+        """Channels the asset can feed, optionally filtered to one representation.
 
-        dev2's ``available_channels(resource, cluster=None)`` is the authority, so a
-        missing tangent stream is reported rather than drawn as a silent black.  The
-        internal fallback only answers the asset wide question: when dev2 is absent
-        and a cluster filter was asked for, ``last_error`` says the filter was
-        dropped instead of guessing which attributes one cluster carries.
+        dev2's ``available_channels(resource, representation_index=None)`` is the authority, so
+        a missing tangent stream is reported rather than drawn as a silent black.  The internal
+        fallback only answers the asset wide question: when dev2 is absent and a representation
+        filter was asked for, ``last_error`` says the filter was dropped instead of guessing
+        which attributes one representation carries.
         """
         if self.resource is None:
             return list(protocol.CHANNELS)
@@ -1549,24 +1730,24 @@ class HeadlessController(object):
         if module is not None:
             source = self.channel_source()
             try:
-                if cluster is None:
+                if representation_index is None:
                     names = module.available_channels(source)
                 else:
-                    names = module.available_channels(source, int(cluster))
+                    names = module.available_channels(source, int(representation_index))
             except TypeError as exc:
                 self.last_error = "available_channels: %s" % self._one_line(exc)
-                if cluster is None:
+                if representation_index is None:
                     try:
                         names = module.available_channels(source)
                     except Exception as retry:
                         self.last_error = "available_channels: %s" % self._one_line(retry)
                         names = []
                 else:
-                    # The second argument is dev2's per cluster door (section 9.2: a voxel cluster
-                    # always exposes ``vertex_color``, a mesh one only under the header flag). A
-                    # module that refuses it cannot say what *this* cluster feeds, so the question
-                    # falls to the narrowed answer below rather than being answered with the asset
-                    # wide list the one argument form reports.
+                    # The second argument is dev2's per representation door (section 9.2: a voxel
+                    # representation always exposes ``vertex_color``, a mesh one only under the
+                    # header flag). A module that refuses it cannot say what *this* row feeds, so
+                    # the question falls to the narrowed answer below rather than being answered
+                    # with the asset wide list the one argument form reports.
                     names = []
             except Exception as exc:
                 self.last_error = "available_channels: %s" % self._one_line(exc)
@@ -1574,14 +1755,17 @@ class HeadlessController(object):
             names = [str(name) for name in names]
             if names:
                 return names
-        if cluster is not None:
-            # The per cluster answer belongs to dev2 (section 9.2: a voxel cluster always
-            # exposes ``vertex_color``, a mesh one only when the header flag is set). The
-            # header flags this fallback reads describe the container, not one cluster, so a
-            # cluster filtered question built from them would answer "the asset can feed it"
-            # where the caller asked "this cluster can feed it". Only what every representation
-            # can answer is claimed, and the dropped filter is recorded rather than hidden.
-            self.last_error = "available_channels: the cluster %d filter needs atreeviewer.render.channels" % int(cluster)
+        if representation_index is not None:
+            # The per representation answer belongs to dev2 (section 9.2: a voxel representation
+            # always exposes ``vertex_color``, a mesh one only when the header flag is set). The
+            # header flags this fallback reads describe the container, not one row, so a filter
+            # built from them would answer "the asset can feed it" where the caller asked "this
+            # representation can feed it". Only what every representation can answer is claimed,
+            # and the dropped filter is recorded rather than hidden.
+            self.last_error = (
+                "available_channels: the representation %d filter needs atreeviewer.render.channels"
+                % int(representation_index)
+            )
             names = list(protocol.UNCONDITIONAL_CHANNELS)
             names.extend(self._material_channels())
             return [name for name in protocol.CHANNELS if name in names]
@@ -3330,8 +3514,8 @@ class HeadlessController(object):
                                        self._voxel_granularity)
                 except Exception as exc:
                     raise CommandError(
-                        "geometry upload failed for cluster %d: %s: %s"
-                        % (int(item["cluster"]), type(exc).__name__, self._one_line(exc))
+                        "geometry upload failed for representation %d: %s: %s"
+                        % (int(item["representation_index"]), type(exc).__name__, self._one_line(exc))
                     )
                 vertex_bytes += int(getattr(gpu, "vertex_count", 0)) * vertex_stride
                 index_bytes += int(getattr(gpu, "index_count", 0)) * index_stride
@@ -3341,14 +3525,18 @@ class HeadlessController(object):
                 # includes the compute backend's voxel record buffer -- the same payload the
                 # box expansion repeats over eight corners. Vertex times stride cannot see it,
                 # so the difference is reported as its own number rather than dropped: a voxel
-                # cluster measured 154176 bytes this way against the 166848 the device held.
+                # representation measured 154176 bytes this way against the 166848 the device held.
                 entry_bytes = int(getattr(gpu, "byte_size", 0) or 0)
                 device_bytes += entry_bytes
                 record_bytes += max(0, entry_bytes - int(getattr(gpu, "vertex_count", 0)) * vertex_stride
                                     - int(getattr(gpu, "index_count", 0)) * index_stride)
                 notes.extend(str(note) for note in _as_list(getattr(gpu, "notes", [])))
             if geometry_module is not None and hasattr(geometry_module, "RenderItem"):
-                prepared.append(geometry_module.RenderItem(geo=gpu, node=int(item["node"]), cluster=int(item["cluster"])))
+                # Positional on purpose: NAMING 3.5 freezes the field order of dev7's RenderItem as
+                # (geo, node, representation_index), so the call states the contract it relies on
+                # without claiming a field spelling dev7 renames in its own layer.  Reordering that
+                # dataclass is a contract change, not a private edit.
+                prepared.append(geometry_module.RenderItem(gpu, int(item["node"]), int(item["representation_index"])))
             else:
                 prepared.append(gpu)
         self._uploaded = {
@@ -3408,7 +3596,7 @@ class HeadlessController(object):
                 set_materials(rows)
             except Exception as exc:
                 raise CommandError(
-                    "the renderer refused the material table (%s: %s); every cluster would draw with "
+                    "the renderer refused the material table (%s: %s); every representation would draw with "
                     "material_index -1, so this frame is not reported"
                     % (type(exc).__name__, self._one_line(exc))
                 )
@@ -3685,17 +3873,19 @@ class HeadlessController(object):
         resource = self.require_resource()
         return self._node_summary(self._check_node(resource, node))
 
-    def cluster_summary(self, cluster: int) -> Dict[str, Any]:
-        """dev1's per cluster summary for the cluster a node draws (10.2)."""
+    def representation_summary(self, index: int) -> Dict[str, Any]:
+        """dev1's per representation summary for the row a node draws (10.2, NAMING A73)."""
         resource = self.require_resource()
-        index = int(cluster)
+        rep = int(index)
         try:
-            total = len(resource.clusters)
+            total = int(resource.representation_count())
         except Exception:
             total = 0
-        if index < 0 or (total and index >= total):
-            raise CommandError("no cluster %d in this asset (%d clusters)" % (index, total))
-        return self._cluster_summary(index)
+        if rep < 0 or (total and rep >= total):
+            raise CommandError(
+                "no representation %d in this asset (%d representations)" % (rep, total)
+            )
+        return self._representation_summary(rep)
 
     def describe(self, node: Optional[int] = None, ref: Any = None) -> Dict[str, Any]:
         """Asset detail for the UI inspector and the CLI, JSON safe and ASCII.
@@ -3704,9 +3894,12 @@ class HeadlessController(object):
         line applied to this verb): ``describe <node> <representation>`` answers for the
         representation it was handed without recording it as the node's pick, without adding
         the node to the selection and without a notification.  The reply keeps both answers in
-        view -- ``cluster`` is what this call describes, ``published_cluster`` is what the
-        session will draw -- and ``requested`` says which of the two the caller asked for, so
-        a read that named another level cannot be mistaken for a pick that made it current.
+        view -- ``representation`` is what this call describes, ``published_representation`` is
+        what the session will draw -- and ``requested`` says which of the two the caller asked
+        for, so a read that named another level cannot be mistaken for a pick that made it
+        current.  Both carry a row number of the representation table, the same value
+        ``representations`` calls ``representation_index`` in its rows (NAMING B16/Q7: the short
+        key here matches the sibling ``node`` key, which is a bare index too).
         """
         resource = self.require_resource()
         if node is None:
@@ -3724,19 +3917,21 @@ class HeadlessController(object):
             }
         index = self._check_node(resource, node)
         row = self.node_row(index)
-        published = self.chosen_cluster(index)
+        published = self.chosen_representation(index)
         requested = None
         if ref is not None:
-            requested = int(self._match_representation(index, ref)["cluster"])
-        cluster = published if requested is None else requested
+            requested = int(self._match_representation(index, ref)["representation_index"])
+        representation = published if requested is None else requested
         data: Dict[str, Any] = {
             "target": "node",
             "node": index,
             "node_summary": self._node_summary(index, row),
-            "cluster": cluster,
-            "published_cluster": published,
+            "representation": representation,
+            "published_representation": published,
             "requested": requested,
-            "cluster_summary": None if cluster is None else self._cluster_summary(cluster),
+            "representation_summary": (
+                None if representation is None else self._representation_summary(representation)
+            ),
             "state": self.state(),
             "metrics": self.metrics(),
         }
@@ -3760,22 +3955,35 @@ class HeadlessController(object):
         ]
         return out
 
-    def _cluster_summary(self, cluster: int) -> Dict[str, Any]:
+    def _representation_summary(self, index: int) -> Dict[str, Any]:
+        """One representation row, rebuilt from the names dev1 publishes (NAMING A74, B17).
+
+        The row's own record answers the counts; the two ``owner_`` keys come from the node
+        table, because that is the only place v4 states who references a representation.  The
+        retired instance-table column is not consulted anywhere, and no fallback reads it: an
+        asset whose reader still answers ownership from an instance column is a v3 reader, and
+        this build refuses those files before a row is ever reached.
+        """
         resource = self.require_resource()
-        own = getattr(resource, "cluster_summary", None)
+        own = getattr(resource, "representation_summary", None)
         if callable(own):
             try:
-                value = own(int(cluster))
+                value = own(int(index))
                 if isinstance(value, dict):
                     return {str(key): _json_safe(item) for key, item in value.items()}
             except Exception as exc:
-                self.last_error = "cluster_summary: %s" % self._one_line(exc)
-        index = int(cluster)
-        rec = resource.clusters[index]
+                self.last_error = "representation_summary: %s" % self._one_line(exc)
+        index = int(index)
+        try:
+            rec = resource.representation(index)
+        except Exception as exc:
+            raise CommandError(
+                "no representation %d in this asset: %s" % (index, self._one_line(exc))
+            )
         out: Dict[str, Any] = {
-            "cluster": index,
-            "kind": "voxel" if resource.is_voxel_cluster(index) else "mesh",
-            "space": self._cluster_space(index),
+            "representation": index,
+            "kind": "voxel" if resource.is_voxel_representation(index) else "mesh",
+            "space": self._representation_space(index),
             "lod_error": float(rec["lod_error"]),
             "num_verts": int(rec["num_verts"]),
             "num_tris": int(rec["num_tris"]),
@@ -3788,11 +3996,20 @@ class HeadlessController(object):
             "materials": [],
             "decoded": index in getattr(resource, "_geometry_cache", {}),
         }
+        for key, getter in (
+            ("owner_node", lambda: resource.representation_owner_node(index)),
+            ("owner_instance", lambda: resource.representation_owner_instance(index)),
+        ):
+            try:
+                value = getter()
+            except Exception:
+                continue
+            out[key] = None if value is None else int(value)
         try:
-            ids = resource.material_ids_of_cluster(index)
+            ids = resource.material_ids_of_representation(index)
             out["materials"] = sorted({int(value) for value in np.asarray(ids).reshape(-1).tolist()})
         except Exception as exc:
-            self.last_error = "material_ids_of_cluster: %s" % self._one_line(exc)
+            self.last_error = "material_ids_of_representation: %s" % self._one_line(exc)
         try:
             info = resource.decode_info(index)
             out["uv_scale"] = [float(v) for v in np.asarray(info["uv_scale"]).reshape(-1)[:2]]
@@ -4307,7 +4524,8 @@ def _json_safe(value: Any) -> Any:
 
     No byte source in this wave reaches the ``bytes`` branch: asset text that could carry one
     is refused or normalized by dev1's reader before the controller sees it (see
-    ``_fallback._material_name`` and ``_decode_cstring``).  The wave therefore pins the shape
+    ``_fallback._material_name`` and ``core.container.split_material_names``, the two doors that
+    turn stored bytes into the material name list).  The wave therefore pins the shape
     and the order in ``tests/test_static_rules.py`` and changes no behaviour here.
     """
     if isinstance(value, dict):
