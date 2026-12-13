@@ -13,9 +13,17 @@ from, and kept in sync with, the builder sources:
     ARP/Source/AssemblyTree/Builder/Representation.cpp
     ARP/Source/AssemblyTree/Builder/Encode/AssemblyTreeEncode.cpp
     ARP/Source/AssemblyTree/Utils/SGGX.h
+    ARP/Source/Samples/AssemblyTreeBaker/UnitTest/UnitTests.cpp
 
-The line numbers cited below are against that tree as it stood when the version 4
-sample assets were baked (2026-12-13). Everything is little endian with no
+The bare file names below are relative to `ARP/Source/AssemblyTree/Builder`, the
+unit tests excepted, and the line numbers are against the builder *working tree*
+as it stood on 2026-12-13. That distinction is not pedantry: `FormatVersion = 4`
+lives at `AssemblyTreeDefinitions.h:78` of that uncommitted working copy and in no
+commit, so the shipped version 4 assets were baked by a tree that git cannot name.
+A claim about an earlier revision is written with the commit in front of the file
+(`c213d3b9:AssemblyTreeResources.h:54`), and section 2.1 explains why a byte layout
+may predate the version number that first shipped it. Everything is little endian
+with no
 implicit padding. The builder pins each structure size with `static_assert`, and
 `container.py` pins the same sizes with module level asserts, so a silent layout
 change fails loudly at import time.
@@ -25,7 +33,11 @@ Two conventions hold for the whole document.
 *Version.* The bytes described here are container version 2 with format version 4
 (`AssemblyTreeDefinitions.h:78`). Format version 3 is retired: the viewer reads
 nothing else, carries no v3 decoder, and no compatibility switch exists. Where an
-older claim was v3 only, section 9 says so.
+older claim was v3 only, section 9 says so. The header's *shape* is older than the
+version number that first shipped it: the 168 byte header arrives at builder commit
+`b5a40087`, which still wrote format 3, and only the span order and the 52 byte
+instance belong to the bump itself (section 2.1). Statements in this document
+therefore attribute a byte layout to a builder revision, never to a format number.
 
 *Names.* A node's drawable content is a **representation**: either one mesh
 representation or one voxel LOD representation. That is the viewer's word, and it
@@ -93,22 +105,61 @@ viewer verifies it before touching the payload. Measured on all four shipped
 assets: 88,156,944 / 85,016,768 / 15,121,656 / 10,138,608 bytes, each equal to
 its array table.
 
-### 2.1 What the header no longer carries
+### 2.1 What the header no longer carries, and when it stopped carrying it
 
-Three things are gone, and each of them was a header field in version 3:
+The header shrink and the format bump are **two different builder revisions**, so
+this document attributes them separately rather than calling all of it "what
+version 4 did". Measured against the builder repository:
 
-* `builder_version` (v3: `char[64]` at offset 32). Nothing in the current sources
-  writes or reads a build string. The v4 header puts `num_rays` at 32, so reading
-  a v3 asset with a v4 header decodes the ASCII `"ARP "` there and reports
-  `num_rays = 542134849`; that is why the version gate has to be the second thing
-  the reader looks at, not the last.
-* `max_cluster_bricks` (v3: offset 116). It was a builder budget, never a format
-  limit; nothing in the builder references it any more. The v4 header puts
-  `num_materials` at 116.
-* the 4 byte tail pad (v3: offset 236). `counts` now ends the struct at 168.
+| Builder revision | `format_version` written | header | `PackedInstance` | node voxel span |
+| --- | --- | --- | --- | --- |
+| `c213d3b9` ("ARP Update 2026.6.5", the archived `2026.6.5/` assets) | 3 | 240 | 56, with `partIndex` | coarse to fine |
+| `b5a40087` ("ARP Update 2026.6.6") | **still 3** | **168** | 56, with `partIndex` | coarse to fine |
+| working tree, which baked the four shipped assets | **4** | 168 | **52**, no `partIndex` | **fine to coarse** |
 
-Offset 16 (`payload_size`) and offset 24 (`voxel_materials_mask`) did not move,
-so the first 32 bytes of a v3 and a v4 file are laid out identically.
+The evidence, file plus line plus the pinning text:
+
+* `b5a40087:AssemblyTreeDefinitions.h:78` reads `constexpr uint32_t FormatVersion =
+  3;`, and the same commit's `AssemblyTreeResources.cpp:107` reads
+  `static_assert(sizeof(FileHeader) == 168, "FileHeader layout changed.");` -- a
+  168 byte header that writes format 3.
+* The same commit still has `uint32_t partIndex;` at
+  `b5a40087:AssemblyTreeResources.h:34` and
+  `static_assert(sizeof(PackedInstance) == 56, "PackedInstance layout changed.");`
+  at `:38`; the working tree has neither, and pins 52 at `:37`.
+* `b5a40087:AssemblyTreeResources.h:65` still documents the span "ordered coarse to
+  fine"; the working tree's `:65` says "ordered fine to coarse: LOD0 is the
+  finest". So the reversal is the last of the three changes, and it is the one that
+  belongs to format 4.
+
+Three fields therefore disappear at `b5a40087`, not at the version bump, and each
+was a header field of the archived assets:
+
+* `builder_version` (`char[64]` at offset 32, reading `ARP AssemblyTree Builder
+  2.0.0`). Nothing in the current sources writes or reads a build string, and the
+  header puts `num_rays` at 32, so reading an archived asset with the current
+  header decodes the ASCII `"ARP "` there and reports `num_rays = 542134849`; that
+  is why the version gate has to be the second thing the reader looks at, not the
+  last.
+* `max_cluster_bricks` (offset 116, holding 128 in all four archived assets). It was
+  a builder budget, never a format limit; nothing in the builder references it any
+  more, and the header puts `num_materials` at 116.
+* the 4 byte tail pad at 236 (zero in the archived assets, and the reason their
+  struct reached 240). `counts` now ends the struct at 168.
+
+Offset 16 (`payload_size`) and offset 24 (`voxel_materials_mask`) did not move
+across any of the three revisions, so the first 32 bytes are laid out identically
+whatever the header's total length turns out to be.
+
+**The consequence for a reader, and for anything that prints a rejection.** Header
+length is not a version discriminator, and 240 is not a property of format 3 -- it
+is a property of the `c213d3b9` asset generation. A format-3 file with a 168 byte
+header exists for anybody who baked with the 2026.6.6 builder, and it is rejected
+correctly, because `format_version` sits at offset 8 in every one of these layouts
+and the gate is `container_version` 2 plus `format_version` 4 (section 7). Error
+text, fixtures and tests must therefore name the version they refuse, never the
+header length they happen to have seen: "uses format version 3" is a claim about the
+file, "expected a 240 byte header" is a claim about one asset generation.
 
 ### 2.2 Header fields the viewer must not over-read
 
@@ -172,6 +223,37 @@ voxel attributes in representation order. Measured on the shipped assets: a node
 every one of them (1181 / 787 / 618 / 146 ranges), and no row index exceeds
 `counts[clusters]`.
 
+### 3.1 Viewer names, disk names
+
+The viewer is renaming `part` and `cluster` away (decision recorded in
+`docs/CONTRACT.md` 10.87, spellings owned by `docs/NAMING.md`), and the rename reaches
+`ARRAY_NAMES` and the dtype field names. **No byte moves.** The payload is located by
+position: `array_views` walks the twelve arrays in header order and multiplies
+`counts[i]` by the pinned element size, so a viewer-side identifier cannot change what
+a file contains (`atreeviewer/core/container.py:47-60` for the names, `:134` and the
+element-size asserts for the positions). This document keeps the builder's words
+wherever it is quoting a byte, and this table is the bridge.
+
+| Byte it describes | Builder's name (authoritative for the bytes) | Viewer name after the rename | NAMING.md row |
+| --- | --- | --- | --- |
+| array 4, the row per representation | `clusters`, `PackedCluster` | `representations`, `REPRESENTATION_DTYPE` | A01, A03 |
+| array 3, the index stream a node's span reads | `voxelClusterIndices` / `voxel_cluster_indices` | `voxel_representation_indices` | A02 |
+| `PackedNode.meshClusterIndex`, node offset 64 | `mesh_cluster_index` | `mesh_representation_index` | A122 |
+| the flag bit that separates a mesh row from a voxel row, row offset 0 | `ClusterFlagVoxel` | `REPRESENTATION_FLAG_VOXEL` | A04 |
+| a node's span pair, row offsets 68 and 72 | `voxelIndexOffset`, `voxelIndexCount` | unchanged in NAMING.md so far | -- |
+| the reader's own accessor for the span | `AtreeResource.voxel_cluster_indices` | `voxel_representation_indices` | A44, A85 |
+
+Two notes for whoever lands the rename:
+
+* `container.py:633`'s dtype field `mesh_cluster_index` needs the row that A122 writes
+  for `synth_atree.NODE_DTYPE`, because the reader's dtype table and the fixture's are
+  two separate string literals that have to agree; NAMING.md currently names only the
+  fixture side.
+* Where this document quotes a builder identifier -- `PackedCluster`, `voxelLOD`,
+  `voxelIndexCount`, `AssemblyTreeResources.h:65` -- it is quoting a file that is not
+  being renamed. Those stay. Sections 2, 3, 4 and 5 are byte descriptions, and their
+  field names are the disk names; the viewer-facing vocabulary starts at section 6.
+
 ## 4. Structures
 
 ### PackedInstance (52 bytes)
@@ -218,14 +300,16 @@ violation).
 
 `AssemblyTreeResources.h:52-67`, pinned by
 `static_assert(sizeof(PackedNode) == 76)`. The size and every field offset are
-unchanged from version 3; what changed is the storage order the `:68`/`:72` pair
-describes and the builder's name for `:44`.
+unchanged since `c213d3b9`; what changed is what three of those offsets are
+promised to hold -- the span order at `:68`/`:72`, the union that `:0`/`:12`/`:24`
+describe, and the count of levels an internal node is expected to carry -- plus the
+builder's name for `:44`.
 
 | Offset | Type | Field | Meaning |
 | --- | --- | --- | --- |
-| 0 | f32[3] | `bounds_min` | subtree box, assembly space |
-| 12 | f32[3] | `bounds_max` | subtree box, assembly space |
-| 24 | f32[4] | `lod_sphere` | LOD sphere center xyz, radius w; contains the children's LOD spheres (`:56`) |
+| 0 | f32[3] | `bounds_min` | subtree box, assembly space: the union of the children's boxes **and of every representation this node carries** (`:49-51`, `:54`) |
+| 12 | f32[3] | `bounds_max` | same union (`:49-51`, `:55`) |
+| 24 | f32[4] | `lod_sphere` | LOD sphere center xyz, radius w; the same union rule, so it contains the children's spheres and the node's own levels (`:56`; the builder's field name is `boundingSphere`, it was `boundingLOD` at `c213d3b9:56`) |
 | 40 | f32 | `lod_error` | error of the node's **coarsest** representation (`:57`) |
 | 44 | f32 | `parent_lod_error` | **finest** error of the parent's representations, `1e10` at the root (`:58`, `AssemblyTreeDefinitions.h:72`) |
 | 48 | u32 | `mip_level` | 0 at a leaf, `1 + max(children)` above (`:59`) |
@@ -241,7 +325,9 @@ contiguous range `[node, node + size)` and every child index is larger than its
 parent's index (`Encode/AssemblyTreeEncode.cpp:358-407`). Measured on all four
 assets: no child index precedes its parent, and `mip_level` obeys the leaf rule
 without exception. A single-instance assembly has no internal nodes at all: its
-leaf is the root (`AssemblyTreeResources.h:46`, `UnitTest/UnitTests.cpp:766-770`).
+leaf is the root (`AssemblyTreeResources.h:46`, and the unit test that pins it,
+`ARP/Source/Samples/AssemblyTreeBaker/UnitTest/UnitTests.cpp:766-770`, "The root of a
+single instance assembly is a leaf.").
 
 What moved since version 3, in the builder's own words:
 
@@ -264,6 +350,36 @@ What moved since version 3, in the builder's own words:
   (`Encode/AssemblyTreeEncode.cpp:383`, `:397`, `:325-333`) -- and only the
   comment's noun changed, "coarsest voxel level" (`:57` at `b5a40087`) to
   "coarsest representation" (`:57`).
+* `:0`/`:12`/`:24` describe a **wider union**. The v4 struct comment states it in one
+  sentence -- "A node's box and LOD sphere are the union of its children's and of
+  every representation the node carries itself" (`AssemblyTreeResources.h:48-50`) --
+  where `c213d3b9:AssemblyTreeResources.h:54` had "the union of the children's boxes, or the box of a leaf
+  instance's points" and no union sentence at all above it. The consequence is not
+  cosmetic: an assertion of the form "a leaf's box equals the transformed point box
+  of its instance", or "the root sphere is derived from its children only", is a
+  different invariant now, and a viewer that culls against a box it fitted itself can
+  be too tight without ever raising. Section 8.5 and `docs/CONTRACT.md` 10.89 carry
+  the reader-side rule.
+* An internal node is now expected to carry **one** voxel level, the root included.
+  `AssemblyTreeResources.h:44-45` says "An internal node names two children and its
+  own voxel level", where `c213d3b9:46-48` said "its own voxel levels: one, or for
+  the root its proxy plus the extra levels above it. A single-child node only exists
+  above a lone instance that has extra root levels." Measured, both halves are real:
+  the v4 internal spans are `{1: 1180}`, `{1: 786}`, `{1: 617}`, `{1: 145}`, while the
+  archived assets' internal spans were `{1: 1179, 3: 1}`, `{1: 785, 3: 1}`,
+  `{1: 616, 3: 1}`, `{1: 144, 3: 1}` -- in v3 the root carried three levels, and asset
+  D's v3 root ladder is `(0.141160, 0.106056, 0.079681)` on node 0, which has children
+  1 and 248 and no mesh. This is a **shape of the shipped data, not an invariant**: a
+  multi-level internal node is something a real generation of the builder produced, so
+  a reader must not special-case "internal means one level" or "only the root can have
+  several". Section 8.1 and `docs/CONTRACT.md` 10.89 say what the viewer does instead.
+* Because of the line above, `child.parent_lod_error == parent.lod_error` happens to
+  hold on every link of all four v4 assets (2360 / 1572 / 1234 / 290), and fails on
+  exactly two links per archived asset -- the two children of their 3-level root. The
+  equality is a consequence of internal nodes carrying one level, not a definition:
+  the builder still computes the first with `getMaxError` and the second with
+  `getMinError`. Dropping `:44` and reading the parent's `:40` instead is a latent bug
+  the moment an internal node carries a ladder again.
 
 ### PackedCluster (64 bytes) -- one row per representation
 
@@ -435,13 +551,17 @@ the material editor instead.
 
 ### 5.0 Which voxel color channel carries what
 
-Version 4 added one sentence to the voxel stream's documentation, and it changes
-what a reader may assume about a byte it used to ignore. `AssemblyTreeResources.h`
-describes the voxel record as "RGBA8 color (A is the NDF anisotropy, B the
-coverage when opacity is on)" (`:218-221`), and `AssemblyTreeDefinitions.h:27-29`
-says the alpha channel "carries the NDF anisotropy (or the coverage when opacity
-voxels are enabled)". The two statements do not agree: one puts the coverage in
-`b`, the other in `a`.
+Two builder comments disagree about one byte, and neither of them is new in
+version 4 -- so this is an upstream question that predates the format bump, not a
+v4 change a reader has to catch up with. `AssemblyTreeResources.h` describes the
+voxel record as "RGBA8 color (A is the NDF anisotropy, B the coverage when opacity
+is on)" (`:218-221`), and `AssemblyTreeDefinitions.h:27-29` says the alpha channel
+"carries the NDF anisotropy (or the coverage when opacity voxels are enabled)".
+One puts the coverage in `b`, the other in `a`. Both sentences are verbatim in
+`AssemblyTreeResources.h:221` and `AssemblyTreeDefinitions.h:47-49` at
+`c213d3b9` -- the revision that baked the archived `2026.6.5` assets -- so a v3
+reader faced exactly the same contradiction, and the archived assets' bytes carry
+it too.
 
 What the sources actually do is narrower than both. The builder writes the color
 channel from the interpolated mesh color (`Encode/AssemblyTreeEncode.cpp:760-763`)
@@ -648,6 +768,16 @@ caller. Both names carry retired vocabulary; the rule they implement does not
 depend on it. Node bounds, LOD spheres and `mesh_bounds_*` in the header are all
 assembly space.
 
+The two string values are frozen by `docs/CONTRACT.md` 10.86: the part-space answer
+becomes `"local"`, assembly space stays `"assembly"`, and an unrecognised value is a
+loud failure rather than a silent fallback to the identity transform. **waiting on
+code** -- `atreeviewer/core/model.py:25` still defines `SPACE_PART = "part"`,
+`pack_draw_params` still defaults to `space: str = "part"`
+(`atreeviewer/render/geometry.py:829`), and `:885` still packs lane 21 as
+`1 if str(space) == "assembly" else 0`, which turns a typo into "part space" without
+saying so. The rename and that refusal ship in the same commit, and the WGSL lane keeps
+its 0/1 meaning: the words are viewer-side, the byte is not.
+
 The mesh representation is shared by every leaf that places its source mesh, so
 several leaf nodes reference one row. `instance_of_cluster` and
 `part_of_mesh_cluster` reported the lowest numbered owning leaf, purely so the
@@ -665,6 +795,24 @@ them are measurable on the shipped assets:
 * the grouping of leaves that share a mesh row and a voxel range, which is what
   the retired `part_of_mesh_cluster` was really reporting.
 
+**The one route that is closed.** Ownership is read from the node table and from
+nothing else (`docs/CONTRACT.md` 10.85). A span's length, its position in
+`voxel_cluster_indices`, and the order of the rows are not evidence of an owner. On
+today's data they look like evidence and are not: every leaf span is a contiguous
+ascending run (asset A has 1181 multi-level spans but only 7 distinct index tuples,
+`(52..61)` repeated 260 times being one of them), and the builder's own fill rule
+promises only "voxel cluster indices in node order"
+(`AssemblyTreeResources.h:164`). A reader that groups by contiguity is
+therefore correct on all four shipped assets and unrecoverable when the builder
+orders a span any other way -- and a row can legitimately be referenced by a leaf
+and by an internal node's neighbours in the same file, which no run length can see.
+
+The same rule reads back through the instances: each of the 1181 instances of A is
+named by exactly one leaf, none is unreferenced and none twice, and the number of
+distinct mesh rows equals the part count (7 for A and B, 3 for C and D) -- so "which
+mesh does this instance place" is answerable, but only by way of the leaf node.
+Nothing in the file answers it from the instance record alone.
+
 ## 7. Versions and rejection rules
 
 `container_version` describes the header and the array table, `format_version`
@@ -673,13 +821,29 @@ exactly container version 2 and format version 4 and raises `AtreeFormatError`
 naming both the number it read and the number it wanted, because anything else
 would produce plausible looking garbage.
 
-The order of the gates matters, because the first 32 bytes of a v3 and a v4 file
-are laid out the same (section 2.1): a version 3 asset passes the magic test and
-the container test, so `format_version` at offset 8 is the gate that rejects it.
-Measured on the four files under `assets/yoshino_cherry_01/2026.6.5`: magic
-`ATRE`, `container_version` 2, `format_version` 3 -- the reader must stop there
-and say "format 3" rather than continue into a header whose offset 32 is a build
-string.
+The order of the gates matters, because the first 32 bytes are laid out the same in
+every header the builder has written since container 2 (section 2.1): a version 3
+asset passes the magic test and the container test, so `format_version` at offset 8
+is the gate that rejects it, and nothing else is. Measured on the four files under
+`assets/yoshino_cherry_01/2026.6.5`: magic `ATRE`, `container_version` 2,
+`format_version` 3 -- the reader must stop there and say "format 3" rather than
+continue into a header whose offset 32 is a build string.
+
+Header length must not enter that decision, in either direction. The archived
+assets are 240-byte-header files because they came from `c213d3b9`; a file baked by
+`b5a40087` is a **format 3 file with a 168 byte header** (`AssemblyTreeDefinitions.h:78`
+reading `constexpr uint32_t FormatVersion = 3;` under
+`AssemblyTreeResources.cpp:107` reading
+`static_assert(sizeof(FileHeader) == 168, "FileHeader layout changed.");`), and the
+gate above refuses it with the same words. No such asset is in this repository -- the
+rejection is proven by reading the sources, not by a sample -- so a reader that
+derives the header length from `format_version`, or a message that promises a byte
+count, agrees with the correct reader for the wrong reason and diverges the moment
+such a file appears. This is why the reader consumes exactly `HEADER_SIZE` bytes
+before it looks at a version (`atreeviewer/core/container.py:29`, pinned by the itemsize
+assert at `:97`, checked at `:216-218`, gated at `:290-303`), and why the header
+offsets are asserted against the table rather than derived from a version number
+(`:134`).
 
 Other conditions that are rejected rather than guessed. Each is still reachable on
 a v4 file; the builder's own checks are cited where they exist:
@@ -690,10 +854,29 @@ a v4 file; the builder's own checks are cited where they exist:
   (`ATreeBuilder.cpp:29`), and the decode info only has four slots,
 * `num_materials` larger than the material name blob (`:163`),
 * a payload shorter than `payload_size` (`:359`),
-* payload bytes left after the twelve arrays have been read (`:401`). The builder
-  refuses them; the viewer slices `data[:payload_size]` and never looks past it, so
-  this one is a **waiting on code** item rather than a rule the reader enforces --
-  see the trailing-bytes row of section 9,
+* payload bytes left after the twelve arrays have been read. The builder refuses its
+  own version of this condition (`AssemblyTreeResources.cpp:401`, `"Assembly Tree file
+  '{}' has trailing payload data."`), and `docs/CONTRACT.md` 10.88 makes the reader do
+  the same. **waiting on code** -- the viewer refuses a *short* payload
+  (`atreeviewer/core/container.py:438-442`, `atreeviewer/cli/_fallback.py:733-736`) and
+  then slices the excess away (`container.py:443`, `_fallback.py:738`), so a file with
+  junk after the array table reads clean today. One asymmetry has to be stated rather
+  than wished away: `read_container` takes the whole file into memory
+  (`atreeviewer/core/container.py:449-475`), so an uncompressed tail is measurable and
+  refuseable, while a compressed one is not, because `payload_size` is the only size the
+  header carries (`AssemblyTreeResources.cpp:82`) and the decoder hides what it drops --
+  measured on this interpreter, `lz4.frame.decompress(frame + b"JUNKBYTES")` returns the
+  correct 11 bytes without complaint, and so does a frame followed by a second whole
+  frame. A compressed file's tail is therefore *unchecked*, and saying otherwise would
+  promise a guarantee the container cannot give,
+* a `flags` bit other than bit 0. `AssemblyTreeResources.cpp:31` defines exactly one
+  bit, `kFlagCompressed = 1`, and the writer only ever sets it (`:219`, read back at
+  `:345`), so a second bit is a file the builder cannot have made. Ruled by 10.88, and
+  already enforced: `if self.flags & ~FLAG_KNOWN_BITS` at `atreeviewer/core/container.py:331-334`
+  with `FLAG_KNOWN_BITS = FLAG_COMPRESSED` at `:34`, mirrored at
+  `atreeviewer/cli/_fallback.py:662-665`. The shipped assets exercise neither answer:
+  `flags` is `1` in all eight files, the four version 4 ones and the four archived
+  version 3 ones, so this rule needs a fixture and not an asset.
 * an LZ4 stream that fails to decode,
 * a `payload_size` that disagrees with the array table (`:333-339`),
 * a brick mask whose popcount disagrees with `num_voxels`,
@@ -705,7 +888,26 @@ a v4 file; the builder's own checks are cited where they exist:
   and a reader must not silently sign extend (`:470-478`),
 * material ranges that do not tile the representation's elements, and a material
   index at or above `MaxMaterials` 64 (`AssemblyTreeDefinitions.h:54-57`,
-  `Encode/AssemblyTreeEncode.cpp:188`),
+  `Encode/AssemblyTreeEncode.cpp:188` -- "material indices at or above it are
+  rejected during input validation"),
+* a node's voxel span whose `lod_error` **decreases** anywhere. Refusing it is
+  `docs/CONTRACT.md` 10.82, and the message carries the node id, the byte offset of
+  the offending entry and both values, on one ASCII line. **A tie is not a
+  violation**: 416 of asset A's 1181 multi-level spans repeat a value (318/787 in B,
+  264/618 in C, 27/146 in D -- e.g. asset D node 4 ends
+  `..., 0.00582, 0.008521, 0.008521`), so a strict-increase gate would reject the
+  shipped assets. Both readers enforce this identically; the mirror may be neither
+  looser nor stricter,
+* what is **not** refused, so that nobody adds it back: a `voxel_materials_mask` bit
+  at or above `num_materials` is not an error (10.88). The mask says which materials
+  own voxels, and a sparse mask costs a reader nothing; the shipped assets carry
+  `0x3` with `num_materials` 2, so the case is unexercised rather than absent. A
+  reader that rejected it would be inventing a density requirement the builder never
+  states. The comment calls it "Materials used by voxel clusters,
+  FResources::VoxelMaterialsMask." (`AssemblyTreeResources.h:193-194`), and the only
+  writer is an unconditional OR over the ranges this node's voxels actually reference
+  (`Encode/AssemblyTreeEncode.cpp:773`: `resources.voxelMaterialsMask |= 1ull <<
+  range.materialIndex;`) - a hole in that set is expressible and unremarkable,
 * `normal_bits` other than the 8 the attribute record stores, because a wider
   octahedral code would be read out of a two byte lane and come back as a
   plausible looking direction,
@@ -799,13 +1001,24 @@ fine-to-coarse order the meshless-leaf answer is `reps[0]`. Section 9 marks thes
 ruling picks the wording.
 
 `AtreeResource.default_representation(node)` is the single answer to "what does
-this node show first", stated in a way that does not depend on which end of an
-array is which: **the mesh for a leaf that owns one, otherwise the level with the
-smallest `lod_error`, and `None` only when the node has no geometry at all**.
-Version 4 makes that concrete rather than defensive: every internal node carries
-exactly one voxel level (measured: 1180 of 1180 in A, 786 of 786 in B, 617 of 617
-in C, 145 of 145 in D), so "coarsest proxy" and "the only proxy" are the same
-answer, and a leaf without a mesh shows LOD0, which is the first stored entry.
+this node show first", and per `docs/CONTRACT.md` 10.79/10.80 it is stated on values
+rather than on slots: **the mesh for a leaf that owns one, otherwise the level with the
+smallest `lod_error` -- ties broken by the smallest LOD index -- and `None` only when
+the node has no geometry at all**. The reader's only entry points for the two ends of a
+ladder are `finest_voxel` and `coarsest_voxel` in `atreeviewer/core/model.py`; a call
+site that indexes the list instead is the bug 10.81 bans.
+
+What version 4 adds is that the two readings agree on the shipped data: every internal
+node carries exactly one voxel level (measured: 1180 of 1180 in A, 786 of 786 in B, 617
+of 617 in C, 145 of 145 in D), so "the coarsest proxy" and "the only proxy" select the
+same row, and a leaf without a mesh shows LOD0. That count is an **observation about
+these four assets, not an invariant of the format**. The archived generation contradicts
+it on purpose: their root carries three levels (`{1: 1179, 3: 1}` for A, and the same one
+3-level root in all four), so a multi-level internal node is a thing a real builder
+release emitted. Section 4's PackedNode bullets and `docs/CONTRACT.md` 10.89 are the
+sentence to keep in mind: code must not special-case the root, must not assume an
+internal node has one level, and must not compute "the coarsest available LOD" by
+looking for a span whose count is greater than one.
 
 The labels a UI shows for the pick list are the `label` field of those records,
 `"node %d voxel LOD %d (%.4f)"`, and the number in it is now the rank from the
@@ -923,6 +1136,45 @@ editor or a preset, is never overwritten. Readers take
 Unchanged by version 4. The shipped assets' names still carry the hint:
 `.../Materials/TwoSided_Material` and `.../Materials/Tileable_Material`.
 
+### 8.5 Boxes and spheres are read, never re-derived
+
+The union rule in section 4 is the one v4 change that fails silently: a box that is
+too tight drops geometry, it does not raise. The builder states the rule at
+`AssemblyTreeResources.h:48-50` ("A node's box and LOD sphere are the union of its
+children's and of every representation the node carries itself"), and the shipped data
+shows the node's own contribution, not just the children's:
+
+| asset | internal nodes with children | box strictly wider than the union of its children's boxes | worst slack | LOD sphere strictly larger than the children require |
+| --- | --- | --- | --- | --- |
+| A | 1,180 | 58 | 0.11404 (node 3) | 335 |
+| C | 617 | 77 | 0.07618 (node 725) | 127 |
+| D | 145 | 10 | 0.00909 (node 77) | 43 |
+
+Every node in those examples carries exactly one voxel level, which is the "own
+representation" the wider box belongs to. What a reader may rely on, and what it may
+not:
+
+* **May**: a child's box is inside its parent's box and a child's LOD sphere inside its
+  parent's LOD sphere. Measured on all three assets above: zero violations over every
+  parent-child link.
+* **May**: `bounds_min`/`bounds_max`/`lod_sphere` are already in assembly space
+  (`:49`), so culling needs no instance matrix. `docs/FORMAT.md` section 6 is the space
+  rule this follows from.
+* **May not**: derive a node's box from its children, by a union or by any other route.
+  The 58 / 77 / 10 nodes above are the counterexample, and a frustum test built from
+  children alone culls their own levels away.
+* **May not**: assume a leaf's box equals the transformed point box of its mesh row. On
+  the shipped assets it happens to -- all 146 leaves of D and the first 400 of C match
+  their instance-transformed mesh point box to within `1e-5`, and none exceeds it --
+  but that equality is what the *v3* comment promised, and the v4 comment replaced it
+  with the union. A test may assert containment, never equality.
+* **May not**: read a sphere out of the header as the tree's sphere. Section 2.2
+  measures the header sphere as smaller than the root's own LOD sphere on every asset.
+
+`docs/CONTRACT.md` 10.89 freezes the viewer-side consequence: the culling and bounds
+readouts consume the stored records, and a projection that wants a tighter box says it
+computed an approximation rather than calling it the node's bounds.
+
 ## 9. Section status against version 4
 
 Legend. **holds** -- the bytes and the builder code still say this, and it was
@@ -930,15 +1182,20 @@ re-checked on the v4 assets or sources in this pass. **corrected** -- the old te
 was v3-specific and is rewritten here. **waiting on code** -- the format is
 settled, the viewer has not caught up, so the sentence describes the target and
 not the current `atreeviewer`. **open** -- needs a decision or upstream
-confirmation.
+confirmation. Two compound tags appear below: **now ruled** means the behavior
+already holds in code and a ruling in `docs/CONTRACT.md` section 10.8x freezes it
+against a future change, and **measured** means the row carries numbers taken in
+this pass rather than a claim about what the sources intend.
 
 | Section | Status | What moved |
 | --- | --- | --- |
 | 1 file layout | corrected | header 240 -> 168; compression and the twelve-array payload hold |
 | 2 header table | corrected | rebuilt at the v4 offsets, cited field by field to `AssemblyTreeResources.cpp:76-108` |
 | 2.1 removed fields | corrected | `builder_version`, `max_cluster_bricks`, tail pad |
+| 2.1 header timeline | corrected | the 168 byte shape is `b5a40087` at format 3, so header length is not a version discriminator; only the span order and the 52 byte instance belong to version 4 |
 | 2.2 over-reading | holds | `num_rays`, `normal_precision` and the two spheres are settings/derived, cited to sources and measured |
 | 3 array table | corrected | instance 56 -> 52, other sizes hold; fill order restated with the fine-to-coarse clause |
+| 3.1 viewer and disk names | holds | the mapping table; no byte moves, and 10.87 fixes the bundling of the rename with the record dtype and the JSON keys |
 | 4 PackedInstance | corrected | `part_index` gone, 52 bytes, `max_scale` formula pinned by measurement |
 | 4 PackedNode | corrected | offsets and sizes hold; only the `:68`/`:72` storage order moved, `:44` is a builder rename |
 | 4 PackedCluster | holds | 64 bytes, flags discriminator, tile identities and the decode-info identity measured |
@@ -951,38 +1208,63 @@ confirmation.
 | 5.2 two meanings | holds | about `color.a`, which did not move; a pointer to 5.0 was added |
 | 5.3 which normal | holds | offset 64 is the same field; every number is a v3 measurement pending a re-run |
 | 6 spaces | corrected | rule holds and is now evidenced; the ownership paragraph rewritten for a file without a part index |
+| 6 ownership | corrected | the node table is the only source of an owner (10.85); span contiguity is measured shape, never a key |
+| 6 draw space values | **waiting on code** | `local`/`assembly` with a loud refusal on anything else, in the same commit as the rename (10.86) |
 | 7 versions | corrected | container 2 plus format 4 only; gate order explained; two v3 sentences dropped, `payload_size`/`uv_bits`/19-bit/empty-mask bullets made explicit |
-| 7 trailing bytes | **waiting on code** | the builder refuses payload past the array table (`AssemblyTreeResources.cpp:401`); both readers slice to `payload_size` and stay silent (`container.py:441`, `cli/_fallback.py:498`) |
+| 7 trailing bytes | **waiting on code** | ruled by `docs/CONTRACT.md` 10.88: the builder refuses payload past the array table (`AssemblyTreeResources.cpp:401`); both readers slice to `payload_size` and stay silent (`container.py:438`/`:443`, `cli/_fallback.py:733`/`:738`), and a compressed tail is not observable (`lz4.frame` drops it silently, measured) |
+| 7 unknown flag bit | holds, now ruled | already refused at `container.py:331-334` and `cli/_fallback.py:662-665`; 10.88 freezes it, so a future bit is a deliberate change in both readers in one commit |
+| 7 sparse material mask | holds, now ruled | not a refusal, by ruling (10.88): `AssemblyTreeResources.h:193-194` plus the writer at `Encode/AssemblyTreeEncode.cpp:773` state a union, not a dense set |
 | 8.1 representation order | corrected, **waiting on code** | fine-to-coarse, non-decreasing with ties, mesh appended last; `model.py` and `resource.py` still sort the other way |
+| 8.1 decreasing ladder | **waiting on code** | 10.82: refuse a decrease, allow ties, name node id + byte offset + both values; neither reader checks a ladder order today, both sort |
 | 8.2 summaries | corrected | `part` is unproducible, the vocabulary in the key list is retired, `elements`/`material_runs` documented at last |
 | 8.3 brick arrays | holds | the tight extent identity is now provable from sources; emptiness and interlock measurements kept |
 | 8.4 double sided | holds | unchanged, names still carry the hint |
+| 8.5 bounds union | holds, measured | boxes and LOD spheres are read, never re-derived; 58/77/10 internal boxes are strictly wider than the union of their children's (10.89) |
+| 8.9 parent error field | holds | offset 44 is the parent's finest error and is never merged with offset 40 (10.89); one level per internal node is an observation about four files |
 
 Tests and fixtures to rebuild around this document, since none of them is a
-`FORMAT.md` claim any more: `tests/fixtures/synth_atree.py` writes v3 bytes;
-`tests/test_core_format.py` asserts 240, 56, format 3 and `part_index` in several
-places; `tests/test_render_voxel.py` and `tests/test_render_channels.py` cite
-sections 5 and 5.1 by number, which is why those numbers did not move.
+`FORMAT.md` claim any more. The two writers are already v4:
+`tests/fixtures/synth_atree.py` sets `HEADER_SIZE = 168` (`:70`) and an instance
+element of 52 in `ELEMENT_SIZES` (`:99`), and a fresh
+`synth_assets.write_default_asset` run writes `format_version` 4 in 6581 bytes that
+the bundled reader loads. What is stale is the *cache* and the assertions: the four
+`cache/selftest/synth/*.atree` files in this worktree still carry `format_version` 3
+and 7776/7292 byte payloads, because `tests/harness.py:179-195` reuses an existing
+file unless `--refresh` is passed, so every suite that loads a synthetic asset through
+a v4-only reader fails on its own fixture; and `tests/test_core_format.py` still
+asserts a 240 byte header at `:395-396`, plus `part_index` reads at `:241`,
+`:294`, `:692`, `:719` and `:1369`. `tests/test_render_voxel.py` and
+`tests/test_render_channels.py` cite sections 5 and 5.1 by number, which is why those
+numbers did not move.
 
 ## Appendix A. Version 3 to version 4 in one table
+
+The left column is the archived `2026.6.5` shape, which is `c213d3b9`; the right column is
+the working tree that baked the shipped v4 assets. The Evidence column names the revision
+each change *lands in*, and several of them are not the version bump: the whole header
+shape arrived at `b5a40087`, which still wrote `FormatVersion = 3`
+(`b5a40087:AssemblyTreeDefinitions.h:78`). So a row that credited "version 4" with the
+shrink would be attributing a 2026.6.6 documentation-and-layout change to a format change
+that happened later, and would hide the fact that a 168 byte header can legitimately carry
+`format_version` 3.
 
 | Item | Version 3 | Version 4 | Evidence |
 | --- | --- | --- | --- |
 | `magic` | `ATRE` | `ATRE` | `AssemblyTreeResources.cpp:23` |
 | `container_version` | 2 | 2 | `:28` |
 | `format_version` | 3 | **4** | `AssemblyTreeDefinitions.h:78` |
-| header length | 240 | **168** | `:108` |
-| `builder_version` | char[64] at 32 | **removed** | absent from the current sources |
-| `max_cluster_bricks` | u32 at 116 | **removed** | absent from the current sources |
-| tail pad | 4 bytes at 236 | **removed** | `counts` ends the struct |
+| header length | 240 | **168** | `c213d3b9:AssemblyTreeResources.cpp:109` pins 240; `b5a40087:...:107` already pins 168, at format 3 |
+| `builder_version` | char[64] at 32 | **removed** | `c213d3b9:AssemblyTreeResources.cpp:78` declares it; the `b5a40087` struct (`:75-106`) does not |
+| `max_cluster_bricks` | u32 at 116 | **removed** | same pair: present at `c213d3b9`, gone at `b5a40087`, which is also where `num_materials` moves to offset 116 |
+| tail pad | 4 bytes at 236 | **removed** | `counts` is the last field at `b5a40087` as well (`AssemblyTreeResources.cpp:106-108`) |
 | instance element | 56 | **52** | `AssemblyTreeResources.h:37` |
 | `PackedInstance.part_index` | u32 at 0 | **removed** | `:32-36`, `Encode/AssemblyTreeEncode.cpp:566-578` |
 | node element | 76 | 76 | `:67` |
 | node `:44` name | `parentLODError` | `parentMinError`; the value and the `1e10` sentinel are unchanged | `:58` versus the same line at `b5a40087`, measured |
-| node voxel range order | coarse to fine | **fine to coarse**, LOD0 finest | `:65`, `ATreeBuilder.h:25`, measured |
+| node voxel range order | coarse to fine | **fine to coarse**, LOD0 finest | the working tree `AssemblyTreeResources.h:65` versus the same line at `b5a40087`, which still ends ordered coarse to fine; `ATreeBuilder.h:25`; 0 decreasing adjacent pairs measured |
 | cluster element | 64 | 64 | `:103` |
 | brick element | 20 | 20 | `:138` |
-| voxel color `b` | plain color | documented as coverage when `voxel_opacity` is 1 | `:218-221`, see section 5.0 |
+| voxel color `b` | comment says coverage | comment says coverage, **text unchanged** | `AssemblyTreeResources.h:218-221`, verbatim at `c213d3b9:...:218-221`; the contradicting `alpha` comment is likewise at `c213d3b9:AssemblyTreeDefinitions.h:47-49`. No revision writes the coverage flag, so this is not a version 4 row at all (section 5.0) |
 | array count and order | 12, table order | unchanged | `:40-55`, `:264-275` |
 
 The four shipped v4 assets, measured through the header and the payload
@@ -1013,13 +1295,27 @@ contract.
    `kind` values `mesh` / `voxel`.
 4. `RepresentationId.rank` / `.level` and the `label` text `"node %d voxel LOD %d
    (%.4f)"`, whose number now counts from the fine end.
-5. `CLUSTER_DTYPE`, `CLUSTER_FLAG_VOXEL`, `ARRAY_NAMES` entries
-   (`clusters`, `voxel_cluster_indices`), `KIND_MESH` / `KIND_VOXEL`, and the
-   `parent_lod_error` field name against the builder's `parentMinError`.
+5. `CLUSTER_DTYPE` and its field names (`mesh_cluster_index` at
+   `atreeviewer/core/container.py:633`, `num_cluster_verts` in the same literal,
+   `voxel_cluster_indices` at `:51`, `clusters` at `:52`), `CLUSTER_FLAG_VOXEL`,
+   `KIND_MESH` / `KIND_VOXEL`, and the `parent_lod_error` field name against the
+   builder's `parentMinError`. `docs/CONTRACT.md` 10.87 rules that the array names,
+   these field names and the JSON keys that publish them move in **one** commit,
+   because a half-done rename is invisible at import; the same ruling keeps the
+   `mesh_cluster` / `part` node keys out of that bundle, so those two rows are this
+   document's to answer and 10.71's archived-key compatibility rule's to time.
 6. The stored-record convention itself: this document keeps calling the on-disk
    rows `PackedCluster` / `PackedInstance` and the source-mesh concept "part",
    because those are the builder's words. If `docs/NAMING.md` wants a different
    phrasing for "the record the builder wrote", this is the paragraph to change.
+7. Text this document does not own but has to stay honest about: the `README.md`
+   requirement matrix row 3.1 ("mesh clusters and voxel clusters, in the stored
+   order") and the `docs/CONTRACT.md` API sketch at 180-183. Both are pinned by
+   `tests/test_static_rules.py`, which compares the published README rows with the
+   map data in `tests/test_cli_end_to_end.py`, so neither sentence can be renamed
+   here -- the row and the map move in dev4's commit, or the rename ships with a
+   red suite. Until it moves, `voxel clusters` in that row means the stored rows
+   this document is describing, not a viewer noun that is being retired.
 
 ## Appendix C. Open questions for the lead
 
@@ -1031,22 +1327,30 @@ contract.
    "unrepresentable until upstream writes it"? The shipped assets all have
    `voxel_opacity` 0, so any of the three is safe today; they differ the moment an
    opacity bake exists.
-2. **Undefined header bits.** The builder writes `flags` as 0 or 1 and defines no
-   other bit. Should the reader reject a non-zero `flags & ~1`, and the same
-   question for `voxel_materials_mask` bits at or above `num_materials`? Neither
-   is in the current rule list, and the shipped assets exercise neither.
-3. **Trailing file bytes.** `Resources::deserialize` checks that the counts
-   consume the payload (`AssemblyTreeResources.cpp:401`) but never checks the file
-   length past it, so a file with junk after the payload is legal to the builder.
-   Should the viewer refuse it? This is a core/fallback parity question as much as
-   a format one.
-4. **Strictness of the LOD order.** The file promises non-decreasing `lod_error`
-   across a node's range, and 416 of asset A's 1181 multi-level nodes contain an
-   equal pair. Should the reader *reject* a decreasing step, or accept any order
-   and keep `representations()` in stored order without a claim about it? Rejecting
-   is the stronger contract and would make the tie-tolerant sort in
-   `model.py` verifiable; accepting is what the builder's comment literally
-   guarantees.
+2. **Undefined header bits.** Decided by `docs/CONTRACT.md` 10.88, in both
+   directions: a `flags` bit outside `FLAG_KNOWN_BITS` stays refused (the readers
+   already do it, at `atreeviewer/core/container.py:331-334` and
+   `atreeviewer/cli/_fallback.py:662-665`), and a `voxel_materials_mask` bit at or
+   above `num_materials` is **not** refused, because the header field is documented
+   as a union over the material ranges that exist (`AssemblyTreeResources.h:193-194`)
+   and the only writer is an unconditional `|=` over those ranges
+   (`Encode/AssemblyTreeEncode.cpp:773`). The shipped assets have `flags` 1 and mask
+   `0x3` with `num_materials` 2 in all eight files, so both halves need a fixture,
+   not an asset.
+3. **Trailing file bytes.** Decided by 10.88: refused, on both sides, with a
+   message naming both sizes, and with the honest limit written down -- a compressed
+   tail is not observable through `lz4.frame`, which silently drops trailing junk and
+   trailing whole frames (measured), and the header records no compressed length. So
+   the guarantee is over every uncompressed file and every compressed file whose
+   decoded length overshoots the promise, and section 7 says so rather than claiming
+   more.
+4. **Strictness of the LOD order.** Decided by 10.82: a decreasing step inside a
+   node's span is refused, a tie is not (416 equal adjacent pairs in asset A alone,
+   so a strict-increase gate rejects every shipped file), and the refusal names the
+   node id, the byte offset of the offending span entry and both values. The sort in
+   `model.py` and `cli/_fallback.py` is what 10.79 removes, and it is removed in the
+   same commit as the check, because a sorted reader cannot report a disorder it
+   repaired.
 5. **`decode_info_index` identity.** Measured to be the row index in all four
    assets and unconditional in the writer. Should the reader rely on it (and then
    reject anything else) or keep following the field? The recommendation in
@@ -1057,3 +1361,11 @@ contract.
    to cite only structure names plus assert texts and drop line numbers, at the
    cost of the "which branch decides this" traceability that rulings 10.57-10.67
    relied on.
+7. **Two refusal wordings for one condition.** The version gate answers "format
+   version 3 is not supported, this build reads format 4"
+   (`atreeviewer/core/container.py:300-306`) and the fallback answers "not
+   supported, expected one of [4]" (`atreeviewer/cli/_fallback.py:652-656`). No test
+   pins either string. 10.82 asks for one frozen message shape on the new ladder
+   check because two readers must agree in what they say, not only in what they
+   refuse; whether the lead wants the existing version strings aligned in the same
+   commit is a wording call this document cannot make.
