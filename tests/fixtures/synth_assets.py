@@ -3,7 +3,7 @@
 Owner: dev4. ``write_default_asset`` produces a small but fully featured tree
 (about a dozen kilobytes) that exercises every attribute and hierarchy rule the
 shipped assets do not carry: tangents, vertex colors, four UV sets, three
-materials, multi level part voxel chains, assembly space BVH proxies and
+materials, multi level local voxel chains, assembly space BVH proxies and
 non trivial instance transforms.
 
 ``write_torture_asset`` concentrates on the packed brick bit fields: all 64
@@ -154,7 +154,7 @@ def rotation_x(angle: float) -> np.ndarray:
 def make_transform(
     rotation: Sequence[Sequence[float]], scale: Sequence[float], translation: Sequence[float]
 ) -> np.ndarray:
-    """Row major 3x4 part to assembly matrix that acts on column vectors."""
+    """Row major 3x4 local to assembly matrix that acts on column vectors."""
     rot = np.asarray(rotation, dtype=np.float64).reshape(3, 3)
     sca = np.asarray(scale, dtype=np.float64).reshape(3)
     out = np.zeros((3, 4), dtype=np.float32)
@@ -170,17 +170,17 @@ def _sphere(points: np.ndarray) -> np.ndarray:
     return np.array([center[0], center[1], center[2], radius * 1.01], dtype=np.float32)
 
 
-def _leaf_node(builder: AtreeBuilder, instance: int, mesh_cluster: int, voxel_clusters: Sequence[int]) -> int:
-    points = builder.world_positions(mesh_cluster)
-    levels = [int(v) for v in voxel_clusters]
+def _leaf_node(builder: AtreeBuilder, instance: int, mesh_representation: int, voxel_representations: Sequence[int]) -> int:
+    points = builder.world_positions(mesh_representation)
+    levels = [int(v) for v in voxel_representations]
     # PackedNode::lodError is the error of the node's coarsest representation, so
     # the last entry of the fine to coarse chain. Taking the largest error keeps
     # that true whatever order the levels are listed in.
     lod = max((builder.voxel_specs[level].lod_error for level in levels), default=0.0)
     return builder.add_node(
         instance_index=np.uint32(instance),
-        mesh_cluster_index=np.uint32(mesh_cluster),
-        voxel_clusters=levels,
+        mesh_representation_index=np.uint32(mesh_representation),
+        voxel_representations=levels,
         bounds_min=points.min(axis=0),
         bounds_max=points.max(axis=0),
         lod_sphere=_sphere(points),
@@ -190,7 +190,7 @@ def _leaf_node(builder: AtreeBuilder, instance: int, mesh_cluster: int, voxel_cl
 
 
 def write_default_asset(path: str, compress: bool = False, faults=None) -> Dict[str, object]:
-    """Write the standard tree: 5 nodes, 2 source parts, 3 instances, 9 clusters.
+    """Write the standard tree: 5 nodes, 2 source meshes, 3 instances, 9 representations.
 
     ``faults`` is a tests.fixtures.synth_atree.Faults and defaults to none: an
     honest asset's bytes do not depend on the knob machinery existing.
@@ -202,27 +202,27 @@ def write_default_asset(path: str, compress: bool = False, faults=None) -> Dict[
     builder.add_material("MAT_LEAF_CA")
     builder.add_material("MAT_BRANCH_N")
 
-    cube_mesh = builder.add_mesh_cluster(
+    cube_mesh = builder.add_mesh_representation(
         MeshSpec(CUBE_POSITIONS, CUBE_TRIANGLES, [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2])
     )
     # Fine to coarse, the order format 4 stores a node's levels in.
     branch_levels = [
-        builder.add_voxel_cluster(VoxelSpec(0.125, pattern_bricks(4, 3, 4)), space="part"),
-        builder.add_voxel_cluster(VoxelSpec(0.25, pattern_bricks(3, 3, 2)), space="part"),
-        builder.add_voxel_cluster(VoxelSpec(0.5, pattern_bricks(2, 3, 0)), space="part"),
+        builder.add_voxel_representation(VoxelSpec(0.125, pattern_bricks(4, 3, 4)), space="local"),
+        builder.add_voxel_representation(VoxelSpec(0.25, pattern_bricks(3, 3, 2)), space="local"),
+        builder.add_voxel_representation(VoxelSpec(0.5, pattern_bricks(2, 3, 0)), space="local"),
     ]
-    part_branch = builder.add_part(cube_mesh, branch_levels)
+    source_branch = builder.add_group(cube_mesh, branch_levels)
 
-    leaf_mesh = builder.add_mesh_cluster(
+    leaf_mesh = builder.add_mesh_representation(
         MeshSpec(TETRA_POSITIONS, TETRA_TRIANGLES, [2, 2, 1, 1])
     )
     leaf_levels = [
-        builder.add_voxel_cluster(VoxelSpec(0.2, pattern_bricks(2, 3, 5)), space="part"),
-        builder.add_voxel_cluster(VoxelSpec(0.4, pattern_bricks(1, 3, 1)), space="part"),
+        builder.add_voxel_representation(VoxelSpec(0.2, pattern_bricks(2, 3, 5)), space="local"),
+        builder.add_voxel_representation(VoxelSpec(0.4, pattern_bricks(1, 3, 1)), space="local"),
     ]
-    part_leaf = builder.add_part(leaf_mesh, leaf_levels)
+    source_leaf = builder.add_group(leaf_mesh, leaf_levels)
 
-    # An instance is a placement only: format 4 carries no part index on it, so
+    # An instance is a placement only: format 4 carries no source index on it, so
     # which representations it draws comes from the leaf nodes that name it.
     instance_a = builder.add_instance(
         make_transform(rotation_y(0.5236), (1.0, 1.3, 0.7), (0.2, 0.0, -0.1))
@@ -233,23 +233,23 @@ def write_default_asset(path: str, compress: bool = False, faults=None) -> Dict[
     instance_c = builder.add_instance(
         make_transform(rotation_x(0.349), (0.9, 0.9, 1.7), (0.45, 0.55, 0.35))
     )
-    if (part_branch, part_leaf) != (0, 1):
+    if (source_branch, source_leaf) != (0, 1):
         raise RuntimeError("unexpected group ordering")
 
-    proxy_root = builder.add_voxel_cluster(VoxelSpec(1.0, pattern_bricks(2, 3, 3)), space="assembly")
-    proxy_inner = builder.add_voxel_cluster(VoxelSpec(0.8, pattern_bricks(1, 3, 6)), space="assembly")
+    proxy_root = builder.add_voxel_representation(VoxelSpec(1.0, pattern_bricks(2, 3, 3)), space="assembly")
+    proxy_inner = builder.add_voxel_representation(VoxelSpec(0.8, pattern_bricks(1, 3, 6)), space="assembly")
 
     # Emitted in DFS preorder: 0 root, 1 inner, 2 leaf, 3 leaf, 4 leaf.
     root = builder.add_node(
         child0=np.uint32(1),
         child1=np.uint32(4),
-        voxel_clusters=[proxy_root],
+        voxel_representations=[proxy_root],
         parent_lod_error=np.float32(1e10),
     )
     inner = builder.add_node(
         child0=np.uint32(2),
         child1=np.uint32(3),
-        voxel_clusters=[proxy_inner],
+        voxel_representations=[proxy_inner],
         parent_lod_error=np.float32(1e10),
     )
     leaf_a = _leaf_node(builder, instance_a, cube_mesh, branch_levels)
@@ -258,7 +258,7 @@ def write_default_asset(path: str, compress: bool = False, faults=None) -> Dict[
     if (root, inner, leaf_a, leaf_b, leaf_c) != (0, 1, 2, 3, 4):
         raise RuntimeError("nodes were not emitted in DFS preorder")
 
-    # Ownership is only knowable once the leaves exist: v4 has no part index on an
+    # Ownership is only knowable once the leaves exist: v4 has no source index on an
     # instance, so the leaf nodes that name it are what says what it draws.
     for instance, mesh, levels in (
         (instance_a, cube_mesh, branch_levels),
@@ -266,13 +266,13 @@ def write_default_asset(path: str, compress: bool = False, faults=None) -> Dict[
         (instance_c, leaf_mesh, leaf_levels),
     ):
         uses = builder.representations_of_instance(instance)
-        if uses["mesh_clusters"] != [mesh]:
+        if uses["mesh_representations"] != [mesh]:
             raise RuntimeError("instance %d does not resolve to one mesh representation" % instance)
-        if sorted(uses["voxel_clusters"]) != sorted(int(v) for v in levels):
+        if sorted(uses["voxel_representations"]) != sorted(int(v) for v in levels):
             raise RuntimeError("instance %d does not resolve to its voxel levels" % instance)
 
     all_points = np.concatenate(
-        [builder.world_positions(cluster) for cluster in range(len(builder.mesh_specs))], axis=0
+        [builder.world_positions(rep) for rep in range(len(builder.mesh_specs))], axis=0
     )
     for node, children in ((inner, (leaf_a, leaf_b)), (root, (inner, leaf_c))):
         spec = builder.nodes[node]
@@ -280,7 +280,7 @@ def write_default_asset(path: str, compress: bool = False, faults=None) -> Dict[
         spec["bounds_max"] = all_points.max(axis=0)
         spec["lod_sphere"] = _sphere(all_points)
         spec["lod_error"] = np.float32(
-            max(builder.voxel_specs[int(v)].lod_error for v in spec["voxel_clusters"])
+            max(builder.voxel_specs[int(v)].lod_error for v in spec["voxel_representations"])
         )
         spec["mip_level"] = np.uint32(1 + max(int(builder.nodes[child]["mip_level"]) for child in children))
     for leaf in (leaf_a, leaf_b, leaf_c):
@@ -297,7 +297,7 @@ def write_torture_asset(path: str, compress: bool = False) -> Dict[str, object]:
     builder.add_material("MAT_TORTURE")
     builder.add_material("MAT_OTHER")
 
-    mesh = builder.add_mesh_cluster(
+    mesh = builder.add_mesh_representation(
         MeshSpec(TETRA_POSITIONS, TETRA_TRIANGLES, [0, 0, 1, 1])
     )
     blocks: List[BrickSpec] = []
@@ -321,14 +321,14 @@ def write_torture_asset(path: str, compress: bool = False) -> Dict[str, object]:
         BrickSpec((262143, -262144, 0), ((3, 3, 3),), material=0),
         BrickSpec((-262144, -262144, 262143), ((1, 2, 3),), material=1),
     ]
-    fine = builder.add_voxel_cluster(VoxelSpec(0.0625, blocks), space="part")
-    coarse = builder.add_voxel_cluster(VoxelSpec(0.5, edges), space="part")
-    proxy = builder.add_voxel_cluster(
+    fine = builder.add_voxel_representation(VoxelSpec(0.0625, blocks), space="local")
+    coarse = builder.add_voxel_representation(VoxelSpec(0.5, edges), space="local")
+    proxy = builder.add_voxel_representation(
         VoxelSpec(1.0, [BrickSpec((4, -5, 6), ((0, 0, 0), (1, 1, 1)), material=1)]),
         space="assembly",
     )
     # fine to coarse, as format 4 stores the chain
-    builder.add_part(mesh, [fine, coarse])
+    builder.add_group(mesh, [fine, coarse])
 
     instance_a = builder.add_instance(
         make_transform(rotation_y(1.0), (2.0, 0.5, 1.0), (0.0, 0.0, 0.0))
@@ -340,7 +340,7 @@ def write_torture_asset(path: str, compress: bool = False) -> Dict[str, object]:
     root = builder.add_node(
         child0=np.uint32(1),
         child1=np.uint32(2),
-        voxel_clusters=[proxy],
+        voxel_representations=[proxy],
         parent_lod_error=np.float32(1e10),
         bounds_min=np.array([-2.0, -2.0, -2.0], dtype=np.float32),
         bounds_max=np.array([2.0, 2.0, 2.0], dtype=np.float32),
@@ -387,11 +387,11 @@ def write_tie_asset(
     ``"both"``    0.125, 0.125, 0.5, 1.0, 1.0
 
     ``swap`` lists the tied pair to add_node in the opposite order to the order the
-    clusters were created. The writer's sort is stable, so the stored order follows
+    representations were created. The writer's sort is stable, so the stored order follows
     the caller, which means the two files differ in their chain bytes while both are
     legal. That is the whole content of the tie rule being positional: a reader that
-    answers "smallest LOD number wins" from the stored order gets the other cluster on
-    the swapped file, and a reader that quietly ranks by cluster index does not notice.
+    answers "smallest LOD number wins" from the stored order gets the other representation on
+    the swapped file, and a reader that quietly ranks by representation index does not notice.
 
     ``manifest["tie_case"]`` states the expected winner per tie group.
     """
@@ -400,16 +400,16 @@ def write_tie_asset(
     builder = AtreeBuilder(num_tex_coords=2, has_tangents=True, has_vertex_colors=False)
     builder.add_material("MAT_TIE")
     builder.add_material("MAT_OTHER")
-    mesh = builder.add_mesh_cluster(MeshSpec(TETRA_POSITIONS, TETRA_TRIANGLES, [0, 0, 1, 1]))
+    mesh = builder.add_mesh_representation(MeshSpec(TETRA_POSITIONS, TETRA_TRIANGLES, [0, 0, 1, 1]))
 
-    # Errors are the voxel size, so an equal pair is two clusters at the same size.
-    # Each is created in ladder order, which makes the cluster index the natural LOD
+    # Errors are the voxel size, so an equal pair is two representations at the same size.
+    # Each is created in ladder order, which makes the representation index the natural LOD
     # number and the swap argument the only way to break that coincidence.
-    fine_a = builder.add_voxel_cluster(VoxelSpec(0.125, pattern_bricks(2, 1, 0)), space="part")
-    fine_b = builder.add_voxel_cluster(VoxelSpec(0.125, pattern_bricks(2, 1, 2)), space="part")
-    mid = builder.add_voxel_cluster(VoxelSpec(0.5, pattern_bricks(1, 1, 4)), space="part")
-    top_a = builder.add_voxel_cluster(VoxelSpec(1.0, pattern_bricks(1, 1, 6)), space="part")
-    top_b = builder.add_voxel_cluster(VoxelSpec(1.0, pattern_bricks(3, 1, 3)), space="part")
+    fine_a = builder.add_voxel_representation(VoxelSpec(0.125, pattern_bricks(2, 1, 0)), space="local")
+    fine_b = builder.add_voxel_representation(VoxelSpec(0.125, pattern_bricks(2, 1, 2)), space="local")
+    mid = builder.add_voxel_representation(VoxelSpec(0.5, pattern_bricks(1, 1, 4)), space="local")
+    top_a = builder.add_voxel_representation(VoxelSpec(1.0, pattern_bricks(1, 1, 6)), space="local")
+    top_b = builder.add_voxel_representation(VoxelSpec(1.0, pattern_bricks(3, 1, 3)), space="local")
 
     if end == "coarse":
         ladder = [fine_a, mid, top_a, top_b]
@@ -423,16 +423,16 @@ def write_tie_asset(
             top_b if v == top_a else top_a if v == top_b else v
             for v in ladder
         ]
-    builder.add_part(mesh, list(ladder))
+    builder.add_group(mesh, list(ladder))
 
     instance = builder.add_instance(make_transform(rotation_y(0.4), (1.0, 1.2, 0.9), (0.1, 0.0, 0.0)))
-    proxy = builder.add_voxel_cluster(
+    proxy = builder.add_voxel_representation(
         VoxelSpec(2.0, [BrickSpec((0, 0, 0), ((0, 0, 0), (3, 3, 3)), material=0)]), space="assembly"
     )
     root = builder.add_node(
         child0=np.uint32(1),
         child1=np.uint32(K_INVALID_INDEX),
-        voxel_clusters=[proxy],
+        voxel_representations=[proxy],
         parent_lod_error=np.float32(1e10),
         bounds_min=np.array([-2.0, -2.0, -2.0], dtype=np.float32),
         bounds_max=np.array([2.0, 2.0, 2.0], dtype=np.float32),
@@ -459,21 +459,21 @@ def write_tie_asset(
         # entry the caller listed first, because the writer's sort is stable.
         requested = group["requested_positions"]
         first = min(requested.values())
-        winner = [cluster for cluster, position in requested.items() if position == first]
-        if len(winner) != 1 or group["winner_cluster"] != winner[0]:
+        winner = [rep for rep, position in requested.items() if position == first]
+        if len(winner) != 1 or group["winner_representation"] != winner[0]:
             raise RuntimeError("tie group does not rank by smallest LOD number: %s" % group)
         if group["positions"][0] != group["winner_lod_number"]:
             raise RuntimeError("tie winner is not the earliest stored entry: %s" % group)
     if swap:
-        # With the pair listed the other way round the winner is the cluster created
-        # second, so a ranker keyed on cluster index is provably wrong here.
+        # With the pair listed the other way round the winner is the representation created
+        # second, so a ranker keyed on representation index is provably wrong here.
         for group in manifest["chain_evidence"][leaf]["tie_groups"]:
-            if group["winner_cluster"] != max(group["clusters"]):
-                raise RuntimeError("swapped tie winner is not the higher cluster index: %s" % group)
+            if group["winner_representation"] != max(group["representations"]):
+                raise RuntimeError("swapped tie winner is not the higher representation index: %s" % group)
     else:
         for group in manifest["chain_evidence"][leaf]["tie_groups"]:
-            if group["winner_cluster"] != min(group["clusters"]):
-                raise RuntimeError("tie winner is not the lower cluster index: %s" % group)
+            if group["winner_representation"] != min(group["representations"]):
+                raise RuntimeError("tie winner is not the lower representation index: %s" % group)
     manifest["name"] = "tie_%s%s" % (end, "_swapped" if swap else "")
     manifest["tie_case"] = {
         "end": end,
@@ -482,8 +482,8 @@ def write_tie_asset(
         "ladder": [int(v) for v in ladder],
         "chain": list(record["written"]),
         "lod_errors": list(record["lod_errors"]),
-        "finest_cluster": record["finest_cluster"],
-        "coarsest_cluster": record["coarsest_cluster"],
+        "finest_representation": record["finest_representation"],
+        "coarsest_representation": record["coarsest_representation"],
         "tie_groups": groups,
         "rule": "the coarsest/finest of an equal error run is its earliest stored entry",
     }
@@ -521,15 +521,15 @@ def write_shape_asset(
     builder = AtreeBuilder(num_tex_coords=2, has_tangents=True, has_vertex_colors=False)
     builder.add_material("MAT_SHAPE")
     builder.add_material("MAT_OTHER")
-    mesh = builder.add_mesh_cluster(MeshSpec(CUBE_POSITIONS, CUBE_TRIANGLES, [0] * 8 + [1] * 4))
+    mesh = builder.add_mesh_representation(MeshSpec(CUBE_POSITIONS, CUBE_TRIANGLES, [0] * 8 + [1] * 4))
     levels = [
-        builder.add_voxel_cluster(VoxelSpec(0.25, pattern_bricks(2, 2, 0)), space="part"),
-        builder.add_voxel_cluster(VoxelSpec(0.5, pattern_bricks(1, 2, 3)), space="part"),
+        builder.add_voxel_representation(VoxelSpec(0.25, pattern_bricks(2, 2, 0)), space="local"),
+        builder.add_voxel_representation(VoxelSpec(0.5, pattern_bricks(1, 2, 3)), space="local"),
     ]
-    builder.add_part(mesh, list(levels))
+    builder.add_group(mesh, list(levels))
 
     proxies = [
-        builder.add_voxel_cluster(
+        builder.add_voxel_representation(
             VoxelSpec(1.0 + 2.0 * step, [BrickSpec((step, -step, 0), ((0, 0, 0), (2, 2, 2)), material=step % 2)]),
             space="assembly",
         )
@@ -545,7 +545,7 @@ def write_shape_asset(
         root = builder.add_node(
             child0=np.uint32(1),
             child1=np.uint32(K_INVALID_INDEX),
-            voxel_clusters=list(proxies),
+            voxel_representations=list(proxies),
             parent_lod_error=np.float32(1e10),
             bounds_min=np.array([-2.0, -2.0, -2.0], dtype=np.float32),
             bounds_max=np.array([2.0, 2.0, 2.0], dtype=np.float32),
@@ -570,7 +570,7 @@ def write_shape_asset(
     if only_leaf:
         if int(manifest["counts"]["instances"]) != 1 or int(manifest["counts"]["nodes"]) != 1:
             raise RuntimeError("the leaf only tree is not one instance and one node")
-        if manifest["nodes"][leaf]["mesh_cluster_index"] == int(K_INVALID_INDEX):
+        if manifest["nodes"][leaf]["mesh_representation_index"] == int(K_INVALID_INDEX):
             raise RuntimeError("the leaf only tree lost its mesh representation")
     mesh_lane = manifest["nodes"][root]["mesh_representation_index"]
     if not only_leaf and mesh_lane != int(K_INVALID_INDEX):
