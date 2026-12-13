@@ -14,6 +14,12 @@ py tools/_v4survey.py --order --json                       # the v4 assets at th
 py tools/_v4survey.py --dir <checkout>/assets/yoshino_cherry_01/2026.6.5 --order --json
 ```
 
+Raw output of those two runs is kept, unedited, at `cache/tmp/dev5_v4_final.json` and
+`cache/tmp/dev5_v3_final.json`, and the two selftest runs at `cache/tmp/dev5_st_v4.json` /
+`dev5_st_v3.json` (plus their `.txt` transcripts). `cache/` is gitignored, so those files are
+this worktree's scratch, not part of the deliverable; every number in section 1 and 2 is
+reproducible from the tool in a checkout that has the assets.
+
 Reference for the target layout:
 `ARP/Source/AssemblyTree/Builder/AssemblyTreeResources.h:32-67,155-167` and
 `AssemblyTreeResources.cpp:28,59-108` (`static_assert(sizeof(FileHeader) == 168)`,
