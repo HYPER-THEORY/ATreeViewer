@@ -1888,9 +1888,19 @@ class HeadlessController(object):
                         np.float32,
                     )
                 except Exception as exc:
+                    # The transform authority refused this pair. Recording it and then building
+                    # the matrix by hand was the fail-open half of the frame path: the node's own
+                    # instance matrix is exactly what ``transform_for`` declines to apply (an
+                    # assembly space proxy would be transformed twice, and an unreadable space has
+                    # no rule at all), so substituting it drew the geometry where the refusal said
+                    # it must not go, and the frame still reported success. ``last_error`` keeps
+                    # the reason for the status line, and the command fails naming node,
+                    # representation and cause.
                     self.last_error = "transform_for: %s" % self._one_line(exc)
-                    if needs_node_transform:
-                        transform = np.asarray(self.resource.node_transform(int(node)), dtype=np.float32)
+                    raise CommandError(
+                        "the transform authority refused node %d representation %d: %s: %s"
+                        % (int(node), int(rep_index), type(exc).__name__, self._one_line(exc))
+                    )
             elif needs_node_transform:
                 transform = np.asarray(self.resource.node_transform(int(node)), dtype=np.float32)
             items.append(
