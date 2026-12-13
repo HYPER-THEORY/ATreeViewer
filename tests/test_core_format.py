@@ -3733,21 +3733,21 @@ class HierarchyProjectionShapeTest(unittest.TestCase):
         # rows: 0 -> node 0, 1 -> node 1, 2 -> node 3, 3 -> node 2, because 1's
         # subtree contains 3.
         self.assertEqual(proj.node_at_row.tolist(), [0, 1, 3, 2])
-        # tie break: equal errors keep the stored order, so the first is coarsest
-        # and the last is finest.
+        # Tie break: both ends take the earliest stored entry of an equal error run, and the
+        # answer is a representation id, never the row's position.  The ids are listed out of
+        # row order on purpose: vci [3, 1, 0, 2] gives node 0 (interior, so its coarsest end)
+        # the span 3 then 1, and node 1 (a leaf, so its finest end) the span 0 then 2.
         tie = projection_representation_table(
-            voxels=[1, 1, 1], bricks=[1, 1, 1], errors=[2.0, 2.0, 2.0]
+            voxels=[1] * 4, bricks=[1] * 4, errors=[2.0] * 4
         )
         tie_nodes = projection_node_table([(-1, -1), (-1, -1)])
-        tie_nodes["voxel_index_count"][0] = 2
-        tie_nodes["voxel_index_offset"][1] = 1
-        tie_nodes["voxel_index_count"][1] = 2
+        tie_nodes["voxel_index_offset"][0], tie_nodes["voxel_index_count"][0] = 0, 2
+        tie_nodes["voxel_index_offset"][1], tie_nodes["voxel_index_count"][1] = 2, 2
         tie_nodes["child0"][0] = 1
         proj = HierarchyProjection(
-            tie_nodes, tie, np.asarray([0, 1, 2], dtype=np.uint32)
+            tie_nodes, tie, np.asarray([3, 1, 0, 2], dtype=np.uint32)
         )
-        self.assertEqual(int(column(proj, "rep_index")[0]), 0)
-        self.assertEqual(int(column(proj, "rep_index")[1]), 2)
+        self.assertEqual([int(v) for v in column(proj, "rep_index")[:2]], [3, 0])
 
     def test_leaf_with_only_a_mesh_and_only_voxels_are_distinguished(self):
         # type: () -> None

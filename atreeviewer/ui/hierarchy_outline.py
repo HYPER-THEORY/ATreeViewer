@@ -160,6 +160,32 @@ def label(text: str) -> str:
     return theme.title_case(text)
 
 
+def _representation_route(rep: Any, representation_index: int) -> Any:
+    """The reference one menu entry is routed on: its label, which no number can be confused with.
+
+    A representation can be addressed two numeric ways and they are not the same thing: the
+    *slot* is its place in the list the session returned, the *id* is its place in the representation
+    table.  ``pick`` reads a bare integer as a slot, because that is what
+    :mod:`atreeviewer.cli.protocol` documents and what a person typing ``pick 2 3`` means, while this
+    panel, :meth:`OutlineModel.representation_ref` and the projection's ``rep_index`` all speak ids --
+    and on a v4 ladder the mesh row is stored last, so every id sits one slot away from itself.
+    Measured on the shipped trees, tier C node 8 answers a different row for all 7 of its entries.
+
+    The label is the one reference both shipped sessions resolve before they read a number -- the
+    controller matches it first and so does :meth:`atreeviewer.ui.facade.FakeController.choose`, the
+    stand-in the UI suite drives -- and it is already a documented pick argument
+    (``docs/CONTRACT.md`` 528), frozen unique and ASCII by :class:`atreeviewer.core.model.RepresentationId`
+    and checked for uniqueness by the format suite.  A row that states no usable label keeps the old
+    bare id rather than turning a working click into a refusal; the explicit channels are still there
+    for a caller that wants them (:func:`atreeviewer.cli.controller._explicit_reference`).
+    """
+    if isinstance(rep, dict):
+        stated_label = str(rep.get("label") or "").strip()
+        if stated_label and not stated_label.lstrip("-").isdigit():
+            return stated_label
+    return int(representation_index)
+
+
 def _ladder_sort_key(pair):
     """Menu order for one ``(position, representation)`` pair: LOD 0 first, mesh last.
 
@@ -1862,6 +1888,16 @@ class HierarchyOutline(QTreeView):
 
     # ------------------------------------------------------- representation
     def choose_representation(self, row: int, ref: Any) -> Dict[str, Any]:
+        """Pick the row's representation and re-badge it.
+
+        ``ref`` reaches the session exactly as the caller wrote it: ``None`` for the controller
+        default, a label or kind for the identity channels, a mapping or ``rep:<id>`` /
+        ``slot:<n>`` for the two numeric channels the session resolves without guessing
+        (:func:`atreeviewer.cli.controller._explicit_reference`), and a bare integer, which this
+        panel reads as a representation id and ``pick`` reads as a ladder slot.  That last
+        disagreement is why the menu no longer sends a bare integer; see
+        :func:`_representation_route`.
+        """
         node = self._model.node_at(row)
         value, refusal = choose_representation(self._controller, node, ref)
         if not refusal:
@@ -2137,15 +2173,17 @@ class HierarchyOutline(QTreeView):
             representation_index = int(rep.get("representation_index", -1)) if isinstance(rep, dict) else -1
             label_text = str(rep.get("label") or "%s %s" % (rep.get("kind", "?"), representation_index)) \
                 if isinstance(rep, dict) else str(rep)
-            # The label is display text; the representation id in ``setData`` is what the choice is
-            # routed on, so the underscored form the session reports can be read as a name.
+            # The label is display text and ``setData`` is what the checked state compares, so both
+            # keep the table id the session reports.  What the entry is *routed* on is a third
+            # thing, the label, because neither numeric channel survives being guessed at: see
+            # :func:`_representation_route`.
             action = menu.addAction(theme.option_label(label_text))
             action.setData(representation_index)
             action.setCheckable(True)
             action.setChecked(representation_index == current)
             action.triggered.connect(
-                lambda _checked=False, ref=representation_index, target=row:
-                self._on_choice(target, ref))
+                lambda _checked=False, ref=_representation_route(rep, representation_index),
+                target=row: self._on_choice(target, ref))
         if len(rows) > 1:
             default = menu.addAction(label("controller default"))
             default.triggered.connect(

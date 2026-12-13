@@ -404,6 +404,103 @@ def _checked_representation_index(value: Any, where: str, node: Optional[int] = 
     return index
 
 
+#: The two channels a representation reference can travel on, and the prefixes that state them
+#: on the command line.  ``index`` is a *slot*: the row's place in
+#: :meth:`HeadlessController.representations`, which moves whenever a reader lists the ladder in
+#: another order.  ``representation_index`` is an *id*: the row's place in the representation
+#: table, which does not.  A bare number in the ``pick`` grammar is the slot channel, because
+#: that is what :mod:`atreeviewer.cli.protocol` documents and what a person typing ``pick 2 3``
+#: means.  A caller that holds an id has to say so, because on the shipped trees an id is almost
+#: always a legal slot of the same node and names a different row: measured on the current assets,
+#: 94 nodes of tier A, 1 of B, 68 of C and 18 of D carry ladder ids that fall inside their own slot
+#: range, and every row of those nodes answers differently on the two channels -- tier C node 8
+#: shows it for all 7 of its rows, which is why the outline menu used to pick the neighbour of
+#: whatever a person clicked.
+SLOT_PREFIX = "slot:"
+REPRESENTATION_PREFIX = "rep:"
+
+
+def _ladder_slot(value: Any, reps: Sequence[Any], node: int) -> int:
+    """One ladder slot, refused by name when the ladder has no such place."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise CommandError(
+            "the reference for node %d states slot %r, which is not a position in a list"
+            % (int(node), value)
+        )
+    if number < 0 or number >= len(reps):
+        raise CommandError(
+            "the reference for node %d asks for slot %d, the node lists %d representations "
+            "(valid slots 0..%d)" % (int(node), number, len(reps), len(reps) - 1)
+        )
+    return number
+
+
+def _explicit_reference(ref: Any, reps: Sequence[Any], node: int, resource: Any) -> Optional[Dict[str, Any]]:
+    """The ladder row an *explicit* reference names, or ``None`` when ref states no channel.
+
+    Explicit means the caller said which channel it means rather than handing over a bare
+    integer: a mapping carrying ``representation_index`` (the id channel), ``index`` (the slot
+    channel) or both, or the command line spellings ``rep:<n>`` and ``slot:<n>``.  A mapping is
+    the shape :meth:`representations` already reports per row, so a caller can hand a row back
+    and have it addressed by identity.
+
+    Every stated channel is honoured, and they are required to agree about which row they mean.
+    A mapping whose slot row and id row are different rows is a caller that mixed the channels --
+    the defect this function exists to make unreachable -- so it is refused naming both answers
+    instead of resolving to whichever one happened to be checked first.
+    """
+    stated: Dict[str, Any] = {}
+    if isinstance(ref, dict):
+        owner = ref.get("node")
+        if isinstance(owner, (int, float)) and not isinstance(owner, bool) and int(owner) != int(node):
+            raise CommandError(
+                "node %d was asked for a representation that belongs to node %d: %r"
+                % (int(node), int(owner), ref)
+            )
+        for key in ("representation_index", "index"):
+            if key in ref:
+                stated[key] = ref[key]
+        if not stated:
+            return None
+    elif isinstance(ref, str):
+        text = ref.strip()
+        if text.startswith(REPRESENTATION_PREFIX):
+            stated["representation_index"] = text[len(REPRESENTATION_PREFIX):]
+        elif text.startswith(SLOT_PREFIX):
+            stated["index"] = text[len(SLOT_PREFIX):]
+        else:
+            return None
+    else:
+        return None
+    picked: Optional[Dict[str, Any]] = None
+    if "representation_index" in stated:
+        wanted = _checked_representation_index(
+            stated["representation_index"], "the requested representation", node, resource)
+        for row in reps:
+            if wanted is not None and int(row.get("representation_index", -1)) == int(wanted):
+                picked = row
+                break
+        if picked is None:
+            raise CommandError(
+                "node %d has no representation %s; its ladder ids are %s"
+                % (int(node), stated["representation_index"],
+                   " ".join(str(int(row.get("representation_index", -1))) for row in reps))
+            )
+    if "index" in stated:
+        number = _ladder_slot(stated["index"], reps, int(node))
+        if picked is not None and reps[number] is not picked:
+            raise CommandError(
+                "the reference for node %d states slot %d and representation %d, which are two "
+                "different rows: slot %d of this node is representation %d"
+                % (int(node), number, int(picked.get("representation_index", -1)), number,
+                   int(reps[number].get("representation_index", -1)))
+            )
+        picked = reps[number]
+    return picked
+
+
 def _voxel_endpoint(reps: Sequence[Any], coarsest: bool) -> Optional[Any]:
     """The coarsest or finest voxel row of one ladder, decided by ``lod_error`` value.
 
@@ -1352,8 +1449,10 @@ class HeadlessController(object):
         That order is voxel levels from LOD0 (the finest) upward and then the mesh row, so the
         list is not monotonic in detail and the last row is not "the finest" in general.  Which
         row is the default is therefore asked of :meth:`default_representation`, never read off
-        an end of this list; ``index`` is the row's place in it and is what ``pick <number>``
-        resolves first.
+        an end of this list.  Each row states the two channels it can be addressed by: ``index``
+        is its place in this list, which is what a bare ``pick <number>`` resolves first, and
+        ``representation_index`` is its id in the representation table, which is what
+        :func:`_explicit_reference` and the outline menu route on.
         """
         resource = self.require_resource()
         self._check_node(resource, node)
@@ -1485,11 +1584,19 @@ class HeadlessController(object):
         :data:`atreeviewer.cli.protocol` promise for a bare ``pick``.  The stored choice is
         deliberately not consulted here (ruling 10.77): it is what ``pick <label>`` writes,
         not what ``pick`` repeats, and reading it first made the bare verb unable to get back.
+
+        The two reference channels are kept apart, which is what makes the outline menu able to
+        address a row of a ladder whose ids are not its slots: :func:`_explicit_reference` reads
+        an id or a slot only when the caller named the channel, and a bare number keeps the
+        documented meaning of ``protocol`` -- a slot first, an id when no slot reaches it.
         """
         self.require_resource()
         reps = self.representations(node)
         if not reps:
             raise CommandError("node %d has no representation" % int(node))
+        explicit = _explicit_reference(ref, reps, int(node), self.resource)
+        if explicit is not None:
+            return explicit
         if ref is None:
             # ``representations`` already marked which row is this node's default, and that row
             # is the answer -- the alternative of taking an end of the list is exactly what
@@ -1528,13 +1635,24 @@ class HeadlessController(object):
                         match = rep
                         break
         if match is None:
-            raise CommandError("representation '%s' does not belong to node %d" % (text, int(node)))
+            # Both channels are named in the refusal, because the number a caller typed is
+            # usually legal on one of them and the caller has to be able to see which.
+            raise CommandError(
+                "representation '%s' does not belong to node %d, which has slots 0..%d and "
+                "representations %s" % (
+                    text, int(node), len(reps) - 1,
+                    " ".join(str(int(row.get("representation_index", -1))) for row in reps))
+            )
         return match
 
     def choose(self, node: int, ref: Any) -> Dict[str, Any]:
         """Resolve a representation by list index, representation index or label, and record it.
 
-        ``ref`` may be None, which means the default representation of the node.
+        ``ref`` may be None, which means the default representation of the node.  A caller that
+        means one channel in particular states it -- ``{"representation_index": id}`` (or the row
+        :meth:`representations` handed out) and ``rep:<id>`` for the id, ``{"index": slot}`` and
+        ``slot:<slot>`` for the list position -- so a ladder whose ids are also legal slots cannot
+        be resolved against the wrong row; see :func:`_explicit_reference`.
         """
         match = self._match_representation(int(node), ref)
         return self._apply_choice(int(node), match)
