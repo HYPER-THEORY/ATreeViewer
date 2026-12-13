@@ -280,19 +280,19 @@ def tokenize(text: str) -> List[str]:
 
 def split_lines(text: str) -> List[str]:
     """Split on unquoted semicolons so several commands fit on one input line."""
-    parts: List[str] = []
+    chunks: List[str] = []
     current: List[str] = []
     quoted = False
     for ch in text:
         if ch == '"':
             quoted = not quoted
         if ch == ";" and not quoted:
-            parts.append("".join(current))
+            chunks.append("".join(current))
             current = []
             continue
         current.append(ch)
-    parts.append("".join(current))
-    return [part for part in parts if part.strip()]
+    chunks.append("".join(current))
+    return [chunk for chunk in chunks if chunk.strip()]
 
 
 def parse(text: str) -> List[Command]:

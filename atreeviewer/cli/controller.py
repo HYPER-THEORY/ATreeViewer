@@ -86,14 +86,17 @@ WARMUP_JOIN_TIMEOUT_S = 5.0
 #: window is up.  A release that never comes has to stop costing the first frame.
 WARMUP_ARM_TIMEOUT_S = 2.0
 
-#: The space values a representation may carry, in the words the v4 contract uses
-#: (NAMING A09/B12, ruling of the second wave: the retired ``"part"`` value becomes
-#: ``"local"``, ``"assembly"`` is unchanged).  ``core.model`` defines them and
-#: ``render/geometry.transform_for`` obeys them; the CLI is only a reader here, and it reads
-#: them to answer one question: does the node's instance matrix place this geometry, or is it
-#: already in assembly coordinates?  :func:`_space_needs_node_transform` is the only door, and
-#: it refuses every other spelling -- an unknown space applied as an identity transform is how
-#: a shared mesh geometry ends up drawn at the origin forever.
+#: The space values a representation may carry, in the words the v4 contract uses.  The second
+#: wave's ruling fixes the pair: the retired space value becomes ``"local"`` and ``"assembly"``
+#: is unchanged.  (NAMING 3.2/A09 offers ``"representation"`` for the same slot, so the pair is
+#: stated here as constants and in one place: whichever word the leader settles on, dev1's
+#: ``core.model``, dev4's fixtures, dev7's ``render/geometry.transform_for`` and this reader move
+#: together, and the change is three lines.)  ``render/geometry.transform_for`` obeys them; the
+#: CLI is only a reader here, and it reads them to answer one question: does the node's instance
+#: matrix place this geometry, or is it already in assembly coordinates?
+#: :func:`_space_needs_node_transform` is the only door, and it refuses every other spelling --
+#: an unknown space applied as an identity transform is how a shared mesh geometry ends up drawn
+#: at the origin forever.
 SPACE_LOCAL = "local"
 SPACE_ASSEMBLY = "assembly"
 SPACES = (SPACE_LOCAL, SPACE_ASSEMBLY)
@@ -119,17 +122,17 @@ def _space_needs_node_transform(space: Any) -> bool:
     )
 
 
-#: No retired reply key is read or re-spelled anywhere in this module, and that is a contract
-#: position rather than an oversight: NAMING 5 rule 7 forbids aliases, gate G1 forbids the old
-#: nouns in ``atreeviewer`` outright, and NAMING 5's wave order lands the readers' own rename
-#: (container -> model -> resource -> fixtures) *before* the CLI layer.  So the CLI states the
-#: new keys and nothing else: :meth:`HeadlessController._derive_summary` answers
-#: ``representations``, ``voxel_representations`` and ``mesh_representations`` from the section 3.1
-#: members, and a reader that has not renamed its own summary or its own members is a gap that
-#: fails by name -- ``AttributeError: ... has no attribute 'node_voxel_representations'`` in a
-#: reply, ``clusters`` still in a dict it handed up -- rather than one the CLI hides by editing
-#: the other layer's words on the way out.
-#:
+# No retired reply key is read or re-spelled anywhere in this module, and that is a contract
+# position rather than an oversight: NAMING 5 rule 7 forbids aliases, gate G1 forbids the retired
+# nouns in ``atreeviewer`` outright, and NAMING 5's wave order lands the readers' own rename
+# (container -> model -> resource -> fixtures) *before* the CLI layer.  So the CLI states the new
+# keys and nothing else: :meth:`HeadlessController._derive_summary` answers ``representations``,
+# ``voxel_representations`` and ``mesh_representations`` from the section 3.1 members, and a reader
+# that has not renamed its own summary or its own members is a gap that fails by name -- an
+# ``AttributeError`` naming the member the reply asked for, a retired count still sitting in the
+# dict that reader handed up -- rather than one the CLI hides by re-editing another layer's words
+# on the way out.
+
 #: Modules and the member the CLI needs from each, with the owning branch. These
 #: strings are what a missing collaborator reports, so the failure is actionable.
 _COLLABORATORS: Tuple[Tuple[str, str, str, str], ...] = (
@@ -1007,11 +1010,11 @@ class HeadlessController(object):
             if summed:
                 out["voxels"] = voxels
                 out["triangles"] = triangles
-        # NAMING B14 and 3.3: there is no part inventory.  v4 has no part column, and the
-        # question ``parts`` used to answer -- how many distinct source surfaces does this asset
-        # instance -- is already ``mesh_representations``.  Where a caller needs the nodes that
-        # reference one row, the answer is ``representation_nodes`` and it is published under a
-        # plural node name, never as a set of ids called "parts".
+        # NAMING B14 and 3.3: the retired inventory is deleted, not re-expressed.  v4 dropped the
+        # column it counted, so the question it answered -- how many distinct source surfaces does
+        # this asset instance -- is already ``mesh_representations``.  Where a caller needs the
+        # nodes that reference one row, the answer is ``representation_nodes``, published under a
+        # plural node name, and never as a set of ids under a retired one.
         bricks = getattr(resource, "bricks", None)
         if bricks is not None:
             try:
