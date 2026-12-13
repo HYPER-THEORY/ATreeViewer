@@ -551,22 +551,22 @@ v4 change does not touch the buffer contract; only the word does.
 
 ### 4.5 tests
 
-Suite size at this read (2026-12-13): 1160 `def test_` methods in 15 files - `test_ui_docks`
-275, `test_core_format` 192, `test_cli_end_to_end` 128, `test_render_channels` 119,
-`test_ui_app` 104, `test_render_voxel` 72, `test_static_rules` 58, `test_render_debug` 52,
-the rest under 35 each. Only `test_core_format` (5) and `test_ui_docks` (7) use `subTest`,
-so the loader count and the executed case count agree almost exactly on every one of them.
+Suite size at this read (2026-12-13, counted on the merged tree at `93b3663`): 1159 `def
+test_` methods in 15 files - `test_ui_docks` 275, `test_core_format` 192, `test_cli_end_to_end`
+128, `test_render_channels` 119, `test_ui_app` 104, `test_render_voxel` 72, `test_render_debug`
+52, `test_static_rules` 57, the rest under 35 each. Only `test_core_format` (5) and
+`test_ui_docks` (7) use `subTest`, so the loader and executed counts agree on every one.
 
 | file | what pinned v3 at the 2026-12-12 snapshot | lines | status 2026-12-13 |
 | --- | --- | --- | --- |
-| `tests/fixtures/synth_atree.py` | landed (dev4): `FORMAT_VERSION = 4` :123, `HEADER_SIZE = 168` :125 with the extent assert at :260, no `part_index` lane (:263 says so), `add_group(mesh_representation, voxel_representations)` :1031, and the writer sorts each voxel span ascending before it lands (order_impact R12) | 123, 125, 260, 263, 1031 | closed for the layout |
-| `tests/test_core_format.py` | layout asserts inverted; see 5.1 for what is still pinned | 405-415, 660-680, 2499-2560, 2961-2981, 3835 | high: `TRUTH` at :405-415 holds the retired 1263 / 869 / 649 / 177 rows, not the shipped 1236 / 842 / 637 / 165; `ErrorWordingTest` (:2499) still asserts the pre-ruling sentence, and `test_array_table_contradiction_names_bytes` (:2550) with `test_the_contract_sentence_is_exact` (:2560) fail 2 of 4 against the landed text on 2026-12-13 |
-| `tests/test_cli_end_to_end.py` | `ASSET_D` truth dict, tier sweep tuples, reply `format_version`, `test_wrong_format_version`, `ELEMENT_SIZES` parity | 334-350, 2394, 2572-2576, 4051-4052, 3747 | high: `ASSET_D` at :334-350 pins 177 rows / 51149 bricks / 288735 voxels, which the shipped tier D file does not have (165 / 34853 / 199227) |
+| `tests/fixtures/synth_atree.py` | landed (dev4): `FORMAT_VERSION = 4` :126, `HEADER_SIZE = 168` :128 with the extent assert at :287, no `part_index` lane (:290 says so in words), `add_group(mesh_representation, voxel_representations)` :2194, and the writer fixes each voxel span by `(lod_error, index)` at :681-699 so the bytes carry fine to coarse (order_impact R12) | 126, 128, 287, 290, 681-699, 2194 | closed for the layout |
+| `tests/test_core_format.py` | layout asserts inverted; see 5.1 for what is still pinned | 405-414, 660-680, 2499-2560, 2961-2981, 3657-3671, 3835 | high: `TRUTH` is :409-414 and still holds 1263 / 869 / 649 / 177, with :405-408 filing 1237 / 843 / 639 / 167 as the format 3 bake -- the merged `docs/review/v4_truth.md:58-61` measures 1236 / 842 / 637 / 165. `ErrorWordingTest` (:2499) passes 4 of 4 at `93b3663` against the landed sentences, so the two that failed on 2026-12-12 (`:2535`, `:2553`) closed; what is open is the ordering self-contradiction at :3657-3658 with the assert at :3671, which is dev1's |
+| `tests/test_cli_end_to_end.py` | `ASSET_D` truth dict, tier sweep tuples, reply `format_version`, `test_wrong_format_version`, `ELEMENT_SIZES` parity | 334-350, 2394, 2572-2576, 4051-4052, 3747 | high: `ASSET_D` at :334-350 now declares itself format 4 (:336) and pins 177 rows / 51149 bricks / 288735 voxels, with the v3 numbers commented as "was" (:345-347); `v4_truth.md:61` measures the shipped tier D at 165 rows / 34853 bricks. This worktree carries no `assets/`, so dev8 records the two spellings rather than re-running the comparison |
 | `tests/test_format_synthetic.py` | landed: the parity assert now reads the shipped table `(1, 52, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1)` at :110, and the raw-offset cases follow `HEADER_SIZE` | 110, 147, 157 | closed |
-| `tests/test_static_rules.py` | `assertEqual(errors, sorted(errors, reverse=True), "representations must arrive coarse to fine")`; the batch-vs-owner comparison the rule depends on | 1126, 1048-1065, 1099-1118 | high; passes or fails on the ordering choice, not on the format |
-| `tests/test_cli_vram_pressure.py` | **open:** the module docstring :4-17 still quotes the retired bake as current (`1263 rows`, `2382467 voxels`, `442037 bricks`, `grows 1.5133x`), and the 4 MiB ceilings were calibrated on it | 4-17, 79, 249 | high: report to the test owner; the shipped tier A counts are 1236 / 1582185 / 299451 |
-| `tests/test_render_voxel.py` | **open:** :1650-1651 repeat the retired flattening ratios (17804 of 198670, 221460 of 1574331) and :1988 says 145 of 177 rows are assembly space | 1650-1651, 1988 | medium: 145 is right for the shipped tier D, 177 is not; the shipped split is 145 assembly and 20 local over 165 rows |
-| `tests/test_channels_synthetic.py`, `tests/fixtures/synth_assets.py` | landed: `synth_assets.py` sorts the span on write (:209-223) and takes the coarsest with `max(...)` (:179, :282-283); no fixture adds a `part` ladder any more | 209-223, 179, 282-283 | low (order_impact R12) |
+| `tests/test_static_rules.py` | `assertEqual(errors, sorted(errors, reverse=True), "representations must arrive coarse to fine")`; the batch-vs-owner comparison the rule depends on | 1126, 1048-1075, 1099-1127 | high, and measured: :1126 passes at `93b3663` because the `resource` it reads is the **fallback** one (the test hides the strict role at :1086, and `FallbackResource.representations` hands coarse-first dicts), so the rule pins the order 10.79 retires and cannot see the strict reader's rows. It moves in dev4's commit, not before it |
+| `tests/test_cli_vram_pressure.py` | the module docstring :3-17 now reads the format 4 container (2361 nodes over 1263 representation rows, 2382467 voxels, 1916371 triangles) and files the v3 sentence as retired, so "quotes the retired bake as current" is no longer the defect | 3-17, 79, 249 | high: 1263 is the pre-rebake row count and `v4_truth.md:58` measures 1236, so the 4 MiB ceilings were calibrated on a count the shipped file does not carry; report to dev4 |
+| `tests/test_render_voxel.py` | :1650-1651 still repeat the v3 flattening ratios (17804 of 198670, 221460 of 1574331); :1988 says 145 of 177 tree-referenced representations are assembly space, self-consistent (145 + 32) but built on the pre-rebake count | 1650-1651, 1988 | medium: 145 held on the shipped tier D, 177 did not (`v4_truth.md:61` gives 165); the 145 / 20 split over 165 rows is the 2026-12-12 measurement, not re-run here because this worktree has no `assets/` |
+| `tests/test_channels_synthetic.py`, `tests/fixtures/synth_assets.py` | landed: the fixture takes the coarsest with `max(...)` at :223 and again at :326-327, no fixture adds a `part` ladder, and `synth_atree.py:681-699` is where the span order is fixed; the tie machinery is new at synth_assets :446, :544, :560 | 223, 326-327 (synth_atree 681-699) | low (order_impact R12) |
 | `tests/harness.py` | `assets_dir()` walk-up and `asset_file()` non-recursive matching already tolerate the layout; `DEFAULT_BUDGET_S` | 111-154 | low |
 | `tests/selftest.py` | 50 s default guard, 120 s `--full`, ledger | 13-15, 79-83 | medium (see 6.3) |
 
@@ -615,9 +615,9 @@ so the loader count and the executed case count agree almost exactly on every on
 | `test_cli_end_to_end.py:139-154` | `ASSET_D = {format_version 3, clusters 167, bricks 34897, voxels 198670, mesh_triangles 213065, ...}` | the dict is at `:334-350` and pins 177 rows / 51149 bricks / 288735 voxels / 3464820 attribute records; the shipped tier D counts word reads 165 / 34853 / 199227 / 2390724, mask 0x3 unchanged |
 | `test_cli_end_to_end.py:2394, 3747` | `data["format_version"] == ASSET_D[...]`, `test_wrong_format_version` | gate target changes |
 | `test_cli_end_to_end.py:2572-2576` | `expected = {C:(618,1235,639), B:(787,1573,843), A:(1181,2361,1237)}` | last element per tier changes |
-| `test_cli_end_to_end.py:1135, 2432-2446` | "voxel levels must be listed coarse to fine" | direction inverts |
+| `test_cli_end_to_end.py:1135, 2432-2446` | "voxel levels must be listed coarse to fine" | gone at `93b3663`: neither anchor carries the sentence (:1135 is blank, :2432-2446 is the backend-switch silhouette), and no "coarse to fine" string survives in the file |
 | `test_format_synthetic.py:72, 87, 90, 98` | `ELEMENT_SIZES == (1,56,...)`, `unpack_from("<I",header,132) == 4`, `header[236:240] == NUL`, `unpack_from("<12I",header,188)` | inverted at `:110`, which asserts the shipped table `(1, 52, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1)` |
-| `test_static_rules.py:1126` | "representations must arrive coarse to fine" | **live pin of the retired order.** `core/model.py:646-647` forbids the sort this asserts; it flips in the same commit as `_fallback.py:1255-1258` (order_impact R11) |
+| `test_static_rules.py:1126` | "representations must arrive coarse to fine" | **live pin of the retired order.** `core/model.py:673-691` returns the stored order and forbids the sort at `:681-682`; the pin reads the fallback's dicts (see 4.5), so it flips in the same commit as `_fallback.py:1257-1274` (order_impact R11) |
 | `test_cli_vram_pressure.py:4-5, 393` | 2361/1237/1574331/1916340/25.9 GB, "167 clusters over 291 nodes" | the header is at `:4-17` and now quotes 1263 / 2382467 / 442037, the retired bake; re-derive from `representations` 1236, `voxels_from_rows` 1582185, `file_bytes` 56686507 (see 6.3) |
 | `test_render_voxel.py:1642-1643, 1980` | flattening ratios, "147 of 167 clusters, 88 percent assembly" | sites moved to `:1650-1651` and `:1988`; the shipped tier D has 165 representations and `representation_space` answers 145 assembly / 20 local, so 145 survives and 177 does not |
 | `test_core_format.py:4081, 4727` | asset path endswith `assets/yoshino_cherry_01`, needle `yoshino_cherry_01` | still true; keep |
@@ -794,18 +794,18 @@ closed, which half still waits on code, and what is genuinely left for the user 
   `coarsest_voxel` and `finest_voxel` reach an end of the ladder by value, never by position.
 * **Q3 Does `representations()` stay coarse-to-fine, or become stored order?** Decided by 10.79
   against wave 1's recommendation: stored order, and the descending sort is retired.
-  `core/model.py:638-657` returns the stored order and forbids a sort; `cli/_fallback.py:1255-
-  1259` still sorts the other way, which is the degraded half that stays open. The sentence wave
+  `core/model.py:673-691` returns the stored order and forbids the sort at `:681-682`; the
+  `cli/_fallback.py:1257-1274` sort is the degraded half that stays open. The sentence wave
   1 pointed at is now `docs/CONTRACT.md:721-723`. A reader that re-orders cannot report a disorder
   it repaired, so the mirror has to land before the CLI can claim the core guarantee. The sort is
   no longer what protects the six files listed in gap 3 from the direction flip.
 * **Q4 LOD numbering in user-visible strings, answered with Q3.** `voxel_label` prints the stored
   rank, so "voxel LOD 0" is the **finest** level and agrees with the builder's own numbering
-  (`core/model.py:1252-1260`); `docs/FORMAT.md` 8.1 states the rule once for both readers. The
+  (`core/model.py:1287-1295`); `docs/FORMAT.md` 8.1 states the rule once for both readers. The
   coarse-to-fine rank wave 1 described is the retired spelling, so no renumbering question is
   open -- what remains is the degraded reader named in Q3.
 * **Q5 C tier anomaly is not an anomaly, and it is a ruling now.** Wave 1 measured C's part
   blocks as [9,10,10] with a last voxel run 626 wide; the shipped bake has 5 and 6 level ladders
   (key `span_census`), so those widths belong to the retired pre-dedup file. Ownership resolved
   either way because leaves carry `mesh_representation_index`, but run walking is not a valid
-  ownership algorithm: 10.85 and 10.87 take it from the node table, as `_fallback.py:1056-1069` does.
+  ownership algorithm: 10.85 and 10.87 take it from the node table, as `_fallback.py:1094` does.
