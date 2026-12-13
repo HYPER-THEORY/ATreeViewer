@@ -1036,19 +1036,20 @@ class OwnershipBoundaryTest(unittest.TestCase):
 
         Both sides of the comparison are the CLI boundary, not a core internal:
         ``HeadlessController.default_representation`` returns ``_representation_row``, which
-        ruling 10.1 froze as the dict the CLI and UI agree on, so the subscripts below are
-        the contract's own shape.  Contract 9.1.1's "read by attribute" rule is about
-        dev1's ``RepresentationId``, which never crosses this boundary
-        (``atreeviewer/cli/controller.py:1222-1248``).
+        ruling 10.1 froze as the dict the CLI and UI agree on (``controller.py:1387``), so the
+        subscripts below are the contract's own shape.  Contract 9.1.1's "read by attribute"
+        rule is about dev1's ``RepresentationId``, which never crosses this boundary.
 
-        The degraded side is expected to be red on the current tree for a product reason,
-        and the assertion is deliberately left unsoftened: ``controller.py:1289`` and
-        ``:1293`` hand the fallback reader's rows -- ``_fallback.py:1241`` builds plain
-        dicts -- straight to ``_coarsest_voxel``/``_finest_voxel`` (``controller.py:271-288``),
-        which forward to ``core/model.coarsest_voxel``/``finest_voxel``, and ``model.py:61``
-        reads ``rep.is_voxel``.  A dict has no attribute, so the parity check cannot start.
-        The controller already carries the dict-tolerant copy at ``_voxel_endpoint``
-        (``controller.py:244-268``, via ``_rep_attr``), which is what 10.80 asks for here.
+        The degraded half used to be red here for a product reason, and it is green since the
+        fix landed.  ``_fallback.py`` hands plain dicts, and the endpoints the degraded path
+        takes -- ``_coarsest_voxel`` and ``_finest_voxel`` at ``controller.py:441`` and
+        ``:451``, called from ``:1467`` and ``:1471`` -- hand every row to
+        ``_representation_endpoint`` (``controller.py:337``), which normalizes it with
+        ``_ladder_rows`` (``:320``) and picks by value in ``_voxel_endpoint`` (``:407``)
+        through ``_rep_attr`` (``:215``) and ``_rep_lod_error`` (``:228``) instead of an
+        attribute, so a ``dict`` and a ``RepresentationId`` get one answer from one function.
+        The assertion stays unsoftened: this is the parity gate, and it goes red the moment
+        either side stops agreeing node by node.
         """
         from atreeviewer.cli import controller as cli_controller
 
@@ -1095,12 +1096,15 @@ class OwnershipBoundaryTest(unittest.TestCase):
     def test_the_degraded_lod_rule_still_picks_the_finest_voxel_for_a_meshless_leaf(self):
         """Branch three of the rule, which no synthetic asset exercises on its own.
 
-        Same product defect as the parity case above stops this one from reaching its
-        assertions: the meshless leaf takes ``_finest_voxel`` at
-        ``atreeviewer/cli/controller.py:1293``, which forwards the fallback reader's dicts
-        to ``atreeviewer/core/model.py:61``. Nothing here is relaxed for it -- the case is
-        the regression gate for the CLI fix, and it passes the moment the dicts reach a
-        helper that can read them.
+        The meshless leaf has no row carrying the ``default`` mark, so the controller reaches
+        its last branch -- ``fallback = _finest_voxel(reps, int(node))`` at
+        ``atreeviewer/cli/controller.py:1500`` -- which is the dict-tolerant endpoint described
+        in the parity case above. Before that landed, this case never got to an assertion:
+        the fallback reader's dicts went to the attribute-only helper and
+        ``ladder_row_error`` (``atreeviewer/core/model.py:49``) refused them for having no
+        ``is_voxel``. Nothing is relaxed for it here either: the case is the regression gate
+        for the third branch, and it fails if a meshless leaf ever stops answering with the
+        voxel row that carries the least ``lod_error``.
         """
         from atreeviewer.cli import controller as cli_controller
 

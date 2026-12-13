@@ -2382,7 +2382,7 @@ class SyntheticHierarchyTest(unittest.TestCase):
         # The summary lists the stored chain, and the stored chain is fine to coarse
         # whatever order the caller passed: ``write_rules_asset`` asked for
         # ``[coarse, fine]``, and ``synth_atree.order_voxel_chain`` (fixtures file, lines
-        # 654..672) sorts a node's levels by lod_error ascending before writing them,
+        # 681..699) sorts a node's levels by lod_error ascending before writing them,
         # which is docs/order_impact.md ruling 10.79 in the writer. So the answer is
         # ``[fine, coarse]`` from the bytes, not a restatement of what the reader returns.
         self.assertEqual(
@@ -2587,12 +2587,14 @@ class ErrorWordingTest(unittest.TestCase):
 
     def test_array_table_contradiction_names_bytes(self):
         # type: () -> None
-        # docs/CONTRACT.md 9.1 item 3 (line 639..642) is the authority for this
-        # sentence, and the ruling on this branch is that the literal wins over what
-        # the readers emit today: both container.py and _fallback.py still splice the
-        # two field offsets into the message ("... at header offset 16 ... at offset
-        # 120 ..."), which is dev6's work item. The assertions below are therefore
-        # deliberately the contract text and stay red until that lands.
+        # docs/CONTRACT.md 9.1 item 3 (line 639..642) is the authority for this sentence,
+        # and the ruling that froze it has landed: neither reader splices the two field
+        # offsets into the message any more ("at header offset" matches no raise in the
+        # package now, only the import-time layout assertion at container.py:155). The
+        # assertions below are the contract text, and they are green because the product
+        # says it -- the two documents still spelling the retired long form are contract
+        # line 639..642 itself and docs/FORMAT.md 937, which are docs to correct, not a
+        # matcher to satisfy.
         promised = int(np.frombuffer(bytes(self.raw[16:24]), dtype="<Q")[0])
 
         def mutate(raw):
@@ -2612,9 +2614,10 @@ class ErrorWordingTest(unittest.TestCase):
     def test_the_contract_sentence_is_exact(self):
         # type: () -> None
         # The whole-string form of the same ruling: no offset clause, no trailing
-        # text, and the basename prefix kept. The two producers that add the offsets
-        # today are core/container.py:380 (ContainerHeader.validate) and
-        # cli/_fallback.py:733 (FallbackResource._parse_header); both are dev6's.
+        # text, and the basename prefix kept. The two producers are core/container.py:374-383
+        # (ContainerHeader.validate) and cli/_fallback.py:740-749 (FallbackResource
+        # ._parse_header); both raise the short sentence, so this equality is the guard
+        # against a third wording sneaking into either one.
         promised = self.base.stat().st_size * 4
 
         def mutate(raw):
@@ -3043,7 +3046,7 @@ class FallbackTextDecodingTest(unittest.TestCase):
         The corpus below used to go through ``container._decode_cstring``, whose only
         caller was the header's ``char[64] builder_version``. Format 4 deleted that field
         (docs/FORMAT.md 2.1) and the helper went with it, while the fallback still carries
-        the now uncalled mirror (cli/_fallback.py:450 says so in its own docstring, and
+        the now uncalled mirror (cli/_fallback.py:456 says so in its own docstring, and
         dev6 has it on the cleanup list). The surviving fixed width strings are the
         material names, decoded by ``_material_name``: strict UTF-8, then no control
         characters, printable non ASCII kept, U+FFFD never produced. The padding, NUL and
@@ -3690,8 +3693,11 @@ class HierarchyProjectionShapeTest(unittest.TestCase):
         the shape 10.81 bans. The tie group itself is dev1's region in this wave (the PM
         holds it together with ``core/model.py``), so its two pins are left exactly as they
         were at 33abbc1 and the last assertion of this case is the one that stays red until
-        he lands: ruling 10.80 makes the tie-break the same at both ends -- the smallest LOD
-        index, i.e. the earliest stored entry -- so the meshless leaf has to answer 1, not 2.
+        he lands. It is red because the pin is the stale half, not the answer: ruling 10.80
+        makes the tie-break the same at both ends -- the smallest LOD index, i.e. the earliest
+        stored entry -- so node 0's span {0,1} answers 0 (pinned below, agrees) and node 1's
+        span {1,2} answers 1, which is what the product says today, while the 33abbc1 pin
+        still demands 2 from the retired "finest keeps the last stored" reading.
         """
         # 0 is interior with children 1 and 2; 1 is interior with child 3; 2 and 3 are
         # leaves. The voxel spans are set below, after the tables exist.
@@ -4504,11 +4510,13 @@ class FallbackHeaderSymmetryTest(unittest.TestCase):
         # type: (bytes, str) -> str
         """The fallback reader's refusal of ``blob``, taken through its public entry.
 
-        ``cli/_fallback.py`` has no byte-buffer parse method at 33abbc1 -- the stages are
-        ``_parse_header`` and ``_parse_payload`` -- and the stable way to run them in the
-        documented order is the constructor, which reads a file and calls them in that
-        order (``_fallback.py:601..615``). So the patched bytes go to a temp file and
-        ``FallbackResource.load`` is what is asked. That entry prefixes the basename on a
+        ``cli/_fallback.py`` states the stage order in one private place: ``_parse``
+        (``_fallback.py:615``) runs ``_parse_header`` then ``_parse_payload``. Above it sits the
+        public entry, the constructor, which reads a file and reaches that order
+        (``_fallback.py:601-607``, with ``load`` at 609 as the alias), so the patched bytes go
+        to a temp file and ``FallbackResource.load`` is what is asked -- a boundary call rather
+        than a call into a helper that may be rearranged without the published behaviour
+        changing. That entry prefixes the basename on a
         header refusal, which is why the caller compares containment rather than equality.
         The fallback stands on its own error base, because it has to work in a process
         where ``atreeviewer.core`` cannot be imported at all; asserting the core class

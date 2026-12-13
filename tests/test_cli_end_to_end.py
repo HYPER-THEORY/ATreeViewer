@@ -917,11 +917,15 @@ class NumberProtocolTest(unittest.TestCase):
             self.assertRaises(AssertionError, protocol.parse_envelope, line)
 
     def test_both_reply_doors_refuse_the_same_line(self):
-        """The protocol's own reader and the harness reader cannot drift apart.
+        """The harness refuses what the protocol refuses, and still says so in its own type.
 
-        ``parse_envelope`` is what an in process test reads, ``strict_reply_loads`` is what a
-        wire test reads.  Python's ``json.loads`` accepts both forms of the same line, so a
-        door that only checks the envelope keys is not a strictness gate at all.
+        ``parse_envelope`` is what an in process test reads; ``strict_reply_loads`` is what a
+        wire test reads, and since wave 3 it delegates to ``protocol.strict_loads`` rather than
+        configuring ``json.loads`` a second time, so the two cannot disagree about which
+        numbers and which retired field names a line may carry.  What is left to pin is the
+        translation the harness adds: ``protocol`` raises ``AssertionError``, the harness
+        boundary is ``HarnessError``, and a lenient ``json.loads`` accepts both poison forms of
+        this line -- which is why the assertions below are about refusal, not about parsing.
         """
         line = '{"ok": true, "cmd": "stats", "data": {"yaw": NaN}, "ms": 1.0, "err": ""}'
         self.assertTrue(math.isnan(json.loads(line)["data"]["yaw"]), "what a lenient read gave")
@@ -1230,8 +1234,9 @@ class GrammarErrorTest(CliSessionCase):
         The pooled child is the one the whole grammar conversation runs through, so this
         reads the refusals, the dirty state paths and the ok replies together: every line it
         wrote has to survive a reader that refuses ``NaN`` and ``Infinity`` outright.  The
-        harness already decodes with that reader (``strict_reply_loads``), which is what kept
-        this from being a claim about one class; what is added here is the bytes themselves.
+        harness decodes with the protocol's own reader (``strict_reply_loads`` calls
+        ``protocol.strict_loads``), which is what kept this from being a claim about one
+        class; what is added here is the bytes themselves.
         """
         for line in (
             "camera orbit nan 0",
