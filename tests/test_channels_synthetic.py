@@ -55,6 +55,8 @@ for entry in (ROOT, FIXTURES):
         sys.path.insert(0, entry)
 
 from atreeviewer.core.container import attribute_dtype  # noqa: E402
+from atreeviewer.core import container as C  # noqa: E402
+from atreeviewer.core import model as MODEL  # noqa: E402
 from atreeviewer.core.resource import AtreeResource  # noqa: E402
 from atreeviewer.render import channels  # noqa: E402
 
@@ -76,10 +78,40 @@ MATERIAL_NAMES = ("MAT_CHAN_BARK", "MAT_CHAN_LEAF", "MAT_CHAN_TWOSIDED")
 #: has to emit several runs instead of one.
 MESH_MATERIALS = (0, 0, 1, 2, 2, 0, 1, 1, 2, 0, 2, 1)
 
+# ---------------------------------------------------------------------------
+# v4 wire names (docs/NAMING.md A01, A02)
+#
+# dev6 renames the two payload arrays this suite reads as raw tables. Payload slot 4
+# is the representation row table and slot 3 the voxel representation id run: the
+# slot is the format fact (docs/FORMAT.md 2), the identifier is dev6's to improve, so
+# the helper below is what the suite uses instead of the attribute name.
+# ---------------------------------------------------------------------------
+REPRESENTATION_ROWS = C.ARRAY_NAMES[4]
+VOXEL_ROW_ID_RUN = C.ARRAY_NAMES[3]        # A02
+
+
+def rep_rows(resource):
+    # type: (object) -> np.ndarray
+    """The representation row table of a loaded resource, by payload array index."""
+    return getattr(resource, REPRESENTATION_ROWS)
+
+
+def voxel_ids(resource):
+    # type: (object) -> np.ndarray
+    """The node span ids address this run (A02), reached by payload slot."""
+    return getattr(resource, VOXEL_ROW_ID_RUN)
+
+
+#: NAMING A09/Q1 has not settled the *spelling* of the part space value (A114/A115 move
+#: the fixture default with it), so the two tags handed to the asset writer are read from
+#: the module that defines them instead of being repeated as literals here.
+PART_SPACE = getattr(MODEL, "SPACE_REPRESENTATION", MODEL.SPACE_PART)
+ASSEMBLY_SPACE = MODEL.SPACE_ASSEMBLY
+
+
 #: (brick position, occupied offsets, material). Occupancy counts differ per
 #: brick (4, 1, 8, 16, 64) so a wrong expansion length cannot hide.
-BRICK_PLAN = (
-    ((0, 0, 0), ((0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 1)), 0),
+BRICK_PLAN = (    ((0, 0, 0), ((0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 1)), 0),
     ((2, -1, 3), ((1, 2, 3),), 1),
     (
         (-3, 2, -2),
@@ -141,7 +173,6 @@ def _write_asset(tag, num_tex_coords, has_tangents, has_vertex_colors):
             synth_assets.CUBE_POSITIONS,
             synth_assets.CUBE_TRIANGLES,
             list(MESH_MATERIALS),
-            part_index=0,
         )
     )
 
@@ -153,13 +184,16 @@ def _write_asset(tag, num_tex_coords, has_tangents, has_vertex_colors):
         index = builder.add_voxel_cluster(synth_atree.VoxelSpec(lod_error, bricks), space=space)
         return index, [row[2] for row in rows], [len(row[1]) for row in rows]
 
-    coarse, coarse_materials, coarse_counts = voxel_cluster(BRICK_PLAN[:3], 0.5, "part")
-    fine, fine_materials, fine_counts = voxel_cluster(BRICK_PLAN, 0.125, "part")
-    proxy, proxy_materials, proxy_counts = voxel_cluster(BRICK_PLAN[3:], 2.0, "assembly")
+    coarse, coarse_materials, coarse_counts = voxel_cluster(BRICK_PLAN[:3], 0.5, PART_SPACE)
+    fine, fine_materials, fine_counts = voxel_cluster(BRICK_PLAN, 0.125, PART_SPACE)
+    proxy, proxy_materials, proxy_counts = voxel_cluster(BRICK_PLAN[3:], 2.0, ASSEMBLY_SPACE)
 
     part = builder.add_part(mesh, [coarse, fine])
+    # A v4 instance is a placement only: docs/FORMAT.md 4 retired the part index, so
+    # add_instance takes the matrix and nothing else. ``part`` above stays as the
+    # fixture's own group bookkeeping.
     instance = builder.add_instance(
-        part, synth_assets.make_transform(np.eye(3), (1.0, 2.0, 1.0), (0.5, 0.0, -0.25))
+        synth_assets.make_transform(np.eye(3), (1.0, 2.0, 1.0), (0.5, 0.0, -0.25))
     )
 
     all_points = np.concatenate(
@@ -228,6 +262,16 @@ def _write_asset(tag, num_tex_coords, has_tangents, has_vertex_colors):
         "mesh_clusters": [int(mesh)],
         "voxel_clusters": [int(coarse), int(fine), int(proxy)],
         "clusters": [int(mesh), int(coarse), int(fine), int(proxy)],
+        # The lists above are the order this helper was called with. docs/FORMAT.md 4
+        # stores a node's span fine to coarse, which is the opposite of (coarse, fine),
+        # so anything that has to name a level by position asks the builder what it
+        # emitted (synth_atree.chain_of_node writes the same list pack() puts on disk)
+        # instead of reading the argument order back off the manifest.
+        "stored_levels": {
+            int(root): [int(value) for value in builder.chain_of_node(root)],
+            int(leaf_a): [int(value) for value in builder.chain_of_node(leaf_a)],
+            int(leaf_b): [int(value) for value in builder.chain_of_node(leaf_b)],
+        },
     }
 
 
@@ -251,7 +295,7 @@ def record_view(asset, cluster):
     so it is an independent witness of the bytes the decoder was handed.
     """
     res = asset["res"]
-    rec = res.clusters[int(cluster)]
+    rec = rep_rows(res)[int(cluster)]
     voxel = res.is_voxel_cluster(int(cluster))
     stride = int(rec["voxel_attribute_stride"] if voxel else rec["attribute_stride"])
     offset = int(rec["voxel_attribute_offset"] if voxel else rec["attribute_offset"])
@@ -533,7 +577,7 @@ class TangentDecodeTest(SynthCase):
         for cluster in asset["clusters"]:
             self.assertIsNone(self.geom(asset, cluster).tangents, "cluster %d" % cluster)
             self.assertFalse(self.geom(asset, cluster).to_info()["has_tangents"], "cluster %d" % cluster)
-            rec = asset["res"].clusters[int(cluster)]
+            rec = rep_rows(asset["res"])[int(cluster)]
             voxel = asset["res"].is_voxel_cluster(int(cluster))
             # Exactly the flags the decoder is allowed to pass for this cluster:
             # a voxel cluster always has a color lane, a mesh has the header flag.
@@ -562,10 +606,10 @@ class VoxelColorSlotTest(SynthCase):
         self.assertFalse(manifest["has_tangents"])
         self.assertFalse(manifest["has_vertex_colors"])
         for cluster in asset["mesh_clusters"]:
-            self.assertEqual(int(asset["res"].clusters[cluster]["attribute_stride"]), 8, cluster)
+            self.assertEqual(int(rep_rows(asset["res"])[cluster]["attribute_stride"]), 8, cluster)
             self.assertEqual(asset["res"].cluster_summary(cluster)["attribute_stride"], 8, cluster)
         for cluster in asset["voxel_clusters"]:
-            self.assertEqual(int(asset["res"].clusters[cluster]["voxel_attribute_stride"]), 12, cluster)
+            self.assertEqual(int(rep_rows(asset["res"])[cluster]["voxel_attribute_stride"]), 12, cluster)
             self.assertEqual(asset["res"].cluster_summary(cluster)["attribute_stride"], 12, cluster)
         records, _stride, _count, _base = record_view(asset, asset["mesh_clusters"][0])
         self.assertEqual(records.dtype.itemsize, 8, "mesh record is not 8 bytes")
@@ -654,7 +698,7 @@ class PerBrickMaterialTest(SynthCase):
         # type: () -> None
         asset = self.A["uv4_full"]
         for cluster, (materials, _counts) in asset["voxel"].items():
-            rec = asset["res"].clusters[cluster]
+            rec = rep_rows(asset["res"])[cluster]
             first = int(rec["first_material_range"])
             count = int(rec["num_material_ranges"])
             self.assertEqual(count, _runs(materials), "cluster %d range count" % cluster)
