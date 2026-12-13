@@ -45,6 +45,21 @@ do (see :data:`LEX_ROLE` for the classes they produce):
 * ``keep:history-mention``  a past-tense sentence that quotes the old spelling to record
   what it used to report.
 
+Round 4 added the two classes that answer *why* rather than *how it is spelled*, because
+the round 3 gate could be walked through twice, both times by text that was spelled
+correctly:
+
+* ``rename-policy-name`` / ``keep:policy-pending`` (NAMING A42, D02) -- ``rank`` in a
+  function that hands out LOD levels is the retired positional reading of the ladder, and
+  it is a defect whatever it is spelled like; ``rank`` in ``model.py``'s preorder array
+  arithmetic is a row index and no rule touches it. :func:`policy_verdict` decides which
+  one it is looking at, on four ordered bases, and prints the basis it used.
+* ``flag:false-origin-claim`` -- an identifier attributed to the C++ builder in a comment
+  or in the naming table has to be *found* in the mirrored source. The round 3 rule
+  exempted any camelCase run, which is how a viewer's ``meshPartId`` and a name the builder
+  does not have (``clusterIndex``) both walked out as ``keep:upstream-name``. See
+  :data:`UPSTREAM_SOURCES` and :func:`marked_origin`.
+
 Run::
 
     py tools/_rename.py                    # summary + per-file table + couplings
@@ -54,6 +69,8 @@ Run::
     py tools/_rename.py --gate             # exit 1 unless every hit is explained
     py tools/_rename.py --allowlist        # each tolerated row: owner, reason, expiry
     py tools/_rename.py --lexicon          # residue vs retained name vs deferred
+    py tools/_rename.py --policy           # a name retired inside one meaning only (A42)
+    py tools/_rename.py --upstream         # which builder names this tool can cite, which not
     py tools/_rename.py --refs             # role targets and file:line anchors vs the tree
     py tools/_rename.py --project          # what the gate expects at the next merge
     py tools/_rename.py --drop W-ANNOT-TESTS          # dry run of one row's deletion
@@ -133,30 +150,70 @@ DELETE_IDENTIFIERS = frozenset(
     ]
 )
 
-#: the builder's own spellings. camelCase is the marker (NAMING.md W4): a
-#: backticked camelCase name is never a viewer symbol, so it is quoted evidence
-#: and survives every pass.
-UPSTREAM_NAMES = frozenset(
-    [
-        "PackedCluster",
-        "PackedInstance",
-        "PackedNode",
-        "PackedMaterialRange",
-        "PackedDecodeInfo",
-        "PackedBrick",
-        "AssemblyTreeResources",
-        "AssemblyTreeDefinitions",
-        "clusterOrder",
-        "clusterIndex",
-        "numClusterBricks",
-        "maxClusterBricks",
-        "voxelClusterIndices",
-        "appendCluster",
-        "addCluster",
-        "representationIndexToCluster",
-        "kCluster",
-    ]
+#: The builder's own spellings, each with the declaration this tree read it from.
+#:
+#: Round 4 replaced a *shape* rule with this *table*. The old :func:`is_upstream`
+#: answered "camelCase with no underscore and a retired noun inside" for the builder's
+#: case, and NAMING W4 was written as if the two were the same claim. They are not:
+#: a viewer name can be camelCase by accident. reviewer1's audit demonstrated the
+#: bypass with ``meshPartId``, and the same table the guess was seeded from had already
+#: blessed four spellings that do not exist in the mirrored builder at all -- checked
+#: on 2026-12-13 against ``ARP/Source/AssemblyTree``: ``clusterIndex`` occurs only as a
+#: local in ``Source/Samples/AssemblyTreeBaker/UnitTest/UnitTests.cpp:923``, while
+#: ``appendCluster``, ``representationIndexToCluster``, ``numClusterBricks`` and
+#: ``maxClusterBricks`` are absent from every header and source. The builder's real
+#: neighbours are ``meshClusterIndex``, ``voxelClusterIndices`` and ``targetNumBricks``.
+#:
+#: So an exemption is now a citation, and the citation is checked: a value here has to
+#: name a builder file (:func:`allowlist_selfcheck` refuses one that does not), and a
+#: name that is absent from the table is judged by what it is used for, exactly like any
+#: other identifier. A new builder spelling is admitted by adding a row here or by
+#: writing the source next to the site -- see :data:`UPSTREAM_MARK`.
+UPSTREAM_SOURCES = {
+    "PackedCluster": "Builder/AssemblyTreeResources.h:80 struct PackedCluster",
+    "PackedInstance": "Builder/AssemblyTreeResources.h:32 struct PackedInstance",
+    "PackedNode": "Builder/AssemblyTreeResources.h:52 struct PackedNode",
+    "PackedMaterialRange": "Builder/AssemblyTreeResources.h:106 struct PackedMaterialRange",
+    "PackedDecodeInfo": "Builder/AssemblyTreeResources.h:116 struct PackedDecodeInfo",
+    "PackedBrick": "Builder/AssemblyTreeResources.h:132 struct PackedBrick",
+    "AssemblyTreeResources": "Builder/AssemblyTreeResources.h:16 header of the packed records",
+    "AssemblyTreeDefinitions": "Builder/AssemblyTreeDefinitions.h:18 header of the constants",
+    "clusterOrder": "Builder/Encode/AssemblyTreeEncode.cpp:585 std::vector<uint32_t> clusterOrder",
+    "addCluster": "Builder/Encode/AssemblyTreeEncode.cpp:587 auto addCluster = [&]",
+    "voxelClusterIndices": "Builder/AssemblyTreeResources.h:202 std::vector<uint32_t> voxelClusterIndices",
+    "meshClusterIndex": "Builder/AssemblyTreeResources.h:63 uint32_t meshClusterIndex",
+    "meshCluster": "Builder/Encode/AssemblyTreeEncode.cpp:304 uint32_t meshCluster",
+    "ClusterFlagVoxel": "Builder/AssemblyTreeDefinitions.h:85 constexpr uint32_t ClusterFlagVoxel",
+    "partIndex": "Builder/ATreeBuilder.h:38 uint32_t partIndex of struct AssemblyNode",
+    "kArrayVoxelClusterIndices": "Builder/AssemblyTreeResources.cpp:45 enum kArrayVoxelClusterIndices",
+    "kArrayClusters": "Builder/AssemblyTreeResources.cpp:46 enum kArrayClusters",
+}
+
+#: A builder name this table cannot substantiate. Kept so ``--upstream`` can show that
+#: the claim was tested and refused rather than merely forgotten, and so the executor's
+#: ``KEEP_AS_IS`` list (``tools/_apply_naming.py:117``) has a counter-argument on record.
+UPSTREAM_REFUSED = (
+    "clusterIndex",
+    "appendCluster",
+    "representationIndexToCluster",
+    "numClusterBricks",
+    "maxClusterBricks",
+    "kCluster",
 )
+
+#: The origin marker. ``naming:keep`` records that the author wants a hit left alone;
+#: ``naming:upstream <file>:<line>`` records *why a builder name is a builder name*,
+#: which is the field the round 4 brief asked for. A line number inside a builder path is
+#: mandatory, so the marker cannot exempt a name by asserting "upstream": it can be walked
+#: back to one declaration.
+UPSTREAM_MARK = re.compile(
+    r"naming:upstream\s+((?:Builder|Source)/[A-Za-z0-9_./-]*\.(?:h|hpp|cpp|inl):\d+)")
+
+#: The same shape :data:`UPSTREAM_SOURCES` values must have. Checked without reading any
+#: file, so a citation that stops naming a declaration fails ``--selfcheck``.
+UPSTREAM_CITE_SHAPE = re.compile(
+    r"^Builder/[A-Za-z0-9_./-]*\.(?:h|hpp|cpp|inl):\d+\b")
+
 
 #: English, not a term. The two file:line sites are the only ``cluster`` nouns in
 #: the tree that are ordinary prose; NAMING.md rule 3 names them because a gate
@@ -251,6 +308,253 @@ HISTORY_MENTION = re.compile(
 )
 
 #: ---------------------------------------------------------------------------
+#: policy names (round 4, task 1): a name retired inside *one* meaning
+#:
+#: ``rank`` is not in :data:`TERMS` and must not be: it is an ordinary word, and the
+#: tree uses it correctly for the DFS preorder row index -- ``model.py:535`` builds it
+#: out of ``np.arange``, ``_derive_rows`` (``model.py:1037-1073``) counts preorder rows,
+#: and ``model.py:840-852`` maps them through ``node_at_row``/``row_of_node``. Nothing
+#: about those is A42's business, and a rule that flagged them would be the same mistake
+#: as the camelCase guess in the other direction: a shape standing in for a meaning.
+#:
+#: What *is* A42's business is the same word where it means "position in this node's
+#: LOD ladder". ``docs/NAMING.md`` A42 says so and marks it **open** at its own row
+#: (``voxel_label``'s parameter is still ``rank``), D02 explains that the number the
+#: label prints "is what changed ... what the second number means", and Q9 freezes the
+#: string while moving its meaning to the LOD index. reviewer2's R6 and my round 3
+#: report both had to state that as prose, because the gate keys on retired *nouns* and
+#: ``rank`` is not one: every identifier in ``def voxel_label(node, rank, lod_error)``
+#: is spelled correctly by the tool's own lights.
+#:
+#: So the check is a rule with a *scope*, and the scope is decided from evidence that is
+#: written into the report. Each occurrence gets one of four states and the basis that
+#: produced it:
+#:
+#: * ``violation``  -- basis A the enclosing function or the parameter list names the
+#:   ladder; basis B the line binds the name out of array arithmetic, so it indexes a
+#:   vector; basis C a ladder anchor on the line itself; basis D a ladder anchor inside
+#:   the three-line window that the occurrence is read in.
+#: * ``exempt``     -- the same four bases read the other way (a DFS/row anchor).
+#: * ``ambiguous``  -- both sides have anchors at the same basis; reported, never judged.
+#: * ``none``       -- no basis at all, or the word is ordinary prose. A word used as a
+#:   verb ("mesh rows rank as nothing") is not a name, so no rule retires it.
+POLICY_NAMES = ("rank",)
+
+#: Ladder names. Deliberately the *ladder*, not the noun "voxel": ``_voxel_span_pairs``
+#: and ``voxelIndexOffset`` are about array offsets and must not become violations just
+#: because a voxel is nearby -- that is the false positive the brief protects.
+POLICY_DEF_LOD = re.compile(
+    r"\b(?:def\s+|class\s+)?_?(?:representations?|voxel_label|mesh_label|_voxel_reps"
+    r"|ladder|lod_rows|lod_index|coarsest_voxel|finest_voxel|_lod_rank)\b"
+    r"|\blod_error\b",
+    re.I,
+)
+
+#: Row-index names: the DFS preorder machinery. ``_voxel_span_pairs`` and
+#: ``_check_voxel_spans`` are deliberately *absent* here -- their ``rank`` is exempt
+#: because it is bound out of ``np.arange``/``counts`` (basis B and D), which is the
+#: truthful reason, and putting them in a name list would have exempted any future
+#: ladder code that happens to sit in the same function.
+POLICY_DEF_DFS = re.compile(
+    r"\b(?:_derive_rows|derive_rows|preorder|dfs_|_hierarchy|node_at_row|row_of_node"
+    r"|parent_row)\b",
+    re.I,
+)
+
+#: A name bound out of numpy arithmetic is an index into an array, not a level of a
+#: ladder. This basis is what keeps ``model.py:535`` and ``model.py:1045`` exempt.
+POLICY_VECTOR = re.compile(
+    r"\b(?:np|numpy)\s*\.\s*(?:arange|full|zeros|ones|cumsum|repeat|flatnonzero"
+    r"|bincount|asarray|ascontiguousarray)\s*\(")
+
+#: Anchors that mean "this number is a position in the node's LOD ladder".
+POLICY_LOD_ANCHOR = re.compile(
+    r"\blod_error\b|\blod_index\b|\bLOD\b|voxel_label\(|\bladder\b"
+    r"|\.representations\(|\brepresentations\(|\bcoarsest\b|\bfinest\b"
+    r"|\blevels\b|enumerate\((?:ids|voxels|levels|reps|rows)\)|errors\[",
+    re.I,
+)
+
+#: Anchors that mean "this number is a row or a depth in the hierarchy".
+POLICY_DFS_ANCHOR = re.compile(
+    r"\bpreorder\b|\bdfs\b|\bdepth\b|node_at_row|row_of_node|parent_row|parent_of_row"
+    r"|max_depth|\bchild0\b|\bchild1\b|\broots\b|\bstarts\b|\bcounts\b"
+    r"|_derive_rows\(|\bnodes_of\b|\bpositions\b|\brows\b",
+    re.I,
+)
+
+#: Where the policy rule is allowed to speak. Only live code defines a name; documents
+#: describe one, and D02 records the old wording on purpose.
+POLICY_PATHS = ("atreeviewer/", "tests/", "tools/")
+
+#: The policy rules themselves.
+#:
+#: ``status`` is the enforcement switch, and it is the whole answer to "how does the
+#: gate say 'this is A42's todo' instead of just going red?". While a rule is
+#: ``pending`` every violation it finds is filed under :data:`KIND_POLICY_PENDING`,
+#: which row :data:`ALLOWLIST` entry ``W-POLICY-A42`` tolerates by naming the owner and
+#: the merge that owes the change, so it lands in the *deferred* class with a name
+#: attached. Flipping the one word to ``enforced`` makes the identical site a
+#: :data:`KIND_POLICY` action (residue) and its row then tolerates nothing, which
+#: :func:`allowlist_selfcheck` reports until the row is dropped -- so the rule cannot be
+#: left pending by inattention, and it cannot be enforced by deleting the evidence.
+POLICY_RULES = (
+    {
+        "rule": "A42",
+        "name": "rank",
+        "becomes": "lod_index",
+        "owner": "dev1",
+        "file_owners": (
+            ("atreeviewer/core/", "dev1"),
+            ("atreeviewer/cli/", "dev1"),
+            ("atreeviewer/ui/", "dev3"),
+            ("tests/", "dev5"),
+            ("tools/", "dev2"),
+        ),
+        "expires": "dev/1-w5 merge",
+        "status": "pending",
+        "cite": "docs/NAMING.md A42 (open), D02, Q9; CONTRACT 10.79 (LOD 0 is the finest)",
+        "why": "the ladder position is an LOD index, not a rank: Q9 froze the label "
+               "string and moved what its number means, and D02 says the produced value "
+               "is the LOD index of the level. The parameter name still says rank, so a "
+               "reader of the call site reads the retired positional meaning back in.",
+    },
+)
+
+
+def policy_owner(rule, path):
+    # type: (Mapping[str, object], str) -> str
+    """Who has to make one site go away, by the directory the site lives in."""
+    rel = normalise(path)
+    for prefix, owner in rule["file_owners"]:
+        if rel.startswith(prefix):
+            return owner
+    return str(rule["owner"])
+
+
+#: Every policy name the scanner met, with the state and the basis that decided it.
+#:
+#: The gate counts violations, and a rule that exempted everything would look identical
+#: to a rule that works. So the judgement is logged per site, including the sites the
+#: scope test refused to judge, and :func:`policy_lines` prints all four states. This is
+#: the evidence that ``model.py:535`` and ``_derive_rows`` are exempt *for a reason*, not
+#: by accident.
+POLICY_LOG = []  # type: List[Tuple[str, int, str, str, str, str]]
+
+
+def _policy_note(path, lineno, run, state, basis):
+    # type: (str, int, str, str, str) -> None
+    rule = policy_of(run)
+    POLICY_LOG.append((normalise(path), lineno, run, state, basis,
+                       policy_owner(rule, path) if rule else "-"))
+
+
+def _policy_site(path, lineno, run, lines):
+    # type: (str, int, str, Sequence[str]) -> Tuple[Optional[str], str, str]
+    """Judge one occurrence, log the state and the basis, and return the verdict."""
+    head = def_head_of(lines, lineno)
+    text = lines[lineno - 1] if 0 < lineno <= len(lines) else ""
+    window = "\n".join(lines[max(0, lineno - 4):lineno + 4])
+    verdict = policy_verdict(path, run, head, text, window)
+    _policy_note(path, lineno, run, verdict[0] or "none", verdict[1])
+    return verdict
+
+
+def policy_of(run):
+    # type: (str) -> Optional[Mapping[str, object]]
+    """The policy rule that governs this exact identifier, or None."""
+    if run in POLICY_NAMES:
+        for rule in POLICY_RULES:
+            if rule["name"] == run:
+                return rule
+    return None
+
+
+def def_head_of(lines, lineno):
+    # type: (Sequence[str], int) -> str
+    """The ``def``/``class`` head an occurrence is governed by, or "".
+
+    Basis A of :func:`policy_verdict`. The walk is the same bounded one
+    :func:`block_of` uses: start at the hit, go up until a line sits at a shallower
+    indentation, stop at a blank line or after 80 lines. A hit on the head line itself
+    (a parameter name) reads its own head, which is the case A42 names.
+    """
+    index = lineno - 1
+    if index < 0 or index >= len(lines):
+        return ""
+    hit = lines[index]
+    stripped = hit.strip()
+    if _DEF_HEAD.match(stripped):
+        return stripped
+    depth = line_indent(hit)
+    for walk in range(index - 1, max(-1, index - 81), -1):
+        raw = lines[walk]
+        if not raw.strip():
+            return ""
+        if line_indent(raw) >= depth:
+            continue
+        head = raw.strip()
+        return head if _DEF_HEAD.match(head) else ""
+    return ""
+
+
+_DEF_HEAD = re.compile(r"^(?:async\s+)?(?:def|class)\s+[A-Za-z_]")
+
+
+def policy_verdict(path, run, head, line, window):
+    # type: (str, str, str, str, str) -> Tuple[Optional[str], str, str]
+    """``(state, basis, kind)`` for one policy name, or ``(None, reason, "")``.
+
+    The four bases are tried in the order documented on :data:`POLICY_NAMES`, and the
+    returned basis string is what the report prints, so every judgement can be argued
+    with. Nothing here reads a file, which is what lets ``--selfcheck`` pin both the
+    ladder hits and the DFS exemptions.
+    """
+    rule = policy_of(run)
+    if rule is None:
+        return None, "no rule governs this name", ""
+    rel = normalise(path)
+    if not rel.startswith(POLICY_PATHS):
+        return None, "outside the policy scope", ""
+    if rel in SELF_REPORTING or rel in EXECUTOR_FILES:
+        return None, "the tool that states the rule", ""
+    if any(rel.startswith(pre) for pre in PROBE_PREFIXES):
+        return None, "a probe of a retired layout", ""
+    bases = (
+        ("A function name", head),
+        ("B array arithmetic", line if POLICY_VECTOR.search(line) else ""),
+        ("C line anchors", line),
+        ("D window anchors", window),
+    )
+    for label, text in bases:
+        if not text:
+            continue
+        if label.startswith("A"):
+            lod = bool(POLICY_DEF_LOD.search(text))
+            dfs = bool(POLICY_DEF_DFS.search(text))
+        elif label.startswith("B"):
+            # A rank built by array arithmetic is a row index: the LOD ladder of one node
+            # is walked with ``enumerate`` over a stored span, never manufactured out of
+            # ``arange``. If such a line also carries an LOD anchor the two readings are
+            # both live, so it is reported as ambiguous instead of quietly exempted.
+            lod = bool(POLICY_LOD_ANCHOR.search(text))
+            dfs = True
+        else:
+            lod = bool(POLICY_LOD_ANCHOR.search(text))
+            dfs = bool(POLICY_DFS_ANCHOR.search(text))
+        if lod and dfs:
+            return "ambiguous", label, ""
+        if lod:
+            return "violation", label, KIND_POLICY if rule["status"] == "enforced" \
+                else KIND_POLICY_PENDING
+        if dfs:
+            return "exempt", label, ""
+    return None, "no basis, so the word is prose or unjudged", ""
+
+
+
+
+#: ---------------------------------------------------------------------------
 #: A local named ``parts`` almost always holds fragments of one text line. The
 #: retired P3 grouping token is the one that is built from domain rows, so the
 #: domain words have to appear near it. Without this guard the scanner reports
@@ -321,6 +625,17 @@ KIND_COMMENT = "rewrite-comment"
 KIND_DOCSTRING = "rewrite-docstring"
 KIND_DOC_PROSE = "rewrite-doc-prose"
 KIND_UPSTREAM = "keep:upstream-name"
+#: A line that quotes the builder's *word* rather than one of its symbols: "the builder
+#: calls it part space". NAMING W5 counts these and allows exactly one inside the
+#: product, which :func:`origin_problems` is now the enforcement of. Kept apart from
+#: :data:`KIND_UPSTREAM` because one is a lookup against :data:`UPSTREAM_SOURCES` and the
+#: other is a quotation of a word, and the two need different rows: a symbol claim can be
+#: checked, a word claim is bounded by W5.
+#:
+#: The string is new, so docs/NAMING.md:880 and :1483, which list the dispositions and
+#: their counts, need a row for it. That is dev8's file, so it is a dispatch item and not
+#: an edit of mine.
+KIND_BUILDER_WORD = "keep:upstream-word"
 KIND_ENGLISH = "keep:english"
 KIND_BYTE = "keep:byte-authority"
 KIND_PROBE = "keep:forensic-probe"
@@ -345,6 +660,17 @@ KIND_REFUSAL = "keep:refusal-table"
 #: line has to be past-tense, so residue prose stays actionable.
 KIND_HISTORY = "keep:history-mention"
 
+#: Round 4 additions. ``rename-policy-name`` is a policy rule whose owner has already
+#: delivered (see :data:`POLICY_RULES`); ``keep:policy-pending`` is the same site while
+#: the named member still owes it, which is what keeps ``--gate`` red *with a reason*.
+KIND_POLICY = "rename-policy-name"
+KIND_POLICY_PENDING = "keep:policy-pending"
+#: A sentence that attributes a name to the builder, where the builder has no such
+#: symbol. The name is not retired and the sentence is not English: it is a claim about
+#: where a name comes from, and it is false. Reviewer1's R2 class, made checkable by
+#: :data:`UPSTREAM_SOURCES`.
+KIND_ORIGIN = "flag:false-origin-claim"
+
 DISPOSITIONS = (
     KIND_IDENTIFIER,
     KIND_HIDDEN,
@@ -359,6 +685,7 @@ DISPOSITIONS = (
     KIND_DOCSTRING,
     KIND_DOC_PROSE,
     KIND_UPSTREAM,
+    KIND_BUILDER_WORD,
     KIND_ENGLISH,
     KIND_BYTE,
     KIND_PROBE,
@@ -369,6 +696,9 @@ DISPOSITIONS = (
     KIND_ANNOTATED,
     KIND_REFUSAL,
     KIND_HISTORY,
+    KIND_POLICY,
+    KIND_POLICY_PENDING,
+    KIND_ORIGIN,
 )
 
 #: which classes an action pass must touch at all
@@ -386,6 +716,8 @@ ACTION_KINDS = frozenset(
         KIND_COMMENT,
         KIND_DOCSTRING,
         KIND_DOC_PROSE,
+        KIND_POLICY,
+        KIND_ORIGIN,
     ]
 )
 
@@ -505,12 +837,60 @@ def term_of(run: str) -> Optional[str]:
     return None
 
 
-def is_upstream(run: str) -> bool:
-    if run in UPSTREAM_NAMES:
-        return True
-    # W4: a camelCase run carrying the retired noun is a builder symbol.
+def camel_term(run: str) -> bool:
+    """The *shape* NAMING W4 claimed marks a builder symbol: camelCase, no underscore.
+
+    This is kept only as a candidate detector, never as a verdict. It decides whether a
+    run is worth reading at all; :func:`classify` then needs :data:`UPSTREAM_SOURCES` or
+    an :data:`UPSTREAM_MARK` to exempt it. Round 3 used the shape as the verdict, and
+    that is the hole reviewer1 put ``meshPartId`` through.
+    """
     if term_of(run) is None:
         return False
+    return bool(re.search(r"[a-z][A-Z]", run)) and "_" not in run
+
+
+def is_candidate(run: str) -> bool:
+    """Whether this run has to be classified at all.
+
+    A retired noun anywhere in the run is enough (``meshPartId`` speaks ``part`` whatever
+    its case), as is a name the table cites or refused. Adding bare camelCase here would
+    make every ``lodError`` in a comment a candidate for the English bucket.
+    """
+    return (term_of(run) is not None or run in UPSTREAM_SOURCES
+            or run in UPSTREAM_REFUSED)
+
+
+def symbol_shape(run: str) -> bool:
+    """True when the run is written like a symbol rather than like an English noun.
+
+    The origin tests need this: "the builder calls it *part* space" quotes a word (W5
+    allows it and Q1 retires it in the viewer), while "the builder record has
+    *clusterIndex*" quotes an identifier, and an identifier can be looked up.
+    """
+    return run != run.lower() or "_" in run
+
+
+def marked_origin(text):
+    # type: (str) -> str
+    """The builder source an ``naming:upstream`` marker on this line cites, or ""."""
+    match = UPSTREAM_MARK.search(text or "")
+    return match.group(1) if match else ""
+
+
+def is_upstream(run: str) -> bool:
+    """True only for a name that :data:`UPSTREAM_SOURCES` cites to a builder file.
+
+    The round 3 body of this function answered the camelCase question, so it returned
+    True for names the builder does not have. It is now a table lookup, and the second
+    half of the claim -- a marker written beside the site -- is decided in
+    :func:`classify`, which is the only place that can see the line.
+    """
+    return run in UPSTREAM_SOURCES
+
+
+def camel_case(run: str) -> bool:
+    """Any camelCase run, whether or not it carries a retired noun."""
     return bool(re.search(r"[a-z][A-Z]", run)) and "_" not in run
 
 
@@ -591,8 +971,25 @@ def classify(
         return KIND_EXECUTOR, "the rename map spells both sides (section 7)"
     if ANNOTATION.search(context):
         return KIND_ANNOTATED, "marked by the author, listed in NAMING.md 9.7"
+    marked = marked_origin(context) or marked_origin(near or "")
+    if marked and (quoted_run(context, run) or run in context):
+        # The author cited a builder file next to the name. This is the annotation half
+        # of the round 4 rule: an exemption needs a source, and here it is, in the note,
+        # where --allowlist and --all both print it.
+        return KIND_UPSTREAM, "marked origin %s" % marked
     if is_upstream(run):
-        return KIND_UPSTREAM, "builder symbol, W2/W4 quotation"
+        return KIND_UPSTREAM, "builder symbol, %s (W2/W4)" % UPSTREAM_SOURCES[run]
+    if BUILDER_ATTRIBUTION.search(context) and symbol_shape(run) and not marked:
+        # The sentence says the builder owns this name, and the table says it does not.
+        # This has to be decided before the quoted-name class, because the very sites that
+        # misclaim an origin are the ones that write the name in backticks. reviewer1's
+        # ``meshPartId`` is the shape; ``clusterIndex`` at container.py:1002 is the live
+        # instance -- the builder has that name only as a local in
+        # Source/Samples/AssemblyTreeBaker/UnitTest/UnitTests.cpp:923, and its record
+        # fields are ``meshClusterIndex`` and ``voxelClusterIndices``.
+        return KIND_ORIGIN, ("says %s is the builder's name; %s has no such symbol "
+                             "(--upstream lists what it does have)"
+                             % (run, "ARP/Source/AssemblyTree"))
     if term_of(run) is None:
         return KIND_ENGLISH, "not a domain term"
     if run.lower() in BUILDER_SNAKE and _quoted_builder(context, run):
@@ -620,7 +1017,13 @@ def classify(
 
     if ((in_comment or in_string or doc_block or path.endswith(".md"))
             and BUILDER_ATTRIBUTION.search(context)):
-        return KIND_UPSTREAM, "quoted builder wording, W5 mention"
+        # Only the W5 mention is reachable from here: a *symbol* attributed to the builder
+        # was already judged by the origin test above, which is the branch that turns a
+        # wrong claim into residue. A plain word has no declaration to look up, so the
+        # sentence stays and the count is capped by :func:`origin_problems` instead.
+        if not symbol_shape(run):
+            return KIND_BUILDER_WORD, "quoted builder wording, W5 mention"
+        return KIND_BUILDER_WORD, "builder symbol the table or a marker vouches for, W5 mention"
 
     # ---- english prose that merely contains the word
     if not in_string and not in_comment and not path.endswith((".py",)) and not code_span:
@@ -634,7 +1037,7 @@ def classify(
     if not in_string and not in_comment and path.endswith(".py"):
         if lower in ("part_index", "partindex", "add_part", "_part_ids"):
             return KIND_DELETE, "P1 source-mesh identity has no v4 source"
-        if lower in ("part", "parts") and re.search(r"\.\s*split\s*\(|\.\s*strip\s*\(|join\s*\(", context):
+        if lower in ("part", "parts") and re.search(r"\.\s*split\s*\(|\.\s*strip\s*\(|\bjoin\s*\(", context):
             # The binding itself is a text operation, so the neighbours cannot make
             # it a grouping of domain rows (P4).
             return KIND_ENGLISH, "bound out of a text split on its own line (P4)"
@@ -910,6 +1313,14 @@ def scan_python(path, text):
 
     for tok in tokens:
         if tok.type == tokenize.NAME:
+            if policy_of(tok.string) is not None:
+                # A policy name is not a retired noun, so it never reaches classify. It
+                # is judged by its scope instead, and the scope is decided from the
+                # enclosing function, the assignment shape and the line's anchors.
+                state, basis, kind = _policy_site(path, tok.start[0], tok.string, lines)
+                if state == "violation":
+                    hits.append(Hit(path, tok.start[0], tok.string, kind,
+                                    "%s: %s" % (basis, policy_reason(tok.string, path))))
             if term_of(tok.string) is None:
                 continue
             index = tok.start[0] - 1
@@ -927,7 +1338,7 @@ def scan_python(path, text):
             context = _context_of(lines, tok.start[0])
             base = starts[tok.start[0] - 1] + tok.start[1] if tok.start[0] - 1 < len(starts) else 0
             for run, offset in _runs_in(raw):
-                if term_of(run) is None and not is_upstream(run):
+                if not is_candidate(run):
                     continue
                 where = line_at(starts, base + offset, tok.start[0])
                 if where != tok.start[0]:
@@ -939,13 +1350,53 @@ def scan_python(path, text):
             context = tok.string
             base = starts[tok.start[0] - 1] if tok.start[0] - 1 < len(starts) else 0
             for run, offset in _runs_in(tok.string):
-                if term_of(run) is None and not is_upstream(run):
+                if not is_candidate(run):
                     continue
                 where = line_at(starts, base + offset, tok.start[0])
                 kind, note = classify(path, run, context, False, True, False, False,
                                       None, block_of(lines, where))
                 hits.append(Hit(path, where, run, kind, note))
+    hits.extend(policy_mentions(path, lines, doc_lines))
     return _drop_duplicates(_apply_keep_blocks(hits, lines)), None
+
+
+def policy_reason(run, path=""):
+    # type: (str, str) -> str
+    """What to call it instead, and who owes the change.
+
+    Short on purpose: this string lands in ``--all``, where one line per site has to stay
+    readable. The ruling sentence, the citation and the per-file owner are printed once
+    each by :func:`policy_lines`.
+    """
+    rule = policy_of(run)
+    if rule is None:
+        return ""
+    return ("means the LOD index, name it %s [%s, owner %s, expires %s]"
+            % (rule["becomes"], rule["rule"],
+               policy_owner(rule, path) if path else rule["owner"], rule["expires"]))
+
+
+
+#: A comment or docstring line that quotes the policy name as a spelling. It is the
+#: rename's own documentation half: ``voxel_label``'s docstring explains ``rank`` as the
+#: stored position, and renaming the parameter without the sentence leaves a definition of
+#: a name that no longer exists. An *unquoted* occurrence is prose ("mesh rows rank as
+#: nothing"), which is the word used as a verb and no rule retires that.
+def policy_mentions(path, lines, doc_lines):
+    # type: (str, Sequence[str], set) -> List[Hit]
+    out = []  # type: List[Hit]
+    for number, raw in enumerate(lines, 1):
+        if not (raw.strip().startswith("#") or number in doc_lines):
+            continue
+        for name in POLICY_NAMES:
+            if not re.search(r"(?:``|`|\"|')%s(?:``|`|\"|')" % re.escape(name), raw):
+                continue
+            state, basis, kind = _policy_site(path, number, name, lines)
+            if state == "violation":
+                out.append(Hit(path, number, name, kind,
+                               "quoted name in prose the same basis governs: %s"
+                               % policy_reason(name, path)))
+    return out
 
 
 def _docstring_lines(text):
@@ -997,7 +1448,7 @@ def _runs_in(text):
     found = []  # type: List[Tuple[str, int]]
     for match in _RUN.finditer(text):
         run = match.group(0)
-        if term_of(run) is not None or is_upstream(run):
+        if is_candidate(run):
             found.append((run, match.start()))
     return found
 
@@ -1029,7 +1480,7 @@ def scan_text(path, text):
             continue
         comment = _comment_part(path, line)
         for run, _offset in _runs_in(line):
-            if term_of(run) is None and not is_upstream(run):
+            if not is_candidate(run):
                 continue
             code_span = _in_backticks(line, run) or inside_fence
             in_comment = code_span is False and comment is not None and run in comment
@@ -1040,6 +1491,16 @@ def scan_text(path, text):
             kind, note = classify(path, run, line, False, in_comment, False, code_span,
                                   None, block_of(source, number))
             hits.append(Hit(path, number, run, kind, note))
+        if path.endswith(".wgsl"):
+            # A shader has no tokenizer here, so a policy name is found the same way the
+            # retired nouns are: whole word, on the line, judged by that line's anchors.
+            for name in POLICY_NAMES:
+                if not re.search(r"\b%s\b" % re.escape(name), line):
+                    continue
+                state, basis, kind = _policy_site(path, number, name, source)
+                if state == "violation":
+                    hits.append(Hit(path, number, name, kind,
+                                    "%s: %s" % (basis, policy_reason(name, path))))
     return _drop_duplicates(hits)
 
 
@@ -1199,6 +1660,9 @@ def scan_repository(root, only=None):
     # type: (str, Optional[Sequence[str]]) -> Tuple[List[Hit], List[str]]
     hits = []  # type: List[Hit]
     degraded = []  # type: List[str]
+    # The policy log is per scan, so a second call in one process cannot report a site
+    # the first call saw.
+    del POLICY_LOG[:]
     for rel, text in iter_files(root, only):
         if rel.endswith(".py") and not rel.endswith(("__pycache__",)):
             found, problem = scan_python(rel, text)
@@ -1240,18 +1704,52 @@ ALLOW_BEGIN = "# >>> allow "
 ALLOW_END = "# <<< allow "
 
 ALLOWLIST = (
+    # >>> allow W-POLICY-A42
+    (
+        "W-POLICY-A42",
+        (),
+        KIND_POLICY_PENDING,
+        "dev1",
+        "NAMING A42/D02: ``rank`` where it means a position in a node's LOD ladder is "
+        "a policy violation, not a retired noun, so the word scan cannot see it at all. "
+        "dev1 is landing the rename on dev/1-w5 this round; until that merge the sites "
+        "are counted here with their file owner, and flipping A42 to enforced moves "
+        "every one of them into residue",
+        "dev/1-w5 merge",
+    ),
+    # <<< allow W-POLICY-A42
     # >>> allow W-BUILDER
     (
         "W-BUILDER",
         (),
         KIND_UPSTREAM,
         "dev2",
-        "the builder's own spellings (PackedCluster, voxelClusterIndices, "
-        "clusterOrder, maxClusterBricks, part space as UE names it) quoted as the "
-        "byte authority; NAMING W2/W4 rules they are not ours to rename",
+        "the builder's own spellings, each one cited to a declaration in "
+        "ARP/Source/AssemblyTree by :data:`UPSTREAM_SOURCES` or by an inline "
+        "``naming:upstream <file>:<line>`` marker: PackedCluster, voxelClusterIndices, "
+        "meshClusterIndex, ClusterFlagVoxel, partIndex, clusterOrder are the byte "
+        "authority, and NAMING W2 says they are not ours to rename. Round 4 removed "
+        "clusterIndex, numClusterBricks, maxClusterBricks, appendCluster, "
+        "representationIndexToCluster and kCluster from that claim: the mirrored builder "
+        "has no such symbol, so a sentence that says it does is now residue "
+        "(flag:false-origin-claim), not an exemption",
         None,
     ),
     # <<< allow W-BUILDER
+    # >>> allow W-BUILDER-WORD
+    (
+        "W-BUILDER-WORD",
+        (),
+        KIND_BUILDER_WORD,
+        "dev3/dev8 by file",
+        "NAMING W5: a sentence that quotes the builder's *word* rather than one of its "
+        "symbols ('the builder calls it part space') records where a name came from, and "
+        "W5 bounds it to exactly one site inside the product, which --upstream counts. "
+        "Rewriting the quote would delete the attribution, which is the whole reason the "
+        "viewer name is what it is",
+        None,
+    ),
+    # <<< allow W-BUILDER-WORD
     # >>> allow W-ENGLISH-CORE
     (
         "W-ENGLISH-CORE",
@@ -1570,6 +2068,7 @@ LEX_ROLE = {
     KIND_DOCSTRING: (LEX_RESIDUE, "prose-docstring"),
     KIND_DOC_PROSE: (LEX_RESIDUE, "prose-document"),
     KIND_UPSTREAM: (LEX_EXEMPT, "upstream-symbol"),
+    KIND_BUILDER_WORD: (LEX_EXEMPT, "upstream-word"),
     KIND_ENGLISH: (LEX_EXEMPT, "english-idiom"),
     KIND_BYTE: (LEX_EXEMPT, "byte-authority"),
     KIND_PROBE: (LEX_EXEMPT, "forensic-probe"),
@@ -1580,6 +2079,9 @@ LEX_ROLE = {
     KIND_ANNOTATED: (LEX_EXEMPT, "author-marked"),
     KIND_REFUSAL: (LEX_EXEMPT, "refusal-table"),
     KIND_HISTORY: (LEX_EXEMPT, "history-mention"),
+    KIND_POLICY: (LEX_RESIDUE, "policy-name"),
+    KIND_POLICY_PENDING: (LEX_DEFERRED, "policy-name-pending"),
+    KIND_ORIGIN: (LEX_RESIDUE, "origin-claim"),
 }
 
 #: allowlist rule -> (class, reviewer1 citation).  The class is what the row claims the
@@ -1588,7 +2090,9 @@ LEX_ROLE = {
 #: entry, and an expiring row may not claim ``exempt``: a third-party name does not come
 #: with a deadline, and a deadline means somebody owes work, which is ``deferred``.
 ROW_CLASS = {
-    "W-BUILDER": (LEX_EXEMPT, "none: builder spelling, NAMING W2/W4"),
+    "W-BUILDER": (LEX_EXEMPT, "none: builder spelling, cited by UPSTREAM_SOURCES"),
+    "W-BUILDER-WORD": (LEX_EXEMPT, "W5: quoted builder word, capped at one in the product"),
+    "W-POLICY-A42": (LEX_DEFERRED, "R6/A42: rank-as-LOD-index, dev1 lands it on dev/1-w5"),
     "W-ENGLISH-CORE": (LEX_EXEMPT, "none: not a domain term (P4)"),
     "W-ENGLISH-TESTS": (LEX_EXEMPT, "none: not a domain term (P4)"),
     "W-ENGLISH-DOCS": (LEX_EXEMPT, "none: not a domain term (P4)"),
@@ -1696,6 +2200,188 @@ def lexicon_lines(hits):
         for key in sorted(files, key=lambda item: (-files[item], item)):
             out.append("  %-66s %4d" % (key, files[key]))
     return out
+
+
+# ---------------------------------------------------------------------------
+# the policy-name report (round 4, task 1)
+#
+# :func:`classify` decides a *spelling*: is this run a retired noun, and if so is it
+# excused. That question has no answer for ``rank``, which is an ordinary English word
+# the tree uses correctly in one place (the DFS preorder row index) and for the retired
+# LOD meaning in another (NAMING A42, open). A gate that cannot tell those apart has to
+# stay silent, which is how both reviewer2's R6 and my own round 3 report ended up
+# describing the defect in prose while the tool reported a clean tree.
+#
+# The report below is the part that prose cannot fake: every occurrence, its state, and
+# the basis that produced the state. Without the exempt and unjudged sites printed, the
+# rule would be unfalsifiable -- a scope test narrow enough to avoid every false positive
+# looks exactly like a scope test that never fires.
+def _pattern_tokens(pattern):
+    # type: (str) -> List[str]
+    """The literal names a scope regex matches on, in order, deduplicated.
+
+    The report shows the rule's evidence rather than a copy of it: these lists come out of
+    :data:`POLICY_LOD_ANCHOR` and :data:`POLICY_DFS_ANCHOR` themselves, so a scope anchor
+    added to a pattern appears in ``--policy`` in the same edit, and one removed from it
+    cannot keep being advertised by the print.
+    """
+    cleaned = re.sub(r"\\[bBdDwWsS]", " ", pattern)
+    seen = set()  # type: set
+    out = []  # type: List[str]
+    for name in re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", cleaned):
+        if name.lower() in _SCOPE_NOISE or name.isdigit():
+            continue
+        if name not in seen:
+            seen.add(name)
+            out.append(name)
+    return out
+
+
+#: Words the scope patterns borrow from python syntax, not from the domain.
+_SCOPE_NOISE = frozenset(["def", "class", "async", "numpy", "const", "true", "false",
+                          "none", "int", "str", "float", "return"])
+
+
+def policy_lines(hits):
+    # type: (Sequence[Hit]) -> List[str]
+    states = ("violation", "exempt", "ambiguous", "none")
+    tally = dict((state, 0) for state in states)
+    for _path, _line, _run, state, _basis, _owner in POLICY_LOG:
+        tally[state] = tally.get(state, 0) + 1
+    out = [
+        "=" * 74,
+        "policy names: a word retired inside one meaning, not across the tree",
+        "=" * 74,
+    ]
+    for rule in POLICY_RULES:
+        sites = [row for row in POLICY_LOG if row[2] == rule["name"]]
+        pending = [row for row in sites if row[3] == "violation"
+                   and rule["status"] == "pending"]
+        out.append("")
+        out.append("%s  %s -> %s   status %s (%s)   default owner %s   expires %s"
+                   % (rule["rule"], rule["name"], rule["becomes"], rule["status"],
+                      KIND_POLICY if rule["status"] == "enforced" else KIND_POLICY_PENDING,
+                      rule["owner"], rule["expires"]))
+        out.append("  why   %s" % rule["why"])
+        out.append("  cite  %s" % rule["cite"])
+        out.append("  scope bases, in order: A function name, B array arithmetic, "
+                   "C line anchors, D window anchors")
+        out.append("  exempt anchors: %s" % ", ".join(_pattern_tokens(POLICY_DFS_ANCHOR.pattern)))
+        out.append("  violation anchors: %s" % ", ".join(_pattern_tokens(POLICY_LOD_ANCHOR.pattern)))
+        out.append("  sites (%d judged as the rule's own violation class)" % len(pending))
+        for path, line, _run, _state, basis, owner in sorted(
+                pending, key=lambda row: (row[0], row[1])):
+            out.append("    %-46s %4d  owner %-6s  %s" % (path, line, owner, basis))
+        by_file = {}  # type: Dict[str, int]
+        for path, _line, _run, _state, _basis, owner in pending:
+            by_file[path] = by_file.get(path, 0) + 1
+        if by_file:
+            out.append("  dispatch, one commit per file")
+            for path in sorted(by_file):
+                owner = [row[5] for row in pending if row[0] == path][0]
+                out.append("    %-46s %3d  %s" % (path, by_file[path], owner))
+    out.append("")
+    out.append("every occurrence the scanner met, with the basis that decided it")
+    for path, line, run, state, basis, owner in sorted(POLICY_LOG):
+        out.append("  %-10s %-46s %5d  %-6s  %s" % (state, path, line, owner, basis))
+    out.append("")
+    out.append("counts: violation %d, exempt %d, ambiguous %d, unjudged prose %d, total %d"
+               % (tally["violation"], tally["exempt"], tally["ambiguous"],
+                  tally["none"], len(POLICY_LOG)))
+    if not tally["exempt"]:
+        out.append("  WARNING no occurrence was exempted, which means the scope test has "
+                   "not been shown to distinguish anything: the DFS sites must be listed")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# the upstream-origin report (round 4, task 2)
+#
+# NAMING W4 said camelCase marks a builder symbol, and the scanner made that a verdict.
+# reviewer1's audit showed a viewer name could wear the same case, so the claim is now a
+# table entry that cites a declaration, or a ``naming:upstream`` marker on the line, and
+# this report is what makes the difference visible: it lists what the *shape* rule would
+# have exempted, what the *table* exempts, and what is left over as residue.
+def origin_lines(hits):
+    # type: (Sequence[Hit]) -> List[str]
+    live = {}  # type: Dict[str, List[Hit]]
+    for hit in hits:
+        live.setdefault(hit.run, []).append(hit)
+    out = [
+        "=" * 74,
+        "upstream claims: every exemption that says the builder owns this name",
+        "=" * 74,
+        "",
+        "cited declarations (keep:upstream-name is only reachable through this table "
+        "or a naming:upstream marker)",
+    ]
+    for name in sorted(UPSTREAM_SOURCES):
+        sites = live.get(name, [])
+        out.append("  %-28s %3d  %s" % (name, len(sites), UPSTREAM_SOURCES[name]))
+        if not sites:
+            out.append("      note: no occurrence in the tree; kept because the builder "
+                       "declares it, so a future reader meets it already sourced")
+    out.append("")
+    out.append("refused claims (no such symbol in the mirrored builder)")
+    for name in sorted(UPSTREAM_REFUSED):
+        sites = live.get(name, [])
+        out.append("  %-28s %3d  was exempt by shape until round 4" % (name, len(sites)))
+        for hit in sorted(sites, key=lambda item: (normalise(item.path), item.line))[:4]:
+            out.append("      %-52s %s" % ("%s:%d" % (normalise(hit.path), hit.line),
+                                           hit.kind))
+    out.append("")
+    out.append("what the old shape rule exempted, and what it exempts now")
+    shape = [run for run in sorted(live) if camel_term(run)]
+    for run in shape:
+        kinds = sorted(set(hit.kind for hit in live[run]))
+        verdict = ("still exempt: %s" % UPSTREAM_SOURCES[run]) if run in UPSTREAM_SOURCES \
+            else ("refused: now %s" % ", ".join(kinds))
+        out.append("  %-28s %3d  shape yes  %s" % (run, len(live[run]), verdict))
+    out.append("")
+    marked = [hit for hit in hits if "marked origin" in (hit.note or "")]
+    out.append("naming:upstream markers in the tree: %d" % len(marked))
+    for hit in sorted(marked, key=lambda item: (normalise(item.path), item.line))[:8]:
+        out.append("  %-52s %s" % ("%s:%d" % (normalise(hit.path), hit.line), hit.note))
+    words = [hit for hit in hits if hit.kind == KIND_BUILDER_WORD]
+    product = [hit for hit in words if normalise(hit.path).startswith("atreeviewer/")]
+    out.append("")
+    out.append("W5 builder-word mentions: %d total, %d inside the product (W5 cap %d)"
+               % (len(words), len(product), W5_PRODUCT_CAP))
+    for hit in sorted(words, key=lambda item: (normalise(item.path), item.line))[:8]:
+        out.append("  %-52s %s" % ("%s:%d" % (normalise(hit.path), hit.line), hit.run))
+    origin = [hit for hit in hits if hit.kind == KIND_ORIGIN]
+    out.append("")
+    out.append("false origin claims, which are residue: %d" % len(origin))
+    for hit in sorted(origin, key=lambda item: (normalise(item.path), item.line)):
+        out.append("  %-52s %s" % ("%s:%d" % (normalise(hit.path), hit.line), hit.run))
+    return out
+
+
+def origin_problems(hits):
+    # type: (Sequence[Hit]) -> List[str]
+    """What the gate refuses to accept about an origin claim."""
+    problems = []  # type: List[str]
+    for name in sorted(UPSTREAM_SOURCES):
+        cite = str(UPSTREAM_SOURCES[name])
+        if not UPSTREAM_CITE_SHAPE.search(cite):
+            problems.append("UPSTREAM_SOURCES[%s] cites no builder declaration: %r"
+                            % (name, cite))
+        if name in UPSTREAM_REFUSED:
+            problems.append("%s is both cited and refused" % name)
+    words = [hit for hit in hits if hit.kind == KIND_BUILDER_WORD]
+    product = [hit for hit in words if normalise(hit.path).startswith("atreeviewer/")]
+    if len(product) > W5_PRODUCT_CAP:
+        problems.append("W5 allows %d builder-word mentions inside the product, found %d: %s"
+                        % (W5_PRODUCT_CAP, len(product),
+                           ", ".join(sorted(set("%s:%d" % (normalise(h.path), h.line)
+                                                for h in product)))))
+    return problems
+
+
+#: NAMING W5: a sentence may quote the builder's word for a viewer concept exactly once
+#: inside the product, because a second one teaches a reader that the old noun is still a
+#: live field. :func:`origin_problems` is that bound, and the count is printed.
+W5_PRODUCT_CAP = 1
 
 
 # ---------------------------------------------------------------------------
@@ -2157,7 +2843,11 @@ def _describe(kind):
         KIND_COMMENT: "2.D",
         KIND_DOCSTRING: "2.D",
         KIND_DOC_PROSE: "W1..W7",
-        KIND_UPSTREAM: "W2/W4",
+        KIND_UPSTREAM: "W2/W4 sourced",
+        KIND_BUILDER_WORD: "W5 word",
+        KIND_POLICY: "A42/D02",
+        KIND_POLICY_PENDING: "A42 open",
+        KIND_ORIGIN: "R2 origin",
         KIND_ENGLISH: "P4",
         KIND_BYTE: "Q2",
         KIND_PROBE: "scratch",
@@ -2246,7 +2936,7 @@ SELFCHECK_CASES = (
      False, True, False, False, KIND_BYTE),
     ("atreeviewer/core/model.py", "part",
      'SPACE_LOCAL = "local"  # format 4 name; the builder calls it part space',
-     False, True, False, False, KIND_UPSTREAM),
+     False, True, False, False, KIND_BUILDER_WORD),
     ("tools/_apply_naming.py", "cluster", '("cluster", "representation"),',
      False, False, False, False, KIND_EXECUTOR),
     ("tools/_mip_scan.py", "clusters", "clusters = hdr['clusters']",
@@ -2295,7 +2985,141 @@ SELFCHECK_CASES = (
     # Present tense residue is still residue even next to the word "retired".
     ("docs/FORMAT.md", "cluster", "each cluster holds the voxel bricks under it",
      False, False, False, False, KIND_DOC_PROSE),
+    # ---- round 4: an origin claim needs a source, the shape is not one
+    # reviewer1's exact bypass: a viewer identifier in camelCase and no underscore. The
+    # round 3 rule read the shape as the builder's signature and exempted it.
+    ("atreeviewer/core/model.py", "meshPartId", "meshPartId = row[3]",
+     False, False, False, False, KIND_IDENTIFIER),
+    # Prose that *says* the builder owns the name can now be looked up, and the table has
+    # no such field, so the sentence is the thing to fix.
+    ("docs/FORMAT.md", "meshPartId", "the builder field `meshPartId` names the mesh row",
+     False, False, False, False, KIND_ORIGIN),
+    # A name the table cites to a declaration still reads as the builder's, with no marker.
+    ("atreeviewer/core/container.py", "meshClusterIndex", "record.meshClusterIndex = 0",
+     False, False, False, False, KIND_UPSTREAM),
+    # And a marker that cites a declaration exempts a name the table does not carry,
+    # which is the only way a genuinely upstream name outside the table survives.
+    ("atreeviewer/core/container.py", "targetNumBricks",
+     "# naming:upstream Builder/ATreeBuilder.cpp:64 targetNumBricks",
+     False, True, False, False, KIND_UPSTREAM),
+    # W5 mention: a plain word attributed to the builder has no declaration to check.
+    ("atreeviewer/core/model.py", "cluster",
+     "# the builder calls this the cluster array; the viewer says representation",
+     False, True, False, False, KIND_BUILDER_WORD),
 )
+
+
+#: The A42 judgement, pinned both ways, in the same spirit as :data:`SELFCHECK_CASES`.
+#: Rows are ``(path, run, head, line, window, want_state, want_basis, want_kind)`` and
+#: every string is copied from the live tree, so a case that passes is a statement about
+#: the code the rule was written for: the first block is the ladder meaning (the rule must
+#: fire), the second is the DFS preorder rank at ``model.py`` 535 / 840-852 / 1043-1073
+#: (it must not), and the third is what the rule deliberately refuses to judge.
+POLICY_CASES = (
+    # ---- positive: ``rank`` standing for a position in a node's LOD span
+    ("atreeviewer/core/model.py", "rank",
+     "def voxel_label(node, rank, lod_error):",
+     '    return "node %d voxel LOD %d (%.4f)" % (node, rank, lod_error)',
+     "", "violation", "A function name", KIND_POLICY_PENDING),
+    ("atreeviewer/core/model.py", "rank", "",
+     "                        label=voxel_label(node, int(rank), float(errors[rank])),",
+     "", "violation", "C line anchors", KIND_POLICY_PENDING),
+    ("atreeviewer/ui/facade.py", "rank", "",
+     '                    "lod_index": rank,',
+     "", "violation", "C line anchors", KIND_POLICY_PENDING),
+    ("atreeviewer/cli/_fallback.py", "rank", "",
+     "            for rank, level in enumerate(levels):",
+     "", "violation", "C line anchors", KIND_POLICY_PENDING),
+    # basis D: the line alone says nothing, the enclosing ladder does.
+    ("atreeviewer/core/model.py", "rank", "",
+     "                offset = rank + 1",
+     "def _voxel_ladder(node):\n    errors = levels['lod_error']\n    offset = rank + 1",
+     "violation", "D window anchors", KIND_POLICY_PENDING),
+    # both meanings on one line is reported, not guessed.
+    ("atreeviewer/core/model.py", "rank", "",
+     "        node_at_row[rank] = np.arange(count, dtype=np.int64) + errors[rank]",
+     "", "ambiguous", "B array arithmetic", ""),
+    # ---- negative: the DFS preorder rank, which A42 does not touch
+    ("atreeviewer/core/model.py", "rank",
+     "def _derive_rows(self, depth, parent, child0, child1, has1, roots, size, count):",
+     "        rank = self._derive_rows(depth, parent, child0, child1, has1, roots, size)",
+     "", "exempt", "A function name", ""),
+    ("atreeviewer/core/model.py", "rank", "",
+     "        rank = np.arange(int(counts.sum()), dtype=np.int64) - np.repeat(starts, counts)",
+     "", "exempt", "B array arithmetic", ""),
+    ("atreeviewer/core/model.py", "rank", "",
+     "        parent_row[has_parent] = rank[parent_of_row[has_parent].astype(np.int64)]",
+     "", "exempt", "C line anchors", ""),
+    ("atreeviewer/core/model.py", "rank", "",
+     "        base = rank + size",
+     "        # walk the preorder once, then row_of_node is monotone\n        base = rank + size",
+     "exempt", "D window anchors", ""),
+    # ---- and the places the rule keeps its hands off
+    # Outside the policy scope: a table column header in the readme is not a symbol.
+    ("README.md", "rank", "", "| rank | the LOD index of the level |", "", None,
+     "outside the policy scope", ""),
+    # This file states the rule, so its own prose is not a violation of it.
+    ("tools/_rename.py", "rank", "def voxel_label(node, rank, lod_error):", "", "",
+     None, "the tool that states the rule", ""),
+    # A probe of the retired layout reads the old order on purpose.
+    ("tools/_ladder_scan.py", "rank", "def voxel_label(node, rank, lod_error):", "", "",
+     None, "a probe of a retired layout", ""),
+    # A word no rule governs is not this rule's business either.
+    ("atreeviewer/core/model.py", "row", "def voxel_label(node, rank, lod_error):",
+     "", "", None, "no rule governs this name", ""),
+)
+
+
+def policy_selfcheck():
+    # type: () -> List[str]
+    """Ask the scope test the four bases, and refuse a change of mind.
+
+    The states are the point: a rule that only ever says ``violation`` is a rename of the
+    whole tree, and one that only ever says ``exempt`` is not a rule. So both directions
+    are pinned here, and the counts of each are printed by ``--policy`` alongside every
+    site the real scan judged.
+    """
+    problems = []  # type: List[str]
+    states = set()  # type: set
+    for case_path, run, head, line, window, want_state, want_basis, want_kind in POLICY_CASES:
+        state, basis, kind = policy_verdict(case_path, run, head, line, window)
+        if state != want_state or basis != want_basis or kind != want_kind:
+            problems.append("  policy %s %r -> %s/%s/%s, want %s/%s/%s"
+                            % (case_path, run, state or "-", basis, kind or "-",
+                               want_state or "-", want_basis, want_kind or "-"))
+        states.add(state)
+    if "violation" not in states:
+        problems.append("  policy: no case was judged a violation, so the rule is inert")
+    if "exempt" not in states:
+        problems.append("  policy: no case was judged exempt, so the rule cannot spare "
+                        "the DFS preorder rank")
+    for rule in POLICY_RULES:
+        hit_kinds = set(case[7] for case in POLICY_CASES if case[5] == "violation")
+        rows = [row for row in ALLOWLIST if row[0] == "W-POLICY-%s" % rule["rule"]]
+        if rule["status"] == "pending":
+            if hit_kinds != {KIND_POLICY_PENDING}:
+                problems.append("  policy: %s is pending but its cases ask for %s"
+                                % (rule["rule"], sorted(hit_kinds)))
+            if not rows:
+                problems.append("  policy: %s is pending and has no W-POLICY row, so its "
+                                "sites would be unexplained red in --gate" % rule["rule"])
+            elif rows[0][2] != KIND_POLICY_PENDING:
+                problems.append("  policy: W-POLICY-%s tolerates %r, not the class the "
+                                "pending rule produces (%r)"
+                                % (rule["rule"], rows[0][2], KIND_POLICY_PENDING))
+        else:
+            if hit_kinds != {KIND_POLICY}:
+                problems.append("  policy: %s is enforced but its cases still ask for a "
+                                "keep class, so the row was not removed with the status"
+                                % rule["rule"])
+            if rows:
+                problems.append("  policy: %s is enforced but W-POLICY-%s still tolerates "
+                                "the name" % (rule["rule"], rule["rule"]))
+        for row in rows:
+            if not row[5]:
+                problems.append("  policy: W-POLICY-%s has no expiry, so a pending rename "
+                                "would never become an action" % rule["rule"])
+    return problems
 
 
 def _selfcheck_cases():
@@ -2354,6 +3178,24 @@ def allowlist_selfcheck():
             if expires is not None and name == LEX_EXEMPT:
                 problems.append("%s claims a permanent name but expires at %r"
                                 % (rule, expires))
+    # The upstream table is the only thing standing between a viewer name and a free
+    # "the builder owns it" exemption (round 4, task 2), so it is checked here rather than
+    # only in the scan: a cited row that names no builder file is the shape of claim this
+    # tool just refused to accept from a comment.
+    for name in sorted(UPSTREAM_SOURCES):
+        cite = str(UPSTREAM_SOURCES[name])
+        if not UPSTREAM_CITE_SHAPE.search(cite):
+            problems.append("UPSTREAM_SOURCES[%s] cites no builder declaration: %r"
+                            % (name, cite))
+        if not cite.startswith("Builder/"):
+            problems.append("UPSTREAM_SOURCES[%s] cites %r, which is not under "
+                            "ARP/Source/AssemblyTree/Builder" % (name, cite))
+    for name in sorted(UPSTREAM_REFUSED):
+        if name in UPSTREAM_SOURCES:
+            problems.append("%s is both cited and refused" % name)
+        if not is_candidate(name):
+            problems.append("UPSTREAM_REFUSED[%s] is a name the scanner would never read"
+                            % name)
     for kind in sorted(KEEP_KINDS - {row[2] for row in ALLOWLIST}):
         problems.append("no row tolerates %s" % kind)
     for kind in sorted(set(DISPOSITIONS) - set(LEX_ROLE)):
@@ -2399,16 +3241,19 @@ def selfcheck():
             failures.append("  %s %r -> %s, want %s" % (case_path, run, got, want))
     for problem in allowlist_selfcheck():
         failures.append("  allowlist: " + problem)
+    for problem in policy_selfcheck():
+        failures.append(problem)
     for problem in reference_selfcheck():
         failures.append("  references: " + problem)
     if failures:
         sys.stdout.write("selfcheck FAILED (%d of %d)\n"
-                         % (len(failures), len(SELFCHECK_CASES) + 1))
+                         % (len(failures), len(SELFCHECK_CASES) + len(POLICY_CASES) + 1))
         sys.stdout.write("\n".join(failures) + "\n")
         return 1
-    sys.stdout.write("selfcheck ok: %d classification cases, %d allowlist rows, "
-                     "%d reference forms\n"
-                     % (len(SELFCHECK_CASES), len(ALLOWLIST), len(REFERENCE_CASES)))
+    sys.stdout.write("selfcheck ok: %d classification cases, %d policy-name cases, "
+                     "%d allowlist rows, %d reference forms\n"
+                     % (len(SELFCHECK_CASES), len(POLICY_CASES), len(ALLOWLIST),
+                        len(REFERENCE_CASES)))
     return 0
 
 
@@ -2463,6 +3308,10 @@ def main(argv=None):
                         help="print every tolerated row with its owner, reason and expiry")
     parser.add_argument("--lexicon", action="store_true",
                         help="print the residue / exempt / deferred classes with counts")
+    parser.add_argument("--policy", action="store_true",
+                        help="print the policy-name rule: every site, its scope basis and state")
+    parser.add_argument("--upstream", action="store_true",
+                        help="print which upstream names this tool can cite, and which claims it refuses")
     parser.add_argument("--refs", action="store_true",
                         help="check role targets and file:line anchors against the live tree")
     parser.add_argument("--project", nargs="?", const="next merge", default=None,
@@ -2496,6 +3345,14 @@ def main(argv=None):
 
     if args.lexicon:
         sys.stdout.write("\n".join(lexicon_lines(hits)) + "\n")
+        return 0
+
+    if args.policy:
+        sys.stdout.write("\n".join(policy_lines(hits)) + "\n")
+        return 0
+
+    if args.upstream:
+        sys.stdout.write("\n".join(origin_lines(hits)) + "\n")
         return 0
 
     if args.refs:
@@ -2556,6 +3413,35 @@ def main(argv=None):
                              "merge\n" % (sum(item[3] for item in deferred), len(deferred)))
             for rule, owner, expires, used in deferred:
                 sys.stdout.write("  %-16s %4d  %-10s %s\n" % (rule, used, owner, expires))
+        # A policy name is judged by meaning, so the gate has to say which occurrences it
+        # read and which it refused to read: a rule that silently matched nothing would
+        # look identical to a rule that matched everything already fixed.
+        states = Counter(row[3] for row in POLICY_LOG)
+        if POLICY_LOG:
+            sys.stdout.write("gate: policy names judged by scope -- %s of %d occurrences; "
+                             "every basis is in --policy\n"
+                             % (" / ".join("%s %d" % (state, states.get(state, 0))
+                                           for state in
+                                           ("violation", "exempt", "ambiguous", "none")),
+                                len(POLICY_LOG)))
+            if states.get("ambiguous"):
+                sys.stdout.write("      %d occurrences carry both meanings, listed by "
+                                 "--policy; neither renamed nor exempted\n"
+                                 % states["ambiguous"])
+            if not states.get("exempt"):
+                sys.stdout.write("      no occurrence was exempted, so the scope test "
+                                 "is not being shown to distinguish the DFS rank\n")
+        origins = origin_problems(hits)
+        claimed = [hit for hit in hits if hit.kind == KIND_ORIGIN]
+        if claimed:
+            sys.stdout.write("gate: %d origin claim(s) name a builder symbol that does not "
+                             "exist -- cite a declaration or fix the sentence\n"
+                             % len(claimed))
+            for hit in claimed[:6]:
+                sys.stdout.write("  %s:%d %s\n" % (normalise(hit.path), hit.line, hit.run))
+        if origins:
+            for problem in origins:
+                sys.stdout.write("gate: upstream claim is not substantiated: %s\n" % problem)
         if unexplained:
             sys.stdout.write("gate: %d kept hits have no allowlist row\n" % len(unexplained))
             for hit in unexplained[:10]:
@@ -2585,7 +3471,7 @@ def main(argv=None):
             sys.stdout.write("gate: cross-references resolve -- every role target names "
                              "a live identifier and every file:line anchor sits inside "
                              "its file\n")
-        if remaining or unexplained or stale or broken or orphaned:
+        if remaining or unexplained or stale or broken or orphaned or origins:
             return 1
         sys.stdout.write("gate: %d hits tolerated by %d explained rows, %d double claims\n"
                          % (len(hits) - len(remaining), len(counts), len(overlaps)))
