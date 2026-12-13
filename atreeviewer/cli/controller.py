@@ -284,7 +284,7 @@ def _ladder_row(rep: Any, position: int, node: Optional[int] = None) -> _LadderR
     (``kind`` or a boolean ``is_voxel``) and, for a voxel row, what its error is. A voxel row
     whose error cannot be read is refused rather than ranked: choosing an end of a ladder needs
     a value, and the previous behaviour of keeping such a row as "the last resort" let an
-    unreadable row win a comparison it never took part in.
+    unreadable row win a comparison it never entered.
     """
     source_node = _rep_attr(rep, "node")
     kind_value = _rep_attr(rep, "kind")
