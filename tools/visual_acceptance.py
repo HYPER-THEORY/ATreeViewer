@@ -478,7 +478,7 @@ def compare_images(path_a: str, path_b: str, hud: dict = None) -> dict:
     ``hud`` is the readout geometry :meth:`Capture.shot` recorded for the picture at ``path_a``
     (empty for anything that holds no HUD).  When it is there, the device pixels of the
     frame-time row are left out of every number this returns: that line prints a measurement of
-    the machine, not a property of the product, and it is the one part of a viewport grab two
+    the machine, not a property of the product, and it is the one piece of a viewport grab two
     runs of one build cannot be asked to agree on.  The row alone is excluded -- see
     :func:`hud_device_rect` for how the band is derived and :meth:`Capture.record_baseline` for
     what the run prints about it -- so the channel name, the idle line and the four controls
@@ -656,8 +656,8 @@ def resolve_asset(explicit: str) -> dict:
             "source": source}
 
 
-def find_texture(part: str) -> str:
-    """A texture file under the asset directory whose name contains ``part``."""
+def find_texture(needle: str) -> str:
+    """A texture file under the asset directory whose name contains ``needle``."""
     try:
         from atreeviewer.ui.facade import assets_dir
         folder = assets_dir()
@@ -665,7 +665,7 @@ def find_texture(part: str) -> str:
         folder = ""
     if not folder or not os.path.isdir(folder):
         return ""
-    wanted = part.lower()
+    wanted = needle.lower()
     for root, _dirs, files in os.walk(folder):
         for name in sorted(files):
             lowered = name.lower()
@@ -1003,7 +1003,7 @@ def _label_elision(widget, texts, width: int = 0) -> dict:
     right value and still be unreadable to a person.  The measurement is the font
     metrics of the text against the width the widget was given, minus the space the
     drop-down arrow takes.  ``width`` overrides the widget's own width when the caller
-    knows the visible part is smaller than the widget, which is what a dock clipping
+    knows the visible piece is smaller than the widget, which is what a dock clipping
     its child does.
     """
     out = {"checked": False}
@@ -1012,7 +1012,7 @@ def _label_elision(widget, texts, width: int = 0) -> dict:
         from PySide6.QtWidgets import QAbstractItemView, QComboBox, QLabel
         metrics = QFontMetrics(widget.font())
         room = int(width) if int(width) > 0 else int(widget.width())
-        # Only a combo box spends part of its width on the drop-down arrow, and the
+        # Only a combo box spends some of its width on the drop-down arrow, and the
         # product owns that number: charging a label 22 px for an arrow it does not have
         # made the measurement lie about the label, in the pessimistic direction, which
         # is still a lie.
@@ -1112,8 +1112,8 @@ def _overlay_clips_text(overlay) -> dict:
         try:
             from PySide6.QtGui import QFontMetrics
             text = str(label.text() or "")
-            widest = max([int(QFontMetrics(label.font()).horizontalAdvance(part))
-                          for part in (text.split(chr(10)) or [""])] or [0])
+            widest = max([int(QFontMetrics(label.font()).horizontalAdvance(line_text))
+                          for line_text in (text.split(chr(10)) or [""])] or [0])
             rows[name] = {"text": _ascii(text), "width": int(label.width()),
                           "size_hint": int(label.sizeHint().width()),
                           "text_width": int(widest)}
@@ -1183,8 +1183,8 @@ class Capture:
         #: Product dock keys seen before the window was built, for the isolation check.
         self.dock_keys_before = []
         subset = getattr(args, "baseline_subset", ",".join(BASELINE_SUBSET))
-        self.baseline_subset = tuple(part.strip() for part in str(subset).split(",")
-                                     if part.strip())
+        self.baseline_subset = tuple(piece.strip() for piece in str(subset).split(",")
+                                     if piece.strip())
         self.manifest["pixel_baseline"] = {
             "dir": _fwd(self.baseline_dir),
             "subset": list(self.baseline_subset),
@@ -2486,9 +2486,9 @@ class Capture:
                    not mislaid, "; ".join(mislaid)
                    or "branch %r, leaf %r" % (rows["branch"]["layout"]["order"],
                                               rows["leaf"]["layout"]["order"]))
-        # Which part a narrow row gives up first is a decision, so it is pinned as an order rather
+        # Which field a narrow row gives up first is a decision, so it is pinned as an order rather
         # than as a pixel: walk one depth 2 row from a wide dock down to nothing and record the
-        # width each part vanished below.  Synthetic rectangles only here, so neither a scrollbar
+        # width each field vanished below.  Synthetic rectangles only here, so neither a scrollbar
         # nor this run's dock width can move a threshold.
         lost = {}
         glyphs = []
@@ -2503,7 +2503,7 @@ class Capture:
         self.check("02b a squeezed row gives up the count before it gives up the name",
                    "count" in lost and "name" in lost
                    and lost["count"] == row_minimum(2) - 1 and lost["name"] < lost["count"],
-                   "the widest row width at which each part was already smaller than its own "
+                   "the widest row width at which each field was already smaller than its own "
                    "floor, depth 2: %r, against a row minimum of %d px -- the count goes the "
                    "moment the row cannot hold both, never after the name has"
                    % (lost, row_minimum(2)))
@@ -2549,7 +2549,7 @@ class Capture:
                           _zone_facts(zones)["rects"], NAME_MIN_W))
             # A column can hold its own minimum width against a squeezed view, so the count is
             # only asked to go when the row really is narrower than it asks to be.
-            self.check("02b the count is the part a real row gives up first",
+            self.check("02b the count is the field a real row gives up first",
                        rect.width() > row_minimum(depth) or not zones["count"].width(),
                        "the row rect came out %d px wide against a %d px minimum and still "
                        "reports a %d px count"
@@ -2567,7 +2567,7 @@ class Capture:
             view.setMinimumWidth(saved[0])
             view.setMaximumWidth(saved[1])
             self.settle(150.0)
-        self.data("outline_rows", {"rows": rows, "parts_lost_below": lost,
+        self.data("outline_rows", {"rows": rows, "rows_lost_below": lost,
                                    "glyph_lost_below": (glyphs[:1] or []),
                                    "font_px": view.pixel_size()})
 
@@ -2968,11 +2968,11 @@ class Capture:
         self.ensure_frame()
 
         def chosen() -> list:
-            """The ``[cluster, kind]`` the session is drawing for this node right now."""
+            """The ``[representation_index, kind]`` the session is drawing for this node right now."""
             pairs, _note = render_triples(win.controller)
-            for node_id, cluster, kind in (pairs or []):
+            for node_id, representation_index, kind in (pairs or []):
                 if int(node_id) == int(node):
-                    return [int(cluster), str(kind)]
+                    return [int(representation_index), str(kind)]
             return []
 
         # ``build_context_menu`` and ``build_representation_menu`` build without popping, which is
@@ -2993,7 +2993,7 @@ class Capture:
             "row": row,
             "rep_count": len(rows),
             "reps": [{"kind": str(item.get("kind") or ""),
-                      "cluster": item.get("cluster"),
+                      "representation_index": item.get("representation_index"),
                       "lod_error": item.get("lod_error")} for item in rows],
             "state_text": _ascii(model.badge(row)),
             "tooltip": _ascii(model.tooltip(row)),
@@ -3087,13 +3087,13 @@ class Capture:
         outer.deleteLater()
         self.settle(100.0)
         # The choice goes through the same door a click on a menu item goes through
-        # (``_on_choice``), and the cluster is what travels: a list position would move.
+        # (``_on_choice``), and the representation is what travels: a list position would move.
         current = int(inline["rep_ref"] if inline["rep_ref"] is not None else -1)
         alternatives = [item for item in rows
                         if isinstance(item, dict)
-                        and int(item.get("cluster", -1)) != current]
+                        and int(item.get("representation_index", -1)) != current]
         if not alternatives:
-            self.missing("04_switch", "node %d reports %r with no other cluster"
+            self.missing("04_switch", "node %d reports %r with no other representation"
                          % (node, inline["reps"]))
             self.data("representation", {"inline": inline, "readable": readable,
                                          "scanned": scan["scanned"],
@@ -3102,10 +3102,10 @@ class Capture:
                                              scan["nodes_with_representations"] if c >= 2)})
             return
         other = alternatives[0]
-        reply = _plain(view.choose_representation(row, other.get("cluster"))) or {}
+        reply = _plain(view.choose_representation(row, other.get("representation_index"))) or {}
         self.settle(300.0)
         self.ensure_frame()
-        after = {"chosen_cluster": other.get("cluster"), "chosen_kind": other.get("kind"),
+        after = {"chosen_representation": other.get("representation_index"), "chosen_kind": other.get("kind"),
                  "refusal": _ascii(reply.get("refusal") or ""),
                  "choice_after": chosen(),
                  "state_text": _ascii(model.badge(row)),
@@ -3128,7 +3128,7 @@ class Capture:
                    not after["refusal"], "refusal %r" % after["refusal"])
         self.check("04 choosing the other representation reaches the renderer",
                    after["choice_after"]
-                   and int(after["choice_after"][0]) == int(other["cluster"])
+                   and int(after["choice_after"][0]) == int(other["representation_index"])
                    and after["viewport_items"] > 0 and after["tab_items"] >= 1,
                    "the session now draws %r, the viewport holds %r items, the tab reads %r"
                    % (after["choice_after"], after["viewport_items"], after["tab_items"]))
@@ -3137,10 +3137,10 @@ class Capture:
         # between its combo and the session, which is half of why 10.36 removed it.
         self.check("04 the row's menu tick follows the choice",
                    len(after["checked_after"]) == 1
-                   and int(after["checked_after"][0]) == int(other["cluster"])
-                   and str(other.get("cluster")) in after["state_text"],
-                   "the menu ticks %r and the row states %r after choosing cluster %r"
-                   % (after["checked_after"], after["state_text"], other.get("cluster")))
+                   and int(after["checked_after"][0]) == int(other["representation_index"])
+                   and str(other.get("representation_index")) in after["state_text"],
+                   "the menu ticks %r and the row states %r after choosing representation %r"
+                   % (after["checked_after"], after["state_text"], other.get("representation_index")))
         self.shot("04_representation_switched", self.host(), "widget",
                   "viewport after switching the representation", after)
 
@@ -4437,7 +4437,7 @@ class Capture:
         only = self.args.only
         if not only:
             return set(step[0] for step in STEPS)
-        prefixes = [part.strip() for part in str(only).split(",") if part.strip()]
+        prefixes = [piece.strip() for piece in str(only).split(",") if piece.strip()]
         return set(step_id for step_id, _title, _method in STEPS
                    if any(step_id.startswith(prefix) for prefix in prefixes))
 

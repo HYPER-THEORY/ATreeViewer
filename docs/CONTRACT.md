@@ -106,10 +106,10 @@ Payload arrays, concatenated in this order, material names first:
 | # | array | element size | layout |
 |---|-------|--------------|--------|
 | 0 | material_names | 1 | each name NUL terminated, blob padded with NUL to a multiple of 4 |
-| 1 | instances | 56 | u32 part_index, f32[3][4] transform rows, f32 max_scale |
-| 2 | nodes | 76 | f32[3] bounds_min, f32[3] bounds_max, f32[4] lod_sphere, f32 lod_error, f32 parent_lod_error, u32 mip_level, u32 child0, u32 child1, u32 instance_index, u32 mesh_cluster_index, u32 voxel_index_offset, u32 voxel_index_count |
-| 3 | voxel_cluster_indices | 4 | u32 |
-| 4 | clusters | 64 | u32 flags, f32 lod_error, u32 decode_info_index, u32 first_material_range, u32 num_material_ranges, u32 num_verts, u32 position_offset, u32 num_tris, u32 index_offset, u32 attribute_offset, u32 attribute_stride, u32 num_voxels, u32 brick_offset, u32 num_bricks, u32 voxel_attribute_offset, u32 voxel_attribute_stride |
+| 1 | instances | 56 | u32 `part_index`, f32[3][4] transform rows, f32 max_scale |
+| 2 | nodes | 76 | f32[3] bounds_min, f32[3] bounds_max, f32[4] lod_sphere, f32 lod_error, f32 parent_lod_error, u32 mip_level, u32 child0, u32 child1, u32 instance_index, u32 mesh_representation_index, u32 voxel_index_offset, u32 voxel_index_count |
+| 3 | voxel_representation_indices | 4 | u32 |
+| 4 | representations | 64 | u32 flags, f32 lod_error, u32 decode_info_index, u32 first_material_range, u32 num_material_ranges, u32 num_verts, u32 position_offset, u32 num_tris, u32 index_offset, u32 attribute_offset, u32 attribute_stride, u32 num_voxels, u32 brick_offset, u32 num_bricks, u32 voxel_attribute_offset, u32 voxel_attribute_stride |
 | 5 | material_ranges | 12 | u32 first_element, u32 num_elements, u32 material_index |
 | 6 | decode_infos | 64 | f32[4][2] uv_scale then f32[4][2] uv_bias |
 | 7 | mesh_positions | 12 | f32[3] |
@@ -131,25 +131,25 @@ Brick unpack:
   19-bit signed.
 - voxels of a brick are stored consecutively starting at `vertex_offset`, in
   ascending mask bit order.
-- voxel center = (brick_position + voxel_index_xyz + 0.5) * cluster.lod_error.
+- voxel center = (brick_position + voxel_index_xyz + 0.5) * representation.lod_error.
 
-Cluster semantics:
-- flags bit 0 set means voxel cluster, clear means mesh cluster.
-- mesh cluster: positions are f32 part space, indices u32 local to the cluster,
-  lod_error 0. One mesh cluster per part, shared by all its instances.
-- part voxel levels are part space; BVH node voxel clusters are assembly space
+Representation semantics:
+- flags bit 0 set means voxel representation, clear means mesh representation.
+- mesh representation: positions are f32 local space, indices u32 local to the representation,
+  lod_error 0. One mesh representation per source mesh, shared by all its instances.
+- a leaf's voxel levels are local space; BVH node voxel representations are assembly space
   proxies and must not get an instance transform.
 - node 0 is the root, nodes are DFS preorder, kInvalidIndex is 0xFFFFFFFF.
-- leaf node: child0/child1 are invalid, instance_index and mesh_cluster_index are
-  valid, its voxel levels come from the owning part and are read through
+- leaf node: child0/child1 are invalid, instance_index and mesh_representation_index are
+  valid, its voxel levels come from the owning leaf and are read through
   voxel_index_offset/voxel_index_count.
-- internal node: instance_index and mesh_cluster_index are invalid, its own voxel
-  clusters are the proxy levels.
+- internal node: instance_index and mesh_representation_index are invalid, its own voxel
+  representations are the proxy levels.
 
 Measured facts for the shipped assets: container 2, format 3, compressed,
 num_tex_coords 1, has_tangents 0, has_vertex_colors 0, 2 materials per file
 (`/Tree_.../Materials/TwoSided_Material` and `/Tree_.../Materials/Tileable_Material`),
-Y is the up axis, D = 146 instances / 291 nodes / 167 clusters,
+Y is the up axis, D = 146 instances / 291 nodes / 167 representations,
 C = 618 / 1235 / 639, B = 787 / 1573 / 843, A = 1181 / 2361 / 1237.
 Because the shipped assets carry no tangents, no vertex colors and only UV0, the
 tangent, vertex color, UV1..UV3 and multi-material code paths must be covered by
@@ -167,23 +167,24 @@ res.has_vertex_colors: bool
 res.material_names: list[str]
 res.bounds_min / bounds_max: np.ndarray  # (3,) float32, assembly space
 res.lod_sphere: np.ndarray               # (4,) float32
-res.nodes / clusters / instances / material_ranges / decode_infos /
-res.voxel_cluster_indices / res.mesh_positions / res.mesh_indices /
+res.nodes / representations / instances / material_ranges / decode_infos /
+res.voxel_representation_indices / res.mesh_positions / res.mesh_indices /
 res.bricks / res.mesh_attributes / res.voxel_attributes      # numpy arrays
 
 res.node_count() -> int
 res.is_leaf(node: int) -> bool
-res.node_voxel_clusters(node: int) -> list[int]
+res.node_voxel_representations(node: int) -> list[int]
 res.node_children(node: int) -> list[int]
 res.node_instance(node: int) -> int | None
 res.node_transform(node: int) -> np.ndarray   # (4,4) float32, identity for internal
 res.representations(node: int) -> list[RepresentationId]  # stored fine-to-coarse, mesh last: 10.79
-res.instance_of_cluster(cluster: int) -> int | None       # owning part's, for mesh
-res.part_of_mesh_cluster(cluster: int) -> int | None
-res.cluster_space(cluster: int) -> str                    # "local" or "assembly": 10.86
+res.representation_owner_instance(representation_index: int) -> int | None       # owning leaf's, for mesh
+# 10.87 deletes the source-index query with no replacement: format 4 stores no
+# source index on an instance, so nothing can answer for a row that is not a mesh.
+res.representation_space(representation_index: int) -> str                    # "local" or "assembly": 10.86
 
-res.geometry(cluster: int) -> Geometry        # decoded, cached per cluster
-res.material_ids_of_cluster(cluster: int) -> np.ndarray   # per element (tri or brick)
+res.geometry(representation_index: int) -> Geometry        # decoded, cached per representation_index
+res.material_ids_of_representation(representation_index: int) -> np.ndarray   # per element (tri or brick)
 res.summary() -> dict                          # json friendly, used by CLI
 ```
 
@@ -191,15 +192,15 @@ res.summary() -> dict                          # json friendly, used by CLI
 @dataclass(frozen=True)
 class RepresentationId:
     node: int
-    cluster: int
+    representation_index: int
     kind: str        # "mesh" | "voxel"
     label: str       # human readable, ASCII, e.g. "node 12 voxel LOD 3 (0.0210)"
 
 @dataclass
 class Geometry:
-    cluster: int
+    representation_index: int
     kind: str                    # "mesh" | "voxel"
-    space: str                   # "part" | "assembly"
+    space: str                   # "local" | "assembly"
     lod_error: float
     positions: np.ndarray        # (N,3) float32
     indices: np.ndarray          # (M,) uint32, mesh only, empty for voxels
@@ -253,11 +254,11 @@ vertex normals, it is never an error.
 `1..8`, because the octahedral pair is two single bytes; `uv_bits` other than 16,
 because a UV pair is two u16; a `flags` bit outside `FLAG_KNOWN_BITS`, because an
 unknown flag is a format this reader has no rules for; a `decode_info_index` past
-the decode info row count; a per-cluster `attribute_stride` that disagrees with
+the decode info row count; a per-representation `attribute_stride` that disagrees with
 the header stride it is supposed to inherit; a voxel attribute block that does not
 start on a stride boundary; and a brick whose `voxel_offset` does not equal the
 previous brick's offset plus its own voxel count, which is the tiling the
-attribute stream depends on. Out of range node, cluster and material range indices
+attribute stream depends on. Out of range node, representation and material range indices
 are stated the same way rather than reaching numpy's negative wrap or a bare
 `IndexError`.
 
@@ -271,11 +272,11 @@ VisChannel: str constants in channels.py, in dropdown order and with the same
   material group: "base_color", "world_normal", "roughness", "metallic",
                   "specular", "subsurface_color"
 available_channels(res: AtreeResource) -> list[str]   # hides the vertex outputs the asset lacks
-map_presence(res: AtreeResource, cluster: int | None = None) -> (bool, bool, bool)
+map_presence(res: AtreeResource, representation_index: int | None = None) -> (bool, bool, bool)
                                    # (base color map, normal map, is the answer known)
 voxel_backends() -> list[str]      # ["hardware", "compute"]
 voxel_granularities() -> list[str] # ["voxel", "voxel_brick"]  (ruling 10.67)
-debug_layers() -> list[str]        # ["bvh_box", "lod_sphere", "cluster_bounds",
+debug_layers() -> list[str]        # ["bvh_box", "lod_sphere", "representation_bounds",
                                    #  "mip_label", "selection_hull", "voxel_grid_hint"]
                                    #  six names, per 9.2 below and channels.DEBUG_LAYER_NAMES
 
@@ -313,7 +314,7 @@ renderer.py
   class RenderItem:
       geo: GpuGeometry
       node: int
-      cluster: int
+      representation_index: int
 ```
 
 Background is a sky/ground ramp anchored to the world rather than to the screen: the
@@ -351,11 +352,11 @@ Voxel rendering has two switchable backends behind `set_voxel_backend`. The name
 of the first one is the rasterizer that runs it, not the shape it draws: both
 backends draw boxes, so calling one of them `boxes` said nothing.
 - `hardware`, the default: box expansion per occupied voxel through the standard
-  triangle pipeline, one instanced draw per cluster, isolated in
+  triangle pipeline, one instanced draw per representation, isolated in
   `voxel_boxes(geo) -> positions, indices` in `render/voxel.py`.
 - `compute`: the middle tier Nanite analogue in `render/voxel_compute.py`, a
   compute pass that writes voxels into screen cells with a color and depth cell
-  buffer, plus basic cluster level culling and an indirect draw. No four layer
+  buffer, plus basic representation level culling and an indirect draw. No four layer
   depth buffer, no HZB occlusion, no stencil tricks. Both backends must produce
   the same set of visible channels.
 
@@ -376,7 +377,7 @@ Both backends draw both units, and a box is a box either way: eight vertices, tw
 triangles, one `element_material` row per box, so nothing downstream divides twice.
 
 The viewport also draws an optional debug overlay through `set_debug_layers`,
-layered line and point geometry for the BVH box, the LOD sphere, per cluster
+layered line and point geometry for the BVH box, the LOD sphere, per representation
 bounds, mip level labels and the currently selected nodes; it must not depend on
 the voxel backend in use, nor on the voxel granularity -- `voxel_grid_hint` draws
 the file's own cell lattice at `Geometry.voxel_size` in either unit (10.67).
@@ -488,7 +489,7 @@ Rendering control rules:
 - One `.atree` per window; loading a new file replaces the current resource and
   keeps the dock layout.
 - Load runs on a background thread. The outline may be built as soon as nodes and
-  instances are known, cluster geometry decodes lazily on selection, and the UI
+  instances are known, representation geometry decodes lazily on selection, and the UI
   reports a loading state instead of blocking.
 - Frame requests stop 400 ms after the last change of camera, selection,
   channel, material or size. A menu switch forces continuous rendering, and the
@@ -625,7 +626,7 @@ with sections 1 to 8, this section wins.
 ### 9.1 Measured causes and their owners
 
 1. `TypeError: 'RepresentationId' object is not iterable`. `RepresentationId` is
-   a frozen dataclass with `node`, `cluster`, `kind`, `label` and the
+   a frozen dataclass with `node`, `representation_index`, `kind`, `label` and the
    `is_voxel` property. Every consumer reads it **by attribute**, never by tuple
    unpacking or index. Owner dev4, 7 cases.
 2. `AttributeError: 'OrbitCamera' object has no attribute 'projection_matrix'`
@@ -653,14 +654,14 @@ with sections 1 to 8, this section wins.
 
 ```python
 # atreeviewer/render/channels.py, owner dev2
-available_channels(res, cluster: int | None = None) -> list[str]
-#   voxel clusters always expose vertex_color (the builder writes a color slot
-#   even when has_vertex_colors is false), mesh clusters only expose it when the
+available_channels(res, representation_index: int | None = None) -> list[str]
+#   voxel representations always expose vertex_color (the builder writes a color slot
+#   even when has_vertex_colors is false), mesh representations only expose it when the
 #   header flag is set; uv1..uv3 require res.num_tex_coords > n;
 #   vertex_tangent requires res.has_tangents. The six material channels are in the
 #   answer whatever the maps say: an untextured material still evaluates, so hiding
 #   the channel would hide the fact that nothing is assigned.
-map_presence(res, cluster: int | None = None) -> (bool, bool, bool)
+map_presence(res, representation_index: int | None = None) -> (bool, bool, bool)
 #   the truth about the two maps and whether the resource could answer at all, which
 #   is what used to be inferred from a channel being missing from the list above.
 
@@ -693,23 +694,23 @@ ViewerRenderer.detach_target() -> None      # render_to_view stays as an alias
   `set_two_sided` only as the global fallback.
 - Voxel backends: `hardware` stays default. `compute` writes one screen cell per
   pixel, the cell buffer may be rebuilt on resize but not per frame, and it must
-  support basic cluster level culling plus an indirect draw. `hardware` and
+  support basic representation level culling plus an indirect draw. `hardware` and
   `compute` must agree on the visible channel set and on the silhouette, defined
   as non background coverage within 5 percent and mean absolute color difference
   at most 12 LSB in the central half of the image. Pixel exact agreement is not
   required.
-- Debug layers are exactly `bvh_box`, `lod_sphere`, `cluster_bounds`,
+- Debug layers are exactly `bvh_box`, `lod_sphere`, `representation_bounds`,
   `mip_label`, `selection_hull`, `voxel_grid_hint`. `mip_label` draws text from a
   Pillow generated bitmap atlas of ASCII 32 to 126, about 13 px, white, with the
   accent `#00E5A0` for selected nodes. No new dependency.
 - `Geometry` gains, additively, `brick_counts` and `voxel_brick_index` for voxel
-  clusters so dev2's compute backend does not re-decode bricks.
+  representations so dev2's compute backend does not re-decode bricks.
 
 ### 9.3 Container errata accepted from dev4
 
 - `counts[0]` is the **byte length** of the material name blob, not the number of
   names; the name count is `num_materials` at header offset 184.
-- `mesh_indices` are local to the cluster, not global.
+- `mesh_indices` are local to the representation, not global.
 - Column 3 of an instance transform is the assembly space translation and does not
   take part in scale composition; `max_scale` is separate.
 - The mesh attribute stream omits the color slot when `has_vertex_colors` is
@@ -717,7 +718,7 @@ ViewerRenderer.detach_target() -> None      # render_to_view stays as an alias
   shipped assets.
 - Y up is a viewer convention for this asset family, it is not derivable from the
   format.
-- The stored `voxel_cluster_indices` order is **fine to coarse**, LOD0 first, mesh last.
+- The stored `voxel_representation_indices` order is **fine to coarse**, LOD0 first, mesh last.
   What this line used to say, "coarse to fine ... the finest voxel entry is the last one",
   was the format 3 reading: 10.79 above retires it, and 10.80 states both ends by value.
 
@@ -742,7 +743,7 @@ ViewerRenderer.detach_target() -> None      # render_to_view stays as an alias
   otherwise the finest voxel level, `None` only when the node has no geometry.
   Neither the UI nor the CLI may re-implement this rule.
 - `AtreeResource.node_summary(node) -> dict` and
-  `AtreeResource.cluster_summary(rep) -> dict` [dev1] return JSON-safe, ASCII
+  `AtreeResource.representation_summary(rep) -> dict` [dev1] return JSON-safe, ASCII
   dicts that both the UI inspector and the CLI `describe` render. Field names are
   chosen once by dev1 and stay stable.
 - `RepresentationId` gains the additive field `lod_error: float`, default `0.0`,
@@ -778,14 +779,14 @@ sections 1 to 9, this section wins.
 ### 10.1 Which representation value lives where
 
 - `atreeviewer.core` returns the `RepresentationId` frozen dataclass, read by
-  attribute (`node`, `cluster`, `kind`, `label`, `lod_error`, `is_voxel`).
+  attribute (`node`, `representation_index`, `kind`, `label`, `lod_error`, `is_voxel`).
 - `HeadlessController` converts it into a dict before it leaves the controller.
   `default_representation(node) -> dict | None` with exactly the keys
-  `node, cluster, kind, label, lod_error, is_voxel, space`, matching the item
+  `node, representation_index, kind, label, lod_error, is_voxel, space`, matching the item
   shape `representations(node)` already returns. A tuple or a bare dataclass must
   not cross the controller boundary, because both the JSON protocol and the UI
   consume dicts. Measured breakage: the controller returned
-  `(node, cluster, kind)` and `tests/test_ui_app.py` failed with
+  `(node, representation_index, kind)` and `tests/test_ui_app.py` failed with
   `'tuple' object has no attribute 'get'`. Owner dev4.
 - Neither the UI nor the CLI may read a `RepresentationId` directly.
 
@@ -794,12 +795,12 @@ sections 1 to 9, this section wins.
 Measured missing on `HeadlessController` in merged main: `channel`,
 `voxel_backend`, `debug_layers`, `debug_state`, `color_modes`, `color_mode`,
 `set_color_mode`, `render_to_target`, `last_frame_ms`, `node_summary`,
-`cluster_summary`. These twelve names are what `atreeviewer/ui/facade.py` probes,
+`representation_summary`. These twelve names are what `atreeviewer/ui/facade.py` probes,
 which is why the render menu came back as `{'color': {}, 'layers': {}}` in
 `test_render_menu_reflects_controller_capabilities`. Rules:
 
 - dev4 adds them, forwarding to dev1's resource summaries
-  (`node_summary` / `cluster_summary`) and dev2's renderer
+  (`node_summary` / `representation_summary`) and dev2's renderer
   (`set_vertex_color_mode`, `set_voxel_backend`, `set_debug_layers`,
   `attach_target`). Replies stay JSON-safe and ASCII only.
 - `render_to_target(width, height)` returns a dict containing at least `ms`,
@@ -1047,9 +1048,9 @@ together leave nothing blocked.
 
 ### 10.12 Voxel material ids are per brick and must reach the GPU as per voxel
 
-``core`` stores ``element_material`` for a voxel cluster one id per brick, while the
+``core`` stores ``element_material`` for a voxel representation one id per brick, while the
 renderer needs one id per voxel. ``render/geometry.element_ranges`` used to compare
-the two sizes, find them unequal, and draw the whole cluster with material 0 while
+the two sizes, find them unequal, and draw the whole representation with material 0 while
 recording a note. That is a silent wrong answer on the user's requirement 5.1, and
 the measured cost was real: asset A loses 221460 of 1574331 voxels (14.1 per cent)
 and asset D loses 17804 of 198670 (9.0 per cent) to that fallback.
@@ -1058,7 +1059,7 @@ Rule: expand with ``np.repeat(material_ids, geo.brick_counts)`` or index through
 raise instead of degrading when neither is available. ``render/_fake.FakeGeometry``
 must carry ``brick_counts`` / ``voxel_brick_index`` / ``brick_count``, because a
 fixture that omits them only proves the broken shape. At least one test must assert
-that a real voxel cluster yields more than one ``ElementRange`` and that the ranges
+that a real voxel representation yields more than one ``ElementRange`` and that the ranges
 paint differently. Owner dev2.
 
 ### 10.13 ``tools/visual_acceptance.py`` is the only Qt consumer outside ``ui``
@@ -1148,7 +1149,7 @@ file sets were disjoint and every merge was clean. Verified by the project
 manager, not by member reports: 621 pass, 0 fail, 0 error, 1 skip in 33.36 s,
 34.70 s and 33.67 s over three consecutive runs, exit 0, shipped asset tiers
 A,B,C,D read. Closed by this round: 10.12 (voxel per brick material ids now
-reach the GPU per voxel, with `test_real_voxel_cluster_paints_two_material_colors`
+reach the GPU per voxel, with `test_real_voxel_representation_paints_two_material_colors`
 as the visible proof), 10.13 (the Qt static check and the acceptance tool agree,
 0 fail), 10.16, 10.17, 10.18 (`TestTabDisposal` asserts the exact order
 `detach_target`, `mark_target_destroyed`, `dispose`), and the async load tick
@@ -1547,7 +1548,7 @@ byte can no longer reach the viewer as U+FFFD and a control character can no lon
 the CLI envelope; `decode.element_material_from_ranges` takes an optional `num_materials`
 and refuses a range naming a row outside the table; `materials.MaterialTable.load_preset`
 treats an absent `materials` key as a broken preset rather than an empty table; and
-`model.HierarchyIndex` refuses a node whose `mesh_cluster_index` or `instance_index` names
+`model.HierarchyIndex` refuses a node whose `mesh_representation_index` or `instance_index` names
 nothing, instead of dropping the node from the owner tables.
 
 PM review of the implementation, before merging:
@@ -1557,7 +1558,7 @@ PM review of the implementation, before merging:
   legal while any other negative value is refused by the new range test.
 - `num_materials=None` keeps the old signature working, and a grep of main confirmed the
   claim that `atreeviewer/core/resource.py` holds exactly three call sites, all three of
-  which now pass `self.num_materials`; `material_ids_of_cluster` documents that its result is
+  which now pass `self.num_materials`; `material_ids_of_representation` documents that its result is
   therefore safe to index the name table with.
 - `ui.material_editor.MaterialEditor.load_preset` is a separate implementation over
   `PRESET_VERSION`, not a call into `MaterialTable.load_preset`, so tightening the preset
@@ -1566,15 +1567,15 @@ PM review of the implementation, before merging:
   `materials` key they then read.
 - No assertion was weakened to fit the new behaviour. The removed `GranularityEvidenceTest`
   is accepted because `cross_check` already states each of its facts in equal or stronger
-  form: per cluster it asserts `stored.size == summary["elements"] == summary["bricks"] ==
+  form: per representation it asserts `stored.size == summary["elements"] == summary["bricks"] ==
   geo.brick_count`, `elements == summary["voxels"]`, `elements >= stored.size`, and for mesh
   `stored.size == summary["triangles"]` plus `index_count == stored.size * 3` and the drawn
   column against the stored one, which is strictly more than the deleted per-triangle loop.
   The one link that genuinely was unproven is the one the new
-  `test_the_index_count_is_the_one_the_renderer_uploads` adds: it expands the smallest cluster
+  `test_the_index_count_is_the_one_the_renderer_uploads` adds: it expands the smallest representation
   of each kind of A and D through the same `render_geometry.build_vertex_block` the upload
-  uses and compares `indices.size` with `draw_shape`. Sampling four clusters rather than all
-  is enough because the full per-cluster tiling is compared by `cross_check` itself.
+  uses and compares `indices.size` with `draw_shape`. Sampling four representations rather than all
+  is enough because the full per-representation tiling is compared by `cross_check` itself.
 
 Discrimination was proven by removing each guard in the working tree, one at a time, and
 re-running only the test that is supposed to notice (`cache/negprobe_dev1.py`, tree restored
@@ -2572,7 +2573,7 @@ not carry -- `vertex_tangent` without tangents, `uv2`/`uv3` past `num_tex_coords
 `vertex_color` for a mesh with no colour stream -- and nothing else. The six material
 channels are always offered, because they evaluate the model rather than sample a
 texture, and an untextured material still has a roughness. Whether a map is really
-assigned moved to `map_presence(resource, cluster)`, which answers the two booleans
+assigned moved to `map_presence(resource, representation_index)`, which answers the two booleans
 plus whether the session could tell at all.
 
 Ruling 4, one door. `ui/material_editor.py` has a single `Load Material` button. It
@@ -2686,7 +2687,7 @@ The material tag, the representation badge and the triangle/voxel counts left th
 tooltip and the row menu, and `BADGE_ROLE` is deleted rather than parked.
 
 **A squeeze walk found the off-by-one that made that promise untrue.**  The acceptance probe walks
-one synthetic row from 760 px down to 121 px and records the widest width at which each part first
+one synthetic row from 760 px down to 121 px and records the widest width at which each field first
 falls below its own floor.  It reported `{'name': 201, 'count': 195}` at depth 2: the name was
 being elided inside its minimum for six pixels while the count still held its full 46.  The cause
 was `row_zones` comparing `name_left + NAME_MIN_W` against `count.left()` and forgetting that the
@@ -2716,7 +2717,7 @@ that pressing `draw` after `select level N` put levels N, N+1, N+2 on the screen
 otherwise and `test_one_band_selected_and_drawn_stays_one_band` pins it: the mip-2 band of node 0 in
 the 20 node stand-in is nodes 2, 3, 4, and the header button pressed after that selection leaves
 those three nodes on the frame with every other row still unlit.  What the report measured is the
-asset.  A branch's one cluster is a voxel cover of its whole subtree, which is the same fact
+asset.  A branch's one representation is a voxel cover of its whole subtree, which is the same fact
 `draw all` leans on when it names the roots and means the whole asset.  Measured at 320x320 on tier
 D under the band rule of 10.43: the root's mip-6 band is 2 nodes and 9,504 renderer vertices against
 the 6,484,923 all 291 upload (0.15%), and it paints 4.40% of the frame where all 291 nodes paint
@@ -2888,7 +2889,7 @@ was re-archived for this ruling.
 enters through `hierarchy_bundle` and is re-validated by the model, so a projection that grows the
 column later needs nothing here.  No frame rate for the band walk -- it is one pass over the rows
 of a subtree, and those rows are contiguous, so its cost is bounded by the same 291 rows 10.36
-counts.  Nothing here changes what a band *draws*: 10.42's finding that one branch's cluster is a
+counts.  Nothing here changes what a band *draws*: 10.42's finding that one branch's representation is a
 cover of its whole subtree stands untouched, and the coarsest band still paints most of the frame.
 
 ## 10.44 Four things a person pointed at in the shipped window: two marks, a blank menu line,
@@ -3138,7 +3139,7 @@ change from renaming what it *offers*, and the suite is the only reason the diff
 **The label is display, the id is wiring.**  Every entry carries both: `QAction.setData()` for a
 menu action, `addItem(label, userData)` for a combo box, read back with `currentData()`.  Nothing
 that is routed on changed -- `vertex_normal`, `hardware`, `compute`, `raw`, `semantic`, `split_h`,
-`split_v`, the cap presets, the mip index, the cluster id and every CLI verb and protocol name are
+`split_v`, the cap presets, the mip index, the representation id and every CLI verb and protocol name are
 the same strings they were, and `values()` on the HUD still answers `{'backend': 'hardware',
 'channel': 'subsurface_color', ...}`.  Three consumers had been reading the label as the value and
 had to move to the data first: `OverlayControls.backend()/channel()/layer_state()/values()`, four
@@ -3436,16 +3437,16 @@ only the UV or the texel can be bad.
 material 0 to `TwoSided_Material` and material 1 to `Tileable_Material`, the same two names
 `Showcase_Tree.cpp` swaps its Megaplant rows in for, onto the same two slot pairs, and the
 `material_id` channel paints leaves on 0 and branches on 1.  The UV *data* is sound: 1 set, 16 bits,
-and plotting cluster 28's `uv0` as points reproduces the atlas layout island for island, with 92447
+and plotting representation 28's `uv0` as points reproduces the atlas layout island for island, with 92447
 of its 92595 vertices inside 0..1 (57756 of 57782 on 42, 30305 of 30315 on 49, the rest being the
 intentional `v > 1` tiling of the trunk).  Both record layouts match their own shader struct, the
 bind group is the documented four entries at the documented offsets, and `eval_megaplant_leaves` /
 `eval_megaplant_trunk` agree line for line with `MegaplantLeavesCommon.slang`.  Nothing there was
 broken, and every one of those dead ends cost a probe.
 
-**Where it actually was.**  Rasterizing each cluster's UV triangles into a mask and scoring it
-against the atlas alpha by vertical position: cluster 49 reads 0.5086 unflipped against 0.3509
-flipped, cluster 42 0.5718 against 0.3888.  Sweeping the mask up and down instead of only mirroring
+**Where it actually was.**  Rasterizing each representation's UV triangles into a mask and scoring it
+against the atlas alpha by vertical position: representation 49 reads 0.5086 unflipped against 0.3509
+flipped, representation 42 0.5718 against 0.3888.  Sweeping the mask up and down instead of only mirroring
 it puts the single peak at shift zero (0.5207 for 42, against the best flipped score of 0.3789 at
 minus sixteen), so the error is a pure mirror and not a scale, a stride or a half texel.  A `.atree`
 keeps the UV origin of the tool it was exported from -- `v = 0` at the bottom of the image, exactly
@@ -3453,7 +3454,7 @@ what `docs/FORMAT.md` states as `uv = bias + q * scale` with nothing on top -- w
 `v = 0` from the first uploaded row, and PIL hands every decode back top down.  The maps were being
 uploaded in the order they were decoded.
 
-**The A/B that settled it.**  Same node, same cluster, same camera, one variable: pointing
+**The A/B that settled it.**  Same node, same representation, same camera, one variable: pointing
 `material 0 map bc` at the foliage atlas as PIL decodes it draws pink and green mush crossed by black
 bands where the transparent margin lands inside an island; pointing it at the same file flipped
 top-to-bottom first draws a cherry blossom with no black in it at all.  The header of all four
@@ -3502,7 +3503,7 @@ for the one new case plus the witness case that stopped erroring.  The whole sui
 the eight failing case names identical on either side -- three `RealAssetTest` count mismatches,
 `ContainerLoadTest.test_summary_is_json_friendly`, `DepsTest.test_pydeps_candidates_are_ancestors`,
 both `PerformanceTest` decode budgets and
-`VoxelMaterialSplitTest.test_real_voxel_cluster_splits_into_material_runs` -- the worktree asset
+`VoxelMaterialSplitTest.test_real_voxel_representation_splits_into_material_runs` -- the worktree asset
 environment 10.49 already names, which no edit here touches.  The single case that changed colour is
 `LoadWitnessTest.test_the_witness_measures_a_bounded_deterministic_workload`, erroring on `main` and
 passing here, which is the witness reading the machine and not a claim about this branch.  No case
@@ -4042,7 +4043,7 @@ against runs taken here, not against a laptop at 1.0.
 
 **The report.**  After 10.54 was merged, the answer to "the normals still disagree" was measured per
 pixel rather than as a mean colour, and that change of method is what found this.  Node 11 of asset A
-at 900x700, its mesh cluster 28 against its coarsest voxel level, comparing only the samples both
+at 900x700, its mesh representation 28 against its coarsest voxel level, comparing only the samples both
 representations cover: `vertex_normal` differed by a median of 87.9 degrees, and `world_normal` by a
 median of 89.5 with 2.3 percent of its pixels inside 20.  The number that localised it was not an
 angle.  The mesh covered 10302 pixels in both channels; the voxel covered 9552 in `vertex_normal` and
@@ -4123,7 +4124,7 @@ find out which face it is on.  The design change was therefore taken up rather t
 
 **What decides the case, per voxel.**  Two facts from 10.54 and from `docs/FORMAT.md` section 5:
 `color.a` *is* the stored NDF anisotropy, and it predicts how far the stored axis is from the surface.
-Calibrated on the shipped asset against the mesh normals the voxels were built from -- cluster 1 of node
+Calibrated on the shipped asset against the mesh normals the voxels were built from -- representation 1 of node
 11, 10693 voxels, each matched to the mesh vertices within 1.6 times the voxel size, 0.99 of them matched
 -- the axis scores a median of 6.4 degrees (p90 19.9) where `color.a` is below 0.30 and 80.0 degrees (p90
 85.4) where it is at or above, while the box face scores 31.6 degrees (p90 62.9) in every bucket.  So the
@@ -4145,12 +4146,12 @@ voxel's own centre.  `geometry.build_vertex_block` copies it into `uv1.xyz` of a
 compute record's `uv1.xy` and `uv2.x`, because uv slots there are vec2 pairs), so the interpolated value is
 constant across the box rather than a value that has to survive interpolation, and the fragment projects
 `world - center` on the three columns of `Draw.transform` to
-recover the cluster space coordinates of the point it is shading.  A box face is where one of those
+recover the representation space coordinates of the point it is shading.  A box face is where one of those
 coordinates is at half the edge length and the other two are within it, so **the face is the axis of
 largest magnitude and its sign is that coordinate's sign**.  `pack_voxel_records` mirrors the packing into
 `uv1.xyz` of the compute records.  Nothing is added to the layout and nothing dead is left: the earlier
 `box_corner` varying is gone from `Varyings`, from both fragment entry points and from the compute
-records, and the centre rides in slots a voxel cluster cannot otherwise use because its decoded `uv_sets`
+records, and the centre rides in slots a voxel representation cannot otherwise use because its decoded `uv_sets`
 is empty, which is also what keeps the uv display channels unaffected.
 
 **The same rule on both sides, and what that costs.**  `slab_hit` already returns the axis a ray entered
@@ -4168,7 +4169,7 @@ and `double_sided` still folds one toward the eye, while neither touches a voxel
 voxels from "a mesh normal" to "a box normal", and the two flag tests were updated rather than relaxed: an
 isotropic (color.a = 0) voxel still ignores both flags, and the degenerate one still shows the face.
 
-**Evidence.**  Node 11 of asset A at 900x700, its mesh cluster 28 against every voxel level, comparing only
+**Evidence.**  Node 11 of asset A at 900x700, its mesh representation 28 against every voxel level, comparing only
 samples both representations cover, raw and folded the way `seam_metrics.angle_stats` reports them:
 
 | level | raw median | inside 20 deg | folded median | folded inside 20 |
@@ -4181,7 +4182,7 @@ samples both representations cover, raw and folded the way `seam_metrics.angle_s
 | 5 (1.8 mm) | 18.9 | 83.1% | 12.9 | 89.6% |
 
 (The two millimetre labels were written the wrong way round and at the wrong size: the `voxel_size` of
-node 11's six voxel clusters runs 0.0136, 0.0084, 0.0058, 0.0039, 0.0027, 0.0018, so level 0 is the
+node 11's six voxel representations runs 0.0136, 0.0084, 0.0058, 0.0039, 0.0027, 0.0018, so level 0 is the
 coarsest and 13.6 mm, not the finest and 600 mm.  10.58 corrected them; the angles are as measured.)
 
 Against the same build measured at 10.56, the coarsest level goes from 20.7 to 18.9 degrees raw and the
@@ -4192,7 +4193,7 @@ identical, which is the property 10.56 established and this rule had to not brea
 Dual backend, the same node and camera: 59 pixels of 10395 differ at LOD0 (0.57%) rising to 612 of 9549
 (6.41%) at LOD5, `world_normal` tracks `vertex_normal` through it (57 at LOD0, 577 at LOD5), foreground
 coverage agrees to within five pixels at every level, and the shares of the three face classes agree to
-0.004 at LOD0 and to 0.007 on the part space cluster the gate measures.  Where the differing pixels are
+0.004 at LOD0 and to 0.007 on the local space representation the gate measures.  Where the differing pixels are
 says what is left: at LOD0 every one of the 59 lies within one pixel of the colour the other backend
 painted, so the two disagree only about a boundary, and at LOD5 only 149 of the 612 do -- the other 463 are
 cells where a different box won the pixel outright.  That is the failure the compute backend shows against
@@ -4215,10 +4216,10 @@ is the same rule without a device, pinning floats 20..22 of an expanded corner a
 that the centre spills into neither the uv1 lane's own w nor any lane a uv channel could read.
 `test_render_voxel.VoxelMaterialSplitTest.test_real_asset_box_faces_agree_between_backends` is the
 aggregate version on the shipped canopy: coverage XOR, differing fraction, face class shares, plus two
-premises that say the fixture is measuring anything -- the cluster really is mostly degenerate (0.53 of its
+premises that say the fixture is measuring anything -- the representation really is mostly degenerate (0.53 of its
 voxels) and the box really shows more than one face (share spread above 0.02).  Three cases had baked "one
 normal per box" into an assertion and now state which half of the crossover they test instead:
-`test_render_channels.RenderChannelTest.test_voxel_cluster_renders_and_matches_mesh` and
+`test_render_channels.RenderChannelTest.test_voxel_representation_renders_and_matches_mesh` and
 `test_render_voxel.VoxelMaterialSplitTest.test_real_asset_backends_agree_on_all_six_channels` set `color.a`
 to 0, which is the isotropic half of the byte range they already claimed, and
 `test_render_channels.MaterialReadingTest.test_voxel_normal_ignores_the_double_sided_flag` does the same
@@ -4243,19 +4244,19 @@ read uv coordinates and get nothing; the format itself is unchanged.
 **The report.**  The user checked dev3 and said the normal colours were still wrong.  10.57 was merged and
 the two representations still did not look alike.  Every number that ruled it in was an average over a
 canopy, and the complaint is about one leaf, so the measurement that decided this one was a screenshot of
-node 11 at a zoom where a voxel is about thirty pixels across, its mesh cluster beside it.  At that size a
+node 11 at a zoom where a voxel is about thirty pixels across, its mesh representation beside it.  At that size a
 box face is visible for what it is: the leaf comes in as a checkerboard of six flat colours, cyan against
 green against violet, while the same leaf drawn as a mesh is one smooth gradient.  The average angle had
 been 41.8 degrees, which sounds like a rule that half works and is in fact a rule that quantises a field
 into six bins.
 
 **What was measured, and against what.**  Two targets, because they answer different questions.  The first
-is the picture: the mesh cluster rendered at the same camera and the same pixels, compared only where both
+is the picture: the mesh representation rendered at the same camera and the same pixels, compared only where both
 representations cover.  That is the target the complaint is made against and the one a colour can be wrong
 about.  The second is the geometry: for each voxel, the area weighted mean of the mesh normals whose
 triangle centroids fall within two voxel sides -- the sum the builder actually made the axis from, where
 10.54 and 10.57 had been comparing one voxel to its single nearest mesh vertex, which is the wrong target
-because a voxel stands for a patch and not for a point.  Node 11's finest cluster, 37798 voxels, 0.896 of
+because a voxel stands for a patch and not for a point.  Node 11's finest representation, 37798 voxels, 0.896 of
 them with a triangle within reach and 0.475 at or above the crossover:
 
 | set | n | unsigned median | unsigned inside 20 deg | stored sign against the target |
@@ -4308,7 +4309,7 @@ it the answer rather than a better score: it is a *direction*, so it carries its
 has nothing left to decide -- the branch feeds through that turn anyway, one dot, so the exemption lives in
 one place instead of in the order of two branches; and it moves with the fragment, so a degenerate branch
 draws a gradient instead of one colour.  That second property is what killed both earlier rules.  One
-perpendicular axis per cluster -- the rule 10.57 named and rejected, and the one that had measured twelve
+perpendicular axis per representation -- the rule 10.57 named and rejected, and the one that had measured twelve
 degrees *better* than the face against the patch average -- paints an entire branch one colour because an
 entire branch shares one stored axis, and the box face paints it in six because a box has six faces.  An
 average angle cannot see a field that does not vary, and this channel is a picture of a field.  The rule is
@@ -4343,7 +4344,7 @@ plane facing whichever direction it is given, the front proxy has to be the nega
 degenerate case and the axis for the other.  Getting that backwards is silent and swaps the two colours;
 the sign convention is stated where the proxy is built.
 
-**Evidence.**  Asset D cluster 1, fitted to the frame, 0.73 of its voxels above the crossover, the two
+**Evidence.**  Asset D representation 1, fitted to the frame, 0.73 of its voxels above the crossover, the two
 backends against each other over 5350 shared pixels: `vertex_normal` median 0.0 degrees, p95 1.7, worst
 90.1; `world_normal` median 0.0, p95 1.6.  The worst pixel is a seam between two touching boxes, which is
 the arrival order tie 10.57 measured against the compute backend's own reruns, and the p95 is the number
@@ -4359,14 +4360,14 @@ this ruling is no longer gated; `tests/test_render_voxel.py` still compares the 
 XY and the case asserts three things: no pixel leaves it (the blue channel stays within 0.05 of one half,
 which a box face would break by putting whole regions at 255 and at 0), the direction swings more than
 fifteen degrees from the fifth to the ninety fifth percentile of its azimuth (which one perpendicular axis
-per cluster would break by drawing one colour), and the compute backend's field is within 6 degrees of the
+per representation would break by drawing one colour), and the compute backend's field is within 6 degrees of the
 hardware one in the mean while its per pixel difference stays inside the swing.  Relative gates, because the
 difference between the backends *is* a fraction of the swing and an absolute bound on it would be a bound on
 the camera.  `test_render_voxel.VoxelMaterialSplitTest.test_real_asset_degenerate_normals_agree_between_backends`
 replaces the face class share gate with the angle gate above and moves its own premise from 0.30 to the
 constant the shader uses.  `test_the_voxel_center_reaches_both_backends_in_their_own_slots` is deleted with
 the payload it pinned.  Two comments that had learned to say "box face" about the degenerate case -- the
-isotropic half of `test_voxel_cluster_renders_and_matches_mesh` and the byte zeroing in
+isotropic half of `test_voxel_representation_renders_and_matches_mesh` and the byte zeroing in
 `test_voxel_normal_ignores_the_double_sided_flag` -- now say plane, and both still set the byte to 0 for the
 same reason 10.57 gave: a degenerate voxel varies its colour with the fragment, and a case that reads one
 channel's median would otherwise attribute the variation to the flag it is testing.
@@ -4397,7 +4398,7 @@ silently invalid, because `renderer.read_shader()` memoises the concatenation of
 cache is cleared, which is now done in the probes and is worth knowing before trusting any shader A/B.
 
 **What the ring said about 10.58.**  Node 11 of asset A, six cameras around it, `vertex_normal` compared
-pixel to pixel against the node's own mesh cluster at the same pose.  The plane rule as merged: median
+pixel to pixel against the node's own mesh representation at the same pose.  The plane rule as merged: median
 49.8 degrees, worst pose 60.1, 23.0 degrees of swing between poses, 44.9 after folding opposite directions
 together.  Folding matters because it separates the two ways to be wrong.  Forty five degrees of folded
 error is forty five degrees of *direction* error and no amount of sign fixing reaches it, which is what
@@ -4408,8 +4409,8 @@ back faces are culled, so what the mesh channel shows is the front of whatever t
 voxel that refuses to turn simply disagrees about which side that is.  `two_sided` defaults to false
 (`materials_gpu.py`), the voxels turn unconditionally, and that asymmetry is correct and stays.
 
-**Where the answer was.**  In the file.  A leaf node records `mesh_cluster_index` beside its voxel ladder,
-so the mesh a voxel cluster was sampled from is one lookup away (`node_mesh_cluster`, `node_voxel_clusters`)
+**Where the answer was.**  In the file.  A leaf node records `mesh_representation_index` beside its voxel ladder,
+so the mesh a voxel representation was sampled from is one lookup away (`node_mesh_representation`, `node_voxel_representations`)
 and the transfer is the ordinary thing a baking pipeline does, which is what Unreal calls normal
 translation.  For each voxel centre the nearest triangle centroid within `MESH_REACH` voxel sides is found,
 its candidates are folded into that triangle's hemisphere so the two faces of a leaf cannot cancel, and the
@@ -4432,29 +4433,29 @@ lattice being trusted over the surface, so the transfer goes first.  None of the
 **What changed.**  `voxel.surface_planes` takes a `mesh` argument and puts it ahead of the fit; its
 `thin_fallback` default moves from `"axis"` to `"box"`, because the remaining voxels are the ones with no
 mesh beside them and drawing them by a line through their own surface is the 88.1 degree case this clause
-began with.  `geometry.source_surface` finds the node's mesh cluster and brings its centres and normals
-into the voxel cluster's space through the two node transforms, rotating normals by the inverse transpose
-and refusing -- returning `None` -- for a mesh geometry, an absent resource or node, a negative cluster
+began with.  `geometry.source_surface` finds the node's mesh representation and brings its centres and normals
+into the voxel representation's space through the two node transforms, rotating normals by the inverse transpose
+and refusing -- returning `None` -- for a mesh geometry, an absent resource or node, a negative representation
 index, an empty triangle list or a singular matrix; a mesh it had to decode for this alone is dropped from
 the resource's geometry cache again on the way out.  `GeometryCache.upload` takes the mesh as a third
 argument and folds a fingerprint of it into the cache key's transform bytes rather than adding a third
 element to the tuple, because four existing tests index `_entries` with the `(id, bytes)` pair they build
 themselves.  The CLI controller asks for the surface per item through a six entry LRU keyed by node and
-cluster and swallows any failure into `None`, so a node without a usable mesh uploads exactly as it did
+representation and swallows any failure into `None`, so a node without a usable mesh uploads exactly as it did
 before.
 
 **The record has no padding to hide a flag in.**  The lane the plane borrows is not free in
 both layouts.  The vertex block writes each uv set into a vec4 slot and only its first two floats,
-so a cluster that ships two uv sets still leaves the third and fourth at zero, and the hardware
+so a representation that ships two uv sets still leaves the third and fourth at zero, and the hardware
 path reads the fourth as its "this voxel has a plane" flag.  The compute record packs uv sets end
-to end with no padding at all, so on a cluster with three or four of them the float the compute
+to end with no padding at all, so on a representation with three or four of them the float the compute
 path was reading as that flag is a texture coordinate: the backend lit those voxels by a uv while
 the hardware path lit them by the stored axis.  It surfaced as 15.4 LSB of mean difference against
 the 12 the CLI silhouette gate allows, and 123 levels on individual pixels of the four uv synthetic
-fixture, and it is invisible on the shipped asset, where every voxel cluster ships one uv set.  The
+fixture, and it is invisible on the shipped asset, where every voxel representation ships one uv set.  The
 flag now lives in ``normal.w``, which the pack leaves zero unless it really wrote a plane and which
 no channel reads; the direction stays in the pairs, so the uv1 comparison between backends says
-what 10.58 said it does.  `test_a_cluster_with_full_uv_lanes_agrees_between_backends` pins both
+what 10.58 said it does.  `test_a_representation_with_full_uv_lanes_agrees_between_backends` pins both
 halves: the record still carries the asset's own coordinates in the borrowed pairs, and the backends
 draw 0.45 degrees apart over 48213 pixels.  Read the flag out of the uv pair instead and the same
 case is 34.9 degrees apart, which is the number the fixture was chosen to show.
@@ -4470,7 +4471,7 @@ sided sheet plus the real asset: the two faces do not cancel, a distant triangle
 mesh answers nothing, `signed_axes` flips isotropic rows and leaves solid ones alone and never mutates the
 geometry it was given, coverage on the shipped leaf is at least 0.75, and `source_surface` refuses each of
 the conditions above.  Two ring cases join `VoxelMaterialSplitTest`:
-`test_a_mesh_transferred_cluster_still_agrees_between_backends` (median 1.5 degrees, p95 12) and
+`test_a_mesh_transferred_representation_still_agrees_between_backends` (median 1.5 degrees, p95 12) and
 `test_the_transfer_pulls_the_voxel_channel_toward_the_mesh_over_a_ring` (median at most 40, at least six
 degrees better than the lattice over the same poses, swing at most 26).  The relative form is deliberate:
 an absolute bound on the swing is a bound on the camera, and the claim is that the new rule is better than
@@ -4487,8 +4488,8 @@ answers 1015 pass, 0 fail, 0 error, 7 skip.
 
 **Not claimed.**  Thirty four degrees is not agreement; it is a leaf that reads as a leaf from every side
 instead of from one, and the folded floor of 31.6 says most of what is left is direction, not sign.  The
-transfer only exists where a voxel cluster has a mesh cluster recorded beside it, which is true of the
-leaves a person complains about and not of every cluster in every file, and the fallback below it is still
+transfer only exists where a voxel representation has a mesh representation recorded beside it, which is true of the
+leaves a person complains about and not of every representation in every file, and the fallback below it is still
 the frame axis.  `MESH_REACH` is one asset's curve: the coverage gain from 1.5 to 2.5 sides is real and the
 accuracy loss is real and bigger, and no second asset was measured to find out whether that is a property of
 leaf thickness or of this tree.  The sign fix covers isotropic voxels against a mesh reference, which is a
@@ -4510,7 +4511,7 @@ So the ring was rebuilt around four statistics instead of one, and then the rule
 What was ruled out, each by a measurement rather than by reasoning:
 
 - **A normal lane transformed by the wrong matrix.**  If the voxel field were the mesh field turned -- an
-  inverse transpose missing, part space against assembly space -- every per pixel statistic would still read
+  inverse transpose missing, local space against assembly space -- every per pixel statistic would still read
   as ordinary noise.  Orthogonal Procrustes over the paired directions of the two renders answers that and
   says 3.0 degrees median across the poses, and turning the field by that much does not help.  The two paths
   agree about which way the surface faces.
@@ -4524,7 +4525,7 @@ What was ruled out, each by a measurement rather than by reasoning:
   the voxel sign really is the unreliable one.
 - **Asking the mesh for the solid voxels as well as the degenerate ones.**  The stored axis of a near
   isotropic distribution is the least meaningful direction the solver can return, and on the shipped leaf
-  60.6 percent of the finest cluster is isotropic.  Measured neighbour to neighbour, transferring every voxel
+  60.6 percent of the finest representation is isotropic.  Measured neighbour to neighbour, transferring every voxel
   halves the roughness of the field: 52.1 degrees between adjacent voxels becomes 22.8.  Measured on screen
   it does nothing: 15.1 becomes 15.9 degrees of median error, and the coarse ladder moves the same way.  The
   anisotropy split therefore stays, and this is the case where the offline oracle and the rendered
@@ -4538,8 +4539,8 @@ What was ruled out, each by a measurement rather than by reasoning:
 - **Sampling the mesh at the eight corners of each box instead of at its centre.**  The one candidate that
   measures a real gain on screen: 15.1 to 12.6 degrees, and 43.7 to 39.8 at the coarse end.  Not shipped.  It
   costs 6.7 times the centre gather, 0.078 s becoming 0.526 s for 23 432 voxels, which is seconds per
-  cluster and tens of seconds for a tree; it abandons the one direction per voxel that makes a flat leaf one
-  colour; and the compute backend's record carries one plane per voxel, so the two voxel paths would part
+  representation and tens of seconds for a tree; it abandons the one direction per voxel that makes a flat leaf one
+  colour; and the compute backend's record carries one plane per voxel, so the two voxel paths would diverge
   company.  It stays on the table as the known way to buy the last few degrees.
 
 **The ruling.**  Three things change, and the fourth is a record of what will not be claimed.
@@ -4548,12 +4549,12 @@ What was ruled out, each by a measurement rather than by reasoning:
    a gate cannot be written on a compressed angle again.  The two helpers in `tests/test_render_channels.py`
    already sliced to three and are untouched.
 2. `geometry.source_surface` returns `(centres, normals, areas)` for the node's mesh triangles in the voxel
-   cluster's own space, and `voxel.mesh_surfaces` takes the third lane as `tri_area` and weights the fold and
+   representation's own space, and `voxel.mesh_surfaces` takes the third lane as `tri_area` and weights the fold and
    the average by it.  The tuple is read by index everywhere, so a caller that still hands over two lanes
    keeps working and keeps the equal weights it always had; `surface_planes` asks for the third only when it
    is there.
 3. The ring case `test_the_transfer_pulls_the_voxel_channel_toward_the_mesh_over_a_ring` draws what the app
-   draws -- one cluster per node, the finest of its ladder, not every level stacked in the same frame --
+   draws -- one representation per node, the finest of its ladder, not every level stacked in the same frame --
    over six poses, and asserts four statistics: the median angle (at most 20, measured 14.6), the swing
    across the poses (at least five degrees better than the same scene without the transfer, measured 7.6,
    and at most 18, measured 13.6, where the untransferred field swings 26.1), the Procrustes turn (at most
@@ -4574,7 +4575,7 @@ claim the turn statistic supports and no single view number could have made.  Th
 voxel picture 2.2 times as rough as the mesh's while the measured ratio is 1.7, so it is a fence around the
 mosaic, not a promise of a gradient.  The area weight was measured on one leaf of one asset.  The `tri_area`
 lane is optional, so a surface handed over without it is averaged as 10.59 averaged it, and no test yet
-covers a caller that supplies it to a cluster whose triangles are all degenerate.  Nothing here improves a
+covers a caller that supplies it to a representation whose triangles are all degenerate.  Nothing here improves a
 node whose ladder has no mesh beside it: for those the source order is still transfer, lattice sheet, frame
 axis, and 145 of the reference asset's 291 nodes default to their coarsest level.
 
@@ -4588,7 +4589,7 @@ this direction can be trusted* -- nothing, the lattice's own, the mesh's -- on t
 **What was measured.**  On the hardware backend that component is a *varying*: it is interpolated across the
 triangle, and the barycentric weights are fixed point and do not sum to exactly one.  A constant written to
 all eight corners of a box therefore reaches a fragment as 0.5 plus or minus an ulp, and the comparison
-splits the box.  Scoring the two backends against each other on the transferred cluster of node 7 gave
+splits the box.  Scoring the two backends against each other on the transferred representation of node 7 gave
 14.3 per cent of the covered pixels taking a different branch on the two paths and the disagreement's p95
 going from 10 to 90 degrees -- a pixel on one side of a box face lit by one rule and a pixel on the other by
 the next, which is the confetti the report was about.  The compute backend evaluates the test per record with
@@ -4651,7 +4652,7 @@ turned toward the eye.
    face.  Under it the voxel keeps the mesh's *line* -- which triangle it is on is still the best answer to
    that -- and borrows its *side* from the stored axis, reporting `TRUST_LATTICE`, so the shader turns it
    exactly as a mesh draw's depth test turns the face.  `signed_axes` is handed that certainty instead of the
-   reach, and flips only the rows the surface actually settled.  On the three finest clusters of node 7 the
+   reach, and flips only the rows the surface actually settled.  On the three finest representations of node 7 the
    top step goes from 0.91, 0.98 and 1.00 of thin voxels at a gate of 0.0 to 0.57, 0.37 and 0.18 here.  The
    rendered picture, six poses:
 
@@ -4690,11 +4691,11 @@ turned toward the eye.
    Two sweeps at 1.5 sides is where those two columns cross.  A wider window or a third pass buys smoothness
    with surface, which is blur, and a window of one side has six neighbours, which is not a surface.  Solid
    voxels are not averaged: folded at their own line, their stored axes already measure 5.6, 8.7 and 15.7
-   degrees between neighbours on the three clusters, against the lane's 34.0 before this.
+   degrees between neighbours on the three representations, against the lane's 34.0 before this.
 
-The ring after all three, one cluster of node 7 against its own mesh over six poses, printed by the test on
+The ring after all three, one representation of node 7 against its own mesh over six poses, printed by the test on
 every run: median 8.3 degrees, swing 3.2, 0.236 of pixels over 45, a 1.0 degree turn, and a pixel to pixel
-texture 30.8 against the mesh's 14.7.  The same cluster with nothing asked of the mesh: 48.6, 77.5, 0.501 and
+texture 30.8 against the mesh's 14.7.  The same representation with nothing asked of the mesh: 48.6, 77.5, 0.501 and
 a 62.3 degree turn.  By pixel class, through the tangent port: the stored axis lights 0.67 of the voxels at
 4.4 degrees median from the mesh, the settled lane 0.84 of the rest at 6.3, and the unsettled lane 46.3 --
 the last being the coin toss cases, which are now turned by the eye the way the mesh's own far face is.
@@ -4702,7 +4703,7 @@ the last being the coin toss cases, which are now turned by the eye the way the 
 **Not claimed.**  0.206 of the voxel picture's neighbouring pairs are opposed against the mesh's 0.123, and
 the residual is the two sheets themselves: no field that is the same from every side can put one normal on
 both faces of a leaf that is thinner than a voxel.  The gate and the window are tuned on one node's three
-finest clusters of one asset.  The averaging's visible gain is far smaller than its field level gain -- the
+finest representations of one asset.  The averaging's visible gain is far smaller than its field level gain -- the
 ring's texture goes 31.9 to 30.8 where the field goes 34.0 to 16.6 -- because a box paints one direction
 across every pixel it covers, so most touching pixel pairs are inside a single voxel and the improvement
 shows up between boxes rather than in the median.  The shipped accuracy did move slightly the other way on
@@ -4752,7 +4753,7 @@ right -- a 19 voxel bark run whose displayed directions moved 26.2 degrees from 
 668012 voxels of ground truth error falling from 28.4 to 23.3 degrees -- and the band's existence is
 `docs/FORMAT.md` 5.1's, not an invention.  What it could not beat was the transfer 10.57 to 10.62 put in its
 place: a direction chosen from the eye is 25 degrees from the mesh at best and swings 19 degrees over a
-turn, where the ring test now prints 8.3 and 3.2 for the same cluster.  So the band, the threshold constant
+turn, where the ring test now prints 8.3 and 3.2 for the same representation.  So the band, the threshold constant
 and the extra parameter stay out; the plumbing that made the band honest about a coverage asset lands.
 
 **Evidence.**  Nothing moved on the shipped path, which is the point of reading the bit.  The acceptance run
@@ -4796,17 +4797,17 @@ survived the comparison; the rules it was brought to prove are settled by the ge
 shader's own inverse `(v / 255 - 0.5) * 2`, and prints for `vertex_normal` and `world_normal` the mean
 direction of the foreground, the p5/50/95 of its three channels, the share facing away from the eye, the
 axis-aligned share over the six lanes, and then the comparison that decides: for every pixel both a voxel
-cluster and the mesh painted, one angle each, reported as a median, a p90, the share under 20 degrees and
+representation and the mesh painted, one angle each, reported as a median, a p90, the share under 20 degrees and
 under 45, the share that agrees up to sign, and the share that made no claim at all. `_nvdata.py` is the CPU
-half and takes no device: for every voxel of a node's voxel clusters it finds the nearest vertex of that
-node's mesh cluster and reports the dot product raw, unsigned, and after the turn toward the eye, split by
+half and takes no device: for every voxel of a node's voxel representations it finds the nearest vertex of that
+node's mesh representation and reports the dot product raw, unsigned, and after the turn toward the eye, split by
 the byte.
 
 **What that buys.**  A mean direction is not a picture. On the merged tree, asset A's node 11 -- voxel
 representations at index 0 to 5 with lod error 0.0136 down to 0.0018, the mesh at index 6 -- the mean
-direction of a voxel cluster sits 0.4 to 7.2 degrees from the mesh's in `vertex_normal` and 0.4 to 3.7 in
+direction of a voxel representation sits 0.4 to 7.2 degrees from the mesh's in `vertex_normal` and 0.4 to 3.7 in
 `world_normal`, which reads like a rule that works. Per pixel the same six frames answer 53.3, 42.6, 32.1,
-24.1, 17.1 and 11.3 degrees median in `vertex_normal`, coarsest cluster first in the order 10.79 retires (10.84), with a p90 of 136 degrees
+24.1, 17.1 and 11.3 degrees median in `vertex_normal`, coarsest representation first in the order 10.79 retires (10.84), with a p90 of 136 degrees
 at the coarse end. A frame can average to the right vector and still disagree with the mesh over half of what
 it shows.  10.66 re-measured both columns on the tree that keeps the record's own lobe, where the same six
 levels answer 33.3 down to 12.5 degrees with a p90 of 73.7 at the coarse end. `world_normal` runs 44.9 down to 11.1 over the same six, closer to the mesh at every step, which is
@@ -4816,7 +4817,7 @@ with the lod error is the finding; no single value in it is.
 **Evidence.**  The no-claim column reads 0.000 for all six voxel representations in both channels, which 10.66
 re-measured under the record's own rule: the branch this instrument came in with found the placeholder covering
 0.299 to 0.396 of every one of the nine voxel levels of the woody node 1981 in both normal channels, and the
-merged tree paints a direction on those pixels instead. `_nvdata.py` on node 11's six voxel clusters, 66128
+merged tree paints a direction on those pixels instead. `_nvdata.py` on node 11's six voxel representations, 66128
 voxels, puts 0.505 of them below 0.25, 0.531 below 0.50 and 0.371 above 0.85. The low bucket averages 0.934
 to 0.963 absolute dot with the nearest mesh normal, 0.54 to 0.57 of it above +0.9 and 0.31 to 0.35 below
 -0.9; the high bucket averages 0.132 to 0.269 with 0.83 to 0.93 under 0.5 absolute. A small byte is an axis
@@ -4876,7 +4877,7 @@ off the answer key. `voxel_ndf_normal()` completed a disc by
 projecting the eye direction into the plane the axis spans and taking the member that faces the viewer, with
 the switch at `aniso <= 0.5` returning the axis and a `1.0e-2` guard on the vanished projection, and 10.63
 records why an eye-chosen direction loses to a mesh-chosen plane: 25 degrees from the mesh at best and 19 of
-swing over a turn, where 10.60's ring prints 8.3 and 3.2 for the same cluster. The split it chose its cases
+swing over a turn, where 10.60's ring prints 8.3 and 3.2 for the same representation. The split it chose its cases
 by is right, which is more than the same branch's contract text managed: that paragraph put the hair in
 `alpha.y` at the byte 1.0 end and concluded that a byte near 1 stores the mean normal, and a hair in
 `alpha.y` at that end is the tube. The format paragraph and the shader agree with the algebra and with
@@ -4897,8 +4898,8 @@ ends are far from the constant whichever way the middle goes. What a value in th
 **The report.**  The user checked the merged tree and rejected the rule it shipped with: dev3 did not make
 a voxel normal agree with the surface, it replaced the voxel normal with the mesh normal the voxels were
 sampled from.  That is measuring the picture against the answer -- `docs/FORMAT.md` 5.3 had already recorded
-that a leaf node points at the mesh cluster its voxels were cut from, so a viewer that reads a direction off
-that cluster and paints it in the voxel channel is quoting the source it is graded on.  The merge was redone
+that a leaf node points at the mesh representation its voxels were cut from, so a viewer that reads a direction off
+that representation and paints it in the voxel channel is quoting the source it is graded on.  The merge was redone
 with dev1's fix as the primary rule and only the valuable parts of dev2, dev3 and dev4 kept, which is what
 this section states.  Nothing about the report changed: the defect was that a voxel leaf and its own mesh did
 not look alike, and the fix has to be a rule about the record.
@@ -4906,7 +4907,7 @@ not look alike, and the fix has to be a rule about the record.
 **What came out.**  The transfer, entire.  `render/voxel.py` loses `surface_planes`, `mesh_surfaces`,
 `shared_planes`, `signed_axes` and the lattice fit under them; `render/geometry.py` loses `source_surface`,
 the `uv1`/`uv2` plane packing and the trust stamp; `cli/controller.py` loses `_voxel_surface` and its
-per-upload cache, so a voxel upload asks nothing of the node's mesh cluster again.  In the shaders the
+per-upload cache, so a voxel upload asks nothing of the node's mesh representation again.  In the shaders the
 `voxel_plane` varying, `TRUST_MESH`, `TRUST_LATTICE`, `NDF_ISOTROPIC` and `voxel_surface_normal()` are gone,
 and with the last of them the constant 0.21 that 10.57 placed and 10.65 declined to re-derive.  `voxel.py` is
 dev1's tip file, so `VOXEL_NORMAL_MODE` and `voxel_face_ids` leave with it.  Two `test_render_channels.py`
@@ -4934,7 +4935,7 @@ measured across the axis.  Both backends pass it in world space: the hardware pa
 fragment ray there, and the compute path runs in view space, so it transforms the footprint centre by
 `draw.transform` before asking.  That was not free.  The first version of the compute call reused the view
 space centre direction, which is the right line for a dot product and the wrong one for a sum with a world
-space axis, and the two backends then disagreed by 44.6 degrees median over the shipped cluster instead of the
+space axis, and the two backends then disagreed by 44.6 degrees median over the shipped representation instead of the
 0.3 they now agree by.
 
 **What stays from the three branches this re-cut demoted.**  dev2's plumbing, which is what makes the byte
@@ -4948,7 +4949,7 @@ and backend cases around it.  dev4's 10.65 algebra stays as the reading of the b
 builder's own branch and it is what `t` is inverted from.  And 10.56 stands entire: a voxel's `color.a` is
 still not opacity.
 
-**Evidence.**  Asset A's node 11, its six voxel clusters against its own mesh at 800x600 with
+**Evidence.**  Asset A's node 11, its six voxel representations against its own mesh at 800x600 with
 `tools/_nvab.py`, coarsest level first in the order 10.79 retires (10.84), measured per pixel over the pixels both representations paint:
 
 | lod error | median | p90 | under 20 deg | no claim |
@@ -4963,7 +4964,7 @@ still not opacity.
 10.64 measured the same instrument on the tree that carried the transfer and got 53.3, 42.6, 32.1, 24.1, 17.1
 and 11.3, with a p90 of 136 at the coarse end.  So the record's own rule is better at the coarse end by twenty
 degrees, about one degree worse at the fine end, and it halves the tail.  The coarse end is the half the
-report was about.  Facing away from the eye reads 0.000 for all six clusters in both normal channels against
+report was about.  Facing away from the eye reads 0.000 for all six representations in both normal channels against
 the mesh's own 0.010, which is the population 10.56 and 10.57 chased as pixels more than ninety degrees apart
 and which no version of this rule has put back.  The two channels now agree exactly at every level, which
 inverts 10.64's other finding: it had `world_normal` closer to the mesh than `vertex_normal` at every step,
@@ -4976,13 +4977,13 @@ The cost of the rule is the thing the transfer was bought to avoid, and it is st
 a direction chosen against the eye moves with the eye.  A scratch ring of nine azimuths at 45 degrees of
 elevation over the same node (`cache/ring.py`, scratch and untracked as 10.58's probe was), each pose framed
 by `camera_util.fit_view`, answers 35.8 degrees of unsigned
-per-pixel median on the coarsest cluster with 3.9 degrees of spread between poses, and 15.8 with 5.1 on the
+per-pixel median on the coarsest representation with 3.9 degrees of spread between poses, and 15.8 with 5.1 on the
 finest; the painted field's mean stays within 4.85 degrees of the mesh field's mean at every pose.  The
-perpendicular-to-axis rule the deleted gate replaced swung 19.1 degrees on a shipped cluster, and 10.65
+perpendicular-to-axis rule the deleted gate replaced swung 19.1 degrees on a shipped representation, and 10.65
 records 19 of swing for dev1's own earlier band.  So the answer is bounded by the distribution's own spread
 rather than by the incidence angle, and it is not zero.
 
-Dual backend, the same shipped cluster 10.62 measured: 0.42 of its voxels carry a byte at or above the
+Dual backend, the same shipped representation 10.62 measured: 0.42 of its voxels carry a byte at or above the
 encoding's own switch, and the two paths agree to a median of 0.3 degrees over 5350 shared pixels with a p95
 of 1.1, against the 8.0 and 25.0 the gate allows.  The compute path answers the lobe once per footprint along
 the ray through its centre and the hardware path once per fragment, and the difference between those two
@@ -5015,13 +5016,13 @@ and the share of the answer still on the stored axis falling as the byte widens 
 a byte of 0, 0.08 or worse at 1.0, and monotone between.  Negating 0.6 of the axes has to leave the picture
 alone to within 0.02 of the median, which is 10.54's sign claim measured rather than asserted.  A mesh at byte
 0.9 must still show its normal and a `base_color` shot of the same voxel must still show colour, so the rule
-stays where it is.  `test_render_channels.RenderChannelTest.test_voxel_cluster_renders_and_matches_mesh`
-gained the other half of the byte: a needle fixture returns one colour over the cluster and the same fixture
+stays where it is.  `test_render_channels.RenderChannelTest.test_voxel_representation_renders_and_matches_mesh`
+gained the other half of the byte: a needle fixture returns one colour over the representation and the same fixture
 at its own 0.25 must return several, with the lean measured as the share of the answer still on the axis
 (median above 0.9, never crossing the plane through it).  `test_render_voxel.VoxelAxisNormalTest` keeps dev2's
 three cases, and `test_the_a_lane_codes_are_the_same_numbers_in_both_languages` now pins the decode arithmetic
 instead of the deleted constant: the shader's branch test is 0.5 and both halves of `t = Y / X` are present in
-the source as `0.5 / max(aniso` and `2.0 * (1.0 - aniso)`.  The real cluster case in `VoxelMaterialSplitTest`
+the source as `0.5 / max(aniso` and `2.0 * (1.0 - aniso)`.  The real representation case in `VoxelMaterialSplitTest`
 states its premise by the byte rather than by the knee, since there is no knee left to state it with.
 
 **Not claimed.**  The rule is camera dependent and no number above makes that sound like a virtue; the ring
@@ -5044,15 +5045,15 @@ under this shader, and the other three shipped assets were not touched by any of
 **The report.**  The user asked for a dropdown above the Debug Layer row of the viewport's top-right card,
 holding `Voxel` and `Voxel Brick`, to visualize voxels or visualize voxel bricks.  Asked which representation
 the switch should act on, they rejected the premise of the question: the claim that the selected row is a mesh
-cluster is not accurate, because the picture is not one representation -- a node can carry each of them at the
+representation is not accurate, because the picture is not one representation -- a node can carry each of them at the
 same time.  So the switch is not a property of a selected row and it disables nothing.  It acts on every voxel
-cluster in the frame and leaves every mesh representation alone.  Four further answers fixed the rest: a brick
+representation in the frame and leaves every mesh representation alone.  Four further answers fixed the rest: a brick
 box is the range the file stores rather than a box fitted to its cells, a brick's colour and normal are the
 aggregate of the voxels inside it, both rasterizers have to draw bricks, and the whole chain is wired -- verb,
 controller, renderer, facade, menu, HUD row -- the way `voxel_backend` is.
 
 **What went in.**  `core.model.Geometry` carries two more columns, `brick_origin` and `brick_extent`, both
-`int32` shaped `(N, 3)`, and `core.resource._decode_voxel_cluster` fills them from the `origin` and `block_max`
+`int32` shaped `(N, 3)`, and `core.resource._decode_voxel_representation` fills them from the `origin` and `block_max`
 that `decode.brick_fields` already computed on the way to `positions`.  Nothing below that line re-derives a
 lattice from float centers, which is the whole reason the pair exists.  `render/channels.py` owns the names --
 `VOXEL_GRANULARITY_NAMES = ("voxel", "voxel_brick")`, `DEFAULT_VOXEL_GRANULARITY`, `is_voxel_granularity`,
@@ -5078,14 +5079,14 @@ max(v.extent.xyz, vec3<f32>(1.0e-6));`, which was the code at the time of writin
 10.75 records why the floor became a refusal and what each spelling does to a flat box.)  A box is a box
 either way: eight vertices, twelve triangles,
 thirty-six indices, one record, one material run.  Only the count changes.  `voxel_aabb` answers the same two
-corners for both units on every cluster of D, worst delta 2.4e-07, which is what the stored tightness buys: the
+corners for both units on every representation of D, worst delta 2.4e-07, which is what the stored tightness buys: the
 union of the brick boxes is the union of the cells they wrap, so the switch moves no silhouette and
-`GpuGeometry.bounds` stays the cluster's own stored box in either unit.  A drawn box already reaches half a cell
+`GpuGeometry.bounds` stays the representation's own stored box in either unit.  A drawn box already reaches half a cell
 past that stored box at cell granularity, and this change neither fixes nor worsens it -- 10.75 owns the cull box
-that margin was being spent on.  Measured again per cluster over four shipped assets while that cull was being
+that margin was being spent on.  Measured again per representation over four shipped assets while that cull was being
 read: the worst over-reach of the drawn boxes past the centre span is 0.5000 cell against an inflation of exactly
 0.5 cell, which is the sentence above stated as a margin instead of as a box -- the half cell is exactly enough and
-carries no slack, and a few clusters come back a hair above 0.5 in float32 at the asset's own ULP scale rather than
+carries no slack, and a few representations come back a hair above 0.5 in float32 at the asset's own ULP scale rather than
 disagreeing about the lattice.
 
 **The wiring.**  `ViewerRenderer.set_voxel_granularity` and `voxel_granularity`, the controller's
@@ -5107,10 +5108,10 @@ sentence now says what was measured, which is that the emptiness a brick adds is
 extent reaches a cell that its own stored range cannot hold.  The authored offset is now inside the grid and
 the clamp is a refusal, because a clamped extent is an extent that does not reach the cell it was computed from.
 
-**Evidence.**  `cache/brick_probe.py`, scratch and untracked as 10.66's ring was, measured every voxel cluster
+**Evidence.**  `cache/brick_probe.py`, scratch and untracked as 10.66's ring was, measured every voxel representation
 of two shipped assets.
 
-| asset | clusters | cells | bricks | cells per brick | non-cubic | tight | wider | broken |
+| asset | representations | cells | bricks | cells per brick | non-cubic | tight | wider | broken |
 |-------|----------|-------|--------|-----------------|-----------|-------|-------|--------|
 | D | 164 | 198,670 | 34,897 | 5.69 | 23,512 | 34,897 | 0 | 0 |
 | A | 1,230 | 1,574,331 | 299,797 | 5.25 | 201,155 | 299,797 | 0 | 0 |
@@ -5120,11 +5121,11 @@ gives is the tight bounding range of the cells the brick holds, and the per-axis
 assets.  Inside that range the emptiness is the point: the mean brick box of D holds 28.15 cells for 5.69
 occupied ones, no brick of either asset is fully packed, and the box volume over occupied cells is 4.95 and
 4.86.  Brick ranges interlock rather than tile, because origins sit on a 4-lattice only 8.04 per cent of the
-time (7.28 on A) -- D's cluster 1 has 52 pairs of bricks whose stored ranges overlap, by 52 cells between them.  The
+time (7.28 on A) -- D's representation 1 has 52 pairs of bricks whose stored ranges overlap, by 52 cells between them.  The
 hemisphere fold is not decoration either: 17 of D's 34,897 bricks and 379 of A's 299,797 have a bare vector
 mean of their axes shorter than 0.05, and after the fold none do.
 
-On the drawn frame, D's cluster 1 at 480x300 with the fitted camera: 579 cells become 122 bricks, the
+On the drawn frame, D's representation 1 at 480x300 with the fitted camera: 579 cells become 122 bricks, the
 silhouette grows from 5,083 covered pixels to 7,670 -- the brick picture encloses the cell picture, which is
 what a box that is not shrunk does -- and 33.73 per cent of the union of the two silhouettes is pixels one
 picture has and the other has not, with a median absolute difference of 0.00 LSB over the pixels both paint.
@@ -5162,8 +5163,8 @@ baseline written from a frame nobody can reproduce is a gate that passes by luck
 `test_brick_boxes_are_the_range_the_file_stored` requires the box centers and half extents to come out of the
 stored origin and `block_max` rather than a fitted range.  `test_the_fixture_declares_the_range_the_offsets_imply`
 grades the fixture against itself, per brick, with `np.rint` recovering the integer offsets so no float
-tolerance is argued about.  `test_a_cluster_without_brick_rows_refuses_the_brick_unit` requires the refusal to
-name the cluster and say `no brick rows` instead of inventing a `4x4x4`.
+tolerance is argued about.  `test_a_representation_without_brick_rows_refuses_the_brick_unit` requires the refusal to
+name the representation and say `no brick rows` instead of inventing a `4x4x4`.
 `test_an_axis_mean_folds_onto_one_hemisphere` folds five cells over two bricks, one of them a `+Y` and a `-Y`
 that cancel as vectors and answer `[0, 1, 0]` folded, the other a `+X, -X, +Z` that answers the unit of
 `[2, 0, 1]`; a control with the canceling pair on `X` has to keep a length above 0.9, and every folded row has
@@ -5172,7 +5173,7 @@ to be a unit vector.  `test_the_brick_record_carries_its_own_half_extent` and
 `extent`.  `test_the_brick_picture_keeps_one_material_range_per_brick` requires every run to be exactly one box
 long, `test_the_brick_picture_holds_fewer_boxes_than_the_cell_picture` and
 `test_the_cell_picture_is_untouched_by_the_switch` hold the two directions of the switch, and
-`test_the_cache_holds_both_units_of_one_cluster` measures the key.
+`test_the_cache_holds_both_units_of_one_representation` measures the key.
 `test_the_brick_picture_paints_on_both_backends` is the pixel case.  `NewVerbTest.test_voxel_granularity_switch`
 refuses `bricks` by name, refuses a bare verb, requires `offered` and `default` in the reply, and reads the
 uploaded vertex count as the evidence that the frame was built at the chosen unit.
@@ -5184,8 +5185,8 @@ checked to start on one label column.
 same cell and the user's chosen "no shrink" rule accepts that; nothing here resolves the overlap, and a viewer
 that wants disjoint boxes has to shrink them, which was declined.  Aggregation is a mean, so a brick that holds
 two leaves pointing opposite ways paints one direction for both -- the fold makes that direction defined, not
-correct.  The switch does not change which clusters are drawn, does not change any LOD choice, and does not make
-a brick picture cheaper: D's cluster 1 uploads 4.8x fewer boxes and covers 1.5x more pixels, and the frame
+correct.  The switch does not change which representations are drawn, does not change any LOD choice, and does not make
+a brick picture cheaper: D's representation 1 uploads 4.8x fewer boxes and covers 1.5x more pixels, and the frame
 timings in the probe are cold-build numbers, not a claim about cost.  `voxel_grid_hint` still shows the cell
 lattice under a brick picture, which is deliberate.  The brick columns are read from the same `brick_fields`
 call as `positions`, so a file that stores a `block_max` overshooting its mask will draw a box that overshoots
@@ -5343,9 +5344,9 @@ for any state that could already be reached.
 ## 10.70 A representation pick belongs to the node, so selecting another row stops taking it back
 
 **What a person saw.**  Changing one node's representation changed what an unrelated node drew.
-Reproduced on the shipped tier D asset: ask node 0 for LOD 2 -- it offers clusters 20, 21, 22, so
+Reproduced on the shipped tier D asset: ask node 0 for LOD 2 -- it offers representations 20, 21, 22, so
 the ask is 22 -- then click any other row, and node 0 is back on 20.  Its frame, its
-``chosen_cluster``, the ``chosen`` key of its row and the tick in the pick menu moved together, and
+``chosen_representation``, the ``chosen`` key of its row and the tick in the pick menu moved together, and
 twelve picks spread over the tree went back to their defaults in the one click.
 
 **Where the choice lived.**  ``Selection`` held two unrelated things: the ordered node list and a
@@ -5356,9 +5357,9 @@ because ``select_nodes`` puts the first cleaned node in with ``add(node, replace
 session whenever the row selection moves -- ``_on_selection_changed`` -> ``_push_to_session`` ->
 ``setter(nodes)`` (hierarchy_outline.py:1377, 1385, 1409) -- so a click whose only job was to look at a
 different node erased the pick for all 291 of them.  Nothing could win it back, because the three
-doors that answer "what does this node show" all read the erased map: ``chosen_cluster``,
+doors that answer "what does this node show" all read the erased map: ``chosen_representation``,
 ``node_row["chosen"]`` and the ``selected`` flag ``representations`` marks, and ``render_items``
-resolves every drawn node through ``chosen_cluster``.  Section 3 already had the rule on the books:
+resolves every drawn node through ``chosen_representation``.  Section 3 already had the rule on the books:
 "LOD is fully manual: whatever representation the UI picked is drawn" (docs/CONTRACT.md:345).  A
 pick a click can erase is not a manual LOD; it is a default with extra steps.
 
@@ -5371,16 +5372,16 @@ the session, which is what put the erasing call behind a mouse click.  No rule a
 about a node, not about a cursor.
 
 **The fix.**  The choice is the controller's own ``Dict[int, int]`` (controller.py:299), written at
-one door -- ``_apply_choice`` (controller.py:1188) -- and read through ``_picked_cluster``
+one door -- ``_apply_choice`` (controller.py:1188) -- and read through ``_picked_representation``
 (controller.py:1433) by the three reporting doors above.  It is reset where its meaning ends: a load,
-because a cluster number only means something inside one resource, and a teardown (controller.py:641,
+because a representation number only means something inside one resource, and a teardown (controller.py:641,
 3867).  ``Selection`` is now an ordered set and nothing else; ``pick``, ``set_pick``, ``forget`` and
 ``_picks`` are gone from it, ``forget`` having had no caller anywhere in the repository.  A node the
 user never selected keeps its own pick and reports it, which is what makes ``node_row["chosen"]`` a
 statement about the node rather than about the cursor.
 
-**What was measured.**  ``cache/rep_flap_probe.py`` reads every node's answer -- the cluster the draw
-list would paint, ``chosen_cluster``, the row's published pick, and the ``selected`` tick -- before and
+**What was measured.**  ``cache/rep_flap_probe.py`` reads every node's answer -- the representation the draw
+list would paint, ``chosen_representation``, the row's published pick, and the ``selected`` tick -- before and
 after each act, through ``app.build_controller()``, which is the door ``python -m atreeviewer`` opens on
 the tier D asset.  On HEAD: one pick moves 1 node (correct), the next click on an unrelated node moves
 node 0 back -- ``[22, 22, [22]] -> [20, None, [20]]`` -- and twelve picks followed by one click on a row
@@ -5400,7 +5401,7 @@ records for ``stats()``.  That is why both new cases run on the real controller.
 **The gate.**  ``tests/test_cli_end_to_end.py:RepresentationChoiceSurvivesSelectionTest`` -- five cases
 on a real ``HeadlessController``: a pick survives the click that selects another row (row answer, tick
 and frame together), ``unselect`` and ``clear_selection`` leave it alone, a node nobody picked keeps its
-own default, a reload does not inherit cluster numbers from the resource that made them, and ``Selection``
+own default, a reload does not inherit representation numbers from the resource that made them, and ``Selection``
 exposes no representation state for a click to erase.  ``tests/test_ui_app.py`` adds the user's own path:
 launch on the shipped asset, select the row, draw it, choose a representation, then select a different
 row -- the badge, the model's ``representation_ref`` and the draw list must still agree.  Against HEAD's
@@ -5456,7 +5457,7 @@ below rather than in the fix list, so they are not filed a third time.
 two byte lane and printed as a direction; a `lod_error` that was not positive reached the voxel
 path and became a box with no edge; `HierarchyProjection._fill_voxel_space` returned silently
 when the index array was empty while nodes still claimed ranges from it, and
-`node_voxel_clusters` clipped a range that ran past the array, so a corrupt node reported only
+`node_voxel_representations` clipped a range that ran past the array, so a corrupt node reported only
 the levels that survived the clip.  In `render/geometry.py`, `has_color` was raised from
 `any(rgb != 0)` rather than from the presence of the stream -- and three shader rules key on
 that flag, so a part whose colour is legitimately black lost its opacity gate and became
@@ -5473,7 +5474,7 @@ outside the render tests read, while the UI printed a count nobody had taken as 
 
 **What went in.**  Refusals first.  `NORMAL_BITS_STORED` is the one value `container.Header`
 and the CLI's own header reader accept, `decode._NORMAL_BITS_MAX` refuses a wider read instead
-of masking it, `resource` refuses a non-positive `lod_error` for a voxel cluster, and `model`
+of masking it, `resource` refuses a non-positive `lod_error` for a voxel representation, and `model`
 raises on an out of range node span and on an empty index array with claims on it; all four are
 `AtreeFormatError` lines naming both sides of the comparison, and `docs/FORMAT.md` 7 lists them
 with the rest of the rejection rules.  Presence next.  `build_vertex_block` sets `has_color`
@@ -5783,13 +5784,13 @@ granularity on lattice blocks seen head on: 1x1x1 painted 100 pixels, 2x2x2 and 
 nothing where the same camera through `voxel_brick` painted 529 and 2209 and the hardware path
 painted 529 and 2209, 3x3x3 agreed at 1369 and 4x4x4 came out 2601 against 2652 -- the same answer
 across eight frame reruns and across fresh renderers, and it entered no disclosure channel at all,
-no note and no fallback count.  Cross-cluster aliasing of the geometry entry, degenerate extents
+no note and no fallback count.  Cross-representation aliasing of the geometry entry, degenerate extents
 and the near plane had already been ruled out.  The first instruction was not to fix anything:
-re-run the whole-cluster scanner over the four shipped assets and either confirm P1 or downgrade it
+re-run the whole-representation scanner over the four shipped assets and either confirm P1 or downgrade it
 and write the downgrade down.  L4-2: a job that is accepted and then writes nothing has no
 self-check, and any frame in which compute paints 0 pixels while hardware does not has to produce a
 note and count as a fallback.  L4-3: `MAX_COVERAGE_RATIO = 0.05` in `tests/test_render_voxel.py`
-tolerates one cluster of a twenty-cluster frame vanishing entirely, and the named fix was to pair
+tolerates one representation of a twenty-representation frame vanishing entirely, and the named fix was to pair
 the tolerance with a disclosure assertion rather than to widen it.
 
 **What came out.**  One rounding, and it accounts for both halves of the table.  `setup_voxel`
@@ -5803,12 +5804,12 @@ cell, the publish pass looks for exactly the key that is now in it, is skipped b
 shares with the claim pass, and the cell keeps a depth with no colour -- which the resolve draws as
 nothing.  `cache/probe_band.py` counts those owners with the reject lifted for the publish pass: on
 the 2x2x2 block 529 are turned away and on the 4x4x2 2209, which is every pixel either paints, at
-1 ulp past the bound; across all 2866 voxel clusters of assets A to D at three axis aligned
+1 ulp past the bound; across all 2866 voxel representations of assets A to D at three axis aligned
 cameras, 3,334,963 owners, worst 2 ulps, on an NVIDIA GeForce RTX 4060 Laptop GPU.  The same probe
 reads *no* dropped owners at the camera the viewer fits, because `fit_view`'s direction is
 `(0.65, 0.45, 0.62)` -- no face is parallel, so the walk's hit sits many ulps behind the hull's
 nearest point and the bound is a bound.  That is why the shipped assets lose pixels along edges
-while a synthetic block loses its face, and why the reported whole-cluster blackout is a property of
+while a synthetic block loses its face, and why the reported whole-representation blackout is a property of
 the aligned pose rather than of the trees.
 
 **What went in.**  The bound first.  `guard_depth = near_depth - 256.0 * 5.9604645e-8` is 256 ulps
@@ -5855,12 +5856,12 @@ third pose loses nothing with or without it.  That third pose is the reason the 
 sweep: the defect is pose specific, which is how it lived beside a green suite.  The scanner
 (`cache/probe_cluster_scan.py`, gitignored like every probe named here) ran over all four assets
 before the fix and after, both units, at the fitted camera and three head-on ones.  Neither run
-painted an empty compute frame for any cluster and neither lost 75 percent of one, so L4-1 is
+painted an empty compute frame for any representation and neither lost 75 percent of one, so L4-1 is
 recorded as **P2** for the shipped trees and stands only for the aligned-pose fixtures.  What the
-band moved is the head-on residue: asset A's worst undisclosed cluster loss falls from 0.194
-(cluster 1, 1835 hardware pixels against 1479) to 0.020 (cluster 306) and C's from 0.011 to 0.007,
-while B (0.016) and D (0.007) hold their own worst clusters.  At the fitted camera 542/1230,
-395/836, 270/636 and 71/164 clusters differ from hardware by a pixel or two with no note, before and
+band moved is the head-on residue: asset A's worst undisclosed representation loss falls from 0.194
+(representation 1, 1835 hardware pixels against 1479) to 0.020 (representation 306) and C's from 0.011 to 0.007,
+while B (0.016) and D (0.007) hold their own worst representations.  At the fitted camera 542/1230,
+395/836, 270/636 and 71/164 representations differ from hardware by a pixel or two with no note, before and
 after alike, worst 0.005 -- silhouette edge rounding, not a rejected owner, and the band probe sees
 no dropped owners there.  Totals on this tree: `tests.test_render_voxel` 52 cases, the render and
 static modules 274, the CLI and format modules 371 with 7 skipped, and `tests/selftest.py --full`
@@ -5870,8 +5871,8 @@ at 1081 cases with no failure in 116.67 s of its 120 s guard.
 asserted, not removed: a witness reads the frame it copied one or two frames back, so the first
 frame of a new plan, camera or size is drawn with the defect and no report, and
 `test_an_unwritten_publish_names_itself_and_gives_the_frame_to_hardware` fails if that window ever
-disappears rather than pretending it has.  The witness is aggregate and per frame, not per cluster:
-a frame that publishes *some* colour is not witnessed at all, so one cluster of a dozen going blank
+disappears rather than pretending it has.  The witness is aggregate and per frame, not per representation:
+a frame that publishes *some* colour is not witnessed at all, so one representation of a dozen going blank
 while the others paint is invisible to it -- that residue is the fit-camera gap above, and it is
 caught by the gate at test time and by nothing at run time.  256 ulps is measured, not proved: it is
 128 times what this GPU does, and a driver that rounds worse is exactly what the witness exists for,
@@ -5920,7 +5921,7 @@ and `boxes_reach_eye(boxes, view)` mirror the shader's plane and its un-normalis
 planes, no view, a view with no depth axis -- rather than the `0` that would read as "nothing
 reached it" (10.71).  A companion `eye_measured` flag was dropped for that reason: the number
 already says it, and a second field invites a reader to trust the one.  A frame with the
-camera inside a cluster reads
+camera inside a representation reads
 `hardware=28152 compute=28152 lost=0 eye_ranges=2 eye_voxels=5`; the same fixture with the eye half
 a near plane in front of the drawn hull reads `near_plane_ranges=2 eye_ranges=0` with no pixels
 either way lost.  Both backends agreed before this change and after it.  What changed is that the
@@ -5973,9 +5974,9 @@ asserting it, so an asset that ever makes the class reachable fails here rather 
 
 **The doc line, and the margin it was spent on.**  10.67 says `setup_voxel` clamps the record's
 extent with `let half = max(v.extent.xyz, vec3<f32>(1.0e-6));`.  The code refuses; the sentence is
-corrected in place and says what it used to claim.  Re-measured per cluster over four shipped
+corrected in place and says what it used to claim.  Re-measured per representation over four shipped
 assets while the cull was being read: the worst over-reach of the drawn boxes past the centre span
-is 0.5000 cell against an inflation of exactly 0.5 cell, and a few clusters come back a hair above
+is 0.5000 cell against an inflation of exactly 0.5 cell, and a few representations come back a hair above
 0.5 in float32 at the asset's own ULP scale.  That is 10.67's own "the union of the brick boxes is
 the union of the cells they wrap" stated as a margin instead of as a box: the half cell is exactly
 enough at cell granularity and carries no slack.  A margin of zero deserves to be named where it is
@@ -5984,15 +5985,15 @@ measured.
 
 **A brick is wider than half a cell.**  `voxel_cull_bounds` could not see `brick_extent`.  Its
 margin is `voxel_size / 2`, which is exactly a cell's reach and nothing like a brick's: the half
-range of a brick is `brick_extent * voxel_size / 2` per axis.  10.67's per-cluster measurement came
-back 0.0000 over-reach because cluster 1 of the shipped assets fills its lattice -- every
+range of a brick is `brick_extent * voxel_size / 2` per axis.  10.67's per-representation measurement came
+back 0.0000 over-reach because representation 1 of the shipped assets fills its lattice -- every
 `brick_counts` entry is 64 -- which is a property of the bake, and the report's own objection that
 the sign of that measurement was taken the wrong way is fair: no number about a bake bounds a rule
 about a box.  The construction instead: one occupied cell at offset `(3, 3, 3)` of a four wide
 brick, pitch 0.1, puts the centre at 0.35, the drawn box at `[0.0, 0.4]`, and the cull box at
 `[0.30, 0.40]` -- three cells short on the low side, measured as `cull box short of the drawn box
 by 3.00 cells`.  Aimed a four degree cone at the low part of that brick, the two answers differ
-completely: with the drawn hull the cluster enters the raster and paints 144,000 pixels, with the
+completely: with the drawn hull the representation enters the raster and paints 144,000 pixels, with the
 half cell margin it is culled and paints 0.  `GpuGeometry` therefore carries `box_bounds`, the hull
 of the centre and extent lanes read back off the packed records at upload with the same finiteness
 gate the records get, `_Draw` copies it beside `voxel_unit`, and the cull prefers it.  A brick draw
@@ -6050,7 +6051,7 @@ counters and the note off a stand-in raster and asserts the old hardware phrase 
 `test_the_resolve_reads_the_atomic_cells_as_plain_after_a_pass_boundary`, both on shader text;
 `test_the_zero_extent_reject_and_the_expansion_are_measured_not_argued` and
 `test_both_divergent_extent_classes_are_unreachable_from_a_geometry`.  `VoxelComputePixelTest` gained
-`test_two_coincident_boxes_leave_no_hole_in_the_cell_colour`, `test_a_camera_inside_a_cluster_declines_every_box_and_says_so`
+`test_two_coincident_boxes_leave_no_hole_in_the_cell_colour`, `test_a_camera_inside_a_representation_declines_every_box_and_says_so`
 and `test_a_box_across_the_near_plane_is_rasterized_by_the_compute_pass`; the last two shoot both
 backends in one pose and attribute every lost pixel to the interior or the edge of the silhouette.
 `VoxelGranularityTest.test_a_brick_past_the_half_cell_margin_stays_in_the_frame` is the cull case and
@@ -6070,7 +6071,7 @@ of a hull reaches a plane no voxel inside it does -- and the shader's own declin
 until the draw signature changes; the test forces that with `set_items([])` rather than trusting it.
 `voxel_grid_hint` still draws the cell lattice under a brick picture, which 10.67 chose and this
 change leaves alone.  The ragged note says the pitch does not tile the box, not which of the two is
-wrong, and a pitch far smaller than a cluster's offset cannot resolve its own lattice at all -- below
+wrong, and a pitch far smaller than a representation's offset cannot resolve its own lattice at all -- below
 the trust floor the function declines to call it ragged.  No pixel difference was expected from any
 of these six items and none was found: the frame was already the frame.  What was wrong was the
 count beside it, the atomicity of one store, four sentences about ordering, one line of 10.67, the box
@@ -6258,10 +6259,10 @@ was ever implemented on its own terms.  Before 10.70 the bare verb read `self.se
 a map that `add(node, replace=True)` and `clear()` emptied, so any re-selection erased the choice and
 the next bare `pick` fell through to the default -- the documented behavior arrived by accident,
 through the very leak 10.70 was written to close.  `2a8b933` moved the map to the controller and made
-it durable, and the fall-through stopped happening: `stored = self._picked_cluster(int(node))` became
+it durable, and the fall-through stopped happening: `stored = self._picked_representation(int(node))` became
 the first thing the `ref is None` branch tried, so a pick could be asked for and never given back.
 Measured on the generated asset, node 2 (representations `[(0,1), (1,2), (2,3), (3,0)]`, default
-cluster 0): `pick 0` stores cluster 1, and the next bare `pick` answers **1 with `changed: false`**
+representation 0): `pick 0` stores representation 1, and the next bare `pick` answers **1 with `changed: false`**
 instead of the default 0.  On tier D, node 0: pick 21, then the menu's "Controller Default" entry
 leaves it on **21**.  That entry -- `hierarchy_outline.py:2104`, shown whenever a node has more than
 one representation -- was a promise the product did not keep: on the real session it re-picked the level
@@ -6273,8 +6274,8 @@ and it is read-only: it records nothing, touches no selection, notifies nobody, 
 means the node's default -- the stored pick is deliberately not consulted, because it is what
 `pick <level>` writes rather than what `pick` repeats.  `choose` (`controller.py:1185`) is that match
 followed by `_apply_choice` (`controller.py:1188`), which stays the only door that writes `_picks`.
-`describe` (`controller.py:3616`) no longer calls the chooser at all; it answers with `cluster` (what
-this call describes), `published_cluster` (what the session will draw) and `requested` (which level it
+`describe` (`controller.py:3616`) no longer calls the chooser at all; it answers with `representation_index` (what
+this call describes), `published_representation` (what the session will draw) and `requested` (which level it
 was handed, `None` when it was handed none), so a read that named another level cannot be mistaken for
 a pick that made it current.  This is 10.69's rule -- a report reads published state, it does not
 issue a command -- applied to the one verb that was still on the wrong side of it, and it is the same
@@ -6319,7 +6320,7 @@ session's band, a listener would have one possible client and that client alread
 **Documentation drift.**  The fifth finding is this file, and it was worse than reported.  Every line
 number in 10.70 had moved -- `Selection` was cited at `controller.py:177` and is at :180, the replacing
 `add` at `1232`/`:1248`, the outliner chain at `1350, 1382`/`:1377, :1385, :1409`, the asset gate at
-`261`/`:264`, the map at `296`/`:299`, `_apply_choice` at `1185`/`:1188`, `_picked_cluster` at
+`261`/`:264`, the map at `296`/`:299`, `_apply_choice` at `1185`/`:1188`, `_picked_representation` at
 `1417`/`:1433`, the two resets at `638, 3756`/`:641, :3867`, `FakeController._chosen` at `1715, 2250`/
 `:1749, :2284`, and the section 3 "LOD is fully manual" line at `342`/`:345` -- and the same audit over
 10.69 moved five more: `FakeController.stats()` `2279`/`:2310`,
@@ -6335,7 +6336,7 @@ rather than on the stand-in, because 10.70's diagnosis still holds: `FakeControl
 (`facade.py:2254`) answers `ref is None` with `default_representation` (`:2266`) and counts
 `set_selection` calls, so it has always behaved the way the product was documented to.  That is why the
 UI case `test_the_controller_default_entry_gives_the_default_back` fails on HEAD only on its status line
-(`representation None` where the restored cluster belongs, `hierarchy_outline.py:1846`) and why the
+(`representation None` where the restored representation belongs, `hierarchy_outline.py:1846`) and why the
 semantics are gated elsewhere.  In `tests/test_cli_end_to_end.py`, `SyntheticSessionTest` holds
 `test_pick_defaults_to_the_selected_node`, which had been asserting the regression by name --
 `kept = self.ok("pick", "bare pick keeps the stored choice")` plus `assertFalse(kept["changed"])` -- which is the
@@ -6345,7 +6346,7 @@ adds four cases on a real `HeadlessController`: a bare pick returns a row to its
 reports a level without choosing it, a pick that reaches a new row publishes the selection and one inside
 the band does not, and the event the bridge forwards is the event the controller publishes.  Against
 HEAD's `controller.py` and `hierarchy_outline.py` (swapped in and restored by `cache/l7_head_check.py`,
-scratch) those four return **3 failures and 1 error** -- the error is `KeyError: 'published_cluster'`,
+scratch) those four return **3 failures and 1 error** -- the error is `KeyError: 'published_representation'`,
 the key not existing yet -- and the rewritten case fails `1 != 0`.  `tests/test_ui_docks.py` adds the
 three filter cases (rows hidden, whole band hidden, nothing hidden -- the last one holds the announcement
 to a diff rather than a tax on typing), the menu entry, three `TestSelectionForwarding` cases on a stub
@@ -6379,7 +6380,7 @@ forwards, and the hygiene case fails the day somebody wires it -- adding a subsc
 decision this report did not ask for, and with the outliner as the only writer of the band a listener
 would have exactly one possible client, which already knows.  A bare `pick` still *writes* the default
 rather than deleting the entry, so "chose the default" and "chose nothing" remain indistinguishable on
-the frame; that is 10.70's non-claim untouched, and this ruling changes which cluster the bare verb
+the frame; that is 10.70's non-claim untouched, and this ruling changes which representation the bare verb
 picks, not whether the act is remembered.  Choosing still does not draw (10.42, still asserted by
 `test_choosing_a_representation_never_draws_the_row`), picks still do not cascade to children, and
 nothing here persists a pick across processes.  `describe`'s three keys are additive and the verb has
@@ -6462,7 +6463,7 @@ expected to do -- the archive was never wrong before, because nobody read it.
 **The symptom.**  Three sentences in this repository, and one docstring in the reader, each
 said a different thing about the same list.  `docs/CONTRACT.md:180` froze the API sketch as
 "coarse to fine, mesh last"; `docs/CONTRACT.md:720` recorded as *container errata* that
-"coarse to fine order is the stored `voxel_cluster_indices` order; the finest voxel entry is
+"coarse to fine order is the stored `voxel_representation_indices` order; the finest voxel entry is
 the last one"; and `atreeviewer/cli/_fallback.py:31-33` stated the v4 fact and then refused
 it: a node's range "is stored **fine to coarse**, LOD0 first, where format 3 stored it coarse
 to fine.  The display order the viewer contract freezes stays coarse to fine".  Both halves
@@ -6475,7 +6476,7 @@ kind="stable")` at `atreeviewer/core/model.py:480` and its mirror at
 
 - LOD index 0 is the **finest** level.  This is the builder's own sentence, not a viewer
   preference: `AssemblyTreeResources.h:65` documents `voxelIndexCount` as "Number of voxel
-  clusters, ordered fine to coarse: LOD0 is the finest."  The retired reading, in which a
+  representations, ordered fine to coarse: LOD0 is the finest."  The retired reading, in which a
   higher number was a finer level, is a property of the earlier documents -- the same field at
   `b5a40087:AssemblyTreeResources.h:65` still ends "ordered coarse to fine" -- and of nothing
   the viewer has to keep.
@@ -6498,9 +6499,9 @@ already-sorted list -- which is why the disagreement was invisible in the viewpo
 showed up in what a label *means*.
 
 **The evidence that the mesh is not a rung.**  A mesh row is a different kind of row, and the
-file says so twice.  Every cluster row a voxel span references has `flags` bit 0 set and no
+file says so twice.  Every representation row a voxel span references has `flags` bit 0 set and no
 referenced mesh row does: on A the 1256 rows reached through `voxel_index_offset` carry
-`flags == 1` and the 7 rows reached only through `mesh_cluster_index` carry `flags == 0`
+`flags == 1` and the 7 rows reached only through `mesh_representation_index` carry `flags == 0`
 (same split on B 862/7, C 646/3, D 174/3).  And a mesh row's stored `lod_error` is 0.0 on all
 20 of those rows across all four assets, while the voxel rows of the same tables span
 0.001627 to 0.353970 (A), 0.230020 (B), 0.132162 (C), 0.072558 (D).  A value-only rule over the
@@ -6518,9 +6519,9 @@ with the code, not after it.  `voxel_label` at `atreeviewer/core/model.py:1065-1
 and the voxel size"; the rank it is handed becomes the stored rank, so the printed `LOD 0`
 names the finest level, and that comment changes in the same commit.
 
-**Why a recorded pick survives the flip.**  Because a pick is stored as a cluster id, not as a
-position: `self._picks[int(node)] = int(cluster)` at `atreeviewer/cli/controller.py:1200`,
-read back by `chosen_cluster` at `:1447-1453`.  What does not survive is a *transcript*: a
+**Why a recorded pick survives the flip.**  Because a pick is stored as a representation id, not as a
+position: `self._picks[int(node)] = int(representation_index)` at `atreeviewer/cli/controller.py:1200`,
+read back by `chosen_representation` at `:1447-1453`.  What does not survive is a *transcript*: a
 recorded `pick 2` line is a list index (`atreeviewer/cli/protocol.py:46`), and its target
 moves with this ruling.  10.83 is the mitigation -- every reply names the values as well as
 the slot, so an old line can be re-read against the file it came from.
@@ -6584,7 +6585,7 @@ and "earliest in storage order" is the only form that needs no second key.
 selects a representation by position.  Banned forms, on any list a `representations()` call
 produced: `x[0]`, `x[-1]`, `i == len(x) - 1`, and any loop that "remembers the last one".  A
 site that wants an end of the ladder calls `finest_voxel` or `coarsest_voxel`; a site that
-wants the row the user chose reads the recorded cluster id.
+wants the row the user chose reads the recorded representation id.
 
 **The inventory this ruling names, so that it is a work list and not a slogan.**  Eight reads
 and two comments, on the tree this document is cut at:
@@ -6682,7 +6683,7 @@ loading clean.
 **The scope, kept narrow on purpose.**  This ruling does not change the grammar.  `pick`
 accepts an index-or-label (`atreeviewer/cli/protocol.py:46`), and
 `HeadlessController._match_representation` resolves in the documented order -- exact label, then
-a kind that names one row, then a list index, then a cluster id
+a kind that names one row, then a list index, then a representation id
 (`atreeviewer/cli/controller.py:1086-1093`).  What changes is *which list* the index counts and
 *what the reply says back*.
 
@@ -6703,14 +6704,14 @@ a kind that names one row, then a list index, then a cluster id
 
 **What is on the wire today.**  `representations` rows already carry `index`
 (`atreeviewer/cli/controller.py:1040`) and, through `_representation_row`, the keys `node`,
-`cluster`, `kind`, `label`, `lod_error`, `is_voxel`, `space`
-(`atreeviewer/cli/controller.py:1076-1084`).  A `pick` reply carries `node`, `cluster`, `kind`,
+`representation_index`, `kind`, `label`, `lod_error`, `is_voxel`, `space`
+(`atreeviewer/cli/controller.py:1076-1084`).  A `pick` reply carries `node`, `representation_index`, `kind`,
 `label`, `lod_error`, `space`, `changed`, `selected`
 (`atreeviewer/cli/controller.py:1211-1219`).  So `lod_error` is already there and `lod_index` is
 the only new key on either reply; `index` is the one addition to the `pick` reply.  No key is
 renamed or removed by this ruling, which keeps it out of 10.87's way.
 
-**Why the reply is the mitigation for a recorded session.**  A pick is persisted as a cluster id
+**Why the reply is the mitigation for a recorded session.**  A pick is persisted as a representation id
 (`atreeviewer/cli/controller.py:1200`), so an in-place upgrade of a settings file cannot
 mis-resolve; what can go stale is a *transcript* -- the CLI lines a report or a bug file quotes,
 where `pick 2` is a position (`docs/order_impact.md:566` calls this risk R1).  A reply that names
@@ -6726,7 +6727,7 @@ are dev4's too (`docs/CONTRACT.md:54`).
 **The symptom.**  This file is a measurement log as much as a contract, and its measurements are
 written in the vocabulary the flip retires.  `docs/CONTRACT.md:4279` says "`rep 5` is the finest
 voxel level and `rep 3` the fifth coarsest of six"; `docs/CONTRACT.md:4809` and `:4952` report
-runs "coarsest cluster first" and "coarsest level first".  Under 10.79 those sentences are either
+runs "coarsest representation first" and "coarsest level first".  Under 10.79 those sentences are either
 still true by value, which is fine, or true only because of a list position that no longer means
 what it said, which is a silently wrong number in a document people quote.
 
@@ -6742,7 +6743,7 @@ the time of the measurement, so a reader cannot mistake it for the order in forc
 `tools/_nvdata.py` print per-representation tables, and their level selection is already kind-based
 rather than slot-based: `[r for r in reps if r["kind"] == "mesh"]`
 (`tools/_nvab.py:187`) and the same shape at `tools/_nvdata.py:63-64`, with
-`tools/_nvab.py:184-186` printing `index`, `kind`, `cluster`, `space`, `lod_error` side by side.
+`tools/_nvab.py:184-186` printing `index`, `kind`, `representation_index`, `space`, `lod_error` side by side.
 They stay that way, and any new selection of a ladder end goes through the helpers of 10.80 rather
 than a slice.
 
@@ -6758,6 +6759,7 @@ nothing to fix there and no owner to assign -- which also means the fixture does
 exercise a *reversed* ladder, and the shape 10.82 needs must be added to
 `tests/fixtures/synth_atree.py`, not assumed present.
 
+<!-- naming:keep-begin rulings 10.85-10.87 are the decision log for this rename and must quote both spellings -->
 ## 10.85 Which node owns a voxel row is read from the node table and inferred from nothing else
 
 **The decision.**  A voxel or mesh row's owning node, and therefore the instance and the part a
@@ -6768,7 +6770,7 @@ index, and nothing else.  It is **forbidden** to recover an owner from the shape
 rows arrived in ascending order.
 
 **Why anybody would have been tempted.**  Because on the shipped files it looks derivable.  The
-builder fills `voxelClusterIndices` "in node order" and the cluster table "part by part, each
+builder fills `voxelClusterIndices` "in node order" and the representation table "part by part, each
 part's mesh then its voxel levels fine to coarse, then the voxel levels of the BVH's nodes in node
 order" (`AssemblyTreeResources.h:161-164`), and the result is that every one of asset A's 2361
 spans is a contiguous ascending run.  Measured across all four assets, the runs repeat heavily:
@@ -6777,9 +6779,9 @@ the internal nodes, and the remaining **7** the leaf ladders, the most-used of w
 260 times; B 1573 spans / 793 tuples / 7 shared (209 uses); C 1235 / 620 / 3 (286 uses); D 291 /
 148 / 3 (101 uses).  reviewer1's audit records the same shape, plus the two halves that make
 ownership *sound*: every instance is named by exactly one leaf (`unreferenced = 0`,
-`referenced_more_than_once = 0`) and the number of distinct mesh clusters equals the part count, 7
+`referenced_more_than_once = 0`) and the number of distinct mesh representations equals the part count, 7
 for A/B and 3 for C/D (`docs/review/layout_audit.md:218-230`, finding F).  My own pass adds the
-last arithmetic: the rows a span references are 1256 of A's 1263 cluster rows, 862/869 on B,
+last arithmetic: the rows a span references are 1256 of A's 1263 representation rows, 862/869 on B,
 646/649 on C, 174/177 on D, and the difference is exactly the mesh rows, which no span ever
 references -- the intersection of the two sets is empty on all four assets.
 
@@ -6789,7 +6791,7 @@ contiguity gives a partition of a different kind than the one the node table sta
 builder promises only "in node order" (`AssemblyTreeResources.h:164`), which is a statement about
 the *fill*, not a promise that runs cannot be shared, reordered or interleaved by a future
 builder.  The viewer's own contract already routes these questions through nodes:
-`instance_of_cluster` and `part_of_mesh_cluster` are specified at `docs/CONTRACT.md:181-182` as
+`representation_owner_instance` and `part_of_mesh_cluster` are specified at `docs/CONTRACT.md:181-182` as
 "owning part's, for mesh", and the degraded reader builds its owner map inside the node walk
 (`atreeviewer/cli/_fallback.py:921-925`), where it also refuses to invent a space for a mesh named
 by an internal node (`:926-930`, "Answering \"part\" here would state a space the file does not").
@@ -6806,7 +6808,7 @@ into the index array.
 
 **The gate.**  A reader-side test on a fixture whose spans are *not* contiguous -- two nodes whose
 ladders interleave, and one ladder reused by two nodes that are not adjacent in the node table --
-asserting that ownership, `cluster_space` and the draw set still resolve.  The fixture work belongs
+asserting that ownership, `representation_space` and the draw set still resolve.  The fixture work belongs
 to `tests/fixtures/synth_atree.py` (dev1's writer, `docs/CONTRACT.md:56`), and the assertion is
 where a contiguous-run assumption dies.
 
@@ -6820,7 +6822,7 @@ refusal is a raise, not a default.
 `atreeviewer/render/geometry.py:885` reads `view[21] = 1 if str(space) == "assembly" else 0`, so
 anything that is not the exact word `assembly` -- `Assembly`, `world`, a typo, `None` -- is
 recorded as the *other* space.  Meanwhile `atreeviewer/core/resource.py:733`
-(`if geo.space == SPACE_PART:`) treats any value that is not `part` as assembly space and returns
+(`if geo.space == SPACE_LOCAL:`) treats any value that is not `part` as assembly space and returns
 the positions untransformed at `:735`.  A misspelled space therefore becomes **part on the GPU and
 assembly on the CPU**, which is the worst possible split: the geometry that gets uploaded is placed
 by one rule and the debug readout says the other.  The lane itself is documented as
@@ -6836,7 +6838,7 @@ and `:1303`, `atreeviewer/cli/_fallback.py:549`, `atreeviewer/render/_fake.py:23
 `atreeviewer/cli/_fallback.py:925` and `:940`, the comparisons at
 `atreeviewer/core/resource.py:733` and `atreeviewer/cli/controller.py:1485`, the read-back at
 `controller.py:1474`, the constants themselves `atreeviewer/core/model.py:25-26`
-(`SPACE_PART`/`SPACE_ASSEMBLY`), the docstrings `model.py:412` and `resource.py:368`, the synthetic
+(`SPACE_LOCAL`/`SPACE_ASSEMBLY`), the docstrings `model.py:412` and `resource.py:368`, the synthetic
 asset writer `tests/fixtures/synth_assets.py:157-159`, and the pixel assertions
 `tests/test_render_voxel.py:2017`, `:2023`, `:2046`.  If the refusal ships with the rename, every
 miss is a loud failure at the site that missed it.  If it ships after, the tree renders wrong
@@ -6845,7 +6847,7 @@ geometry in the meantime; if it ships before, the rename is forced to be a no-op
 **The shape of the refusal.**  `GeometryUploadError`, the exception the same function already
 raises for a malformed transform (`atreeviewer/render/geometry.py:876-879`), naming the value it
 was given and the two it accepts.  The precedent for refusing an unknown space rather than guessing
-is already in `core`: `HierarchyIndex.space_name` raises when no node references a cluster, because
+is already in `core`: `HierarchyIndex.space_name` raises when no node references a representation, because
 "guessing would silently render the geometry in the wrong space"
 (`atreeviewer/core/model.py:412-416`, `:429-430`).  `pack_draw_params` is the same decision one
 layer down, and it currently takes the other branch.
@@ -6853,7 +6855,7 @@ layer down, and it currently takes the other branch.
 **What this ruling does not touch.**  No byte moves.  Lane 21 is one `u32` in a
 `DRAW_PARAMS_LANES`-wide record and its encoding (0/1) is unchanged; only the strings that map onto
 it change, and the set of strings that reach it.  Nor does this ruling rename the *noun* "part"
-where it is a label for the builder's source-mesh concept -- `mesh_cluster`/`part` node keys at
+where it is a label for the builder's source-mesh concept -- `mesh_representation`/`part` node keys at
 `atreeviewer/cli/controller.py:1000`, `atreeviewer/core/resource.py:816`,
 `atreeviewer/ui/facade.py:2046` and `:2949` are 10.87's and `docs/NAMING.md`'s business, and the
 two changes must not be conflated: one is a value of a space field, the other is the name of a
@@ -6920,6 +6922,7 @@ does it touch the two node keys that name a mesh relationship (`mesh_cluster`/`p
 `atreeviewer/core/resource.py:816`, `atreeviewer/cli/controller.py:1000`,
 `atreeviewer/ui/facade.py:2046`, `:2949`): those are `docs/NAMING.md`'s rows, and archived-key
 compatibility is ruled by 10.71's territory, not here.
+<!-- naming:keep-end -->
 
 ## 10.88 Trailing payload bytes and an unknown flag bit are refused; a sparse material mask is not
 
@@ -6961,7 +6964,7 @@ deliberately, with the constant extended in both readers in the same commit.  Me
 why it needs a fixture rather than an asset.
 
 **Three: a `voxel_materials_mask` bit at or above `num_materials` is NOT refused, and nobody may add
-that check.**  The header field is documented as "Materials used by voxel clusters,
+that check.**  The header field is documented as "Materials used by voxel representations,
 FResources::VoxelMaterialsMask." (`AssemblyTreeResources.h:193-194`), and its only writer is an
 unconditional union over the ranges the voxel material ranges actually reference:
 `Encode/AssemblyTreeEncode.cpp:773`,

@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import glob as _glob
 import io
 import os
 import re
@@ -99,11 +100,17 @@ RESCUED_RENAMES = {
 
 #: Builder-side names of the retired layout. They survive in comments and in
 #: FORMAT.md as the evidence of what v4 removed (W3), so the pass leaves them and
-#: the gate does not count them. ``part_index`` and ``max_cluster_bricks`` are v3
-#: header and record fields, not viewer symbols.
+#: the gate does not count them. ``part_index``, ``max_cluster_bricks`` and
+#: ``num_cluster_verts`` are v3 header and record field names; ``PackedCluster``,
+#: ``voxelClusterIndices`` and ``meshClusterIndex`` are the C++ spellings in
+#: ``ARP/Source/AssemblyTree/Builder/AssemblyTreeResources.h``, which docs/FORMAT.md
+#: quotes as the byte authority (W5), so a docs pass must not "improve" them. The
+#: viewer-side row, field and array always take the new noun: these are only the words
+#: for the builder's own source.
 KEEP_AS_IS = frozenset(["part_index", "max_cluster_bricks", "num_cluster_verts",
                         "clusterOrder", "clusterIndex", "numClusterBricks",
-                        "maxClusterBricks", "CLUSTER_STRIDE"])
+                        "maxClusterBricks", "CLUSTER_STRIDE",
+                        "PackedCluster", "voxelClusterIndices", "meshClusterIndex"])
 
 # Names that leave the tree instead of being renamed (P1, P3, B07, B14, E).
 # The tool reports them; it does not delete the statement that uses them.
@@ -232,12 +239,15 @@ GROUPS = {
         "atreeviewer/render/shaders/voxel.wgsl",
         "atreeviewer/render/shaders/voxel_compute.wgsl",
     ),
+    #: The assertion layer. Round 3 correction: this group was first written as the two
+    #: harness files only, which left every test_*.py out and made the pass report "2
+    #: replacements" over a suite of nine thousand. It is a glob now, and it excludes the
+    #: fixture pair because those bytes are coupling group 2's and were already committed;
+    #: re-running the writer here would move a published word without moving the reader.
     "tests": tuple(
-        p
-        for p in (
-            "tests/harness.py",
-            "tests/selftest.py",
-        )
+        p.replace("\\", "/")
+        for p in sorted(_glob.glob("tests/*.py") + _glob.glob("tests/*/*.py"))
+        if not p.replace("\\", "/").startswith("tests/fixtures/")
     ),
     "docs": (
         "README.md",
@@ -309,6 +319,14 @@ def decide(path, run, kind, context="", role="value"):
     """
     lowered = run.lower()
 
+    # builder names of the retired layout, quoted as the thing v4 removed (W3). This is
+    # checked before any kind branch: to the scanner ``max_cluster_bricks`` in a payload
+    # table is a dtype field, and the dtype branch would happily swap the noun. It is the
+    # builder's field, which docs/FORMAT.md quotes as byte authority, so it stays spelled
+    # as the builder spells it wherever it is named.
+    if run in KEEP_AS_IS:
+        return run
+
     # Q1: the space token's value, not a synonym of it
     if kind == R.KIND_SPACE_VALUE:
         return "local" if lowered == "part" else swap_case(run)
@@ -326,10 +344,6 @@ def decide(path, run, kind, context="", role="value"):
         if has_cluster(run):
             return swap_case(run)
         return MANUAL
-
-    # builder names of the retired layout, quoted as the thing v4 removed (W3)
-    if run in KEEP_AS_IS:
-        return run
 
     # the scanner's deletion classes
     if kind in (R.KIND_DELETE, R.KIND_COMPAT):
