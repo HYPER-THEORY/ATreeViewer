@@ -182,7 +182,7 @@ PARAM_SPECS = (
        "Color of the light that passes through the leaf and lights it from behind, "
        "masked by the blue channel of the normal map."),
     _f("roughness_leaves_strength", "Roughness Leaves Strength", 1.0, 0.0, 10.0, 0.01, _LEAVES,
-       "Weight of the leaf part of the roughness source, taken from the red channel "
+       "Weight of the leaf term of the roughness source, taken from the red channel "
        "of the base color map because the foliage has no separate roughness texture."),
     _f("roughness_seeds_strength", "Roughness Seeds Strength", 1.0, 0.0, 10.0, 0.01, _LEAVES,
        "Weight of the seed term of the same roughness source, so seeds can be made "
