@@ -245,7 +245,7 @@ wherever it is quoting a byte, and this table is the bridge.
 
 Two notes for whoever lands the rename:
 
-* `container.py:633`'s dtype field `mesh_representation_index` needs the row that A122 writes
+* the `mesh_representation_index` field of `NODE_DTYPE` (`container.py:1005`) needs A122's row
   for `synth_atree.NODE_DTYPE`, because the reader's dtype table and the fixture's are
   two separate string literals that have to agree; NAMING.md currently names only the
   fixture side.
@@ -858,11 +858,11 @@ a v4 file; the builder's own checks are cited where they exist:
   own version of this condition (`AssemblyTreeResources.cpp:401`, `"Assembly Tree file
   '{}' has trailing payload data."`), and `docs/CONTRACT.md` 10.88 makes the reader do
   the same. That landed: a payload shorter than the promise is refused
-  (`atreeviewer/core/container.py:468-472`, `atreeviewer/cli/_fallback.py:768-772`) and so
-  is an over-long one, with the surplus count named (`container.py:480-485`,
-  `_fallback.py:779-784`), before either reader slices. One asymmetry has to be stated
+  (`atreeviewer/core/container.py:476-480`, `atreeviewer/cli/_fallback.py:774-778`) and so
+  is an over-long one, with the surplus count named (`container.py:488-493`,
+  `_fallback.py:785-790`), before either reader slices. One asymmetry has to be stated
   rather than wished away: `read_container` takes the whole file into memory
-  (`atreeviewer/core/container.py:492-507`) and `decompress_payload` measures the tail,
+  (`atreeviewer/core/container.py:500-515`) and `decompress_payload` measures the tail,
   so a plain tail is refuseable while a compressed one is not, because `payload_size` is the
   header carries (`AssemblyTreeResources.cpp:82`) and the decoder hides what it drops --
   measured on this interpreter, `lz4.frame.decompress(frame + b"JUNKBYTES")` returns the
@@ -874,11 +874,11 @@ a v4 file; the builder's own checks are cited where they exist:
   `:345`), so a second bit is a file the builder cannot have made. Ruled by 10.88, and
   already enforced: `if self.flags & ~FLAG_KNOWN_BITS` at `atreeviewer/core/container.py:334-338`
   with `FLAG_KNOWN_BITS = FLAG_COMPRESSED` at `:39`, mirrored at
-  `atreeviewer/cli/_fallback.py:692-696`. The shipped assets exercise neither answer:
+  `atreeviewer/cli/_fallback.py:694-698`. The shipped assets exercise neither answer:
   `flags` is `1` in all eight files, the four version 4 ones and the four archived
   version 3 ones, so this rule needs a fixture and not an asset.
 * an LZ4 stream that fails to decode,
-* a `payload_size` that disagrees with the array table (`container.py:371-384`),
+* a `payload_size` that disagrees with the array table (`container.py`, `ContainerHeader.validate` at `:389`),
 * a brick mask whose popcount disagrees with `num_voxels`,
 * a representation whose first brick `vertex_offset` disagrees with
   `voxel_attribute_offset`,
@@ -938,8 +938,8 @@ byte count and a bare integer reads like an element count:
     payload holds %d bytes, header promises %d bytes
     array %s needs %d bytes at offset %d, the payload holds %d bytes
 
-Verbatim from `container.py:381`, `:470` and `:823`, with the first mirrored at
-`_fallback.py:747`. No header offset belongs in it, only the file name the reader adds.
+Verbatim from `container.py:389`, `:470` and `:823`, with the first mirrored at
+`_fallback.py:753`. No header offset belongs in it, only the file name the reader adds.
 
 Every message is forced onto a single line of printable ASCII by
 `errors.single_line_ascii`, because the CLI writes errors into a one line JSON
@@ -993,12 +993,12 @@ order the container stores them, and that order is meaningful:
 
 The viewer side of this **has landed**, which is why the paragraph above is written in
 the past tense rather than as an open item: `HierarchyIndex.representations`
-(`atreeviewer/core/model.py:673-691`) returns the stored order and forbids a sort, and
+(`atreeviewer/core/model.py:689-707`) returns the stored order and forbids a sort, and
 `AtreeResource.default_representation` (`atreeviewer/core/resource.py:326`) states its
 answer on values -- the mesh of a leaf that owns one, otherwise the `lod_error` end
 reached through `finest_voxel` / `coarsest_voxel` -- so neither end of a node's list is
 ever indexed. **One rule serves both ends of a tie: the earliest stored member wins**
-(`model.py:116-118` for the finest, `:132` and `:76-84` for the coarsest), which is
+(`model.py:127-129` in `finest_voxel`, `:85-86` in `_voxel_end_by_error`), which is
 also the rule 10.80 freezes. `docs/CONTRACT.md` 10.79/10.80/10.81 are the rulings that
 require it and `docs/ARCHITECTURE.md` 2 says where the rule lives. Round 3 re-read
 these sites after the merge; the outcomes above stay dev5's bytes and reviewer1's probe.
@@ -1214,11 +1214,11 @@ this pass rather than a claim about what the sources intend.
 | 6 ownership | corrected | the node table is the only source of an owner (10.85); span contiguity is measured shape, never a key |
 | 6 draw space values | **landed** | `local`/`assembly` in `render/geometry.py:91-93`, `normalize_draw_space` (`:842-858`) refuses anything else, in the same commit as the rename (10.86) |
 | 7 versions | corrected | container 2 plus format 4 only; gate order explained; two v3 sentences dropped, `payload_size`/`uv_bits`/19-bit/empty-mask bullets made explicit |
-| 7 trailing bytes | **landed in both readers** | ruled by `docs/CONTRACT.md` 10.88: the builder refuses payload past the array table (`AssemblyTreeResources.cpp:401`) and so do the readers (`container.py:480-485`, `cli/_fallback.py:779-784`), naming the surplus; a compressed tail is still not observable (`lz4.frame` drops it silently, measured) |
-| 7 unknown flag bit | holds, now ruled | refused at `container.py:334-338` and `cli/_fallback.py:692-696`; 10.88 freezes it, so a future bit is a deliberate change in both readers in one commit |
+| 7 trailing bytes | **landed in both readers** | ruled by `docs/CONTRACT.md` 10.88: the builder refuses payload past the array table (`AssemblyTreeResources.cpp:401`) and so do the readers (`container.py:488-493`, `cli/_fallback.py:785-790`), naming the surplus; a compressed tail is still not observable (`lz4.frame` drops it silently, measured) |
+| 7 unknown flag bit | holds, now ruled | refused at `container.py:334-338` and `cli/_fallback.py:694-698`; 10.88 freezes it, so a future bit is a deliberate change in both readers in one commit |
 | 7 sparse material mask | holds, now ruled | not a refusal, by ruling (10.88): `AssemblyTreeResources.h:193-194` plus the writer at `Encode/AssemblyTreeEncode.cpp:773` state a union, not a dense set |
-| 8.1 representation order | corrected, **core landed, degraded half open** | fine-to-coarse, non-decreasing with ties broken by the earliest stored entry at both ends, mesh appended last; `core/model.py:673-691` returns the stored order, `cli/_fallback.py:1257-1274` still sorts it coarse first |
-| 8.1 decreasing ladder | **landed in both readers** | 10.82: refuse a decrease, allow ties, name node id + byte offset + both values; `core/container.py:640-669` and `cli/_fallback.py:993-1018`; 0 decreasing spans on every asset (key `decreasing_spans`) |
+| 8.1 representation order | corrected, **landed in both readers** | fine-to-coarse, non-decreasing with ties broken by the earliest stored entry at both ends, mesh appended last; `core/model.py:689-707` returns the stored order, `cli/_fallback.py:1269` walks the span as stored |
+| 8.1 decreasing ladder | **landed in both readers** | 10.82: refuse a decrease, allow ties, name node id + byte offset + both values; `core/container.py:655-684` and `cli/_fallback.py:999-1024`; 0 decreasing spans on every asset (key `decreasing_spans`) |
 | 8.2 summaries | corrected | `part` is unproducible, the vocabulary in the key list is retired, `elements`/`material_runs` documented at last |
 | 8.3 brick arrays | holds | the tight extent identity is now provable from sources; emptiness and interlock measurements kept |
 | 8.4 double sided | holds | unchanged, names still carry the hint |
@@ -1348,7 +1348,7 @@ is what the pinned text said before that happened.
 2. **Undefined header bits.** Decided by `docs/CONTRACT.md` 10.88, in both
    directions: a `flags` bit outside `FLAG_KNOWN_BITS` stays refused (the readers
    already do it, at `atreeviewer/core/container.py:334-338` and
-   `atreeviewer/cli/_fallback.py:692-696`), and a `voxel_materials_mask` bit at or
+   `atreeviewer/cli/_fallback.py:694-698`), and a `voxel_materials_mask` bit at or
    above `num_materials` is **not** refused, because the header field is documented
    as a union over the material ranges that exist (`AssemblyTreeResources.h:193-194`)
    and the only writer is an unconditional `|=` over those ranges
@@ -1356,8 +1356,8 @@ is what the pinned text said before that happened.
    `0x3` with `num_materials` 2 in all eight files, so both halves need a fixture,
    not an asset.
 3. **Trailing file bytes.** Decided by 10.88 and landed: refused on both sides with
-   a message naming all three numbers (`container.py:480-485`,
-   `_fallback.py:779-784`), and with the honest limit written down -- a compressed
+   a message naming all three numbers (`container.py:488-493`,
+   `_fallback.py:785-790`), and with the honest limit written down -- a compressed
    tail is not observable through `lz4.frame`, which silently drops trailing junk and
    the guarantee is over every uncompressed file and every compressed file whose
    decoded length overshoots the promise, and section 7 says so rather than claiming
@@ -1366,9 +1366,9 @@ is what the pinned text said before that happened.
    node's span is refused, a tie is not: `ties_coarse_end` is 94 on A and 1 on B, so
    a strict-increase gate rejects two of the four shipped files. The refusal names the
    node id, the byte offset of the offending entry and both values
-   (`container.py:658-668`, `_fallback.py:1012-1017`). 10.79's sort is gone from
-   `model.py`; `_fallback.py:1271-1274` still sorts, so the degraded reader neither
-   reports a disorder it repaired nor keeps the stored LOD numbering (`:1275`, `:1285`).
+    (`container.py:673-683`, `_fallback.py:1018-1023`). 10.79's sort is gone from
+    `model.py` *and* from the degraded mirror: `FallbackResource.representations` (`:1269`)
+    walks the stored span, so it keeps the stored LOD numbering (`:1299`) and reports the disorder.
 5. **`decode_info_index` identity.** Measured to be the row index in all four
    assets and unconditional in the writer. Should the reader rely on it (and then
    reject anything else) or keep following the field? The recommendation in
@@ -1381,9 +1381,9 @@ is what the pinned text said before that happened.
    relied on.
 7. **One refusal wording, landed.** The version gate answers "format version 3 is
    not supported, this build reads format 4" in both readers: `container.py:322-333`
-   is the core site and `cli/_fallback.py:683-686` restates it without the Python list
+   is the core site and `cli/_fallback.py:685-688` restates it without the Python list
    syntax the old fallback printed. Only the size and ladder sentences have a test: they
-   are quoted by `synth_atree.py:999-1006` and compared in full by `test_core_format.py:2535`,
+   are quoted by `synth_atree.py:1009-1017` and compared in full by `test_core_format.py:2588`,
    while no case pins the version sentence, so that half of the agreement rests on
    inspection alone. 10.82 asks for one frozen message shape on the ladder check; the two
-   sentences match at `container.py:658-668`, `_fallback.py:1012-1017`; gaplist 4 owns the pin.
+   sentences match at `container.py:673-683`, `_fallback.py:1018-1023`; gaplist 4 owns the pin.
