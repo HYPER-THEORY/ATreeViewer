@@ -2014,7 +2014,7 @@ class VoxelSpaceRuleTest(unittest.TestCase):
                 raise RuntimeError(self._transform_error)
             return self._matrix
 
-    def test_part_cluster_takes_the_node_transform(self):
+    def test_local_cluster_takes_the_node_transform(self):
         shift = np.eye(4, dtype=np.float32)
         shift[0, 3] = 1.5
         out = transform_for(self._Stub(DRAW_SPACE_LOCAL, shift), 3, 0)
@@ -2063,7 +2063,7 @@ class VoxelSpaceRuleTest(unittest.TestCase):
         self.assertEqual(int(params[21]), 1, str(params[:24]))
 
     def test_unknown_space_is_an_error_not_a_guess(self):
-        """A cluster whose space cannot be read must not default to part space."""
+        """A cluster whose space cannot be read must not default to a transform rule."""
         shift = np.eye(4, dtype=np.float32)
         shift[2, 3] = 3.0
         stub = self._Stub(None, shift, error="cluster 77 is not referenced by any node")
@@ -2079,8 +2079,8 @@ class VoxelSpaceRuleTest(unittest.TestCase):
 
         The shape that used to be swallowed here is the interesting one: a resource
         that raises for this node (core does for an index outside the tree) is a caller
-        bug, and returning the identity painted the part at the world origin, where it
-        looks like a part that belongs there.
+        bug, and returning the identity painted the representation at the world origin,
+        where it looks like a representation that belongs there.
         """
         shift = np.eye(4, dtype=np.float32)
         shift[0, 3] = 2.0
@@ -2093,7 +2093,7 @@ class VoxelSpaceRuleTest(unittest.TestCase):
         self.assertIn("out of range", text, text)
         self.assertNotIn("\n", text)
 
-    def test_the_documented_transform_shapes_still_place_the_part(self):
+    def test_the_documented_transform_shapes_still_place_a_local(self):
         """(4,4), (3,4) and ``None`` are the answers core is allowed to give."""
         full = np.eye(4, dtype=np.float32)
         full[1, 3] = 4.0
