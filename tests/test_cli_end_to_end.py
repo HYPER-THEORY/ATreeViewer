@@ -251,7 +251,7 @@ def node_mesh_row(res, node):
 #: A09 may carry the part space value to ``"representation"`` and the ruling (Q1) is
 #: still open, while A10 leaves the assembly value alone, so both are read from the
 #: module that owns them. The assertions are about which space a row is in.
-PART_SPACE = getattr(MODEL, "SPACE_REPRESENTATION", MODEL.SPACE_PART)
+PART_SPACE = next(getattr(MODEL, _n) for _n in ("SPACE_LOCAL", "SPACE_REPRESENTATION", "SPACE_PART") if hasattr(MODEL, _n))
 ASSEMBLY_SPACE = MODEL.SPACE_ASSEMBLY
 
 #: dev1 froze ``AtreeResource.node_summary`` at these keys on the merged tree (contract

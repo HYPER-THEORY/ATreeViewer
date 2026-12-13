@@ -18,7 +18,7 @@ import numpy as np
 from . import decode as D
 from .container import (
     ARRAY_NAMES,
-    CLUSTER_FLAG_VOXEL,
+    REPRESENTATION_FLAG_VOXEL,
     K_INVALID_INDEX,
     array_views,
     attribute_dtype,
@@ -114,11 +114,11 @@ class AtreeResource(object):
         self.material_names = list(material_names)
 
         self.nodes = views["nodes"]
-        self.clusters = views["clusters"]
+        self.clusters = views["representations"]
         self.instances = views["instances"]
         self.material_ranges = views["material_ranges"]
         self.decode_infos = views["decode_infos"]
-        self.voxel_cluster_indices = views["voxel_cluster_indices"]
+        self.voxel_cluster_indices = views["voxel_representation_indices"]
         self.mesh_positions = views["mesh_positions"]
         self.mesh_indices = views["mesh_indices"]
         self.mesh_attributes = views["mesh_attributes"]
@@ -295,7 +295,7 @@ class AtreeResource(object):
 
     def node_mesh_cluster(self, node):
         # type: (int) -> Optional[int]
-        value = int(self.nodes["mesh_cluster_index"][self._check_node(node)])
+        value = int(self.nodes["mesh_representation_index"][self._check_node(node)])
         return None if is_invalid(value) else value
 
     def node_voxel_clusters(self, node):
@@ -382,7 +382,7 @@ class AtreeResource(object):
 
     def cluster_space(self, cluster):
         # type: (int) -> str
-        """``"part"`` or ``"assembly"``; see ``docs/FORMAT.md`` for the rule."""
+        """``"local"`` or ``"assembly"``; see ``docs/FORMAT.md`` for the rule."""
         return self.hierarchy.space_name(self._check_cluster(cluster))
 
     def representation_nodes(self, cluster):

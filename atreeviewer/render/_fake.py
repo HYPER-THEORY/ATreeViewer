@@ -166,7 +166,7 @@ NODE_COLUMNS = [
     ("child0", "<u4"),
     ("child1", "<u4"),
     ("instance_index", "<u4"),
-    ("mesh_cluster_index", "<u4"),
+    ("mesh_representation_index", "<u4"),
     ("voxel_index_offset", "<u4"),
     ("voxel_index_count", "<u4"),
 ]
@@ -713,8 +713,8 @@ def node_table(
             rows["child1"][index] = 2 if index == 0 else 0xFFFFFFFF
         if "instance_index" in settable:
             rows["instance_index"][index] = 0 if index == 0 else index
-        if "mesh_cluster_index" in settable:
-            rows["mesh_cluster_index"][index] = 1 if index == 1 else 0xFFFFFFFF
+        if "mesh_representation_index" in settable:
+            rows["mesh_representation_index"][index] = 1 if index == 1 else 0xFFFFFFFF
         if "voxel_index_offset" in settable:
             rows["voxel_index_offset"][index] = 0 if index == 2 else 0xFFFFFFFF
         if "voxel_index_count" in settable:

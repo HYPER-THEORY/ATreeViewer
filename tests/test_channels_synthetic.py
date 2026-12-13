@@ -105,7 +105,7 @@ def voxel_ids(resource):
 #: NAMING A09/Q1 has not settled the *spelling* of the part space value (A114/A115 move
 #: the fixture default with it), so the two tags handed to the asset writer are read from
 #: the module that defines them instead of being repeated as literals here.
-PART_SPACE = getattr(MODEL, "SPACE_REPRESENTATION", MODEL.SPACE_PART)
+PART_SPACE = next(getattr(MODEL, _n) for _n in ("SPACE_LOCAL", "SPACE_REPRESENTATION", "SPACE_PART") if hasattr(MODEL, _n))
 ASSEMBLY_SPACE = MODEL.SPACE_ASSEMBLY
 
 

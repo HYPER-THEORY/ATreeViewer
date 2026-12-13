@@ -19,10 +19,10 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .container import CLUSTER_FLAG_VOXEL, K_INVALID_INDEX
+from .container import K_INVALID_INDEX, REPRESENTATION_FLAG_VOXEL
 from .errors import AtreeFormatError
 
-SPACE_PART = "part"
+SPACE_PART = "local"  # format 4 name; the builder calls it part space
 SPACE_ASSEMBLY = "assembly"
 KIND_MESH = "mesh"
 KIND_VOXEL = "voxel"
@@ -355,7 +355,7 @@ class HierarchyIndex(object):
 
         self.leaf_mask = np.ascontiguousarray(nodes["child0"] == _INVALID)
         self.cluster_is_voxel = np.ascontiguousarray(
-            (clusters["flags"] & np.uint32(CLUSTER_FLAG_VOXEL)) != 0
+            (clusters["flags"] & np.uint32(REPRESENTATION_FLAG_VOXEL)) != 0
         )
 
         space = np.full(self.cluster_count, -1, dtype=np.int8)
@@ -422,7 +422,7 @@ class HierarchyIndex(object):
         runs over *every* node, because a row the display layer ignores is a
         contradiction the file states, and ``cli/_fallback.py`` refuses it the same way.
         """
-        raw_mesh = self.nodes["mesh_cluster_index"].astype(np.int64)
+        raw_mesh = self.nodes["mesh_representation_index"].astype(np.int64)
         named = raw_mesh != int(K_INVALID_INDEX)
         # Anything that is not the absent marker has to name a real cluster.
         # Filtering an out of range reference instead would leave the file loadable
@@ -582,7 +582,7 @@ class HierarchyIndex(object):
 
     def space_name(self, cluster):
         # type: (int) -> str
-        """``"part"`` or ``"assembly"`` for a cluster reached from the tree.
+        """``"local"`` or ``"assembly"`` for a cluster reached from the tree.
 
         Raises when the cluster is not referenced by any node, because then no
         transform rule applies to it and guessing would silently render the
@@ -669,7 +669,7 @@ class HierarchyIndex(object):
                         lod_error=float(errors[rank]),
                     )
                 )
-        mesh = int(self.nodes["mesh_cluster_index"][node])
+        mesh = int(self.nodes["mesh_representation_index"][node])
         if not is_invalid(mesh) and 0 <= mesh < self.cluster_count:
             out.append(
                 RepresentationId(
@@ -811,7 +811,7 @@ class HierarchyProjection(object):
         self.subtree_size = np.ascontiguousarray(size[rows], dtype=np.uint32)
         self._build_children(leaf, child0, child1, rows, count)
 
-        mesh = nodes["mesh_cluster_index"][rows]
+        mesh = nodes["mesh_representation_index"][rows]
         has_mesh = np.ascontiguousarray(mesh != _INVALID)
         offsets = nodes["voxel_index_offset"][rows].astype(np.int64)
         levels = nodes["voxel_index_count"][rows].astype(np.int64)
@@ -885,7 +885,7 @@ class HierarchyProjection(object):
             triangles = np.zeros(rows, dtype=np.int64)
             voxels = np.zeros(rows, dtype=np.int64)
             bricks = np.zeros(rows, dtype=np.int64)
-        is_voxel = np.ascontiguousarray((flags & np.uint32(CLUSTER_FLAG_VOXEL)) != 0)
+        is_voxel = np.ascontiguousarray((flags & np.uint32(REPRESENTATION_FLAG_VOXEL)) != 0)
         self.cluster_is_voxel = is_voxel
         self.cluster_triangles = np.ascontiguousarray(triangles)
         self.cluster_voxels = np.ascontiguousarray(voxels)

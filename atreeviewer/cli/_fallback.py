@@ -552,7 +552,7 @@ class FallbackGeometry(object):
             )
         self.representation_index = int(kwargs.get("representation_index", 0))
         self.kind = str(kwargs.get("kind", "mesh"))
-        self.space = str(kwargs.get("space", "part"))
+        self.space = str(kwargs.get("space", "local"))
         self.lod_error = float(kwargs.get("lod_error", 0.0))
         self.positions = kwargs.get("positions", np.zeros((0, 3), dtype=np.float32))
         self.indices = kwargs.get("indices", np.zeros(0, dtype=np.uint32))
@@ -1091,7 +1091,7 @@ class FallbackResource(object):
                 if leaf:
                     if mesh not in space:
                         owner_instance[mesh] = instance if instance != INVALID_INDEX else -1
-                    claim(mesh, "part", index)
+                    claim(mesh, "local", index)
                 # A mesh named by an internal node claims no space: part space is what a
                 # leaf owns, and production's leaf walk is the only writer of a mesh row's
                 # space and owning instance. Answering "part" here would state a space the
@@ -1102,7 +1102,7 @@ class FallbackResource(object):
                 continue
             # The span bounds are stage 3's, so the walk below can index the table directly.
             start = int(row["voxel_index_offset"])
-            value = "part" if leaf else "assembly"
+            value = "local" if leaf else "assembly"
             for entry in range(count):
                 representation = int(table[start + entry])
                 if representation >= total_reps:

@@ -99,10 +99,8 @@ NODE_MESH_FIELD = C.NODE_DTYPE.names[9]     # A122: mesh_cluster_index -> mesh_r
 #: A03 and A04 rename the record constant and its flag alongside the array. The element
 #: size and the flag bit are the format facts (docs/FORMAT.md 3 and 5); the identifier is
 #: the rename's to move, so this module binds both once.
-REPRESENTATION_DTYPE = getattr(C, "REPRESENTATION_DTYPE", C.CLUSTER_DTYPE)
-REPRESENTATION_FLAG_VOXEL = getattr(
-    C, "REPRESENTATION_FLAG_VOXEL", C.CLUSTER_FLAG_VOXEL
-)
+REPRESENTATION_DTYPE = C.REPRESENTATION_DTYPE
+REPRESENTATION_FLAG_VOXEL = C.REPRESENTATION_FLAG_VOXEL
 KEY_ROW = "representation_index"            # B06: the row key inside every rep shaped reply
 FACADE_ROW_KEYS = (                          # B27, the 10.1 boundary freeze
     "node",
@@ -309,7 +307,7 @@ def pick_args(*args):
 #: The assertions stay about which space a row is in; only the literal moves with the
 #: ruling, and a test that spelled the value outright would go red on a wording change
 #: that says nothing about the format.
-PART_SPACE = getattr(MODEL, "SPACE_REPRESENTATION", MODEL.SPACE_PART)
+PART_SPACE = next(getattr(MODEL, _n) for _n in ("SPACE_LOCAL", "SPACE_REPRESENTATION", "SPACE_PART") if hasattr(MODEL, _n))
 ASSEMBLY_SPACE = MODEL.SPACE_ASSEMBLY
 
 
