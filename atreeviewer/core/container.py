@@ -13,7 +13,12 @@ interpreted, and there is no compatibility branch or toggle to remove later.
 Everything here stays at the byte level: :func:`read_container` returns the
 parsed header plus the uncompressed payload as a single ``uint8`` numpy array,
 and :func:`array_views` carves zero copy ``np.frombuffer`` views of the twelve
-arrays out of it. No element is ever decoded in a Python loop.
+arrays out of it. No element of a geometry stream is ever decoded in a Python loop.
+The one walk :func:`array_views` does run is over the node table (:func:`validate_tree`),
+which counts rows rather than vertices: a node table that is not one pre-order tree, or a
+voxel span whose ``lod_error`` falls, is refused on load. It is stated here rather than
+only in the layer above so this reader and :mod:`atreeviewer.cli._fallback` refuse the same
+file for the same reason at the same point.
 """
 
 from __future__ import annotations
@@ -37,6 +42,9 @@ FLAG_KNOWN_BITS = FLAG_COMPRESSED
 #: the file has nowhere to store.
 OCTAHEDRAL_FIELD_BITS = 8
 UV_FIELD_BITS = 16
+#: ``numTexCoords`` is a count of UV sets, and the attribute record reserves four bytes
+#: per set: a fifth set has no slot in the stride either reader derives.
+MAX_TEX_COORDS = 4
 K_INVALID_INDEX = 0xFFFFFFFF
 MAX_ARRAYS = 12
 MAX_MATERIAL_NAME_BLOB = 1 << 24
@@ -44,12 +52,17 @@ MAX_MATERIAL_NAME_BLOB = 1 << 24
 #: :func:`attribute_dtype`), and CONTRACT.md section 2 records the field as always 8.
 NORMAL_BITS_STORED = 8
 
+#: Payload section names, in ``kArrayIndex`` order. The builder still calls the two
+#: representation sections ``voxel_cluster_indices`` and ``clusters``; the viewer
+#: vocabulary retired that noun (docs/NAMING.md A01/A02), and a section name here is a
+#: viewer name, not a transcription of the C++ symbol: the payload is located by
+#: position, so the rename moves no byte and both spellings read the same file.
 ARRAY_NAMES = (
     "material_names",
     "instances",
     "nodes",
-    "voxel_cluster_indices",
-    "clusters",
+    "voxel_representation_indices",
+    "representations",
     "material_ranges",
     "decode_infos",
     "mesh_positions",
@@ -58,6 +71,10 @@ ARRAY_NAMES = (
     "bricks",
     "voxel_attributes",
 )
+#: The representation sections, spelled once so the tree checks and the error texts
+#: cannot drift apart from the table order they index.
+VOXEL_INDEX_ARRAY = ARRAY_NAMES[3]
+REPRESENTATION_ARRAY = ARRAY_NAMES[4]
 
 # Byte size of one element of each array, in payload order: ``kElementSizes`` in
 # AssemblyTreeResources.cpp. The two attribute streams and the material name blob
@@ -80,7 +97,7 @@ HEADER_DTYPE = np.dtype(
         ("ray_backup", "<f4"),
         ("separable", "<u4"),
         ("voxel_ndf", "<u4"),
-        ("opacity", "<u4"),
+        ("voxel_opacity", "<u4"),
         ("normal_precision", "<i4"),
         ("normal_bits", "<u4"),
         ("uv_bits", "<u4"),
@@ -117,7 +134,11 @@ DOCUMENTED_OFFSETS = {
     "ray_backup": 36,
     "separable": 40,
     "voxel_ndf": 44,
-    "opacity": 48,
+    # The builder's ``voxelOpacity``; CONTRACT.md section 2 documents the field under
+    # that name and so does the fixture writer, so the reader spells it the same way
+    # rather than shortening it to a bare "opacity" (the value is a lighting default,
+    # not the material opacity).
+    "voxel_opacity": 48,
     "normal_precision": 52,
     "normal_bits": 56,
     "uv_bits": 60,
@@ -195,7 +216,7 @@ class ContainerHeader(object):
         "ray_backup",
         "separable",
         "voxel_ndf",
-        "opacity",
+        "voxel_opacity",
         "normal_precision",
         "normal_bits",
         "uv_bits",
@@ -229,7 +250,7 @@ class ContainerHeader(object):
         self.ray_backup = float(rec["ray_backup"])
         self.separable = int(rec["separable"])
         self.voxel_ndf = int(rec["voxel_ndf"])
-        self.opacity = int(rec["opacity"])
+        self.voxel_opacity = int(rec["voxel_opacity"])
         self.normal_precision = int(rec["normal_precision"])
         self.normal_bits = int(rec["normal_bits"])
         self.uv_bits = int(rec["uv_bits"])
@@ -281,7 +302,13 @@ class ContainerHeader(object):
 
     def validate(self):
         # type: () -> None
-        """Raise AtreeFormatError when this header cannot describe a real file."""
+        """Raise AtreeFormatError when this header cannot describe a real file.
+
+        The rules run in header byte order (flags at 12, then the quantum fields at
+        56/60/64, then the material and payload fields) so that the message names the
+        lowest lying field a corrupt header got wrong, and so that this list and the
+        oracle's copy in ``cli/_fallback.py::_parse`` state one order rather than two.
+        """
         if self.magic != MAGIC:
             raise AtreeFormatError(
                 "not an Assembly Tree file: magic is %r, expected %r"
@@ -304,9 +331,10 @@ class ContainerHeader(object):
                     "/".join(str(v) for v in SUPPORTED_FORMAT_VERSIONS),
                 )
             )
-        if self.num_tex_coords > 4:
+        if self.flags & ~FLAG_KNOWN_BITS:
             raise AtreeFormatError(
-                "num_tex_coords %d out of range 0..4" % self.num_tex_coords
+                "unknown container flag bits 0x%x set, only 0x%x is defined"
+                % (self.flags & ~FLAG_KNOWN_BITS, FLAG_COMPRESSED)
             )
         # Both limits come from the record layout, not from a preference: FORMAT 5
         # packs an octahedral pair as two single bytes and a UV pair as two u16, so
@@ -328,29 +356,36 @@ class ContainerHeader(object):
                 "only %d bit UV quantization is supported, got %d"
                 % (UV_FIELD_BITS, self.uv_bits)
             )
-        if self.flags & ~FLAG_KNOWN_BITS:
+        if self.num_tex_coords > MAX_TEX_COORDS:
             raise AtreeFormatError(
-                "unknown container flag bits 0x%x set, only 0x%x is defined"
-                % (self.flags & ~FLAG_KNOWN_BITS, FLAG_COMPRESSED)
+                "num_tex_coords %d out of range 0..%d"
+                % (self.num_tex_coords, MAX_TEX_COORDS)
             )
         if self.num_materials > self.counts[0]:
             raise AtreeFormatError(
                 "num_materials %d exceeds the %d byte material name blob"
                 % (self.num_materials, int(self.counts[0]))
             )
+        if self.counts[0] > MAX_MATERIAL_NAME_BLOB:
+            raise AtreeFormatError("material name blob is implausibly large")
         expected = sum(
             int(c) * s for c, s in zip(self.counts, ARRAY_ELEMENT_SIZES)
         )
         if expected != self.payload_size:
-            # Both numbers carry the unit: the two values are the promised payload
-            # size and the byte total the array table adds up to, and a reader that
-            # only sees bare integers cannot tell which one the file disagrees with.
+            # Both numbers carry the unit, and both header offsets are named: the two
+            # values are the promised payload size and the byte total the array table
+            # adds up to, and a reader that only sees bare integers cannot tell which
+            # field of the header lied (contract 9.5 asks the wording to name bytes).
             raise AtreeFormatError(
-                "payload_size %d bytes does not match the array table, which needs %d bytes"
-                % (self.payload_size, expected)
+                "payload_size %d bytes at header offset %d does not match the array "
+                "table at offset %d, which needs %d bytes"
+                % (
+                    self.payload_size,
+                    HEADER_FIELD_OFFSETS["payload_size"],
+                    HEADER_FIELD_OFFSETS["counts"],
+                    expected,
+                )
             )
-        if self.counts[0] > MAX_MATERIAL_NAME_BLOB:
-            raise AtreeFormatError("material name blob is implausibly large")
 
     def to_dict(self):
         # type: () -> Dict[str, object]
@@ -378,7 +413,7 @@ class ContainerHeader(object):
             "ray_backup": self.ray_backup,
             "separable": self.separable,
             "voxel_ndf": self.voxel_ndf,
-            "opacity": self.opacity,
+            "voxel_opacity": self.voxel_opacity,
             "normal_precision": self.normal_precision,
             "normal_bits": self.normal_bits,
             "uv_bits": self.uv_bits,
@@ -440,6 +475,19 @@ def decompress_payload(header, tail):
             "payload holds %d bytes, header promises %d bytes"
             % (len(data), header.payload_size)
         )
+    # The builder ends its read with ``FALCOR_CHECK(cursor == payload.data() +
+    # payload.size(), "Assembly Tree file '{}' has trailing payload data.")``: a payload
+    # longer than the array table consumed is a file whose table and bytes disagree, not a
+    # file with spare room. Slicing to ``payload_size`` and staying silent (what this
+    # function did) let the viewer answer from a container the builder itself rejects, and
+    # it hid the one case where an added section means the writer knew a layout the reader
+    # does not. All three numbers are named because the disagreement is between them.
+    if len(data) > header.payload_size:
+        raise AtreeFormatError(
+            "payload holds %d bytes, header promises %d bytes: %d trailing bytes past the "
+            "array table"
+            % (len(data), header.payload_size, len(data) - header.payload_size)
+        )
     payload = np.frombuffer(data[: header.payload_size], dtype=np.uint8)
     if payload.size != header.payload_size:
         raise AtreeFormatError("payload view does not cover the promised bytes")
@@ -464,16 +512,213 @@ def read_container(path):
     return header, payload
 
 
+def validate_tree(nodes, indices, representations, instances, decode_infos, rep_byte_base=0):
+    # type: (np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int) -> None
+    """Refuse a node table that is not one pre-order tree, and a bad LOD step.
+
+    Five stages, in this order, and ``cli/_fallback.py::_check_hierarchy`` states the same
+    five with the same texts: a file that breaks two rules has to be reported by the same
+    rule by both readers or their cross check is measuring nothing.
+
+    1. child fields against leaf-ness. ``is_leaf`` is ``child0 == K_INVALID_INDEX``, the
+       same test ``core.model.HierarchyIndex.leaf_mask`` uses, so a node that clears child0
+       yet names child1 is a node this reader calls a leaf and the tree calls a branch.
+       Every named child must also be a row of the table: the marker is the only value
+       allowed to sit outside ``[0, node count)``.
+    2. pre-order continuity. The builder writes a node immediately after its parent, so an
+       internal node's child0 is its own index plus one, and child1 opens the second
+       subtree after the first one closed. Walking the edges in ascending index order then
+       either reaches every node exactly once or names the first one it does not, which is
+       how a shared or orphaned subtree is caught: the shape rule is what makes the walk
+       terminate, because both edges point forward.
+    3. voxel span against the index array length, the same relation
+       ``core.model.HierarchyIndex._fill_voxel_space`` states for the whole table. Refused
+       before the LOD step below, which cannot otherwise read the span safely.
+    4. the LOD step inside one node's span. Format 4 stores a node's voxel levels fine to
+       coarse, so ``lod_error`` never falls along the span; equal neighbours are legal and
+       expected (the shipped assets hold hundreds of ties and no decreasing step), and a
+       fall is a span whose rows came from two different orders. The refusal names the byte
+       the second value sits at, because "which of these two numbers is wrong" is the
+       question a caller cannot answer from two floats alone.
+
+    5. the reference bounds the open path would otherwise answer lazily, in the oracle's order:
+       a representation naming a decode info row that does not exist (``core/resource.py``
+       states the same rule), then per node an instance id past the instance table and a mesh
+       representation id past the representation table. The last two are the checks production
+       did not have at all: ``core.model.HierarchyIndex`` only reads the owner columns of the
+       leaves it visits, so a row the display layer ignores stayed unreported, and a viewer
+       that stays silent about a contradiction the file itself states cannot be the reader the
+       migration is measured against.
+
+    The two rules that stay with ``core.model.HierarchyIndex`` are the voxel span entry bounds
+    and the shared claim, because answering them needs the leaf/internal walk that builds the
+    owner tables, which is the model layer's job; the oracle runs the same walk in
+    :meth:`_check_hierarchy`, and both readers skip an out of range representation id in stage 4
+    rather than read a row that does not exist, so the step rule never reports a value off the
+    wrong bytes.
+    """
+    node_total = int(nodes.shape[0])
+    if node_total == 0:
+        return
+    marker = int(K_INVALID_INDEX)
+    child0 = nodes["child0"]
+    child1 = nodes["child1"]
+    offsets = nodes["voxel_index_offset"]
+    counts = nodes["voxel_index_count"]
+    index_total = int(indices.shape[0])
+    rep_total = int(representations.shape[0])
+    lod_errors = representations["lod_error"]
+
+    # -- stage 1 and the continuity half of stage 2, one ascending row walk ----------
+    for index in range(node_total):
+        first = int(child0[index])
+        second = int(child1[index])
+        if first == marker:
+            if second != marker:
+                raise AtreeFormatError(
+                    "node %d clears child0 but names child1 %d, so it is neither a leaf "
+                    "nor a branch" % (index, second)
+                )
+            continue
+        if first >= node_total:
+            raise AtreeFormatError(
+                "node %d references child0 %d, past the node count %d"
+                % (index, first, node_total)
+            )
+        if first != index + 1:
+            raise AtreeFormatError(
+                "node %d starts its first subtree at %d, pre-order continuity puts it at %d"
+                % (index, first, index + 1)
+            )
+        if second == marker:
+            continue
+        if second >= node_total:
+            raise AtreeFormatError(
+                "node %d references child1 %d, past the node count %d"
+                % (index, second, node_total)
+            )
+        if second <= first:
+            raise AtreeFormatError(
+                "node %d puts child1 at %d, which is not after its child0 subtree at %d"
+                % (index, second, first)
+            )
+
+    # -- stage 2, second half: every node reached exactly once from the root ---------
+    reached = [0] * node_total
+    reached[0] = 1
+    for index in range(node_total):
+        seen = reached[index]
+        if seen == 0:
+            raise AtreeFormatError(
+                "node %d is not reachable from the root, the node table is not one "
+                "pre-order tree" % index
+            )
+        if seen > 1:
+            raise AtreeFormatError(
+                "node %d is referenced twice, the node table shares a subtree" % index
+            )
+        first = int(child0[index])
+        if first != marker:
+            reached[first] += 1
+        second = int(child1[index])
+        if second != marker:
+            reached[second] += 1
+
+    # -- stage 3: spans against the array they index ---------------------------------
+    for index in range(node_total):
+        count = int(counts[index])
+        if count <= 0:
+            continue
+        start = int(offsets[index])
+        if start < 0 or start + count > index_total:
+            raise AtreeFormatError(
+                "node %d voxel range [%d, %d) is outside the voxel representation index "
+                "array (%d entries)" % (index, start, start + count, index_total)
+            )
+
+    # -- stage 4: the LOD step within one span ---------------------------------------
+    stride = int(REPRESENTATION_DTYPE.itemsize)
+    lod_byte = int(REPRESENTATION_LOD_ERROR_OFFSET)
+    for index in range(node_total):
+        count = int(counts[index])
+        if count <= 0 or rep_total == 0:
+            continue
+        start = int(offsets[index])
+        if start < 0 or start + count > index_total:
+            continue  # stage 3 refused it; the oracle's stage 5 names it the same way
+        previous_error = None
+        for entry in range(count):
+            rep = int(indices[start + entry])
+            if rep < 0 or rep >= rep_total:
+                previous_error = None  # the step spans a row this file has no answer for
+                continue
+            value = float(lod_errors[rep])
+            if previous_error is not None and value < previous_error:
+                raise AtreeFormatError(
+                    "node %d voxel span is not stored fine to coarse: lod_error %g then %g "
+                    "at representation %d, payload byte %d"
+                    % (
+                        index,
+                        previous_error,
+                        value,
+                        rep,
+                        rep_byte_base + rep * stride + lod_byte,
+                    )
+                )
+            previous_error = value
+
+    # -- stage 5: the reference bounds, in the oracle's order ---------------------------
+    # Stages 1 to 4 walk rows because the answer depends on the previous row. This one is a
+    # table scan, so it is the numpy spelling: the first row of each column that lies, then
+    # the smallest node, ties going to the earlier rule exactly as the oracle's per row walk
+    # hands them out.
+    info_count = int(decode_infos.shape[0])
+    info_rows = np.flatnonzero(representations["decode_info_index"] >= info_count)
+    instance_total = int(instances.shape[0])
+    instance_rows = np.flatnonzero(
+        (nodes["instance_index"] != marker) & (nodes["instance_index"] >= instance_total)
+    )
+    mesh_rows = np.flatnonzero(
+        (nodes["mesh_representation_index"] != marker) & (nodes["mesh_representation_index"] >= rep_total)
+    )
+    if info_rows.size:
+        index = int(info_rows[0])
+        raise AtreeFormatError(
+            "representation %d references decode info %d, past the decode info count %d"
+            % (index, int(representations[index]["decode_info_index"]), info_count)
+        )
+    first_instance = int(instance_rows[0]) if instance_rows.size else node_total
+    first_mesh = int(mesh_rows[0]) if mesh_rows.size else node_total
+    if first_instance <= first_mesh and first_instance < node_total:
+        instance = int(nodes["instance_index"][first_instance])
+        raise AtreeFormatError(
+            "node %d references instance %d, past the instance count %d"
+            % (first_instance, instance, instance_total)
+        )
+    if first_mesh < node_total:
+        mesh = int(nodes["mesh_representation_index"][first_mesh])
+        raise AtreeFormatError(
+            "node %d references mesh representation %d, past the representation count %d"
+            % (first_mesh, mesh, rep_total)
+        )
+
+
 def array_views(payload, header):
     # type: (np.ndarray, ContainerHeader) -> Dict[str, np.ndarray]
     """Zero copy ``frombuffer`` view of every array named in the header table.
 
     Nothing is copied: each entry views ``payload``, so the caller must keep the
     payload alive for as long as it uses the arrays. ``AtreeResource`` does.
+
+    The tree shape rules run here, at the end, because this is the first point in the
+    open path where the node, index and representation views all exist: a file whose node
+    table is not one tree, or whose LOD chain falls inside a span, is refused on load
+    rather than when a caller happens to ask about the node that lies.
     """
     buffer = memoryview(payload.view(np.uint8))
     dtypes = array_dtypes(header)
     views = {}  # type: Dict[str, np.ndarray]
+    rep_base = 0
     for span in header.spans:
         if span.byte_end > payload.nbytes:
             raise AtreeFormatError(
@@ -487,7 +732,17 @@ def array_views(payload, header):
         view = np.frombuffer(buffer, dtype=dtype, count=count, offset=span.byte_offset)
         if span.name == "mesh_positions":
             view = view.reshape((span.count, 3))
+        if span.name == REPRESENTATION_ARRAY:
+            rep_base = span.byte_offset
         views[span.name] = view
+    validate_tree(
+        views["nodes"],
+        views[VOXEL_INDEX_ARRAY],
+        views[REPRESENTATION_ARRAY],
+        views["instances"],
+        views["decode_infos"],
+        rep_base,
+    )
     return views
 
 
@@ -504,8 +759,8 @@ def array_dtypes(header=None):
         "material_names": np.dtype("u1"),
         "instances": INSTANCE_DTYPE,
         "nodes": NODE_DTYPE,
-        "voxel_cluster_indices": np.dtype("<u4"),
-        "clusters": CLUSTER_DTYPE,
+        VOXEL_INDEX_ARRAY: np.dtype("<u4"),
+        REPRESENTATION_ARRAY: REPRESENTATION_DTYPE,
         "material_ranges": MATERIAL_RANGE_DTYPE,
         "decode_infos": DECODE_INFO_DTYPE,
         "mesh_positions": np.dtype("<f4"),
@@ -520,7 +775,8 @@ def attribute_dtype(stride, has_tangents, has_colors, num_tex_coords, uv_bits=16
     # type: (int, bool, bool, int, int) -> np.dtype
     """Strided record dtype for one vertex or voxel of an attribute stream.
 
-    ``stride`` is taken from the cluster so per cluster strides keep working.
+    ``stride`` is taken from the representation record, so a file may give each
+    representation its own width.
     Field layout follows ``appendNormal`` / ``appendTangent`` / ``appendColor`` /
     ``appendUVs`` in the builder: 4 byte octahedral normal, optional 4 byte
     tangent, optional (always for voxels) 4 byte RGBA8 color, then
@@ -630,13 +886,19 @@ NODE_DTYPE = np.dtype(
         ("child0", "<u4"),
         ("child1", "<u4"),
         ("instance_index", "<u4"),
-        ("mesh_cluster_index", "<u4"),
+        # ``clusterIndex`` in the builder record: the mesh this node's subtree decimates
+        # toward, or ``K_INVALID_INDEX`` for an internal node. The viewer word for the
+        # row it names is representation (docs/NAMING.md).
+        ("mesh_representation_index", "<u4"),
         ("voxel_index_offset", "<u4"),
         ("voxel_index_count", "<u4"),
     ]
 )
 
-CLUSTER_DTYPE = np.dtype(
+#: The 64 byte representation row (``PackedCluster`` in the builder source, the section
+#: named ``representations`` here): one mesh or one voxel LOD level, with the ranges it
+#: owns in the position, index, attribute, material range and brick arrays.
+REPRESENTATION_DTYPE = np.dtype(
     [
         ("flags", "<u4"),
         ("lod_error", "<f4"),
@@ -680,8 +942,13 @@ BRICK_DTYPE = np.dtype(
     ]
 )
 
-# PackedCluster::flags bit 0, per AssemblyTreeDefinitions.h.
-CLUSTER_FLAG_VOXEL = 1
+# The builder's ``PackedCluster::flags`` bit 0, per AssemblyTreeDefinitions.h: the row
+# is a voxel level rather than a mesh.
+REPRESENTATION_FLAG_VOXEL = 1
+#: Byte of ``lod_error`` inside a representation record. The voxel span step refusal
+#: points at the value it complains about, so the offset is derived here rather than
+#: written as a literal in two readers.
+REPRESENTATION_LOD_ERROR_OFFSET = REPRESENTATION_DTYPE.fields["lod_error"][1]
 
 for _name, _dtype in array_dtypes().items():
     assert _name in ARRAY_NAMES, "unknown array in the dtype table: " + _name
@@ -690,7 +957,7 @@ del _name, _dtype
 
 assert ARRAY_ELEMENT_SIZES[1] == INSTANCE_DTYPE.itemsize == 52
 assert ARRAY_ELEMENT_SIZES[2] == NODE_DTYPE.itemsize == 76
-assert ARRAY_ELEMENT_SIZES[4] == CLUSTER_DTYPE.itemsize == 64
+assert ARRAY_ELEMENT_SIZES[4] == REPRESENTATION_DTYPE.itemsize == 64
 assert ARRAY_ELEMENT_SIZES[5] == MATERIAL_RANGE_DTYPE.itemsize == 12
 assert ARRAY_ELEMENT_SIZES[6] == DECODE_INFO_DTYPE.itemsize == 64
 assert ARRAY_ELEMENT_SIZES[7] == 12
@@ -705,16 +972,11 @@ __all__ = [
     "ARRAY_ELEMENT_SIZES",
     "ARRAY_NAMES",
     "BRICK_DTYPE",
-    "CLUSTER_DTYPE",
-    "CLUSTER_FLAG_VOXEL",
     "CONTAINER_VERSION",
     "DECODE_INFO_DTYPE",
     "DOCUMENTED_OFFSETS",
     "FLAG_COMPRESSED",
     "FLAG_KNOWN_BITS",
-    "OCTAHEDRAL_FIELD_BITS",
-    "UV_FIELD_BITS",
-    "NORMAL_BITS_STORED",
     "HEADER_DTYPE",
     "HEADER_FIELD_OFFSETS",
     "HEADER_SIZE",
@@ -722,8 +984,17 @@ __all__ = [
     "K_INVALID_INDEX",
     "MAGIC",
     "MATERIAL_RANGE_DTYPE",
+    "MAX_TEX_COORDS",
     "NODE_DTYPE",
+    "NORMAL_BITS_STORED",
+    "OCTAHEDRAL_FIELD_BITS",
+    "REPRESENTATION_ARRAY",
+    "REPRESENTATION_DTYPE",
+    "REPRESENTATION_FLAG_VOXEL",
+    "REPRESENTATION_LOD_ERROR_OFFSET",
     "SUPPORTED_FORMAT_VERSIONS",
+    "UV_FIELD_BITS",
+    "VOXEL_INDEX_ARRAY",
     "ArraySpan",
     "ContainerHeader",
     "array_dtypes",
@@ -733,4 +1004,5 @@ __all__ = [
     "parse_header",
     "read_container",
     "split_material_names",
+    "validate_tree",
 ]
