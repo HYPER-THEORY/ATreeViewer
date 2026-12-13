@@ -275,7 +275,7 @@ def _clean_param(spec, value):
     if spec.kind == COLOR:
         raw = value
         if isinstance(raw, str):
-            raw = [part for part in raw.replace(",", " ").split()]
+            raw = [entry for entry in raw.replace(",", " ").split()]
         flat = [float(v) for v in np.asarray(raw, dtype=np.float32).reshape(-1)]
         fallback = [float(v) for v in spec.default]
         flat = (flat + fallback)[:3]

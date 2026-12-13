@@ -2,13 +2,14 @@
 
 ``RepresentationId`` and ``Geometry`` are the types the renderer and the UI
 consume. ``HierarchyIndex`` answers the structural questions about the node tree
-(which node is a leaf, what clusters a node owns, what space a cluster lives
-in) once, from the node and cluster arrays, instead of re-walking the tree on
+(which node is a leaf, what representations a node owns, what space a representation lives
+in) once, from the node and representation arrays, instead of re-walking the tree on
 every query.
 
-The spatial rule that matters everywhere else in the viewer: a part's mesh
-clusters and a leaf node's voxel levels are in **part** space and must be pushed
-through the node's instance transform, while an internal node's voxel clusters
+The spatial rule that matters everywhere else in the viewer: the mesh
+representation a leaf points at and that leaf's voxel levels are in **local** space, so both
+must be pushed
+through the node's instance transform, while an internal node's voxel representations
 are assembly space proxies that must be drawn with an identity transform.
 """
 
@@ -22,7 +23,7 @@ import numpy as np
 from .container import K_INVALID_INDEX, REPRESENTATION_FLAG_VOXEL
 from .errors import AtreeFormatError
 
-SPACE_PART = "local"  # format 4 name; the builder calls it part space
+SPACE_LOCAL = "local"  # format 4 name; the builder calls it part space
 SPACE_ASSEMBLY = "assembly"
 KIND_MESH = "mesh"
 KIND_VOXEL = "voxel"
@@ -45,7 +46,7 @@ def is_invalid(index):
     return int(index) == int(K_INVALID_INDEX)
 
 
-def _voxel_end_by_error(representations, least):
+def _voxel_end_by_error(rep_ids, least):
     # type: (object, bool) -> Optional[RepresentationId]
     """One shared scan for both ends, so they cannot drift apart.
 
@@ -56,7 +57,7 @@ def _voxel_end_by_error(representations, least):
     in the list in stored order, where the first member is the smallest LOD number.
     """
     picked = None  # type: Optional[RepresentationId]
-    for rep in representations:
+    for rep in rep_ids:
         if not rep.is_voxel:
             continue
         if picked is None:
@@ -68,7 +69,7 @@ def _voxel_end_by_error(representations, least):
     return picked
 
 
-def finest_voxel(representations):
+def finest_voxel(rep_ids):
     # type: (object) -> Optional[RepresentationId]
     """The voxel representation with the least ``lod_error``, ``None`` without voxels.
 
@@ -86,12 +87,12 @@ def finest_voxel(representations):
     of asset A repeat their coarsest ``lod_error`` (``docs/FORMAT.md`` 8.1).
 
     The argument is a representation list in the order
-    :meth:`HierarchyIndex.representations` returns it, which is the container's order.
+    :meth:`HierarchyIndex.rep_ids` returns it, which is the container's order.
     """
-    return _voxel_end_by_error(representations, least=True)
+    return _voxel_end_by_error(rep_ids, least=True)
 
 
-def coarsest_voxel(representations):
+def coarsest_voxel(rep_ids):
     # type: (object) -> Optional[RepresentationId]
     """The voxel representation with the greatest ``lod_error``, earliest on a tie.
 
@@ -99,7 +100,7 @@ def coarsest_voxel(representations):
     about which end of a list is meaningless. See that docstring for why the ends are
     named by value.
     """
-    return _voxel_end_by_error(representations, least=False)
+    return _voxel_end_by_error(rep_ids, least=False)
 
 
 def empty_positions():
@@ -112,17 +113,17 @@ class RepresentationId:
     """One drawable representation of one node.
 
     ``label`` is unique across the whole resource, ASCII, and stable for a
-    given (node, cluster) pair, because the CLI accepts it as a pick argument.
+    given (node, representation) pair, because the CLI accepts it as a pick argument.
 
     ``lod_error`` is the geometric error of this representation: the voxel size
     of a voxel level, and ``0.0`` for a mesh, which is the exact source
     geometry. Consumers read the fields by attribute; the value is deliberately
-    not a tuple, so ``for part in rep`` stays a TypeError instead of silently
+    not a tuple, so ``for row in rep`` stays a TypeError instead of silently
     depending on field order.
     """
 
     node: int
-    cluster: int
+    representation_index: int
     kind: str
     label: str
     lod_error: float = 0.0
@@ -135,17 +136,17 @@ class RepresentationId:
 
 @dataclass
 class Geometry:
-    """Fully decoded, space local geometry of one cluster.
+    """Fully decoded, space local geometry of one representation.
 
     ``positions`` are in the space named by ``space``; no transform is applied
-    here. ``indices`` is populated for mesh clusters only and is local to this
-    cluster.
+    here. ``indices`` is populated for mesh representations only and is local to this
+    representation.
 
     ``element_material`` holds one material id per *element*, and the element is
-    the draw unit of the representation: a triangle for a mesh cluster, so the
+    the draw unit of the representation: a triangle for a mesh representation, so the
     column length equals ``indices.size // 3`` and the value is per triangle; a
-    4x4x4 brick for a voxel cluster, so the column length equals ``brick_count``
-    and the value is per brick. It is never per voxel. A voxel cluster draws one
+    4x4x4 brick for a voxel representation, so the column length equals ``brick_count``
+    and the value is per brick. It is never per voxel. A voxel representation draws one
     box per occupied cell, so a renderer that needs a material per vertex must
     expand the column first -- ``np.repeat(element_material, brick_counts)``
     gives the per voxel ids, and indexing the same column with
@@ -154,7 +155,7 @@ class Geometry:
     arrays exist to prevent.
 
     ``brick_counts`` and ``voxel_brick_index`` describe the voxel brick layout
-    for voxel clusters and stay empty for meshes. ``brick_counts`` is one
+    for voxel representations and stay empty for meshes. ``brick_counts`` is one
     occupancy count per brick, in stored brick order; ``voxel_brick_index``
     maps every voxel, in the same order as ``positions``, back to the row of
     ``brick_counts`` that owns it. Together they let a renderer group voxels by
@@ -166,7 +167,7 @@ class Geometry:
     ``origin`` :func:`atreeviewer.core.decode.brick_fields` answers and the same one
     ``positions`` is built from; ``brick_extent`` is ``block_max``, one row of 1..4
     per axis, so the brick's real range is
-    ``origin .. origin + brick_extent``.  Both are empty for a mesh cluster and both
+    ``origin .. origin + brick_extent``.  Both are empty for a mesh representation and both
     are indexed by the rows of ``brick_counts``, so ``voxel_brick_index`` reaches them
     per voxel too.  The two arrays exist because a renderer that draws bricks needs
     the brick's own box, and that box is not recoverable from voxel centers: rounding
@@ -186,7 +187,7 @@ class Geometry:
     vertex alpha.
     """
 
-    cluster: int
+    representation_index: int
     kind: str
     space: str
     lod_error: float
@@ -225,7 +226,7 @@ class Geometry:
     @property
     def brick_count(self):
         # type: () -> int
-        """Number of packed bricks this voxel cluster stores, zero for a mesh."""
+        """Number of packed bricks this voxel representation stores, zero for a mesh."""
         return int(self.brick_counts.shape[0])
 
     @property
@@ -236,7 +237,7 @@ class Geometry:
     def to_info(self):
         # type: () -> Dict[str, object]
         return {
-            "cluster": self.cluster,
+            "representation_index": self.representation_index,
             "kind": self.kind,
             "space": self.space,
             "lod_error": self.lod_error,
@@ -256,7 +257,7 @@ def instance_matrix(transform_rows):
     # type: (np.ndarray) -> np.ndarray
     """Lift an instance's 3x4 affine rows into a 4x4 float32 matrix.
 
-    The stored rows are rows 0..2 of the part to assembly matrix, translation in
+    The stored rows are rows 0..2 of the source-surface-to-assembly matrix, translation in
     column 3; the fourth row becomes ``0 0 0 1``. The result acts on column
     vectors, see :func:`transform_positions`.
     """
@@ -312,53 +313,54 @@ def positions_bounds(positions):
 
 
 class HierarchyIndex(object):
-    """Structural queries over the node, cluster and instance arrays.
+    """Structural queries over the node, representation and instance arrays.
 
-    All fields are numpy arrays indexed by node or cluster id, built in one
+    All fields are numpy arrays indexed by node or representation id, built in one
     vectorized pass at load time.
 
-    Ownership is read off the node table and nowhere else. Format 4 deleted the part
-    column of ``PackedInstance``, so the file no longer names the source surface a
+    Ownership is read off the node table and nowhere else. Format 4 deleted the
+    ``part_index`` column of ``PackedInstance``, so the file no longer names the
+    source surface a
     representation belongs to: the only thing it states is which node points at which
     row, either through a leaf's mesh slot or through the node's voxel span. Every
     owner answer below is therefore derived from those two columns (:attr:`representation_nodes`,
     :attr:`representation_owner_node`, :attr:`representation_owner_instance`), and
-    nothing here walks the cluster table, its runs or its array order to guess a group,
+    nothing here walks the representation table, its runs or its array order to guess a group,
     because a leaf's voxel span is contiguous with the internal proxies of the
-    neighbouring part in ``docs/v4_gaplist.md`` 1.6 asset C.
+    same source surface in ``docs/v4_gaplist.md`` 1.6 asset C.
     """
 
     __slots__ = (
         "nodes",
-        "clusters",
+        "representation_rows",
         "instances",
-        "voxel_cluster_indices",
+        "voxel_representation_indices",
         "node_count",
-        "cluster_count",
+        "representation_count",
         "leaf_mask",
-        "cluster_is_voxel",
-        "cluster_space",
+        "representation_is_voxel",
+        "representation_space",
         "representation_node_indptr",
         "representation_node_rows",
         "representation_owner_node",
         "representation_owner_instance",
     )
 
-    def __init__(self, nodes, clusters, instances, voxel_cluster_indices):
+    def __init__(self, nodes, representation_rows, instances, voxel_representation_indices):
         # type: (np.ndarray, np.ndarray, np.ndarray, np.ndarray) -> None
         self.nodes = nodes
-        self.clusters = clusters
+        self.representation_rows = representation_rows
         self.instances = instances
-        self.voxel_cluster_indices = voxel_cluster_indices
+        self.voxel_representation_indices = voxel_representation_indices
         self.node_count = int(nodes.shape[0])
-        self.cluster_count = int(clusters.shape[0])
+        self.representation_count = int(representation_rows.shape[0])
 
         self.leaf_mask = np.ascontiguousarray(nodes["child0"] == _INVALID)
-        self.cluster_is_voxel = np.ascontiguousarray(
-            (clusters["flags"] & np.uint32(REPRESENTATION_FLAG_VOXEL)) != 0
+        self.representation_is_voxel = np.ascontiguousarray(
+            (representation_rows["flags"] & np.uint32(REPRESENTATION_FLAG_VOXEL)) != 0
         )
 
-        space = np.full(self.cluster_count, -1, dtype=np.int8)
+        space = np.full(self.representation_count, -1, dtype=np.int8)
         leaf_nodes = np.flatnonzero(self.leaf_mask)
         internal_nodes = np.flatnonzero(~self.leaf_mask)
 
@@ -375,7 +377,7 @@ class HierarchyIndex(object):
             np.concatenate((mesh_nodes, leaf_nodes_of, internal_nodes_of)),
             instance_of_node,
         )
-        # A mesh row is part space before anything else is decided: it is a whole source
+        # A mesh row is local space before anything else is decided: it is a whole source
         # mesh, drawn with the owning leaf's instance transform (docs/FORMAT.md 6). Only
         # the rows a leaf actually names are marked, so a mesh slot that no leaf reaches
         # stays unreferenced and :meth:`space_name` refuses it instead of guessing.
@@ -385,7 +387,7 @@ class HierarchyIndex(object):
             space,
             ((leaf_reps, leaf_nodes_of, 0), (internal_reps, internal_nodes_of, 1)),
         )
-        self.cluster_space = space
+        self.representation_space = space
 
     def _instance_column(self):
         # type: () -> np.ndarray
@@ -424,16 +426,16 @@ class HierarchyIndex(object):
         """
         raw_mesh = self.nodes["mesh_representation_index"].astype(np.int64)
         named = raw_mesh != int(K_INVALID_INDEX)
-        # Anything that is not the absent marker has to name a real cluster.
+        # Anything that is not the absent marker has to name a real representation.
         # Filtering an out of range reference instead would leave the file loadable
         # with a node that quietly owns no mesh, which is a wrong file reading as a
         # right one; the voxel path below already refuses the same contradiction.
-        outside = named & ((raw_mesh < 0) | (raw_mesh >= self.cluster_count))
+        outside = named & ((raw_mesh < 0) | (raw_mesh >= self.representation_count))
         if outside.any():
             bad = int(np.flatnonzero(outside)[0])
             raise AtreeFormatError(
-                "node %d references mesh cluster %d, past the cluster count %d"
-                % (bad, int(raw_mesh[bad]), self.cluster_count)
+                "node %d references mesh representation %d, past the representation count %d"
+                % (bad, int(raw_mesh[bad]), self.representation_count)
             )
         rows = np.flatnonzero(named & self.leaf_mask).astype(np.int64)
         if rows.size == 0:
@@ -445,8 +447,8 @@ class HierarchyIndex(object):
         """``(row, node)`` pairs for every entry of this node group's voxel spans.
 
         The span rule is the one :meth:`_fill_voxel_space` applies and the one
-        :meth:`node_voxel_clusters` repeats per node: a span that runs off the index
-        array, or names a row off the cluster table, is refused rather than clipped,
+        :meth:`node_voxel_representations` repeats per node: a span that runs off the index
+        array, or names a row off the representation table, is refused rather than clipped,
         so a caller cannot report a node's ladder as the levels that survived a clip.
         Returning the pairs instead of writing the table is what lets the owner CSR
         and the space table be built from one reading of the same bytes.
@@ -454,7 +456,7 @@ class HierarchyIndex(object):
         empty = np.zeros(0, dtype=np.int64)
         if group.size == 0:
             return empty, empty
-        indices = self.voxel_cluster_indices
+        indices = self.voxel_representation_indices
         offsets = self.nodes["voxel_index_offset"][group].astype(np.int64)
         counts = self.nodes["voxel_index_count"][group].astype(np.int64)
         keep = counts > 0
@@ -467,7 +469,7 @@ class HierarchyIndex(object):
         if (offsets + counts > indices.size).any():
             bad = int(np.flatnonzero(offsets + counts > indices.size)[0])
             raise AtreeFormatError(
-                "node %d voxel range [%d, %d) is outside the voxel cluster "
+                "node %d voxel range [%d, %d) is outside the voxel representation "
                 "index array (%d entries)"
                 % (
                     int(group[bad]),
@@ -483,11 +485,11 @@ class HierarchyIndex(object):
         positions = np.repeat(offsets, counts) + rank
         rows = indices[positions].astype(np.int64)
         nodes_of = np.repeat(group.astype(np.int64), counts)
-        if (rows >= self.cluster_count).any():
-            bad = int(np.flatnonzero(rows >= self.cluster_count)[0])
+        if (rows >= self.representation_count).any():
+            bad = int(np.flatnonzero(rows >= self.representation_count)[0])
             raise AtreeFormatError(
-                "node %d references voxel cluster %d, past the cluster count %d"
-                % (int(nodes_of[bad]), int(rows[bad]), self.cluster_count)
+                "node %d references voxel representation %d, past the representation count %d"
+                % (int(nodes_of[bad]), int(rows[bad]), self.representation_count)
             )
         return rows, nodes_of
 
@@ -497,7 +499,7 @@ class HierarchyIndex(object):
 
         ``representation_node_rows`` is sorted by ``(row, node)``, so a row's slice is
         ascending node ids and its first entry is ``min(representation_nodes(row))``.
-        That is the stable-owner promise the retired ``instance_of_cluster`` docstring
+        That is the stable-owner promise the retired ``representation_owner_instance`` docstring
         already made ("the lowest numbered owning leaf"): lowest, not first seen, so a
         reordered payload gives the same answer. An unreferenced row keeps ``-1`` in
         both owner columns, which :meth:`space_name` refuses and the summaries report
@@ -507,17 +509,17 @@ class HierarchyIndex(object):
             order = np.lexsort((nodes_of, rows))
             sorted_rows = rows[order]
             sorted_nodes = nodes_of[order]
-            per_row = np.bincount(sorted_rows, minlength=self.cluster_count)
+            per_row = np.bincount(sorted_rows, minlength=self.representation_count)
         else:
             sorted_rows = rows
             sorted_nodes = nodes_of
-            per_row = np.zeros(self.cluster_count, dtype=np.int64)
-        indptr = np.zeros(self.cluster_count + 1, dtype=np.int64)
+            per_row = np.zeros(self.representation_count, dtype=np.int64)
+        indptr = np.zeros(self.representation_count + 1, dtype=np.int64)
         np.cumsum(per_row, out=indptr[1:])
         self.representation_node_indptr = indptr
         self.representation_node_rows = np.ascontiguousarray(sorted_nodes, dtype=np.uint32)
 
-        owner = np.full(self.cluster_count, -1, dtype=np.int64)
+        owner = np.full(self.representation_count, -1, dtype=np.int64)
         claimed = per_row > 0
         if claimed.any():
             owner[claimed] = sorted_nodes[indptr[:-1][claimed]]
@@ -527,8 +529,8 @@ class HierarchyIndex(object):
         # is safe for every owner, including an internal node whose answer is "no
         # instance". A mesh row and a leaf voxel row now answer the same way because
         # the owner is a node in every case, which is the uniformity NAMING.md Q4
-        # records as a behaviour change against ``instance_of_cluster``.
-        owner_instance = np.full(self.cluster_count, -1, dtype=np.int64)
+        # records as a behaviour change against ``representation_owner_instance``.
+        owner_instance = np.full(self.representation_count, -1, dtype=np.int64)
         has_owner = owner >= 0
         if has_owner.any():
             owner_instance[has_owner] = instance_of_node[owner[has_owner]]
@@ -545,20 +547,20 @@ class HierarchyIndex(object):
         so the space table and the owner table cannot disagree about which rows the
         tree reaches.
         """
-        for clusters, nodes_of, value in pairs:
-            if clusters.size == 0:
+        for rep_indices, nodes_of, value in pairs:
+            if rep_indices.size == 0:
                 continue
-            first = space[clusters] < 0
-            space[clusters[first]] = np.int8(value)
-            clash = (space[clusters] != np.int8(value)) & ~first
+            first = space[rep_indices] < 0
+            space[rep_indices[first]] = np.int8(value)
+            clash = (space[rep_indices] != np.int8(value)) & ~first
             if clash.any():
                 bad = int(np.flatnonzero(clash)[0])
                 raise AtreeFormatError(
-                    "cluster %d is claimed by both a leaf and an internal node, "
-                    "so its space is ambiguous" % int(clusters[bad])
+                    "representation %d is claimed by both a leaf and an internal node, "
+                    "so its space is ambiguous" % int(rep_indices[bad])
                 )
 
-    def representation_nodes(self, cluster):
+    def representation_nodes(self, representation_index):
         # type: (int) -> List[int]
         """Every node that references this representation, ascending node id.
 
@@ -571,41 +573,41 @@ class HierarchyIndex(object):
         Backed by the CSR built once at load time in :meth:`_build_owner_index`, so the
         answer costs a slice, not a tree walk.
         """
-        index = int(cluster)
-        if index < 0 or index >= self.cluster_count:
+        index = int(representation_index)
+        if index < 0 or index >= self.representation_count:
             raise AtreeFormatError(
-                "cluster index %d out of range 0..%d" % (index, self.cluster_count - 1)
+                "representation index %d out of range 0..%d" % (index, self.representation_count - 1)
             )
         start = int(self.representation_node_indptr[index])
         stop = int(self.representation_node_indptr[index + 1])
         return [int(node) for node in self.representation_node_rows[start:stop]]
 
-    def space_name(self, cluster):
+    def space_name(self, representation_index):
         # type: (int) -> str
-        """``"local"`` or ``"assembly"`` for a cluster reached from the tree.
+        """``"local"`` or ``"assembly"`` for a representation reached from the tree.
 
-        Raises when the cluster is not referenced by any node, because then no
+        Raises when the representation is not referenced by any node, because then no
         transform rule applies to it and guessing would silently render the
         geometry in the wrong space.
         """
-        cluster = int(cluster)
-        if cluster < 0 or cluster >= self.cluster_count:
+        representation_index = int(representation_index)
+        if representation_index < 0 or representation_index >= self.representation_count:
             raise AtreeFormatError(
-                "cluster index %d out of range 0..%d" % (cluster, self.cluster_count - 1)
+                "representation index %d out of range 0..%d" % (representation_index, self.representation_count - 1)
             )
-        value = int(self.cluster_space[cluster])
+        value = int(self.representation_space[representation_index])
         if value == 0:
-            return SPACE_PART
+            return SPACE_LOCAL
         if value == 1:
             return SPACE_ASSEMBLY
         raise AtreeFormatError(
-            "cluster %d is not referenced by any node, so its space is unknown"
-            % cluster
+            "representation %d is not referenced by any node, so its space is unknown"
+            % representation_index
         )
 
-    def node_voxel_clusters(self, node):
+    def node_voxel_representations(self, node):
         # type: (int) -> List[int]
-        """The node's voxel cluster ids, in stored order.
+        """The node's voxel representation ids, in stored order.
 
         The span rule is the one :meth:`_fill_voxel_space` applies to the whole
         table at construction, repeated here for a caller that asks for one node:
@@ -621,23 +623,23 @@ class HierarchyIndex(object):
         count = int(self.nodes["voxel_index_count"][index])
         if count <= 0:
             return []
-        size = int(self.voxel_cluster_indices.size)
+        size = int(self.voxel_representation_indices.size)
         end = offset + count
         # ``_fill_voxel_space`` refuses the same out of range span across the whole
         # table, and clamping it here would report a node's representation list as if
         # the asset had only ever held the levels that survived the clip (10.71).
         if offset < 0 or end > size:
             raise AtreeFormatError(
-                "node %d voxel range [%d, %d) is outside the voxel cluster index "
+                "node %d voxel range [%d, %d) is outside the voxel representation index "
                 "array (%d entries)" % (index, offset, end, size)
             )
-        return [int(c) for c in self.voxel_cluster_indices[offset:end]]
+        return [int(c) for c in self.voxel_representation_indices[offset:end]]
 
     def representations(self, node):
         # type: (int) -> List[RepresentationId]
         """The node's representations in the order the container stores them.
 
-        Format 4 stores a node's ``voxel_cluster_indices`` span **fine to coarse**, so
+        Format 4 stores a node's ``voxel_representation_indices`` span **fine to coarse**, so
         entry 0 is LOD 0, the finest voxel level, and the largest error is last
         (``docs/FORMAT.md`` 8.1). The stored order is non-decreasing in ``lod_error``
         but not strictly so: two levels can share an error, and the LOD number is the
@@ -653,30 +655,30 @@ class HierarchyIndex(object):
         direction.
         """
         node = int(node)
-        clusters = self.node_voxel_clusters(node)
+        voxel_ids = self.node_voxel_representations(node)
         out = []  # type: List[RepresentationId]
-        if clusters:
-            ids = np.asarray(clusters, dtype=np.int64)
-            errors = np.asarray(self.clusters["lod_error"][ids], dtype=np.float32)
+        if voxel_ids:
+            ids = np.asarray(voxel_ids, dtype=np.int64)
+            errors = np.asarray(self.representation_rows["lod_error"][ids], dtype=np.float32)
             for rank, pos in enumerate(ids):
                 pos = int(pos)
                 out.append(
                     RepresentationId(
                         node=node,
-                        cluster=pos,
+                        representation_index=pos,
                         kind=KIND_VOXEL,
                         label=voxel_label(node, int(rank), float(errors[rank])),
                         lod_error=float(errors[rank]),
                     )
                 )
         mesh = int(self.nodes["mesh_representation_index"][node])
-        if not is_invalid(mesh) and 0 <= mesh < self.cluster_count:
+        if not is_invalid(mesh) and 0 <= mesh < self.representation_count:
             out.append(
                 RepresentationId(
                     node=node,
-                    cluster=mesh,
+                    representation_index=mesh,
                     kind=KIND_MESH,
-                    label=mesh_label(node, int(self.clusters["num_tris"][mesh])),
+                    label=mesh_label(node, int(self.representation_rows["num_tris"][mesh])),
                     lod_error=0.0,
                 )
             )
@@ -710,7 +712,7 @@ class HierarchyProjection(object):
     Absent indices
         Every index array is ``uint32`` and uses the container's own marker
         ``K_INVALID_INDEX`` (``0xFFFFFFFF``): ``parent_row`` at a root,
-        ``rep_cluster`` for a node that carries no geometry, ``child_rows`` only
+        ``rep_index`` for a node that carries no geometry, ``child_rows`` only
         inside the ranges named by ``child_indptr``. No array here substitutes ``0``
         for "absent" -- ``0`` is the root's id and a fake there would read as a
         real edge.
@@ -726,17 +728,17 @@ class HierarchyProjection(object):
         otherwise report a leaf that has a child.
 
     Static versus mutable
-        Everything here is a function of ``nodes``, ``clusters`` and
-        ``voxel_cluster_indices`` alone. None of those tables change during a
+        Everything here is a function of ``nodes``, ``representation_rows`` and
+        ``voxel_representation_indices`` alone. None of those tables change during a
         session -- visibility, selection, the chosen representation and the LOD
         state live in ``atreeviewer/ui/facade.py`` and
         ``atreeviewer/cli/controller.py`` -- so the projection is computed once per
         resource and nothing in the viewer invalidates it. The one per node value
         that *is* mutable is which representation a node is currently showing, and
-        it is deliberately not stored here: keep a ``uint32`` vector of cluster ids
-        (seed it from :attr:`rep_cluster`), and refresh every visible count with one
-        gather against :attr:`cluster_triangles` / :attr:`cluster_voxels` /
-        :attr:`cluster_elements`. If a future edit path ever replaces the node table
+        it is deliberately not stored here: keep a ``uint32`` vector of representation ids
+        (seed it from :attr:`rep_index`), and refresh every visible count with one
+        gather against :attr:`representation_triangles` / :attr:`representation_voxels` /
+        :attr:`representation_elements`. If a future edit path ever replaces the node table
         wholesale, :meth:`~atreeviewer.core.resource.AtreeResource.invalidate_hierarchy_projection`
         is the documented hook.
     """
@@ -744,17 +746,17 @@ class HierarchyProjection(object):
     __slots__ = (
         "row_count", "node_at_row", "row_of_node", "depth", "parent_row",
         "child_indptr", "child_rows", "subtree_size", "leaf", "interior",
-        "root_rows", "max_depth", "rep_cluster", "rep_kind",
-        "clusters_own", "triangles_own", "voxels_own", "elements_own",
-        "clusters_subtree", "triangles_subtree", "voxels_subtree",
-        "elements_subtree", "cluster_triangles", "cluster_voxels",
-        "cluster_bricks", "cluster_elements", "cluster_is_voxel",
+        "root_rows", "max_depth", "rep_index", "rep_kind",
+        "reps_own", "triangles_own", "voxels_own", "elements_own",
+        "reps_subtree", "triangles_subtree", "voxels_subtree",
+        "elements_subtree", "representation_triangles", "representation_voxels",
+        "representation_bricks", "representation_elements", "representation_is_voxel",
     )
 
-    def __init__(self, nodes, clusters, voxel_cluster_indices=None):
+    def __init__(self, nodes, representation_rows, voxel_representation_indices=None):
         # type: (np.ndarray, np.ndarray, Optional[np.ndarray]) -> None
         nodes = np.asarray(nodes)
-        clusters = np.asarray(clusters)
+        representation_rows = np.asarray(representation_rows)
         if nodes.ndim != 1:
             raise AtreeFormatError(
                 "hierarchy projection needs a 1-D node array, got %d dimensions"
@@ -775,7 +777,7 @@ class HierarchyProjection(object):
             )
 
         self.row_count = count
-        self._build_cluster_arrays(clusters)
+        self._build_representation_arrays(representation_rows)
         if count == 0:
             self._set_empty()
             return
@@ -815,27 +817,27 @@ class HierarchyProjection(object):
         has_mesh = np.ascontiguousarray(mesh != _INVALID)
         offsets = nodes["voxel_index_offset"][rows].astype(np.int64)
         levels = nodes["voxel_index_count"][rows].astype(np.int64)
-        flat = self._voxel_flat(voxel_cluster_indices, offsets, levels, count)
+        flat = self._voxel_flat(voxel_representation_indices, offsets, levels, count)
         self._build_counts(flat, offsets, levels, mesh, has_mesh, leaf, count)
-        self._build_representatives(flat, offsets, levels, mesh, has_mesh, leaf, clusters, count)
+        self._build_representatives(flat, offsets, levels, mesh, has_mesh, leaf, representation_rows, count)
         self._roll_up(count)
 
     # ------------------------------------------------------------------ setup
-    def _voxel_flat(self, voxel_cluster_indices, offsets, levels, count):
+    def _voxel_flat(self, voxel_representation_indices, offsets, levels, count):
         # type: (Optional[np.ndarray], np.ndarray, np.ndarray, int) -> np.ndarray
-        if voxel_cluster_indices is None:
-            voxel_cluster_indices = np.zeros(0, dtype=np.uint32)
-        flat = np.asarray(voxel_cluster_indices).astype(np.int64).ravel()
+        if voxel_representation_indices is None:
+            voxel_representation_indices = np.zeros(0, dtype=np.uint32)
+        flat = np.asarray(voxel_representation_indices).astype(np.int64).ravel()
         beyond = np.flatnonzero(offsets + levels > flat.size)
         if beyond.size:
             row = int(beyond[0])
             raise AtreeFormatError(
-                "row %d voxel range [%d, %d) is outside the voxel cluster index"
+                "row %d voxel range [%d, %d) is outside the voxel representation index"
                 " array (%d entries)"
                 % (row, int(offsets[row]), int(offsets[row] + levels[row]), int(flat.size))
             )
         if flat.size and bool((flat < 0).any()):
-            raise AtreeFormatError("voxel cluster index array holds a negative entry")
+            raise AtreeFormatError("voxel representation index array holds a negative entry")
         return flat
 
     def _set_empty(self):
@@ -853,44 +855,44 @@ class HierarchyProjection(object):
         self.interior = np.zeros(0, dtype=bool)
         self.root_rows = empty.copy()
         self.max_depth = -1
-        self.rep_cluster = empty.copy()
+        self.rep_index = empty.copy()
         self.rep_kind = np.zeros(0, dtype=np.uint8)
-        self.clusters_own = zero_i
+        self.reps_own = zero_i
         self.triangles_own = zero_i.copy()
         self.voxels_own = zero_i.copy()
         self.elements_own = zero_i.copy()
-        self.clusters_subtree = zero_i.copy()
+        self.reps_subtree = zero_i.copy()
         self.triangles_subtree = zero_i.copy()
         self.voxels_subtree = zero_i.copy()
         self.elements_subtree = zero_i.copy()
 
-    def _build_cluster_arrays(self, clusters):
+    def _build_representation_arrays(self, representation_rows):
         # type: (np.ndarray) -> None
-        """Per cluster element counts, so a mutable choice costs one gather.
+        """Per representation element counts, so a mutable choice costs one gather.
 
-        ``cluster_elements`` follows the contract 3 rule :meth:`
-        AtreeResource.cluster_summary` documents for ``Geometry.element_material``:
-        one entry per brick for a voxel cluster, one per triangle for a mesh
-        cluster. ``docs/FORMAT.md`` says the unused payload of a cluster is zero,
+        ``representation_elements`` follows the contract 3 rule :meth:`
+        AtreeResource.representation_summary` documents for ``Geometry.element_material``:
+        one entry per brick for a voxel representation, one per triangle for a mesh
+        representation. ``docs/FORMAT.md`` says the unused payload of a representation is zero,
         so the triangle and voxel columns are already honest without a mask.
         """
-        rows = int(clusters.shape[0]) if clusters.ndim == 1 else 0
-        if clusters.ndim == 1 and clusters.dtype.names:
-            flags = clusters["flags"]
-            triangles = clusters["num_tris"].astype(np.int64)
-            voxels = clusters["num_voxels"].astype(np.int64)
-            bricks = clusters["num_bricks"].astype(np.int64)
+        rows = int(representation_rows.shape[0]) if representation_rows.ndim == 1 else 0
+        if representation_rows.ndim == 1 and representation_rows.dtype.names:
+            flags = representation_rows["flags"]
+            triangles = representation_rows["num_tris"].astype(np.int64)
+            voxels = representation_rows["num_voxels"].astype(np.int64)
+            bricks = representation_rows["num_bricks"].astype(np.int64)
         else:
             flags = np.zeros(rows, dtype=np.uint32)
             triangles = np.zeros(rows, dtype=np.int64)
             voxels = np.zeros(rows, dtype=np.int64)
             bricks = np.zeros(rows, dtype=np.int64)
         is_voxel = np.ascontiguousarray((flags & np.uint32(REPRESENTATION_FLAG_VOXEL)) != 0)
-        self.cluster_is_voxel = is_voxel
-        self.cluster_triangles = np.ascontiguousarray(triangles)
-        self.cluster_voxels = np.ascontiguousarray(voxels)
-        self.cluster_bricks = np.ascontiguousarray(bricks)
-        self.cluster_elements = np.ascontiguousarray(np.where(is_voxel, bricks, triangles))
+        self.representation_is_voxel = is_voxel
+        self.representation_triangles = np.ascontiguousarray(triangles)
+        self.representation_voxels = np.ascontiguousarray(voxels)
+        self.representation_bricks = np.ascontiguousarray(bricks)
+        self.representation_elements = np.ascontiguousarray(np.where(is_voxel, bricks, triangles))
 
     # ------------------------------------------------------------- derivation
     def _derive_parent(self, child0, child1, has0, has1, count):
@@ -944,15 +946,15 @@ class HierarchyProjection(object):
         while frontier.size and level <= count:
             left = frontier[child0[frontier] != _INVALID]
             right = frontier[child1[frontier] != _INVALID]
-            parts = []
+            pieces = []
             if left.size:
-                parts.append(child0[left].astype(np.int64))
+                pieces.append(child0[left].astype(np.int64))
             if right.size:
-                parts.append(child1[right].astype(np.int64))
+                pieces.append(child1[right].astype(np.int64))
             level += 1
-            if not parts:
+            if not pieces:
                 break
-            kids = np.concatenate(parts)
+            kids = np.concatenate(pieces)
             fresh = kids[depth[kids] == _INVALID]
             depth[fresh] = level
             frontier = fresh
@@ -1046,39 +1048,39 @@ class HierarchyProjection(object):
 
     def _build_counts(self, flat, offsets, levels, mesh, has_mesh, leaf, count):
         # type: (np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int) -> None
-        """Own clusters, triangles, voxels and elements per row, by range sum.
+        """Own representation_rows, triangles, voxels and elements per row, by range sum.
 
-        ``voxel_cluster_indices`` is one contiguous range per node, so a node's
+        ``voxel_representation_indices`` is one contiguous range per node, so a node's
         voxel totals are a prefix-sum difference: four numpy calls for the whole
         tree, no per node work at all.
         """
-        tris = self.cluster_triangles
-        vox = self.cluster_voxels
-        bricks = self.cluster_bricks
+        tris = self.representation_triangles
+        vox = self.representation_voxels
+        bricks = self.representation_bricks
         if flat.size:
             outside = np.flatnonzero(flat >= tris.size)
             if outside.size:
                 raise AtreeFormatError(
-                    "voxel cluster index array names cluster %d, past the cluster"
+                    "voxel representation index array names representation %d, past the representation"
                     " table of %d rows" % (int(flat[outside[0]]), int(tris.size))
                 )
-        mesh_cluster = np.where(has_mesh, mesh.astype(np.int64), 0)
+        mesh_representation = np.where(has_mesh, mesh.astype(np.int64), 0)
         mesh_tri = np.zeros(count, dtype=np.int64)
         if has_mesh.any():
-            over = np.flatnonzero(mesh_cluster >= tris.size)
+            over = np.flatnonzero(mesh_representation >= tris.size)
             if over.size:
                 raise AtreeFormatError(
-                    "row %d names mesh cluster %d, past the cluster table of %d rows"
+                    "row %d names mesh representation %d, past the representation table of %d rows"
                     % (int(over[0]), int(mesh[over[0]]), int(tris.size))
                 )
-            mesh_tri[has_mesh] = tris[mesh_cluster[has_mesh]]
-        self.clusters_own = levels + has_mesh.astype(np.int64)
+            mesh_tri[has_mesh] = tris[mesh_representation[has_mesh]]
+        self.reps_own = levels + has_mesh.astype(np.int64)
         self.triangles_own = _segment_sum(tris[flat], offsets, levels) + mesh_tri
         self.voxels_own = _segment_sum(vox[flat], offsets, levels)
         self.elements_own = _segment_sum(bricks[flat], offsets, levels) + mesh_tri
-        del mesh_cluster
+        del mesh_representation
 
-    def _build_representatives(self, flat, offsets, levels, mesh, has_mesh, leaf, clusters, count):
+    def _build_representatives(self, flat, offsets, levels, mesh, has_mesh, leaf, representation_rows, count):
         # type: (np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int) -> None
         """The representation each row shows, by the rule in
         :meth:`~atreeviewer.core.resource.AtreeResource.default_representation`.
@@ -1102,23 +1104,23 @@ class HierarchyProjection(object):
         fine = np.full(count, K_INVALID_INDEX, dtype=np.uint32)
         coarse_err = np.full(count, -np.inf, dtype=np.float64)
         fine_err = np.full(count, np.inf, dtype=np.float64)
-        errors = clusters["lod_error"].astype(np.float64) if flat.size else np.zeros(0, dtype=np.float64)
+        errors = representation_rows["lod_error"].astype(np.float64) if flat.size else np.zeros(0, dtype=np.float64)
         max_levels = int(levels.max()) if count else 0
         for step in range(max_levels):
             at = np.flatnonzero(levels > step)
             if at.size == 0:
                 continue
-            cluster = flat[offsets[at] + step]
-            err = errors[cluster]
+            representation_index = flat[offsets[at] + step]
+            err = errors[representation_index]
             higher = err > coarse_err[at]
             if higher.any():
                 picked = at[higher]
-                coarse[picked] = cluster[higher]
+                coarse[picked] = representation_index[higher]
                 coarse_err[picked] = err[higher]
             lower = err < fine_err[at]
             if lower.any():
                 picked = at[lower]
-                fine[picked] = cluster[lower]
+                fine[picked] = representation_index[lower]
                 fine_err[picked] = err[lower]
         has_voxels = levels > 0
         rep = np.full(count, K_INVALID_INDEX, dtype=np.uint32)
@@ -1132,12 +1134,12 @@ class HierarchyProjection(object):
         kind[second] = REP_MESH
         rep[third] = fine[third]
         kind[third] = REP_VOXEL
-        self.rep_cluster = np.ascontiguousarray(rep, dtype=np.uint32)
+        self.rep_index = np.ascontiguousarray(rep, dtype=np.uint32)
         self.rep_kind = np.ascontiguousarray(kind, dtype=np.uint8)
 
     def _roll_up(self, count):
         # type: (int) -> None
-        self.clusters_subtree = self.subtree_rollup(self.clusters_own)
+        self.reps_subtree = self.subtree_rollup(self.reps_own)
         self.triangles_subtree = self.subtree_rollup(self.triangles_own)
         self.voxels_subtree = self.subtree_rollup(self.voxels_own)
         self.elements_subtree = self.subtree_rollup(self.elements_own)

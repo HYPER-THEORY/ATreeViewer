@@ -53,7 +53,7 @@ MAX_MATERIAL_NAME_BLOB = 1 << 24
 NORMAL_BITS_STORED = 8
 
 #: Payload section names, in ``kArrayIndex`` order. The builder still calls the two
-#: representation sections ``voxel_cluster_indices`` and ``clusters``; the viewer
+#: representation sections ``voxel_representation_indices`` and ``representations``; the viewer
 #: vocabulary retired that noun (docs/NAMING.md A01/A02), and a section name here is a
 #: viewer name, not a transcription of the C++ symbol: the payload is located by
 #: position, so the rename moves no byte and both spellings read the same file.
@@ -80,7 +80,7 @@ REPRESENTATION_ARRAY = ARRAY_NAMES[4]
 # AssemblyTreeResources.cpp. The two attribute streams and the material name blob
 # are byte arrays, so their element size is 1 and their real stride is derived
 # from the header flags (see attribute_stride). Format 4 shrank the instance
-# record from 56 to 52 bytes by dropping its part index.
+# record from 56 to 52 bytes by dropping its ``part_index`` column.
 ARRAY_ELEMENT_SIZES = (1, 52, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1)
 
 # Little endian, no implicit padding: the C++ FileHeader has no padding either,
@@ -512,7 +512,7 @@ def read_container(path):
     return header, payload
 
 
-def validate_tree(nodes, indices, representations, instances, decode_infos, rep_byte_base=0):
+def validate_tree(nodes, indices, representation_rows, instances, decode_infos, rep_byte_base=0):
     # type: (np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int) -> None
     """Refuse a node table that is not one pre-order tree, and a bad LOD step.
 
@@ -566,8 +566,8 @@ def validate_tree(nodes, indices, representations, instances, decode_infos, rep_
     offsets = nodes["voxel_index_offset"]
     counts = nodes["voxel_index_count"]
     index_total = int(indices.shape[0])
-    rep_total = int(representations.shape[0])
-    lod_errors = representations["lod_error"]
+    rep_total = int(representation_rows.shape[0])
+    lod_errors = representation_rows["lod_error"]
 
     # -- stage 1 and the continuity half of stage 2, one ascending row walk ----------
     for index in range(node_total):
@@ -673,7 +673,7 @@ def validate_tree(nodes, indices, representations, instances, decode_infos, rep_
     # the smallest node, ties going to the earlier rule exactly as the oracle's per row walk
     # hands them out.
     info_count = int(decode_infos.shape[0])
-    info_rows = np.flatnonzero(representations["decode_info_index"] >= info_count)
+    info_rows = np.flatnonzero(representation_rows["decode_info_index"] >= info_count)
     instance_total = int(instances.shape[0])
     instance_rows = np.flatnonzero(
         (nodes["instance_index"] != marker) & (nodes["instance_index"] >= instance_total)
@@ -685,7 +685,7 @@ def validate_tree(nodes, indices, representations, instances, decode_infos, rep_
         index = int(info_rows[0])
         raise AtreeFormatError(
             "representation %d references decode info %d, past the decode info count %d"
-            % (index, int(representations[index]["decode_info_index"]), info_count)
+            % (index, int(representation_rows[index]["decode_info_index"]), info_count)
         )
     first_instance = int(instance_rows[0]) if instance_rows.size else node_total
     first_mesh = int(mesh_rows[0]) if mesh_rows.size else node_total
@@ -866,7 +866,7 @@ def split_material_names(blob, num_materials):
 
 
 #: ``PackedInstance``: the three transform rows and the largest axis scale. The
-#: part index format 3 stored before them is gone, so a mesh representation is
+#: ``part_index`` format 3 stored before them is gone, so a mesh representation is
 #: reached through its node and no longer through the instance.
 INSTANCE_DTYPE = np.dtype(
     [
@@ -962,7 +962,7 @@ assert ARRAY_ELEMENT_SIZES[5] == MATERIAL_RANGE_DTYPE.itemsize == 12
 assert ARRAY_ELEMENT_SIZES[6] == DECODE_INFO_DTYPE.itemsize == 64
 assert ARRAY_ELEMENT_SIZES[7] == 12
 assert ARRAY_ELEMENT_SIZES[10] == BRICK_DTYPE.itemsize == 20
-# Format 3 stored a part index first; the v4 instance record starts at the matrix.
+# Format 3 stored ``part_index`` first; the v4 instance record starts at the matrix.
 assert tuple(INSTANCE_DTYPE.names) == ("transform", "max_scale")
 # The 12 counts are the last thing in the header and nothing follows them: the
 # 240 byte layout had a trailing pad word, the 168 byte one does not.
