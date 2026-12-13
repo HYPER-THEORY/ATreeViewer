@@ -372,7 +372,7 @@ class FallbackError(Exception):
     the one line ASCII CLI envelope. That guarantee was missing here: a path with a
     non ASCII directory name reached ``err: AtreeIoError: no such file: ...`` intact.
     The subclass names stay ``AtreeFormatError`` and ``AtreeIoError`` because the CLI
-    prints ``type(exc).__name__`` (controller.py:421), and the equivalence tests compare
+    prints ``type(exc).__name__`` (controller.py:867), and the equivalence tests compare
     the reported refusal between the two readers.
     """
 
@@ -982,10 +982,17 @@ class FallbackResource(object):
         """Tree stages 3 and 4: span bounds against the array length, then the LOD step.
 
         Format 4 writes a node's voxel levels fine to coarse, so ``lod_error`` may stay level
-        along a span (the shipped assets hold 416 such ties in the largest tree and none in
-        the smallest) but may never fall: a fall means two rows of one span came from two
+        along a span but may never fall: a fall means two rows of one span came from two
         different orderings, and the stored position is what the LOD number in
-        :meth:`representations` reports, so no reader may recover the rank list afterwards.
+        :meth:`representations` reports, so no reader may recover those LOD indices afterwards.
+
+        The level step is therefore ordinary data, which is why the test below refuses ``<`` and
+        not ``<=``: the four shipped tiers hold 95 equal steps, 94 of tier A's 1181 multi level
+        nodes and 1 of tier B's 787, each one the last step of its span, and none in tier C's
+        618 or tier D's 146 (``docs/CONTRACT.md`` 10.82, measured keys ``ties_coarse_end`` and
+        ``decreasing_spans`` of ``docs/order_impact.md``).  ``py tools/_ladder_scan.py --gate``
+        walks the same spans through both readers: 2361 + 1573 + 1235 + 291 = 5460 shipped nodes,
+        no span that decreases, no ladder the two readers disagree on.
         """
         total = int(nodes.shape[0])
         if total == 0:
@@ -1286,7 +1293,7 @@ class FallbackResource(object):
         out: List[Dict[str, object]] = []
         levels = self.node_voxel_representations(index)
         table = self.representation_rows
-        for rank, representation in enumerate(levels):
+        for lod_index, representation in enumerate(levels):
             representation = int(representation)
             lod = float(table[representation]["lod_error"])
             out.append(
@@ -1296,7 +1303,7 @@ class FallbackResource(object):
                     "kind": "voxel",
                     "lod_error": lod,
                     "is_voxel": True,
-                    "label": "node %d voxel LOD %d (%.4f)" % (index, rank, lod),
+                    "label": "node %d voxel LOD %d (%.4f)" % (index, lod_index, lod),
                 }
             )
         mesh = int(self.nodes[index]["mesh_representation_index"])
