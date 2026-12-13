@@ -14,6 +14,23 @@ Implemented subset of contract section 3: header and array table parsing, node
 walks, representation lists, cluster space rules, instance transforms and
 geometry decode (bricks, octahedral normals, tangents, RGBA8 colors, quantized
 UVs). Only the standard library and numpy are used; no Qt, no wgpu.
+
+Format 4 only. The container layout here is re-derived field by field from
+``ARP/Source/AssemblyTree/Builder/AssemblyTreeResources.cpp`` (``struct FileHeader``
+with its ``static_assert(sizeof(FileHeader) == 168)``, the ``kElementSizes`` table and
+``FormatVersion`` in ``AssemblyTreeDefinitions.h``), and it is deliberately spelled as a
+list of ``(name, offset)`` scalars read with :func:`struct.unpack_from` rather than as a
+numpy record dtype: ``core.container`` reaches the same bytes through ``HEADER_DTYPE``, so
+the two implementations agree only if the layout really is what the builder writes. The
+header tiling is asserted at import (see ``HEADER_TILING``), which is the oracle's side of
+the same ``static_assert``.
+
+Two v4 facts are semantic rather than arithmetical, and both are stated where they are
+used: ``PackedInstance`` no longer carries a ``part_index`` (the record is 52 bytes, the
+transform rows and the max scale), and a node's ``voxel_index_offset`` range is stored
+**fine to coarse**, LOD0 first, where format 3 stored it coarse to fine. The display order
+the viewer contract freezes stays coarse to fine, so :meth:`FallbackResource.representations`
+sorts rather than trusting the stored order, exactly as ``core.model.HierarchyIndex`` does.
 """
 
 from __future__ import annotations
@@ -26,9 +43,17 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 MAGIC = b"ATRE"
-HEADER_SIZE = 240
+HEADER_SIZE = 168
+CONTAINER_VERSION = 2
+#: Format 3 is retired: the builder writes 4 and nothing in this repository reads an
+#: older container (the v3 assets under ``assets/yoshino_cherry_01/2026.6.5`` exist to
+#: prove a reader refuses them, not to be supported). Spelled out as a tuple with the
+#: number in it because the refusal message quotes the accepted set.
+SUPPORTED_FORMAT_VERSIONS = (4,)
 FLAG_COMPRESSED = 1
+FLAG_KNOWN_BITS = FLAG_COMPRESSED
 INVALID_INDEX = 0xFFFFFFFF
+MAX_ARRAYS = 12
 
 #: The header rules ``core.container.Header.validate`` enforces on the fields this
 #: reader used to take on trust, restated with the numbers spelled out for the same
@@ -44,6 +69,8 @@ MAX_MATERIAL_NAME_BLOB = 1 << 24
 #: (ARRAY_NAMES and ARRAY_ELEMENT_SIZES live there too): an oracle that reuses the
 #: production table cannot disagree with it, and the point of this file is to read the
 #: header twice. FallbackParityTest asserts the two tables still say the same thing.
+#: The twelve counts are read in this order and the payload is a concatenation of the
+#: twelve arrays in it, per ``kArrayIndex`` in the builder.
 ARRAY_NAMES = (
     "material_names",
     "instances",
@@ -58,23 +85,133 @@ ARRAY_NAMES = (
     "bricks",
     "voxel_attributes",
 )
-ELEMENT_SIZES = (1, 56, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1)
+#: ``kElementSizes`` in ``AssemblyTreeResources.cpp``: 1, sizeof(PackedInstance) == 52,
+#: sizeof(PackedNode) == 76, 4, sizeof(PackedCluster) == 64, 12, 64, 12, 4, 1,
+#: sizeof(PackedBrick) == 20, 1. Instance 56 -> 52 is the format 4 change: the record
+#: dropped ``part_index``, so a placement is a transform and a scale and nothing else.
+ELEMENT_SIZES = (1, 52, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1)
 
-INSTANCE_DTYPE = np.dtype(
-    [("part_index", "<u4"), ("transform", "<f4", (3, 4)), ("max_scale", "<f4")]
+#: ``(name, struct code, byte offset)`` for each header scalar, in header order. The
+#: two 64 bit fields sit at 16 and 24 and the ``char[64] builder_version`` and the
+#: ``max_cluster_bricks`` u32 that format 3 had at 32 and 116 are gone, which is why
+#: everything from ``num_rays`` on shifted down and the header ended at 168 bytes.
+HEADER_SCALARS = (
+    ("container_version", "<I", 4),
+    ("format_version", "<I", 8),
+    ("flags", "<I", 12),
+    ("payload_size", "<Q", 16),
+    ("voxel_materials_mask", "<Q", 24),
+    ("num_rays", "<I", 32),
+    ("ray_backup", "<f", 36),
+    ("separable", "<I", 40),
+    ("voxel_ndf", "<I", 44),
+    ("voxel_opacity", "<I", 48),
+    ("normal_precision", "<i", 52),
+    ("normal_bits", "<I", 56),
+    ("uv_bits", "<I", 60),
+    ("num_tex_coords", "<I", 64),
+    ("has_tangents", "<I", 68),
+    ("has_vertex_colors", "<I", 72),
+    ("num_materials", "<I", 116),
 )
+#: ``(name, struct code, byte offset, element count)`` for the inline vectors.
+HEADER_VECTORS = (
+    ("mesh_bounds_min", "<3f", 76),
+    ("mesh_bounds_max", "<3f", 88),
+    ("mesh_sphere", "<4f", 100),
+)
+COUNTS_OFFSET = 120
+_COUNT_SIZE = 4
+
+#: Every byte of the header, as ``(name, offset, size)``, including the magic and the
+#: twelve counts. ``struct FileHeader`` has no padding, so these have to tile ``[0,
+#: HEADER_SIZE)`` exactly: a gap or an overlap here means this table and the builder
+#: struct disagree even when every single field offset was copied correctly, which is
+#: the mistake a per field assert cannot catch.
+HEADER_TILING = (
+    ("magic", 0, 4),
+    ("container_version", 4, 4),
+    ("format_version", 8, 4),
+    ("flags", 12, 4),
+    ("payload_size", 16, 8),
+    ("voxel_materials_mask", 24, 8),
+    ("num_rays", 32, 4),
+    ("ray_backup", 36, 4),
+    ("separable", 40, 4),
+    ("voxel_ndf", 44, 4),
+    ("voxel_opacity", 48, 4),
+    ("normal_precision", 52, 4),
+    ("normal_bits", 56, 4),
+    ("uv_bits", 60, 4),
+    ("num_tex_coords", 64, 4),
+    ("has_tangents", 68, 4),
+    ("has_vertex_colors", 72, 4),
+    ("mesh_bounds_min", 76, 12),
+    ("mesh_bounds_max", 88, 12),
+    ("mesh_sphere", 100, 16),
+    ("num_materials", 116, 4),
+    ("counts", 120, 48),
+)
+
+
+def _assert_layout() -> None:
+    cursor = 0
+    for name, offset, size in HEADER_TILING:
+        if offset != cursor:
+            raise AtreeFormatError(
+                "header layout: %s starts at %d, the field before it ends at %d"
+                % (name, offset, cursor)
+            )
+        cursor += size
+    if cursor != HEADER_SIZE:
+        raise AtreeFormatError(
+            "header layout: the fields cover %d bytes, the builder asserts %d"
+            % (cursor, HEADER_SIZE)
+        )
+    for name, code, offset in HEADER_SCALARS:
+        width = struct.calcsize(code)
+        named = [entry for entry in HEADER_TILING if entry[0] == name]
+        if not named or named[0][1] != offset or named[0][2] != width:
+            raise AtreeFormatError(
+                "header layout: %s is read at offset %d width %d, the tiling says %r"
+                % (name, offset, width, named)
+            )
+    for name, code, offset in HEADER_VECTORS:
+        width = struct.calcsize(code)
+        named = [entry for entry in HEADER_TILING if entry[0] == name]
+        if not named or named[0][1] != offset or named[0][2] != width:
+            raise AtreeFormatError(
+                "header layout: %s is read at offset %d width %d, the tiling says %r"
+                % (name, offset, width, named)
+            )
+    if struct.calcsize("<12I") != _COUNT_SIZE * MAX_ARRAYS:
+        raise AtreeFormatError("header layout: the count block is not 12 u32")
+    if HEADER_TILING[-1][1] + HEADER_TILING[-1][2] != COUNTS_OFFSET + _COUNT_SIZE * MAX_ARRAYS:
+        raise AtreeFormatError("header layout: the count block does not end the header")
+
+
+#: Element records of the payload arrays, restated from the builder structs:
+#: ``PackedInstance`` (52: ``transform[3][4]`` then ``maxScale``, no ``part_index``),
+#: ``PackedNode`` (76), ``PackedCluster`` (64), ``PackedMaterialRange`` (12),
+#: ``PackedDecodeInfo`` (64), ``PackedBrick`` (20).
+INSTANCE_DTYPE = np.dtype([("transform", "<f4", (3, 4)), ("max_scale", "<f4")])
 NODE_DTYPE = np.dtype(
     [
         ("bounds_min", "<f4", (3,)),
         ("bounds_max", "<f4", (3,)),
         ("lod_sphere", "<f4", (4,)),
         ("lod_error", "<f4"),
+        # ``parentMinError`` in the builder: the finest error of the parent's
+        # representations, not this node's own parent error. The name is the viewer
+        # contract's and stays until docs/NAMING.md retires it.
         ("parent_lod_error", "<f4"),
         ("mip_level", "<u4"),
         ("child0", "<u4"),
         ("child1", "<u4"),
         ("instance_index", "<u4"),
         ("mesh_cluster_index", "<u4"),
+        # ``voxelIndexOffset``/``voxelIndexCount``: the node's voxel levels in the
+        # shared index array, stored fine to coarse (LOD0 first) in format 4.
         ("voxel_index_offset", "<u4"),
         ("voxel_index_count", "<u4"),
     ]
@@ -108,6 +245,39 @@ DECODE_INFO_DTYPE = np.dtype(
 BRICK_DTYPE = np.dtype(
     [("voxel_mask", "<u4", (2,)), ("position_and_max", "<u4", (2,)), ("vertex_offset", "<u4")]
 )
+
+_RECORD_DTYPES = {
+    "instances": INSTANCE_DTYPE,
+    "nodes": NODE_DTYPE,
+    "clusters": CLUSTER_DTYPE,
+    "material_ranges": MATERIAL_RANGE_DTYPE,
+    "decode_infos": DECODE_INFO_DTYPE,
+    "bricks": BRICK_DTYPE,
+}
+
+
+def _assert_tables() -> None:
+    """The record widths have to be the widths ``ELEMENT_SIZES`` claims."""
+    if len(ARRAY_NAMES) != MAX_ARRAYS or len(ELEMENT_SIZES) != MAX_ARRAYS:
+        raise AtreeFormatError("the array table is not twelve entries long")
+    if len(set(ARRAY_NAMES)) != MAX_ARRAYS:
+        raise AtreeFormatError("the array table names an array twice")
+    for name, width in _RECORD_DTYPES.items():
+        if name not in ARRAY_NAMES:
+            raise AtreeFormatError("unknown array in the record table: %s" % name)
+        if ELEMENT_SIZES[ARRAY_NAMES.index(name)] != width.itemsize:
+            raise AtreeFormatError(
+                "array %s is %d bytes in the size table, its record is %d bytes"
+                % (name, ELEMENT_SIZES[ARRAY_NAMES.index(name)], width.itemsize)
+            )
+    # ``mesh_positions`` is a float3 element (12) held as a flat float32 array.
+    if ELEMENT_SIZES[ARRAY_NAMES.index("mesh_positions")] != 12:
+        raise AtreeFormatError("mesh positions are not three floats per entry")
+    for index, name in enumerate(ARRAY_NAMES):
+        if name in ("material_names", "mesh_attributes", "voxel_attributes"):
+            if ELEMENT_SIZES[index] != 1:
+                raise AtreeFormatError("byte array %s is not one byte per element" % name)
+
 
 _REV8 = np.zeros(256, dtype=np.uint64)
 for _i in range(256):
@@ -178,6 +348,20 @@ def unpack_brick(word0: int, word1: int, low: int, high: int) -> Dict[str, objec
     }
 
 
+def positions_bounds(positions: np.ndarray) -> np.ndarray:
+    """(2, 3) float32 min/max of a point cloud, zeros for an empty cloud.
+
+    ``core.model.positions_bounds`` is what the production geometry carries, and the oracle
+    has to state the same rule with its own code: an empty cluster whose bounds came back as
+    NaN would be reported as a box the file never described, and a min over an empty axis is
+    exactly that.
+    """
+    points = np.asarray(positions, dtype=np.float32)
+    if points.size == 0:
+        return np.zeros((2, 3), dtype=np.float32)
+    return np.stack([points.min(axis=0), points.max(axis=0)]).astype(np.float32)
+
+
 class FallbackError(Exception):
     """Base for this module's errors, mirroring ``atreeviewer.core.errors.AtreeError``.
 
@@ -202,6 +386,16 @@ class AtreeFormatError(FallbackError):
 
 class AtreeIoError(FallbackError):
     """Raised for missing files and missing optional dependencies."""
+
+
+#: Import time checks, after the error classes they raise. These are this module's own
+#: copy of the builder's ``static_assert`` pair: the header tiling and the record widths
+#: are re-derived here, so a layout that only ``core.container`` describes correctly stops
+#: being invisible. A failure raises out of the import rather than out of a load, because
+#: an oracle that cannot state its own layout cannot check anybody else's.
+_assert_layout()
+_assert_tables()
+del _assert_layout, _assert_tables
 
 
 # -- text decoding ------------------------------------------------------------
@@ -257,10 +451,13 @@ def _decode_cstring(blob: bytes) -> str:
     """Mirror of ``atreeviewer/core/container.py::_decode_cstring`` for header fields.
 
     Production cuts a fixed width header field at the first NUL and passes the rest
-    through :func:`_single_line_ascii`, which drops every byte outside printable ASCII,
-    so ``builder_version`` can never put a newline or a U+FFFD into the one line CLI
-    envelope. The field is normalized rather than refused: an unusable value reads back
-    as the empty string, which is what the summary says for an unset field either way.
+    through :func:`_single_line_ascii`, which drops every byte outside printable ASCII, so
+    a header string can never put a newline or a U+FFFD into the one line CLI envelope.
+    The field is normalized rather than refused: an unusable value reads back as the empty
+    string, which is what the summary says for an unset field either way. Format 4 deleted
+    the only field that used it (``builder_version``), so nothing in this module calls it
+    any more; it stays because ``FallbackTextDecodingTest`` in ``tests/test_core_format.py``
+    pins the two readers to one normalization, and it goes when that pin does.
     """
     end = blob.find(b"\x00")
     if end >= 0:
@@ -411,42 +608,62 @@ class FallbackResource(object):
 
     def _parse(self, blob: bytes) -> None:
         if len(blob) < HEADER_SIZE:
-            raise AtreeFormatError("file is shorter than the 240 byte header")
+            raise AtreeFormatError(
+                "file is too short to hold a %d byte ATRE header (%d bytes)"
+                % (HEADER_SIZE, len(blob))
+            )
         header = blob[:HEADER_SIZE]
         if header[0:4] != MAGIC:
-            raise AtreeFormatError("not an Assembly Tree file (magic mismatch)")
-        container_version, format_version, flags = struct.unpack_from("<III", header, 4)
-        if container_version != 2:
-            raise AtreeFormatError("unsupported container version %d, only 2 is readable" % container_version)
-        if format_version != 3:
-            raise AtreeFormatError("unsupported format version %d, only 3 is readable" % format_version)
-        self.container_version = int(container_version)
-        self.format_version = int(format_version)
-        self.flags = int(flags)
-        # ``core.container`` refuses a container whose undefined bits are set, and this
-        # reader used to treat any bit pattern with bit 0 clear as "uncompressed". A flag
-        # this file has no meaning for is a format this file has not read, so guessing that
-        # the rest of the bytes are the layout it knows would put an unread container's
-        # numbers on the screen instead of naming the bits.
-        if self.flags & ~FLAG_COMPRESSED:
             raise AtreeFormatError(
-                "unknown container flag bits 0x%x set, only 0x%x is defined"
-                % (self.flags & ~FLAG_COMPRESSED, FLAG_COMPRESSED)
+                "not an Assembly Tree file: magic is %r, expected %r" % (header[0:4], MAGIC)
             )
-        payload_size, voxel_mask = struct.unpack_from("<QQ", header, 16)
-        self.payload_size = int(payload_size)
-        self.voxel_materials_mask = int(voxel_mask)
-        self.builder_version = _decode_cstring(header[32:96])
-        self.num_rays = struct.unpack_from("<I", header, 96)[0]
+        for name, code, offset in HEADER_SCALARS:
+            setattr(self, name, struct.unpack_from(code, header, offset)[0])
+        self.container_version = int(self.container_version)
+        self.format_version = int(self.format_version)
+        self.flags = int(self.flags)
+        self.payload_size = int(self.payload_size)
+        self.voxel_materials_mask = int(self.voxel_materials_mask)
+        self.num_rays = int(self.num_rays)
+        self.ray_backup = float(self.ray_backup)
+        self.separable = int(self.separable)
         # The builder's distribution switch. The core reader has always parsed it and
         # the voxel normal rules are the first thing to ask what it says: a cluster
         # whose asset left it clear stores coverage in the colour A lane, not the
         # anisotropy, and a reader that assumed the distribution would veto a plane
         # the geometry earned on the strength of a byte that means something else.
-        self.voxel_ndf = int(struct.unpack_from("<I", header, 108)[0]) != 0
-        self.normal_bits = int(struct.unpack_from("<I", header, 124)[0])
-        self.uv_bits = int(struct.unpack_from("<I", header, 128)[0])
-        self.num_tex_coords = int(struct.unpack_from("<I", header, 132)[0])
+        self.voxel_ndf = int(self.voxel_ndf)
+        self.voxel_opacity = int(self.voxel_opacity)
+        self.normal_precision = int(self.normal_precision)
+        self.normal_bits = int(self.normal_bits)
+        self.uv_bits = int(self.uv_bits)
+        self.num_tex_coords = int(self.num_tex_coords)
+        self.num_materials = int(self.num_materials)
+        # The gate the whole v4 migration rests on. Format 3 files still exist on disk
+        # (assets/yoshino_cherry_01/2026.6.5), and reading one with these offsets would
+        # answer with numbers off the wrong bytes rather than an error, so the version is
+        # refused by name before a single payload field is interpreted. The message quotes
+        # both numbers the way ``core.container.Header.validate`` does.
+        if self.container_version != CONTAINER_VERSION:
+            raise AtreeFormatError(
+                "container version %d is not supported, expected %d"
+                % (self.container_version, CONTAINER_VERSION)
+            )
+        if self.format_version not in SUPPORTED_FORMAT_VERSIONS:
+            raise AtreeFormatError(
+                "format version %d is not supported, expected one of %s"
+                % (self.format_version, list(SUPPORTED_FORMAT_VERSIONS))
+            )
+        # ``core.container`` refuses a container whose undefined bits are set, and this
+        # reader used to treat any bit pattern with bit 0 clear as "uncompressed". A flag
+        # this file has no meaning for is a format this file has not read, so guessing that
+        # the rest of the bytes are the layout it knows would put an unread container's
+        # numbers on the screen instead of naming the bits.
+        if self.flags & ~FLAG_KNOWN_BITS:
+            raise AtreeFormatError(
+                "unknown container flag bits 0x%x set, only 0x%x is defined"
+                % (self.flags & ~FLAG_KNOWN_BITS, FLAG_COMPRESSED)
+            )
         # All three field rules run together, before any byte of the payload is read, so
         # the refusal names the header rather than the first decode that tripped over it.
         # Same reasons ``core.container.Header.validate`` gives: the octahedral pair is two
@@ -468,13 +685,17 @@ class FallbackResource(object):
             raise AtreeFormatError(
                 "num_tex_coords %d out of range 0..%d" % (self.num_tex_coords, MAX_TEX_COORDS)
             )
-        self.has_tangents = struct.unpack_from("<I", header, 136)[0] != 0
-        self.has_vertex_colors = struct.unpack_from("<I", header, 140)[0] != 0
-        self.bounds_min = np.array(struct.unpack_from("<3f", header, 144), dtype=np.float32)
-        self.bounds_max = np.array(struct.unpack_from("<3f", header, 156), dtype=np.float32)
-        self.lod_sphere = np.array(struct.unpack_from("<4f", header, 168), dtype=np.float32)
-        self.num_materials = int(struct.unpack_from("<I", header, 184)[0])
-        counts = [int(c) for c in struct.unpack_from("<12I", header, 188)]
+        self.has_tangents = int(self.has_tangents) != 0
+        self.has_vertex_colors = int(self.has_vertex_colors) != 0
+        for name, code, offset in HEADER_VECTORS:
+            setattr(self, name, np.array(struct.unpack_from(code, header, offset), dtype=np.float32))
+        # ``core.container`` calls these mesh_bounds_min / mesh_bounds_max / mesh_sphere and
+        # the resource exposes them as bounds_min / bounds_max / lod_sphere; the oracle keeps
+        # the resource names, which is what the CLI and the parity test read.
+        self.bounds_min = self.mesh_bounds_min
+        self.bounds_max = self.mesh_bounds_max
+        self.lod_sphere = self.mesh_sphere
+        counts = [int(c) for c in struct.unpack_from("<12I", header, COUNTS_OFFSET)]
         self.counts = dict(zip(ARRAY_NAMES, counts))
         # Both material limits are the core reader's, for the core reader's reasons: a
         # name count the byte blob cannot hold walks off the end of it into the next array,
@@ -487,14 +708,33 @@ class FallbackResource(object):
         if counts[0] > MAX_MATERIAL_NAME_BLOB:
             raise AtreeFormatError("material name blob is implausibly large")
         expected = sum(c * e for c, e in zip(counts, ELEMENT_SIZES))
+        # The unit and the two header offsets, because the disagreement is between two
+        # fields the file states and a reader that prints bare integers cannot say which
+        # one lied (contract 9.5 asks the wording to name bytes).
         if expected != self.payload_size:
-            raise AtreeFormatError("array table needs %d bytes, header says %d" % (expected, self.payload_size))
+            raise AtreeFormatError(
+                "payload_size %d bytes at header offset %d does not match the array table "
+                "at offset %d, which needs %d bytes"
+                % (self.payload_size, 16, COUNTS_OFFSET, expected)
+            )
         raw = blob[HEADER_SIZE:]
-        if flags & FLAG_COMPRESSED:
+        if self.flags & FLAG_COMPRESSED:
             lz4 = _load_lz4()
-            raw = lz4.decompress(raw)
+            try:
+                raw = lz4.decompress(raw)
+            except Exception as exc:
+                # ``core.container.decompress_payload`` turns the frame error into a format
+                # error naming the source; letting it escape as an lz4 exception would make
+                # the two readers report different classes for the same corrupt file.
+                raise AtreeFormatError(
+                    "lz4 payload decode failed for %s: %s"
+                    % (getattr(self, "path", None) or "stream", _single_line_ascii(exc))
+                ) from None
         if len(raw) < self.payload_size:
-            raise AtreeFormatError("payload is %d bytes, header promises %d" % (len(raw), self.payload_size))
+            raise AtreeFormatError(
+                "payload holds %d bytes, header promises %d bytes"
+                % (len(raw), self.payload_size)
+            )
         self._payload = raw[: self.payload_size]
         views: Dict[str, Tuple[int, int]] = {}
         cursor = 0
@@ -502,7 +742,29 @@ class FallbackResource(object):
             views[name] = (cursor, count)
             cursor += count * size
         self._views = views
+        # 168 byte header, the counts, and no tail pad: format 3's last u32 is gone, so a
+        # reader that still skipped it would start the payload four bytes late.
         self.material_names = self._read_material_names(raw, views["material_names"][0], counts[0], self.num_materials)
+        self._check_hierarchy()
+
+    @property
+    def compressed(self) -> bool:
+        return (self.flags & FLAG_COMPRESSED) != 0
+
+    @property
+    def mesh_attribute_stride(self) -> int:
+        """Bytes per mesh vertex: normal, optional tangent, optional color, UVs."""
+        return (
+            4
+            + (4 if self.has_tangents else 0)
+            + (4 if self.has_vertex_colors else 0)
+            + 4 * self.num_tex_coords
+        )
+
+    @property
+    def voxel_attribute_stride(self) -> int:
+        """Bytes per voxel: normal, optional tangent, always a color, UVs."""
+        return 4 + (4 if self.has_tangents else 0) + 4 + 4 * self.num_tex_coords
 
     def _slice(self, name: str) -> np.ndarray:
         offset, count = self._views[name]
@@ -510,13 +772,22 @@ class FallbackResource(object):
 
     @staticmethod
     def _read_material_names(payload: bytes, offset: int, size: int, count: int) -> List[str]:
+        """The NUL terminated names of the material blob, padded to a multiple of 4.
+
+        ``core.container.split_material_names`` is the production twin. The name count cannot
+        disagree with the header here the way ``AtreeResource.load`` checks, because this loop
+        runs exactly ``count`` times; what it can do is run out of blob, which is the refusal
+        that carries the index -- the parity tests compare the two readers' strings.
+        """
         blob = payload[offset : offset + size]
         names: List[str] = []
         position = 0
         for index in range(count):
             end = blob.find(b"\x00", position)
             if end < 0:
-                raise AtreeFormatError("material table is truncated")
+                raise AtreeFormatError(
+                    "material table is truncated: name %d has no NUL terminator" % index
+                )
             names.append(_material_name(blob[position:end], index))
             position = end + 1
         return names
@@ -571,6 +842,100 @@ class FallbackResource(object):
     def voxel_attributes(self) -> np.ndarray:
         return self._array("voxel_attributes", np.dtype("u1"))
 
+    def _check_hierarchy(self) -> None:
+        """Refuse the structural contradictions and build the owner tables.
+
+        The production equivalent is ``core.resource.AtreeResource.__init__`` running
+        ``_check_decode_infos`` and then ``core.model.HierarchyIndex``, both of which work on
+        the whole table with numpy. This oracle walks the rows in Python instead, so a
+        disagreement about what the tables are *supposed* to satisfy shows up as two
+        different verdicts on the same bytes rather than as the same vectorized expression
+        copied twice. Every refusal is the one production makes for the same shape, under the
+        same message, because ``tests/test_core_format.py`` compares the two readers' reported
+        refusals against each other:
+
+        - a cluster naming a decode info row that does not exist;
+        - a node naming an instance or a mesh cluster past its table;
+        - a node whose voxel span runs off the index array, or names a cluster past the
+          cluster table;
+        - a cluster claimed by both a leaf and an internal node, which has two transforms;
+        - a cluster no node references, refused where its space is asked for rather than
+          guessed, because the transform rule is the only thing the answer feeds.
+        """
+        clusters = self.clusters
+        rows = int(self.decode_infos.shape[0])
+        for index in range(int(clusters.shape[0])):
+            info = int(clusters[index]["decode_info_index"])
+            if info >= rows:
+                raise AtreeFormatError(
+                    "cluster %d references decode info %d, past the decode info count %d"
+                    % (index, info, rows)
+                )
+        nodes = self.nodes
+        total_nodes = int(nodes.shape[0])
+        total_clusters = int(clusters.shape[0])
+        total_instances = int(self.instances.shape[0])
+        table = self.voxel_cluster_indices
+        size = int(table.shape[0])
+        space: Dict[int, str] = {}
+        owner_instance: Dict[int, int] = {}
+        owner_node: Dict[int, int] = {}
+
+        def claim(cluster: int, value: str, node: int) -> None:
+            seen = space.get(cluster)
+            if seen is None:
+                space[cluster] = value
+                owner_node[cluster] = node
+                return
+            if seen != value:
+                raise AtreeFormatError(
+                    "cluster %d is claimed by both a leaf and an internal node, "
+                    "so its space is ambiguous" % cluster
+                )
+
+        # Ascending node order with first writer winning is how production keeps the
+        # lowest numbered owner of a mesh cluster shared by several instances: it walks
+        # the leaf rows in reverse and overwrites, which lands on the same row.
+        for index in range(total_nodes):
+            row = nodes[index]
+            mesh = int(row["mesh_cluster_index"])
+            instance = int(row["instance_index"])
+            if instance != INVALID_INDEX and not 0 <= instance < total_instances:
+                raise AtreeFormatError(
+                    "node %d references instance %d, past the instance count %d"
+                    % (index, instance, total_instances)
+                )
+            if mesh != INVALID_INDEX:
+                if not 0 <= mesh < total_clusters:
+                    raise AtreeFormatError(
+                        "node %d references mesh cluster %d, past the cluster count %d"
+                        % (index, mesh, total_clusters)
+                    )
+                if mesh not in space:
+                    owner_instance[mesh] = instance if instance != INVALID_INDEX else -1
+                claim(mesh, "part", index)
+            start = int(row["voxel_index_offset"])
+            count = int(row["voxel_index_count"])
+            if count <= 0:
+                continue
+            if start < 0 or start + count > size:
+                raise AtreeFormatError(
+                    "node %d voxel range [%d, %d) is outside the voxel cluster index "
+                    "array (%d entries)" % (index, start, start + count, size)
+                )
+            value = "part" if int(row["child0"]) == INVALID_INDEX else "assembly"
+            for entry in range(count):
+                cluster = int(table[start + entry])
+                if cluster >= total_clusters:
+                    raise AtreeFormatError(
+                        "node %d references voxel cluster %d, past the cluster count %d"
+                        % (index, cluster, total_clusters)
+                    )
+                claim(cluster, value, index)
+        self._cluster_space_map = space
+        self._cluster_owner_instance = owner_instance
+        self._cluster_owner_node = owner_node
+
     # -- hierarchy ------------------------------------------------------------
 
     def node_count(self) -> int:
@@ -579,12 +944,38 @@ class FallbackResource(object):
     def cluster_count(self) -> int:
         return int(self.clusters.shape[0])
 
+    def instance_count(self) -> int:
+        return int(self.instances.shape[0])
+
+    def _check_node(self, node: int) -> int:
+        index = int(node)
+        if index < 0 or index >= self.node_count():
+            raise AtreeFormatError(
+                "node index %d out of range 0..%d" % (index, self.node_count() - 1)
+            )
+        return index
+
+    def _check_cluster(self, cluster: int) -> int:
+        """A cluster row number, refused in both directions.
+
+        A structured array reads a negative index off the far end of the table, which hands
+        the caller another cluster's record instead of an error.
+        """
+        index = int(cluster)
+        if index < 0 or index >= self.cluster_count():
+            raise AtreeFormatError(
+                "cluster index %d out of range 0..%d" % (index, self.cluster_count() - 1)
+            )
+        return index
+
     def is_leaf(self, node: int) -> bool:
-        row = self.nodes[int(node)]
-        return int(row["child0"]) == INVALID_INDEX and int(row["child1"]) == INVALID_INDEX
+        # ``core.model.HierarchyIndex.leaf_mask`` is ``child0 == INVALID``, not the pair:
+        # a node with one child clears child1 and keeps child0, and reading the pair as the
+        # test made this oracle call a single child node a leaf, which is a different tree.
+        return int(self.nodes[self._check_node(node)]["child0"]) == INVALID_INDEX
 
     def node_children(self, node: int) -> List[int]:
-        row = self.nodes[int(node)]
+        row = self.nodes[self._check_node(node)]
         out = []
         for field in ("child0", "child1"):
             value = int(row[field])
@@ -593,14 +984,34 @@ class FallbackResource(object):
         return out
 
     def node_instance(self, node: int) -> Optional[int]:
-        value = int(self.nodes[int(node)]["instance_index"])
+        value = int(self.nodes[self._check_node(node)]["instance_index"])
+        return None if value == INVALID_INDEX else value
+
+    def node_mesh_cluster(self, node: int) -> Optional[int]:
+        value = int(self.nodes[self._check_node(node)]["mesh_cluster_index"])
         return None if value == INVALID_INDEX else value
 
     def node_voxel_clusters(self, node: int) -> List[int]:
-        row = self.nodes[int(node)]
+        """The node's voxel levels in **stored** order, which format 4 writes fine to coarse.
+
+        Not the display order: :meth:`representations` turns this span into the contract's
+        coarse to fine rank list. The span itself is refused rather than clipped, the same
+        way ``_check_hierarchy`` refuses it across the whole table, because a shortened
+        level list reads as an asset that had fewer levels (10.71).
+        """
+        index = self._check_node(node)
+        row = self.nodes[index]
         start = int(row["voxel_index_offset"])
         count = int(row["voxel_index_count"])
+        if count <= 0:
+            return []
         table = self.voxel_cluster_indices
+        size = int(table.shape[0])
+        if start < 0 or start + count > size:
+            raise AtreeFormatError(
+                "node %d voxel range [%d, %d) is outside the voxel cluster index "
+                "array (%d entries)" % (index, start, start + count, size)
+            )
         return [int(v) for v in table[start : start + count]]
 
     def node_transform(self, node: int) -> np.ndarray:
@@ -613,89 +1024,168 @@ class FallbackResource(object):
         out[3, :] = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
         return out
 
-    def part_of_mesh_cluster(self, cluster: int) -> Optional[int]:
-        cluster = int(cluster)
-        for row in self.nodes:
-            if int(row["mesh_cluster_index"]) == cluster and int(row["instance_index"]) != INVALID_INDEX:
-                return int(self.instances[int(row["instance_index"])]["part_index"])
-        return None
-
     def instance_of_cluster(self, cluster: int) -> Optional[int]:
-        cluster = int(cluster)
-        for index, row in enumerate(self.nodes):
-            if int(row["mesh_cluster_index"]) == cluster and int(row["instance_index"]) != INVALID_INDEX:
-                return int(row["instance_index"])
-            if cluster in self.node_voxel_clusters(index):
-                instance = int(row["instance_index"])
-                return None if instance == INVALID_INDEX else instance
-        return None
+        """The instance of the leaf that owns ``cluster`` as its mesh, else ``None``.
 
-    def _cluster_owner(self) -> Dict[int, str]:
-        if getattr(self, "_cluster_owner_cache", None) is not None:
-            return self._cluster_owner_cache  # type: ignore[return-value]
-        owner: Dict[int, str] = {}
-        for index in range(self.node_count()):
-            space = "part" if self.is_leaf(index) else "assembly"
-            mesh = int(self.nodes[index]["mesh_cluster_index"])
-            if mesh != INVALID_INDEX:
-                owner[mesh] = "part"
-            for cluster in self.node_voxel_clusters(index):
-                owner[cluster] = space
-        self._cluster_owner_cache = owner
-        return owner
+        Format 4 removed ``part_index`` from ``PackedInstance``, so an owning placement is the
+        only ownership the container still states: a voxel level belongs to its node's space,
+        not to a part, and the production answer is ``mesh_owner_instance``, which is set for
+        mesh clusters alone. Matching that is the point; the old scan that also answered for a
+        leaf's voxel clusters was a second, different rule.
+        """
+        index = self._check_cluster(cluster)
+        owner = int(self._cluster_owner_instance.get(index, -1))
+        return None if owner < 0 else owner
+
+    def owner_node_of_cluster(self, cluster: int) -> Optional[int]:
+        """The lowest numbered node that references ``cluster``, or ``None``.
+
+        Production's ``cluster_owner_nodes``, which ``cluster_summary`` reports as
+        ``owner_node``. A cluster no node references has no owner and is refused by
+        :meth:`cluster_space` long before this is asked about it.
+        """
+        index = self._check_cluster(cluster)
+        return self._cluster_owner_node.get(index)
 
     def cluster_space(self, cluster: int) -> str:
-        return self._cluster_owner().get(int(cluster), "part")
+        index = self._check_cluster(cluster)
+        value = self._cluster_space_map.get(index)
+        if value is None:
+            raise AtreeFormatError(
+                "cluster %d is not referenced by any node, so its space is unknown" % index
+            )
+        return value
 
     def is_voxel_cluster(self, cluster: int) -> bool:
-        return (int(self.clusters[int(cluster)]["flags"]) & 1) != 0
+        return (int(self.clusters[self._check_cluster(cluster)]["flags"]) & 1) != 0
 
     def representations(self, node: int) -> List[Dict[str, object]]:
-        node = int(node)
+        """Coarse to fine voxel levels, then the node's mesh, as the contract orders them.
+
+        The container's stored order is fine to coarse in format 4, so this sorts by
+        descending ``lod_error`` instead of trusting the span, exactly as
+        ``core.model.HierarchyIndex.representations`` does -- the CLI's degraded copy of the
+        default representation rule reads ``reps[0]`` as the coarsest level and ``reps[-1]``
+        as the finest, and it runs against this reader whenever the core one is absent. The
+        sort is stable, so equal errors keep stored order.
+        """
+        index = self._check_node(node)
         out: List[Dict[str, object]] = []
-        clusters = self.node_voxel_clusters(node)
+        clusters = self.node_voxel_clusters(index)
         table = self.clusters
-        for order, cluster in enumerate(clusters):
+        order = sorted(
+            range(len(clusters)),
+            key=lambda position: -float(table[int(clusters[position])]["lod_error"]),
+        )
+        for rank, position in enumerate(order):
+            cluster = int(clusters[position])
             lod = float(table[cluster]["lod_error"])
             out.append(
                 {
-                    "node": node,
-                    "cluster": int(cluster),
+                    "node": index,
+                    "cluster": cluster,
                     "kind": "voxel",
                     "lod_error": lod,
-                    "label": "node %d voxel LOD %d (%.4f)" % (node, order, lod),
+                    "is_voxel": True,
+                    "label": "node %d voxel LOD %d (%.4f)" % (index, rank, lod),
                 }
             )
-        mesh = int(self.nodes[node]["mesh_cluster_index"])
-        if mesh != INVALID_INDEX:
+        mesh = int(self.nodes[index]["mesh_cluster_index"])
+        if mesh != INVALID_INDEX and 0 <= mesh < self.cluster_count():
             out.append(
                 {
-                    "node": node,
+                    "node": index,
                     "cluster": mesh,
                     "kind": "mesh",
                     "lod_error": 0.0,
-                    "label": "node %d mesh cluster %d" % (node, mesh),
+                    "is_voxel": False,
+                    "label": "node %d mesh (%d tris)" % (index, int(table[mesh]["num_tris"])),
                 }
+            )
+        return out
+
+    def _element_count(self, cluster: int, row: np.void) -> int:
+        """How many elements ``cluster`` owns a material range for: triangles or bricks."""
+        if self.is_voxel_cluster(cluster):
+            return int(row["num_bricks"])
+        return int(row["num_tris"])
+
+    def _material_ranges_of(self, cluster: int, row: np.void) -> np.ndarray:
+        """The cluster's own slice of the range table, refused before it is read.
+
+        ``core.resource.AtreeResource._material_ranges_of`` refuses it because numpy clips an
+        over running slice, so the tiling check below would report a cluster that "does not
+        cover its elements" when the range table is what actually lies. The oracle keeps the
+        same refusal for the same reason, and the same message because the parity tests
+        compare the two readers' reported refusals against each other.
+        """
+        table = self.material_ranges
+        first = int(row["first_material_range"])
+        count = int(row["num_material_ranges"])
+        stored = int(table.shape[0])
+        if first < 0 or first + count > stored:
+            raise AtreeFormatError(
+                "cluster %d material ranges [%d, %d) exceed the %d stored ranges"
+                % (cluster, first, first + count, stored)
+            )
+        return table[first : first + count]
+
+    def _expand_material_ranges(self, ranges: np.ndarray, element_count: int) -> np.ndarray:
+        """One uint32 material id per element, from ranges that have to tile the count exactly.
+
+        The independent restatement of ``core.decode.element_material_from_ranges``. The
+        element numbering is cluster local: ``first_element`` counts from this cluster's first
+        triangle or brick, which is why a shared range table can only be read through
+        :meth:`_material_ranges_of`. A cluster with no ranges at all is the builder's way of
+        saying "one material, unstated", so it yields zeros rather than a refusal; a cluster
+        that states ranges has to state all of them.
+        """
+        total = max(int(element_count), 0)
+        out = np.zeros(total, dtype=np.uint32)
+        if total == 0 or ranges.shape[0] == 0:
+            return out
+        cursor = 0
+        for entry in ranges:
+            first = int(entry["first_element"])
+            count = int(entry["num_elements"])
+            material = int(entry["material_index"])
+            # The id is checked against the name table before the range is checked against the
+            # element count: a run naming material 9 of 3 has no name and no parameters, and
+            # the contradiction is with the table the file just read.
+            if material < 0 or material >= self.num_materials:
+                raise AtreeFormatError(
+                    "material range at element %d names material %d, the material table "
+                    "has %d entries" % (first, material, self.num_materials)
+                )
+            if count < 0 or first < 0 or first + count > total:
+                raise AtreeFormatError(
+                    "material range [%d, %d) does not fit %d elements"
+                    % (first, first + count, total)
+                )
+            if first != cursor:
+                raise AtreeFormatError(
+                    "material ranges are not contiguous: expected offset %d, got %d"
+                    % (cursor, first)
+                )
+            out[first : first + count] = np.uint32(material)
+            cursor = first + count
+        if cursor != total:
+            raise AtreeFormatError(
+                "material ranges cover %d of %d elements" % (cursor, total)
             )
         return out
 
     def material_ids_of_cluster(self, cluster: int) -> np.ndarray:
-        row = self.clusters[int(cluster)]
-        start = int(row["first_material_range"])
-        count = int(row["num_material_ranges"])
-        ranges = self.material_ranges
-        per_element = int(row["num_tris"]) if not self.is_voxel_cluster(cluster) else int(row["num_bricks"])
-        out = np.zeros(max(per_element, 0), dtype=np.uint32)
-        for entry in ranges[start : start + count]:
-            first = int(entry["first_element"])
-            size = int(entry["num_elements"])
-            out[first : first + size] = np.uint32(entry["material_index"])
-        return out
+        index = self._check_cluster(cluster)
+        row = self.clusters[index]
+        return self._expand_material_ranges(
+            self._material_ranges_of(index, row), self._element_count(index, row)
+        )
 
     # -- decoding -------------------------------------------------------------
 
     def geometry(self, cluster: int) -> FallbackGeometry:
-        cluster = int(cluster)
+        cluster = self._check_cluster(cluster)
         cache = getattr(self, "_geometry_cache", None)
         if cache is None:
             cache = {}
@@ -756,6 +1246,22 @@ class FallbackResource(object):
     def _decode_mesh(self, cluster: int, row: np.void) -> FallbackGeometry:
         count = int(row["num_verts"])
         start = int(row["position_offset"])
+        tri_count = int(row["num_tris"])
+        index_start = int(row["index_offset"])
+        attr_start = int(row["attribute_offset"])
+        # The record width is the header's answer, not something this cluster may claim beside
+        # it, so it is checked first: reading a record at a width the flags never declared puts
+        # every later field on the wrong bytes, and the range checks below would then be
+        # measuring a slice that means nothing. The old code wrote ``or`` here, which turned a
+        # stored zero into the header's own number and made the disagreement invisible.
+        # ``core.resource._decode_mesh_cluster`` checks the stride first for the same reason.
+        stride = int(row["attribute_stride"])
+        want = self.mesh_attribute_stride
+        if stride != want:
+            raise AtreeFormatError(
+                "cluster %d declares a mesh attribute stride of %d, the header flags make it %d"
+                % (cluster, stride, want)
+            )
         # Every range is checked against the array it indexes before it is sliced, which is
         # what ``core.resource`` does for the same three fields. numpy clips an over running
         # slice instead of raising, so a cluster claiming more than the file holds used to
@@ -766,95 +1272,62 @@ class FallbackResource(object):
                 "cluster %d positions [%d, %d) exceed the mesh position array"
                 % (cluster, start, start + count)
             )
-        positions = self.mesh_positions[start : start + count].astype(np.float32)
-        tri_count = int(row["num_tris"])
-        index_start = int(row["index_offset"])
         if index_start + tri_count * 3 > self.mesh_indices.size:
             raise AtreeFormatError(
                 "cluster %d indices [%d, %d) exceed the mesh index array"
                 % (cluster, index_start, index_start + tri_count * 3)
             )
+        positions = self.mesh_positions[start : start + count].astype(np.float32)
         indices = self.mesh_indices[index_start : index_start + tri_count * 3].astype(np.uint32)
-        # ``or`` would let a cluster that stores a zero stride read at the width the header
-        # flags imply. That is the repair the core reader refuses: a record this file cannot
-        # hold, read at a width the file never declared (contract 10.71).
-        stride = int(row["attribute_stride"])
-        want = 4 + (4 if self.has_tangents else 0) + (4 if self.has_vertex_colors else 0) + 4 * self.num_tex_coords
-        if stride != want:
-            raise AtreeFormatError(
-                "cluster %d declares a mesh attribute stride of %d, the header flags make it %d"
-                % (cluster, stride, want)
-            )
-        attr_start = int(row["attribute_offset"])
+        stream = self.mesh_attributes
         if count:
-            if attr_start < 0 or attr_start + stride * count > self.mesh_attributes.nbytes:
+            if attr_start < 0 or attr_start + stride * count > stream.nbytes:
                 raise AtreeFormatError(
                     "attribute range [%d, %d) is outside the %d byte stream"
-                    % (attr_start, attr_start + stride * count, self.mesh_attributes.nbytes)
+                    % (attr_start, attr_start + stride * count, stream.nbytes)
                 )
-            records = self.mesh_attributes[attr_start : attr_start + stride * count].reshape(count, stride)
+            records = stream[attr_start : attr_start + stride * count].reshape(count, stride)
         else:
             records = np.zeros((0, stride), dtype=np.uint8)
         attrs = self._decode_attributes(records, self.decode_infos[int(row["decode_info_index"])])
-        if count:
-            bounds = np.stack([positions.min(axis=0), positions.max(axis=0)]).astype(np.float32)
-        else:
-            bounds = np.zeros((2, 3), dtype=np.float32)
         return FallbackGeometry(
             cluster=cluster,
             kind="mesh",
             space=self.cluster_space(cluster),
-            lod_error=0.0,
+            # The stored field, which the builder writes as 0 for a mesh. Hardcoding it here
+            # would make this reader disagree with the array both readers expose as
+            # ``clusters``, and a non zero mesh lod_error is a contradiction worth seeing.
+            lod_error=float(row["lod_error"]),
             positions=positions,
             indices=indices,
-            element_material=self._per_triangle_material(tri_count, row),
+            element_material=self._per_triangle_material(cluster, row),
             voxel_size=0.0,
-            bounds=bounds,
-            **attrs,
+            bounds=positions_bounds(positions),
+            **attrs
         )
 
-    def _per_triangle_material(self, tri_count: int, row: np.void) -> np.ndarray:
-        out = np.zeros(tri_count, dtype=np.uint32)
-        ranges = self.material_ranges[int(row["first_material_range"]) : int(row["first_material_range"]) + int(row["num_material_ranges"])]
-        for entry in ranges:
-            first = int(entry["first_element"])
-            out[first : first + int(entry["num_elements"])] = np.uint32(entry["material_index"])
-        return out
+    def _per_triangle_material(self, cluster: int, row: np.void) -> np.ndarray:
+        """Material id per triangle, tiling ``num_tris`` exactly.
+
+        The old copy wrote the ranges into a zero array with no coverage check, so a cluster
+        whose range table stopped early answered with material 0 for the rest of its triangles
+        -- a plausible looking render of a contradiction. Both readers refuse it now.
+        """
+        return self._expand_material_ranges(self._material_ranges_of(cluster, row), int(row["num_tris"]))
 
     def _decode_voxels(self, cluster: int, row: np.void) -> FallbackGeometry:
         brick_start = int(row["brick_offset"])
         brick_count = int(row["num_bricks"])
-        # The same three refusals ``core.resource._decode_voxel_cluster`` makes before it
-        # touches a brick: a range running past the array, a mask total disagreeing with the
-        # cluster's own voxel count, and an edge length that is not a length. Clipping the
-        # slice instead would decode a cluster with fewer bricks than it claims, and the
-        # attribute stream would still be read at the claimed count.
+        # The same refusals ``core.resource._decode_voxel_cluster`` makes before it trusts a
+        # brick: a range running past the array and a mask total disagreeing with the cluster's
+        # own voxel count. Clipping the slice instead would decode a cluster with fewer bricks
+        # than it claims, and the attribute stream would still be read at the claimed count.
         if brick_start + brick_count > self.bricks.shape[0]:
             raise AtreeFormatError(
                 "cluster %d bricks [%d, %d) exceed the brick array"
                 % (cluster, brick_start, brick_start + brick_count)
             )
         bricks = self.bricks[brick_start : brick_start + brick_count]
-        lod = float(row["lod_error"])
-        # ``lod_error`` is the voxel edge: it scales the centers below and the box the
-        # renderer expands from them, so a cluster that does not carry a positive one has no
-        # volume. The core reader refuses it; reading it as zero boxes would be the second
-        # implementation quietly agreeing instead of disagreeing.
-        if not lod > 0.0:
-            raise AtreeFormatError(
-                "voxel cluster %d has lod_error %g, which is not a positive voxel edge"
-                % (cluster, lod)
-            )
-        if bricks.shape[0] == 0:
-            return FallbackGeometry(
-                cluster=cluster,
-                kind="voxel",
-                space=self.cluster_space(cluster),
-                lod_error=lod,
-                voxel_size=lod,
-                voxel_ndf=1 if self.voxel_ndf else 0,
-                bounds=np.zeros((2, 3), dtype=np.float32),
-            )
         mask = (bitreverse32(bricks["voxel_mask"][:, 0]) << np.uint64(32)) | bitreverse32(
             bricks["voxel_mask"][:, 1]
         )
@@ -876,6 +1349,10 @@ class FallbackResource(object):
                 "cluster %d brick %d holds no voxel, which the strictly increasing "
                 "vertex_offset rule forbids" % (cluster, at)
             )
+        # A cluster with no bricks is still read through the stride and base checks below rather
+        # than returned early, because the production reader runs them too and a cluster that
+        # states a zero brick count inside a record layout it cannot hold is a corrupt file, not
+        # an empty look.
         starts = np.concatenate([[0], np.cumsum(counts)])[:-1].astype(np.int64)
         brick_order = np.repeat(np.arange(brick_count, dtype=np.int64), counts)
         # Voxel records follow ascending mask bit order inside each brick, so the
@@ -901,14 +1378,15 @@ class FallbackResource(object):
         )
         block_max = np.stack([(low & 3) + 1, ((low >> 2) & 3) + 1, ((low >> 4) & 3) + 1], axis=1)
         offsets = np.stack([bits & 3, (bits >> 2) & 3, (bits >> 4) & 3], axis=1)
-        positions = (origin[brick_order].astype(np.float32) + offsets.astype(np.float32) + np.float32(0.5)) * np.float32(lod)
+        # The voxel centers are scaled last, once the edge below is known to be a length, so a
+        # cluster that stores zero never gets a box the reader invented (contract 10.71).
         # The record width is the header's answer, not something this cluster may claim
         # beside it: reading a record at a width the flags never declared lands every field
         # on the wrong bytes and still decodes into plausible vectors (contract 10.71). The
         # old code wrote ``or`` here, which turned a stored zero into the header's own number
         # and made the disagreement invisible.
         stride = int(row["voxel_attribute_stride"])
-        want = 4 + (4 if self.has_tangents else 0) + 4 + 4 * self.num_tex_coords
+        want = self.voxel_attribute_stride
         if stride != want:
             raise AtreeFormatError(
                 "cluster %d declares a voxel attribute stride of %d, the header flags make "
@@ -928,7 +1406,7 @@ class FallbackResource(object):
         # reads from the end of the array, so a cluster whose stream ran off one end answered
         # with the attributes of a cluster at the other. Now the disagreement is what it is --
         # a file whose two tables do not describe each other -- and it is refused by name.
-        first = int(bricks["vertex_offset"][0])
+        first = int(bricks["vertex_offset"][0]) if brick_count else 0
         if first != base:
             raise AtreeFormatError(
                 "cluster %d starts at voxel %d but its attribute stream starts at %d"
@@ -945,6 +1423,22 @@ class FallbackResource(object):
                     % (cluster, at + 1, int(gaps[at]), at, int(counts[at]))
                 )
         inner = np.arange(total, dtype=np.int64) - starts[brick_order]
+        lod = float(row["lod_error"])
+        # ``lod_error`` is the voxel edge: it scales the centers below and the box the renderer
+        # expands from them, and it is the only pitch the container stores, so ``voxel_size`` is
+        # a copy of this number rather than a measurement (FORMAT.md 4). A zero or negative
+        # value collapses the cluster onto one point, which is a decode error rather than an
+        # empty look. It is checked here, after the brick chain, because that is where the
+        # production reader checks it, and the parity tests compare which refusal a doubly
+        # corrupt cluster reports.
+        if not lod > 0.0:
+            raise AtreeFormatError(
+                "voxel cluster %d has lod_error %g, which is not a positive voxel edge"
+                % (cluster, lod)
+            )
+        positions = (
+            origin[brick_order].astype(np.float32) + offsets.astype(np.float32) + np.float32(0.5)
+        ) * np.float32(lod)
         # Global record indices, straight off the stored ``vertex_offset``, so the gather below
         # indexes the whole stream the way the file lays it out rather than trusting the base
         # this function just derived from the cluster's own offset field.
@@ -966,8 +1460,8 @@ class FallbackResource(object):
                 )
         gathered = all_attributes[(record * stride)[:, None] + np.arange(stride)[None, :]]
         attrs = self._decode_attributes(gathered, self.decode_infos[int(row["decode_info_index"])])
-        per_brick = self._per_brick_material(brick_count, row)
-        bounds = np.stack([positions.min(axis=0), positions.max(axis=0)]).astype(np.float32) if total else np.zeros((2, 3), dtype=np.float32)
+        per_brick = self._per_brick_material(cluster, row)
+        bounds = positions_bounds(positions)
         return FallbackGeometry(
             cluster=cluster,
             kind="voxel",
@@ -995,15 +1489,17 @@ class FallbackResource(object):
             **attrs,
         )
 
-    def _per_brick_material(self, brick_count: int, row: np.void) -> np.ndarray:
-        out = np.zeros(brick_count, dtype=np.uint32)
-        ranges = self.material_ranges[
-            int(row["first_material_range"]) : int(row["first_material_range"]) + int(row["num_material_ranges"])
-        ]
-        for entry in ranges:
-            first = int(entry["first_element"])
-            out[first : first + int(entry["num_elements"])] = np.uint32(entry["material_index"])
-        return out
+    def _per_brick_material(self, cluster: int, row: np.void) -> np.ndarray:
+        """Material id per brick, tiling ``num_bricks`` exactly.
+
+        The element of a voxel representation is the brick, not the voxel, which is what
+        ``core.decode.element_material_from_ranges`` is handed as ``num_bricks``; the old copy
+        zero filled whatever the ranges did not reach, so a short range table looked like a
+        cluster that had one more material than the file named.
+        """
+        return self._expand_material_ranges(
+            self._material_ranges_of(cluster, row), int(row["num_bricks"])
+        )
 
     # -- reporting ------------------------------------------------------------
 
@@ -1018,16 +1514,19 @@ class FallbackResource(object):
             int(sum(int(v) for v in clusters["num_tris"][~is_voxel])) if clusters.shape[0] else 0
         )
         instances = self.instances
-        parts = sorted(set(int(p) for p in instances["part_index"])) if instances.shape[0] else []
         leaf_nodes = int(sum(1 for i in range(self.node_count()) if self.is_leaf(i)))
+        # ``builder_version`` and ``parts`` are gone because format 4 deleted both fields: the
+        # header no longer carries a builder version string, and ``PackedInstance`` no longer
+        # carries ``part_index``, so a part id list is no longer something a container states.
+        # The oracle invents neither; ``core.resource.summary`` has to drop them too, and the
+        # parity loops that read them belong to whoever migrates that key.
         return {
             "path": self.path.replace("\\", "/"),
             "backend": "fallback",
             "container_version": self.container_version,
             "format_version": self.format_version,
             "flags": self.flags,
-            "compressed": bool(self.flags & FLAG_COMPRESSED),
-            "builder_version": self.builder_version,
+            "compressed": self.compressed,
             "payload_size": self.payload_size,
             "num_materials": self.num_materials,
             "material_names": list(self.material_names),
@@ -1037,6 +1536,12 @@ class FallbackResource(object):
             "normal_bits": int(self.normal_bits),
             "uv_bits": int(self.uv_bits),
             "voxel_materials_mask": self.voxel_materials_mask,
+            "num_rays": self.num_rays,
+            "ray_backup": self.ray_backup,
+            "separable": self.separable,
+            "voxel_ndf": self.voxel_ndf,
+            "voxel_opacity": self.voxel_opacity,
+            "normal_precision": self.normal_precision,
             "bounds_min": [float(v) for v in self.bounds_min],
             "bounds_max": [float(v) for v in self.bounds_max],
             "lod_sphere": [float(v) for v in self.lod_sphere],
@@ -1048,8 +1553,7 @@ class FallbackResource(object):
             "voxels": voxels,
             "triangles": triangles,
             "bricks": int(self.bricks.shape[0]),
-            "instances": int(self.instances.shape[0]),
-            "parts": parts,
+            "instances": int(instances.shape[0]),
             "leaf_nodes": leaf_nodes,
             "internal_nodes": self.node_count() - leaf_nodes,
         }
