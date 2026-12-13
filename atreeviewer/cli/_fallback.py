@@ -372,7 +372,7 @@ class FallbackError(Exception):
     the one line ASCII CLI envelope. That guarantee was missing here: a path with a
     non ASCII directory name reached ``err: AtreeIoError: no such file: ...`` intact.
     The subclass names stay ``AtreeFormatError`` and ``AtreeIoError`` because the CLI
-    prints ``type(exc).__name__`` (controller.py:421), and the equivalence tests compare
+    prints ``type(exc).__name__`` (controller.py:867), and the equivalence tests compare
     the reported refusal between the two readers.
     """
 
