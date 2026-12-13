@@ -1,8 +1,14 @@
-"""The .atree container: 240 byte ATRE header plus an lz4 or raw payload.
+"""The .atree container: 168 byte ATRE header plus an lz4 or raw payload.
 
 The binary layout is reproduced field for field from the builder sources in
 ``ARP/Source/AssemblyTree/Builder`` (``AssemblyTreeResources.h`` and
 ``AssemblyTreeResources.cpp``). See ``docs/FORMAT.md`` for a prose description.
+
+This is the format 4 layout only. Format 3 is retired by decision rather than
+by decay: the header shrank from 240 to 168 bytes and ``PackedInstance`` lost
+its ``part_index`` field, so a v3 file has no reading under these offsets. The
+version gate in :meth:`ContainerHeader.validate` refuses it before any byte is
+interpreted, and there is no compatibility branch or toggle to remove later.
 
 Everything here stays at the byte level: :func:`read_container` returns the
 parsed header plus the uncompressed payload as a single ``uint8`` numpy array,
@@ -20,9 +26,10 @@ import numpy as np
 from .errors import AtreeFormatError, AtreeIoError, single_line_ascii
 
 MAGIC = b"ATRE"
-HEADER_SIZE = 240
+HEADER_SIZE = 168
 CONTAINER_VERSION = 2
-SUPPORTED_FORMAT_VERSIONS = (3,)
+#: ``FormatVersion`` in AssemblyTreeDefinitions.h. Format 3 has no reader here.
+SUPPORTED_FORMAT_VERSIONS = (4,)
 FLAG_COMPRESSED = 1
 FLAG_KNOWN_BITS = FLAG_COMPRESSED
 #: Bits the fixed attribute record can carry, per FORMAT 5: the octahedral pair is
@@ -52,13 +59,15 @@ ARRAY_NAMES = (
     "voxel_attributes",
 )
 
-# Byte size of one element of each array, in payload order. The two attribute
-# streams and the material name blob are byte arrays, so their element size is 1
-# and their real stride is derived from the header flags (see attribute_stride).
-ARRAY_ELEMENT_SIZES = (1, 56, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1)
+# Byte size of one element of each array, in payload order: ``kElementSizes`` in
+# AssemblyTreeResources.cpp. The two attribute streams and the material name blob
+# are byte arrays, so their element size is 1 and their real stride is derived
+# from the header flags (see attribute_stride). Format 4 shrank the instance
+# record from 56 to 52 bytes by dropping its part index.
+ARRAY_ELEMENT_SIZES = (1, 52, 76, 4, 64, 12, 64, 12, 4, 1, 20, 1)
 
 # Little endian, no implicit padding: the C++ FileHeader has no padding either,
-# and the static_assert in the builder pins it to 240 bytes.
+# and the static_assert in the builder pins it to 168 bytes.
 HEADER_DTYPE = np.dtype(
     [
         ("magic", "S4"),
@@ -67,13 +76,11 @@ HEADER_DTYPE = np.dtype(
         ("flags", "<u4"),
         ("payload_size", "<u8"),
         ("voxel_materials_mask", "<u8"),
-        ("builder_version", "S64"),
         ("num_rays", "<u4"),
         ("ray_backup", "<f4"),
         ("separable", "<u4"),
         ("voxel_ndf", "<u4"),
         ("opacity", "<u4"),
-        ("max_cluster_bricks", "<u4"),
         ("normal_precision", "<i4"),
         ("normal_bits", "<u4"),
         ("uv_bits", "<u4"),
@@ -85,10 +92,9 @@ HEADER_DTYPE = np.dtype(
         ("mesh_sphere", "<f4", (4,)),
         ("num_materials", "<u4"),
         ("counts", "<u4", (MAX_ARRAYS,)),
-        ("tail_pad", "<u4"),
     ]
 )
-assert HEADER_DTYPE.itemsize == HEADER_SIZE, "header dtype must stay 240 bytes"
+assert HEADER_DTYPE.itemsize == HEADER_SIZE, "header dtype must stay 168 bytes"
 
 
 def _field_offsets():
@@ -107,29 +113,32 @@ DOCUMENTED_OFFSETS = {
     "flags": 12,
     "payload_size": 16,
     "voxel_materials_mask": 24,
-    "builder_version": 32,
-    "num_rays": 96,
-    "ray_backup": 100,
-    "separable": 104,
-    "voxel_ndf": 108,
-    "opacity": 112,
-    "max_cluster_bricks": 116,
-    "normal_precision": 120,
-    "normal_bits": 124,
-    "uv_bits": 128,
-    "num_tex_coords": 132,
-    "has_tangents": 136,
-    "has_vertex_colors": 140,
-    "mesh_bounds_min": 144,
-    "mesh_bounds_max": 156,
-    "mesh_sphere": 168,
-    "num_materials": 184,
-    "counts": 188,
-    "tail_pad": 236,
+    "num_rays": 32,
+    "ray_backup": 36,
+    "separable": 40,
+    "voxel_ndf": 44,
+    "opacity": 48,
+    "normal_precision": 52,
+    "normal_bits": 56,
+    "uv_bits": 60,
+    "num_tex_coords": 64,
+    "has_tangents": 68,
+    "has_vertex_colors": 72,
+    "mesh_bounds_min": 76,
+    "mesh_bounds_max": 88,
+    "mesh_sphere": 100,
+    "num_materials": 116,
+    "counts": 120,
 }
 for _name, _offset in DOCUMENTED_OFFSETS.items():
     assert HEADER_FIELD_OFFSETS[_name] == _offset, "header offset drift: " + _name
 del _name, _offset
+
+# Every dtype field is pinned above and nothing else is allowed: a field that
+# survived the layout change without an offset entry would drift unnoticed.
+assert set(DOCUMENTED_OFFSETS) == set(HEADER_DTYPE.names), (
+    "header field set drifted from the documented offsets"
+)
 
 
 class ArraySpan(object):
@@ -182,13 +191,11 @@ class ContainerHeader(object):
         "flags",
         "payload_size",
         "voxel_materials_mask",
-        "builder_version",
         "num_rays",
         "ray_backup",
         "separable",
         "voxel_ndf",
         "opacity",
-        "max_cluster_bricks",
         "normal_precision",
         "normal_bits",
         "uv_bits",
@@ -218,13 +225,11 @@ class ContainerHeader(object):
         self.flags = int(rec["flags"])
         self.payload_size = int(rec["payload_size"])
         self.voxel_materials_mask = int(rec["voxel_materials_mask"])
-        self.builder_version = _decode_cstring(bytes(rec["builder_version"]))
         self.num_rays = int(rec["num_rays"])
         self.ray_backup = float(rec["ray_backup"])
         self.separable = int(rec["separable"])
         self.voxel_ndf = int(rec["voxel_ndf"])
         self.opacity = int(rec["opacity"])
-        self.max_cluster_bricks = int(rec["max_cluster_bricks"])
         self.normal_precision = int(rec["normal_precision"])
         self.normal_bits = int(rec["normal_bits"])
         self.uv_bits = int(rec["uv_bits"])
@@ -288,9 +293,16 @@ class ContainerHeader(object):
                 % (self.container_version, CONTAINER_VERSION)
             )
         if self.format_version not in SUPPORTED_FORMAT_VERSIONS:
+            # Both numbers are spelled out: the one the file actually carries and
+            # the one this build reads. Format 3 is retired rather than pending, so
+            # a reader that only sees "not supported" cannot tell a stale asset from
+            # a truncated or corrupted header.
             raise AtreeFormatError(
-                "format version %d is not supported, expected one of %s"
-                % (self.format_version, list(SUPPORTED_FORMAT_VERSIONS))
+                "format version %d is not supported, this build reads format %s"
+                % (
+                    self.format_version,
+                    "/".join(str(v) for v in SUPPORTED_FORMAT_VERSIONS),
+                )
             )
         if self.num_tex_coords > 4:
             raise AtreeFormatError(
@@ -362,13 +374,11 @@ class ContainerHeader(object):
             "compressed": self.compressed,
             "payload_size": self.payload_size,
             "voxel_materials_mask": self.voxel_materials_mask,
-            "builder_version": self.builder_version,
             "num_rays": self.num_rays,
             "ray_backup": self.ray_backup,
             "separable": self.separable,
             "voxel_ndf": self.voxel_ndf,
             "opacity": self.opacity,
-            "max_cluster_bricks": self.max_cluster_bricks,
             "normal_precision": self.normal_precision,
             "normal_bits": self.normal_bits,
             "uv_bits": self.uv_bits,
@@ -392,14 +402,6 @@ class ContainerHeader(object):
             self.payload_size,
             " lz4" if self.compressed else "",
         )
-
-
-def _decode_cstring(blob):
-    # type: (bytes) -> str
-    end = blob.find(b"\x00")
-    if end >= 0:
-        blob = blob[:end]
-    return single_line_ascii(blob.decode("utf-8", "replace")) or ""
 
 
 def parse_header(raw):
@@ -607,9 +609,11 @@ def split_material_names(blob, num_materials):
     return names
 
 
+#: ``PackedInstance``: the three transform rows and the largest axis scale. The
+#: part index format 3 stored before them is gone, so a mesh representation is
+#: reached through its node and no longer through the instance.
 INSTANCE_DTYPE = np.dtype(
     [
-        ("part_index", "<u4"),
         ("transform", "<f4", (3, 4)),
         ("max_scale", "<f4"),
     ]
@@ -684,13 +688,18 @@ for _name, _dtype in array_dtypes().items():
 assert set(array_dtypes()) == set(ARRAY_NAMES)
 del _name, _dtype
 
-assert ARRAY_ELEMENT_SIZES[1] == INSTANCE_DTYPE.itemsize == 56
+assert ARRAY_ELEMENT_SIZES[1] == INSTANCE_DTYPE.itemsize == 52
 assert ARRAY_ELEMENT_SIZES[2] == NODE_DTYPE.itemsize == 76
 assert ARRAY_ELEMENT_SIZES[4] == CLUSTER_DTYPE.itemsize == 64
 assert ARRAY_ELEMENT_SIZES[5] == MATERIAL_RANGE_DTYPE.itemsize == 12
 assert ARRAY_ELEMENT_SIZES[6] == DECODE_INFO_DTYPE.itemsize == 64
 assert ARRAY_ELEMENT_SIZES[7] == 12
 assert ARRAY_ELEMENT_SIZES[10] == BRICK_DTYPE.itemsize == 20
+# Format 3 stored a part index first; the v4 instance record starts at the matrix.
+assert tuple(INSTANCE_DTYPE.names) == ("transform", "max_scale")
+# The 12 counts are the last thing in the header and nothing follows them: the
+# 240 byte layout had a trailing pad word, the 168 byte one does not.
+assert HEADER_FIELD_OFFSETS["counts"] + 4 * MAX_ARRAYS == HEADER_SIZE
 
 __all__ = [
     "ARRAY_ELEMENT_SIZES",
