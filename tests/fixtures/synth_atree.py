@@ -723,6 +723,12 @@ def chain_evidence(
 
         {"written", "requested", "lod_errors", "lod_numbers", "tie_groups",
          "finest_representation", "coarsest_representation", "monotonic", "direction"}
+
+    A tie group is ``{"lod_error", "positions", "representations", "lod_numbers",
+    "winner_representation", "winner_lod_number", "winner_by_representation_index",
+    "loser_representations", "requested_positions"}``: the winner is the row at the smallest
+    stored LOD number, and ``winner_by_representation_index`` is what a reader that ranks a
+    tie by representation index answers instead, so a test can require the two to differ.
     """
     entries = [int(v) for v in written]
     wanted = [int(v) for v in requested]
@@ -745,6 +751,10 @@ def chain_evidence(
                     # coarsest question, which is the whole content of the tie rule.
                     "winner_representation": entries[run[0]],
                     "winner_lod_number": run[0],
+                    # The rival answer, recorded so a test can demand that the two differ
+                    # rather than assume it: a reader that ranks a tie by representation
+                    # index answers this row, and on a swapped span it is the other row.
+                    "winner_by_representation_index": min(entries[p] for p in run),
                     "loser_representations": [entries[p] for p in run[1:]],
                     "requested_positions": {c: wanted.index(c) for c in entries[run[0] : run[-1] + 1]},
                 }
@@ -830,6 +840,9 @@ def chain_facts(entries, error_of, is_voxel_of):
                     "kinds": [kinds[p] for p in run],
                     "winner_representation": wanted[run[0]],
                     "winner_lod_number": run[0],
+                    # the rival answer of the byte side too, so a fault probe can demand
+                    # that the ruling and an index ranking are different rows
+                    "winner_by_representation_index": min(wanted[p] for p in run),
                     "loser_representations": [wanted[p] for p in run[1:]],
                 }
             )
