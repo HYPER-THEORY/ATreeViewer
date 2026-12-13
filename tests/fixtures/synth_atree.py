@@ -939,8 +939,9 @@ FAULT_EXPECTATIONS = {
     # and core.model.space_name is where that answer comes from, on request rather than
     # at load. The asset is therefore loadable, which a test has to expect.
     "unreferenced_representation": "refuse",
-    # one voxel row claimed by a leaf and by an internal node: two transforms, so the
-    # space is ambiguous and core.model refuses the file (docs/CONTRACT.md 10.86).
+    # one voxel row claimed by a leaf and by an internal node: two transforms, so the space is
+    # ambiguous (docs/CONTRACT.md 10.86). Since stage 6 of container.validate_tree this is
+    # answered on load, which is what the layer column of REFUSAL_TEXTS states.
     "space_claim_conflict": "refuse",
     # a leaf that names no mesh is a shape the format allows (the lane is optional,
     # K_INVALID is its absent marker) and that every selection rule branches on
@@ -1016,13 +1017,19 @@ REFUSAL_TEXTS = {
     "name_blob_too_large": ("container", "material name blob is implausibly large"),
     "mesh_index_out_of_range": ("container", "references mesh representation"),
     "vci_span_past_array": ("container", "is outside the voxel representation index array"),
-    "vci_entry_out_of_range": ("model", "references voxel representation"),
+    # Stage 6 of ``validate_tree`` folds both of these into the container's single node walk:
+    # the span entry bounds and the shared claim used to be answered lazily by
+    # ``core.model.HierarchyIndex`` while it built the owner tables, and they are now answered
+    # on load. The texts are unchanged, which is the point of the merge: a caller that matched
+    # the sentence still matches, and a caller that matched the layer has to be told the lazy
+    # answer no longer gets there first.
+    "vci_entry_out_of_range": ("container", "references voxel representation"),
     # A zero length index array is checked by validate_tree on the way in, so the span
     # message is a container answer even though the array is empty, which is the same
     # text vci_span_past_array uses; the rows differ in the bytes, not the gate.
     "vci_array_empty_but_claimed": ("container", "is outside the voxel representation index array"),
     "unreferenced_representation": ("model", "is not referenced by any node"),
-    "space_claim_conflict": ("model", "so its space is ambiguous"),
+    "space_claim_conflict": ("container", "so its space is ambiguous"),
     "vci_names_mesh_row": ("container", "is not stored fine to coarse"),
     "mesh_index_names_voxel_row": (None, None),
     "mask_bits_above_num_materials": (None, None),
@@ -3735,6 +3742,16 @@ def asset_layout(path: str) -> Dict[str, object]:
     leaves: Dict[Tuple[int, Tuple[int, ...]], Dict[str, object]] = {}
     order = []  # type: List[Tuple[int, Tuple[int, ...]]]
     internal_reached = set()  # type: set
+    # The claim census, kept separate from ``internal_reached`` on purpose. ``container.validate_tree``
+    # stage 6 refuses a row that a leaf and an internal node both reach, because the leaf places it
+    # with its instance transform and the internal node places it in assembly space. The purified set
+    # below subtracts the ladder rows from the internal rows to describe the proxy block, so it cannot
+    # answer that question: it is empty of conflicts by construction. These two hold every claim as
+    # the node table states it, and ``claim_conflicts`` is the stage 6 candidate list.
+    leaf_claims = set()  # type: set
+    internal_claims = set()  # type: set
+    entry_out_of_range = []  # type: List[Tuple[int, int]]
+    marker_entries = []  # type: List[Tuple[int, int]]
     descending = []  # type: List[int]
     empty_spans = []  # type: List[int]
     mesh_in_span = []  # type: List[int]
@@ -3744,6 +3761,13 @@ def asset_layout(path: str) -> Dict[str, object]:
         length = int(row["voxel_index_count"])
         span = [int(v) for v in indices[start : start + length].tolist()]
         leaf = int(row["child0"]) == int(K_INVALID_INDEX)
+        for entry in span:
+            if entry >= rep_total:
+                entry_out_of_range.append((index, entry))
+                if entry == int(K_INVALID_INDEX):
+                    marker_entries.append((index, entry))
+                continue
+            (leaf_claims if leaf else internal_claims).add(entry)
         if not leaf:
             internal_reached.update(span)
             facts = chain_facts(span, error_of, is_voxel_of)
@@ -3755,9 +3779,23 @@ def asset_layout(path: str) -> Dict[str, object]:
                 mesh_in_span.append(index)
             continue
         mesh = int(row[NODE_MESH_FIELD])
+        if 0 <= mesh < rep_total:
+            leaf_claims.add(mesh)
         key = (mesh, tuple(span))
         if key not in leaves:
             facts = chain_facts(span, error_of, is_voxel_of)
+            # docs/CONTRACT.md 10.79: a leaf's reply list is its voxel chain with the mesh row
+            # appended after every level. The appended row carries the mesh error, which a bake
+            # stores as 0.0, so a span that is itself stored fine to coarse still ends on one
+            # fall. This is the list a reader is asked to produce, measured here from the table
+            # rather than from the builder that wrote the file.
+            reply_list = list(span) + ([mesh] if 0 <= mesh < rep_total else [])
+            reply_errors = [error_of(entry) for entry in reply_list]
+            reply_falls = [
+                [p, reply_list[p + 1]]
+                for p, (a, b) in enumerate(zip(reply_errors, reply_errors[1:]))
+                if a is not None and b is not None and b < a
+            ]
             leaves[key] = {
                 "mesh_row": mesh,
                 "span": list(span),
@@ -3772,6 +3810,31 @@ def asset_layout(path: str) -> Dict[str, object]:
                 "finest_by_value": facts["finest_voxel_by_value"],
                 "coarsest_by_value": facts["coarsest_voxel_by_value"],
                 "coarsest_voxel_by_position": facts["coarsest_voxel_by_position"],
+                # docs/CONTRACT.md 10.79: a leaf's reply list is its voxel chain with the mesh
+                # row appended after every level. The mesh row carries no lod_error of the ladder,
+                # so appending it ends the list at 0.0 and the list "falls" there whatever the
+                # span does. This is the reply list a reader is asked to produce, measured here
+                # from the table rather than from the builder that wrote it.
+                "reply_list": reply_list,
+                "reply_list_errors": [None if v is None else float(v) for v in reply_errors],
+                "reply_list_descends_at": [list(v) for v in reply_falls],
+                "reply_list_monotonic": not reply_falls,
+                # ``reply_list_descends_at`` records the position of the entry the sequence drops
+                # *from*, so a list that falls on the appended mesh row reports len(span) - 1.
+                "reply_list_falls_at_mesh_only": (
+                    len(reply_falls) == 1
+                    and bool(span)
+                    and reply_falls[0][0] == len(span) - 1
+                    and 0 <= mesh < rep_total
+                ),
+                # Which end of the index order the mesh row lands on. Sorting the reply list by
+                # row is what the stored span order does, so this is the lane the file shows a
+                # reader that answers in stored order rather than contract order.
+                "reply_list_mesh_last_by_index": (
+                    bool(span)
+                    and 0 <= mesh < rep_total
+                    and mesh > max(span)
+                ),
             }
             order.append(key)
         leaves[key]["leaf_nodes"].append(index)
@@ -3802,12 +3865,62 @@ def asset_layout(path: str) -> Dict[str, object]:
         "internal_nodes": int(len(nodes)) - sum(len(record["leaf_nodes"]) for record in archetypes),
         "internal_first_row": (min(sorted(internal_reached)) if internal_reached else None),
         "internal_rows": sorted(internal_reached),
+        # The stage 6 census, stated as the node table states it: every row a leaf reaches (its
+        # mesh row plus its span) against every row an internal node's span reaches. A bake keeps
+        # these disjoint because the proxy block starts after the ladder block, so an empty
+        # ``claim_conflicts`` is the evidence that the shipped layout gives a row one space, and a
+        # non empty one is a shape the container now refuses on load rather than a lazy model answer.
+        "leaf_claim_rows": sorted(leaf_claims),
+        "internal_claim_rows": sorted(internal_claims),
+        "claim_conflicts": sorted(leaf_claims & internal_claims),
+        "span_entries_out_of_range": entry_out_of_range,
+        "span_marker_entries": marker_entries,
         "ladder_block_range": [ladder_block[0], ladder_block[-1]] if ladder_block else None,
         "ladder_rows_contiguous": bool(ladder_block) and ladder_block == list(
             range(ladder_block[0], ladder_block[0] + len(ladder_block))
         ),
         "tied_archetypes": [i for i, r in enumerate(archetypes) if r["tie_groups"]],
         "tied_nodes": sum(len(r["leaf_nodes"]) for r in archetypes if r["tie_groups"]),
+        # Item 5, counted over leaf nodes that have a span. ``reply_lists`` is how many leaves
+        # have a ladder at all, ``monotonic_reply_lists`` the ones whose reply list (the span
+        # with the mesh row appended, per docs/CONTRACT.md 10.79) reads fine to coarse all the way
+        # through, and ``reply_lists_mesh_tail`` the ones that fall only at that appended mesh row
+        # -- the honest reading of a shipped bake, where the ladder is ordered and the mesh row's
+        # 0.0 error is what breaks the sequence. ``tests/fixtures/synth_assets.write_bake_asset``
+        # publishes the same names for a fixture, so a test can compare the two.
+        "reply_lists": sum(
+            len(r["leaf_nodes"]) for r in archetypes if r["span"]
+        ),
+        "monotonic_reply_lists": sum(
+            len(r["leaf_nodes"]) for r in archetypes if r["span"] and r["reply_list_monotonic"]
+        ),
+        "nonmonotonic_reply_lists": sum(
+            len(r["leaf_nodes"])
+            for r in archetypes
+            if r["span"] and not r["reply_list_monotonic"]
+        ),
+        "reply_lists_mesh_tail": sum(
+            len(r["leaf_nodes"]) for r in archetypes if r["reply_list_falls_at_mesh_only"]
+        ),
+        "reply_lists_mesh_last_by_index": sum(
+            len(r["leaf_nodes"]) for r in archetypes if r["reply_list_mesh_last_by_index"]
+        ),
+        "reply_list_samples": [
+            {
+                "archetype": i,
+                "mesh_row": r["mesh_row"],
+                "span": list(r["span"]),
+                "list": list(r["reply_list"]),
+                "errors": [None if v is None else float(v) for v in r["reply_list_errors"]],
+                "descends_at": [list(v) for v in r["reply_list_descends_at"]],
+                "monotonic": r["reply_list_monotonic"],
+                "mesh_tail": r["reply_list_falls_at_mesh_only"],
+                "mesh_last_by_index": r["reply_list_mesh_last_by_index"],
+                "leaf_nodes": len(r["leaf_nodes"]),
+            }
+            for i, r in enumerate(archetypes)
+            if r["span"]
+        ],
         "voxel_rule_split_nodes": sum(len(r["leaf_nodes"]) for r in archetypes if r["voxel_rule_split"]),
         "descending_spans": descending,
         "empty_spans": empty_spans,

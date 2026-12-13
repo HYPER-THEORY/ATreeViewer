@@ -44,12 +44,53 @@ Each of these asserts on its own manifest before returning it: a tie asset with 
 tie group, a knob that changed no byte, or a node count that does not match the
 requested shape raises in the writer, so nobody can report "the reader accepted a
 corrupt file" from a file that is secretly honest.
+
+Shipped bake layout platform
+----------------------------
+
+The four shipped trees are bakes: one mesh row and one voxel ladder per archetype,
+the archetype rows interleaved from row 0, and the assembly space proxies after the
+whole ladder block. Four calls state that shape:
+
+``write_bake_asset(path, parts, ladders, leaves, tie_end, tie_parts, tie_pairs, ...)``
+    a tree in that layout, with the knobs a bake reader needs: ``tie_parts`` names which
+    archetype carries the duplicated coarse end (one part in the shipped assets),
+    ``tie_pairs`` how many levels share it, ``ladder_errors`` the exact run a part walks,
+    and ``interleave="bake_interleaved"`` the mesh row positions of the real files. The
+    manifest answers with ``bake_case``: the counts, ``mesh_rows``, ``tied_nodes`` and
+    ``tied_parts``, ``tie_groups``, the span and reply list censuses, and
+    ``reply_list_sample`` -- the reply list of one leaf as the reader states it.
+
+``BAKE_EVIDENCE`` / ``bake_evidence_kwargs(tag)``
+    the layout of ``Tree_Yoshino_Cherry_01_{A,B,C,D}.atree`` measured off the shipped
+    bytes, and the kwargs that rebuild that row through ``write_bake_asset`` alone.
+
+``verify_bake_evidence(out_dir, assets_dir, write_replicas)``
+    the same census twice: over the shipped file, and over the replica this writer builds
+    from ``bake_evidence_kwargs``. A published number that the bytes contradict, or a
+    replica that misses the shipped layout, is a problem string; a machine without the
+    assets reports ``missing`` instead of passing.
+
+``SHAPE_VERDICTS`` / ``reader_detail``
+    what the product reader answers for each named shape: ``load`` means
+    ``container.read_container`` accepts the file, ``refuse`` names the layer and a
+    fragment of the sentence, ``lazy`` means the container accepts it and the model or the
+    ladder gate is the first to answer. Two shapes are refused for the reason stage 6 of
+    ``validate_tree`` added: a span entry past the representation count, and a voxel row a
+    leaf and an internal node both claim.
+
+``synth_atree.projection_node_table`` and ``synth_atree.projection_representation_table``
+    the same file as the two tables a reader walks: one row per node with its mesh lane,
+    its stored span, its ``lod_errors`` and its ``tie_groups``, and one row per
+    representation with its kind, its space and the nodes that name it. A test writes an
+    asset and reads these instead of re-deriving the layout.
 """
 
 from __future__ import annotations
 
 import os
 import sys
+import tempfile
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -766,24 +807,334 @@ def write_shape_asset(
 # reached them, so a test of the rules that depend on those shapes could not be written.
 # -----------------------------------------------------------------------------
 
-#: The four shipped assets, as measured for round 3. ``mesh_rows`` is the position of
-#: each part's mesh row in the representation array, ``ladders`` is how many voxel
-#: levels that part has, ``leaves`` is how many leaf nodes draw that part, and the last
-#: three numbers are the counts the container carries. This is the evidence the plan
-#: below is built to reproduce, and the reason the defaults are what they are.
+#: The four shipped assets, measured from their own bytes at 93b3663 by
+#: ``synth_atree.asset_layout``, which is the same census the bake plan reproduces. Part order
+#: here is mesh row order, because that is the order the bake lays the ladder block out in:
+#: ``mesh_rows[i]`` is part i's mesh row, ``ladders[i]`` how many voxel levels that part has,
+#: ``leaves[i]`` how many leaf nodes draw it, and ``runs[i]`` which of ``BAKE_LADDER_RUNS`` its
+#: ``lod_error`` values are. The last four numbers are the counts the container carries, the row
+#: the assembly proxies start at, and the stage 6 census: no shipped bake reaches a representation
+#: off the table, and none has a row a leaf and an internal node both claim.
+#:
+#: Round 3 quoted 1656/1228/345 nodes for B/C/D. Those are not what the files hold: B is 1573,
+#: C is 1235 and D is 291, and the four together are the 5460 nodes the tie census counts over.
+#: The numbers below are the bytes, and ``verify_bake_evidence`` re-measures them.
 BAKE_EVIDENCE = {
     "A": {
         "mesh_rows": [0, 10, 19, 28, 36, 43, 50],
         "ladders": [9, 8, 8, 7, 6, 6, 5],
         "leaves": [94, 97, 167, 63, 260, 249, 251],
+        "runs": [0, 1, 2, 3, 4, 5, 6],
         "nodes": 2361,
         "representations": 1236,
         "voxel_representation_indices": 8888,
+        "instances": 1181,
+        "voxel_rows": 1229,
+        "internal_first_row": 56,
+        "tied_parts": [0],
+        "tied_nodes": 94,
+        "rule_split_nodes": 94,
+        "claim_conflicts": 0,
+        "span_entries_out_of_range": 0,
+        # Item 5, counted over the leaf nodes of this asset. Every leaf reply list is
+        # its span with the mesh row appended after the last level, and that row carries
+        # no lod_error of the ladder, so all of them fall at the appended row and none
+        # of them carries a mesh row indexing past its own span.
+        "reply_lists": 1181,
+        "monotonic_reply_lists": 0,
+        "nonmonotonic_reply_lists": 1181,
+        "reply_lists_mesh_tail": 1181,
+        "reply_lists_mesh_last_by_index": 0,
     },
-    "B": {"nodes": 1656, "representations": 842, "voxel_representation_indices": 5656},
-    "C": {"nodes": 1228, "representations": 637, "voxel_representation_indices": 4039},
-    "D": {"nodes": 345, "representations": 165, "voxel_representation_indices": 920},
+    "B": {
+        "mesh_rows": [0, 10, 19, 28, 36, 43, 50],
+        "ladders": [9, 8, 8, 7, 6, 6, 5],
+        "leaves": [1, 58, 114, 1, 209, 204, 200],
+        "runs": [0, 1, 2, 3, 4, 5, 6],
+        "nodes": 1573,
+        "representations": 842,
+        "voxel_representation_indices": 5656,
+        "instances": 787,
+        "voxel_rows": 835,
+        "internal_first_row": 56,
+        "tied_parts": [0],
+        "tied_nodes": 1,
+        "rule_split_nodes": 1,
+        "claim_conflicts": 0,
+        "span_entries_out_of_range": 0,
+        # Item 5, counted over the leaf nodes of this asset. Every leaf reply list is
+        # its span with the mesh row appended after the last level, and that row carries
+        # no lod_error of the ladder, so all of them fall at the appended row and none
+        # of them carries a mesh row indexing past its own span.
+        "reply_lists": 787,
+        "monotonic_reply_lists": 0,
+        "nonmonotonic_reply_lists": 787,
+        "reply_lists_mesh_tail": 787,
+        "reply_lists_mesh_last_by_index": 0,
+    },
+    "C": {
+        "mesh_rows": [0, 7, 14],
+        "ladders": [6, 6, 5],
+        "leaves": [68, 264, 286],
+        "runs": [4, 5, 6],
+        "nodes": 1235,
+        "representations": 637,
+        "voxel_representation_indices": 4039,
+        "instances": 618,
+        "voxel_rows": 634,
+        "internal_first_row": 20,
+        "tied_parts": [],
+        "tied_nodes": 0,
+        "rule_split_nodes": 0,
+        "claim_conflicts": 0,
+        "span_entries_out_of_range": 0,
+        # Item 5, counted over the leaf nodes of this asset. Every leaf reply list is
+        # its span with the mesh row appended after the last level, and that row carries
+        # no lod_error of the ladder, so all of them fall at the appended row and none
+        # of them carries a mesh row indexing past its own span.
+        "reply_lists": 618,
+        "monotonic_reply_lists": 0,
+        "nonmonotonic_reply_lists": 618,
+        "reply_lists_mesh_tail": 618,
+        "reply_lists_mesh_last_by_index": 0,
+    },
+    "D": {
+        "mesh_rows": [0, 7, 14],
+        "ladders": [6, 6, 5],
+        "leaves": [18, 27, 101],
+        "runs": [4, 5, 6],
+        "nodes": 291,
+        "representations": 165,
+        "voxel_representation_indices": 920,
+        "instances": 146,
+        "voxel_rows": 162,
+        "internal_first_row": 20,
+        "tied_parts": [],
+        "tied_nodes": 0,
+        "rule_split_nodes": 0,
+        "claim_conflicts": 0,
+        "span_entries_out_of_range": 0,
+        # Item 5, counted over the leaf nodes of this asset. Every leaf reply list is
+        # its span with the mesh row appended after the last level, and that row carries
+        # no lod_error of the ladder, so all of them fall at the appended row and none
+        # of them carries a mesh row indexing past its own span.
+        "reply_lists": 146,
+        "monotonic_reply_lists": 0,
+        "nonmonotonic_reply_lists": 146,
+        "reply_lists_mesh_tail": 146,
+        "reply_lists_mesh_last_by_index": 0,
+    },
 }
+
+#: The seven distinct ``lod_error`` runs the four shipped assets share, in the order the mesh
+#: rows of asset A meet them. The values are what the container stores, read back as float32 and
+#: written here in the shortest form that round trips. The bake uses one run per archetype, so an
+#: asset with seven parts states all seven (A, B) and one with three states the last three (C, D).
+#:
+#: Run 0 is the only run that ties: its coarsest value repeats, which is the whole 95 node tie
+#: census of docs/review/v4_truth.md 3 (A has 94 leaves on run 0, B has 1, C and D have no part on
+#: it). A replica built from these numbers therefore reproduces the tie census without any tie
+#: knob, which is the difference between a fixture that forces a shape and one that states it.
+BAKE_LADDER_RUNS = (
+    (0.00179529574, 0.00262849242, 0.00384837599, 0.00563440798, 0.00824933685, 0.0120778559,
+     0.0176831894, 0.0258899592, 0.0258899592),
+    (0.00176637992, 0.00258615706, 0.00378639274, 0.00554365758, 0.00811646972, 0.0118833259,
+     0.019138217, 0.0231572427),
+    (0.00178603292, 0.00261493097, 0.00382852089, 0.00560533814, 0.00820677541, 0.0120155411,
+     0.0175919551, 0.0193511508),
+    (0.00183511199, 0.00268678786, 0.00393372681, 0.00575937051, 0.00843229517, 0.0123457238,
+     0.0149383266),
+    (0.00174054177, 0.00254832744, 0.00373100652, 0.00546256732, 0.00799774565, 0.00967727322),
+    (0.00175713911, 0.00257262774, 0.00376658444, 0.00551465666, 0.00807400979, 0.00888141058),
+    (0.00162716093, 0.00238232641, 0.00348796463, 0.00510672899, 0.00679705665),
+)
+
+
+def bake_evidence_kwargs(tag: str) -> Dict[str, object]:
+    # type: (str) -> Dict[str, object]
+    """The ``write_bake_asset`` call that reproduces a shipped asset's layout, offline.
+
+    A caller gets ``parts``, ``ladders``, ``leaves``, ``internal_levels``, ``interleave`` and the
+    per part ``ladder_errors``, all read out of ``BAKE_EVIDENCE`` and ``BAKE_LADDER_RUNS``. No tie
+    knob appears, because the tie lives in the values: part 0's run repeats its coarsest error, and
+    a bake that writes those values writes that tie on exactly the parts that carry the run.
+    """
+    evidence = BAKE_EVIDENCE[tag]
+    return {
+        "parts": len(evidence["ladders"]),
+        "ladders": list(evidence["ladders"]),
+        "leaves": list(evidence["leaves"]),
+        "internal_levels": 1,
+        "interleave": "bake_interleaved",
+        "ladder_errors": [list(BAKE_LADDER_RUNS[i]) for i in evidence["runs"]],
+    }
+
+
+def _comparable(value):
+    # type: (object) -> list
+    """A list for a field that may be a list, a tuple, an int or ``None``."""
+    if value is None or isinstance(value, (int, float, str)):
+        return [value]
+    return list(value)
+
+
+def _ladder_run_index(values):
+    # type: (Sequence[float]) -> Optional[int]
+    """Which published ``BAKE_LADDER_RUNS`` entry a measured span holds, or ``None``.
+
+    The values are compared as the container stores them, so a decimal in this module that lands
+    on the same float32 as the asset's value counts as the same run.
+    """
+    got = [float(np.float32(v)) for v in values]
+    for index, run in enumerate(BAKE_LADDER_RUNS):
+        if [float(np.float32(v)) for v in run] == got:
+            return index
+    return None
+
+
+def verify_bake_evidence(out_dir=None, assets_dir=None, write_replicas=True):
+    # type: (Optional[str], Optional[str], bool) -> Dict[str, object]
+    """Check ``BAKE_EVIDENCE`` against the bytes, and the replica against the evidence.
+
+    Two halves, and only one needs the shipped assets:
+
+    ``measured``  ``synth_atree.asset_layout`` on each shipped file, compared field by field to
+    the published row above. Absent files are reported as ``missing``, never as a pass, so a
+    machine without the assets still learns which claims went unproven.
+
+    ``replica``  ``write_bake_asset`` on ``bake_evidence_kwargs(tag)`` and the same census over
+    the file it wrote. This is the half that proves the writer can state the bake's shape: the
+    counts, the mesh rows, the row the proxies start at, the parts that tie and the number of
+    nodes that tie all have to come out as the shipped asset reports them, from the published
+    numbers alone.
+
+    Replicas go to ``out_dir/replica`` so they do not join the asset census of the caller's
+    directory. Raises when a published number is wrong; returns the rows so a caller can print them.
+    """
+    try:
+        from tests.fixtures.synth_atree import asset_layout, assets_dir as _assets_dir
+    except ImportError:
+        from synth_atree import asset_layout, assets_dir as _assets_dir  # type: ignore
+
+    base = _assets_dir(assets_dir)
+    fields = (
+        "mesh_rows", "ladders", "leaves", "nodes", "representations",
+        "voxel_representation_indices", "instances", "internal_first_row",
+    )
+    rows: Dict[str, object] = {}
+    problems: List[str] = []
+    out_root = os.path.join(out_dir or tempfile.mkdtemp(prefix="atree_replicas_"), "replica")
+    if write_replicas:
+        os.makedirs(out_root, exist_ok=True)
+    for tag in sorted(BAKE_EVIDENCE):
+        evidence = BAKE_EVIDENCE[tag]
+        path = os.path.join(base, "Tree_Yoshino_Cherry_01_%s.atree" % tag)
+        row: Dict[str, object] = {"evidence": dict(evidence)}
+        if os.path.isfile(path):
+            real = asset_layout(path)
+            measured = {
+                "mesh_rows": real["archetype_mesh_rows"],
+                "ladders": real["ladders"],
+                "leaves": real["leaves"],
+                "nodes": int(real["counts"]["nodes"]),
+                "representations": int(real["counts"]["representations"]),
+                "voxel_representation_indices": int(real["counts"]["voxel_representation_indices"]),
+                "instances": int(real["counts"]["instances"]),
+                "internal_first_row": real["internal_first_row"],
+                "tied_nodes": real["tied_nodes"],
+                "rule_split_nodes": real["voxel_rule_split_nodes"],
+                "claim_conflicts": len(real["claim_conflicts"]),
+                "span_entries_out_of_range": len(real["span_entries_out_of_range"]),
+                # Item 5: the reply list of every leaf, counted the three ways a test can ask.
+                "reply_lists": real["reply_lists"],
+                "monotonic_reply_lists": real["monotonic_reply_lists"],
+                "nonmonotonic_reply_lists": real["nonmonotonic_reply_lists"],
+                "reply_lists_mesh_tail": real["reply_lists_mesh_tail"],
+                "reply_lists_mesh_last_by_index": real["reply_lists_mesh_last_by_index"],
+            }
+            order = sorted(range(len(measured["mesh_rows"])), key=lambda i: measured["mesh_rows"][i])
+            measured["mesh_rows"] = [measured["mesh_rows"][i] for i in order]
+            measured["ladders"] = [measured["ladders"][i] for i in order]
+            measured["leaves"] = [measured["leaves"][i] for i in order]
+            # The run each part uses, named by its index into ``BAKE_LADDER_RUNS``. The comparison
+            # goes through float32 because that is the column the container stores: the published
+            # run is a decimal that lands on the same 32 bit value, and the measured run is that
+            # value read back.
+            measured["runs"] = [
+                _ladder_run_index(real["archetypes"][i]["lod_errors"]) for i in order
+            ]
+            # Which part carries a tie: the archetype index of a tied archetype is its position in
+            # the file's first leaf order, and the part index is where its mesh row sits once the
+            # mesh rows are ascending, which is the order ``ladders``/``leaves``/``runs`` use.
+            measured["tied_parts"] = sorted(
+                measured["mesh_rows"].index(real["archetypes"][index]["mesh_row"])
+                for index in real["tied_archetypes"]
+            )
+            row["measured"] = measured
+            row["path"] = path.replace("\\", "/")
+            for field in fields + (
+                "runs", "tied_nodes", "rule_split_nodes", "claim_conflicts",
+                "span_entries_out_of_range", "reply_lists", "monotonic_reply_lists",
+                "nonmonotonic_reply_lists", "reply_lists_mesh_tail",
+                "reply_lists_mesh_last_by_index",
+            ):
+                if field not in evidence:
+                    continue
+                if _comparable(measured[field]) != _comparable(evidence[field]):
+                    problems.append("%s %s measured %s, published %s" % (tag, field, measured[field], evidence[field]))
+        else:
+            row["measured"] = "missing"
+        if write_replicas:
+            replica = os.path.join(out_root, "replica_%s.atree" % tag)
+            manifest = write_bake_asset(replica, compress=False, **bake_evidence_kwargs(tag))
+            mine = asset_layout(replica)
+            case = manifest["bake_case"]
+            got = {
+                "nodes": int(mine["counts"]["nodes"]),
+                "representations": int(mine["counts"]["representations"]),
+                "voxel_representation_indices": int(mine["counts"]["voxel_representation_indices"]),
+                "instances": int(mine["counts"]["instances"]),
+                "mesh_rows": mine["archetype_mesh_rows"],
+                "internal_first_row": mine["internal_first_row"],
+                "tied_nodes": mine["tied_nodes"],
+                "tied_parts": case["tied_parts"],
+                "rule_split_nodes": mine["voxel_rule_split_nodes"],
+                "claim_conflicts": len(mine["claim_conflicts"]),
+                "span_entries_out_of_range": len(mine["span_entries_out_of_range"]),
+                "reply_lists": mine["reply_lists"],
+                "monotonic_reply_lists": mine["monotonic_reply_lists"],
+                "nonmonotonic_reply_lists": mine["nonmonotonic_reply_lists"],
+                "reply_lists_mesh_tail": mine["reply_lists_mesh_tail"],
+                "reply_lists_mesh_last_by_index": mine["reply_lists_mesh_last_by_index"],
+            }
+            order = sorted(range(len(got["mesh_rows"])), key=lambda i: got["mesh_rows"][i])
+            got["mesh_rows"] = [got["mesh_rows"][i] for i in order]
+            want = {
+                "nodes": evidence["nodes"],
+                "representations": evidence["representations"],
+                "voxel_representation_indices": evidence["voxel_representation_indices"],
+                "instances": evidence["instances"],
+                "mesh_rows": evidence["mesh_rows"],
+                "internal_first_row": evidence["internal_first_row"],
+                "tied_nodes": evidence["tied_nodes"],
+                "tied_parts": evidence["tied_parts"],
+                "rule_split_nodes": evidence["rule_split_nodes"],
+                "claim_conflicts": 0,
+                "span_entries_out_of_range": 0,
+                "reply_lists": evidence["reply_lists"],
+                "monotonic_reply_lists": evidence["monotonic_reply_lists"],
+                "nonmonotonic_reply_lists": evidence["nonmonotonic_reply_lists"],
+                "reply_lists_mesh_tail": evidence["reply_lists_mesh_tail"],
+                "reply_lists_mesh_last_by_index": evidence["reply_lists_mesh_last_by_index"],
+            }
+            for key in sorted(want):
+                if got[key] != want[key]:
+                    problems.append("%s replica %s is %s, the shipped asset says %s" % (tag, key, got[key], want[key]))
+            row["replica"] = got
+            row["replica_path"] = replica.replace("\\", "/")
+        rows[tag] = row
+    return {"rows": rows, "problems": problems, "dir": out_root.replace("\\", "/")}
+
 
 #: How many leaves one instance placement owns in the shipped bake: one. The plan keeps
 #: that, which is why a smaller ``scale`` shrinks the tree and not the layout.
@@ -967,6 +1318,7 @@ def write_bake_asset(
     tie_end=None,
     tie_pairs=2,
     tie_lod_order="created",
+    tie_parts=None,
     mesh_row_error=None,
     ladder_errors=None,
     descending_nodes=None,
@@ -976,7 +1328,7 @@ def write_bake_asset(
     faults=None,
     **kw
 ):
-    # type: (str, int, Optional[Sequence[int]], Optional[Sequence[int]], int, str, int, Optional[str], int, str, object, Optional[Sequence[float]], Optional[Sequence[int]], int, int, bool, object, **object) -> Dict[str, object]
+    # type: (str, int, Optional[Sequence[int]], Optional[Sequence[int]], int, str, int, Optional[str], int, str, Optional[Sequence[int]], object, Optional[Sequence[object]], Optional[Sequence[int]], int, int, bool, object, **object) -> Dict[str, object]
     """An asset laid out the way the current bake lays one out.
 
     Beyond ``plan_bake_layout``, three knobs put the ladder questions inside that shape,
@@ -986,11 +1338,23 @@ def write_bake_asset(
     ``tie_end``  ``"coarse"``, ``"fine"`` or ``"both"``: repeats the coarsest, the finest
                  or both ``lod_error`` values at the end of every part ladder, with
                  ``tie_pairs`` how many levels share the value.
+    ``tie_parts``  which part ladders the tie lands on, as indices into ``ladders``. ``None``
+                 is every part; the shipped bakes tie one part only (``synth_atree.asset_layout``
+                 measured A on part 0 and B on part 0, C and D on none), so naming the part is
+                 what makes an isomorphic tie count come out as the real one rather than as the
+                 leaf total. A part index outside the plan is refused, and a part shorter than
+                 the tie is refused too, because a silent no-op is the worst outcome a knob can
+                 have.
     ``tie_lod_order``  ``"created"`` lists a tied pair in creation order, ``"swapped"``
                  in the opposite order. The writer's sort is stable, so the two files
                  differ only in which of the two rows the "smallest LOD number wins" rule
                  picks: the pair is what separates a value ranking from a position
                  ranking on a bake shaped span.
+    ``ladder_errors``  the ``lod_error`` of each level. One flat sequence is the same ladder for
+                 every part (the historical meaning); a sequence of sequences gives each part its
+                 own run, which is how a replica of a measured asset states its nine real values
+                 on part 0 and its five on the short part. Per part entries must match that
+                 part's level count.
     ``mesh_row_error``  the ``lod_error`` written into every mesh row. ``None`` is the
                  format's own answer, 0.0; a number makes the mesh row rankable, which is
                  how a test shows that a span containing a mesh row is refused by the
@@ -1025,6 +1389,28 @@ def write_bake_asset(
             "a tie needs at least two levels sharing a value, got %d; pass tie_end=None for a "
             "strictly increasing ladder" % tie_pairs
         )
+    parts_asked = int(parts)
+    if tie_parts is not None:
+        tie_parts = [int(v) for v in tie_parts]
+        if len(set(tie_parts)) != len(tie_parts):
+            raise ValueError("tie_parts names a part twice: %s" % (tie_parts,))
+        outside = [p for p in tie_parts if not 0 <= p < parts_asked]
+        if outside:
+            raise ValueError(
+                "tie_parts names %s, this bake has parts 0..%d" % (outside, parts_asked - 1)
+            )
+        if tie_end is None:
+            raise ValueError(
+                "tie_parts names parts to tie but tie_end is None, which ties nothing; "
+                "pass tie_end=\"coarse\" or drop tie_parts"
+            )
+        if ladders is not None:
+            too_short = [p for p in tie_parts if int(ladders[p]) < 2]
+            if too_short:
+                raise ValueError(
+                    "tie_parts %s name ladders shorter than two levels, where no tie can live"
+                    % too_short
+                )
 
     def _bake_mesh_spec(part):
         # One cube per part, with both materials used, so a part is distinguishable in the
@@ -1037,11 +1423,35 @@ def write_bake_asset(
         parts=parts, ladders=ladders, leaves=leaves, internal_levels=internal_levels,
         interleave=interleave, scale=scale, shared_levels=shared_levels, orphan_rows=orphan_rows,
     )
-    if ladder_errors is not None and len(list(ladder_errors)) != plan["ladders"][0]:
-        raise ValueError(
-            "ladder_errors holds %d values, the plan has %d levels"
-            % (len(list(ladder_errors)), plan["ladders"][0])
-        )
+    # ``ladder_errors`` is either one run for every part or one run per part, told apart by the
+    # element type, so a caller can state nine real values for the tied part and five for a short
+    # one in the same call.
+    errors_per_part = None
+    if ladder_errors is not None:
+        given = list(ladder_errors)
+        if given and all(isinstance(v, (list, tuple)) for v in given):
+            if len(given) != plan["parts"]:
+                raise ValueError(
+                    "ladder_errors holds %d per part runs, the plan has %d parts"
+                    % (len(given), plan["parts"])
+                )
+            errors_per_part = [[float(v) for v in run] for run in given]
+            wrong = [
+                (part, len(errors_per_part[part]), plan["ladders"][part])
+                for part in range(plan["parts"])
+                if len(errors_per_part[part]) != plan["ladders"][part]
+            ]
+            if wrong:
+                raise ValueError(
+                    "ladder_errors runs must match their part level count, wrong at %s" % wrong
+                )
+        else:
+            if len(given) != plan["ladders"][0]:
+                raise ValueError(
+                    "ladder_errors holds %d values, the plan has %d levels"
+                    % (len(given), plan["ladders"][0])
+                )
+            errors_per_part = [[float(v) for v in given] for _ in range(plan["parts"])]
     # Internal node proxies: one row (or more) per branch node, after every part ladder,
     # which is the second half of the bake layout law. The tree is walked before any row is
     # made, because which node carries a ladder and which carries a proxy is exactly what an
@@ -1108,13 +1518,15 @@ def write_bake_asset(
                 % (part, mesh_rows_made[part], plan["mesh_rows"][part])
             )
         count = plan["ladders"][part]
+        ties_here = tie_end is not None and (tie_parts is None or part in tie_parts)
         pairs = min(tie_pairs, count)
-        if tie_end is not None and pairs < 2:
+        if ties_here and pairs < 2:
             raise RuntimeError("a ladder of %d levels cannot hold a tie of %d" % (count, pairs))
-        if ladder_errors is not None:
-            errors = [float(v) for v in ladder_errors]
+        if errors_per_part is not None:
+            errors = list(errors_per_part[part])
         else:
             errors = [0.125 * (2.0 ** step) for step in range(count)]
+        if ties_here:
             if tie_end == "coarse":
                 errors = errors[: count - pairs] + [errors[-1]] * pairs
             elif tie_end == "fine":
@@ -1137,7 +1549,7 @@ def write_bake_asset(
         # "created" the smallest representation id of the pair is the first row of the
         # run, under "swapped" it is the last, which is what separates a rule that reads
         # the smallest LOD index from a rule that reads the first stored row.
-        if tie_lod_order == "swapped" and tie_end is not None and pairs >= 2:
+        if tie_lod_order == "swapped" and ties_here and pairs >= 2:
             if tie_end == "coarse":
                 rows = rows[: count - pairs] + list(reversed(rows[count - pairs:]))
             else:
@@ -1359,10 +1771,12 @@ def write_bake_asset(
     case = _check_bake_manifest(
         manifest, plan, tie_end=tie_end, tie_lod_order=tie_lod_order,
         mesh_row_error=mesh_row_error, expect_descending=descending_nodes,
+        tie_parts=tie_parts,
     )
-    manifest["name"] = "bake_%s_%dparts%s%s" % (
+    manifest["name"] = "bake_%s_%dparts%s%s%s" % (
         interleave, plan["parts"],
         "_tie_" + tie_end if tie_end else "",
+        ("_part" + "_".join(str(p) for p in tie_parts)) if tie_parts else "",
         "_descended" if descending_nodes else "",
     )
     manifest["bake_case"] = case
@@ -1379,9 +1793,10 @@ def _subtree_height(index, branch_children):
 
 
 def _check_bake_manifest(
-    manifest, plan, tie_end=None, tie_lod_order="created", mesh_row_error=None, expect_descending=None
+    manifest, plan, tie_end=None, tie_lod_order="created", mesh_row_error=None,
+    expect_descending=None, tie_parts=None,
 ):
-    # type: (Dict[str, object], Dict[str, object], Optional[str], str, object, Optional[Sequence[int]]) -> Dict[str, object]
+    # type: (Dict[str, object], Dict[str, object], Optional[str], str, object, Optional[Sequence[int]], Optional[Sequence[int]]) -> Dict[str, object]
     """Assert the file is the layout the plan promised, then publish what it found.
 
     Every claim here is read out of the arrays that went into the file, so a layout change
@@ -1465,11 +1880,63 @@ def _check_bake_manifest(
             "proxies start at %d, which is inside the part ladders ending at %d"
             % (min(proxy_ids), plan["part_rows"] - 1)
         )
+    part_of_mesh = {int(row): i for i, row in enumerate(plan["mesh_rows"])}
+
+    def _tied_parts_of(fact):
+        # type: (Dict) -> Optional[int]
+        row = fact["mesh_row"]
+        return part_of_mesh.get(int(row)) if row is not None else None
+
     tied = [f["node"] for f in facts if f["tied"]]
+    tied_parts = sorted({p for f in facts if f["tied"] for p in [_tied_parts_of(f)] if p is not None})
     nonmono = [f["node"] for f in facts if not f["monotonic"]]
-    reply_nonmono = [f["node"] for f in facts if not f["reply_list_monotonic"]]
+    reply_monotonic = [
+        f["node"] for f in facts if f["leaf"] and f["reply_list_monotonic"]
+    ]
+    reply_nonmono = [
+        f["node"] for f in facts if f["leaf"] and not f["reply_list_monotonic"]
+    ]
+    # Item 5, in the spelling docs/CONTRACT.md 10.79 uses: a leaf's reply list is its voxel
+    # chain with the mesh row appended after every level, so the list runs one entry past the
+    # span. That last entry has the mesh row's error, which the bake stores as 0.0, so a span
+    # that is itself stored fine to coarse still ends on a fall. ``reply_lists_mesh_tail`` is
+    # the count of leaves whose reply list falls *only* there, which is the honest reading of a
+    # shipped asset: the ladder is ordered and the mesh row is what breaks the sequence.
+    # ``reply_lists_mesh_last_by_index`` asks the other question, the one a stored-order reader
+    # answers: how many leaves carry a mesh row that indexes past every row of their own span, so
+    # sorting the reply list by row puts the mesh row last. A fixture that allocates a mesh row
+    # before each part's ladder has it first everywhere, which is why both are censuses here and
+    # not assertions. ``tests/fixtures/synth_atree.asset_layout`` reports the same names for a
+    # shipped asset, so a test can compare a fixture shape against the real one.
+    reply_mesh_tail = [
+        f["node"] for f in facts
+        if f["leaf"] and f["mesh_row"] is not None and f["written"]
+        and [pair[0] for pair in f["reply_list_descends_at"]] == [len(f["written"]) - 1]
+    ]
+    reply_mesh_last_row = [
+        f["node"] for f in facts
+        if f["leaf"] and f["mesh_row"] is not None and f["written"]
+        and int(f["mesh_row"]) > max(int(v) for v in f["written"])
+    ]
     if tie_end is not None and not tied:
         problems.append("tie_end %r wrote no tie group" % tie_end)
+    # Which parts carry a tie is a layout fact, not an intention. The real bake puts a
+    # duplicated coarse-end value on exactly one archetype, so a caller who says
+    # ``tie_parts=[0]`` must see tied spans only under part 0: the count of tied nodes then
+    # equals that part's leaf count, and every other part stays strictly ordered. Without this
+    # check a knob that ties everything and a knob that ties one part look identical in the log.
+    if tie_parts is not None:
+        want = sorted(int(p) for p in tie_parts)
+        if tied_parts != want:
+            problems.append(
+                "tie groups landed on parts %s, the caller asked for %s" % (tied_parts, want)
+            )
+        want_nodes = sum(int(plan["leaves"][p]) for p in want)
+        if len(tied) != want_nodes:
+            problems.append(
+                "%d nodes carry a tie group, the named parts have %d leaves between them"
+                % (len(tied), want_nodes)
+            )
     if set(nonmono) - set(expect_descending or ()):
         problems.append(
             "spans the caller did not ask to descend read out of order: %s" % nonmono[:4]
@@ -1567,12 +2034,26 @@ def _check_bake_manifest(
         "leaf_nodes": len(leaves),
         "internal_nodes": len(internals),
         "tied_nodes": tied,
+        "tie_parts": (sorted(int(p) for p in tie_parts) if tie_parts is not None else None),
+        "tied_parts": tied_parts,
         "tie_groups": groups,
         "tie_end": tie_end,
         "tie_lod_order": tie_lod_order,
         "tie_ids_ascending": sorted({g["ids_ascending"] for g in groups}),
+        # Item 5, in the two spellings a caller can mean. The reply list of a leaf is its span
+        # with the mesh row appended after the last level (docs/CONTRACT.md 10.79), so a leaf
+        # whose span is stored fine to coarse still has one fall, at that appended row. Here
+        # ``reply_lists`` is a count and the other three names are the node lists behind them;
+        # ``tests/fixtures/synth_atree.asset_layout`` and ``BAKE_EVIDENCE`` report the same four
+        # names as counts over a shipped asset, which is how a test compares the two.
         "nonmonotonic_spans": nonmono,
         "nonmonotonic_reply_lists": reply_nonmono,
+        "reply_lists": sum(
+            1 for f in facts if f["leaf"] and f["written"] and f["mesh_row"] is not None
+        ),
+        "monotonic_reply_lists": reply_monotonic,
+        "reply_lists_mesh_tail": reply_mesh_tail,
+        "reply_lists_mesh_last_by_index": reply_mesh_last_row,
         "reply_list_sample": (
             None
             if sample is None
@@ -1583,6 +2064,9 @@ def _check_bake_manifest(
                 "descends_at": sample["reply_list_descends_at"],
                 "span": sample["written"],
                 "mesh_row": sample["mesh_row"],
+                "mesh_row_in_span": sample["mesh_row"] in set(sample["written"])
+                if sample["mesh_row"] is not None
+                else False,
                 "finest_by_value": sample["finest_voxel_by_value"],
                 "coarsest_by_value": sample["coarsest_voxel_by_value"],
                 "ends_agree": sample["ends_agree"],
@@ -1775,9 +2259,12 @@ def write_claim_conflict_asset(path: str, compress: bool = False, **kw):
     """One voxel row claimed by a leaf and by an internal node at the same time.
 
     A leaf places it with the instance transform of its placement and an internal node
-    places it in assembly space, so the row has two transforms and ``core.model`` refuses
-    the file as ambiguous (docs/CONTRACT.md 10.86). The container accepts it: nothing in the
-    twelve arrays says which space a row belongs to, only which nodes reach it.
+    places it in assembly space, so the row has two transforms and the file is ambiguous
+    (docs/CONTRACT.md 10.86). Since wave 3 that answer comes from the container itself:
+    stage 6 of ``validate_tree`` walks the claims in node order and refuses on load, with
+    the same sentence ``core.model`` used to give lazily. Nothing in the twelve arrays says
+    which space a row belongs to, only which nodes reach it, which is why the fixture can
+    still write the file and check its own claim without the product.
 
     ``kw["count"]`` how many rows to put in the double claim (default 1). Each is a row of its
     own, laid after every proxy in builder space ``assembly`` and coarser than every row made
@@ -2087,6 +2574,18 @@ SHAPE_ASSETS = {
         lambda path, compress: write_bake_asset(path, tie_end="fine", compress=compress),
         "a tie at the fine end, which no shipped bake carries",
     ),
+    "bake_tie_part0": (
+        lambda path, compress: write_bake_asset(
+            path, parts=3, ladders=[4, 3, 5], leaves=[6, 7, 8],
+            tie_end="coarse", tie_parts=[0], compress=compress
+        ),
+        "a coarse tie on one part only, which is how a shipped bake states it (A on part 0)",
+    ),
+    "bake_replica_A": (
+        lambda path, compress: write_bake_asset(path, compress=compress, **bake_evidence_kwargs("A")),
+        "asset A's real archetype layout from BAKE_EVIDENCE alone: 7 parts, 56 ladder rows, "
+        "proxies from 56, 94 tied leaves on part 0 and none elsewhere, no shipped file needed",
+    ),
     "bake_descending": (
         lambda path, compress: write_bake_asset(
             path, internal_levels=2, descending_nodes=(1,), compress=compress
@@ -2131,6 +2630,86 @@ SHAPE_ASSETS = {
     ),
 }
 
+#: ``FAULT_EXPECTATIONS`` speaks of the format ("accept", "refuse", "unruled"); the reader column
+#: of the self check speaks of what a caller can do with the file, and these are the same three
+#: words in that vocabulary.
+READER_EXPECTATIONS = {"accept": "load", "refuse": "refuse", "unruled": "unruled"}
+
+
+def reader_detail(refusal):
+    # type: (Optional[Dict[str, object]]) -> str
+    """``"container:references voxel representation"`` for a refuse row, empty otherwise."""
+    if not refusal:
+        return ""
+    return "%s:%s" % (refusal.get("layer"), refusal.get("message_contains"))
+
+
+#: What a v4 reader does with each shape asset, measured by opening the written file through
+#: ``atreeviewer.core.container.read_container`` and ``array_views`` on main at 93b3663. Three
+#: verdicts, because the container and the display layer answer at different moments:
+#:
+#: ``"load"``   the file opens and the tree reads. A tie, a non contiguous mesh block and a
+#:              proxy row after every ladder are all here, which is the point of the table.
+#: ``"refuse"`` the container refuses during ``array_views``, so no reader ever reaches a node of
+#:              the file. ``bake_claim_conflict`` is the stage 6 shape: the sentence that used to
+#:              come from ``core.model`` lazily is now an on load refusal, with the same words.
+#: ``"lazy"``   the file opens and only a display query refuses it, which is what an unreferenced
+#:              row still is (FORMAT.md 7 has no transform rule to apply to it).
+#:
+#: The fragment column is the part of the message a test should match, and it is taken from
+#: :data:`synth_atree.REFUSAL_TEXTS` where a fault kind states the same rule, so one change moves
+#: both. This is a published claim, not a self check: the fixture never imports the product, and
+#: the reader suite is what re-measures it.
+SHAPE_VERDICTS = {
+    "bake": ("load", None, None),
+    "bake_meshes_first": ("load", None, None),
+    "bake_tie_coarse": ("load", None, None),
+    "bake_tie_fine": ("load", None, None),
+    "bake_tie_part0": ("load", None, None),
+    "bake_replica_A": ("load", None, None),
+    "bake_descending": ("refuse", "container", REFUSAL_TEXTS["descending_chain"][1]),
+    "bake_fault_ladder": ("refuse", "container", REFUSAL_TEXTS["descending_chain"][1]),
+    "bake_orphans": ("lazy", "model", REFUSAL_TEXTS["unreferenced_representation"][1]),
+    "bake_claim_conflict": ("refuse", "container", REFUSAL_TEXTS["space_claim_conflict"][1]),
+    # The container loads an empty ladder. It also leaves a mesh row nothing reaches, because the
+    # shape gives its one leaf no levels, so the display answer about that row is the lazy
+    # unreferenced one. Both halves are stated here because a test that only asks the container
+    # would read this as a plain load.
+    "bake_empty_ladder": ("lazy", "model", REFUSAL_TEXTS["unreferenced_representation"][1]),
+    "ladder_ties": ("load", None, None),
+    "tie_both_ends": ("load", None, None),
+    "shape_internal_tie": ("load", None, None),
+    "shape_internal_tie_swapped": ("load", None, None),
+}
+
+
+#: Where the product's answer for a fault asset differs from what the fault's own expectation
+#: implies, asset name by asset name. Two entries, both measured by opening the file the self
+#: check wrote with ``atreeviewer.core.container.read_container`` at 93b3663, and both about the
+#: container rather than the file:
+#:
+#: ``tail_bytes_lz4``
+#:     loads. The trailing byte check compares the file length to ``payload_size``, which is the
+#:     compressed length on this path, so bytes appended after a decoded lz4 frame are invisible.
+#:     The raw sibling is refused for exactly those bytes, so the same defect has two answers and
+#:     a test that wants the sentence has to name the variant.
+#: ``vci_names_mesh_row_raw`` / ``_lz4``
+#:     refused, but not by a rule about mesh rows. A mesh row carries ``lod_error`` 0.0, so the
+#:     row appearing inside a ladder reads to stage 4 as a span that is not stored fine to coarse.
+#:     The format still has no rule saying a voxel span may not name a mesh row, which is why this
+#:     fault's own expectation stays ``unruled`` and only the reader column changes here: a mesh
+#:     row storing a larger error would load unchanged.
+FAULT_READER_VERDICTS = {
+    "tail_bytes_lz4": ("load", ""),
+    # The container loads an unreferenced row and the model answers about it, which is the same
+    # sentence :data:`SHAPE_VERDICTS` records for ``bake_orphans``. The fault's own expectation
+    # stays ``refuse`` because the format does have an answer; only the moment changes.
+    "unreferenced_representation_raw": ("lazy", "model:%s" % REFUSAL_TEXTS["unreferenced_representation"][1]),
+    "unreferenced_representation_lz4": ("lazy", "model:%s" % REFUSAL_TEXTS["unreferenced_representation"][1]),
+    "vci_names_mesh_row_raw": ("refuse", "container:%s" % REFUSAL_TEXTS["descending_chain"][1]),
+    "vci_names_mesh_row_lz4": ("refuse", "container:%s" % REFUSAL_TEXTS["descending_chain"][1]),
+}
+
 
 def self_check(out_dir: Optional[str] = None, verbose: bool = True) -> Dict[str, object]:
     """Write every fault kind, every shape in ``SHAPE_ASSETS`` and every honest asset, then
@@ -2140,14 +2719,18 @@ def self_check(out_dir: Optional[str] = None, verbose: bool = True) -> Dict[str,
     ``synth_atree.verify_written``, which requires the declared defect to be present at
     the recorded offset and no undeclared defect to appear, and each shape asset must agree
     with the layout plan its writer was handed. It asks nothing of a reader, so it stays
-    green whatever dev6's gates do; ``cache/probe_faults_dev4.py`` is the one that compares
-    against the product readers.
+    green whatever dev6's gates do; what a reader does with each shape is the published
+    ``reader`` column, taken from :data:`SHAPE_VERDICTS` for shapes and from
+    ``FAULT_EXPECTATIONS`` plus ``REFUSAL_TEXTS`` for faults, and a reader test re-measures it.
+
+    The last step compares ``BAKE_EVIDENCE`` to the shipped assets, when this machine has them,
+    through :func:`verify_bake_evidence`. It prints ``SKIP`` when the directory is absent so the
+    self check stays runnable on a machine without the contract assets.
 
     Returns ``{"kinds": name -> {"verdict", "edits", "deviations", "path"}, "problems":
     [...], "honest": {name: sha256}}``.
     """
     import hashlib
-    import tempfile
 
     try:  # imported as a package by the harness
         from tests.fixtures.synth_atree import verify_written
@@ -2166,9 +2749,14 @@ def self_check(out_dir: Optional[str] = None, verbose: bool = True) -> Dict[str,
                 manifest = write_fault_asset(path, kind, compress=compress)
                 info = verify_written(path, manifest)
                 faults = manifest["faults"]
+                # The reader column is what the product answers, which the fault's own expectation
+                # only implies: two assets differ from it, and FAULT_READER_VERDICTS says which.
+                override = FAULT_READER_VERDICTS.get(tag)
                 kinds[tag] = {
                     "verdict": "written",
                     "expectation": manifest["fault_expectation"],
+                    "reader": override[0] if override else READER_EXPECTATIONS[manifest["fault_expectation"]],
+                    "reader_detail": override[1] if override else reader_detail(manifest.get("fault_refusal")),
                     "kind": kind,
                     "path": path.replace("\\", "/"),
                     "file_size": int(manifest["file_size"]),
@@ -2204,9 +2792,21 @@ def self_check(out_dir: Optional[str] = None, verbose: bool = True) -> Dict[str,
                     # other source, and a shape without a sentence is a shape nobody can test.
                     manifest["shape_rule"] = _rule
                 counts = manifest["counts"]
+                if tag not in SHAPE_VERDICTS:
+                    raise RuntimeError(
+                        "%s has no SHAPE_VERDICTS row, so the self check cannot state what a "
+                        "reader does with the file it just wrote" % tag
+                    )
+                verdict, layer, fragment = SHAPE_VERDICTS[tag]
                 kinds[name] = {
                     "verdict": "written",
-                    "expectation": "accept",
+                    # What the container does with the file, which is the same question a fault
+                    # row's ``fault_expectation`` answers. A shape the container loads but the
+                    # model or the ladder gate answers about ("lazy") is still an accepted file,
+                    # so the two columns agree here rather than contradicting each other.
+                    "expectation": "refuse" if verdict == "refuse" else "accept",
+                    "reader": verdict,
+                    "reader_detail": ("%s:%s" % (layer, fragment)) if layer else "",
                     "kind": tag,
                     "path": path.replace("\\", "/"),
                     "file_size": int(manifest["file_size"]),
@@ -2229,11 +2829,28 @@ def self_check(out_dir: Optional[str] = None, verbose: bool = True) -> Dict[str,
             kinds[name] = {
                 "verdict": "written",
                 "expectation": "accept",
+                "reader": "load",
+                "reader_detail": "",
                 "path": path.replace("\\", "/"),
                 "file_size": int(manifest["file_size"]),
                 "byte_edits": [],
                 "chain_deviations": [],
             }
+    evidence: Dict[str, object] = {}
+    try:
+        from tests.fixtures.synth_atree import assets_dir as _assets_dir
+    except ImportError:
+        from synth_atree import assets_dir as _assets_dir  # type: ignore
+    have_assets = os.path.isdir(_assets_dir(None)) and bool(
+        [n for n in ("A", "B", "C", "D") if os.path.isfile(os.path.join(
+            _assets_dir(None), "Tree_Yoshino_Cherry_01_%s.atree" % n))]
+    )
+    if have_assets:
+        # The replica half of verify_bake_evidence writes the four shipped layouts again, and the
+        # shape table already carries one of them, so the self check asks only for the measured
+        # half here and leaves the rest to whoever calls the function directly.
+        evidence = verify_bake_evidence(out_dir=base, write_replicas=False)
+        problems.extend(evidence["problems"])
     if verbose:
         for tag in sorted(kinds):
             row = kinds[tag]
@@ -2242,13 +2859,27 @@ def self_check(out_dir: Optional[str] = None, verbose: bool = True) -> Dict[str,
                 continue
             edits = len(row.get("byte_edits") or [])
             devs = len(row.get("chain_deviations") or [])
-            print("  ok    %-34s expect %-6s edits=%d chain_deviations=%d size=%d"
-                  % (tag, row["expectation"], edits, devs, int(row.get("file_size") or 0)))
+            print("  ok    %-34s expect %-6s reader %-7s %-44s edits=%d chain_deviations=%d size=%d"
+                  % (tag, row["expectation"], row.get("reader", "-"),
+                     row.get("reader_detail") or "", edits, devs, int(row.get("file_size") or 0)))
         for tag in sorted(honest):
             print("  sha   %-34s %s" % (tag, honest[tag]))
+        if evidence:
+            for tag in sorted(evidence["rows"]):
+                measured = evidence["rows"][tag]["measured"]
+                print("  bake  %-4s measured %s reply %s" % (tag, {
+                    key: measured[key] for key in (
+                        "nodes", "representations", "voxel_representation_indices", "instances",
+                        "internal_first_row", "runs", "tied_parts", "tied_nodes")},
+                    {key: measured[key] for key in (
+                        "reply_lists", "monotonic_reply_lists", "reply_lists_mesh_tail",
+                        "reply_lists_mesh_last_by_index")}))
+        else:
+            print("  bake  SKIP  no shipped assets under %s" % _assets_dir(None).replace("\\", "/"))
         print("  %s (%d assets, %d problems)" % ("SELF CHECK PASSED" if not problems else "SELF CHECK FAILED",
                                                  len(kinds), len(problems)))
-    return {"kinds": kinds, "problems": problems, "honest": honest, "dir": base.replace("\\", "/")}
+    return {"kinds": kinds, "problems": problems, "honest": honest, "bake_evidence": evidence,
+            "dir": base.replace("\\", "/")}
 
 
 def default_asset_path(cache_dir: str) -> str:
