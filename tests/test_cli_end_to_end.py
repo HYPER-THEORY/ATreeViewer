@@ -92,10 +92,12 @@ EXIT_GUI_MISSING = 3
 # ``NODE_DTYPE.names`` have. Round 3 retired the old spellings with no compatibility
 # reader, so nothing is translated any more: ``normalise_keys`` reports the reply's own
 # keys and the freezes below compare them directly. A reply that still carries a retired
-# key (B07 deletes the summary's ``part``, B14 and B15 drop two more) is red rather than
-# quietly renamed into matching an old expectation. tests/test_core_format.py froze the
-# same names for the in-process reader; the tables are repeated rather than imported here
-# because this module must stay importable across the process boundary.
+# key is red rather than quietly renamed into matching an old expectation: the protocol
+# refuses ``part`` (NAMING B07) and the two reply keys B14/B15 retire, so what the freeze
+# checks is that the refusal holds, not that a rename is still pending.
+# tests/test_core_format.py froze the same names for the in-process reader; the tables are
+# repeated rather than imported here because this module must stay importable across the
+# process boundary.
 # ---------------------------------------------------------------------------
 from atreeviewer.core import container as C  # noqa: E402
 from atreeviewer.core import model as MODEL  # noqa: E402
@@ -116,9 +118,9 @@ NODE_MESH_FIELD = C.NODE_DTYPE.names[9]
 INSTANCE_COUNT_SLOT = 1
 #: B06: the row key inside every representation-shaped reply row and notification.
 KEY_ROW = "representation_index"
-#: The reply keys the format 4 boundary freezes (NAMING B05..B20). Keys deleted
-#: outright (B14 ``parts``, B15 ``builder_version``, B07 the summary space key) have
-#: no entry, so a reply that still carries one fails the freeze instead of matching.
+#: The reply keys the format 4 boundary freezes (NAMING B05..B20). Keys the refusal tables
+#: reject outright -- B14 ``parts``, B15 ``builder_version``, B07 the summary space key --
+#: have no entry, so a reply that still carries one fails the freeze instead of matching.
 WIRE_KEYS = (
     KEY_ROW,                          # B06, B17, B18
     "representations",                # B05, B13, B20
@@ -238,10 +240,10 @@ ASSEMBLY_SPACE = MODEL.SPACE_ASSEMBLY
 #: dev1 froze ``AtreeResource.node_summary`` at these keys on the merged tree (contract
 #: 10.4).  The CLI composes the same row itself whenever a member is missing, so the
 #: shape is a boundary promise between the reader, the CLI envelope and the inspector.
-#: Written with the format 4 spellings, which have landed: docs/NAMING.md B08 renamed
-#: ``mesh_cluster`` to ``mesh_representation``, B09 renamed ``voxel_clusters`` to
-#: ``voxel_representations`` and B07/B20 deleted ``part``, because the source mesh identity
-#: is reconstructed from the reference sets instead (section 3.3). The freeze compares the
+#: Written with the format 4 spellings, which have landed: the refusal tables reject the
+#: retired row names, so B08 rejects ``mesh_cluster``, B09 rejects ``voxel_clusters`` and
+#: B07/B20 refuse ``part`` with no replacement, because the source mesh identity is
+#: reconstructed from the reference sets instead (section 3.3). The freeze compares the
 #: reply's own keys (``normalise_keys`` translates nothing), so this tuple is green exactly
 #: while the row carries these names (``len(NODE_SUMMARY_KEYS)``) and nothing else.
 NODE_SUMMARY_KEYS = (
@@ -273,10 +275,11 @@ REPRESENTATION_ROW_KEYS = CORE_REPRESENTATION_ROW_KEYS + ("space",)
 
 #: The facade names contract 10.2 measured as missing on HeadlessController.  The UI
 #: probes them through ``facade_call``, so a miss is silent: the menu simply stays empty.
-#: They are written with the format 4 spelling, and it has landed -- NAMING A66/A73 renamed
-#: ``cluster_summary`` to ``representation_summary``, which is what ``controller.py:4111``
-#: defines today -- so the probe below is a gate on the name staying callable, not a debt
-#: note: a rename that drops one of these makes the case list the missing names.
+#: They are written with the format 4 spelling, and it has landed -- NAMING A66/A73 reject
+#: the retired ``cluster_summary`` method name on the facade, B16 rejects it as a reply key,
+#: and ``controller.py:4111`` defines ``representation_summary`` today -- so the probe below
+#: is a gate on the name staying callable, not a debt note: a rename that drops one of these
+#: makes the case list the missing names.
 CONTROLLER_FACADE_NAMES = (
     "channel",
     "voxel_backend",
@@ -4379,7 +4382,7 @@ class FallbackParityTest(unittest.TestCase):
         self.assertEqual(facade(core, "representation_count")(), facade(fallback, "representation_count")())
         self.assertEqual(len(core.instances), len(fallback.instances))
         self.assertEqual(len(core.bricks), len(fallback.bricks))
-        # B13 renames the three row-count keys and B14 deletes ``parts`` outright, so the
+        # B13 renames the three row-count keys and B14 rejects ``parts`` outright, so the
         # two readers are compared on the format 4 shape. The mesh count replaces the
         # retired source count, and tier D's three source meshes are the flags==0 rows of
         # the row table (docs/FORMAT.md 5, constants.json key ``D.mesh_rows``).
@@ -4408,7 +4411,11 @@ class FallbackParityTest(unittest.TestCase):
         different decode pass unnoticed, so every element of all twelve arrays is compared,
         the packed brick words are decoded by both implementations, the material name blob
         is decoded by both, and one voxel representation is decoded into vertices, colours, sizes
-        and per brick materials by both.
+        and per brick materials by both. Eleven of the twelve go through the elementwise loop;
+        the twelfth is ``material_names``, a byte blob whose value is the decoded name list, which
+        the lines above compare name for name. The ledger at the end of the loop fails if either
+        half stops covering what it claims, so "compared" here means a number of elements and not
+        a shape.
         """
         import numpy as np
 
@@ -4437,8 +4444,20 @@ class FallbackParityTest(unittest.TestCase):
             self.assertEqual(name, name.strip(), "padding survived the decode: %r" % name)
             self.assertNotIn("\x00", name, "the terminator leaked into %r" % name)
             self.assertNotIn("\n", name, "a name blob decode that crosses a record boundary: %r" % name)
+        # The count table is read off the file by dev4's own header parser, which imports
+        # neither reader, so a row count is checked against the bytes rather than against one
+        # implementation agreeing with the other. Without this the loop below could compare two
+        # equally empty tables and call the run green.
+        from tests.fixtures import synth_atree
+
+        header_counts = synth_atree.read_back(path)["counts"]
+        self.assertEqual(sorted(header_counts), sorted(_fallback.ARRAY_NAMES),
+                         "the fixture's count table no longer covers the twelve arrays")
+        compared = {}
         for array_name in _fallback.ARRAY_NAMES:
             if array_name == "material_names":
+                # The header count of this slot is a byte length, and the decoded list is
+                # compared above, where an empty name or a surviving terminator is visible.
                 continue
             # Slot 4 of the container's array table is labelled ``representations``, and A43
             # made both readers publish that table as ``representation_rows`` because the bare
@@ -4450,7 +4469,25 @@ class FallbackParityTest(unittest.TestCase):
             attribute = REPRESENTATION_ROWS if array_name == C.ARRAY_NAMES[4] else array_name
             left = np.asarray(getattr(reader, attribute))
             right = np.asarray(getattr(oracle, attribute))
+            self.assertNotEqual(
+                left.dtype.kind, "O",
+                "%s came back as an object array, so the attribute is not the table: the label "
+                "that reaches slot 4 is %r and the published name is %r, and an object array "
+                "answers this loop without decoding one row"
+                % (array_name, C.ARRAY_NAMES[4], REPRESENTATION_ROWS))
+            self.assertNotEqual(
+                right.dtype.kind, "O", "the oracle answered %r with an object array" % array_name)
+            self.assertEqual(
+                left.shape[0], header_counts[array_name],
+                "%s: the reader holds %d rows, the container's own count table says %d"
+                % (array_name, left.shape[0], header_counts[array_name]))
+            self.assertEqual(
+                right.shape[0], header_counts[array_name],
+                "%s: the oracle holds %d rows, the container's own count table says %d"
+                % (array_name, right.shape[0], header_counts[array_name]))
+            compared[array_name] = int(left.size)
             self.assertEqual(left.shape, right.shape, "%s shape" % array_name)
+
             self.assertEqual(left.dtype, right.dtype, "%s dtype" % array_name)
             if left.dtype.fields is not None:
                 self.assertEqual(sorted(left.dtype.fields), sorted(right.dtype.fields), "%s fields" % array_name)
@@ -4469,6 +4506,17 @@ class FallbackParityTest(unittest.TestCase):
                     "%s differs at element %d: reader %r against oracle %r, so one of the two decodes is wrong"
                     % (array_name, index, flat_left[index], flat_right[index])
                 )
+        self.assertEqual(
+            len(compared), len(_fallback.ARRAY_NAMES) - 1,
+            "the loop answered for %d arrays, the table has %d and one is compared as a blob"
+            % (len(compared), len(_fallback.ARRAY_NAMES)))
+        empty = sorted(name for name, size in compared.items() if size == 0)
+        self.assertEqual(
+            empty, [],
+            "these arrays hold nothing on the reference asset, so their elementwise comparison "
+            "checks a shape and not a decode: %s" % empty)
+        print("value parity: %d arrays, %d elements, row counts taken from the container table"
+              % (len(compared), sum(compared.values())))
         bricks = np.asarray(reader.bricks)
         self.assertEqual(bricks.shape[0], np.asarray(oracle.bricks).shape[0])
         origin, block_max, offsets = decode.unpack_brick(
@@ -4593,6 +4641,131 @@ class FallbackParityTest(unittest.TestCase):
                 system.modules["atreeviewer.core.resource"] = saved
             else:  # pragma: no cover - the module is always imported by earlier tests
                 system.modules.pop("atreeviewer.core.resource", None)
+
+    def test_the_two_readers_answer_every_node_from_the_same_bytes(self):
+        """Per node parity against the file itself, which the elementwise loop cannot reach.
+
+        Table equality says both readers decoded the same bytes. It does not say they answer
+        the same questions: ``representations(node)``, ``node_voxel_representations``,
+        ``node_mesh_representation`` and ``representation_space`` are each computed a second
+        time inside a reader, out of the span offsets and the flags lane, and that is where the
+        defect this case replaces lived: slot 4 of the array table is labelled
+        ``representations``, which is the name of a method on both readers, so the loop compared
+        two bound methods and reported the array as checked. An elementwise loop cannot see a
+        reader that decodes the table correctly and then assembles a node's answer wrongly.
+
+        Three opinions are compared, not two. ``synth_atree.asset_tables`` unpacks the payload
+        through the fixture's own header parse and imports neither reader, so the bytes are a
+        witness the two implementations cannot both be wrong about in the same direction. The
+        oracle publishes no ``default_representation``, so the pick rule is not part of this
+        parity and is not asserted here; the core side of it is pinned in
+        ``tests/test_core_format.py``.
+        """
+        from atreeviewer.cli import _fallback
+        from tests.fixtures import synth_atree
+
+        path = harness.asset_file("D")
+        reader = real_resource(path)
+        oracle = _fallback.FallbackResource.load(path)
+        tables = synth_atree.asset_tables(path)
+        node_rows = tables[C.ARRAY_NAMES[2]]
+        span_words = tables[C.ARRAY_NAMES[3]]
+        rep_table = tables[C.ARRAY_NAMES[4]]
+        invalid = int(synth_atree.K_INVALID_INDEX)
+        self.assertEqual(len(node_rows), reader.node_count(),
+                         "the bytes hold %d node rows, the reader counts %d"
+                         % (len(node_rows), reader.node_count()))
+        self.assertEqual(len(node_rows), oracle.node_count(), "the oracle counts nodes differently")
+        self.assertEqual(len(rep_table), facade(reader, "representation_count")(),
+                         "the bytes hold %d representation rows" % len(rep_table))
+        self.assertEqual(len(rep_table), facade(oracle, "representation_count")(),
+                         "the oracle sees a different representation table")
+
+        published = 0
+        leaves = 0
+        mesh_owners = 0
+        span_entries = 0
+        users = {}
+        for node in range(len(node_rows)):
+            row = node_rows[node]
+            start = int(row["voxel_index_offset"])
+            length = int(row["voxel_index_count"])
+            want_span = [int(word) for word in span_words[start:start + length]]
+            mesh = int(row[synth_atree.NODE_MESH_FIELD])
+            want_mesh = None if mesh == invalid else mesh
+            want_leaf = int(row["child0"]) == invalid
+            span_entries += len(want_span)
+            leaves += 1 if want_leaf else 0
+            mesh_owners += 1 if want_mesh is not None else 0
+            for representation in want_span:
+                users.setdefault(representation, set()).add(want_leaf)
+            if want_mesh is not None:
+                users.setdefault(want_mesh, set()).add(want_leaf)
+
+            self.assertEqual(
+                list(facade(reader, "node_voxel_representations")(node)), want_span,
+                "node %d: the reader reads the span from somewhere other than the bytes" % node)
+            self.assertEqual(
+                list(facade(oracle, "node_voxel_representations")(node)), want_span,
+                "node %d: the oracle reads the span from somewhere else" % node)
+            self.assertEqual(reader.node_mesh_representation(node), want_mesh,
+                             "node %d: the mesh lane answers %r, the record says %r"
+                             % (node, reader.node_mesh_representation(node), want_mesh))
+            self.assertEqual(oracle.node_mesh_representation(node), want_mesh,
+                             "node %d: the oracle's mesh lane differs" % node)
+            self.assertEqual(bool(reader.is_leaf(node)), want_leaf,
+                             "node %d: leaf=%s by child0=%d" % (node, reader.is_leaf(node), int(row["child0"])))
+
+            left = reader.representations(node)
+            right = oracle.representations(node)
+            left_ids = [int(entry.representation_index) for entry in left]
+            right_ids = [int(entry["representation_index"]) for entry in right]
+            self.assertEqual(left_ids, right_ids,
+                             "node %d: the readers publish %s against %s" % (node, left_ids, right_ids))
+            self.assertEqual(
+                [str(entry.kind) for entry in left], [str(entry["kind"]) for entry in right],
+                "node %d: the two readers call one representation a different kind" % node)
+            self.assertEqual(
+                [str(entry.label) for entry in left], [str(entry["label"]) for entry in right],
+                "node %d: the CLI takes these labels as pick arguments, so they cannot differ" % node)
+            want_ids = want_span + ([] if want_mesh is None else [want_mesh])
+            self.assertEqual(left_ids, want_ids,
+                             "node %d: the bytes name %s, the reader publishes %s"
+                             % (node, want_ids, left_ids))
+            errors = [round(float(rep_table[int(index)]["lod_error"]), 9) for index in want_ids]
+            self.assertEqual([round(float(entry.lod_error), 9) for entry in left], errors,
+                             "node %d: a published error is not the stored one" % node)
+            self.assertEqual([round(float(entry["lod_error"]), 9) for entry in right], errors,
+                             "node %d: the oracle's published error is not the stored one" % node)
+            published += len(left)
+
+        for representation in range(len(rep_table)):
+            owners = users.get(representation, set())
+            self.assertTrue(
+                owners, "row %d is reached by no node, which the reference bake does not hold"
+                        % representation)
+            self.assertEqual(
+                len(owners), 1,
+                "row %d is claimed by a leaf and an internal node, which contract 10.86 refuses "
+                "on load" % representation)
+            want = MODEL.SPACE_LOCAL if owners == {True} else MODEL.SPACE_ASSEMBLY
+            self.assertEqual(str(reader.representation_space(representation)), want,
+                             "row %d is reached only by %s nodes and answers %r"
+                             % (representation, "leaf" if want == MODEL.SPACE_LOCAL else "internal",
+                                str(reader.representation_space(representation))))
+            self.assertEqual(str(oracle.representation_space(representation)),
+                             str(reader.representation_space(representation)),
+                             "row %d: the two readers name different spaces" % representation)
+
+        self.assertEqual(published, span_entries + mesh_owners,
+                         "the published lists hold %d entries, the spans %d plus %d mesh rows"
+                         % (published, span_entries, mesh_owners))
+        self.assertGreater(leaves, 0, "the reference asset has no leaf to test")
+        self.assertGreater(mesh_owners, 0, "the reference asset has no mesh owning node to test")
+        self.assertGreater(span_entries, leaves, "the reference asset has no ladder to read")
+        print("per node parity: %d nodes, %d published representations, %d leaves, %d mesh "
+              "owners, %d span entries, %d rows spaced"
+              % (len(node_rows), published, leaves, mesh_owners, span_entries, len(rep_table)))
 
 
 # -----------------------------------------------------------------------------
