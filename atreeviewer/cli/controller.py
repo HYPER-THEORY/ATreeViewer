@@ -317,35 +317,21 @@ def _ladder_row(rep: Any, position: int, node: Optional[int] = None) -> _LadderR
     )
 
 
-def _ladder_row_readable(rep: Any) -> bool:
-    """Whether one ladder entry already answers the two attributes dev1's helpers read.
-
-    The mirror of :func:`atreeviewer.core.model.ladder_row_error`, kept as a local predicate so
-    the standalone path (no core import) makes the same decision as the core one instead of
-    normalizing rows that were already fine. A ``RepresentationId`` is frozen and carries both, so
-    it is passed through untouched and identity survives.
-    """
-    return hasattr(rep, "is_voxel") and hasattr(rep, "lod_error")
-
-
 def _ladder_rows(reps: Sequence[Any], node: Optional[int] = None) -> List[_LadderRow]:
-    """Every entry of one ladder, normalized, with attribute-shaped rows passed through.
+    """Every entry of one ladder, normalized, each keeping the object it came from.
 
     Normalization is what lets the model helpers stay the single authority: dev1 refuses a
     mapping outright (``model.ladder_row_error``), so the CLI has to hand over representations
     rather than its own row shape, and it has to do it identically on the standalone path where
-    dev1's module cannot be imported at all.
+    dev1's module cannot be imported at all. A ``RepresentationId`` is wrapped too, because
+    :attr:`_LadderRow.source` is what carries the original back to the caller -- the frozen
+    record has no field for it, and a row that skipped the wrapper would answer the caller's
+    ``.source`` read with an ``AttributeError``.
     """
-    out: List[_LadderRow] = []
-    for position, rep in enumerate(reps):
-        if isinstance(rep, _LadderRow):
-            out.append(rep)
-            continue
-        if _ladder_row_readable(rep):
-            out.append(rep)  # type: ignore[arg-type]
-            continue
-        out.append(_ladder_row(rep, position, node))
-    return out
+    return [
+        rep if isinstance(rep, _LadderRow) else _ladder_row(rep, position, node)
+        for position, rep in enumerate(reps)
+    ]
 
 
 def _representation_endpoint(reps: Sequence[Any], coarsest: bool, node: Optional[int] = None) -> Optional[Any]:
