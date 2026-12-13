@@ -711,15 +711,15 @@ class HierarchyIndex(object):
         if voxel_ids:
             ids = np.asarray(voxel_ids, dtype=np.int64)
             errors = np.asarray(self.representation_rows["lod_error"][ids], dtype=np.float32)
-            for rank, pos in enumerate(ids):
+            for lod_index, pos in enumerate(ids):
                 pos = int(pos)
                 out.append(
                     RepresentationId(
                         node=node,
                         representation_index=pos,
                         kind=KIND_VOXEL,
-                        label=voxel_label(node, int(rank), float(errors[rank])),
-                        lod_error=float(errors[rank]),
+                        label=voxel_label(node, int(lod_index), float(errors[lod_index])),
+                        lod_error=float(errors[lod_index]),
                     )
                 )
         mesh = int(self.nodes["mesh_representation_index"][node])
@@ -1301,15 +1301,15 @@ def _segment_sum(values, offsets, lengths):
     return prefix[offsets + lengths] - prefix[offsets]
 
 
-def voxel_label(node, rank, lod_error):
+def voxel_label(node, lod_index, lod_error):
     # type: (int, int, float) -> str
     """The node's LOD index and the voxel size, formatted as plain ASCII.
 
-    ``rank`` is the position in the container's stored span, so ``LOD 0`` is the
+    ``lod_index`` is the position in the container's stored span, so ``LOD 0`` is the
     **finest** level of that node and the largest error is the last one. The string
     format is unchanged from the coarse-first reader, only what the number counts.
     """
-    return "node %d voxel LOD %d (%.4f)" % (node, rank, lod_error)
+    return "node %d voxel LOD %d (%.4f)" % (node, lod_index, lod_error)
 
 
 def mesh_label(node, num_tris):
