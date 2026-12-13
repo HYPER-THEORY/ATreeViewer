@@ -759,7 +759,24 @@ class RequirementMatrixTest(unittest.TestCase):
                 )
                 matched = [family for family in self.frame_families if frame.startswith(family[:-1])]
                 if matched and frame not in self.literal_frames:
-                    suffix = frame[len(matched[0]) - 1 :]
+                    # A family whose stem is empty comes from a shot whose id is built
+                    # entirely from a variable (visual_acceptance.py:1552, "%s_regrab"), so it
+                    # starts every frame and carries no stem to test. Ranking longest stem
+                    # first makes the choice deterministic: iterating the set itself let the
+                    # hash seed pick the degenerate family, and the same assertion then passed
+                    # or failed between runs of an unchanged tree.
+                    matched.sort(key=lambda family: (len(family) == 1, -len(family)))
+                    stem = matched[0][:-1]
+                    self.assertTrue(
+                        frame.startswith(stem),
+                        "row %s cites %s, which no frame family stem covers" % (requirement, frame),
+                    )
+                    self.assertTrue(
+                        stem or len(matched) > 1,
+                        "row %s cites %s only through a stemless family, which states nothing"
+                        % (requirement, frame),
+                    )
+                    suffix = frame[len(stem) :]
                     self.assertTrue(
                         suffix in self.tool_strings or suffix in protocol.CHANNELS or suffix in protocol.LAYOUTS,
                         "row %s cites %s, whose family suffix %r the tool never offers"
