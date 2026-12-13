@@ -163,7 +163,11 @@ ENVELOPE_KEYS = ("ok", "cmd", "data", "ms", "err")
 #: controller), and it is the same map ``tools/_apply_naming.py`` applies as ``KEYS``.  A
 #: ``None`` value is a key that left the contract with no successor rather than a key that
 #: was renamed: the value it carried has no column in a format 4 container (B07, B14) or no
-#: field in a 168 byte header (B15), so no reply in this build can answer it.
+#: field in the fixed header (B15), whose size and per field offsets are dev6's single source
+#: (``atreeviewer.core.container.HEADER_SIZE`` and the derived ``HEADER_FIELD_OFFSETS``,
+#: cross-checked against ``DOCUMENTED_OFFSETS`` at import), so no reply in this build can
+#: answer it.  This module carries no offset of its own: it is the wire grammar, and a byte
+#: count written here would be a second table nobody checks against the first.
 #:
 #: Only names that could actually be *keys* of a reply belong here.  ``part_index`` and
 #: ``mesh_cluster_index`` were dtype field reads inside the controller and ``node_mesh_cluster``
