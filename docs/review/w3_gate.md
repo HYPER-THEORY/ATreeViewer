@@ -119,7 +119,7 @@ of the round-2 concern.
 | M4 `atreeviewer/core/decode.py` docstrings citing a deleted name | resolved | `grep -rni cluster atreeviewer --include=*.py` = 6 hits, none in `core/decode.py`; all six are upstream builder record names (`_fallback.py:89,96,195`, `container.py:889,898,945`), exempt by NAMING section 7 | dev8 (nothing left to word-smith) |
 | M5 the positional `(node, representation, kind)` triple across ui -> tools | resolved for the rename, still open as a wording gap | `atreeviewer/ui/viewport_tab.py:208` types it `List[Tuple[int, int, str]]` and `:1239-1240` says only "the outliner's (node, representation, kind) triples"; slot 1's meaning (`representation_index`, not list position) is pinned in NAMING 3.5 and used correctly by `tools/visual_acceptance.py:2973`, but the seam itself does not say so. No test covers the tuple's meaning | dev3 (one docstring line; `viewport_tab.py:1239`) |
 | M6 `cluster_bounds` -> `representation_bounds` token spans | resolved | `grep -rn cluster_bounds atreeviewer tests tools --include=*.py` = 0; the user token is `representation_bounds` in `atreeviewer/cli/protocol.py:93`. The six remaining doc hits are the rename contract itself (`docs/NAMING.md:358,390,492,736,1010`) and the gap list (`docs/v4_gaplist.md:526`) | dev7 + dev3 (leader's assignment stands) |
-| M7 the P4 "verified untouched" files had no certification | still open (tool-side, low) | `tools/_rename.py` gained the P4 classification rules (`:430-545`) and `naming:keep-begin/end` markers (`:646-658`), but no artifact lists the files that were inspected and deliberately left alone; `status_text.py`, `theme.py`, `app.py`, `_deps.py` still pass only because the gate's own rule set excludes them | dev2 |
+| M7 the P4 "verified untouched" files had no certification | still open (tool-side, low) | `tools/_rename.py` gained the P4 rules (`classify`, `:558-754`) and markers (`KEEP_BEGIN`/`KEEP_END`, `:855-856`), but no artifact lists the files that were inspected and deliberately left alone; `status_text.py`, `theme.py`, `app.py`, `_deps.py` still pass only because the gate's own rule set excludes them | dev2 |
 | M8 `_stub_renderer.py:332` argsort needs an exclusion note | still open (low) | the site is unchanged; it is a blit z-order, not a ladder. The numpy budget in `tests/test_static_rules.py:1864-1879` only watches `controller` sites (`MEASURED_SITES`), so the stub's `argsort` is invisible to that guard -- which is correct behaviour but is nowhere stated | dev6 (comment at the site), dev5 (one line in the budget docstring) |
 | M9 pinned asset truth stale for all four shipped assets | still open | measured at 33abbc1: `tests/test_core_format.py:795-821` pins 177 reps (actual 165), `:966-992` pins 174 (actual 162 voxel rows), `:2721-2742` pins 177, and `tests/test_cli_end_to_end.py:334-350` `ASSET_D` pins `representations 177, bricks 51149, voxels 288735`, with prose at `:320-328` claiming `payload_size 10138608`, a `7663326` byte file and `3464820 voxel attribute records`. Against the bytes in section 0, the still-correct entries are `instances 146, nodes 291, mesh_vertices 151558, mesh_triangles 213076`; the replacements are **reps 165 (flags==0: 3, flags==1: 162), bricks 34853, voxels 199227, voxel_attribute records 2390724, payload 8734432, file 6567570**. The voxel figure is safe to pin because two routes agree on it: `sum(representations.num_voxels)` over the flags==1 rows and the popcount of every brick `voxel_mask` both give 199227, which is exactly the cross-check `:330-333` claims to rely on. 4 of the 10 quick failures are this block. Owner is dev5 with dev4 for `tests/fixtures/**`, and the block must be regenerated from those bytes, not edited by hand | dev5 (+dev4 for `tests/fixtures/**`) |
 | M10 `docs/review/gen_v4_truth.py` is an unowned ground-truth generator | transferred | the generator is now tracked (`git ls-files docs/review/gen_v4_truth.py`), is 111645 B, was rerun today, and its output carries per-file sha256+mtime+size (`docs/review/v4_truth.md:416`) and a hard count equation (its section 11) | reviewer1 (author) owns it; dev5 owns the adoption decision, unchanged |
@@ -286,7 +286,7 @@ in 3.47 s; under `ATREEVIEWER_SKIP_ASSETS=1` it skips). Causes:
   imported by tests, so nothing breaks -- but they are the residue that keeps the retired words
   alive in `tools/`.
 * Minimal fix: mark each probe with the naming-keep marker
-  (`tools/_rename.py:646-658`, `naming:keep-begin/end`), delete or move them to
+  (`tools/_rename.py:855-856`, `KEEP_BEGIN`/`KEEP_END`), delete or move them to
   `docs/review/`-referenced scratch, and take the two `2026.6.5` command lines out of
   `docs/v4_gaplist.md`. Owner: dev2 (gate tools) with dev8 for the doc lines.
 
@@ -822,9 +822,9 @@ Proposal, split as the leader asked:
 
 ## 5. Pixel baseline rebuild: what must be rebuilt, and when
 
-The archive is `tools/pixel_baseline/*.png`, five compared ids
-(`BASELINE_SUBSET`, `tools/visual_acceptance.py:210-212`), all written 2026-12-12 12:40-12:41, with
-`BASELINE_WITHDRAWN = {}` (`:242`) -- so all five are live requirements today.
+The archive is `tools/pixel_baseline/*.png`, five ids recorded and three of them compared
+(`BASELINE_SUBSET`, `tools/visual_acceptance.py:272`), all written 2026-12-12 12:40-12:41, with
+`BASELINE_WITHDRAWN` (`:350`) holding the other two -- so the gate is three ids today.
 
 Facts that decide the timing, read out of the last green run's own manifest
 (`cache/visual_acceptance/visual_acceptance.json`, `ok=true`, `generated_utc 2026-12-12T06:00:30Z`):
@@ -842,8 +842,8 @@ Facts that decide the timing, read out of the last green run's own manifest
 * `environment` does carry `python 3.13.11`, `qt_version 6.11.2`, `qt_qpa_platform "(unset)"`,
   `visible_desktop true`, `screens [{name TL140ADXP02-0, geometry [0,0,1463,914], device_pixel_ratio
   1.75}]` -- so the machine half of attribution already exists, and the asset hash is the only
-  missing piece.
-* `DEFAULT_ASSET_NAME` is `Tree_Yoshino_Cherry_01_D.atree` (`:176`), so a re-bake of D moves
+  missing piece, fingerprinted in-tree at `docs/review/bake_manifest.md` (the tool checks none).
+* `DEFAULT_ASSET_NAME` is `Tree_Yoshino_Cherry_01_D.atree` (`tools/visual_acceptance.py:232`), so a re-bake of D moves
   `02_viewport_after_load`, `03_selection_single_viewport`, `02_hierarchy_outliner` and
   `09_material_editor` together; `01_empty_viewport` is asset-independent (it is the gradient, and
   `BASELINE_WITHDRAWN`'s comment records why it came back).

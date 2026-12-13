@@ -99,7 +99,7 @@ offset 120 u32[12]  element count of each array, in the order below
 ```
 
 The payload starts at offset 168, so this header has no tail padding, and both
-readers pin every offset above (`container.py:88-113`, `:126-153`; `_fallback.py:98-127`).
+readers pin every offset above (`container.py:88-113`, `:126-153`; `_fallback.py:100-129`).
 
 Payload arrays, concatenated in this order, material names first (widths: `container.py:84`):
 
@@ -638,8 +638,8 @@ with sections 1 to 8, this section wins.
    serializer on the camera. Owner dev4.
 3. Payload mismatch wording, frozen to one canonical short sentence carrying the literal
    word `bytes` beside both numbers and no header offsets: `payload_size %d bytes does not
-   match the array table, which needs %d bytes` (`container.py:381`, oracle `_fallback.py:747`).
-   Owner dev1, 2 cases; see `docs/v4_gaplist.md` 4.5 for the pin, which quotes this form.
+   match the array table, which needs %d bytes`, raised by `container.py:validate` at `:389`
+   and `_fallback.py:_parse_header` at `:753`. Owner dev1, 2 cases; `docs/v4_gaplist.md` 4.5 pins it.
 4. `test_qt_only_in_ui_layer` flags `tests/test_ui_docks.py` for importing
    PySide6. The rule is wrong, not the test. Qt imports are legal in
    `atreeviewer/ui/**`, `atreeviewer/app.py` and `tests/test_ui_*`; the checker
@@ -1333,13 +1333,13 @@ Satisfied at d1c86f9, and the mask is derived rather than remembered:
 widget, widens it to the card plus `READOUT_SLACK`, and `readout_device_rect()`
 converts by `image_width / logical_width` (1.75 here) with outward rounding, so the
 band lands at `[2014, 15, 2240, 48]` for a 2240x1206 capture - 7458 px of 2701440,
-0.2761%.  `BASELINE_SUBSET` grew from 3 ids to 4 (the empty `BASELINE_WITHDRAWN` is the
-withdrawal route, and `--update-baseline` refuses a withdrawn id), the tolerances are
-untouched, and on my desktop run all four compare at mean_abs 0.000 / shifted 0.000%
-/ worst channel 0 while the masked readout itself still differs by three orders of
-magnitude (`RENDER 71.96 ms` archived against `RENDER 0.27 ms` live).  The band is
-narrow by test, not by assertion of intent: `TestHudReadoutMask` shows the other HUD
-fields outside it and forces a failure when pixels outside the band change.
+0.2761%.  `BASELINE_SUBSET` grew from 3 ids to 4 that day; the route out of it is the
+now-non-empty `BASELINE_WITHDRAWN`, whose written reasons `--update-baseline` refuses to
+overwrite.  That run compared four ids at mean_abs 0.000 / shifted 0.000% / worst channel 0
+while the masked readout differed by three orders of magnitude (`RENDER 71.96 ms` archived
+against `RENDER 0.27 ms` live).  The band is narrow by test: `TestHudReadoutMask` shows the
+other HUD fields outside it.  On d34650c the subset is three ids, the withdrawn pair still
+measured into `pixel_baseline.drift_measured`; dev7's three-state split is not landed code.
 
 ### 10.26 Phase 10 is merged, and a gate that needs a quiet machine is still a defect
 
@@ -1352,7 +1352,7 @@ Verified on the merged tree by my own runs, not dev4's report. `ACCEPTANCE_IN_FL
 is `{}`, and the closure text that replaced the two refusals was checked citation by
 citation: every test name the map and README now point at resolves to a live method
 (`GuiLinkageTest.test_offscreen_window_starts_loads_and_closes` at
-`tests/test_cli_end_to_end.py:3489`, class at `:3221`;
+`tests/test_cli_end_to_end.py:3520`, class at `:3221`;
 `TestRealAssetLaunch.test_an_untouched_window_reads_as_an_empty_session` at
 `tests/test_ui_app.py:1734`;
 `TestCanvasLifetimeProbe.test_offscreen_launch_with_canvas_exits_clean` at `:4284`;
@@ -1461,7 +1461,7 @@ any test, so first-frame evidence rides on the attempts gate; recorded as an acc
 risk, not dispatched at final-delivery stage. Fourth, one absolute-duration gate
 (`tests/test_ui_app.py:1844` `assertLess(window_ms, 400.0)`) coexists with the repo's
 own doctrine that hard-bound durations only pass on fast machines
-(`tests/test_cli_end_to_end.py:3517`); it has passed every delivered run on this machine,
+(`tests/test_cli_end_to_end.py:3548`); it has passed every delivered run on this machine,
 recorded as an inconsistency to fix on next touch of that file, not dispatched. Fifth,
 `test_command_surface_is_complete` counts any exception as "dispatched", so the 8.1 map
 row is weaker than its name; the CLI surface itself is proven by the grammar tests, so
@@ -1563,7 +1563,7 @@ PM review of the implementation, before merging:
 - `ui.material_editor.MaterialEditor.load_preset` is a separate implementation over
   `PRESET_VERSION`, not a call into `MaterialTable.load_preset`, so tightening the preset
   reader does not change any widget path. The only other consumers of `load_preset` are the
-  tests at `tests/test_core_format.py:2432/2461/2562/2574/2580/2582`, all of which write the
+  tests at `tests/test_core_format.py:2485/2461/2562/2574/2580/2582`, all of which write the
   `materials` key they then read.
 - No assertion was weakened to fit the new behaviour. The removed `GranularityEvidenceTest`
   is accepted because `cross_check` already states each of its facts in equal or stronger
@@ -1786,8 +1786,8 @@ a reason to skip, because 10.30's other ruling still stands: the guard is our ow
 Dispatched for phase 15, three owners, disjoint file sets, no member edits `README.md` except dev4:
 dev4 owns `tests/harness.py`, `tests/selftest.py`, its own three cli suites and `test_static_rules.py`
 plus the record page, and carries both items above; dev1 owns the `_fallback.py` name decoding bookkeeping
-10.24 accepted, which still launders bytes through `decode("ascii", "replace")` at `_fallback.py:292`
-and `_fallback.py:336` that the production reader refuses, and must show a discriminating test for
+10.24 accepted and landed, so the bytes no longer launder through `decode("ascii", "replace")`;
+`cli/_fallback.py:433` is the refusal twin of the container's `_material_name`, gated by a test for
 each refusal; dev3 owns the `TestProcessExitCodes` timing risk at `tests/test_ui_app.py:4728`, which is
 to be made bounded on a real signal rather than a wall-clock assumption, with no weakened assertion and
 no skip. dev1 and dev3 do not touch `README.md` or the harness; the sentences their work needs on the
@@ -1924,7 +1924,7 @@ comparison says that route is the wrong half of the fix: delivered frame 19.36 m
 an on-screen surface against 6.30 ms / 271 fps through the bitmap route, with 0 % of surface frames
 capturable - which would destroy every pixel assertion, the `frame`/`render` PNG contract and the
 acceptance tool, all to buy a route that is three times slower per delivered frame. The real cost was
-never the presentation path: `HeadlessController._frame_stats` (`controller.py:2236-2280`, the int32
+never the presentation path: `HeadlessController._frame_stats` (`controller.py:2354-2398`, the int32
 upcast, the float64 ramp broadcast, abs/max, `tobytes()` plus sha1, `np.unique` and the full-frame
 mean) runs 140.5-231 ms per frame and is 91-95 % of the frame, on top of two texture-to-buffer
 readbacks per frame (the 10.5 MB staging buffer allocated and destroyed at `renderer.py:1692-1736`
@@ -3209,8 +3209,8 @@ tests, 16 failures and 7 skips, and none of the 16 is in a file this ruling edit
 `LoadWitnessTest`, whose `harness.load_witness()` answers `None` on this shell because it is a
 scheduler probe and `None` is its documented failure mode, and the rest compare a shipped `.atree`
 decoder table against itself (198,463 voxels against 198,670, 34,866 bricks against 34,897) or
-assert `_deps` path shape.  They are recorded as not-reproduced-at-baseline rather than resolved:
-`assets/` is untracked here, so no clean worktree can be run against the same files.
+assert `_deps` path shape.  They are recorded as not-reproduced-at-baseline, not resolved,
+`assets/` being untracked; `docs/review/bake_manifest.md` fingerprints the four bakes.
 
 **Not claimed.**  No label text was changed by hand in a call site: everything goes through the two
 functions, so a future renaming is a vocabulary edit and not a sweep, and the suites that quote
@@ -5287,12 +5287,12 @@ it did the opposite of its name.
 timed note ran out with nobody asking; that is the trigger, and it is why the report arrived now rather
 than in `059b1b3`, which wrote the ask.  The ask itself -- `len(getter())` on `node_ids` -- is the defect:
 `node_ids` is a node verb, and a node verb refuses an empty session by contract.  The suite never saw it
-because `FakeController.stats()` answers `"nodes"` (`facade.py:2310`), so the fallback line was dead in
-every UI case, while the product's `HeadlessController.stats()` has no such key (`controller.py:3785`), so
+because `FakeController.stats()` answers `"nodes"` (`facade.py:2976`), so the fallback line was dead in
+every UI case, while the product's `HeadlessController.stats()` has no such key (`controller.py:4443`), so
 it was the only path in the shipped window.  One assertion now pins that asymmetry instead of trusting it:
 `assertNotIn("nodes", self.controller.stats())`.
 
-**The door was already built.**  `5ac60c9` added `draw_state()` (`controller.py:1425`) and documented it as
+**The door was already built.**  `5ac60c9` added `draw_state()` (`controller.py:1921`) and documented it as
 "the state the row toggles paint from and the status line reads", answering
 `self.node_count() if self.resource is not None else 0`.  It states a published count and it cannot refuse,
 and nothing read it: the status line asked the verb instead.  This ruling walks through the door that
@@ -5303,7 +5303,7 @@ answer it.  `_status_node_count` (`main_window.py:1220`) takes the count in that
 controller names for this line, then the node list from a session that publishes neither (an older or
 bridged controller -- the facade only promises `node_ids`), and a refusal at that last step reads as the
 empty answer it is, the same way `hierarchy_bundle` turns `node_ids refused` into an empty bundle
-(`facade.py:1072`, in `_bundle_from_rows`).  No number is invented at either step, and nothing about the CLI changed: a typed node
+(`facade.py:1544`, in `_bundle_from_rows`).  No number is invented at either step, and nothing about the CLI changed: a typed node
 verb on an empty session still refuses in one line, because the swallow is scoped to this method.
 
 **Evidence.**  `cache/status_probe.py` (scratch, untracked) drives an empty real session through all four
@@ -5352,10 +5352,10 @@ twelve picks spread over the tree went back to their defaults in the one click.
 **Where the choice lived.**  ``Selection`` held two unrelated things: the ordered node list and a
 ``_picks`` map (controller.py:180, born together in ``42c15d3``).  Every selection change replaces,
 because ``select_nodes`` puts the first cleaned node in with ``add(node, replace=True)``
-(controller.py:1248) and that call emptied ``_picks`` whole; ``discard`` popped one entry and
+(controller.py:1345) and that call emptied ``_picks`` whole; ``discard`` popped one entry and
 ``clear_selection`` cleared the map the same way.  The outliner mirrors the current row onto the
 session whenever the row selection moves -- ``_on_selection_changed`` -> ``_push_to_session`` ->
-``setter(nodes)`` (hierarchy_outline.py:1377, 1385, 1409) -- so a click whose only job was to look at a
+``setter(nodes)`` (hierarchy_outline.py, ``_push_to_session``) -- so a click whose only job was to look at a
 different node erased the pick for all 291 of them.  Nothing could win it back, because the three
 doors that answer "what does this node show" all read the erased map: ``chosen_representation``,
 ``node_row["chosen"]`` and the ``selected`` flag ``representations`` marks, and ``render_items``
@@ -5371,10 +5371,10 @@ the session, which is what put the erasing call behind a mouse click.  No rule a
 ``pick`` was already refused without an asset (controller.py:264) precisely because it is a statement
 about a node, not about a cursor.
 
-**The fix.**  The choice is the controller's own ``Dict[int, int]`` (controller.py:299), written at
-one door -- ``_apply_choice`` (controller.py:1188) -- and read through ``_picked_representation``
-(controller.py:1433) by the three reporting doors above.  It is reset where its meaning ends: a load,
-because a representation number only means something inside one resource, and a teardown (controller.py:641,
+**The fix.**  The choice is the controller's own ``Dict[int, int]`` (controller.py:683), written at
+one door -- ``_apply_choice`` (controller.py:1660) -- and read through ``_picked_representation``
+(controller.py:1929) by the three reporting doors above.  It is reset where its meaning ends: a load,
+because a representation number only means something inside one resource, and a teardown (controller.py:738,
 3867).  ``Selection`` is now an ordered set and nothing else; ``pick``, ``set_pick``, ``forget`` and
 ``_picks`` are gone from it, ``forget`` having had no caller anywhere in the repository.  A node the
 user never selected keeps its own pick and reports it, which is what makes ``node_row["chosen"]`` a
@@ -5393,7 +5393,7 @@ the erase.  ``cache/rep_leak_probe.py`` runs the same sequence against the gener
 frame in the diff.
 
 **Why no test saw it.**  ``facade.FakeController`` keeps its picks in its own per-node ``_chosen``
-dict (facade.py:1749, written at 2284), which ``set_selection`` never touches.  Every UI case in this
+dict (facade.py:1892, written at 2284), which ``set_selection`` never touches.  Every UI case in this
 repository has therefore been asserting a session that behaved correctly while the product did not --
 the stand-in was more faithful to section 3 than the controller was, which is the same asymmetry 10.69
 records for ``stats()``.  That is why both new cases run on the real controller.
@@ -5657,7 +5657,7 @@ the write, measured numbers only, one source for the criteria -- together with t
 ownership it comes under: the controller's four verb setters, `_apply_render_option` and
 `metrics`, the switch section of `viewport_tab.py`, the `ControllerBridge` and `FakeController`
 sections of `facade.py`, `channels.py`, the unit name list in `voxel.py`, and the test that
-holds `test_cli_end_to_end.py:1210`.  Work was confined to `worktrees/dev3`, `main` and every
+holds `test_cli_end_to_end.py:1227`.  Work was confined to `worktrees/dev3`, `main` and every
 other branch off limits, commit on this branch, no merge.  Five sub-findings came with it:
 L3-1 (P1) that session state settled before the renderer was asked, L3-2 (P1) that `metrics()`
 passed a request off as a report, L3-3 (P2) that "not wired yet" was encoded as "already
@@ -6102,12 +6102,12 @@ were wider than the report.  `camera_state()` is composed into more than the cam
 had flagged.  And the brief's way out was not one: `camera fit` reframes `target` and
 `distance` and leaves `yaw` alone, measured here as `ok:true` with a new distance of 17.903 and
 `yaw` still `nan`, while a second `load` -- which reaches `_reset_camera` at
-`atreeviewer/cli/controller.py:647` -- restored the default 0.75.  One accepted argument
+`atreeviewer/cli/controller.py:744` -- restored the default 0.75.  One accepted argument
 therefore lasted until the session was rebuilt.  The report's own comparison is the shape of
 the bug: `_focus_camera` has refused non-finite box corners since 10.36, so the rule existed as
 a per verb habit, and the three movers that needed it most were the three without it.
 `wait nan` was the same hole in a different verb: `limit <= 0.0` is false for a NaN, so the
-guard at `atreeviewer/cli/controller.py:592` let it through, `started + limit` made the polling
+guard at `atreeviewer/cli/controller.py:689` let it through, `started + limit` made the polling
 loop's condition unreachable, and a load still running was reported as *"still running after
 nan s"* -- a number in prose that stands for no duration.  On the wire side the serializer was
 the second half of the same sentence: with the default ``allow_nan``, ``json.dumps`` writes
@@ -6132,7 +6132,7 @@ and it checks numbers rather than text.  It has to be there and not only at the 
 because the UI does not pass `execute`: `atreeviewer/ui/viewport_tab.py:2266` hands the facade
 `[float(v) for v in values]` straight from a drag, a key or a flight,
 `atreeviewer/ui/viewport_tab.py:2242` and `:2292` call it the same way, and
-`atreeviewer/ui/facade.py:1484` and `:2840` forward to the controller without ever consulting the
+`atreeviewer/ui/facade.py:1618` and `:2840` forward to the controller without ever consulting the
 grammar.  A rule enforced only on typed text would have left that route open.  `_focus_camera`
 keeps its own copy of the check as the second door for its direct callers, which is the shape
 10.36 left and this ruling does not undo.
@@ -6213,7 +6213,7 @@ failure was this lane's and is fixed: README's matrix row 6 had to grow with
 
 **Not claimed.**  Four things this batch does not say it did.  *The material parameter door is
 still open*: `material <i> param <name> nan` converts with a bare ``float(token)`` at
-`atreeviewer/cli/controller.py:2537`, and the colour form at `:2530`, so the value still enters
+`atreeviewer/cli/controller.py:2655`, and the colour form at `:2530`, so the value still enters
 dev1's table and stays there.  What section 6 promises now holds anyway -- the reply is a refusal
 naming `data.value` and `data.params.normal_strength` -- which is the net doing its job over a
 state this lane does not own, and it is a symptom, not a fix.  The follow-up belongs to the
@@ -6264,25 +6264,25 @@ the first thing the `ref is None` branch tried, so a pick could be asked for and
 Measured on the generated asset, node 2 (representations `[(0,1), (1,2), (2,3), (3,0)]`, default
 representation 0): `pick 0` stores representation 1, and the next bare `pick` answers **1 with `changed: false`**
 instead of the default 0.  On tier D, node 0: pick 21, then the menu's "Controller Default" entry
-leaves it on **21**.  That entry -- `hierarchy_outline.py:2104`, shown whenever a node has more than
+leaves it on **21**.  That entry -- `hierarchy_outline.py:2140`, shown whenever a node has more than
 one representation -- was a promise the product did not keep: on the real session it re-picked the level
 the row already held, so the only way back was a reload, and only the stand-in it was tested against
 answered the way the grammar said it would.
 
-**What the doors became.**  `_match_representation` (`controller.py:1126`) is now the one resolver
+**What the doors became.**  `_match_representation` (`controller.py:1223`) is now the one resolver
 and it is read-only: it records nothing, touches no selection, notifies nobody, and a `ref` of `None`
 means the node's default -- the stored pick is deliberately not consulted, because it is what
-`pick <level>` writes rather than what `pick` repeats.  `choose` (`controller.py:1185`) is that match
-followed by `_apply_choice` (`controller.py:1188`), which stays the only door that writes `_picks`.
-`describe` (`controller.py:3616`) no longer calls the chooser at all; it answers with `representation_index` (what
+`pick <level>` writes rather than what `pick` repeats.  `choose` (`controller.py:1648`) is that match
+followed by `_apply_choice` (`controller.py:1660`), which stays the only door that writes `_picks`.
+`describe` (`controller.py:3734`) no longer calls the chooser at all; it answers with `representation_index` (what
 this call describes), `published_representation` (what the session will draw) and `requested` (which level it
 was handed, `None` when it was handed none), so a read that named another level cannot be mistaken for
 a pick that made it current.  This is 10.69's rule -- a report reads published state, it does not
 issue a command -- applied to the one verb that was still on the wrong side of it, and it is the same
 rule 10.69 found broken in the status line and 10.71 found broken in every silent fallback.  The
-outliner's own half is `session_selection()` (`hierarchy_outline.py:1417`) and
-`publish_settled_selection()` (`hierarchy_outline.py:1433`), and `set_filter`
-(`hierarchy_outline.py:1528`) ends on the second one (at :1564, :1565) whatever the filter left behind.
+outliner's own half is `session_selection()` (`hierarchy_outline.py:1474`) and
+`publish_settled_selection()` (`hierarchy_outline.py:1490`), and `set_filter`
+(`hierarchy_outline.py:1585`) ends on the second one (at `:1621`, `:1622`) whatever the filter left behind.
 
 **Two guards that failed open.**  The filter never announced a shrunk band, and the reason was not one
 bug but two independent ones in the same expression.  First, `set_filter` computed the after-set from
@@ -6291,7 +6291,7 @@ it, so `kept_after == kept_nodes` held on every search and the emit flag was fal
 had refused every index.  Second, that flag was `emit = bool(rows) and ...`, which made an empty
 candidate list its own refusal -- so the case that most needs the announcement, a search that hides
 every chosen row, was the case structurally unable to make it.  `set_selected_rows`
-(`hierarchy_outline.py:1470`) is not the rescue either: `index_for_row` (`:605`) hands back an invalid
+(`hierarchy_outline.py:1496`) is not the rescue either: `index_for_row` (`:605`) hands back an invalid
 index for a hidden row and the method drops it, shrinking the widget's band without a word to anyone.
 What the panel and the session disagree about after that is not cosmetic: `describe`, the material
 editor, the viewport highlight and the CLI all read the published selection, so they keep answering for
@@ -6300,19 +6300,19 @@ nodes nobody can see.  Measured on HEAD, choosing rows 0/1/2 and searching `#0` 
 still holding all three, with **zero** `set_selection` calls in either case.
 
 **The event chain, and what it is not.**  A pick that reached a row outside the band changed the
-selection and published only `pick`; the band check at `controller.py:1195` and the `selection` publish
+selection and published only `pick`; the band check at `controller.py:1292` and the `selection` publish
 at `:1204` are new here, and the publish is conditional so a pick inside the band stays one event.  The
 other half of the report was about the consumer, and reading
 it is what changed the shape of this ruling: `facade.ControllerBridge.add_selection_listener`
-(`facade.py:2786`) has **no caller anywhere in `atreeviewer`** -- the AST walk in the new
+(`facade.py:2938`) has **no caller anywhere in `atreeviewer`** -- the AST walk in the new
 `TestModuleHygiene` case proves it -- because the outliner pushes its rows and reads them back from its
 own model, which is 10.42's one-way door.  So the honest fix is not a longer whitelist.  One name,
-`facade.SELECTION_EVENT` (`facade.py:2501`), now says which channel the bridge forwards, and it is the
-name `HeadlessController.notify` already routes into `_selection_listeners` (`controller.py:449`,
-`:461`); the pairing is pinned by `test_the_ui_forwards_the_event_the_controller_publishes`, because
+`facade.SELECTION_EVENT` (`facade.py:3211`), now says which channel the bridge forwards, and it is the
+name `HeadlessController.notify` already routes into `_selection_listeners` (`controller.py:837`,
+`:846`); the pairing is pinned by `test_the_ui_forwards_the_event_the_controller_publishes`, because
 `atreeviewer/ui/facade.py` imports nothing from `atreeviewer.cli` -- module scope or otherwise -- and
 must not.  What the shipped window still does **not** have is a subscriber: the chain ends at
-`_forward_selection` (`facade.py:2792`), which is documented as unwired rather than described away, and
+`_forward_selection` (`facade.py:2944`), which is documented as unwired rather than described away, and
 the hygiene case fails the day somebody wires it so this paragraph has to be rewritten with the real
 chain.  Wiring it is a design decision, not a leak: with the outliner as the only writer of the
 session's band, a listener would have one possible client and that client already knows.
@@ -6328,15 +6328,15 @@ number in 10.70 had moved -- `Selection` was cited at `controller.py:177` and is
 `1204`/`:main_window.py:1220`, the `node_ids refused` swallow `1057`/`:1072`.  All fifteen are corrected
 above their own rulings now.  The `debug_layers()` list in section 4 was the substantive one: five names,
 while `channels.DEBUG_LAYER_NAMES`, `protocol.DEBUG_LAYERS`, 9.2 of this file and
-`test_cli_end_to_end.py:1227` all hold six, so a reader who took section 4 at its word built a panel
+`test_cli_end_to_end.py:1245` all hold six, so a reader who took section 4 at its word built a panel
 missing `voxel_grid_hint`.  Section 4 now lists six and names the ruling that froze them.
 
 **The gate.**  Thirteen new cases and one rewrite, and each behavior above has one on the real controller
 rather than on the stand-in, because 10.70's diagnosis still holds: `FakeController.choose`
-(`facade.py:2254`) answers `ref is None` with `default_representation` (`:2266`) and counts
+(`facade.py:2795`) answers `ref is None` with `default_representation` (`:2808`) and counts
 `set_selection` calls, so it has always behaved the way the product was documented to.  That is why the
 UI case `test_the_controller_default_entry_gives_the_default_back` fails on HEAD only on its status line
-(`representation None` where the restored representation belongs, `hierarchy_outline.py:1846`) and why the
+(`representation None` where the restored representation belongs, `hierarchy_outline.py:1872`) and why the
 semantics are gated elsewhere.  In `tests/test_cli_end_to_end.py`, `SyntheticSessionTest` holds
 `test_pick_defaults_to_the_selected_node`, which had been asserting the regression by name --
 `kept = self.ok("pick", "bare pick keeps the stored choice")` plus `assertFalse(kept["changed"])` -- which is the
@@ -6384,7 +6384,7 @@ the frame; that is 10.70's non-claim untouched, and this ruling changes which re
 picks, not whether the act is remembered.  Choosing still does not draw (10.42, still asserted by
 `test_choosing_a_representation_never_draws_the_row`), picks still do not cascade to children, and
 nothing here persists a pick across processes.  `describe`'s three keys are additive and the verb has
-no production UI caller -- the only two are the CLI dispatch at `controller.py:3932` and `:3935` --
+no production UI caller -- the only two are the CLI dispatch at `controller.py:4050` and `:3935` --
 so the read-only change is invisible to the window and visible on the wire, which is where the report
 read it from; an inspector that later wants it must ask, not assume the ask moved the band.  And the
 documentation half is bounded: the citations corrected above are the ones the report named plus the ones
@@ -6414,7 +6414,7 @@ measured there: the previous writer is not always a window that held the panels 
 self test is such a writer.  Three startup cases built their shells with
 `make_window(..., restore_layout=False)` and no `settings=` (then `tests/test_ui_app.py:1224`, `:1880`,
 `:4477`), and one CLI smoke driver built `MainWindow(controller=controller)` the same way (then
-`tests/test_cli_end_to_end.py:4358`), so they wrote the product's own `PerLeafLab`/`ATreeViewer` keys --
+`tests/test_cli_end_to_end.py:4389`), so they wrote the product's own `PerLeafLab`/`ATreeViewer` keys --
 `_fresh_settings` exists precisely because the suite may not (`tests/test_ui_app.py:640`) -- and the last
 of them archived a window holding `viewport:1` alone.  An earlier build healed that silently, by
 overwriting the store on every launch; honouring the store turned the archive into the arrangement.
@@ -6439,7 +6439,7 @@ empty note means the archive was applied as written.  This is 10.71's rule -- a 
 was taken -- read at the one seam where a fallback had been made of geometry instead of a value.
 
 **The writers.**  Those four sites now pass a scratch store (`tests/test_ui_app.py:1225`, `:1882`,
-`:4482`, `tests/test_cli_end_to_end.py:4364`), so the suite cannot leave a window nobody opened in
+`:4482`, `tests/test_cli_end_to_end.py:4395`), so the suite cannot leave a window nobody opened in
 somebody's arrangement.  `TestProcessExitCodes` still writes the real keys and is left that way on
 purpose: it launches the product in a child through `run_gui`, the product owns that store, and what it
 archives is a complete self-consistent window.  Keeping a person's arrangement out of the test run
@@ -6464,13 +6464,13 @@ expected to do -- the archive was never wrong before, because nobody read it.
 said a different thing about the same list.  `docs/CONTRACT.md:180` froze the API sketch as
 "coarse to fine, mesh last"; `docs/CONTRACT.md:720` recorded as *container errata* that
 "coarse to fine order is the stored `voxel_representation_indices` order; the finest voxel entry is
-the last one"; and `atreeviewer/cli/_fallback.py:31-33` stated the v4 fact and then refused
-it: a node's range "is stored **fine to coarse**, LOD0 first, where format 3 stored it coarse
-to fine.  The display order the viewer contract freezes stays coarse to fine".  Both halves
-were true at once, which is the definition of a contract that has started to disagree with
-the file it describes.  The reader reconciled them by sorting, `np.argsort(-errors,
-kind="stable")`, in `core/model.py` and in its fallback mirror.  That sort is gone from the
-core reader; the mirror survives at `atreeviewer/cli/_fallback.py:1271-1274`.
+the last one"; and `atreeviewer/cli/_fallback.py:31-33` at that tree stated the v4 fact and
+then refused it: a node's range "is stored **fine to coarse**, LOD0 first, where format 3
+stored it coarse to fine.  The display order the viewer contract freezes stays coarse to
+fine".  Both halves were true at once, which is the definition of a contract that started to
+disagree with the file it describes.  The reader reconciled them by sorting, `np.argsort(
+-errors, kind="stable")`, in `core/model.py` and in its fallback mirror.  Both sorts are gone
+now: `HierarchyIndex.representations` and `FallbackResource.representations` each walk the span.
 
 **The decision.**  It goes the other way, and this is the frozen form of it.
 
@@ -6510,27 +6510,27 @@ mesh as the "finest" thing a node has.  That is why 10.80 names its helpers afte
 
 **What this retires, and what has landed.**  `docs/CONTRACT.md:180` and `docs/CONTRACT.md:721-723`
 are marked in place as superseded by this ruling, and `docs/FORMAT.md` 8.1 is restated on values.
-The core reader has moved: its docstring at `atreeviewer/core/model.py:673-691` states the stored
-order and says no sort may be added there, and `voxel_label` at `:1287-1295` prints the rank from
-the stored span with LOD 0 named as the finest level.  The degraded reader has not:
-`atreeviewer/cli/_fallback.py:1257-1258` still opens "Coarse to fine voxel levels, then the node's
-mesh, as the contract orders them", and `:1271-1274` sorts by descending `lod_error`, so it hands
-back the retired rank and prints a number that disagrees with the core reader's for the same node
-and level.  That is the remaining half of this ruling rather than a new one: 10.81's parity gate
-is the check that has to fail on it, and the fix is the sort's deletion, not a second opinion.
+The core reader has moved: its docstring at `atreeviewer/core/model.py:689-707` states the stored
+order and says no sort may be added there, and `voxel_label` at `:1304-1312` prints the rank from
+the stored span with LOD 0 named as the finest level.  The degraded reader agrees: its mirror
+opens "The node's representations in the order the container stores them" and walks the span
+with no sort, so it hands back the same rank the core reader does for the same node and level.
+Its own docstring records what the sort cost -- 146 of D's 291 nodes labelled the wrong way --
+and that is the disagreement 10.81's parity gate refuses to let come back, so nothing here
+waits on the deletion of a sort any more; the deletion is the merged tree.
 
 **Why a recorded pick survives the flip.**  Because a pick is stored as a representation id, not as a
-position: `self._picks[int(node)] = int(rep_index)` at `atreeviewer/cli/controller.py:1556`,
-read back by `chosen_representation` at `:1819-1824`.  What does not survive is a *transcript*: a
+position: `self._picks[int(node)] = int(rep_index)` at `atreeviewer/cli/controller.py:1674`,
+read back by `chosen_representation` at `:1956-1963`.  What does not survive is a *transcript*: a
 recorded `pick 2` line is a list index (`atreeviewer/cli/protocol.py:64`), and its target
 moves with this ruling.  10.83 is the mitigation -- every reply names the values as well as
 the slot, so an old line can be re-read against the file it came from.
 
-**Waiting on code.**  Only the degraded half is open now.  `atreeviewer/core` belongs to dev1 and
-`atreeviewer/cli` to dev4 (`docs/CONTRACT.md:15`, `:49`), the core sort is gone, and what is
-left is `cli/_fallback.py:1257-1274`: its docstring at `:1258-1266` still asks for a
-reorder, and the label at `:1285` numbers LOD 0 as the coarsest of it.  `docs/CONTRACT.md:180`
-already reads "stored fine-to-coarse, mesh last", so this records state, not a target.
+**What was waiting, and what is closed.**  `atreeviewer/core` was dev1's and `atreeviewer/cli`
+was dev4's (`docs/CONTRACT.md:15`, `:49`); both sorts are gone from the merged tree, so the
+paragraph above that opened "Waiting on code" is a record of who owned which half, not an
+open item.  `cli/_fallback.py`'s `representations` states the stored order where it used to
+ask for a reorder, and its label numbers the stored rank; `docs/CONTRACT.md:180` reads the same.
 
 ## 10.80 Coarsest and finest are named by value, over voxel rows, with one tie-break
 
@@ -6546,27 +6546,27 @@ already reads "stored fine-to-coarse, mesh last", so this records state, not a t
 
 The comparison is over the node's **voxel** representations.  A mesh row is excluded, not
 because it is unimportant but because its `lod_error` is a placeholder: 0.0 in the file
-(`docs/FORMAT.md` section 5), and `atreeviewer/core/model.py:717` sets the same value on the
+(`docs/FORMAT.md` section 5), and `atreeviewer/core/model.py:733` sets the same value on the
 viewer side.  0.0 is the minimum of every ladder, so including the mesh would make every mesh
 the "finest level" and every branch node default to a mesh it does not own.
 
-**The only entry points.**  `finest_voxel` (`atreeviewer/core/model.py:104`) and
+**The only entry points.**  `finest_voxel` (`atreeviewer/core/model.py:115`) and
 `coarsest_voxel` (`:130`), landed, are the names dev7 proposed at
 `docs/order_impact.md:528-529`.  No other call site computes an extremum: a second
 implementation is a second opinion, which section 10.2 already forbids for this rule.
-Two stand-ins are tolerated, `controller.py:441` and `facade.py:948`, for 10.81's reasons.
+Two stand-ins are tolerated, `controller.py:538` and `facade.py:957`, for 10.81's reasons.
 
 **The rule that is *not* changed.**  Section 9.5's three branches stay exactly as written
 (`docs/CONTRACT.md:741-742`): a branch node takes its coarsest voxel level, a leaf that owns a
 mesh takes the mesh, any other node takes its finest voxel level, `None` only when there is no
 geometry.  Only the *resolution* of "coarsest" and "finest" moves, from a slot to a value.  In
 the merged code calls the helpers instead of a slot --
-`atreeviewer/core/resource.py:357` and `:365`, `atreeviewer/cli/controller.py:1467` and `:1471`
-and `:1500`, `atreeviewer/ui/facade.py:2532` and `:2537` -- which is what 10.81 asked for.
+`atreeviewer/core/resource.py:357` and `:365`, `atreeviewer/cli/controller.py:1566` and `:1570`
+and `:1607`, `atreeviewer/ui/facade.py:2678` and `:2683` -- which is what 10.81 asked for.
 
 **Parity is part of the ruling.**  `AtreeResource.default_representation`
 (`atreeviewer/core/resource.py:326`) and `HierarchyProjection._build_representatives`
-(`atreeviewer/core/model.py:1118`) must resolve to the same row for every node of every fixture.
+(`atreeviewer/core/model.py:1134`) must resolve to the same row for every node of every fixture.
 This is dev7's requirement (`docs/order_impact.md:580-587`) and it survives the merge: the
 parity is what proves the two sites were rewritten the same way, and the fixture it needs is
 one whose ladder has at least two levels and a *repeated coarsest* value, because that is the
@@ -6594,18 +6594,18 @@ comments on the tree this section was cut at; the merged tree answers every one 
 |------|------|
 | `atreeviewer/core/resource.py:344` | was `return reps[0]`; now `coarse = coarsest_voxel(reps)` at `:357` |
 | `atreeviewer/core/resource.py:348` | was `return reps[-1]`; now `return finest_voxel(reps)` at `:365` |
-| `atreeviewer/cli/controller.py:1046` | was `index == len(reps) - 1`; now the recorded id is compared at `:1374` |
-| `atreeviewer/cli/controller.py:1125` | was `picked = reps[0]`, the degraded branch rule; now `_coarsest_voxel(reps, index)` at `:1467` |
-| `atreeviewer/cli/controller.py:1129` | was `picked = reps[-1]`, the degraded finest; now `_finest_voxel(reps, index)` at `:1471` |
-| `atreeviewer/cli/controller.py:1154` | was `return reps[-1]` when the default could not be matched; now `_finest_voxel(reps, int(node))` at `:1500` |
-| `atreeviewer/ui/facade.py:2266` | was `return dict(rows[0])`; now `coarsest_voxel(voxels)` at `:2532` |
-| `atreeviewer/ui/facade.py:2270` | was `return dict(rows[-1])`; now `finest_voxel(voxels)` at `:2537` |
-| `atreeviewer/cli/controller.py:1118-1119` | comment gone; `:1460-1465` states the value rule where the branch runs |
-| `atreeviewer/cli/_fallback.py:1082-1083` | comment gone; `:1263-1264` still states the retired reading |
+| `atreeviewer/cli/controller.py:1046` | was `index == len(reps) - 1`; now the recorded id is compared at `:1474` |
+| `atreeviewer/cli/controller.py:1125` | was `picked = reps[0]`, the degraded branch rule; now `_coarsest_voxel(reps, index)` at `:1566` |
+| `atreeviewer/cli/controller.py:1129` | was `picked = reps[-1]`, the degraded finest; now `_finest_voxel(reps, index)` at `:1570` |
+| `atreeviewer/cli/controller.py:1154` | was `return reps[-1]` when the default could not be matched; now `_finest_voxel(reps, int(node))` at `:1607` |
+| `atreeviewer/ui/facade.py:2266` | was `return dict(rows[0])`; now `coarsest_voxel(voxels)` at `:2678` |
+| `atreeviewer/ui/facade.py:2270` | was `return dict(rows[-1])`; now `finest_voxel(voxels)` at `:2683` |
+| `atreeviewer/cli/controller.py:1118-1119` | comment gone; `:1556-1563` states the value rule where the branch runs |
+| `atreeviewer/cli/_fallback.py:1082-1083` | comment gone; `representations` now states the order it walks |
 
-**What replaces the stand-ins.**  `atreeviewer/ui/facade.py:2532` and `:2537` answer a
+**What replaces the stand-ins.**  `atreeviewer/ui/facade.py:2678` and `:2683` answer a
 session that has no pick and no default by value, through `coarsest_voxel` and
-`finest_voxel` with `sole_row` (`:996`) behind them; `dict_rows[0]` is a comment at `:840`.  A node
+`finest_voxel` with `sole_row` (`:1005`) behind them; `dict_rows[0]` is a comment at `:849`.  A node
 whose representation the session cannot resolve reports that it cannot resolve it, per 10.71's
 rule that a value the asset never stated is reported as unstated: the answer is `None` plus a
 note, and the draw set skips the node, which is the shape 10.42 already gives a node that is on
@@ -6613,24 +6613,24 @@ the frame with nothing to draw.
 
 **What is out of scope, stated so nobody sweeps it up.**  `entries[0]` at
 `atreeviewer/render/renderer.py:1100` and `:1145` selects a *draw entry*, `rows[0]` at
-`atreeviewer/ui/hierarchy_outline.py:1600` an outline row, `rows[0]` at `facade.py:1800` a bounds
-readout and `type(rows[0])` at `facade.py:1026` a boundary note.  None of them is a representation
+`atreeviewer/ui/hierarchy_outline.py:1626` an outline row, `rows[0]` at `facade.py:1943` a bounds
+readout and `type(rows[0])` at `facade.py:1035` a boundary note.  None of them is a representation
 pretend to know their ordering semantics.
 
 **The gate.**  The check is static, because the failure mode is a call site that runs fine and
 picks the wrong level: a rule in `tests/test_static_rules.py`, which is already the home of
 source-shaped rules, that fails on any banned form whose receiver names a representation list
 (`reps`, or `entries`/`rows` produced by a `representations` boundary) outside the two helpers.
-It is paired with the fixture rule of 10.80, and the same file carries the retired reading as
+It is paired with the fixture rule of 10.80, and the same file gates the degraded branch as
 an assertion today: `test_the_degraded_lod_rule_still_picks_the_finest_voxel_for_a_meshless_leaf`
-(`tests/test_static_rules.py:1078`) takes `trimmed[-1]` as the finest at `:1116` and pins
-"representations must arrive coarse to fine" at `:1126`, so the case moves with the sort.
+(`tests/test_static_rules.py:1113`) fails if a meshless leaf stops answering with the least
+`lod_error` voxel row, which is the case that had to move with the sort.
 
-**Waiting on code.**  The core half of this landed: dev1's two helpers exist and every read
-in the table above was rewritten in the merge, so `atreeviewer/core`,
-`atreeviewer/cli/controller.py` and `atreeviewer/ui/facade.py` are clean.  What is open is
-dev4's degraded reader (`cli/_fallback.py:1257-1274` sorts, `:1263-1264` explains why) and the rule
-that pins it (`tests/test_static_rules.py:1126`, dev4's half per the tree at `:54`); both in one commit.
+**What landed of this.**  dev1's two helpers exist and every read in the table above was
+rewritten in the merge, so `atreeviewer/core`, `atreeviewer/cli/controller.py` and
+`atreeviewer/ui/facade.py` are clean, and dev4's degraded reader is clean too: the sort and
+the "representations must arrive coarse to fine" assertion are both gone from the merged
+tree, so the reader and its rule moved in one commit as this section asked.
 
 ## 10.82 A node span whose lod_error decreases is refused; a tie is not
 
@@ -6640,7 +6640,7 @@ that pins it (`tests/test_static_rules.py:1126`, dev4's half per the tree at `:5
 
 **The message, landed.**  One ASCII line, identical in both readers: `node %d voxel span is not
 stored fine to coarse: lod_error %g then %g at representation %d, payload byte %d`
-(`atreeviewer/core/container.py:657-668`, mirrored at `atreeviewer/cli/_fallback.py:1012-1017`).
+(`atreeviewer/core/container.py:672-683`, mirrored at `atreeviewer/cli/_fallback.py:1018-1023`).
 It names the node id, both values and the byte offset of the offending `lod_error` lane, as this
 ruling froze, and adds the representation id: a refusal that cannot be pointed at in a hex dump
 cannot be filed against the builder, and `single_line_ascii` keeps the line single.
@@ -6652,14 +6652,14 @@ outright, so the only way to learn "increasing" from "non-decreasing" on real da
 
 **The mirror rule.**  `atreeviewer/cli/_fallback.py` is an independent reader and must be
 neither looser nor stricter, for the reason 10.79 made concrete: a reader that sorts cannot
-report a disorder it repaired.  The refusal now exists on both sides (`_fallback.py:993-1018`),
+report a disorder it repaired.  The refusal now exists on both sides (`_fallback.py:999-1024`),
 but the degraded reader still re-orders what it returns at `:1271-1274`, so it checks the span
 and then prints the ladder the retired way -- 10.79's open half, seen from the gate side.
 
 **Where it sits in the gate order.**  After the container and version gates
 (`atreeviewer/core/container.py:312-338`) and the array-table agreement check (`:371-384`), and
 inside the node-table pass that already refuses a span reaching outside the index array
-(`atreeviewer/core/model.py:666-670`, and `validate_tree` stage 3 at `container.py:628-636`).  A span
+(`atreeviewer/core/model.py:682-686`, and `validate_tree` stage 3 at `container.py:643-651`).  A span
 that decreases is a *node* property, so the node id is in hand at that point; the same check
 inside `ContainerHeader.validate` would have no node id to print, which is why it is stage 4.
 
@@ -6673,7 +6673,7 @@ file cannot be misread as a v4 one, alongside the version gate itself
 (`SUPPORTED_FORMAT_VERSIONS = (4,)`, `atreeviewer/core/container.py:37`).
 
 **Waiting on code.**  Nothing for the refusal itself: it is in both readers
-(`container.py:640-669`, `_fallback.py:993-1018`), `validate_tree` and the oracle's hierarchy pass
+(`container.py:655-684`, `_fallback.py:999-1024`), `validate_tree` and the oracle's hierarchy pass
 state the same five stages in the same order, and the four shipped assets clear it with
 `decreasing_spans` = 0.  What is still open is the display half this gate protects, the
 degraded sort named above, and the fixture pair 10.81 asks both owners to keep cross-checked.
@@ -6684,7 +6684,7 @@ degraded sort named above, and the fixture pair 10.81 asks both owners to keep c
 accepts an index-or-label (`atreeviewer/cli/protocol.py:46`), and
 `HeadlessController._match_representation` resolves in the documented order -- exact label, then
 a kind that names one row, then a list index, then a representation id
-(`atreeviewer/cli/controller.py:1086-1093`).  What changes is *which list* the index counts and
+(`atreeviewer/cli/controller.py:1183-1190`).  What changes is *which list* the index counts and
 *what the reply says back*.
 
 **The decision.**
@@ -6696,23 +6696,23 @@ a kind that names one row, then a list index, then a representation id
 - Every reply that presents a representation carries, next to the slot, the values that make the
   slot readable: `index`, `lod_error`, and a new `lod_index`, which is 0 for the finest voxel
   level and `null` for a mesh row, because a mesh is not a rung (10.79).  `lod_index` is the same
-  number `voxel_label` prints (`atreeviewer/core/model.py:1287-1295`), so a human reading a label
+  number `voxel_label` prints (`atreeviewer/core/model.py:1304-1312`), so a human reading a label
   and a tool reading a key agree.
 - `protocol.py:61`'s one-line description reads "representations of one node, in stored order:
   voxel levels from LOD0 (finest), then the mesh appended after them"; the retired "coarse voxel
   to mesh" text is gone, and the `pick` row at `:55` states the same index rule in its prose.
 
 **What is on the wire, measured on this branch.**  `representations` rows already carry `index`
-(`atreeviewer/cli/controller.py:1368`) and, through `_representation_row`, the keys `node`,
+(`atreeviewer/cli/controller.py:1467`) and, through `_representation_row`, the keys `node`,
 `representation_index`, `kind`, `label`, `lod_error`, `is_voxel`, `space`
-(`atreeviewer/cli/controller.py:1222-1247`).  A `pick` reply carries `node`,
+(`atreeviewer/cli/controller.py:1319-1344`).  A `pick` reply carries `node`,
 `representation_index`, `kind`, `label`, `lod_error`, `space`, `changed`, `selected`
-(`atreeviewer/cli/controller.py:1381-1390`).  So `lod_error` is already there and `lod_index` is
+(`atreeviewer/cli/controller.py:1480-1489`).  So `lod_error` is already there and `lod_index` is
 the only new key on either reply; `index` is the one addition to the `pick` reply.  No key is
 renamed or removed by this ruling, which keeps it out of 10.87's way.
 
 **Why the reply is the mitigation for a recorded session.**  A pick is persisted as a representation
-id (`atreeviewer/cli/controller.py:1614-1620`), so an in-place upgrade of a settings file cannot
+id (`atreeviewer/cli/controller.py:1732-1738`), so an in-place upgrade of a settings file cannot
 mis-resolve; what can go stale is a *transcript* -- the CLI lines a report or a bug file quotes,
 where `pick 2` is a position (`docs/order_impact.md:566` calls this risk R1).  A reply that names
 `index`, `lod_index` and `lod_error` together lets an old line be re-read against the asset it
@@ -6720,7 +6720,7 @@ came from instead of guessed at.
 
 **Waiting on code.**  dev4 owns `atreeviewer/cli` (`docs/CONTRACT.md:49`).  The `protocol.py` prose
 landed with the order, and the UI boundary already publishes the rank through `lod_index_of` and
-`fill_lod_indices` (`atreeviewer/ui/facade.py:871-923`); the CLI replies themselves still do not.
+`fill_lod_indices` (`atreeviewer/ui/facade.py:880-932`); the CLI replies themselves still do not.
 
 ## 10.84 Measurement prose states its end, not its slot
 
@@ -6742,15 +6742,15 @@ the time of the measurement, so a reader cannot mistake it for the order in forc
 **The tools are the part that can be checked mechanically.**  `tools/_nvab.py` and
 `tools/_nvdata.py` print per-representation tables, and their level selection is kind-based
 rather than slot-based: `[r for r in reps if r["kind"] == "mesh"]`
-(`tools/_nvab.py:187`) and the same shape at `tools/_nvdata.py:63-64`.  What did not move is the
-printed vocabulary: `tools/_nvab.py:185-186` still labels the column `cluster` and `:199` reads
-`mesh[0]["cluster"]`, which a current CLI reply does not carry, so both tools fail on a v4 file
-before they can mislead.  Any new selection of a ladder end goes through the helpers of 10.80.
+(`tools/_nvab.py:198`) and the same shape at `tools/_nvdata.py:70-71`.  What also moved is the
+printed vocabulary: `tools/_nvab.py:196-197` labels the column `rep=` and reads
+`r["representation_index"]`, and `:212` passes that id to `assembly_bounds`, so neither tool
+asks a v4 reply for a `cluster` it no longer carries.  New ladder ends go through 10.80.
 
 **One correction to the draft this ruling merges.**  `docs/order_impact.md` asks for an owner of
 the synthetic fixture that derives a node's `lod_error` from its levels, citing
-`tests/fixtures/synth_assets.py:217`.  On the merged tree, that derivation is
-already value-based: `tests/fixtures/synth_assets.py:220-223` computes
+`tests/fixtures/synth_assets.py:258`.  On the merged tree, that derivation is
+already value-based: `tests/fixtures/synth_assets.py:261-264` computes
 `lod = max((builder.voxel_specs[level].lod_error for level in levels), default=0.0)` under the
 comment "PackedNode::lodError is the error of the node's coarsest representation, so the last
 entry of the fine to coarse chain. Taking the largest error keeps that true whatever order the
@@ -6793,7 +6793,7 @@ the *fill*, not a promise that runs cannot be shared, reordered or interleaved b
 builder.  The viewer's own contract already routes these questions through nodes: the API sketch
 pins `representation_owner_instance` and `representation_owner_node` at `docs/CONTRACT.md:181-184`
 as "owning leaf's, for mesh", and the degraded reader builds both owner maps inside its node walk
-(`atreeviewer/cli/_fallback.py:1073-1080`), where it also refuses to invent a space for a mesh
+(`atreeviewer/cli/_fallback.py:1085-1092`), where it also refuses to invent a space for a mesh
 named by an internal node (`:1111-1115`, "Answering the retired spelling here would state a space").
 That refusal is the same instinct as this ruling, and this ruling makes it a rule for the whole
 tree.
@@ -6834,11 +6834,11 @@ are gone now; the landed shape is at the end of this ruling.
 would leave every caller still passing the old word silently on the wrong branch.  The sites at
 the snapshot were: the defaults `atreeviewer/render/geometry.py:829` and `:1303`,
 `atreeviewer/cli/_fallback.py:549`, `atreeviewer/render/_fake.py:238`, `:316`, `:355`, `:640`,
-`atreeviewer/ui/facade.py:2075`, `:2103`, `:2434`, the branch writes at `_fallback.py:925` and
-`:940`, the comparisons at `core/resource.py:733` and `cli/controller.py:1485`, the read-back at
-`controller.py:1474`, the constants at `core/model.py:25-26`, the synthetic asset writer at
-`tests/fixtures/synth_assets.py:157-159`, and the pixel assertions at
-`tests/test_render_voxel.py:2017`, `:2023`, `:2046`.  Refusing at the same commit as the rename
+`atreeviewer/ui/facade.py:2218`, `:2103`, `:2434`, the branch writes at `_fallback.py:931` and
+`:940`, the comparisons at `core/resource.py:733` and `cli/controller.py:1584`, the read-back at
+`controller.py:1573`, the constants at `core/model.py:25-26`, the synthetic asset writer at
+`tests/fixtures/synth_assets.py:198-200`, and the pixel assertions at
+`tests/test_render_voxel.py:2023`, `:2023`, `:2046`.  Refusing at the same commit as the rename
 made every miss a loud failure at the site that missed it; a refusal after the rename would have
 rendered wrong geometry meanwhile, and a refusal before it would have forced the rename to be a
 no-op.  Both landed together, so the list above records what had to move under dev1 to dev4; it
@@ -6849,23 +6849,23 @@ raised for a malformed transform (`geometry.py:876-879` at the snapshot), naming
 given and the two it accepts.  The precedent for refusing an unknown space rather than guessing
 was already in `core`: `HierarchyIndex.space_name` raises when no node references a
 representation, because "guessing would silently render the geometry in the wrong space".  After
-10.87 moved the code, that raise is `atreeviewer/core/model.py:620-632` (the raise itself is at
+10.87 moved the code, that raise is `atreeviewer/core/model.py:636-648` (the raise itself is at
 `:630-632`), not the `:412-416` and `:429-430` this ruling first cited.
 
 **What this ruling does not touch.**  No byte moves.  Lane 21 is one `u32` in a
 `DRAW_PARAMS_LANES`-wide record and its encoding (0/1) is unchanged; only the strings that map
 onto it change, and the set of strings that reach it.  Nor does this ruling rename the *noun*
 "part" where it was a label for the builder's source-mesh concept: the node row key and the
-summary counts are 10.87's business and they moved -- `cli/controller.py:1321` publishes
-`mesh_representation`, `ui/facade.py:3232` reads it, and `core/resource.py:805-809` explains
+summary counts are 10.87's business and they moved -- `cli/controller.py:1418` publishes
+`mesh_representation`, `ui/facade.py:3384` reads it, and `core/resource.py:805-809` explains
 that `part_index` has no v4 source.  One change is a value of a space field, the other the name
 of a thing.  The disk format has no space field at all: version 4 removed the per-instance part
-index, so the space is a *derived* answer (`core/model.py:363` and `:390`), not a stored one.
+index, so the space is a *derived* answer (`core/model.py`, `HierarchyProjection.space_name`), not a stored one.
 
 **Wire-visible consequence, landed.**  The `space` key in a `representations` row
-(`atreeviewer/cli/controller.py:1246`) and in a `pick` reply (`:1387`, and `:3989` on a geometry
+(`atreeviewer/cli/controller.py:1523`) and in a `pick` reply (`:1691`, and `:4339` on a geometry
 row) answers from `SPACES = (SPACE_LOCAL, SPACE_ASSEMBLY)` at `:100-102`, and an unrecognised
-string is refused at `:115-121`.  `docs/CONTRACT.md:184` carries the corrected API sketch.
+string is refused at `:114-122`.  `docs/CONTRACT.md:184` carries the corrected API sketch.
 
 **Landed.**  `render/geometry.py:91-93` is the `DRAW_SPACE_*` table, `:842-858` is
 `normalize_draw_space` (it raises `GeometryUploadError` on a value outside the table), `:861-863`
@@ -6885,7 +6885,7 @@ how far each of them reaches.  `docs/NAMING.md` owns the *spellings* (dev2); thi
   `:65` and `voxel_representation_indices` at `:64` in place of the retired spellings), the
   record dtype fields (`NODE_DTYPE` at `:878` with `mesh_representation_index` at `:892` and
   `REPRESENTATION_DTYPE` at `:901` with `num_verts` at `:908`) and the second reader's copies
-  (`atreeviewer/cli/_fallback.py:74`, `:249-256`) all moved in **one** commit, as this ruling
+  (`atreeviewer/cli/_fallback.py:76`, `:249-256`) all moved in **one** commit, as this ruling
   required, because a half-renamed tree is invisible at import and worse than either endpoint.
 - `docs/FORMAT.md` keeps the builder's identifiers as the byte authority and does not follow the
   rename.  Its "Names" paragraph says so already (`docs/FORMAT.md:42-50`): "`PackedCluster` is the
@@ -6898,30 +6898,30 @@ how far each of them reaches.  `docs/NAMING.md` owns the *spellings* (dev2); thi
   (`AssemblyTreeResources.cpp:59-72`, mirrored at `atreeviewer/core/container.py:84`) are the only
   description of where each array starts, and the builder states the arrays "are written in a
   fixed order" (`AssemblyTreeResources.h:158-159`).  `array_views` carves by span
-  (`atreeviewer/core/container.py:804`), so a Python identifier cannot move a byte.
+  (`atreeviewer/core/container.py:819`), so a Python identifier cannot move a byte.
 - Wire-visible keys move with the names, in the same commit.  `summary()` publishes the array
   counts under the array names (`atreeviewer/core/resource.py:836`,
-  `atreeviewer/cli/controller.py:1033-1054`, `atreeviewer/cli/_fallback.py:716`), so the
+  `atreeviewer/cli/controller.py:1130-1151`, `atreeviewer/cli/_fallback.py:718`), so the
   JSON a report reads changes too.  This is the part that is easy to miss and impossible to
   recover afterwards: an unchanged key with a renamed constant leaves two spellings of one thing
   in two different layers.
 
 **What protects the change.**  Both readers already assert name-set agreement at import, which is
 why a half-done rename fails rather than misreads: `assert set(array_dtypes()) == set(ARRAY_NAMES)`
-(`atreeviewer/core/container.py:688`), the header's `assert HEADER_FIELD_OFFSETS[_name] == _offset,
+(`atreeviewer/core/container.py:703`), the header's `assert HEADER_FIELD_OFFSETS[_name] == _offset,
 "header offset drift: " + _name` and field-set equality (`:134`, `:139-140`), and the second
 reader's table cross-check that raises `unknown array in the record table: %s`
-(`atreeviewer/cli/_fallback.py:266-267`).  The builder pins the sizes the same way it always has
+(`atreeviewer/cli/_fallback.py:268-269`).  The builder pins the sizes the same way it always has
 (`AssemblyTreeResources.cpp:108` `static_assert(sizeof(FileHeader) == 168, "FileHeader layout
 changed.");`), and a name change cannot disturb a `sizeof`.
 
 **What this ruling is not.**  It is not a license to rename the *disk* concepts in prose.  A
 `PackedCluster` row is still a cluster row in the builder's source, and a part is still what the
 baker handed the builder; those words stay in `docs/FORMAT.md` where they describe bytes.  Nor
-does it touch the two node keys that name a mesh relationship (`mesh_cluster`/`part` at
-`atreeviewer/core/resource.py:816`, `atreeviewer/cli/controller.py:1000`,
-`atreeviewer/ui/facade.py:2046`, `:2949`): those are `docs/NAMING.md`'s rows, and archived-key
-compatibility is ruled by 10.71's territory, not here.
+does it touch the two node keys that name a mesh relationship.  `mesh_cluster` and `part` are
+refusal entries now: `RETIRED_ROW_KEYS` (`atreeviewer/ui/facade.py:663`, the pair at `:666` and
+`:671`) and `RETIRED_WIRE_KEYS` (`atreeviewer/cli/protocol.py:179`).  They stay `docs/NAMING.md`'s
+rows, and archived-key compatibility is ruled by 10.71's territory, not here.
 <!-- naming:keep-end -->
 
 ## 10.88 Trailing payload bytes and an unknown flag bit are refused; a sparse material mask is not
@@ -6935,9 +6935,9 @@ this condition -- `AssemblyTreeResources.cpp:401`,
 `FALCOR_CHECK(cursor == payload.data() + payload.size(), "Assembly Tree file '{}' has trailing
 payload data.", path.string());` -- and a reader that silently truncates instead has thrown away
 the only evidence that the file and its table disagree.  This half is landed in both readers;
-after refusing a short payload (`atreeviewer/core/container.py:468-472`) the strict reader
+after refusing a short payload (`atreeviewer/core/container.py:476-480`) the strict reader
 refuses an over-long one at `:480-485` with "payload holds %d bytes, header promises %d bytes:
-%d trailing bytes past the array table", and `atreeviewer/cli/_fallback.py:779-784` carries the
+%d trailing bytes past the array table", and `atreeviewer/cli/_fallback.py:785-790` carries the
 same sentence at the same position, so `read_container` (`:492-507`) never slices a tail silently.
 
 **A limitation that has to be said out loud, or the rule is a lie.**  For a *compressed* asset the
@@ -6956,7 +6956,7 @@ value.  Locating the frame end marker to close the gap is possible and is *not* 
 header bit, `kFlagCompressed = 1` (`AssemblyTreeResources.cpp:31`), sets it only when it compresses
 (`:219`), and reads it back the same way (`:345`).  The viewer already refuses anything else --
 `if self.flags & ~FLAG_KNOWN_BITS` at `atreeviewer/core/container.py:334-338` with
-`FLAG_KNOWN_BITS = FLAG_COMPRESSED` at `:39`, mirrored at `atreeviewer/cli/_fallback.py:692-696`.
+`FLAG_KNOWN_BITS = FLAG_COMPRESSED` at `:39`, mirrored at `atreeviewer/cli/_fallback.py:694-698`.
 This ruling does not change code; it freezes the existing behavior so that a future bit is added
 deliberately, with the constant extended in both readers in the same commit.  Measured: `flags` is
 `1` in all eight shipped files, the four version 4 assets and the four archived version 3 ones
@@ -6999,7 +6999,7 @@ RootParentLODError at the root."  The root sentinel is a real value, not a zero:
 parent error is 1e10."
 (`ARP/Source/Samples/AssemblyTreeBaker/UnitTest/UnitTests.cpp:766-770`).  Neither field is redundant
 with the other, and the viewer keeps them apart: `("lod_error", "<f4")` at offset 40 and
-`("parent_lod_error", "<f4")` at offset 44 (`atreeviewer/core/container.py:981-982`).
+`("parent_lod_error", "<f4")` at offset 44 (`atreeviewer/core/container.py:996-997`).
 
 **Why the temptation exists now.**  The equality `child.parentMinError == parent.lodError` holds on
 every internal edge of every shipped v4 asset -- 2360/2360, 1572/1572, 1234/1234, 290/290 -- and it
@@ -7044,7 +7044,7 @@ children, and that a test may assert containment but never equality.
 
 **The gate.**  A synthetic asset with a two-level internal node whose `lod_error` and its children's
 `parent_lod_error` disagree (the writer's node record takes both as arguments:
-`tests/fixtures/synth_atree.py`, `NODE_DTYPE` fields at `atreeviewer/core/container.py:981-982`),
+`tests/fixtures/synth_atree.py`, `NODE_DTYPE` fields at `atreeviewer/core/container.py:996-997`),
 asserting that the LOD walk visits both levels and that `parent_lod_error` survives as the value that
 was written.  Fixture work follows `docs/CONTRACT.md:54`: the harness is dev4's and each developer owns
 its own files, and the writer this needs is `tests/fixtures/synth_atree.py`, which is dev1's.  It is

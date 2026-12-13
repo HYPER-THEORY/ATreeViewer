@@ -33,7 +33,7 @@ Rulings applied, in one line each. Section 6 records the wording and where it la
 * Q8 `parts_lost_below` becomes `rows_lost_below`, and the manifest gets no version field.
 * Q9 `voxel_label` / `mesh_label` stay byte for byte; the number they print becomes
   the LOD index, LOD0 finest.
-* Q10 the outliner badge keeps its index: `vox #7` stays, because `pick` consumes it.
+* Q10 the outliner badge keeps its index: `vox 7` stays (no hash), because `pick` takes an index.
 
 --------------------------------------------------------------------------------
 ## 1. Terminology boundary
@@ -111,7 +111,7 @@ in one commit, as this ruling required:
   `view[21] = 1 if str(space) == "assembly" else 0` is gone; lane 21 and
   `DRAW_PARAMS_LANES` did not move.
 * The `getattr(geo, "space", "part")` read that guessed a space is gone with the fallback
-  value: `render/geometry.py:1349` normalizes the member as a `GpuGeometry` is built and
+  value: `render/geometry.py:1352` normalizes the member as a `GpuGeometry` is built and
   `:1481` does the same on the pack path, so an absent or misspelled space raises instead
   of selecting a lane.
 * `atreeviewer/core/model.py::HierarchyIndex.space_name` (`:585-606`) still refuses an
@@ -268,7 +268,7 @@ core/model.py:
 | A39 | `HierarchyProjection._build_representatives(..., clusters, ...)` | `(..., representations, ...)` |
 | A40 | `HierarchyProjection._voxel_flat(voxel_cluster_indices, ...)` | `(voxel_representation_indices, ...)` |
 | A41 | module docstring: "what clusters a node owns, what space a cluster lives in", "a part's mesh clusters" | representation wording (D01) |
-| A42 | `voxel_label` / `mesh_label` | names unchanged; the `rank` parameter of `voxel_label` becomes `lod_index` (Q9) -- **open**, `model.py:1287` still reads `def voxel_label(node, rank, lod_error)`; formats in D02/D03 |
+| A42 | `voxel_label` / `mesh_label` | names unchanged; the `rank` parameter of `voxel_label` becomes `lod_index` (Q9) -- **open**, `model.py:1304` still reads `def voxel_label(node, rank, lod_error)`; formats in D02/D03 |
 
 core/resource.py:
 
@@ -400,7 +400,7 @@ render layer:
 | B13 | `summary()` keys | `clusters`, `voxel_clusters`, `mesh_clusters` | `representations`, `voxel_representations`, `mesh_representations` |
 | B14 | `summary()` key | `parts` | DELETE |
 | B15 | `summary()` key | `builder_version` | DELETE (v4 header, dev3) |
-| B16 | `describe` reply keys | `cluster`, `cluster_summary`, `published_cluster` | **`representations`** (Q7 ruling, not the round 1 proposal `representation`), `representation_summary`, `published_representation`. Reading recorded: `representations` is the *top level* key of the `describe` reply (controller.py:3736) and its value stays the bare integer row, exactly as `node` beside it stays an integer; the per-row key inside `representations[]`, `pick` and the summaries stays `representation_index` (B06), and `node_summary.representations` stays the list (B11). If the ruling meant the summary dict instead, only this row and the README sample change -- say so and the pass is one line |
+| B16 | `describe` reply keys | `cluster`, `cluster_summary`, `published_cluster` | **`representations`** (Q7 ruling, not the round 1 proposal `representation`), `representation_summary`, `published_representation`. Reading recorded: `representations` is the *top level* key of the `describe` reply (controller.py:3854) and its value stays the bare integer row, exactly as `node` beside it stays an integer; the per-row key inside `representations[]`, `pick` and the summaries stays `representation_index` (B06), and `node_summary.representations` stays the list (B11). If the ruling meant the summary dict instead, only this row and the README sample change -- say so and the pass is one line |
 | B17 | `representation_summary()` keys | `cluster`, `owner_node`, `owner_instance`, `space`, `kind`, `label`, `elements`, `bricks`, `voxels`, `material_runs`, ... | `representation_index`, `owner_node` / `owner_instance` per Q3/Q4, `space` values per A09, rest unchanged. Round 1 wrote `representation` here; it now matches B06, because the plural `representations` is reserved for B16 |
 | B18 | `Geometry.to_info()` keys | `cluster`, `space`, `elements`, `bricks` | `representation_index`, `space` (`local`/`assembly`), rest unchanged |
 | B19 | `channel` catalog entry key | `voxel_cluster` | `voxel_representation` |
@@ -447,7 +447,7 @@ where a careless reader will look for a migration that does not exist.
 | C03 | `dock/order`, `dock/visible` | `hierarchy`, `viewport`, `material` | unchanged |
 | C04 | `dock/version` | `LAYOUT_VERSION = 5` | unchanged by the rename. If dev1..dev8 change what the archived geometry means, the bump is a separate decision, not a naming one |
 | C05 | material preset files (`PRESET_FORMAT_KEY`, `PRESET_FORMAT_VERSION = 2`) | no retired key | unchanged |
-| C06 | `visual_acceptance.json` manifest | as merged, `tools/visual_acceptance.py`: `"representation_index"` per representation row (`:2996`), `"chosen_representation"` (`:3108`), `"rep_count"` (`:2994`, unchanged), the `[representation_index, kind]` pair doc (`:2971`) and `"rows_lost_below"` (`:2570`) | **all landed**, Q8 included: `parts_lost_below` became `rows_lost_below` because its `parts` means truncated outline rows (P4 wearing a domain-shaped name), which is the ruling rather than a carried-over spelling.  Nothing reads the old key; the manifest is regenerated by `py tools/visual_acceptance.py` |
+| C06 | `visual_acceptance.json` manifest | as merged, `tools/visual_acceptance.py`: `"representation_index"` per representation row (`:4030`), `"chosen_representation"` (`:4206`), `"rep_count"` (`:4028`, unchanged), the `[representation_index, kind]` pair doc (`:4005`) and `"rows_lost_below"` (`:3554`) | **all landed**, Q8 included: `parts_lost_below` became `rows_lost_below` because its `parts` means truncated outline rows (P4 wearing a domain-shaped name), which is the ruling rather than a carried-over spelling.  Nothing reads the old key; the manifest is regenerated by `py tools/visual_acceptance.py` |
 | C06b | manifest version field | **none added** (Q8). The manifest has never carried a version key and no archived copy has to survive this change, so bumping the schema would be inventing a compatibility problem. If the leader later wants one, it is a separate ruling and it is `manifest_version`, not a naming matter |
 | C07 | `tools/pixel_baseline/*.png`, `tests/cache/debug_font_atlas.png` | filenames free of the retired words | unchanged |
 | C08 | picked representation, selection, draw set | held in memory only (`Selection`, `_chosen`), never archived | unchanged |
@@ -456,15 +456,15 @@ Rule C-note (Q5 accepted: **delete, do not rename**). A reader that accepts a se
 spelling is a compatibility shim, and the ruling "no backward compatibility" extends to
 names, so these tuples collapse to the single new key rather than becoming a tuple of two
 new spellings. Measured, the set is small and it is fully enumerated here -- the scanner
-found 3 hits on 2 lines, and the tree holds 38 `first_of`/`facade_value` mentions (facade
-20, `viewport_tab.py` 16, `main_window.py` 2, two of them the definitions), so this was a 2 line change:
+found 3 hits on 2 lines, and the tree holds 47 `first_of`/`facade_value` lines (facade
+24, `viewport_tab.py` 20, `main_window.py` 3, two of them the definitions), so this was a 2 line change:
 
-* landed at `atreeviewer/ui/facade.py:1062`, inside `representation_space` (`:1052-1070`):
+* landed at `atreeviewer/ui/facade.py:1071`, inside `representation_space` (`:1061-1079`):
   the tuple is `("space",)` alone, and a retired *value* is reported rather than translated
-  (`RETIRED_ROW_VALUES`, `:672-674`), so a row that says `part` answers `""` with one note.
-* the old `facade.py:2949` line is `:3232` and kept its shape: `_positive(first_of(row,`
+  (`RETIRED_ROW_VALUES`, `:681-683`), so a row that says `part` answers `""` with one note.
+* the old `facade.py:2949` line is `:3384` and kept its shape: `_positive(first_of(row,`
   ("mesh_representation",), None))` under the new key (B08).  The synthesised `part` key is
-  gone (B07) and its spelling now lives only in the refusal table, at `:662`.
+  gone (B07) and its spelling now lives only in the refusal table, at `:671` and `:682`.
 
 Out of scope for the same reason `("node", "id")`, `("leaf", "is_leaf")`,
 `("name", "material")` and `("debug_layers_offered", "debug_layers")` are out of scope:
@@ -478,11 +478,11 @@ the decision forbids, which is the whole point of Q5.
 | id | location | old | new |
 | --- | --- | --- | --- |
 | D01 | `core/model.py` module docstring | "what clusters a node owns, what space a cluster lives in"; "a part's mesh clusters and a leaf node's voxel levels are in part space" | "what representations a node owns, what space a representation lives in"; "a leaf's mesh representation and its voxel levels are in representation space" |
-| D02 | `voxel_label` format | `"node %d voxel LOD %d (%.4f)"` | **byte for byte unchanged** (Q9). What changed is what the second number means and how it is produced: `model.py:1287-1295` formats the stored rank, still under the parameter name `rank` (A42 open), the call site `model.py:705` walks the stored order without sorting, and the docstring "Coarse to fine rank and the voxel size" is now "The node's LOD index and the voxel size" with LOD 0 the finest (`:1289`, `:1291-1293`). dev7's `db03bd9` is the authority for the reversal; this contract only forbids re-wording the printed string |
+| D02 | `voxel_label` format | `"node %d voxel LOD %d (%.4f)"` | **byte for byte unchanged** (Q9). What changed is what the second number means and how it is produced: `model.py:1304-1312` formats the stored rank, still under the parameter name `rank` (A42 open), the call site `model.py:721` walks the stored order without sorting, and the docstring "Coarse to fine rank and the voxel size" is now "The node's LOD index and the voxel size" with LOD 0 the finest (`:1289`, `:1291-1293`). dev7's `db03bd9` is the authority for the reversal; this contract only forbids re-wording the printed string |
 | D03 | `mesh_label` format | `"node %d mesh (%d tris)"` | unchanged (Q9 covers both helpers). `tris` stays: it counts triangles, it does not name a record |
 | D04 | controller fallback label | `"node %s %s cluster %s"` | `"node %s %s representation %s"` |
 | D05 | facade fallback label | `"node {0} {1} cluster {2}"` | `"node {0} {1} representation {2}"` |
-| D06 | outliner badge | `"vox {cluster}"`, `"mesh {cluster}"` at `hierarchy_outline.py:369/371` | kept as proposed (Q10): `"vox #<index>"` / `"mesh #<index>"`. The number is the representation index and `pick` accepts it, so dropping it would sever the only user path from badge to command. `tools/pixel_baseline/02_hierarchy_outliner.png` is invalidated and is regenerated inside the ui commit rather than hand patched |
+| D06 | outliner badge | `"vox {cluster}"`, `"mesh {cluster}"` at `hierarchy_outline.py:395/371` | landed (Q10) without the hash the proposal wrote: `"vox <index>"` / `"mesh <index>"` at `:418`/`:420`. The number is the representation index and `pick` takes one, so dropping it severs the badge-to-command path. `02_hierarchy_outliner.png` regenerates inside the ui commit |
 | D07 | outliner tooltip | `"representation {0}  cluster {1}  {2} owned"` | `"representation {0}  index {1}  {2} owned"` -- the sentence otherwise reads "representation ... representation" |
 | D08 | `model._fill_voxel_space` refusals | "cluster %d is claimed by both a leaf and an internal node", "node %d references voxel cluster %d, past the cluster count %d", "node %d voxel range [%d, %d) is outside the voxel cluster index array" | same shape, `cluster` -> `representation`, `voxel cluster` -> `voxel representation` |
 | D09 | `model.HierarchyIndex.space_name` refusal | "cluster %d is not referenced by any node, so its space is unknown" | "representation %d is not referenced ..." |
@@ -662,7 +662,7 @@ four shipped v4 assets with the current reader, best of 20, `py` 3.13:
 | D | 291 | 165 | 1066 | 0.087 ms | 8 ms |
 
 The pass is one `lexsort` over the `(row, node)` pairs plus a `bincount` and a `cumsum`
-(`model.py:508-520`), and its input is the pair count: leaves plus every voxel index entry
+(`model.py:524-536`), and its input is the pair count: leaves plus every voxel index entry
 the spans read -- 10069 on A, which is 1181 mesh pairs and the 8888 index entries. That is
 0.69 per cent of asset A's load time and two orders of magnitude below the noise in the
 selftest guard (contract 10.8 gives 50 s delivered, 120 s full). Memory is a uint32 row of
@@ -1038,9 +1038,9 @@ delivery had to add and why each one is allowed.
      | grep -viE 'PackedCluster|PackedVoxelCluster|AssemblyTree|clusterOrder'
    ```
 
-   returns nothing. Only 5 of the 2406 lines are builder quotations today, so the
-   exclusion is short and stays short; if it grows, the new exclusions have to be
-   justified one by one rather than added to the pattern.
+   answers 138 lines on `d34650c`, 98 of them the executor and the five section 7 probes
+   that the form below drops on purpose, 21 in the `cli/protocol.py` refusal table, 10 in
+   the facade's; one exclusion is dead, `common.wgsl` has no cluster line at any path.
 
    As run on the delivery (`66e79e3`), and this is the form the next round should use:
 
@@ -1084,11 +1084,11 @@ delivery had to add and why each one is allowed.
      | grep -viE '`[^`]*part'
    ```
 
-   returns nothing. Before the backtick filter it is 21 lines, and every one of them spells
-   the column the builder's `PackedInstance` used to store, as the stored column is spelled
-   -- the byte authority the round 3 brief protects ("the C++ record and the format tables
-   keep their spelling"). `SPACE_PART` needs no allowance at all: seam F deleted the
-   constant, and the single surviving W5 mention at `model.py:26` is a comment that says the
+   returns nothing on the tree it was written on: 21 lines there, 20 on `d34650c`, because the
+   filter is single-backtick and the tree now quotes the column as `` ``part_index`` ``.  All 20
+   spell the stored column as the builder names it, the byte authority the round 3 brief protects
+   ("the C++ record and the format tables keep their spelling").  `SPACE_PART` needs no allowance:
+   seam F deleted the constant, and the surviving `model.py:26` mention is a comment that says the
    builder calls the space that, which is not the constant name.
 
    G3 -- docs carry the retired word only in an allowed form. Its first reading subtracted
@@ -1100,7 +1100,7 @@ delivery had to add and why each one is allowed.
      | grep -viE 'PackedCluster|AssemblyTreeDefinitions|as the builder names it'
    ```
 
-   answered 46 lines on the tree it was written on and 40 today, never none, and the W5
+   answered 46 lines on the tree it was written on and 41 on `d34650c`, never none, and the W5
    acknowledgement it points at is not in `docs/FORMAT.md`; the survivor is `model.py:26`.
 
    That form predates the retirement inventory and cannot be satisfied by it: a section
@@ -1112,7 +1112,7 @@ delivery had to add and why each one is allowed.
      docs/FORMAT.md docs/CONTRACT.md | grep -viE '`[^`]*cluster[^`]*`'
    ```
 
-   returns 6 lines on the 2026-12-13 re-read (50 with the backticked ones included), and they
+   returns 6 lines on the 2026-12-13 re-read (51 with the backticked ones included), and they
    are listed one by one in 9.7: two unbackticked `PackedCluster` rows, one `cluster element`
    size row, the quoted requirement-matrix sentence, the README builder attribution, and one line
    of the marked ruling region that quotes the stale name. The format-3 header dump line left
@@ -1146,7 +1146,7 @@ delivery had to add and why each one is allowed.
    files.** Round 1 quoted 2263 / 55 / 264 on `c04c55f`; the differences are the merge
    of the v4 byte work, not a measurement change. On the round 3 delivery the same four
    recipes read **G1 0 (76 with the probes included), G2 0 (21), G3 8 unquoted of 56, G4
-   2039 hits with 0 actions in 60 files** -- 9.6 has the run.
+   2039 hits with 0 actions in 60 files** -- 9.6 has the run and the `d34650c` re-read.
 
    G5 -- a quotation that carries a retired spelling on purpose is marked, so that the
    next reader is told rather than left to guess, and so the scanner can prove the
@@ -1168,7 +1168,7 @@ delivery had to add and why each one is allowed.
    is stated as locations, not as a count, because mentioning the marker in this file adds
    to it exactly as W7 says of the table class. On the delivery it is seven places: three
    test names that assert a retired spelling is *absent*, which renaming would silently
-   delete (`tests/test_render_channels.py:2711`, `tests/test_render_voxel.py:2379`,
+   delete (`tests/test_render_channels.py:2711`, `tests/test_render_voxel.py:2422`,
    `tests/test_ui_app.py:1611`), and two doc regions -- `docs/CONTRACT.md` 6762..6925, the
    rulings 10.85-10.87 decision log, 45 hits, and `docs/FORMAT.md` 1283..1336, Appendix B's
    retirement inventory, 29 hits. A new region has to name its reason on the begin line,
@@ -1211,7 +1211,7 @@ and what it commits the next round to. Nothing below is still open unless it is 
 
 | # | ruling | lands at | consequence, measured |
 | --- | --- | --- | --- |
-| Q1 | The first space value is **`local`**; `assembly` is unchanged. The change came with a loud rejection of any other value in the same round. | 1.3 (P2, P2-reject), 2.A A09/A114/A115, 3.1, 3.2, 5 rule 1 | landed at `93b3663`: the silent default is gone -- `DRAW_SPACE_LANES` (`geometry.py:91-93`) holds two rows, `normalize_draw_space` (`:842-858`) raises `GeometryUploadError` on any other token, `draw_space_lane` (`:861-863`) is the only road to lane 21, and the row default at `:1349-1350` is `DRAW_SPACE_LOCAL`.  2 `rename-space-value` hits remain and both are inventories that must spell the retired word: `facade.py:673` and `fixtures/synth_atree.py:164` |
+| Q1 | The first space value is **`local`**; `assembly` is unchanged. The change came with a loud rejection of any other value in the same round. | 1.3 (P2, P2-reject), 2.A A09/A114/A115, 3.1, 3.2, 5 rule 1 | landed at `93b3663`: the silent default is gone -- `DRAW_SPACE_LANES` (`geometry.py:91-93`) holds two rows, `normalize_draw_space` (`:842-858`) raises `GeometryUploadError` on any other token, `draw_space_lane` (`:861-863`) is the only road to lane 21, and the row default at `:1352-1353` is `DRAW_SPACE_LOCAL`.  The `rename-space-value` class reports 0 residue here (`--lexicon` prints no `space-value` subkind); the two sites that still spell the retired token are refusal-table entries, classed `keep:refusal-table` by `--all`: `facade.py:682` and `fixtures/synth_atree.py:164` |
 | Q2 | **Full change, on-disk field names included** -- the online names move too. The document must state that the bytes stay positional and that FORMAT.md keeps the builder's names as the authority. Mappings: `clusters` -> `representations`, `voxel_cluster_indices` -> `voxel_representation_indices`, `mesh_cluster_index` -> `mesh_representation_index`. | 1.5 W8, 2.A A01/A02/A06/A07, 2.B B05, 2.C intro, 3.5 | 105 `rename-dtype-name` hits. No offset and no `ARRAY_ELEMENT_SIZES` number moves; those assertions keep their values and lose the retired words. Both readers move in the same commit (4. Coupling, A91b) |
 | Q3 | Accept the CSR cost, with a measurement paragraph on asset scale and build time. | 3.3, at "Q3 accepted, with the cost measured" | Table of tier / nodes / representations / pairs / CSR time / read time; the CSR pass is 0.34 % of asset A's read time, so the cost argument closes rather than being outvoted |
 | Q4 | Accept the owner-instance semantic change, written as a new contract rather than a rename. | 3.3 (NA-1..NA-5) | 5 assertions. `representation_owner_nodes` is indptr-derived, so both the list and the scalar ship. Ruling number in CONTRACT.md is still to be assigned (6.11) |
@@ -1219,8 +1219,8 @@ and what it commits the next round to. Nothing below is still open unless it is 
 | Q6 | Keep the `pick` token as written; change the prose. | 2.B B02 | No grammar change, so `test_static_rules.py`'s README mirror stays row-for-row except for the keys in 2.B |
 | Q7 | The `describe` top-level key is **`representations`**. | 2.B B16 | README's literal samples change (D19). The 10.6 sibling-key reading that round 1 recorded is kept as the reason; a one-line escape hatch is written next to it in case the leader later prefers the singular |
 | Q8 | `parts_lost_below` -> **`rows_lost_below`**, and no archive version field is added. | 2.C C06 (the key) and C06b (no version field) | 17 `rename-archive-key` hits, all in `tools/visual_acceptance.py`. Old manifests are simply re-generated; nothing reads them back |
-| Q9 | Label strings stay **byte-for-byte unchanged**; their meaning becomes the LOD index with LOD0 = finest. | 2.D D02/D03, 2.A A42 (`rank` -> `lod_index`, **open** at `model.py:1287`) | Zero pixel churn from labels. The call site is `atreeviewer/core/model.py:705`. The ordering claim itself stays dev7's (section 7) |
-| Q10 | The badge keeps **`"vox #7"`**, because `pick` consumes it. | 2.D D06, D19 | `tools/pixel_baseline/02_hierarchy_outliner.png` is regenerated once, inside commit 5 of rule 6, and that regeneration is called out in the commit message rather than happening silently |
+| Q9 | Label strings stay **byte-for-byte unchanged**; their meaning becomes the LOD index with LOD0 = finest. | 2.D D02/D03, 2.A A42 (`rank` -> `lod_index`, **open** at `model.py:1304`) | Zero pixel churn from labels. The call site is `atreeviewer/core/model.py:721`. The ordering claim itself stays dev7's (section 7) |
+| Q10 | The badge keeps **its index**: `hierarchy_outline.py:418` writes `"vox 7"`, no hash, and `pick` takes one. | 2.D D06, D19 | `02_hierarchy_outliner.png` regenerates inside commit 5 of rule 6 and the commit message calls that out |
 
 ### 6.11 Still open, and who owns each
 
@@ -1296,8 +1296,8 @@ nothing there pre-empt these rulings. Here is the answer to each, in its numberi
    pick token), which is the Q6 ruling in the same breath.
 4. **`RepresentationId.rank` / `.level` and the label text.**  There is no `rank` member
    to rename: the delivered dataclass is `(node, representation_index, kind, label,
-   lod_error)` at `model.py:160-164`.  `lod_index` is a *published row key*
-   (`facade.py:922`, read back at `:893`), and A42's parameter rename is still open.
+   lod_error)` at `model.py:176-180`.  `lod_index` is a *published row key*
+   (`facade.py:931`, read back at `:893`), and A42's parameter rename is still open.
 5. **`CLUSTER_DTYPE`, `CLUSTER_FLAG_VOXEL`, `ARRAY_NAMES`, `KIND_*`, `parent_lod_error`.**
    All of them change (Q2, "full change, online names too"): `REPRESENTATION_DTYPE`,
    `REPRESENTATION_FLAG_VOXEL`, `representations`, `voxel_representation_indices`.
@@ -1379,7 +1379,7 @@ attribute would be a table. The delivered names are
 
 ```
 AtreeResource.representation_rows        resource.py:117  = views["representations"]
-HierarchyIndex.representation_rows       model.py:370, in __slots__ at :368
+HierarchyIndex.representation_rows       model.py:386, in __slots__ at :368
 AtreeResource.representations(node)      resource.py:313  the node form, unchanged
 AtreeResource.representation(index)      the row form, unchanged
 ```
@@ -1398,15 +1398,15 @@ function-locals and projection columns only.  Re-read at `93b3663`: that is what
 | --- | --- | --- | --- |
 | A95 | `pack_draw_params(..., rep_index=-1)` | `representation_index: int = -1`, `geometry.py:878` | a public keyword argument is canonical by 1.4; one vocabulary across controller -> facade -> packer -> shader |
 | A113 | `rep_index: i32` in `common.wgsl` | `representation_index: i32,  // lane 29`, `common.wgsl:84` | a struct field is canonical by 1.4; the lane number and order are untouched |
-| A104 | `_representation_kind(row, rep_index)` | `_representation_kind(row, representation_index)`, `facade.py:3670` | same rule; the call site at `:3274` passes the canonical name |
-| A119 | `world_positions(rep_index)` | `world_positions(representation_index)`, `fixtures/synth_atree.py:2294` | a method parameter is canonical by 1.4 |
-| A105 / B28 | bundle keys `rep_index`, `reps_own` | as proposed, `facade.py:1108-1123` | these are projection columns, which 1.4 puts in the short register, and the row is also where `rep_kind` lives |
+| A104 | `_representation_kind(row, rep_index)` | `_representation_kind(row, representation_index)`, `facade.py:3833` | same rule; the call site at `:3426` passes the canonical name |
+| A119 | `world_positions(rep_index)` | `world_positions(representation_index)`, `fixtures/synth_atree.py:2310` | a method parameter is canonical by 1.4 |
+| A105 / B28 | bundle keys `rep_index`, `reps_own` | as proposed, `facade.py:1218-1233` | these are projection columns, which 1.4 puts in the short register, and the row is also where `rep_kind` lives |
 | D15 | shader comments and the `common.wgsl` field list | as proposed | comment text only; no lane, binding or buffer size moved |
 
 `representation_rows` (9.3) is a name the pass did not produce: the executor maps
 `clusters` to `representations` (`_apply_naming.py:143`, `:155`, `:167`) and `a5f0951`
 edited the pair by hand.  Audit 6 is the other miss, and it is dev1's code: `finest_voxel`
-and `coarsest_voxel` take the short `rep_ids` (`model.py:104`, `:130`, `:76`) where 1.4
+and `coarsest_voxel` take the short `rep_ids` (`model.py:115`, `:130`, `:76`) where 1.4
 wants the canonical register, and `:122` cites a `HierarchyIndex.rep_ids` that is not there.
 
 ### 9.5 Scanner and executor changes made during the run
@@ -1431,7 +1431,7 @@ case that pins it (42 cases now, from the 28 round 2 ended with).
 6. A backticked builder name is `keep:byte-authority` anywhere, including a comment
    (`atreeviewer/core/container.py` case) and a markdown heading, and a sentence that says
    *the builder calls it X* is `keep:upstream-name` -- which is the class that carries the
-   one allowed W5 mention (`model.py:26`, pinned by the case at `tools/_rename.py:1610`, `:1611`).
+   one allowed W5 mention (`model.py:26`, pinned by the case at `tools/_rename.py:2247`, `:1611`).
 7. `naming:keep` on a line, or `naming:keep-begin` / `-end` around a block, is
    `keep:annotated`: a retirement inventory and a decision log have to write the dead
    spellings. G5 is the gate that reads them.
@@ -1442,7 +1442,7 @@ case that pins it (42 cases now, from the 28 round 2 ended with).
    rename; a use-before-store site is reported rather than renamed, because inventing a
    binding is how a rename produces an `AttributeError` three layers away.
 10. G5-style prose guard: "the part 10.55 withdraws" is a ruling citation, and both
-    spellings on one line are intentional in the retirement tables (`tools/_rename.py:1600`, with `:1601`).
+    spellings on one line are intentional in the retirement tables (`tools/_rename.py:2237`, with `:1601`).
 
 ### 9.6 The gates re-measured on the delivery
 
@@ -1450,23 +1450,23 @@ case that pins it (42 cases now, from the 28 round 2 ended with).
 G1 0 lines           (133 with only round 2's exclude, 76 with the executor out, 14 in scope)
 G2 0 lines           (21 before the quotation filter, all 21 naming the stored column)
 G3 6 lines           (50 including backticked quotations), 0 unquoted part identifiers
-G4 exit 0, 0 actionable hits, in 60 files   (merged tree at `93b3663`: exit 1, 119, 64 files)
-G5 12 marked locations at `93b3663`: six regions (34 hits in CONTRACT, 29 in FORMAT,
-   65 here, 35 in `docs/review/**`) and six inline marks (three test names, three here)
+G4 exit 0, 0 actionable hits, in 60 files   (`93b3663`: 119; this delivery: 140, none in a doc)
+G5 12 marked locations at `93b3663`: six regions (34 hits in CONTRACT, 29 in FORMAT, 65 here,
+   35 in `docs/review/**`) and six inline marks (3 tests, 3 here); here 129 marks, 0 in review.
 ```
 
-G4's gross hit total is the one number in this section that is not stable: 2039 before
-this section was written, 2099 after, 2166 on the 2026-12-13 re-run, 2489 on the merged
-tree at `93b3663` (60 files to 2166, 64 there).  The actionable column was 0 at delivery
-and is 119 now, and none of it is in a document this file owns, which is what G4 gates.
+G4's gross hit total is the one number in this section that is not stable: 2039 before this
+section was written, 2166 on the 2026-12-13 re-run, 2489 at `93b3663`, 2740 in 65 files at
+`d34650c`, 2734 on this tree, because deleting a stale annotation deletes a hit.  The
+140 actionable are 135 in `synth_assets.py`, 3 in `synth_atree.py`, 2 in `facade.py`, none of them in a doc.
 
 and the two checks the delivery report as its own:
 
 ```
-py -X utf8 tools/check_ascii.py                 98 files clean; 105 on this tree
-py tests/selftest.py --quick --refresh --budget 900     TOTAL 1128 pass, 10 fail, 4
-   error, 13 skip in 45.93s of the 900s budget, 1165 cases against the 1123 baseline,
-   no coverage-0.00000 failure left.  Post-merge main answers 1132 / 10 / 0 / 13.
+py -X utf8 tools/check_ascii.py        98 files clean at delivery, 105 at `93b3663`, 112 here
+py -X utf8 tests/selftest.py --quick --refresh --budget 900     delivery: 1128 pass, 10 fail,
+   4 error, 13 skip in 45.93s;  this tree: 1143 pass, 0 fail, 0 error, 13 skip in 42.13s of the
+   900s budget, 1165 cases over the 1123 baseline, no coverage-0.00000 left.  Main: 1132 / 10 / 0 / 13.
 ```
 
 The coverage class of failure disappeared the way section 4 predicted it would: the
